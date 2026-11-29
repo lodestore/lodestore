@@ -269,7 +269,7 @@ impl<S: BlobStore> Session<'_, '_, S> {
         }
     }
 
-    async fn config_file(
+    pub(super) async fn config_file(
         &mut self,
         name: &[u8],
         bytes: &[u8],
@@ -290,7 +290,7 @@ impl<S: BlobStore> Session<'_, '_, S> {
 }
 
 /// A node the backup makes up: owned by root, with the time of the run.
-fn synthetic(name: &[u8], ty: pb::NodeType, mode: u32, time: pb::Timestamp) -> pb::Node {
+pub(super) fn synthetic(name: &[u8], ty: pb::NodeType, mode: u32, time: pb::Timestamp) -> pb::Node {
     pb::Node {
         name: name.to_vec(),
         r#type: ty as i32,

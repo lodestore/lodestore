@@ -255,3 +255,27 @@ message Source {
   // Sorted by key; a key appears once.
   repeated SourceMeta meta = 2;
 }
+
+// One disk of a virtual machine snapshot, an entry of `/config/disks`. The names and the layout are fixed by ADR 0009.
+message VmDisk {
+  // The canonical disk name: scsiN, virtioN, sataN, ideN, efidisk0, tpmstate0.
+  string name = 1;
+  uint64 size = 2;
+  // "full" or "incremental"
+  string read_mode = 3;
+  // Why the disk was read in full; empty for an increment.
+  string full_reason = 4;
+  uint64 bytes_read = 5;
+  uint64 bytes_new = 6;
+  // The result of comparing a verification read with this increment: matched, partial, mismatch or inconclusive. Empty when none was made.
+  string verification = 7;
+  // The verification snapshot that was compared, 32 bytes.
+  bytes verification_snapshot = 8;
+  uint64 checked = 9;
+  uint64 total = 10;
+}
+
+// The file `/config/disks` of a virtual machine snapshot, in the order of the configuration.
+message VmDisks {
+  repeated VmDisk disks = 1;
+}

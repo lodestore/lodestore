@@ -9,12 +9,13 @@ use crate::crypto::{BLOB_TYPE_DATA, BlobId};
 use crate::error::{Error, Result};
 use crate::image::{
     BitmapBinding, ChunkRef, DISKS_DIR, FullReason, IMAGE_CHUNK_SIZE, IMAGE_NAME_RULE, ImageExtent,
-    ImageMeta, ImageParent, ImageSource, ReadMode, SEGMENT_CHUNKS, check_shape, segment_nodes,
-    valid_image_name,
+    ImageMeta, ImageParent, ImageSource, ParentChunks, ReadMode, SEGMENT_CHUNKS, check_shape,
+    segment_nodes, valid_image_name,
 };
 use crate::pb;
 use crate::source::{self, SourceKey};
 use crate::store::BlobStore;
+use crate::vm::{ChunkTableRead, CleanSet, SliceTable};
 
 /// Writer settings of an image run; none of them is part of the format.
 #[derive(Debug, Clone)]
@@ -191,8 +192,13 @@ impl<S: BlobStore> Writer<S> {
 
         let mut run = Session::new(self, progress);
         run.apply(&mut options);
-        let read = read_chunks(&mut run, source, parent.as_mut(), size, chunk_count, &path).await;
-        let chunks = match read.and_then(|chunks| source.finish().map(|()| chunks)) {
+        let mut slice = None;
+        let parent_read = parent.as_mut().map(|p| ParentRead {
+            table: slice.insert(SliceTable::new(&p.table)),
+            chunks: Some(&mut *p.chunks),
+        });
+        let read = read_chunks(&mut run, source, parent_read, size, chunk_count, &path).await;
+        let chunks = match read.and_then(|read| source.finish().map(|()| read.chunks)) {
             Ok(chunks) => chunks,
             Err(e) => {
                 run.wind_down().await?;
@@ -287,17 +293,42 @@ async fn read_exact<I: ImageSource>(source: &mut I, offset: u64, len: usize) -> 
     Ok(data)
 }
 
+/// What an incremental read builds on: the chunk table of the parent, read
+/// once in order, and where the data of its chunks comes from, if anywhere.
+pub(super) struct ParentRead<'a> {
+    pub(super) table: &'a mut dyn ChunkTableRead,
+    /// Without it a chunk that is only partly dirty cannot be assembled.
+    pub(super) chunks: Option<&'a mut dyn ParentChunks>,
+}
+
+/// The chunks of an image and which of them no read touched.
+pub(super) struct ReadOut {
+    pub(super) chunks: Vec<ChunkRef>,
+    /// Chunks taken from the table of the parent with no dirty byte in them.
+    pub(super) clean: CleanSet,
+}
+
 /// Cuts the image into chunks: holes cost nothing, a chunk of zero bytes
 /// the source claims as data becomes a hole, a chunk clean since the parent
 /// is taken from the parent, the rest is stored.
-async fn read_chunks<S: BlobStore, I: ImageSource>(
+pub(super) async fn read_chunks<S: BlobStore, I: ImageSource>(
     run: &mut Session<'_, '_, S>,
     source: &mut I,
-    mut parent: Option<&mut ImageParent<'_>>,
+    mut parent: Option<ParentRead<'_>>,
     size: u64,
     chunk_count: u64,
     path: &[u8],
-) -> Result<Vec<ChunkRef>> {
+) -> Result<ReadOut> {
+    if parent
+        .as_ref()
+        .is_some_and(|p| p.table.len() != chunk_count)
+    {
+        return Err(Error::InvalidInput(
+            "the parent chunk table does not match the size of the image".into(),
+        ));
+    }
+    let mut clean =
+        CleanSet::new(usize::try_from(chunk_count).map_err(|_| lying("chunk is out of range"))?);
     let mut chunks = Vec::with_capacity(usize::try_from(chunk_count).unwrap_or(0));
     for index in 0..chunk_count {
         if let Some(e) = run.stopped() {
@@ -310,15 +341,16 @@ async fn read_chunks<S: BlobStore, I: ImageSource>(
         let want = usize::try_from(len).map_err(|_| lying("chunk is out of range"))?;
         let extents = source.extents(offset, len).await?;
         check_cover(&extents, len)?;
-        let base = match &parent {
-            Some(p) => Some(
-                usize::try_from(index)
-                    .ok()
-                    .and_then(|at| p.table.get(at).copied())
-                    .ok_or_else(|| Error::InvalidInput("the parent chunk table is short".into()))?,
-            ),
-            None => None,
-        };
+        let base =
+            match parent.as_mut() {
+                Some(p) => Some(p.table.next_entry()?.ok_or_else(|| {
+                    Error::InvalidInput("the parent chunk table is short".into())
+                })?),
+                None => None,
+            };
+        if parent.is_some() && extents.iter().all(|e| !e.dirty) {
+            clean.set(usize::try_from(index).map_err(|_| lying("chunk is out of range"))?);
+        }
         let chunk = match plan_chunk(&extents, base) {
             ChunkPlan::Zero => ChunkRef::Zero,
             ChunkPlan::Read => {
@@ -350,10 +382,10 @@ async fn read_chunks<S: BlobStore, I: ImageSource>(
                 let mut buf = match base {
                     ChunkRef::Zero => vec![0u8; want],
                     ChunkRef::Data(id) => {
-                        let Some(p) = parent.as_mut() else {
-                            return Err(Error::InvalidInput("no parent chunk source".into()));
+                        let Some(chunks) = parent.as_mut().and_then(|p| p.chunks.as_mut()) else {
+                            return Err(Error::PartialChunk { index });
                         };
-                        p.chunks.chunk(&id).await?
+                        chunks.chunk(&id).await?
                     }
                 };
                 if buf.len() != want {
@@ -392,7 +424,7 @@ async fn read_chunks<S: BlobStore, I: ImageSource>(
         run.cur_read = offset + len;
         run.report(false, path);
     }
-    Ok(chunks)
+    Ok(ReadOut { chunks, clean })
 }
 
 #[cfg(test)]

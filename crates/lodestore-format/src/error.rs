@@ -35,6 +35,10 @@ pub enum Error {
     DeadlineExceeded { limit_secs: u64 },
     #[error("the snapshot's directory tree has more than {limit} {what}; the walk was stopped")]
     WalkLimit { what: &'static str, limit: u64 },
+    #[error(
+        "chunk {index} is only partly dirty and the data of the parent is not at hand; the disk has to be read in full"
+    )]
+    PartialChunk { index: u64 },
     #[error("an incomplete or different object already holds the name {key}")]
     NameBurned { key: String },
     #[error("not enough free space: {free} bytes free, {reserve} bytes must stay free")]
