@@ -7,9 +7,10 @@ use lodestore_proto::agent::v1::agent_server::Agent;
 use lodestore_proto::agent::v1::server_message::Body as ServerBody;
 use lodestore_proto::agent::v1::{
     AgentMessage, Disconnect, DisconnectReason, FetchAgentUpdateRequest, Heartbeat, HelloAck,
-    PackBytes, ReadPackRangeRequest, RefreshPackAccessRequest, RefreshPackAccessResponse,
-    RenewRequest, RenewResponse, RepoLocation, RestorePlanBatch, RestorePlanRequest, S3Credentials,
-    ServerMessage, UpdateChunk, UpdateHostKey, UpdateLocation, UpdateS3Credentials,
+    PackBytes, ParentTableBatch, ParentTableRequest, ReadPackRangeRequest,
+    RefreshPackAccessRequest, RefreshPackAccessResponse, RenewRequest, RenewResponse, RepoLocation,
+    RestorePlanBatch, RestorePlanRequest, S3Credentials, ServerMessage, UpdateChunk, UpdateHostKey,
+    UpdateLocation, UpdateS3Credentials,
 };
 use lodestore_proto::{ERROR_CERT_STALE, ERROR_REVOKED, ERROR_VERSION_UNSUPPORTED};
 use sqlx::Row;
@@ -18,7 +19,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::db::now_ms;
-use crate::grpc::{internal, peer_agent_id, restore, select_version, status_with};
+use crate::grpc::{internal, parent_table, peer_agent_id, restore, select_version, status_with};
 use crate::maintenance::attest::load_distrusted;
 use crate::repos::db::writer_material;
 use crate::sources::{self, Discovery};
@@ -212,6 +213,7 @@ fn clip(text: &str) -> String {
 type SessionStream = Pin<Box<dyn Stream<Item = Result<ServerMessage, Status>> + Send>>;
 type RestorePlanStream = Pin<Box<dyn Stream<Item = Result<RestorePlanBatch, Status>> + Send>>;
 type ReadPackRangeStream = Pin<Box<dyn Stream<Item = Result<PackBytes, Status>> + Send>>;
+type ParentTableStream = Pin<Box<dyn Stream<Item = Result<ParentTableBatch, Status>> + Send>>;
 type FetchAgentUpdateStream = Pin<Box<dyn Stream<Item = Result<UpdateChunk, Status>> + Send>>;
 
 async fn write_seen(
@@ -298,6 +300,7 @@ impl Agent for AgentService {
     type RestorePlanStream = RestorePlanStream;
     type ReadPackRangeStream = ReadPackRangeStream;
     type FetchAgentUpdateStream = FetchAgentUpdateStream;
+    type ParentTableStream = ParentTableStream;
 
     async fn session(
         &self,
@@ -548,6 +551,16 @@ impl Agent for AgentService {
             .note_pack_read(&peer.agent_id, &peer.serial);
         let agent_id = peer.agent_id;
         let stream = restore::read_pack_range(&self.state, &agent_id, request.into_inner()).await?;
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn parent_table(
+        &self,
+        request: Request<ParentTableRequest>,
+    ) -> Result<Response<Self::ParentTableStream>, Status> {
+        let agent_id = check_peer(&self.state, &request).await?.agent_id;
+        let stream =
+            parent_table::parent_table(&self.state, &agent_id, request.into_inner()).await?;
         Ok(Response::new(Box::pin(stream)))
     }
 
