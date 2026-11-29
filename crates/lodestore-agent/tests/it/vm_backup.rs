@@ -575,7 +575,11 @@ async fn vm_backup_writes_vm_snapshot() {
     assert_eq!(record.restart, None);
     let marker = vm::marker_name(&id);
     for node in ["fmt-scsi0", "fmt-scsi1"] {
-        assert_eq!(lab.node_markers(node), [marker.clone()], "{node}");
+        assert_eq!(
+            lab.node_markers(node),
+            std::slice::from_ref(&marker),
+            "{node}"
+        );
     }
     lab.assert_snapshot_only();
 }
@@ -780,7 +784,11 @@ async fn vm_backup_marker_on_bitmap_node() {
     lab.qmp.teardown_access();
     let marker = vm::marker_name(&blob(&done.snapshot_id));
     for node in ["fmt-scsi0", "fmt-scsi1"] {
-        assert_eq!(lab.node_markers(node), [marker.clone()], "{node}");
+        assert_eq!(
+            lab.node_markers(node),
+            std::slice::from_ref(&marker),
+            "{node}"
+        );
     }
     let on_filter = lab.qmp.log().into_iter().any(|(name, args)| {
         name == "block-dirty-bitmap-add"
@@ -885,7 +893,39 @@ async fn vm_backup_stopped_vm() {
         );
     }
     assert!(lab.qmp.commands().is_empty(), "a stopped VM has no monitor");
+    assert!(
+        lab.events("vzdump_output")
+            .iter()
+            .any(|e| e.message.contains("modes: drive-scsi0=new drive-scsi1=new")),
+        "every disk of a stopped VM is read anew"
+    );
     lab.assert_snapshot_only();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_backup_unknown_mode_writes_nothing() {
+    let lab = Lab::new().await;
+    lab.scenario(json!({"mode": "suspend"}));
+    let (done, ran) = refused(&lab, "vm_mode_unknown").await;
+    assert!(ran, "{done:?}");
+    assert!(!lab.record_path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_backup_without_guest_agent() {
+    let lab = Lab::new().await;
+    lab.conf(
+        &conf(&[
+            "scsi0: local-lvm:vm-104-disk-0,size=1G",
+            "scsi1: local-lvm:vm-104-disk-1,size=1G",
+        ])
+        .replace("agent: 1\n", ""),
+    );
+    lab.scenario(json!({"qemu": {"log_lines": []}}));
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let (_, snap, _) = lab.snapshot().await;
+    assert_eq!(snap.meta.fs_freeze, FsFreeze::NoAgent);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -921,6 +961,15 @@ async fn vm_backup_tpm_full() {
     assert_eq!(tpm.read_mode, ReadMode::Full);
     assert_eq!(tpm.full_reason, Some(FullReason::TpmState));
     assert!(lab.disk_bytes(&id, "tpmstate0").await == lab.exports[2].data);
+    assert!(
+        lab.events("vzdump_output").iter().any(|e| e
+            .message
+            .ends_with("modes: drive-scsi0=new drive-scsi1=new")),
+        "the TPM state gets no bitmap"
+    );
+    for node in ["fmt-scsi0", "fmt-scsi1"] {
+        assert_eq!(lab.node_markers(node), [vm::marker_name(&id)], "{node}");
+    }
     assert!(
         lab.qmp
             .log()
