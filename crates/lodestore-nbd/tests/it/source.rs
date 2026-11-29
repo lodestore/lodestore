@@ -1,6 +1,10 @@
 use lodestore_format::image::{ImageExtent, ImageSource};
 use lodestore_nbd::source::{MAX_PIECES, MAX_STATUS_STEPS};
-use lodestore_nbd::wire::{STATE_DIRTY, STATE_ZERO};
+use lodestore_nbd::wire::{
+    BITMAP_CONTEXT_PREFIX, CONTEXT_ALLOCATION, FLAG_FIXED_NEWSTYLE, FLAG_NO_ZEROES, IHAVEOPT,
+    NBDMAGIC, OPT_SET_META_CONTEXT, OPT_STRUCTURED_REPLY, REP_ACK, REP_META_CONTEXT, STATE_DIRTY,
+    STATE_ZERO, option_reply,
+};
 use lodestore_nbd::{Client, Descriptor, Export, Limits, MemExport, NbdSource, serve};
 use tokio::io::duplex;
 
@@ -332,4 +336,89 @@ async fn nbd_source_caps_status_steps() {
     })
     .await;
     assert_eq!(export.requests, MAX_STATUS_STEPS);
+}
+
+async fn with_dirty_source<E: Export, T>(
+    export: &mut E,
+    f: impl AsyncFnOnce(&mut NbdSource<tokio::io::DuplexStream>) -> T,
+) -> T {
+    let limits = Limits::default();
+    let (c, s) = duplex(64 << 10);
+    let server = serve(s, export, &limits);
+    let client = async {
+        let client = Client::handshake_dirty_only(c, "", "b0", limits)
+            .await
+            .unwrap();
+        let mut source = NbdSource::dirty_only(client);
+        let out = f(&mut source).await;
+        source.into_client().disconnect().await.unwrap();
+        out
+    };
+    let (served, out) = tokio::join!(server, client);
+    served.unwrap();
+    out
+}
+
+#[tokio::test]
+async fn dirty_only_reads_only_dirty() {
+    let data = pattern(20 * M);
+    let dirty = vec![4 * M..8 * M, 12 * M..16 * M];
+    let mut export = MemExport::new(data.clone())
+        .with_bitmap("b0", dirty)
+        .pve_strict(true);
+    with_dirty_source(&mut export, async |s| {
+        assert!(s.has_dirty());
+        assert_eq!(
+            s.extents(0, 20 * M).await.unwrap(),
+            vec![
+                e(4 * M, false, false),
+                e(4 * M, false, true),
+                e(4 * M, false, false),
+                e(4 * M, false, true),
+                e(4 * M, false, false),
+            ]
+        );
+        let got = s.read(4 * M, (4 * M) as usize).await.unwrap();
+        assert_eq!(got, data[(4 * M) as usize..(8 * M) as usize]);
+        let got = s.read(12 * M, (4 * M) as usize).await.unwrap();
+        assert_eq!(got, data[(12 * M) as usize..(16 * M) as usize]);
+    })
+    .await;
+    assert_eq!(export.reads_outside_dirty(), 0);
+    assert_eq!(export.bytes_read(), 8 * M);
+}
+
+#[tokio::test]
+async fn dirty_only_refuses_base_allocation_context() {
+    let mut bytes = NBDMAGIC.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&IHAVEOPT.to_be_bytes());
+    bytes.extend_from_slice(&(FLAG_FIXED_NEWSTYLE | FLAG_NO_ZEROES).to_be_bytes());
+    bytes.extend(option_reply(OPT_STRUCTURED_REPLY, REP_ACK, &[]));
+    for (id, name) in [
+        (1u32, CONTEXT_ALLOCATION.to_owned()),
+        (2, format!("{BITMAP_CONTEXT_PREFIX}b0")),
+    ] {
+        let mut p = id.to_be_bytes().to_vec();
+        p.extend_from_slice(name.as_bytes());
+        bytes.extend(option_reply(OPT_SET_META_CONTEXT, REP_META_CONTEXT, &p));
+    }
+    bytes.extend(option_reply(OPT_SET_META_CONTEXT, REP_ACK, &[]));
+    let (c, mut s) = duplex(64 << 10);
+    tokio::io::AsyncWriteExt::write_all(&mut s, &bytes)
+        .await
+        .unwrap();
+    let got = Client::handshake_dirty_only(c, "", "b0", Limits::default()).await;
+    assert!(matches!(got, Err(lodestore_nbd::Error::Protocol(_))));
+}
+
+#[tokio::test]
+async fn strict_export_refuses_full_handshake() {
+    let mut export = MemExport::new(pattern(20 * M))
+        .with_bitmap("b0", vec![4 * M..8 * M])
+        .pve_strict(true);
+    with_source(&mut export, &["b0"], Limits::default(), async |s| {
+        assert!(s.extents(0, 20 * M).await.is_err());
+    })
+    .await;
+    assert!(export.reads_outside_dirty() > 0);
 }

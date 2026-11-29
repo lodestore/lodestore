@@ -10,6 +10,7 @@ pub const MAX_STATUS_STEPS: usize = 1024;
 
 pub struct NbdSource<S> {
     client: Client<S>,
+    dirty_only: bool,
 }
 
 fn fail(what: &str) -> FormatError {
@@ -72,7 +73,18 @@ fn push(pieces: &mut Vec<ImageExtent>, len: u64, zero: bool, dirty: bool) -> For
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> NbdSource<S> {
     pub fn new(client: Client<S>) -> Self {
-        Self { client }
+        Self {
+            client,
+            dirty_only: false,
+        }
+    }
+
+    /// For a client from `Client::handshake_dirty_only`: extents come from the dirty context alone and nothing is reported as zero.
+    pub fn dirty_only(client: Client<S>) -> Self {
+        Self {
+            dirty_only: true,
+            ..Self::new(client)
+        }
     }
 
     pub fn into_client(self) -> Client<S> {
@@ -129,7 +141,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImageSource for NbdSource<S> {
                 )
                 .await
                 .map_err(io)?;
-            let mut step = ask.min(covered(&status.allocation));
+            if self.dirty_only && status.dirty.is_none() {
+                return Err(fail("the NBD server sent no dirty status"));
+            }
+            let mut step = ask;
+            if !self.dirty_only {
+                step = step.min(covered(&status.allocation));
+            }
             if let Some(dirty) = &status.dirty {
                 step = step.min(covered(dirty));
             }
@@ -137,18 +155,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImageSource for NbdSource<S> {
             if step == 0 {
                 return Err(fail("the NBD server made no progress"));
             }
-            let mut allocation = Cursor::new(&status.allocation);
+            let mut allocation = (!self.dirty_only).then(|| Cursor::new(&status.allocation));
             let mut dirty = status.dirty.as_deref().map(Cursor::new);
             let mut left = step;
             while left > 0 {
-                let mut n = left.min(allocation.left);
+                let mut n = left;
+                if let Some(a) = &allocation {
+                    n = n.min(a.left);
+                }
                 if let Some(d) = &dirty {
                     n = n.min(d.left);
                 }
-                let zero = allocation.flags() & STATE_ZERO != 0;
+                let zero = allocation
+                    .as_ref()
+                    .is_some_and(|a| a.flags() & STATE_ZERO != 0);
                 let is_dirty = dirty.as_ref().is_some_and(|d| d.flags() & STATE_DIRTY != 0);
                 push(&mut pieces, n, zero, is_dirty)?;
-                allocation.advance(n);
+                if let Some(a) = &mut allocation {
+                    a.advance(n);
+                }
                 if let Some(d) = &mut dirty {
                     d.advance(n);
                 }

@@ -29,6 +29,9 @@ pub trait Export {
     fn read(&mut self, offset: u64, len: u32) -> std::result::Result<Vec<u8>, u32>;
     fn allocation(&mut self, offset: u64, len: u32) -> Vec<Descriptor>;
     fn dirty(&mut self, name: &str, offset: u64, len: u32) -> Vec<Descriptor>;
+    fn refuses_allocation(&mut self, _offset: u64, _len: u32) -> bool {
+        false
+    }
 }
 
 pub struct MemExport {
@@ -41,6 +44,7 @@ pub struct MemExport {
     reads: u64,
     bytes_read: u64,
     reads_outside_dirty: u64,
+    pve_strict: bool,
 }
 
 impl MemExport {
@@ -55,6 +59,7 @@ impl MemExport {
             reads: 0,
             bytes_read: 0,
             reads_outside_dirty: 0,
+            pve_strict: false,
         }
     }
 
@@ -85,6 +90,12 @@ impl MemExport {
 
     pub fn fail_reads_after(mut self, k: u64) -> Self {
         self.fail_after = Some(k);
+        self
+    }
+
+    /// Models a reused PVE snapshot-access export: EINVAL for reads and `base:allocation` outside the dirty parts of the first bitmap.
+    pub fn pve_strict(mut self, on: bool) -> Self {
+        self.pve_strict = on;
         self
     }
 
@@ -147,6 +158,9 @@ impl Export for MemExport {
         let end = offset.checked_add(u64::from(len)).ok_or(EINVAL)?;
         if !self.inside_first_bitmap(offset, end) {
             self.reads_outside_dirty += 1;
+            if self.pve_strict {
+                return Err(EINVAL);
+            }
             if self.dirty_only.load(Ordering::SeqCst) {
                 return Err(EIO);
             }
@@ -161,6 +175,12 @@ impl Export for MemExport {
             .to_vec();
         self.bytes_read += u64::from(len);
         Ok(data)
+    }
+
+    fn refuses_allocation(&mut self, offset: u64, len: u32) -> bool {
+        let outside = self.pve_strict && !self.inside_first_bitmap(offset, offset + u64::from(len));
+        self.reads_outside_dirty += u64::from(outside);
+        outside
     }
 
     fn allocation(&mut self, offset: u64, len: u32) -> Vec<Descriptor> {
@@ -474,6 +494,13 @@ fn status_reply<E: Export>(
         return error_chunk(cookie, errno);
     }
     if session.contexts.is_empty() {
+        return error_chunk(cookie, EINVAL);
+    }
+    let wants_allocation = session
+        .contexts
+        .iter()
+        .any(|(_, c)| matches!(c, Context::Allocation));
+    if wants_allocation && export.refuses_allocation(offset, length) {
         return error_chunk(cookie, EINVAL);
     }
     let mut out = Vec::new();
