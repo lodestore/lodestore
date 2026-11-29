@@ -3,6 +3,7 @@
 //! provider and the storage plugin.
 
 pub mod install;
+pub mod qmp;
 pub mod socket;
 
 pub const STORAGE_ID: &str = "lodestore";
