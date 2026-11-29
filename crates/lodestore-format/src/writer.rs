@@ -61,8 +61,10 @@ const MAX_CONTENT_IDS: usize = (MAX_TREE_ULEN - (2 << 20)) / 34;
 
 mod ct;
 mod image;
+mod vm;
 pub use ct::{CtBackup, PendingContainer};
 pub use image::{ImageOptions, ImageOutcome};
+pub use vm::{PendingVm, VmBackup, VmDiskOutcome, VmDiskParent};
 
 pub type IssueFn<'a> = Box<dyn Fn(&IssueEvent<'_>) + 'a>;
 pub type TreeSinkFn<'a> = Box<dyn FnMut(&BlobId, &[u8]) + 'a>;
