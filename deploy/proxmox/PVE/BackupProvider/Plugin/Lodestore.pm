@@ -14,7 +14,7 @@ use JSON::PP;
 
 use base qw(PVE::BackupProvider::Plugin::Base);
 
-use constant PROTOCOL => 1;
+use constant PROTOCOL => 2;
 use constant DEFAULT_SOCKET => '/run/lodestore/agent.sock';
 use constant AGENT_CONFIG => '/etc/lodestore/agent.yaml';
 
@@ -105,10 +105,9 @@ sub text {
 
 sub info_message {
     my ($info) = @_;
-    my %out = (
-        directory => "$info->{directory}",
-        sources => [map { "$_" } @{ $info->{sources} // [] }],
-    );
+    my %out;
+    $out{directory} = "$info->{directory}" if defined($info->{directory});
+    $out{sources} = [map { "$_" } @{ $info->{sources} }] if ref($info->{sources}) eq 'ARRAY';
     for my $key (qw(backup-user-id bandwidth-limit guest-rtime)) {
         $out{$key} = $info->{$key} + 0 if defined($info->{$key});
     }
@@ -152,14 +151,15 @@ sub job_cleanup {
 
 sub backup_init {
     my ($self, $vmid, $vmtype, $start_time) = @_;
-    die "virtual machines are backed up by Lodestore from a later release\n" if $vmtype ne 'lxc';
-    return { 'archive-name' => "ct/$vmid/$start_time" };
+    die "'$vmtype' guests cannot be backed up by Lodestore\n" if $vmtype ne 'lxc' && $vmtype ne 'qemu';
+    my $kind = $vmtype eq 'qemu' ? 'vm' : 'ct';
+    return { 'archive-name' => "$kind/$vmid/$start_time" };
 }
 
 sub backup_get_mechanism {
     my ($self, $vmid, $vmtype) = @_;
-    die "virtual machines are backed up by Lodestore from a later release\n" if $vmtype ne 'lxc';
-    return 'directory';
+    die "'$vmtype' guests cannot be backed up by Lodestore\n" if $vmtype ne 'lxc' && $vmtype ne 'qemu';
+    return $vmtype eq 'qemu' ? 'nbd' : 'directory';
 }
 
 # One connection serves a whole backup of one container: prepare opens it as
@@ -190,12 +190,57 @@ sub backup_container {
     return;
 }
 
+# The same connection serves a whole backup of one virtual machine: the query
+# opens it, backup_vm uses it, and backup_cleanup finishes it. The keys of
+# $volumes are the names PVE uses (drive-scsi0, drive-tpmstate0-backup) and go
+# to the agent and back as they are.
+sub backup_vm_query_incremental {
+    my ($self, $vmid, $volumes) = @_;
+    my $sock = agent_connect();
+    my $answer = eval {
+        request($sock, 'pve_vm_open',
+            token => required_token(),
+            vmid => $vmid + 0,
+            storeid => "$self->{storeid}",
+            devices => { map { $_ => { size => $volumes->{$_}->{size} + 0 } } keys %$volumes });
+    };
+    if (my $error = $@) {
+        close($sock);
+        die $error;
+    }
+    $self->{sock} = $sock;
+    return $answer->{modes} // {};
+}
+
+sub backup_vm {
+    my ($self, $vmid, $guest_config, $volumes, $info) = @_;
+    my $sock = $self->{sock} // die "the backup was not prepared\n";
+    my $firewall = ref($info) eq 'HASH' ? $info->{'firewall-config'} : undef;
+    request($sock, 'pve_vm_data',
+        token => required_token(),
+        config => text($guest_config),
+        firewall => (defined($firewall) ? text($firewall) : undef),
+        volumes => {
+            map {
+                my $volume = $volumes->{$_};
+                $_ => {
+                    size => $volume->{size} + 0,
+                    bitmap_mode => "$volume->{'bitmap-mode'}",
+                    bitmap_name => (defined($volume->{'bitmap-name'}) ? "$volume->{'bitmap-name'}" : undef),
+                    nbd_path => "$volume->{'nbd-path'}",
+                }
+            } keys %$volumes
+        });
+    return;
+}
+
 sub backup_cleanup {
     my ($self, $vmid, $vmtype, $success, $info) = @_;
     my $sock = delete $self->{sock};
     return { stats => { 'archive-size' => 0 } } if !defined($sock);
+    my $op = $vmtype eq 'qemu' ? 'pve_vm_finish' : 'pve_ct_finish';
     my $answer = eval {
-        request($sock, 'pve_ct_finish',
+        request($sock, $op,
             token => required_token(),
             success => ($success ? JSON::PP::true : JSON::PP::false),
             error => (ref($info) eq 'HASH' && defined($info->{error}) ? "$info->{error}" : undef));

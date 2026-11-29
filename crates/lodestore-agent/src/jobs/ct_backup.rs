@@ -482,6 +482,22 @@ impl Run<'_> {
                         }
                     }
                 }
+                Wake::Event(Some(BackupEvent::VmOpen { reply, .. })) => {
+                    let f = refuse(
+                        "vzdump_failed",
+                        "a virtual machine call came to a container",
+                    );
+                    let _ = reply.send(Err(f.error_message.clone()));
+                    refused.get_or_insert(*f);
+                }
+                Wake::Event(Some(BackupEvent::VmData { reply, .. })) => {
+                    let f = refuse(
+                        "vzdump_failed",
+                        "a virtual machine call came to a container",
+                    );
+                    let _ = reply.send(Err(f.error_message.clone()));
+                    refused.get_or_insert(*f);
+                }
                 Wake::Event(Some(BackupEvent::Aborted)) => pending = None,
                 Wake::Event(None) => events_open = false,
                 Wake::Exited(status) => break status,

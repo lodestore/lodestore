@@ -82,3 +82,6 @@ pub fn short_socket_dir() -> tempfile::TempDir {
         .tempdir_in("/tmp")
         .unwrap()
 }
+
+#[allow(dead_code)]
+pub mod fake_qmp;
