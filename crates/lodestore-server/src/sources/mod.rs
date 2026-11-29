@@ -612,6 +612,9 @@ pub async fn record(
     now_ms: i64,
 ) -> anyhow::Result<()> {
     let discovery = Discovery::from_proto(facts);
+    if let Some(proxmox) = &discovery.proxmox {
+        pin_scope(state, host_id, &proxmox.name).await?;
+    }
     let age = i64::try_from(facts.age_ms).unwrap_or(i64::MAX);
     let collected_at = now_ms.saturating_sub(age).max(0);
     if last.as_ref() == Some(&discovery) {
@@ -651,6 +654,37 @@ pub async fn record(
     }
     tx.commit().await.context("committing the sources")?;
     *last = Some(discovery);
+    Ok(())
+}
+
+/// The cluster (or the lone node) a host belongs to is fixed by its first Proxmox
+/// facts. A later report of another one does not move it; deleting the host and
+/// enrolling it again does.
+async fn pin_scope(state: &AppState, host_id: &str, scope: &str) -> anyhow::Result<()> {
+    let pinned =
+        sqlx::query("UPDATE agents SET pve_scope = $1 WHERE id = $2 AND pve_scope IS NULL")
+            .bind(scope)
+            .bind(host_id)
+            .execute(&state.db.pool)
+            .await
+            .context("pinning the cluster of the host")?
+            .rows_affected();
+    if pinned == 1 {
+        return Ok(());
+    }
+    let row = sqlx::query("SELECT pve_scope FROM agents WHERE id = $1")
+        .bind(host_id)
+        .fetch_optional(&state.db.pool)
+        .await
+        .context("reading the pinned cluster")?;
+    let held: Option<String> = row.map(|r| r.try_get("pve_scope")).transpose()?.flatten();
+    if held.as_deref().is_some_and(|held| held != scope) {
+        tracing::warn!(
+            host_id,
+            reported = scope,
+            "the host reports another cluster than the one it is pinned to"
+        );
+    }
     Ok(())
 }
 

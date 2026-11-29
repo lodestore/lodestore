@@ -36,6 +36,7 @@ use crate::state::AppState;
 pub mod actions;
 pub mod anomaly;
 pub mod retention;
+pub mod vm;
 
 use self::actions::{SuspicionDto, suspicion_from_row};
 
@@ -993,11 +994,14 @@ async fn remove_vanished(
         )));
     }
     for id in gone {
+        let mut tx = state.db.pool.begin().await?;
         sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
             .bind(id)
             .bind(repository_id)
-            .execute(&state.db.pool)
+            .execute(&mut *tx)
             .await?;
+        vm::delete_vm_rows(&mut tx, id).await?;
+        tx.commit().await?;
         crate::find::cache::remove(&crate::find::cache::dir(&state.config.data_dir), id);
     }
     Ok(None)
