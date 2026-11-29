@@ -2533,6 +2533,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "lodestore-format",
+ "lodestore-nbd",
  "lodestore-proto",
  "lodestore-testkit",
  "proptest",

@@ -49,6 +49,7 @@ struct State {
     set_up: bool,
     next_filter: u32,
     saved: Vec<(String, String)>,
+    failing: Vec<String>,
 }
 
 impl State {
@@ -150,6 +151,7 @@ impl FakeQmp {
             set_up: false,
             next_filter: 0,
             saved: Vec::new(),
+            failing: Vec::new(),
         }));
         let task = tokio::spawn({
             let state = Arc::clone(&state);
@@ -255,6 +257,11 @@ impl FakeQmp {
         self.state().cbw_on_setup = true;
     }
 
+    /// Answers `command` with an error from now on.
+    pub fn fail_command(&self, command: &str) {
+        self.state().failing.push(command.to_owned());
+    }
+
     /// The names of the nodes that sit directly under the throttle of `device`.
     pub fn node_under_throttle(&self, device: &str) -> Option<String> {
         let mut state = self.state();
@@ -319,6 +326,9 @@ fn reply(state: &Mutex<State>, name: &str, arguments: &Value) -> Vec<String> {
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     state.log.push((name.to_string(), arguments.clone()));
     let hostile = state.hostile;
+    if state.failing.iter().any(|c| c == name) {
+        return vec![error("the command was made to fail")];
+    }
     if hostile == Hostile::Silent && name != "qmp_capabilities" {
         return Vec::new();
     }

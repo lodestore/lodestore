@@ -56,9 +56,36 @@ impl RestoreSettings {
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct PveSettings {
+    #[serde(deserialize_with = "storage_id")]
+    pub fleecing_storage: Option<String>,
+}
+
+pub fn valid_storage_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    id.len() <= 64
+        && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn storage_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let id = Option::<String>::deserialize(d)?;
+    match id {
+        Some(id) if !valid_storage_id(&id) => Err(serde::de::Error::custom(
+            "pve.fleecing_storage is not a storage id",
+        )),
+        id => Ok(id),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AgentSettings {
     pub hooks: HookSettings,
     pub restore: RestoreSettings,
+    pub pve: PveSettings,
     pub socket: Option<PathBuf>,
 }
 
@@ -120,6 +147,19 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let settings = AgentSettings::load(&paths);
         (tmp, paths, settings)
+    }
+
+    #[test]
+    fn pve_fleecing_storage_is_a_storage_id() {
+        let (_tmp, _paths, settings) = load("pve:\n  fleecing_storage: local-lvm\n");
+        assert_eq!(settings.pve.fleecing_storage.as_deref(), Some("local-lvm"));
+        for bad in ["Local", "1lvm", "a b", "a/b", "", "-x"] {
+            let (_tmp, _paths, settings) = load(&format!("pve:\n  fleecing_storage: '{bad}'\n"));
+            assert_eq!(settings, AgentSettings::default(), "{bad:?}");
+        }
+        let long = format!("a{}", "b".repeat(64));
+        let (_tmp, _paths, settings) = load(&format!("pve:\n  fleecing_storage: {long}\n"));
+        assert_eq!(settings.pve.fleecing_storage, None);
     }
 
     #[test]

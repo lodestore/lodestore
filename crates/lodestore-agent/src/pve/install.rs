@@ -206,6 +206,12 @@ fn read_marker(pve: &Path, node: &str) -> io::Result<Option<String>> {
     }
 }
 
+/// The provider protocol the marker of `node` names.
+pub fn marker_protocol(pve: &Path, node: &str) -> Option<u32> {
+    let line = read_marker(pve, node).ok().flatten()?;
+    parse_marker(&line).map(|m| m.protocol)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginHealth {
     /// The files of this agent, recorded in the marker.
