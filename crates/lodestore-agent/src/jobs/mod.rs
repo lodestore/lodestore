@@ -36,6 +36,7 @@ pub mod runner;
 mod store;
 pub(crate) mod stream;
 pub mod throttle;
+pub mod vm_backup;
 
 use store::{ACCEPTED, FINISHED, JobRecord, JobStore, RUNNING};
 

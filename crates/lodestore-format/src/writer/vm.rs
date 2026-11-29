@@ -16,8 +16,9 @@ use crate::crypto::BlobId;
 use crate::error::{Error, Result};
 use crate::image::{FullReason, ImageSource, ReadMode, SEGMENT_CHUNKS, check_shape, segment_nodes};
 use crate::pb;
+use crate::snapshot::{seal_snapshot, snapshot_object_key};
 use crate::source::{self, Meta, SourceKey, SourceType};
-use crate::store::BlobStore;
+use crate::store::{BlobStore, put_named};
 use crate::vm::{
     CONFIG_DIR, CONFIG_FILE, ChunkTableRead, CleanSet, DISKS_DIR, DISKS_FILE, FIREWALL_FILE,
     MAX_VM_CONFIG_BYTES, MAX_VM_DISKS, TableDigest, VM_PATHS, VmDiskInfo, VmMeta, encode_disks,
@@ -73,6 +74,7 @@ pub struct PendingVm {
     time: pb::Timestamp,
     stats: pb::SnapshotStats,
     disks: Vec<VmDiskInfo>,
+    sealed: Option<(BlobId, Vec<u8>)>,
 }
 
 impl PendingVm {
@@ -85,9 +87,32 @@ impl PendingVm {
         &self.disks
     }
 
-    pub async fn commit<S: BlobStore>(self, writer: &mut Writer<S>) -> Result<BackupOutcome> {
+    /// Encrypts the snapshot now and returns the id [`PendingVm::commit`] will
+    /// give it, so that a caller can name it in what it must write first.
+    /// Nothing is stored; sealing twice returns the same id.
+    pub fn seal<S: BlobStore>(&mut self, writer: &mut Writer<S>) -> Result<BlobId> {
+        if let Some((id, _)) = &self.sealed {
+            return Ok(*id);
+        }
+        let (id, bytes) = seal_snapshot(
+            &self.snapshot,
+            &writer.keys.hpke_public,
+            &writer.keys.repo_id,
+            &mut writer.entropy,
+        )?;
+        self.sealed = Some((id, bytes));
+        Ok(id)
+    }
+
+    pub async fn commit<S: BlobStore>(mut self, writer: &mut Writer<S>) -> Result<BackupOutcome> {
         Deadline::check(self.deadline)?;
-        let snapshot_id = writer.put_snapshot(&self.snapshot).await?;
+        let snapshot_id = match self.sealed.take() {
+            Some((id, bytes)) => {
+                put_named(&writer.store, &snapshot_object_key(&id), bytes).await?;
+                id
+            }
+            None => writer.put_snapshot(&self.snapshot).await?,
+        };
         Ok(BackupOutcome {
             snapshot_id,
             root_tree: self.root_tree,
@@ -346,6 +371,7 @@ impl<S: BlobStore> Writer<S> {
             time: started,
             stats,
             disks: infos,
+            sealed: None,
         })
     }
 }

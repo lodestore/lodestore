@@ -31,12 +31,12 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::ct_backup;
 use super::distrusted;
 use super::own_shards;
 use super::priority;
 use super::throttle::Throttled;
 use super::{JobCtx, ProgressCell, failed};
+use super::{ct_backup, vm_backup};
 use crate::Paths;
 use crate::config::AgentSettings;
 use crate::hooks::{HookError, HookPhase, HookRun, HookSpec, run_hook};
@@ -514,6 +514,7 @@ async fn execute(ctx: &JobCtx, spec: &JobSpec) -> JobFinished {
             ctx.phase(JobPhaseKind::Backup, "");
             match spec.source.as_ref().map(|s| s.r#type.as_str()) {
                 Some("proxmox-ct") => ct_backup::run(ctx, spec, deadline).await,
+                Some("proxmox-vm") => vm_backup::run(ctx, spec, deadline).await,
                 _ => backup(ctx, spec, deadline).await,
             }
         }

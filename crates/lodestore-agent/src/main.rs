@@ -73,6 +73,10 @@ enum PveCommand {
         /// Allow restoring a container over an existing one on this node.
         #[arg(long)]
         allow_guest_in_place: bool,
+        /// The storage fleecing of virtual machine backups uses on this node;
+        /// it must have the content type images.
+        #[arg(long, value_name = "STORAGE")]
+        fleecing_storage: Option<String>,
         /// How long to wait for the other nodes of the cluster.
         #[arg(long, default_value_t = 600)]
         wait_seconds: u64,
@@ -84,6 +88,7 @@ fn pve(command: PveCommand) -> ExitCode {
     let PveCommand::Install {
         config_dir,
         allow_guest_in_place,
+        fleecing_storage,
         wait_seconds,
     } = command;
     if !rustix::process::geteuid().is_root() {
@@ -100,6 +105,7 @@ fn pve(command: PveCommand) -> ExitCode {
     };
     let options = InstallOptions {
         allow_guest_in_place,
+        fleecing_storage,
         wait: Duration::from_secs(wait_seconds),
     };
     match install(&roots, &options, &System, &mut std::io::stdout()) {

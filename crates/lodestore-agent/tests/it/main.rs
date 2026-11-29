@@ -19,3 +19,4 @@ mod update_apply;
 mod update_guard;
 mod update_systemd;
 mod update_trust;
+mod vm_backup;

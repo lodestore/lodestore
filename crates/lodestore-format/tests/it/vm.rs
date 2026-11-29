@@ -237,6 +237,33 @@ async fn vm_backup_one_disk_roundtrip() {
     );
 }
 
+#[tokio::test]
+async fn vm_seal_names_the_committed_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    let store = init_repo(&repo_dir).await;
+    let mut w = writer(&store).await;
+    let disk = full_disk(&mut w, "scsi0", &random_bytes(MIB, 5)).await;
+    let mut pending = w
+        .backup_vm(
+            backup(CONFIG, None),
+            vec![disk],
+            BackupOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    let id = pending.seal(&mut w).unwrap();
+    assert_eq!(pending.seal(&mut w).unwrap(), id);
+    let r = reader(&store).await;
+    assert!(r.list_snapshots().await.unwrap().entries.is_empty());
+    assert_eq!(pending.commit(&mut w).await.unwrap().snapshot_id, id);
+    let entries = r.list_snapshots().await.unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, id);
+}
+
 async fn commit_all(w: &mut W<'_>, vm: VmBackup, disks: Vec<VmDiskOutcome>) -> BlobId {
     w.backup_vm(vm, disks, BackupOptions::default(), &|_| {})
         .await

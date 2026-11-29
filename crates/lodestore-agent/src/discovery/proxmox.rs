@@ -810,6 +810,49 @@ pub(crate) fn ct_target_facts(
     }))
 }
 
+/// A virtual machine on this node: the main section of its configuration and
+/// its identity, the SMBIOS uuid, hyphenated in lower case.
+pub(crate) struct VmIdentity {
+    pub uuid: Option<String>,
+    pub text: String,
+}
+
+/// `Ok(None)` when `vmid` has no configuration on `node`.
+pub(crate) fn lookup_vm(
+    roots: &ScanRoots,
+    node: &str,
+    vmid: u32,
+) -> Result<Option<VmIdentity>, ScanFailed> {
+    let path = roots
+        .pve
+        .join("nodes")
+        .join(node)
+        .join("qemu-server")
+        .join(format!("{vmid}.conf"));
+    match read_conf(&path) {
+        Ok(text) => Ok(Some(VmIdentity {
+            uuid: smbios_uuid(&parse_guest_conf(&text)).map(|u| u.hyphenated().to_string()),
+            text,
+        })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(failed("the VM config")(e)),
+    }
+}
+
+/// Whether the QEMU process of `vmid` is there: `{run_root}/{vmid}.pid` names
+/// a live process.
+pub(crate) fn vm_running(run_root: &Path, vmid: u32) -> bool {
+    let Ok(bytes) = read_bounded(&run_root.join(format!("{vmid}.pid")), 32) else {
+        return false;
+    };
+    String::from_utf8_lossy(&bytes)
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+}
+
 /// The saved id of a container and the `meta uid` it was given with; the uid
 /// is empty for a container without one and for an entry of the old format.
 pub(crate) struct CtIdentity {

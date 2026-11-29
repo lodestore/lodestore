@@ -166,6 +166,7 @@ impl Lab {
             perl_root: perl,
             sys_root: sys.clone(),
             socket: socket_path.clone(),
+            run_root: PathBuf::from("/run/qemu-server"),
         });
         let shutdown = CancellationToken::new();
         tokio::spawn(socket::serve_with(
