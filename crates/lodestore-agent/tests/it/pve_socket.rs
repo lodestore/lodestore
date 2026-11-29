@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use lodestore_agent::jobs::JobHub;
 use lodestore_agent::pve::socket::{
-    BackupEvent, MAX_PVE_LINE, MAX_PVE_SESSIONS, PveSessions, RestoreEvent, Token,
+    BackupEvent, MAX_PVE_LINE, MAX_PVE_SESSIONS, PveSessions, RestoreEvent, Token, VmDevice,
+    VmVolume,
 };
 use lodestore_agent::pve::{PROVIDER_PROTOCOL, TOKEN_ENV};
 use lodestore_agent::socket::{self, MAX_HANDLERS};
+use lodestore_format::vm_binding::VmBitmapMode;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -754,4 +756,131 @@ async fn pve_socket_restore_no_firewall() {
     assert!(pct.output.status.success());
     assert!(pct.out_config.exists());
     assert!(!pct.out_fw.exists());
+}
+
+fn nbd_path(root: &Path, vmid: u32, pid: u32) -> String {
+    format!(
+        "{}/{vmid}.backup-access.{pid}//{vmid}-nbd.backup-access",
+        root.display()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let run = start_with(PveSessions::new(own_uid()).with_run_root(root.path())).await;
+    let nbd = nbd_path(root.path(), 900, 1234);
+    let scenario = scenario(
+        &run,
+        &run.tmp.path().join("snap"),
+        json!({
+            "config": "balloon: 0\nscsi0: local:900/vm-900-disk-0.raw,size=1G\n",
+            "qemu": {
+                "devices": {
+                    "drive-scsi0": {"size": 1u64 << 30},
+                    "drive-tpmstate0-backup": {"size": 4u64 << 20},
+                },
+                "volumes": {
+                    "drive-scsi0": {"size": 1u64 << 30, "nbd-path": nbd},
+                    "drive-tpmstate0-backup": {"size": 4u64 << 20, "nbd-path": nbd},
+                },
+                "firewall": "[OPTIONS]\nenable: 0\n",
+                "log_lines": ["INFO: issuing guest-agent 'fs-freeze' command"],
+            },
+        }),
+    );
+    let (token, mut session) = run.pve.register_backup(900);
+    let child = fake_vzdump(&run, &scenario, 900, Some(&token));
+    let pid = child.id().unwrap();
+    run.pve.set_spawned_pid(&token, pid);
+
+    let consumer = async {
+        let Some(BackupEvent::VmOpen {
+            storeid,
+            devices,
+            peer_pid,
+            reply,
+        }) = session.events.recv().await
+        else {
+            panic!("the first event is not VmOpen");
+        };
+        assert_eq!(storeid, "lodestore");
+        assert_eq!(peer_pid, pid);
+        assert_eq!(
+            devices,
+            [
+                VmDevice {
+                    pve: "drive-scsi0".into(),
+                    device: "scsi0".into(),
+                    size: 1 << 30
+                },
+                VmDevice {
+                    pve: "drive-tpmstate0-backup".into(),
+                    device: "tpmstate0".into(),
+                    size: 4 << 20
+                },
+            ]
+        );
+        reply
+            .send(Ok([("scsi0".to_string(), "use".to_string())].into()))
+            .unwrap();
+
+        let Some(BackupEvent::VmData {
+            config,
+            firewall,
+            volumes,
+            reply,
+        }) = session.events.recv().await
+        else {
+            panic!("the second event is not VmData");
+        };
+        assert_eq!(
+            config,
+            b"balloon: 0\nscsi0: local:900/vm-900-disk-0.raw,size=1G\n"
+        );
+        assert_eq!(firewall.as_deref(), Some(&b"[OPTIONS]\nenable: 0\n"[..]));
+        let path = root
+            .path()
+            .join("900.backup-access.1234/900-nbd.backup-access");
+        assert_eq!(
+            volumes,
+            [
+                VmVolume {
+                    pve: "drive-scsi0".into(),
+                    device: "scsi0".into(),
+                    size: 1 << 30,
+                    bitmap_mode: VmBitmapMode::Reuse,
+                    bitmap_name: Some("snapshot-access:lodestore".into()),
+                    nbd_path: path.clone(),
+                },
+                VmVolume {
+                    pve: "drive-tpmstate0-backup".into(),
+                    device: "tpmstate0".into(),
+                    size: 4 << 20,
+                    bitmap_mode: VmBitmapMode::None,
+                    bitmap_name: None,
+                    nbd_path: path,
+                },
+            ]
+        );
+        reply.send(Ok(())).unwrap();
+
+        let Some(BackupEvent::Finish {
+            success,
+            error,
+            reply,
+        }) = session.events.recv().await
+        else {
+            panic!("the third event is not Finish");
+        };
+        assert!(success, "{error:?}");
+        reply.send(Ok(0)).unwrap();
+    };
+    let (_, output) = tokio::join!(consumer, child.wait_with_output());
+    let output = output.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("modes: drive-scsi0=use\n"), "{stdout}");
+    assert!(stdout.contains("archive-size: 0"), "{stdout}");
 }

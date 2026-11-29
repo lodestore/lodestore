@@ -5,7 +5,7 @@
 //! the agent started and, for the processes the agent spawned, a peer that
 //! descends from that process.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -13,12 +13,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use lodestore_format::image::MAX_IMAGE_SIZE;
+use lodestore_format::vm::{self, MAX_VM_DISKS};
+use lodestore_format::vm_binding::VmBitmapMode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{MIN_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL};
+use super::{MIN_PROVIDER_PROTOCOL, MIN_VM_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL};
 use crate::socket::FIRST_LINE_TIMEOUT;
 
 pub const MAX_PVE_LINE: usize = 256 << 10;
@@ -30,11 +33,16 @@ const MAX_PATH: usize = 4096;
 const REPLY_WAIT: Duration = Duration::from_secs(10);
 const PROVIDER_UPDATE_HINT: &str = "run lodestore-agent pve install on this node";
 
-const OPS: [&str; 7] = [
+pub const DEFAULT_RUN_ROOT: &str = "/run/qemu-server";
+
+const OPS: [&str; 10] = [
     "pve_job_check",
     "pve_ct_open",
     "pve_ct_data",
     "pve_ct_finish",
+    "pve_vm_open",
+    "pve_vm_data",
+    "pve_vm_finish",
     "pve_restore_config",
     "pve_restore_open",
     "pve_restore_close",
@@ -78,7 +86,28 @@ pub struct Info {
     pub cluster_id: Option<String>,
 }
 
-/// An event of one container backup, in the order vzdump produces them. The
+/// A disk of a virtual machine as `backup_vm_query_incremental` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmDevice {
+    /// The name Proxmox VE uses, such as `drive-scsi0`.
+    pub pve: String,
+    /// The canonical name, such as `scsi0`.
+    pub device: String,
+    pub size: u64,
+}
+
+/// A disk of a virtual machine as `backup_vm` receives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmVolume {
+    pub pve: String,
+    pub device: String,
+    pub size: u64,
+    pub bitmap_mode: VmBitmapMode,
+    pub bitmap_name: Option<String>,
+    pub nbd_path: PathBuf,
+}
+
+/// An event of one guest backup, in the order vzdump produces them. The
 /// agent answers the provider when the receiver sends on `reply`.
 #[derive(Debug)]
 pub enum BackupEvent {
@@ -96,6 +125,21 @@ pub enum BackupEvent {
         success: bool,
         error: Option<String>,
         reply: oneshot::Sender<Result<u64, String>>,
+    },
+    /// `backup_vm_query_incremental`. The reply maps canonical device names to
+    /// `use` or `new`; a device left out gets no bitmap.
+    VmOpen {
+        storeid: String,
+        devices: Vec<VmDevice>,
+        peer_pid: u32,
+        reply: oneshot::Sender<Result<BTreeMap<String, String>, String>>,
+    },
+    /// `backup_vm`. The reply comes after the job has read every disk.
+    VmData {
+        config: Vec<u8>,
+        firewall: Option<Vec<u8>>,
+        volumes: Vec<VmVolume>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     /// The provider's connection ended before `Finish`.
     Aborted,
@@ -159,6 +203,7 @@ struct State {
 pub struct PveSessions {
     required_uid: u32,
     first_line: Duration,
+    run_root: PathBuf,
     live: AtomicUsize,
     state: Mutex<State>,
 }
@@ -200,6 +245,7 @@ impl PveSessions {
         PveSessions {
             required_uid,
             first_line: FIRST_LINE_TIMEOUT,
+            run_root: PathBuf::from(DEFAULT_RUN_ROOT),
             live: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
         }
@@ -208,6 +254,13 @@ impl PveSessions {
     #[must_use]
     pub fn with_first_line_timeout(mut self, wait: Duration) -> PveSessions {
         self.first_line = wait;
+        self
+    }
+
+    /// The directory under which qemu-server puts the backup access of a VM.
+    #[must_use]
+    pub fn with_run_root(mut self, root: impl Into<PathBuf>) -> PveSessions {
+        self.run_root = root.into();
         self
     }
 
@@ -419,9 +472,46 @@ fn send(mut stream: &UnixStream, value: &Value) {
     let _ = stream.write_all(line.as_bytes());
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guest {
+    Ct,
+    Vm,
+}
+
+impl Guest {
+    fn open_op(self) -> &'static str {
+        match self {
+            Guest::Ct => "pve_ct_open",
+            Guest::Vm => "pve_vm_open",
+        }
+    }
+
+    fn data_op(self) -> &'static str {
+        match self {
+            Guest::Ct => "pve_ct_data",
+            Guest::Vm => "pve_vm_data",
+        }
+    }
+}
+
+enum LinkKind {
+    Ct,
+    Vm { devices: BTreeSet<String> },
+}
+
+impl LinkKind {
+    fn guest(&self) -> Guest {
+        match self {
+            LinkKind::Ct => Guest::Ct,
+            LinkKind::Vm { .. } => Guest::Vm,
+        }
+    }
+}
+
 struct Link {
     id: u64,
     tx: mpsc::Sender<BackupEvent>,
+    kind: LinkKind,
     data_seen: bool,
     finished: bool,
 }
@@ -520,7 +610,7 @@ impl Conn<'_> {
         }
         let request: Request = serde_json::from_value(value)
             .map_err(|e| reject("bad_request", format!("the request is not valid: {e}")))?;
-        self.handle(request)
+        self.handle(request, version)
     }
 
     fn authorize(&self, token: &str) -> Result<(u64, Entry), Rejection> {
@@ -538,7 +628,19 @@ impl Conn<'_> {
         Ok((id, entry))
     }
 
-    fn handle(&mut self, request: Request) -> Result<Flow, Rejection> {
+    fn handle(&mut self, request: Request, version: u64) -> Result<Flow, Rejection> {
+        if matches!(
+            request,
+            Request::PveVmOpen { .. } | Request::PveVmData { .. } | Request::PveVmFinish { .. }
+        ) && version < u64::from(MIN_VM_PROVIDER_PROTOCOL)
+        {
+            return Err(reject(
+                "protocol_mismatch",
+                format!(
+                    "the provider speaks protocol {version}, virtual machines need {MIN_VM_PROVIDER_PROTOCOL}: {PROVIDER_UPDATE_HINT}"
+                ),
+            ));
+        }
         match request {
             Request::PveJobCheck { token } => {
                 self.authorize(&token)?;
@@ -555,7 +657,24 @@ impl Conn<'_> {
                 token,
                 success,
                 error,
-            } => self.finish(&token, success, error),
+            } => self.finish(&token, Guest::Ct, success, error),
+            Request::PveVmOpen {
+                token,
+                vmid,
+                storeid,
+                devices,
+            } => self.vm_open(&token, vmid, &storeid, devices),
+            Request::PveVmData {
+                token,
+                config,
+                firewall,
+                volumes,
+            } => self.vm_data(&token, config, firewall, volumes),
+            Request::PveVmFinish {
+                token,
+                success,
+                error,
+            } => self.finish(&token, Guest::Vm, success, error),
             Request::PveRestoreConfig { token, restore_id } => {
                 let (_, entry) = self.authorize(&token)?;
                 let (config, _, _) = restore_parts(&entry, &restore_id)?;
@@ -584,7 +703,9 @@ impl Conn<'_> {
         }
     }
 
-    fn open(&mut self, token: &str, vmid: u32, info: Info) -> Result<Flow, Rejection> {
+    /// The backup session of `token` for guest `vmid`, for a connection that is
+    /// not open yet.
+    fn claim(&self, token: &str, vmid: u32) -> Result<(u64, mpsc::Sender<BackupEvent>), Rejection> {
         if self.backup.is_some() {
             return Err(reject("bad_request", "this connection is already open"));
         }
@@ -598,6 +719,11 @@ impl Conn<'_> {
         if owned != vmid {
             return Err(reject("wrong_guest", "the token is for another guest"));
         }
+        Ok((id, tx))
+    }
+
+    fn open(&mut self, token: &str, vmid: u32, info: Info) -> Result<Flow, Rejection> {
+        let (id, tx) = self.claim(token, vmid)?;
         check_info(&info)?;
         let peer_pid = self
             .peer
@@ -617,9 +743,100 @@ impl Conn<'_> {
         self.backup = Some(Link {
             id,
             tx,
+            kind: LinkKind::Ct,
             data_seen: false,
             finished: false,
         });
+        send(&self.stream, &json!({"ok": true}));
+        Ok(Flow::Continue)
+    }
+
+    fn vm_open(
+        &mut self,
+        token: &str,
+        vmid: u32,
+        storeid: &str,
+        devices: BTreeMap<String, DeviceIn>,
+    ) -> Result<Flow, Rejection> {
+        let (id, tx) = self.claim(token, vmid)?;
+        let devices = check_vm_devices(devices)?;
+        let peer_pid = self
+            .peer
+            .pid
+            .ok_or_else(|| reject("wrong_process", "the caller's process is unknown"))?;
+        if !self.sessions.mark_opened(id) {
+            return Err(reject("bad_token", "the job token was already used"));
+        }
+        let pve_names: BTreeMap<String, String> = devices
+            .iter()
+            .map(|d| (d.device.clone(), d.pve.clone()))
+            .collect();
+        let (reply, answer) = oneshot::channel();
+        tx.blocking_send(BackupEvent::VmOpen {
+            storeid: storeid.to_string(),
+            devices,
+            peer_pid,
+            reply,
+        })
+        .map_err(|_| reject("aborted", "the backup is no longer running"))?;
+        let modes = wait(answer)?.map_err(|m| reject("refused", m))?;
+        let mut answered = serde_json::Map::new();
+        for (device, mode) in modes {
+            let Some(pve) = pve_names.get(&device) else {
+                return Err(reject(
+                    "bad_request",
+                    "the job answered for an unknown disk",
+                ));
+            };
+            if mode != "use" && mode != "new" {
+                return Err(reject(
+                    "bad_request",
+                    "the job answered with an unknown mode",
+                ));
+            }
+            answered.insert(pve.clone(), Value::String(mode));
+        }
+        self.backup = Some(Link {
+            id,
+            tx,
+            kind: LinkKind::Vm {
+                devices: pve_names.into_keys().collect(),
+            },
+            data_seen: false,
+            finished: false,
+        });
+        send(&self.stream, &json!({"ok": true, "modes": answered}));
+        Ok(Flow::Continue)
+    }
+
+    fn vm_data(
+        &mut self,
+        token: &str,
+        config: String,
+        firewall: Option<String>,
+        volumes: BTreeMap<String, VolumeIn>,
+    ) -> Result<Flow, Rejection> {
+        let tx = self.link_for(token, Guest::Vm, true)?;
+        let Some(Link {
+            kind: LinkKind::Vm { devices, .. },
+            ..
+        }) = &self.backup
+        else {
+            return Err(reject("bad_request", "pve_vm_open must come first"));
+        };
+        let volumes = check_vm_volumes(volumes, devices)?;
+        let (reply, answer) = oneshot::channel();
+        tx.blocking_send(BackupEvent::VmData {
+            config: config.into_bytes(),
+            firewall: firewall.map(String::into_bytes),
+            volumes,
+            reply,
+        })
+        .map_err(|_| reject("aborted", "the backup is no longer running"))?;
+        wait(answer)?.map_err(|m| reject("refused", m))?;
+        if let Some(link) = &mut self.backup {
+            link.data_seen = true;
+        }
         send(&self.stream, &json!({"ok": true}));
         Ok(Flow::Continue)
     }
@@ -630,7 +847,7 @@ impl Conn<'_> {
         config: String,
         excludes: Vec<String>,
     ) -> Result<Flow, Rejection> {
-        let tx = self.link_for(token, true)?;
+        let tx = self.link_for(token, Guest::Ct, true)?;
         let (reply, answer) = oneshot::channel();
         tx.blocking_send(BackupEvent::Data {
             config: config.into_bytes(),
@@ -649,10 +866,11 @@ impl Conn<'_> {
     fn finish(
         &mut self,
         token: &str,
+        guest: Guest,
         success: bool,
         error: Option<String>,
     ) -> Result<Flow, Rejection> {
-        let tx = self.link_for(token, false)?;
+        let tx = self.link_for(token, guest, false)?;
         if let Some(link) = &mut self.backup {
             link.finished = true;
         }
@@ -670,16 +888,36 @@ impl Conn<'_> {
 
     /// The channel of the open backup, after checking that this message
     /// belongs to it and arrives in order.
-    fn link_for(&self, token: &str, data: bool) -> Result<mpsc::Sender<BackupEvent>, Rejection> {
+    fn link_for(
+        &self,
+        token: &str,
+        guest: Guest,
+        data: bool,
+    ) -> Result<mpsc::Sender<BackupEvent>, Rejection> {
         let Some(link) = &self.backup else {
-            return Err(reject("bad_request", "pve_ct_open must come first"));
+            return Err(reject(
+                "bad_request",
+                format!("{} must come first", guest.open_op()),
+            ));
         };
+        if link.kind.guest() != guest {
+            return Err(reject(
+                "bad_request",
+                format!(
+                    "this connection was opened by {}",
+                    link.kind.guest().open_op()
+                ),
+            ));
+        }
         let (id, _) = self.authorize(token)?;
         if id != link.id {
             return Err(reject("bad_token", "the token is not for this connection"));
         }
         if data && link.data_seen {
-            return Err(reject("bad_request", "pve_ct_data was already sent"));
+            return Err(reject(
+                "bad_request",
+                format!("{} was already sent", guest.data_op()),
+            ));
         }
         Ok(link.tx.clone())
     }
@@ -731,6 +969,91 @@ fn check_info(info: &Info) -> Result<(), Rejection> {
 }
 
 #[derive(Deserialize)]
+struct DeviceIn {
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct VolumeIn {
+    size: u64,
+    bitmap_mode: String,
+    #[serde(default)]
+    bitmap_name: Option<String>,
+    nbd_path: String,
+}
+
+fn canonical_device(pve: &str) -> Result<String, Rejection> {
+    vm::device_from_pve(pve)
+        .ok_or_else(|| reject("bad_volume", "a device is not a disk of a virtual machine"))
+}
+
+fn check_size(size: u64) -> Result<(), Rejection> {
+    if size == 0 || size > MAX_IMAGE_SIZE {
+        return Err(reject(
+            "bad_volume",
+            "a disk has a size that cannot be backed up",
+        ));
+    }
+    Ok(())
+}
+
+fn check_vm_devices(devices: BTreeMap<String, DeviceIn>) -> Result<Vec<VmDevice>, Rejection> {
+    if devices.len() > MAX_VM_DISKS {
+        return Err(reject("bad_volume", "the machine has too many disks"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(devices.len());
+    for (pve, device) in devices {
+        let canonical = canonical_device(&pve)?;
+        check_size(device.size)?;
+        if !seen.insert(canonical.clone()) {
+            return Err(reject("bad_volume", "a disk is listed twice"));
+        }
+        out.push(VmDevice {
+            pve,
+            device: canonical,
+            size: device.size,
+        });
+    }
+    Ok(out)
+}
+
+fn check_vm_volumes(
+    volumes: BTreeMap<String, VolumeIn>,
+    expected: &BTreeSet<String>,
+) -> Result<Vec<VmVolume>, Rejection> {
+    if volumes.len() > MAX_VM_DISKS {
+        return Err(reject("bad_volume", "the machine has too many disks"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(volumes.len());
+    for (pve, volume) in volumes {
+        let device = canonical_device(&pve)?;
+        check_size(volume.size)?;
+        let bitmap_mode = VmBitmapMode::parse(&volume.bitmap_mode)
+            .ok_or_else(|| reject("bad_volume", "a disk has an unknown bitmap mode"))?;
+        if !seen.insert(device.clone()) {
+            return Err(reject("bad_volume", "a disk is listed twice"));
+        }
+        out.push(VmVolume {
+            pve,
+            device,
+            size: volume.size,
+            bitmap_mode,
+            bitmap_name: volume.bitmap_name,
+            nbd_path: PathBuf::from(volume.nbd_path),
+        });
+    }
+    if &seen != expected {
+        return Err(reject(
+            "bad_volume",
+            "the disks differ from those of pve_vm_open",
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::enum_variant_names)]
 enum Request {
@@ -749,6 +1072,25 @@ enum Request {
         excludes: Vec<String>,
     },
     PveCtFinish {
+        token: String,
+        success: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    PveVmOpen {
+        token: String,
+        vmid: u32,
+        storeid: String,
+        devices: BTreeMap<String, DeviceIn>,
+    },
+    PveVmData {
+        token: String,
+        config: String,
+        #[serde(default)]
+        firewall: Option<String>,
+        volumes: BTreeMap<String, VolumeIn>,
+    },
+    PveVmFinish {
         token: String,
         success: bool,
         #[serde(default)]
