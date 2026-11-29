@@ -385,6 +385,19 @@ pub fn vm_layout(data: &[u8]) {
     }
 }
 
+/// A hostile consumer record is refused, or it is exactly the bytes that
+/// encoding what it parses to gives.
+pub fn vm_record(data: &[u8]) {
+    if let Ok(record) = vm::ConsumerRecord::parse(data) {
+        assert_eq!(record.encode(), data, "a parsed record must be canonical");
+        assert_eq!(
+            vm::ConsumerRecord::parse(&record.encode()).ok(),
+            Some(record),
+            "an encoded record must parse to what was encoded"
+        );
+    }
+}
+
 /// A hostile `pct.conf`, filtered for `pct restore`: the first byte says
 /// whether a target configuration follows the snapshot's after a NUL (bit 0)
 /// and whether the node has the bridge `vmbr0` (bit 1). The result holds
@@ -844,6 +857,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("image_layout", image_layout),
     ("ct_layout", ct_layout),
     ("vm_layout", vm_layout),
+    ("vm_record", vm_record),
     ("guest_config", guest_config),
     ("image_state", image_state),
     ("nbd_client", nbd_client),

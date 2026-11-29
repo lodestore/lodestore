@@ -580,6 +580,16 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
         out.push(("guest_config", seed));
     }
 
+    let vm = vectors(fixtures, "vm-vectors.json")?;
+    for field in ["claimed", "encoded"] {
+        for bytes in hex_fields(&vm, field)? {
+            out.push(("vm_layout", bytes));
+        }
+    }
+    for record in hex_fields(&vm, "bytes")? {
+        out.push(("vm_record", record));
+    }
+
     let binding = vectors(fixtures, "image-binding-vectors.json")?;
     for claimed in hex_fields(&binding, "claimed")? {
         out.push(("image_layout", claimed));

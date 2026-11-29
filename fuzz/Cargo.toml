@@ -131,6 +131,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "vm_record"
+path = "fuzz_targets/vm_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "guest_config"
 path = "fuzz_targets/guest_config.rs"
 test = false

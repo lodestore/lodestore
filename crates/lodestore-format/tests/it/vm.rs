@@ -1,5 +1,7 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use data_encoding::HEXLOWER;
 use lodestore_format::Error;
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId};
 use lodestore_format::image::{
@@ -13,14 +15,16 @@ use lodestore_format::source::{self, Meta, SourceKey};
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::tree::encode_tree;
 use lodestore_format::vm::{
-    self, ChunkTableRead, DiskVerification, FsFreeze, SliceTable, VerificationResult, VmDiskInfo,
-    VmMeta, VmMode, VmSnapshot, decode_disks, encode_disks, load_vm_disk, table_digest,
+    self, ChunkTableRead, ConsumerRecord, DiskVerification, FsFreeze, PendingVerification,
+    RecordDisk, SliceTable, VerificationResult, VmDiskInfo, VmMeta, VmMode, VmSnapshot,
+    decode_disks, encode_disks, load_vm_disk, table_digest,
 };
 use lodestore_format::writer::{BackupOptions, VmBackup, VmDiskOutcome, VmDiskParent, Writer};
 use proptest::prelude::*;
 use prost::Message;
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
+use serde_json::{Value, json};
 
 use crate::ct::{init_repo, reader, writer};
 
@@ -1113,4 +1117,450 @@ fn vm_meta_roundtrip_and_rejects() {
         ));
     }
     assert!(VmMeta::from_meta(&Meta::new()).is_err());
+}
+
+fn sample_key() -> SourceKey {
+    SourceKey::proxmox_vm("cluster-a", "5f0c1d2e-0000-4000-8000-000000000001").unwrap()
+}
+
+fn sample_record() -> ConsumerRecord {
+    let disk = |name: &str, size: u64, table: u8| RecordDisk {
+        name: name.to_owned(),
+        size,
+        table: [table; 32],
+    };
+    ConsumerRecord {
+        key: sample_key(),
+        repository: [0xab; 16],
+        policy: "nightly \"prod\"".to_owned(),
+        storage: "lodestore".to_owned(),
+        snapshot: [0xcd; 32],
+        disks: vec![
+            disk("scsi0", 3 * C + 1, 0xef),
+            disk("efidisk0", 4 * MIB, 0xa1),
+        ],
+        pending: Some(PendingVerification {
+            snapshot: [0xb2; 32],
+            disks: vec![disk("scsi0", 3 * C + 1, 0xc3)],
+        }),
+        restart: Some(FullReason::ParentUnreliable),
+    }
+}
+
+fn record_text(r: &ConsumerRecord) -> String {
+    String::from_utf8(r.encode()).unwrap()
+}
+
+fn disk_strategy() -> impl Strategy<Value = Vec<RecordDisk>> {
+    prop::sample::subsequence(DISK_NAMES.to_vec(), 0..=DISK_NAMES.len())
+        .prop_shuffle()
+        .prop_flat_map(|names| {
+            let n = names.len();
+            (
+                Just(names),
+                prop::collection::vec((0..=MAX_IMAGE_SIZE, any::<[u8; 32]>()), n),
+            )
+        })
+        .prop_map(|(names, rest)| {
+            names
+                .into_iter()
+                .zip(rest)
+                .map(|(name, (size, table))| RecordDisk {
+                    name: name.to_owned(),
+                    size,
+                    table,
+                })
+                .collect()
+        })
+}
+
+fn record_strategy() -> impl Strategy<Value = ConsumerRecord> {
+    (
+        ("[a-z][a-z0-9-]{0,20}", any::<[u8; 16]>(), any::<[u8; 16]>()),
+        ("\\PC{1,40}", "[a-z][a-z0-9._-]{0,63}", any::<[u8; 32]>()),
+        disk_strategy(),
+        prop::option::of((any::<[u8; 32]>(), disk_strategy())),
+        prop::option::of(0..FullReason::ALL.len()),
+    )
+        .prop_map(
+            |(
+                (cluster, uuid, repository),
+                (policy, storage, snapshot),
+                disks,
+                pending,
+                restart,
+            )| {
+                let uuid = HEXLOWER.encode(&uuid);
+                let uuid = format!(
+                    "{}-{}-{}-{}-{}",
+                    &uuid[..8],
+                    &uuid[8..12],
+                    &uuid[12..16],
+                    &uuid[16..20],
+                    &uuid[20..]
+                );
+                ConsumerRecord {
+                    key: SourceKey::proxmox_vm(&cluster, &uuid).unwrap(),
+                    repository,
+                    policy,
+                    storage,
+                    snapshot,
+                    disks,
+                    pending: pending
+                        .map(|(snapshot, disks)| PendingVerification { snapshot, disks }),
+                    restart: restart.map(|i| FullReason::ALL[i]),
+                }
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn vm_record_roundtrip_props(record in record_strategy()) {
+        let bytes = record.encode();
+        prop_assert!(bytes.len() <= vm::MAX_RECORD_BYTES);
+        let parsed = ConsumerRecord::parse(&bytes).unwrap();
+        prop_assert_eq!(&parsed, &record);
+        prop_assert_eq!(parsed.encode(), bytes);
+    }
+
+    #[test]
+    fn vm_record_parse_any(
+        bytes in prop::collection::vec(any::<u8>(), 0..300),
+        record in record_strategy(),
+        at in any::<prop::sample::Index>(),
+        byte in any::<u8>(),
+    ) {
+        let mut near = record.encode();
+        let i = at.index(near.len());
+        near[i] = byte;
+        for input in [bytes, near] {
+            if let Ok(parsed) = ConsumerRecord::parse(&input) {
+                prop_assert_eq!(parsed.encode(), input);
+            }
+        }
+    }
+}
+
+#[test]
+fn vm_record_rejects() {
+    let record = sample_record();
+    let text = record_text(&record);
+    assert_eq!(ConsumerRecord::parse(text.as_bytes()).unwrap(), record);
+    assert!(text.starts_with(
+        "{\"v\":1,\"key\":\"proxmox-vm/cluster-a/5f0c1d2e-0000-4000-8000-000000000001\",\"repository\":\"abab"
+    ));
+    assert!(text.ends_with("\"restart\":\"parent_unreliable\"}"));
+    let without = ConsumerRecord {
+        pending: None,
+        restart: None,
+        ..record.clone()
+    };
+    let plain = record_text(&without);
+    assert!(!plain.contains("pending") && !plain.contains("restart"));
+    assert_eq!(ConsumerRecord::parse(plain.as_bytes()).unwrap(), without);
+
+    let disk = |name: &str| RecordDisk {
+        name: name.to_owned(),
+        ..record.disks[0].clone()
+    };
+    let with = |f: &dyn Fn(&mut ConsumerRecord)| {
+        let mut r = record.clone();
+        f(&mut r);
+        record_text(&r)
+    };
+    let many = |count: usize| {
+        let one = disks_text(&disk("scsi0"));
+        text.replacen(
+            &disks_text_all(&record.disks),
+            &format!("[{}]", vec![one; count].join(",")),
+            1,
+        )
+    };
+    let cases: Vec<(&str, String)> = vec![
+        ("version 2", text.replace("\"v\":1", "\"v\":2")),
+        ("version 1.0", text.replace("\"v\":1", "\"v\":1.0")),
+        ("version 0", text.replace("\"v\":1", "\"v\":0")),
+        ("no version", text.replace("\"v\":1,", "")),
+        ("65 disks", many(65)),
+        ("64 disks of one name", many(64)),
+        (
+            "a name twice",
+            with(&|r| r.disks = vec![disk("scsi0"), disk("scsi0")]),
+        ),
+        (
+            "device name of PVE",
+            with(&|r| r.disks = vec![disk("drive-scsi0")]),
+        ),
+        (
+            "upper-case hex",
+            text.replacen(&"ab".repeat(16), &"AB".repeat(16), 1),
+        ),
+        (
+            "short hex",
+            text.replacen(&"cd".repeat(32), &"cd".repeat(31), 1),
+        ),
+        (
+            "long hex",
+            text.replacen(&"cd".repeat(32), &"cd".repeat(33), 1),
+        ),
+        ("unknown restart", text.replace("parent_unreliable", "nope")),
+        (
+            "restart in upper case",
+            text.replace("parent_unreliable", "Parent_unreliable"),
+        ),
+        ("empty policy", with(&|r| r.policy.clear())),
+        ("policy 257 bytes", with(&|r| r.policy = "p".repeat(257))),
+        (
+            "policy with a newline",
+            with(&|r| r.policy = "a\nb".to_owned()),
+        ),
+        (
+            "storage in upper case",
+            with(&|r| r.storage = "Local".to_owned()),
+        ),
+        (
+            "storage starts with a digit",
+            with(&|r| r.storage = "9a".to_owned()),
+        ),
+        ("empty storage", with(&|r| r.storage.clear())),
+        ("storage of 65 bytes", with(&|r| r.storage = "a".repeat(65))),
+        (
+            "size above the largest image",
+            with(&|r| r.disks[0].size = MAX_IMAGE_SIZE + 1),
+        ),
+        (
+            "key of a container",
+            with(&|r| r.key = SourceKey::proxmox_ct("cluster-a", GUEST).unwrap()),
+        ),
+        (
+            "unknown field at the end",
+            format!("{},\"extra\":1}}", &text[..text.len() - 1]),
+        ),
+        (
+            "unknown field inside",
+            text.replacen("\"v\":1", "\"v\":1,\"extra\":1", 1),
+        ),
+        (
+            "unknown field in a disk",
+            text.replacen("\"size\"", "\"extra\":1,\"size\"", 1),
+        ),
+        ("white space", text.replacen(",\"key\"", ", \"key\"", 1)),
+        ("a newline at the end", format!("{text}\n")),
+        (
+            "fields out of order",
+            text.replacen("\"storage\":\"lodestore\",", "", 1).replacen(
+                "\"policy\"",
+                "\"storage\":\"lodestore\",\"policy\"",
+                1,
+            ),
+        ),
+        (
+            "escaped letter",
+            text.replacen("nightly", "nigh\\u0074ly", 1),
+        ),
+        ("not an object", "[]".to_owned()),
+        ("null", "null".to_owned()),
+        ("empty", String::new()),
+        ("truncated", text[..text.len() - 1].to_owned()),
+        (
+            "padded past the limit",
+            format!("{text}{}", " ".repeat(vm::MAX_RECORD_BYTES)),
+        ),
+    ];
+    for (what, case) in cases {
+        let err = ConsumerRecord::parse(case.as_bytes()).unwrap_err();
+        assert!(matches!(err, Error::Corrupt { .. }), "{what}: {err:?}");
+    }
+}
+
+fn disks_text(disk: &RecordDisk) -> String {
+    disks_text_all(std::slice::from_ref(disk))
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned()
+}
+
+fn disks_text_all(disks: &[RecordDisk]) -> String {
+    let text = record_text(&ConsumerRecord {
+        pending: None,
+        restart: None,
+        disks: disks.to_vec(),
+        ..sample_record()
+    });
+    let start = text.find("\"disks\":").unwrap() + "\"disks\":".len();
+    text[start..text.len() - 1].to_owned()
+}
+
+fn vectors_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1/vm-vectors.json")
+}
+
+fn disk_json(d: &VmDiskInfo) -> Value {
+    json!({
+        "name": d.name,
+        "size": d.size,
+        "read_mode": d.read_mode.as_str(),
+        "full_reason": d.full_reason.map(FullReason::as_str),
+        "bytes_read": d.bytes_read,
+        "bytes_new": d.bytes_new,
+        "verification": d.verification.as_ref().map(|v| json!({
+            "result": v.result.as_str(),
+            "snapshot": HEXLOWER.encode(&v.snapshot),
+            "checked": v.checked,
+            "total": v.total,
+        })),
+    })
+}
+
+fn record_disks_json(disks: &[RecordDisk]) -> Value {
+    disks
+        .iter()
+        .map(|d| json!({ "name": d.name, "size": d.size, "table": HEXLOWER.encode(&d.table) }))
+        .collect()
+}
+
+fn vm_vectors() -> Value {
+    let mut meta = Meta::from([
+        ("name".to_owned(), "web".to_owned()),
+        ("vmid".to_owned(), "104".to_owned()),
+    ]);
+    meta.extend(vm_meta().to_meta().unwrap());
+    let claimed = source::encode(&sample_key(), &meta).unwrap().unwrap();
+    let disks = [
+        VmDiskInfo {
+            name: "scsi0".to_owned(),
+            size: 3 * C + 1,
+            read_mode: ReadMode::Incremental,
+            full_reason: None,
+            bytes_read: 9 * MIB,
+            bytes_new: 5 * MIB,
+            verification: Some(DiskVerification {
+                result: VerificationResult::Matched,
+                snapshot: [0xb2; 32],
+                checked: 3,
+                total: 4,
+            }),
+        },
+        VmDiskInfo {
+            name: "efidisk0".to_owned(),
+            size: 4 * MIB,
+            read_mode: ReadMode::Full,
+            full_reason: Some(FullReason::NoParent),
+            bytes_read: 4 * MIB,
+            bytes_new: 4 * MIB,
+            verification: None,
+        },
+    ];
+    let record = sample_record();
+    let pending = record.pending.as_ref().unwrap();
+    json!({
+        "meta": {
+            "claimed": HEXLOWER.encode(&claimed.encode_to_vec()),
+            "key": sample_key().as_str(),
+            "values": meta,
+        },
+        "disks": {
+            "encoded": HEXLOWER.encode(&encode_disks(&disks).unwrap()),
+            "fields": disks.iter().map(disk_json).collect::<Vec<_>>(),
+        },
+        "record": {
+            "bytes": HEXLOWER.encode(&record.encode()),
+            "text": record_text(&record),
+            "fields": {
+                "v": vm::RECORD_VERSION,
+                "key": record.key.as_str(),
+                "repository": HEXLOWER.encode(&record.repository),
+                "policy": record.policy,
+                "storage": record.storage,
+                "snapshot": HEXLOWER.encode(&record.snapshot),
+                "disks": record_disks_json(&record.disks),
+                "pending": {
+                    "snapshot": HEXLOWER.encode(&pending.snapshot),
+                    "disks": record_disks_json(&pending.disks),
+                },
+                "restart": record.restart.map(FullReason::as_str),
+            },
+        },
+    })
+}
+
+#[test]
+fn vm_vectors_match() {
+    let committed: Value =
+        serde_json::from_str(&fs::read_to_string(vectors_path()).unwrap()).unwrap();
+    assert_eq!(vm_vectors(), committed);
+    let bytes = |path: &[&str]| {
+        let mut at = &committed;
+        for step in path {
+            at = &at[*step];
+        }
+        HEXLOWER.decode(at.as_str().unwrap().as_bytes()).unwrap()
+    };
+    assert_eq!(
+        ConsumerRecord::parse(&bytes(&["record", "bytes"])).unwrap(),
+        sample_record()
+    );
+    let disks = decode_disks(&bytes(&["disks", "encoded"])).unwrap();
+    assert_eq!(disks.len(), 2);
+    let claimed = pb::Source::decode(bytes(&["meta", "claimed"]).as_slice()).unwrap();
+    let (key, meta) = source::decode(Some(&claimed)).unwrap();
+    assert_eq!(key, sample_key());
+    assert_eq!(VmMeta::from_meta(&meta).unwrap(), vm_meta());
+}
+
+#[test]
+#[ignore = "generates frozen fixtures; run once via LODE_GENERATE_FIXTURES=1 cargo nextest run -p lodestore-format --run-ignored only vm_vectors_generate_v1"]
+fn vm_vectors_generate_v1() {
+    if std::env::var_os("LODE_GENERATE_FIXTURES").is_none() {
+        eprintln!("skipped: set LODE_GENERATE_FIXTURES=1 to generate fixtures");
+        return;
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(vectors_path())
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; the v1 vectors are frozen",
+                vectors_path().display()
+            )
+        });
+    let text = serde_json::to_string_pretty(&vm_vectors()).unwrap();
+    std::io::Write::write_all(&mut out, format!("{text}\n").as_bytes()).unwrap();
+}
+
+/// The digests of `vm-binding-vectors.json` again, with the blake3 crate
+/// called directly and the context read from the file, not from `TableDigest`.
+#[test]
+fn vm_table_digest_independent() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1/vm-binding-vectors.json");
+    let file: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let digest = &file["table_digest"];
+    let context = digest["context"].as_str().unwrap();
+    assert_eq!(context, "lodestore 2026-11-27 vm chunk table v1");
+    let cases = digest["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let mut hasher = blake3::Hasher::new_derive_key(context);
+        hasher.update(&case["size"].as_u64().unwrap().to_le_bytes());
+        for entry in case["table"].as_array().unwrap() {
+            match entry.as_str().unwrap() {
+                "zero" => hasher.update(&[0]),
+                id => {
+                    hasher.update(&[1]);
+                    hasher.update(&HEXLOWER.decode(id.as_bytes()).unwrap())
+                }
+            };
+        }
+        assert_eq!(
+            HEXLOWER.encode(hasher.finalize().as_bytes()),
+            case["digest"].as_str().unwrap(),
+            "{}",
+            case["case"]
+        );
+    }
 }

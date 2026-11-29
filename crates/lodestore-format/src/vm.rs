@@ -6,9 +6,12 @@
 //! a change needs a new ADR. Everything read from a snapshot is untrusted.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::Write;
 
+use data_encoding::HEXLOWER;
 use prost::Message;
+use serde_json::{Map, Value};
 
 use crate::crypto::{BlobId, RepoId};
 use crate::error::{Error, Result};
@@ -861,4 +864,213 @@ pub async fn load_vm_disk<S: BlobStore>(
         name: name.as_bytes().to_vec(),
         layout,
     })
+}
+
+fn bad_record(reason: impl Into<String>) -> Error {
+    Error::corrupt("consumer record", reason)
+}
+
+const MAX_POLICY_LEN: usize = 256;
+const MAX_STORAGE_LEN: usize = 64;
+const RECORD_FIELDS: [&str; 9] = [
+    "v",
+    "key",
+    "repository",
+    "policy",
+    "storage",
+    "snapshot",
+    "disks",
+    "pending",
+    "restart",
+];
+
+fn valid_policy(policy: &str) -> bool {
+    (1..=MAX_POLICY_LEN).contains(&policy.len()) && !policy.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// `[a-z][a-z0-9._-]{0,63}`, the ids of Proxmox VE storages.
+fn valid_storage(storage: &str) -> bool {
+    let bytes = storage.as_bytes();
+    (1..=MAX_STORAGE_LEN).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn json_str(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
+}
+
+fn disks_json(disks: &[RecordDisk]) -> String {
+    let items: Vec<String> = disks
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"name\":{},\"size\":{},\"table\":\"{}\"}}",
+                json_str(&d.name),
+                d.size,
+                HEXLOWER.encode(&d.table)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+impl ConsumerRecord {
+    /// The canonical JSON of ADR 0009 § Consumer record: the fields in the
+    /// order of the ADR, no white space, hex in lower case, `pending` and
+    /// `restart` left out when absent. [`ConsumerRecord::parse`] accepts
+    /// nothing else.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = format!(
+            "{{\"v\":{RECORD_VERSION},\"key\":{},\"repository\":\"{}\",\"policy\":{},\
+             \"storage\":{},\"snapshot\":\"{}\",\"disks\":{}",
+            json_str(self.key.as_str()),
+            HEXLOWER.encode(&self.repository),
+            json_str(&self.policy),
+            json_str(&self.storage),
+            HEXLOWER.encode(&self.snapshot),
+            disks_json(&self.disks),
+        );
+        if let Some(pending) = &self.pending {
+            let _ = write!(
+                out,
+                ",\"pending\":{{\"snapshot\":\"{}\",\"disks\":{}}}",
+                HEXLOWER.encode(&pending.snapshot),
+                disks_json(&pending.disks)
+            );
+        }
+        if let Some(restart) = self.restart {
+            let _ = write!(out, ",\"restart\":\"{}\"", restart.as_str());
+        }
+        out.push('}');
+        out.into_bytes()
+    }
+
+    /// Fails on anything but the bytes [`ConsumerRecord::encode`] writes for
+    /// a record within the limits: the caller reads the VM in full.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(bad_record(format!(
+                "the record is larger than {MAX_RECORD_BYTES} bytes"
+            )));
+        }
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|_| bad_record("the record does not parse"))?;
+        let map = value
+            .as_object()
+            .ok_or_else(|| bad_record("the record is not an object"))?;
+        only(map, &RECORD_FIELDS)?;
+        if field(map, "v")?.as_u64() != Some(u64::from(RECORD_VERSION)) {
+            return Err(bad_record("the record version is not one this build reads"));
+        }
+        let key = SourceKey::parse(text(map, "key")?)
+            .ok()
+            .filter(|k| k.kind() == SourceType::ProxmoxVm)
+            .ok_or_else(|| bad_record("the key is not a virtual machine instance"))?;
+        let policy = text(map, "policy")?;
+        let storage = text(map, "storage")?;
+        if !valid_policy(policy) || !valid_storage(storage) {
+            return Err(bad_record("the policy or the storage is malformed"));
+        }
+        let pending = match map.get("pending") {
+            None => None,
+            Some(value) => {
+                let pending = value
+                    .as_object()
+                    .ok_or_else(|| bad_record("pending is not an object"))?;
+                only(pending, &["snapshot", "disks"])?;
+                Some(PendingVerification {
+                    snapshot: hex_field(pending, "snapshot")?,
+                    disks: parse_disks(field(pending, "disks")?)?,
+                })
+            }
+        };
+        let restart = match map.get("restart") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .and_then(FullReason::parse)
+                    .ok_or_else(|| bad_record("restart is not a known code"))?,
+            ),
+        };
+        let record = ConsumerRecord {
+            key,
+            repository: hex_field(map, "repository")?,
+            policy: policy.to_owned(),
+            storage: storage.to_owned(),
+            snapshot: hex_field(map, "snapshot")?,
+            disks: parse_disks(field(map, "disks")?)?,
+            pending,
+            restart,
+        };
+        if record.encode() != bytes {
+            return Err(bad_record("the record is not in canonical form"));
+        }
+        Ok(record)
+    }
+}
+
+fn only(map: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
+    match map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(name) => Err(bad_record(format!("unknown field {name:?}"))),
+        None => Ok(()),
+    }
+}
+
+fn field<'a>(map: &'a Map<String, Value>, name: &str) -> Result<&'a Value> {
+    map.get(name)
+        .ok_or_else(|| bad_record(format!("{name} is missing")))
+}
+
+fn text<'a>(map: &'a Map<String, Value>, name: &str) -> Result<&'a str> {
+    field(map, name)?
+        .as_str()
+        .ok_or_else(|| bad_record(format!("{name} is not a string")))
+}
+
+/// Exactly `2 * N` lower-case hex digits.
+fn hex_field<const N: usize>(map: &Map<String, Value>, name: &str) -> Result<[u8; N]> {
+    HEXLOWER
+        .decode(text(map, name)?.as_bytes())
+        .ok()
+        .and_then(|bytes| <[u8; N]>::try_from(bytes).ok())
+        .ok_or_else(|| bad_record(format!("{name} is not {} lower-case hex digits", 2 * N)))
+}
+
+fn parse_disks(value: &Value) -> Result<Vec<RecordDisk>> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| bad_record("disks is not a list"))?;
+    if items.len() > MAX_VM_DISKS {
+        return Err(bad_record(format!("more than {MAX_VM_DISKS} disks")));
+    }
+    let disks = items
+        .iter()
+        .map(|item| {
+            let map = item
+                .as_object()
+                .ok_or_else(|| bad_record("a disk is not an object"))?;
+            only(map, &["name", "size", "table"])?;
+            let name = text(map, "name")?;
+            if !canonical_disk(name) {
+                return Err(bad_record("a disk name is not a canonical device name"));
+            }
+            let size = field(map, "size")?
+                .as_u64()
+                .filter(|&size| size <= MAX_IMAGE_SIZE)
+                .ok_or_else(|| bad_record("a disk size is malformed or too large"))?;
+            Ok(RecordDisk {
+                name: name.to_owned(),
+                size,
+                table: hex_field(map, "table")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if disks.iter().map(|d| &d.name).collect::<BTreeSet<_>>().len() != disks.len() {
+        return Err(bad_record("a disk name is used twice"));
+    }
+    Ok(disks)
 }
