@@ -275,7 +275,9 @@ pub enum FullReason {
 }
 
 impl FullReason {
-    pub const ALL: [FullReason; 11] = [
+    /// The codes of the image path of phase 22.1; frozen by
+    /// `image-binding-vectors.json`.
+    pub const IMAGE: [FullReason; 11] = [
         FullReason::NoBitmap,
         FullReason::BitmapMissing,
         FullReason::NoState,
@@ -288,6 +290,8 @@ impl FullReason {
         FullReason::SizeChanged,
         FullReason::SourceChanged,
     ];
+
+    pub const ALL: [FullReason; 11] = Self::IMAGE;
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -309,12 +313,18 @@ impl FullReason {
         Self::ALL.into_iter().find(|r| r.as_str() == text)
     }
 
-    /// `None` when the snapshot records no reason; an unknown code is an error.
+    /// Like [`parse`](Self::parse), but only the codes of the image path.
+    pub fn parse_image(text: &str) -> Option<Self> {
+        Self::IMAGE.into_iter().find(|r| r.as_str() == text)
+    }
+
+    /// The image path: `None` when the snapshot records no reason; an unknown
+    /// code, a virtual machine code included, is an error.
     pub fn from_meta(meta: &Meta, disk_name: &str) -> Result<Option<Self>> {
         let Some(code) = meta.get(&disk_meta_key(disk_name, DISK_FULL_REASON)) else {
             return Ok(None);
         };
-        Self::parse(code)
+        Self::parse_image(code)
             .map(Some)
             .ok_or_else(|| bad("the full read reason is not one this build knows"))
     }
