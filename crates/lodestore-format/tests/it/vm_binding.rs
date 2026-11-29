@@ -429,6 +429,7 @@ fn vm_decide_use_then_reuse_is_incremental() {
 }
 
 type Mutation = (&'static str, fn(&mut Case));
+type Reason = (&'static str, &'static str, fn(&mut Case));
 
 const ORDERED: [Mutation; 13] = [
     ("tpm_state", |c| c.disk = "tpmstate0".to_owned()),
@@ -460,7 +461,7 @@ const ORDERED: [Mutation; 13] = [
 
 #[test]
 fn vm_decide_reasons() {
-    let cases: Vec<(&str, &'static str, fn(&mut Case))> = vec![
+    let cases: [Reason; 30] = [
         ("tpm", "tpm_state", |c| c.disk = "tpmstate0".to_owned()),
         ("verification", "verification", |c| c.verification = true),
         ("stopped", "vm_stopped", |c| c.vm_running = false),
@@ -652,7 +653,11 @@ fn mutate_one(k: usize, b: u8, c: &mut Case) {
         19 => c.edit(|main, _, _, _| *main = false),
         20 => c.edit(|_, recording, _, _| *recording = false),
         21 => c.edit(|_, _, markers, _| {
-            *markers = if b % 2 == 0 { 0 } else { 1 + u32::from(b) };
+            *markers = if b.is_multiple_of(2) {
+                0
+            } else {
+                1 + u32::from(b)
+            };
         }),
         22 => c.edit(|_, _, _, marker| *marker = false),
         _ => c.found().disks[0].table[usize::from(b) % 32] ^= b,

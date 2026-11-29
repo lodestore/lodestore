@@ -51,5 +51,6 @@ mod vectors;
 mod verify_snapshot;
 mod vm;
 mod vm_binding;
+mod vm_run;
 mod write_only;
 mod writer_deadline;

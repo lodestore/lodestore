@@ -39,6 +39,7 @@ impl VmBitmapMode {
 
 /// What the agent read of the consumer record of the VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RecordRead {
     Missing,
     Unreadable,
