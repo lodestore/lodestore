@@ -1,0 +1,240 @@
+---
+title: "ADR 0009: Proxmox VE virtual machines"
+description: "How Lodestore backs up Proxmox VE virtual machines through the Backup Provider API: the bitmap contract of a provider that resets on connect, the commit point, the snapshot layout, the consumer record, the chunk table digest, the verification read, the fleecing rule and the names that end up in buckets and configuration."
+---
+Status: Accepted
+Date: 2026-11-27
+
+## Context
+
+Proxmox VE 9 offers a backup provider one way to take a virtual machine backup: the `nbd` mechanism of the Backup Provider API. vzdump sets up a backup access to a snapshot of the running VM (fleecing is required), and the provider reads each disk over one Unix socket with one NBD export per disk. The agent has writer keys only (`keys.rs`): it creates objects and deletes nothing.
+
+The dirty bitmap of such a backup belongs to the provider storage, not to Lodestore. There is one bitmap per disk and per `target-id`, which is `snapshot-access:{storeid}`. Proxmox VE decides at every connection whether the bitmap is reused (`reuse`), created (`new`) or absent (`none`), and a successful teardown resets it. On a reused export only the dirty areas can be read, and block status outside them fails; the clean areas must come from the parent snapshot. [ADR 0007](/docs/adr/0007-source-model/) supports one way of managing bitmaps, the rotation of phase 22.1, and leaves managers that reset on connect to this phase: "needs a contract of its own". This ADR is that contract.
+
+The contract rests on the sources of `pve-manager` (`VZDump.pm`, `VZDump/QemuServer.pm`), `pve-qemu-server`, `pve-storage` and the `pve-qemu` patch series (the patches are cited by their number: `0015`, `0036`, `0042`), and on the nested lab of [ADR 0008](/docs/adr/0008-proxmox-integration/). A statement about Proxmox VE that the lab or the sources did not establish is marked as an assumption, together with the test that checks it.
+
+A silent wrong increment is the one failure that cannot be tolerated: a snapshot that restores to a disk that never existed. Everything here fails towards a full read. The snapshot layout, the metadata keys, the codes of `full_reason`, the consumer record and the public names are one-way: they end up in buckets, in the cluster file system of the users and in their configuration. They are fixed here before any code writes them, and changed only by a new ADR.
+
+## Decision
+
+### Mechanism and job
+
+One job is one VM. The agent spawns, without a shell,
+
+```
+vzdump {vmid} --storage lodestore --mode snapshot --fleecing enabled=1,storage={S} --remove 0 --protected 0
+```
+
+with the job token of [ADR 0008](/docs/adr/0008-proxmox-integration/#job-start-rule). A verification job is the same command with `--storage lodestore-verify`. Lodestore never stops a VM (the mode is always `snapshot`); a stopped VM is started by vzdump in a prelaunch state and backed up as such (see "Stopped VM, TPM, EFI and cloud-init").
+
+Fleecing needs a storage. The key `pve.fleecing_storage` of `agent.yaml` names it and wins when set. Without the key the storage is the one that holds every disk of the VM, `efidisk0` and `tpmstate0` included, if it has the content type `images`. When the disks sit on several storages and the key is not set, the job fails with `vm_fleecing_storage` and a message that names the key. The CLI always passes the storage explicitly, so the setting of the node's `vzdump.conf` does not matter.
+
+The provider stores nothing itself. Its operations on the agent socket are `pve_vm_open`, `pve_vm_data` and `pve_vm_finish`, the counterparts of the container operations of ADR 0008. `backup_vm_query_incremental` asks the agent for the bitmap mode of every disk; `backup_vm` hands over the socket and the exports; `backup_cleanup` reports the result.
+
+### Commit point
+
+The snapshot is committed, the markers are set and the consumer record is written in the handler of `backup_cleanup(success=1)`, before the provider answers OK to vzdump. The order is fixed: `Commit`, `AddMarkers`, `WriteRecord`, `DropMarkers`, `ReplyOk`. The state machine `VmRun` (plan 05 of the phase) enforces it, and the agent and the differential model execute the same one. Teardown of the backup access, which resets the bitmap, runs only after the OK, and only with success: an error answer leaves the bitmap with the writes of the failed run in it.
+
+The bitmap is therefore always equal to the changes since the parent of the record, or a superset of them. The table shows where a failure can fall.
+
+| Where it failed | Record | Bitmap | Next run |
+|-----------------|--------|--------|----------|
+| Before the commit | the old one | accumulated since the old parent, plus the failed run | increment from the old parent |
+| After the commit, before the record | the old one | as above | increment from the old parent; the snapshot is an orphan |
+| After the record, before the OK | the new one | not reset: it holds the writes since the old parent, a superset of those since the new one | increment from the new parent (a superset is read; extra chunks are only extra reads) |
+| After the OK (hook `backup-end`) | the new one | reset by teardown to the writes since the new parent | increment from the new parent; the job ends with a warning and reports the snapshot |
+
+The server is not waited for. PVE learns about success without the server confirming the snapshot signature; the parent is checked in the next run (see "Parent table from the server").
+
+### Snapshot layout and metadata
+
+A VM snapshot is an ordinary tree. The layout is final:
+
+- `/disks/{device}`: the disk image layout of [ADR 0007](/docs/adr/0007-source-model/) (segments of 256 GiB, chunks of 4 MiB), one per disk. `{device}` is the canonical device name: `scsiN`, `virtioN`, `sataN`, `ideN`, `efidisk0`, `tpmstate0`.
+- `/config/qemu-server.conf` and `/config/qemu-server.fw`: the configuration and the firewall file as vzdump delivers them, each at most 64 KiB.
+- `/config/disks`: a protobuf `VmDisks` of at most 64 KiB with one entry per disk in the order of the configuration, `efidisk0` and `tpmstate0` last. An entry carries the name, the size, the read mode, the `full_reason`, `bytes_read`, `bytes_new` and the result of the verification comparison: `verification`, `verification_snapshot`, `checked`, `total`.
+- `Snapshot.paths` is `["/disks"]`. `Snapshot.parent` is the parent when at least one disk is an increment.
+
+The metadata keys are `vm_layout` (`1`), `chunk_size` (the existing key of the image layout), `vm_mode` (`snapshot` or `stop`), `vm_fs_freeze` (`frozen`, `failed`, `disabled`, `no_agent`, `stopped`), `vm_uuid` (the SMBIOS uuid of the VM) and `vmgenid` (as in the configuration). `vm_uuid` and `vmgenid` are the keys that ADR 0007 reserved. A VM has up to 64 disks (`MAX_VM_DISKS`); the disk keys of the metadata do not scale to that many (`disk_{h}_size` and the rest are limited by the 32 entries of the metadata), so a reader checks the segments against `/config/disks`, not against `disk_{h}_size`.
+
+The new codes of `full_reason` are `bitmap_recreated`, `bitmap_other_consumer`, `vm_stopped`, `verification`, `tpm_state`, `parent_unverified`, `parent_unreliable`, `unaligned_dirty`, `vm_state_loaded`, `record_changed` and `disk_shared`. The codes of phase 22.1 stay as they are: `no_bitmap`, `bitmap_missing`, `no_state`, `state_unreadable`, `no_parent`, `parent_not_newest`, `parent_unreadable`, `name_changed`, `gen_mismatch`, `size_changed` and `source_changed`. The image path (`lode backup` of an NBD export) recognises only the eleven codes of 22.1; a VM code in the metadata of an image is an error. `no_bitmap` is used when PVE answers `none`; `state_unreadable` when the record or QMP cannot be read; `source_changed` when the VM was recreated under the same VMID; `no_parent` for a first backup or a disk the record does not list; `parent_not_newest` when the parent is not the newest snapshot of the instance; `size_changed` when the size of the disk differs from the record.
+
+The snapshot of a verification read is an ordinary snapshot of the VM, every disk with `full_reason = verification`. Retention counts it as any snapshot.
+
+### Consumer record
+
+The consumer of the bitmap is whoever made the last backup that reset it. The record names it. It is the file `/etc/pve/priv/lodestore/vm/{vmid}.json` in pmxcfs: shared by the cluster, so the agent of the node a VM migrated to sees it. The directory `priv/` is readable by root only; an ordinary file under `/etc/pve` is readable by the group `www-data` (R15 of the review).
+
+The file is canonical JSON with the fields `v` (`1`), `key` (the instance key), `repository` (the id), `policy` (the name), `storage` (the storeid), `snapshot` (the consumer X), `disks` (`name`, `size`, `table` for each disk), `pending` (`snapshot` and `disks` of the verification read F) and `restart` (the `full_reason` the next run must apply to all disks). It is at most 64 KiB. An unknown version or a file that does not parse means a full read (`state_unreadable`).
+
+A write rereads the file, compares it with the bytes read under the lock, writes a temporary file in the same directory and renames it. There is no compare-and-swap in pmxcfs: the comparison is a safety net, not the guarantee. The guarantee is the lock of the VM that vzdump holds. `lock_vm` (`VZDump.pm:1058`) is taken before `backup_vm_query_incremental`, and `backup_cleanup`, where the record is written, runs before `unlock_vm` (`VZDump.pm:1283-1284`). A lock is an entry in pmxcfs in the total order of corosync, so a read after it sees the record written on another node. Every writer of the record (an ordinary run, a failed run that sets `restart`, a verification run) works under this lock, and any later writer, the cleanup of records of VMs that are gone (R15) included, has to take it.
+
+The cluster is one zone of trust: root on any node can edit the record, as it can edit the plugin files (ADR 0008). A record of a VM that is gone stays; a new VM with the same VMID has another key, which is `source_changed`. Cleaning old records is a todo.
+
+### Chunk table digest
+
+The record holds, for every disk, a digest of the chunk table of the consumer. It is BLAKE3 in `derive_key` mode with the context `lodestore 2026-11-27 vm chunk table v1`, over the size of the disk (u64, little-endian) and the entries of the table in order: the byte `0` for a hole, the byte `1` and the 32 bytes of the chunk id for data. It is computed as a stream (`TableDigest`), so a table never has to be held in memory. The golden vector is `vm-binding-vectors.json`.
+
+### Device names
+
+PVE passes `backup_vm_query_incremental` and `$volumes` the keys `drive-{dev}`; the TPM is `drive-tpmstate0-backup` (`VZDump/QemuServer.pm:156,161`), and the NBD export carries the same string. One function, `vm::device_from_pve`, maps it to the canonical name: `drive-(scsi|virtio|sata|ide)N` within the limits of PVE (scsi 0 to 30, virtio 0 to 15, sata 0 to 5, ide 0 to 3), `drive-efidisk0`, `drive-tpmstate0-backup`; anything else is refused with `bad_volume`. The record, `/config/disks`, `/disks/{device}` and the decision use the canonical name only; the export is opened with the string PVE gave.
+
+### VM state from a snapshot or hibernation
+
+The bitmap of the provider is saved in the vmstate. `qm snapshot --vmstate 1` calls `set_migration_caps` with `dirty-bitmaps` before `savevm-start` (`QemuConfig.pm:348-349`, `QemuMigrate/Helpers.pm:116-131`), hibernation does the same (`RunState.pm:76`), and `qm rollback` and the resume start QEMU with `-loadstate`, where patch `0015` brings the bitmap back. The record in pmxcfs is not rolled back. Without a defence, a rollback to a snapshot taken before backup Y gives `reuse` from Y with the bitmap as it was before Y: a silent corruption.
+
+The defence is a disabled marker bitmap, `lodestore-consumer-{X}`, that travels in the vmstate with the main one. In `pve_vm_open`, before the backup access is set up, the agent reads through QMP (`query-named-block-nodes`) the node on which the main bitmap `snapshot-access:lodestore` of each disk lives: the first node down the `file` chain from the throttle node `drive-{dev}` that carries it, or, when it is not there yet, the node directly under the throttle (as `get_node_name_below_throttle`). The agent remembers the name at that point and does not search again at the commit. Reason (R2-01): setting up the access inserts a copy-before-write filter above this node (`bdrv_insert_node(di->bs, ...)`, `0036:271`); the main bitmap stays on `di->bs` (`0042:220,483-485`), and the node below the throttle at the commit is already the filter, with an automatic name `#blockN`, which teardown removes (`0042:617-619`) together with everything on it.
+
+At the commit the agent adds the disabled bitmap `lodestore-consumer-{X}` of the maximal granularity to the remembered node and removes the earlier consumer markers from it. Before adding it, it checks that the main bitmap is on the node and the name does not start with `#`; otherwise the marker fails, and the record gets `restart = state_unreadable` (the job still succeeds).
+
+An increment requires exactly one bitmap with the prefix `lodestore-consumer-` on the node of the disk, and it must be the marker of the snapshot of the record (R2-03: a stale marker after a failed removal does not allow an increment from an old record). A main bitmap without the marker, or more than one consumer marker, is `vm_state_loaded`. No main bitmap is `bitmap_recreated`. QMP that cannot be read is `state_unreadable`. Any failure here is a full read.
+
+The statement of ADR 0008 that stop and start gives `new` is true for a cold start and not for a start from a saved state. ADR 0008 is amended by a reference (plan 16 of the phase).
+
+### Decision under the lock
+
+vzdump takes the VM lock (`lock: backup`, cluster wide) before `backup_vm_query_incremental`. The agent fetches the record and the parent tables early, because the check on the server can take up to ten minutes, but it decides in `pve_vm_open`, when the lock is held. It rereads the record and requires byte equality with the one the tables were requested for; otherwise every disk is `record_changed`. In `pve_vm_finish(1)`, before the write, the bytes are compared again with those of `pve_vm_open`. The comparison is a safety net; the lock of the VM is the guarantee (see "Consumer record"). The order of the steps of a job is the pure state machine `VmRun`.
+
+### The decision
+
+One function, `vm_binding::decide_vm`, in two steps: before vzdump (pre) and after PVE has answered (post). The reasons apply in this order.
+
+Pre:
+
+1. `tpm_state`: the disk is `tpmstate0`.
+2. `verification`: the job is a verification job.
+3. `vm_stopped`: the VM is not running.
+4. `no_parent`: there is no record.
+5. `state_unreadable`: the record cannot be read.
+6. `record_changed`: the record is not the one the tables were requested for.
+7. the code in `restart`.
+8. `source_changed`: the key of the record differs from the key of the job.
+9. `bitmap_other_consumer`: the repository, the policy or the storeid of the record differs from the job.
+10. `no_parent`: the disk is not in the record.
+11. `disk_shared`.
+12. the state of the bitmap on the node: `state_unreadable`, `bitmap_recreated` or `vm_state_loaded`.
+13. the answer of the server: `parent_unverified`, `parent_unreliable`, `parent_not_newest`; a digest of the table that differs from the record is `parent_unverified`.
+14. `size_changed`: the size of `block-node-size` differs from the size in the record or in the table (D-05: the agent compares the size and does not trust `reuse`, which PVE reports after an online resize with the grown area clean).
+
+Post:
+
+- `backup mode: stop` is `vm_stopped`.
+- PVE returned `new` where the agent asked for `use` is `bitmap_recreated` (D-04: a full read after a restart of the VM is accepted as it is).
+- `none` is `no_bitmap`.
+- `reuse` with another size, or `reuse` where the agent answered `new`, fails the job with `restart` set (R11): on a reused export nothing outside the dirty areas can be read, so there is no attempt at `base:allocation`.
+
+The agent answers PVE `use` only for `Use`, `new` for every full read, omits the TPM (no bitmap) and answers `{}` in a verification job. Any failure of the incremental path before the OK (a partly dirty chunk, `unaligned_dirty`; a chunk of the parent outside the index, `parent_unverified`; a read error, `state_unreadable`) writes `restart` before the job answers with an error, so a run does not fail every time (R11). Clocks play no part anywhere: a foreign connection with skewed clocks either wrote itself as the consumer (a full read, `bitmap_other_consumer`) or failed (the bitmap is a superset).
+
+### Shared and passthrough disks
+
+A volume that something other than this QEMU writes loses writes systematically. The agent reads such a disk in full (`disk_shared`): a passthrough path, a volume whose name has another VMID as the owner, the same volid in the configuration of another guest of the cluster. The walk of the configurations is bounded; exceeding the bound counts the disk as shared.
+
+### Parent table from the server
+
+A new gRPC call, `ParentTable`, returns the chunk table of a snapshot. The rules are one pure function, `vm_binding::parent_verdict`, called by the server and by the model. The server returns the table of X only when X is in the catalog of this repository; the key of X equals the key of the job (the host may differ: a migration inside the cluster); the pinned cluster of the requesting host equals the pinned cluster of the host of X and the cluster in the key (R10: the cluster of a host is pinned at the first scan and changes only by enrollment again); the policy of X is the policy of the job; X is signed (an unsigned one is checked on demand within a time limit); no disk of X is marked unreliable; and X is the newest snapshot of (repository, policy, key) by the order in which the server received them, among snapshots that came from jobs, verification snapshots excluded. A snapshot found only by catalog sync is never a parent, and the manifest time plays no part. For `pending` F the same checks apply, except "newest".
+
+The agent accepts `head` only with the same disks and sizes as the record and compares the digest of each table with the record. Memory is bounded (R7): the agent writes the tables to temporary files in `state_dir` with the digest computed on the fly and reads them as a stream; the writer holds the table of one disk being read; the server holds the tree of one disk per request and limits the number of concurrent streams. The format puts the segments of a disk into one tree, so the server cannot read less than one disk.
+
+### Fleecing space
+
+By default fleecing lives on the storage of the disks, and on LVM-thin and ZFS that is a pool shared with every guest of the node; a full pool is an error for all of them. Before vzdump the agent checks the free space of the chosen storage (`pvesm status`, and for LVM-thin the metadata from `lvs`) and refuses with `vm_fleecing_no_space` when less than the larger of 10 % of the pool and the total size of the disks of the VM would remain, or when the metadata of a thin pool is more than 90 % used. The docs recommend a storage of its own for fleecing.
+
+### Verification read
+
+An increment can be wrong in a way no check of the chain sees: the bitmap missed a write. A periodic read of the whole disk, compared with what the increments say, finds it.
+
+The server queues a verification job when some disk has had `verify_every` increments in a row after its last full read and the last snapshot is not a verification one, and queues an ordinary run of the instance right after it accepts the verification snapshot (R4: the window [x, x'] shrinks to two backups). The default of `verify_every` is 7, a policy field with the range 1 to 100.
+
+The read goes through a second PVE storage, `lodestore-verify`, with its own `target-id` and so its own bitmap. The main bitmap is not touched (A1, checked against the sources: the name of the bitmap is the `target_id`, `none` and `new` free only the bitmap of their own target, a background bitmap is created only for `di->bitmap` of the own target; `0042:458-518`; the end-to-end test `vm_verify_match` confirms it). The snapshot F is written by a full read.
+
+At the commit of F the agent adds to each disk, on the node of the main bitmap remembered in `pve_vm_open`, a disabled marker `lodestore-pending-{F}`, and writes the record with the consumer X unchanged and `pending = F`. The next ordinary increment x' from X compares, for every chunk i that x' took from X as clean, F[i] with X[i], and only if the marker `lodestore-pending-{F}` is on the node of the disk. Without it the result of the disk is `inconclusive`. A normal commit of x' removes the verification markers.
+
+Why there are no false alarms: a chunk that is clean on [x, x'] is clean on [x, t_F] too, because t_F lies in the interval. Why the marker is needed (R2-02): a rollback to a snapshot with RAM, taken after X and before F, brings back the marker of X and a bitmap without the writes after the snapshot. x' then legitimately goes as an increment from X, but the disk is no longer the one F read, and the comparison would raise a false `incremental_mismatch`. The marker of F was set after that snapshot and is not in its vmstate, so the rollback removes it. The order "increment first, full read after" would give false alarms of its own, since a legitimate change between the two reads would look like a miss.
+
+Only the part unchanged since F is checked: a gap in a chunk that the guest rewrote later affects only the older snapshots of the chain. The result therefore carries `checked` and `total`, and with less than half checked it is `partial` and does not close the alert (R4). The result is written into `/config/disks` of the snapshot x' (R5), so the server takes it from the bucket and needs no job report.
+
+A mismatch raises `incremental_mismatch` and marks the disks of the chain unreliable, from the last full read of the disk to x' inclusive. Safe alternatives are F and the full read at the base of the chain, while they are still in the catalog. The record gets `restart = parent_unreliable`. A snapshot with a full read `parent_unreliable` and no mismatch known to the server raises the alert itself (the safety net of R5). Nothing is deleted and retention is unchanged: the verification snapshot is an ordinary snapshot and takes a slot. A restart of the VM, a change of consumer or size, or a missing marker `lodestore-pending-{F}` between F and x' makes the check `inconclusive` and leaves the alert as it is. The alert closes with the next `matched` result for the same (policy, key, disk) on any host, and is silenced like any alert.
+
+### What the guarantee covers
+
+An increment never silently diverges from a full read: that is proved for writes that go through QEMU (the model of plan 07, the end-to-end tests of plan 12). Writes that bypass QEMU, `dd` into a volume or a storage rolled back outside PVE, are not seen by a bitmap; the verification read finds them at the latest after `verify_every` increments. A known limit (R2-10): `disk_shared` is evaluated at the start of a job, so a volume that was attached to another VM, written and detached between two backups is not seen as shared by the next run. That too is a write around this QEMU, and only the verification read catches it.
+
+Two assumptions are open. A6, a live migration with writes during mirroring, is checked by the end-to-end test `vm_migrate`; if it is wrong, the next verification read raises `incremental_mismatch` loudly. `qm disk move` changes the node by the sources, PVE answers `missing-recreated`, which is `new`, and the disk is read in full; the end-to-end test `vm_disk_move` confirms it.
+
+Ceph (D-15): the end-to-end run makes one attempt with a Ceph storage, and its outcome goes into the support matrix of the docs, whichever way it falls. The contract does not depend on the storage type; it depends on the NBD export that PVE offers.
+
+### Two policies on one VM
+
+Allowed. Only the consumer of the record gets an increment, and two policies that alternate give full reads (`bitmap_other_consumer`). A storage per repository is deferred.
+
+### Migration
+
+The record in pmxcfs and `reuse` after a live migration give an increment on the new node. The retention group is new on the new host and the old host's instance is `source_instance_gone`, as in ADR 0007, with no amendment: only the chain of increments, retention, `latest` and the alerts continue as ADR 0007 defines them.
+
+### Stopped VM, TPM, EFI and cloud-init
+
+A stopped VM is backed up with `vm_mode = stop` and every disk `vm_stopped`. `tpmstate0` (the export `drive-tpmstate0-backup`) is read in full every time. `efidisk0` is an ordinary disk. A cloud-init disk is not passed by vzdump; PVE creates it again at restore (phase 26.1).
+
+### File system freeze
+
+The result is taken from the lines of the vzdump log: `issuing guest-agent 'fs-freeze' command`, `unable to freeze guest fs`, `skipping guest filesystem freeze - disabled in VM options`, `... agent configured but not running?` and `... already frozen`. An unknown line with an agent configured is `failed`. `failed` gives a warning of the job and the backup goes on. The applied mode and the result are written to the metadata (`vm_mode`, `vm_fs_freeze`).
+
+### Failure matrix
+
+The table of "Commit point" plus:
+
+| Failure | Result |
+|---------|--------|
+| The server is unreachable | the parent is not confirmed: `parent_unverified`, a full read |
+| The server lied about a table | the digest differs from the record: `parent_unverified` |
+| The record was rolled back (a restore of `/etc/pve`) | the consumer does not match the bitmap marker: `vm_state_loaded` or a digest mismatch, a full read |
+| pmxcfs without quorum | the record cannot be written, the provider answers with an error, teardown with `success=0`, the bitmap is a superset |
+| The marker could not be set | the record gets `restart = state_unreadable`, the job succeeds |
+| The record changed under the lock | the comparison before the rename fails and the answer is an error; with the lock held this does not happen |
+| A rollback to a snapshot with RAM, a hibernation | the marker is missing or does not match: `vm_state_loaded` |
+| `unlock_vm` before teardown (R17) | teardown runs only when `vm_running_locally`; a stop in this window ends QEMU and merges the bitmap (a superset) |
+| A live migration in that window | not established by the sources; the agent requires the main bitmap to be recording and not busy in `pve_vm_open`, else a full read `state_unreadable` |
+| A timeout of `backup-access-teardown` (60 s) | PVE only writes the log; the next setup of the same target fails with "previous backup for target not finished" and the job is an error; the test is a todo |
+
+## Names
+
+These names are public and fixed by this ADR:
+
+| What | Name |
+|------|------|
+| Codes of `full_reason` | `bitmap_recreated`, `bitmap_other_consumer`, `vm_stopped`, `verification`, `tpm_state`, `parent_unverified`, `parent_unreliable`, `unaligned_dirty`, `vm_state_loaded`, `record_changed`, `disk_shared` |
+| Snapshot metadata | `vm_layout` (`1`), `chunk_size`, `vm_mode` (`snapshot`, `stop`), `vm_fs_freeze` (`frozen`, `failed`, `disabled`, `no_agent`, `stopped`), `vm_uuid`, `vmgenid` |
+| Layout | `/disks/{device}`, `/config/qemu-server.conf`, `/config/qemu-server.fw`, `/config/disks`, `Snapshot.paths = ["/disks"]` |
+| Fields of `/config/disks` for the verification | `verification` (`matched`, `partial`, `mismatch`, `inconclusive`), `verification_snapshot`, `checked`, `total` |
+| Marker of the consumer | `lodestore-consumer-{snapshot hex}` |
+| Marker of the verification read | `lodestore-pending-{snapshot hex}` |
+| Consumer record | `/etc/pve/priv/lodestore/vm/{vmid}.json` with the fields `v`, `key`, `repository`, `policy`, `storage`, `snapshot`, `disks[{name,size,table}]`, `pending{snapshot,disks}`, `restart` |
+| Policy field | `verify_every` (1 to 100, default 7) |
+| `agent.yaml`: the fleecing storage | `pve.fleecing_storage` |
+| Installer flag that sets it | `lodestore-agent pve install --fleecing-storage <storage>` |
+| PVE storage of the verification read | `lodestore-verify` |
+| Alert: a verification found that an increment differs from a full read | `incremental_mismatch` (critical, per instance) |
+| Socket operations | `pve_vm_open`, `pve_vm_data`, `pve_vm_finish` |
+| gRPC call | `ParentTable` |
+| Error code: no storage for fleecing | `vm_fleecing_storage` |
+| Error code: not enough space for fleecing | `vm_fleecing_no_space` |
+
+## Consequences
+
+- The format gains a VM layout, six metadata keys, eleven codes of `full_reason` and a chunk table digest; `vm-binding-vectors.json` is a new file and the existing vectors do not change. `format_version` stays 1.
+- A VM snapshot is an ordinary tree: a `lode` from before this ADR lists it and restores its disks as files by id; `/disks` and `/config` are its top directories.
+- A first backup, a restart of the VM, a rollback to a snapshot with RAM, a resize, a second policy and an unconfirmed parent each cost one full read; the disk is read in full and only what is new is stored.
+- One read in `verify_every` backups per instance is a full read of every disk, plus a following ordinary run.
+- The consumer record lives in the cluster file system; restoring `/etc/pve` from an old copy is safe (it costs a full read).
+- ADR 0007 is not amended: migration continues the chain of increments, and retention, `latest` and the alerts as it defines them.
+- A PVE node without the provider API (before PVE 9) is not supported for VMs.
+- The names in "Names" change only with a new ADR.
+
+## Alternatives considered
+
+- **VMA through `--stdout`.** A new parser of untrusted input, and no increments; rejected.
+- **`ParentChunks` through `ReadPackRange`.** The agent would receive the keys of the packs; rejected: the server hands out the table, the agent checks its digest.
+- **The consumer record in the database of the server.** A synchronous round trip is needed before teardown, and it does not protect against a server that is down; rejected.
+- **A persistent bitmap and a storage per repository.** Deferred; a persistent bitmap would change what vzdump does for other backups of the VM.
+- **Identifying the QEMU process instead of a marker bitmap (R1, route b).** A rollback, the deletion of a snapshot and a migration give a chain the agent cannot see; rejected.
+- **Trusting `reuse` without comparing the size.** PVE reports `reuse` after an online resize with the grown area clean; rejected (D-05).

@@ -272,10 +272,23 @@ pub enum FullReason {
     GenMismatch,
     SizeChanged,
     SourceChanged,
+    BitmapRecreated,
+    BitmapOtherConsumer,
+    VmStopped,
+    Verification,
+    TpmState,
+    ParentUnverified,
+    ParentUnreliable,
+    UnalignedDirty,
+    VmStateLoaded,
+    RecordChanged,
+    DiskShared,
 }
 
 impl FullReason {
-    pub const ALL: [FullReason; 11] = [
+    /// The codes of the image path of phase 22.1; frozen by
+    /// `image-binding-vectors.json`.
+    pub const IMAGE: [FullReason; 11] = [
         FullReason::NoBitmap,
         FullReason::BitmapMissing,
         FullReason::NoState,
@@ -287,6 +300,33 @@ impl FullReason {
         FullReason::GenMismatch,
         FullReason::SizeChanged,
         FullReason::SourceChanged,
+    ];
+
+    /// Every code: the image codes first, then those of virtual machines
+    /// (ADR 0009), in the order `vm-binding-vectors.json` freezes.
+    pub const ALL: [FullReason; 22] = [
+        FullReason::NoBitmap,
+        FullReason::BitmapMissing,
+        FullReason::NoState,
+        FullReason::StateUnreadable,
+        FullReason::NoParent,
+        FullReason::ParentNotNewest,
+        FullReason::ParentUnreadable,
+        FullReason::NameChanged,
+        FullReason::GenMismatch,
+        FullReason::SizeChanged,
+        FullReason::SourceChanged,
+        FullReason::BitmapRecreated,
+        FullReason::BitmapOtherConsumer,
+        FullReason::VmStopped,
+        FullReason::Verification,
+        FullReason::TpmState,
+        FullReason::ParentUnverified,
+        FullReason::ParentUnreliable,
+        FullReason::UnalignedDirty,
+        FullReason::VmStateLoaded,
+        FullReason::RecordChanged,
+        FullReason::DiskShared,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -302,6 +342,17 @@ impl FullReason {
             FullReason::GenMismatch => "gen_mismatch",
             FullReason::SizeChanged => "size_changed",
             FullReason::SourceChanged => "source_changed",
+            FullReason::BitmapRecreated => "bitmap_recreated",
+            FullReason::BitmapOtherConsumer => "bitmap_other_consumer",
+            FullReason::VmStopped => "vm_stopped",
+            FullReason::Verification => "verification",
+            FullReason::TpmState => "tpm_state",
+            FullReason::ParentUnverified => "parent_unverified",
+            FullReason::ParentUnreliable => "parent_unreliable",
+            FullReason::UnalignedDirty => "unaligned_dirty",
+            FullReason::VmStateLoaded => "vm_state_loaded",
+            FullReason::RecordChanged => "record_changed",
+            FullReason::DiskShared => "disk_shared",
         }
     }
 
@@ -309,12 +360,18 @@ impl FullReason {
         Self::ALL.into_iter().find(|r| r.as_str() == text)
     }
 
-    /// `None` when the snapshot records no reason; an unknown code is an error.
+    /// Like [`parse`](Self::parse), but only the codes of the image path.
+    pub fn parse_image(text: &str) -> Option<Self> {
+        Self::IMAGE.into_iter().find(|r| r.as_str() == text)
+    }
+
+    /// The image path: `None` when the snapshot records no reason; an unknown
+    /// code, a virtual machine code included, is an error.
     pub fn from_meta(meta: &Meta, disk_name: &str) -> Result<Option<Self>> {
         let Some(code) = meta.get(&disk_meta_key(disk_name, DISK_FULL_REASON)) else {
             return Ok(None);
         };
-        Self::parse(code)
+        Self::parse_image(code)
             .map(Some)
             .ok_or_else(|| bad("the full read reason is not one this build knows"))
     }

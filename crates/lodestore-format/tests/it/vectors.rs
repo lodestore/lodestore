@@ -1121,7 +1121,7 @@ fn image_binding_vectors() -> Value {
             "bitmap_gen": image::disk_meta_key("disk", image::DISK_BITMAP_GEN),
             "full_reason": image::disk_meta_key("disk", image::DISK_FULL_REASON),
         },
-        "full_reasons": image::FullReason::ALL.map(image::FullReason::as_str),
+        "full_reasons": image::FullReason::IMAGE.map(image::FullReason::as_str),
         "sources": sources,
         "bitmap_names": {
             "repo_id": hex(&repo),
