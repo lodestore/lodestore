@@ -8,12 +8,12 @@ use crate::client::Descriptor;
 use crate::wire::{
     BITMAP_CONTEXT_PREFIX, CMD_BLOCK_STATUS, CMD_CACHE, CMD_DISC, CMD_FLUSH, CMD_READ, CMD_TRIM,
     CMD_WRITE, CMD_WRITE_ZEROES, CONTEXT_ALLOCATION, EINVAL, EIO, EOVERFLOW, EPERM,
-    FLAG_FIXED_NEWSTYLE, FLAG_HAS_FLAGS, FLAG_NO_ZEROES, FLAG_READ_ONLY, IHAVEOPT, INFO_BLOCK_SIZE,
-    INFO_EXPORT, NBDMAGIC, OPT_ABORT, OPT_GO, OPT_SET_META_CONTEXT, OPT_STRUCTURED_REPLY, REP_ACK,
-    REP_ERR_INVALID, REP_ERR_UNKNOWN, REP_ERR_UNSUP, REP_INFO, REP_META_CONTEXT,
-    REPLY_BLOCK_STATUS, REPLY_ERROR, REPLY_FLAG_DONE, REPLY_OFFSET_DATA, REQUEST_MAGIC,
-    STATE_DIRTY, STATE_HOLE, STATE_ZERO, Take, discard, option_reply, read_exact,
-    read_exact_bounded, read_u32, read_u64, structured_chunk, within,
+    FLAG_FIXED_NEWSTYLE, FLAG_HAS_FLAGS, FLAG_NO_ZEROES, FLAG_READ_ONLY, FLAG_SEND_TRIM, IHAVEOPT,
+    INFO_BLOCK_SIZE, INFO_EXPORT, NBDMAGIC, OPT_ABORT, OPT_GO, OPT_SET_META_CONTEXT,
+    OPT_STRUCTURED_REPLY, REP_ACK, REP_ERR_INVALID, REP_ERR_UNKNOWN, REP_ERR_UNSUP, REP_INFO,
+    REP_META_CONTEXT, REPLY_BLOCK_STATUS, REPLY_ERROR, REPLY_FLAG_DONE, REPLY_NONE,
+    REPLY_OFFSET_DATA, REQUEST_MAGIC, STATE_DIRTY, STATE_HOLE, STATE_ZERO, Take, discard,
+    option_reply, read_exact, read_exact_bounded, read_u32, read_u64, structured_chunk, within,
 };
 use crate::{Error, Limits, Result};
 
@@ -29,6 +29,15 @@ pub trait Export {
     fn read(&mut self, offset: u64, len: u32) -> std::result::Result<Vec<u8>, u32>;
     fn allocation(&mut self, offset: u64, len: u32) -> Vec<Descriptor>;
     fn dirty(&mut self, name: &str, offset: u64, len: u32) -> Vec<Descriptor>;
+    fn refuses_allocation(&mut self, _offset: u64, _len: u32) -> bool {
+        false
+    }
+    fn accepts_trim(&self) -> bool {
+        false
+    }
+    fn trim(&mut self, _offset: u64, _len: u32) -> std::result::Result<(), u32> {
+        Err(EPERM)
+    }
 }
 
 pub struct MemExport {
@@ -41,6 +50,10 @@ pub struct MemExport {
     reads: u64,
     bytes_read: u64,
     reads_outside_dirty: u64,
+    pve_strict: bool,
+    send_trim: bool,
+    trim_errno: Option<u32>,
+    trims: Vec<Range<u64>>,
 }
 
 impl MemExport {
@@ -55,6 +68,10 @@ impl MemExport {
             reads: 0,
             bytes_read: 0,
             reads_outside_dirty: 0,
+            pve_strict: false,
+            send_trim: false,
+            trim_errno: None,
+            trims: Vec::new(),
         }
     }
 
@@ -86,6 +103,26 @@ impl MemExport {
     pub fn fail_reads_after(mut self, k: u64) -> Self {
         self.fail_after = Some(k);
         self
+    }
+
+    /// Models a reused PVE snapshot-access export: EINVAL for reads and `base:allocation` outside the dirty parts of the first bitmap.
+    pub fn pve_strict(mut self, on: bool) -> Self {
+        self.pve_strict = on;
+        self
+    }
+
+    pub fn send_trim(mut self, on: bool) -> Self {
+        self.send_trim = on;
+        self
+    }
+
+    pub fn trim_errno(mut self, errno: u32) -> Self {
+        self.trim_errno = Some(errno);
+        self
+    }
+
+    pub fn trims(&self) -> Vec<Range<u64>> {
+        self.trims.clone()
     }
 
     pub fn bytes_read(&self) -> u64 {
@@ -147,6 +184,9 @@ impl Export for MemExport {
         let end = offset.checked_add(u64::from(len)).ok_or(EINVAL)?;
         if !self.inside_first_bitmap(offset, end) {
             self.reads_outside_dirty += 1;
+            if self.pve_strict {
+                return Err(EINVAL);
+            }
             if self.dirty_only.load(Ordering::SeqCst) {
                 return Err(EIO);
             }
@@ -161,6 +201,24 @@ impl Export for MemExport {
             .to_vec();
         self.bytes_read += u64::from(len);
         Ok(data)
+    }
+
+    fn refuses_allocation(&mut self, offset: u64, len: u32) -> bool {
+        let outside = self.pve_strict && !self.inside_first_bitmap(offset, offset + u64::from(len));
+        self.reads_outside_dirty += u64::from(outside);
+        outside
+    }
+
+    fn accepts_trim(&self) -> bool {
+        self.send_trim
+    }
+
+    fn trim(&mut self, offset: u64, len: u32) -> std::result::Result<(), u32> {
+        if let Some(errno) = self.trim_errno {
+            return Err(errno);
+        }
+        self.trims.push(offset..offset + u64::from(len));
+        Ok(())
     }
 
     fn allocation(&mut self, offset: u64, len: u32) -> Vec<Descriptor> {
@@ -315,7 +373,11 @@ where
             Some((_, infos)) => {
                 let mut info = INFO_EXPORT.to_be_bytes().to_vec();
                 info.extend_from_slice(&export.size().to_be_bytes());
-                info.extend_from_slice(&(FLAG_HAS_FLAGS | FLAG_READ_ONLY).to_be_bytes());
+                let mut flags = FLAG_HAS_FLAGS | FLAG_READ_ONLY;
+                if export.accepts_trim() {
+                    flags |= FLAG_SEND_TRIM;
+                }
+                info.extend_from_slice(&flags.to_be_bytes());
                 out.extend(option_reply(opt, REP_INFO, &info));
                 if infos.contains(&INFO_BLOCK_SIZE) {
                     let min = export.min_block();
@@ -422,6 +484,7 @@ where
                 within(limits, discard(&mut stream, u64::from(length))).await?;
                 error_chunk(cookie, EPERM)
             }
+            CMD_TRIM if export.accepts_trim() => trim_reply(export, cookie, offset, length),
             CMD_FLUSH | CMD_TRIM | CMD_CACHE | CMD_WRITE_ZEROES => error_chunk(cookie, EPERM),
             _ => error_chunk(cookie, EINVAL),
         };
@@ -431,6 +494,16 @@ where
             Ok(())
         })
         .await?;
+    }
+}
+
+fn trim_reply<E: Export>(export: &mut E, cookie: u64, offset: u64, length: u32) -> Vec<u8> {
+    if let Some(errno) = range_errno(export, offset, length) {
+        return error_chunk(cookie, errno);
+    }
+    match export.trim(offset, length) {
+        Ok(()) => structured_chunk(REPLY_FLAG_DONE, REPLY_NONE, cookie, &[]),
+        Err(errno) => error_chunk(cookie, errno),
     }
 }
 
@@ -474,6 +547,13 @@ fn status_reply<E: Export>(
         return error_chunk(cookie, errno);
     }
     if session.contexts.is_empty() {
+        return error_chunk(cookie, EINVAL);
+    }
+    let wants_allocation = session
+        .contexts
+        .iter()
+        .any(|(_, c)| matches!(c, Context::Allocation));
+    if wants_allocation && export.refuses_allocation(offset, length) {
         return error_chunk(cookie, EINVAL);
     }
     let mut out = Vec::new();

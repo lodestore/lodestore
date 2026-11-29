@@ -685,7 +685,28 @@ pub fn nbd_client(data: &[u8]) {
             client = nbd_extents(client).await.0;
         }
         let _ = client.disconnect().await;
+        nbd_dirty_only(data).await;
     });
+}
+
+/// The same bytes read as a reused PVE export: one dirty context, extents and a read that is released with TRIM.
+async fn nbd_dirty_only(data: &[u8]) {
+    let stream = Scripted {
+        input: data,
+        pos: 0,
+    };
+    let Ok(client) = Client::handshake_dirty_only(stream, "", NBD_BITMAPS[0], nbd_limits()).await
+    else {
+        return;
+    };
+    let size = client.size();
+    let mut source = NbdSource::dirty_only(client).trim_after_read(true);
+    if size > 0 {
+        let window = NBD_STATUS_LEN.min(size).saturating_sub(NBD_EXTENTS_SHIFT);
+        let _ = source.extents(NBD_EXTENTS_SHIFT, window).await;
+        let _ = source.read(0, NBD_READ_LEN.min(size) as usize).await;
+    }
+    let _ = source.into_client().disconnect().await;
 }
 
 /// The bytes a hostile client sends: the server answers or hangs up, and

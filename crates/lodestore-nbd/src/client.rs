@@ -1,14 +1,14 @@
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::wire::{
-    BITMAP_CONTEXT_PREFIX, CMD_BLOCK_STATUS, CMD_DISC, CMD_READ, CONTEXT_ALLOCATION,
-    FLAG_FIXED_NEWSTYLE, FLAG_HAS_FLAGS, FLAG_NO_ZEROES, FLAG_READ_ONLY, IHAVEOPT, INFO_BLOCK_SIZE,
-    INFO_EXPORT, NBDMAGIC, OPT_GO, OPT_REPLY_MAGIC, OPT_SET_META_CONTEXT, OPT_STRUCTURED_REPLY,
-    REP_ACK, REP_ERROR_BIT, REP_INFO, REP_META_CONTEXT, REPLY_BLOCK_STATUS, REPLY_ERROR_BIT,
-    REPLY_ERROR_OFFSET, REPLY_FLAG_DONE, REPLY_NONE, REPLY_OFFSET_DATA, REPLY_OFFSET_HOLE,
-    SIMPLE_REPLY_MAGIC, STATE_DIRTY, STATE_HOLE, STATE_ZERO, STRUCTURED_REPLY_MAGIC, Take,
-    option_request, read_exact, read_exact_bounded, read_u16, read_u32, read_u64, request,
-    to_usize, within,
+    BITMAP_CONTEXT_PREFIX, CMD_BLOCK_STATUS, CMD_DISC, CMD_READ, CMD_TRIM, CONTEXT_ALLOCATION,
+    FLAG_FIXED_NEWSTYLE, FLAG_HAS_FLAGS, FLAG_NO_ZEROES, FLAG_READ_ONLY, FLAG_SEND_TRIM, IHAVEOPT,
+    INFO_BLOCK_SIZE, INFO_EXPORT, NBDMAGIC, OPT_GO, OPT_REPLY_MAGIC, OPT_SET_META_CONTEXT,
+    OPT_STRUCTURED_REPLY, REP_ACK, REP_ERROR_BIT, REP_INFO, REP_META_CONTEXT, REPLY_BLOCK_STATUS,
+    REPLY_ERROR_BIT, REPLY_ERROR_OFFSET, REPLY_FLAG_DONE, REPLY_NONE, REPLY_OFFSET_DATA,
+    REPLY_OFFSET_HOLE, SIMPLE_REPLY_MAGIC, STATE_DIRTY, STATE_HOLE, STATE_ZERO,
+    STRUCTURED_REPLY_MAGIC, Take, option_request, read_exact, read_exact_bounded, read_u16,
+    read_u32, read_u64, request, to_usize, within,
 };
 use crate::{Error, Limits, NbdUri, Result};
 
@@ -38,13 +38,20 @@ pub struct BlockStatus {
     pub dirty: Option<Vec<Descriptor>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrimOutcome {
+    Done,
+    Refused(u32),
+}
+
 pub struct Client<S> {
     stream: S,
     limits: Limits,
     size: u64,
     read_only: bool,
+    can_trim: bool,
     block: BlockSize,
-    alloc_id: u32,
+    alloc_id: Option<u32>,
     bitmaps: Vec<(String, Option<u32>)>,
     cookie: u64,
     broken: bool,
@@ -53,8 +60,9 @@ pub struct Client<S> {
 struct Negotiated {
     size: u64,
     read_only: bool,
+    can_trim: bool,
     block: BlockSize,
-    alloc_id: u32,
+    alloc_id: Option<u32>,
     ids: Vec<Option<u32>>,
 }
 
@@ -132,6 +140,7 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     export: &str,
     bitmaps: &[&str],
+    with_allocation: bool,
     limits: &Limits,
 ) -> Result<Negotiated> {
     if read_u64(stream).await? != NBDMAGIC || read_u64(stream).await? != IHAVEOPT {
@@ -153,7 +162,10 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     expect_ack(stream, OPT_STRUCTURED_REPLY, limits).await?;
 
     // The first bitmap is the one read; the second proves the next one already exists (qemu:dirty-bitmap:NAME).
-    let mut names = vec![CONTEXT_ALLOCATION.to_owned()];
+    let mut names = Vec::new();
+    if with_allocation {
+        names.push(CONTEXT_ALLOCATION.to_owned());
+    }
     names.extend(
         bitmaps
             .iter()
@@ -205,8 +217,13 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let mut confirmed = confirmed.into_iter();
-    let Some(alloc_id) = confirmed.next().flatten() else {
-        return protocol("the server does not offer base:allocation");
+    let alloc_id = if with_allocation {
+        let Some(id) = confirmed.next().flatten() else {
+            return protocol("the server does not offer base:allocation");
+        };
+        Some(id)
+    } else {
+        None
     };
     let ids: Vec<Option<u32>> = confirmed.collect();
 
@@ -277,6 +294,7 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Negotiated {
         size,
         read_only: flags & FLAG_HAS_FLAGS != 0 && flags & FLAG_READ_ONLY != 0,
+        can_trim: flags & FLAG_HAS_FLAGS != 0 && flags & FLAG_SEND_TRIM != 0,
         block,
         alloc_id,
         ids,
@@ -323,7 +341,7 @@ fn place(
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
     pub async fn handshake(
-        mut stream: S,
+        stream: S,
         export: &str,
         bitmaps: &[&str],
         limits: Limits,
@@ -334,12 +352,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         if bitmaps.len() == 2 && bitmaps.first() == bitmaps.get(1) {
             return protocol("the same bitmap was requested twice");
         }
-        let n = within(&limits, negotiate(&mut stream, export, bitmaps, &limits)).await?;
+        Self::connect_with(stream, export, bitmaps, true, limits).await
+    }
+
+    /// Negotiates only `qemu:dirty-bitmap:{bitmap}`: a reused PVE export answers EINVAL for anything outside the dirty parts, `base:allocation` included.
+    pub async fn handshake_dirty_only(
+        stream: S,
+        export: &str,
+        bitmap: &str,
+        limits: Limits,
+    ) -> Result<Self> {
+        let client = Self::connect_with(stream, export, &[bitmap], false, limits).await?;
+        if !client.has_dirty() {
+            return protocol("the server does not offer the dirty bitmap context");
+        }
+        Ok(client)
+    }
+
+    async fn connect_with(
+        mut stream: S,
+        export: &str,
+        bitmaps: &[&str],
+        with_allocation: bool,
+        limits: Limits,
+    ) -> Result<Self> {
+        let n = within(
+            &limits,
+            negotiate(&mut stream, export, bitmaps, with_allocation, &limits),
+        )
+        .await?;
         let client = Self {
             stream,
             limits,
             size: n.size,
             read_only: n.read_only,
+            can_trim: n.can_trim,
             block: n.block,
             alloc_id: n.alloc_id,
             bitmaps: bitmaps.iter().map(|b| (*b).to_owned()).zip(n.ids).collect(),
@@ -362,6 +409,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
 
     pub fn block_size(&self) -> BlockSize {
         self.block
+    }
+
+    pub fn can_trim(&self) -> bool {
+        self.can_trim
     }
 
     pub fn has_dirty(&self) -> bool {
@@ -548,7 +599,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         let cookie = self.next_cookie();
         self.send(&request(CMD_BLOCK_STATUS, cookie, offset, len))
             .await?;
-        let negotiated = 1 + self.bitmaps.iter().flat_map(|(_, id)| id).count();
+        let negotiated = usize::from(self.alloc_id.is_some())
+            + self.bitmaps.iter().flat_map(|(_, id)| id).count();
+        // Only the dirty-only client has no allocation context; a reused PVE export is the one peer it talks to.
+        let within_request = self.alloc_id.is_none();
         let mut seen: Vec<(u32, Vec<Descriptor>)> = Vec::new();
         let max_payload = 4 + 8 * self.limits.max_extents;
         loop {
@@ -578,12 +632,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                     let Some(id) = t.u32() else {
                         return protocol("short status chunk");
                     };
-                    let known =
-                        id == self.alloc_id || self.bitmaps.iter().any(|(_, b)| *b == Some(id));
+                    let is_alloc = self.alloc_id == Some(id);
+                    let known = is_alloc || self.bitmaps.iter().any(|(_, b)| *b == Some(id));
                     if !known || seen.iter().any(|(i, _)| *i == id) {
                         return protocol("a status chunk for an unknown or repeated context");
                     }
-                    let defined = if id == self.alloc_id {
+                    let defined = if is_alloc {
                         STATE_HOLE | STATE_ZERO
                     } else {
                         STATE_DIRTY
@@ -604,6 +658,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                             flags: dflags,
                         });
                     }
+                    if within_request
+                        && descriptors.iter().map(|d| u64::from(d.len)).sum::<u64>()
+                            > u64::from(len)
+                    {
+                        return protocol("status descriptors reach past the request");
+                    }
                     seen.push((id, descriptors));
                 }
                 REPLY_NONE => {
@@ -623,12 +683,70 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                     return protocol("a status reply missing a negotiated context");
                 }
                 let take = |id: u32| seen.iter().find(|(i, _)| *i == id).map(|(_, d)| d.clone());
-                let allocation = take(self.alloc_id).unwrap_or_default();
+                let allocation = self.alloc_id.and_then(take).unwrap_or_default();
                 let dirty = self.bitmaps.first().and_then(|(_, id)| *id).and_then(take);
                 self.broken = false;
                 return Ok(BlockStatus { allocation, dirty });
             }
         }
+    }
+
+    /// Releases `len` bytes at `offset`, cut into parts the server accepts. A refusal is reported, a protocol violation breaks the client.
+    pub async fn trim(&mut self, offset: u64, len: u32) -> Result<TrimOutcome> {
+        self.guard()?;
+        if !self.can_trim {
+            return protocol("the export does not accept TRIM");
+        }
+        if len == 0
+            || offset
+                .checked_add(u64::from(len))
+                .is_none_or(|e| e > self.size)
+        {
+            return protocol("a trim outside the export");
+        }
+        let limits = self.limits;
+        within(&limits, self.trim_inner(offset, len)).await
+    }
+
+    async fn trim_inner(&mut self, offset: u64, len: u32) -> Result<TrimOutcome> {
+        let part = u64::from(self.max_read());
+        let end = offset + u64::from(len);
+        let mut pos = offset;
+        while pos < end {
+            let n = (end - pos).min(part);
+            if let TrimOutcome::Refused(errno) = self.trim_once(pos, n as u32).await? {
+                return Ok(TrimOutcome::Refused(errno));
+            }
+            pos += n;
+        }
+        Ok(TrimOutcome::Done)
+    }
+
+    async fn trim_once(&mut self, offset: u64, len: u32) -> Result<TrimOutcome> {
+        self.broken = true;
+        let cookie = self.next_cookie();
+        self.send(&request(CMD_TRIM, cookie, offset, len)).await?;
+        let outcome = match self.read_header(cookie).await? {
+            Header::Simple { errno: 0 } => TrimOutcome::Done,
+            Header::Simple { errno } => TrimOutcome::Refused(errno),
+            Header::Chunk {
+                flags,
+                ty: REPLY_NONE,
+                len: 0,
+            } if flags & REPLY_FLAG_DONE != 0 => TrimOutcome::Done,
+            Header::Chunk { flags, ty, len } if ty & REPLY_ERROR_BIT != 0 => {
+                let Error::Remote { errno, .. } = self.read_error_chunk(ty, len).await? else {
+                    return protocol("an error chunk that is not an error");
+                };
+                if flags & REPLY_FLAG_DONE == 0 {
+                    return protocol("an error chunk that does not end the reply");
+                }
+                TrimOutcome::Refused(errno)
+            }
+            Header::Chunk { .. } => return protocol("an unexpected reply to a trim"),
+        };
+        self.broken = false;
+        Ok(outcome)
     }
 
     pub async fn disconnect(mut self) -> Result<()> {
