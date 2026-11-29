@@ -89,6 +89,8 @@ At the commit the agent adds the disabled bitmap `lodestore-consumer-{X}` of the
 
 An increment requires exactly one bitmap with the prefix `lodestore-consumer-` on the node of the disk, and it must be the marker of the snapshot of the record (R2-03: a stale marker after a failed removal does not allow an increment from an old record). A main bitmap without the marker, or more than one consumer marker, is `vm_state_loaded`. No main bitmap is `bitmap_recreated`. QMP that cannot be read is `state_unreadable`. Any failure here is a full read.
 
+A disk the agent answers `new` for loses its main bitmap when the access is set up: Proxmox VE starts an empty one, and a failed run merges only the writes since the setup into it. The marker of the previous consumer would then vouch for a bitmap that no longer covers the changes since that consumer, and the next run would read an increment that misses them. So after `pve_vm_open` and before the access is set up, the agent removes every marker (`lodestore-consumer-*` and `lodestore-pending-*`) from the node of each disk in `VmRun::recreated()`; the next run of such a disk is `vm_state_loaded` until a run commits. The differential model finds this as a silent corruption without the step (`vm_props_keep_markers_on_new_is_caught`). Open: when the agent answers `use` and Proxmox VE recreates the bitmap on its own (`invalid`, `missing-recreated`), the agent learns it only at `pve_vm_data`; a crash in between leaves the markers in place.
+
 The statement of ADR 0008 that stop and start gives `new` is true for a cold start and not for a start from a saved state. ADR 0008 is amended by a reference (plan 16 of the phase).
 
 ### Decision under the lock

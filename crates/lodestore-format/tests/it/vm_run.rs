@@ -259,6 +259,25 @@ fn vm_run_open_answers_by_decision() {
 }
 
 #[test]
+fn vm_run_recreated_lists_the_disks_answered_new() {
+    let (mut run, _) = VmRun::start(job(false), bytes(), RecordRead::Found(record()));
+    run.parents(answer(1), ParentAnswer::NotAsked);
+    let mut input = open_input("lodestore", bytes(), SEEN);
+    input
+        .devices
+        .push(("drive-tpmstate0-backup".to_owned(), MIB));
+    input.devices.push(("drive-efidisk0".to_owned(), MIB));
+    run.open(input).unwrap();
+    assert_eq!(run.recreated(), vec!["efidisk0".to_owned()]);
+
+    let (mut run, _) = VmRun::start(job(true), bytes(), RecordRead::Found(record()));
+    run.parents(ParentAnswer::NotAsked, ParentAnswer::NotAsked);
+    run.open(open_input("lodestore-verify", bytes(), SEEN))
+        .unwrap();
+    assert!(run.recreated().is_empty());
+}
+
+#[test]
 fn vm_run_record_changed_reads_everything_in_full() {
     let (mut run, _) = VmRun::start(job(false), bytes(), RecordRead::Found(record()));
     run.parents(answer(1), ParentAnswer::NotAsked);

@@ -375,6 +375,20 @@ impl VmRun {
         Ok(plans)
     }
 
+    /// The disks the provider answered `new` for, by canonical name. Proxmox VE
+    /// drops their main bitmap and starts an empty one when the access is set
+    /// up, and a failed run merges only the writes since then into it. A
+    /// marker or record that vouched for the dropped bitmap must not outlive
+    /// it, so the executor removes every marker of these disks' nodes after
+    /// `open` and before the access is set up.
+    pub fn recreated(&self) -> Vec<String> {
+        self.disks
+            .iter()
+            .filter(|d| d.pre.answer(&d.name) == Some("new"))
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
     fn disk(&self, name: &str) -> Option<&DiskRun> {
         self.disks.iter().find(|d| d.name == name)
     }
