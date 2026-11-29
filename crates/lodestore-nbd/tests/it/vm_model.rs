@@ -19,8 +19,8 @@ use lodestore_format::pb;
 use lodestore_format::source::{Meta, SourceKey};
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::vm::{
-    self, ConsumerRecord, DiskVerification, FsFreeze, SliceTable, VerificationResult, VmMeta,
-    VmMode, VmSnapshot, load_vm_disk, marker_name, pending_marker_name, pve_device, table_digest,
+    self, ConsumerRecord, DiskVerification, FsFreeze, SliceTable, VmMeta, VmMode, VmSnapshot,
+    load_vm_disk, marker_name, pending_marker_name, pve_device, table_digest,
 };
 use lodestore_format::vm_binding::{
     BitmapState, CatalogRow, CompareResult, ParentAnswer, ParentDisk, ParentPurpose, ParentQuery,
@@ -98,6 +98,7 @@ impl Stage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum WriteStage {
     AfterSetup,
     AfterRead,
@@ -183,6 +184,8 @@ pub enum Tamper {
     OkBeforeCommit,
     TeardownWithoutMerge,
     PendingMarkerIgnored,
+    /// The executor leaves the markers of a disk answered `new` where they are.
+    KeepMarkersOnNew,
 }
 
 // ---------------------------------------------------------------------------
@@ -867,6 +870,15 @@ impl Lab {
             })
             .map_err(|r| format!("open refused: {}", r.code()))?;
 
+        if self.tamper != Some(Tamper::KeepMarkersOnNew)
+            && let Some(q) = self.qemu.as_mut().filter(|_| self.running)
+        {
+            for name in run.recreated() {
+                if let Some(i) = names.iter().position(|n| *n == name) {
+                    q.nodes[i].markers.clear();
+                }
+            }
+        }
         let frozen: Vec<Vec<u8>> = self.guests.iter().map(|g| g.data.clone()).collect();
         let mut setups = Vec::with_capacity(disks);
         for (i, name) in names.iter().enumerate() {
@@ -985,7 +997,7 @@ impl Lab {
         if let Some(actions) = failure {
             let mut exec = self.execute(&mut run, actions, &spec_fail(spec, false), false);
             self.finish_run(&mut exec, &mut report, false);
-            self.teardown(false);
+            self.teardown(store_index(store), false);
             self.reports.push(report);
             return unexpected("a disk could not be read");
         }
@@ -1033,7 +1045,7 @@ impl Lab {
             let mut exec = self.execute(&mut run, actions, &spec_fail(spec, false), false);
             let ok_before = self.tamper == Some(Tamper::OkBeforeCommit);
             self.finish_run(&mut exec, &mut report, false);
-            self.teardown(ok_before);
+            self.teardown(store_index(store), ok_before);
             self.reports.push(report);
             return Ok(());
         }
@@ -1097,7 +1109,7 @@ impl Lab {
         }
         self.guest_write_during_after_ok(spec, &exec, &mut report);
         let success = exec.reply == Some(true) && !exec.hook_failed && exec.crashed.is_none();
-        self.teardown(success);
+        self.teardown(store_index(store), success);
         report.ok = exec.reply == Some(true) && exec.crashed.is_none();
         let expected_ok = spec.fail_at.is_none() || report.failed_at.is_none();
         self.reports.push(report.clone());
@@ -1126,17 +1138,14 @@ impl Lab {
         report.action_failed = exec.action_failed;
     }
 
-    /// The write of the guest in the window between the OK and the teardown
-    /// is made by `guest_write_during_after_ok`; the teardown of every disk
-    /// follows.
-    fn teardown(&mut self, success: bool) {
+    /// The teardown of the backup access of the storage the run used, on every
+    /// disk; the bitmaps of the other storage are not touched.
+    fn teardown(&mut self, store: usize, success: bool) {
         if self.running
             && let Some(q) = self.qemu.as_mut()
         {
             for disk in 0..q.nodes.len() {
-                for store in 0..STORES.len() {
-                    q.teardown(disk, store, success);
-                }
+                q.teardown(disk, store, success);
             }
         }
     }
@@ -1345,7 +1354,12 @@ async fn upload(
         }
     };
     let (_, export) = server.await.unwrap();
-    (result, (export.bytes_read(), export.reads_outside_dirty()))
+    let outside = if ranges.is_some() {
+        export.reads_outside_dirty()
+    } else {
+        0
+    };
+    (result, (export.bytes_read(), outside))
 }
 
 async fn read_disk<I: ImageSource>(
@@ -1359,23 +1373,4 @@ async fn read_disk<I: ImageSource>(
     writer
         .vm_disk(name, source, parent, reason, options, &|_| {})
         .await
-}
-
-/// Counts of what the runs of a case did, for the minimums of a property.
-pub fn reasons_of(reports: &[RunReport]) -> BTreeMap<&'static str, u64> {
-    let mut out = BTreeMap::new();
-    for report in reports {
-        for reason in report.reasons() {
-            *out.entry(reason.as_str()).or_insert(0) += 1;
-        }
-    }
-    out
-}
-
-pub fn results_of(report: &RunReport) -> Vec<(&str, VerificationResult)> {
-    report
-        .disks
-        .iter()
-        .filter_map(|d| d.compare.as_ref().map(|c| (d.name.as_str(), c.result())))
-        .collect()
 }
