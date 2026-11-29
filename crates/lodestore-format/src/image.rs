@@ -272,6 +272,17 @@ pub enum FullReason {
     GenMismatch,
     SizeChanged,
     SourceChanged,
+    BitmapRecreated,
+    BitmapOtherConsumer,
+    VmStopped,
+    Verification,
+    TpmState,
+    ParentUnverified,
+    ParentUnreliable,
+    UnalignedDirty,
+    VmStateLoaded,
+    RecordChanged,
+    DiskShared,
 }
 
 impl FullReason {
@@ -291,7 +302,32 @@ impl FullReason {
         FullReason::SourceChanged,
     ];
 
-    pub const ALL: [FullReason; 11] = Self::IMAGE;
+    /// Every code: the image codes first, then those of virtual machines
+    /// (ADR 0009), in the order `vm-binding-vectors.json` freezes.
+    pub const ALL: [FullReason; 22] = [
+        FullReason::NoBitmap,
+        FullReason::BitmapMissing,
+        FullReason::NoState,
+        FullReason::StateUnreadable,
+        FullReason::NoParent,
+        FullReason::ParentNotNewest,
+        FullReason::ParentUnreadable,
+        FullReason::NameChanged,
+        FullReason::GenMismatch,
+        FullReason::SizeChanged,
+        FullReason::SourceChanged,
+        FullReason::BitmapRecreated,
+        FullReason::BitmapOtherConsumer,
+        FullReason::VmStopped,
+        FullReason::Verification,
+        FullReason::TpmState,
+        FullReason::ParentUnverified,
+        FullReason::ParentUnreliable,
+        FullReason::UnalignedDirty,
+        FullReason::VmStateLoaded,
+        FullReason::RecordChanged,
+        FullReason::DiskShared,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -306,6 +342,17 @@ impl FullReason {
             FullReason::GenMismatch => "gen_mismatch",
             FullReason::SizeChanged => "size_changed",
             FullReason::SourceChanged => "source_changed",
+            FullReason::BitmapRecreated => "bitmap_recreated",
+            FullReason::BitmapOtherConsumer => "bitmap_other_consumer",
+            FullReason::VmStopped => "vm_stopped",
+            FullReason::Verification => "verification",
+            FullReason::TpmState => "tpm_state",
+            FullReason::ParentUnverified => "parent_unverified",
+            FullReason::ParentUnreliable => "parent_unreliable",
+            FullReason::UnalignedDirty => "unaligned_dirty",
+            FullReason::VmStateLoaded => "vm_state_loaded",
+            FullReason::RecordChanged => "record_changed",
+            FullReason::DiskShared => "disk_shared",
         }
     }
 
