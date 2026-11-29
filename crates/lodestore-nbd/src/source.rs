@@ -3,7 +3,7 @@ use lodestore_format::{Error as FormatError, Result as FormatResult};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::wire::{STATE_DIRTY, STATE_ZERO};
-use crate::{Client, Descriptor, Error};
+use crate::{Client, Descriptor, Error, TrimOutcome};
 
 pub const MAX_PIECES: usize = 65_536;
 pub const MAX_STATUS_STEPS: usize = 1024;
@@ -11,6 +11,8 @@ pub const MAX_STATUS_STEPS: usize = 1024;
 pub struct NbdSource<S> {
     client: Client<S>,
     dirty_only: bool,
+    trim_after_read: bool,
+    trim_failures: u64,
 }
 
 fn fail(what: &str) -> FormatError {
@@ -76,6 +78,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> NbdSource<S> {
         Self {
             client,
             dirty_only: false,
+            trim_after_read: false,
+            trim_failures: 0,
         }
     }
 
@@ -87,12 +91,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> NbdSource<S> {
         }
     }
 
+    pub fn trim_after_read(mut self, on: bool) -> Self {
+        self.trim_after_read = on;
+        self
+    }
+
+    pub fn trim_failures(&self) -> u64 {
+        self.trim_failures
+    }
+
     pub fn into_client(self) -> Client<S> {
         self.client
     }
 
     pub fn has_context(&self, name: &str) -> bool {
         self.client.has_context(name)
+    }
+
+    async fn release(&mut self, start: u64, end: u64) -> FormatResult<()> {
+        let max = u64::from(self.client.max_read());
+        let mut pos = start;
+        while pos < end {
+            let n = u32::try_from((end - pos).min(max)).map_err(|_| fail("the NBD trim length"))?;
+            match self.client.trim(pos, n).await.map_err(io)? {
+                TrimOutcome::Done => pos += u64::from(n),
+                TrimOutcome::Refused(_) => {
+                    self.trim_failures += 1;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn window(&self, offset: u64, len: u64) -> FormatResult<(u64, u64)> {
@@ -218,6 +247,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ImageSource for NbdSource<S> {
                 .map_err(io)?;
             buf.extend_from_slice(&part);
             pos += n;
+        }
+        if self.trim_after_read && self.client.can_trim() {
+            self.release(start, end).await?;
         }
         let head = usize::try_from(offset - start).map_err(|_| fail("the NBD read offset"))?;
         buf.drain(..head);

@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use lodestore_nbd::wire::*;
-use lodestore_nbd::{Client, Error, Limits, MemExport, serve};
+use lodestore_nbd::{Client, Error, Limits, MemExport, TrimOutcome, serve};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 const D: u16 = REPLY_FLAG_DONE;
@@ -984,4 +984,182 @@ async fn client_reads_many_descending_holes_fast() {
         ascending < Duration::from_secs(10),
         "{N} ascending holes took {ascending:?}"
     );
+}
+
+fn trim_handshake(size: u64, flags: u16) -> Vec<u8> {
+    use script::*;
+    let mut v = through_contexts(&[]);
+    let mut p = INFO_EXPORT.to_be_bytes().to_vec();
+    p.extend_from_slice(&size.to_be_bytes());
+    p.extend_from_slice(&flags.to_be_bytes());
+    v.extend(info(&p));
+    v.extend(ack(OPT_GO));
+    v
+}
+
+fn simple_reply(errno: u32, cookie: u64) -> Vec<u8> {
+    let mut v = SIMPLE_REPLY_MAGIC.to_be_bytes().to_vec();
+    v.extend_from_slice(&errno.to_be_bytes());
+    v.extend_from_slice(&cookie.to_be_bytes());
+    v
+}
+
+const TRIMMABLE: u16 = FLAG_HAS_FLAGS | FLAG_READ_ONLY | FLAG_SEND_TRIM;
+
+async fn trim_client(reply: &[u8], flags: u16) -> (Client<DuplexStream>, DuplexStream) {
+    let (client, server) = scripted(&[trim_handshake(M, flags), reply.to_vec()].concat()).await;
+    let client = Client::handshake(client, "", &[], limits()).await.unwrap();
+    (client, server)
+}
+
+#[tokio::test(start_paused = true)]
+async fn trim_wrong_cookie() {
+    use script::*;
+    let rows = [
+        ("simple reply for another cookie", simple_reply(0, 9)),
+        (
+            "NONE chunk for another cookie",
+            structured_chunk(D, REPLY_NONE, 9, &[]),
+        ),
+        (
+            "error chunk for another cookie",
+            error(D, REPLY_ERROR, 9, EIO, b""),
+        ),
+        (
+            "NONE chunk without DONE",
+            structured_chunk(0, REPLY_NONE, 1, &[]),
+        ),
+        (
+            "NONE chunk with a payload",
+            structured_chunk(D, REPLY_NONE, 1, &[0; 4]),
+        ),
+        ("data in a trim reply", data(D, 1, 0, &[0; 16])),
+        (
+            "error chunk without DONE",
+            error(0, REPLY_ERROR, 1, EIO, b""),
+        ),
+        ("bad reply magic", vec![0; 16]),
+    ];
+    for (name, bytes) in rows {
+        let (mut client, _server) = trim_client(&bytes, TRIMMABLE).await;
+        expect(name, Kind::Protocol, client.trim(0, 4096).await);
+        expect(name, Kind::Closed, client.trim(0, 4096).await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn trim_refusal_leaves_the_client_usable() {
+    use script::*;
+    let replies = [
+        simple_reply(EIO, 1),
+        simple_reply(0, 2),
+        error(D, REPLY_ERROR, 3, EPERM, b"no"),
+        structured_chunk(D, REPLY_NONE, 4, &[]),
+    ]
+    .concat();
+    let (mut client, _server) = trim_client(&replies, TRIMMABLE).await;
+    assert!(client.can_trim());
+    assert_eq!(
+        client.trim(0, 4096).await.unwrap(),
+        TrimOutcome::Refused(EIO)
+    );
+    assert_eq!(client.trim(0, 4096).await.unwrap(), TrimOutcome::Done);
+    assert_eq!(
+        client.trim(0, 4096).await.unwrap(),
+        TrimOutcome::Refused(EPERM)
+    );
+    assert_eq!(client.trim(0, 4096).await.unwrap(), TrimOutcome::Done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trim_is_refused_without_the_flag_and_outside_the_export() {
+    let (mut client, _server) = trim_client(&[], FLAG_HAS_FLAGS | FLAG_READ_ONLY).await;
+    assert!(!client.can_trim());
+    expect("no flag", Kind::Protocol, client.trim(0, 4096).await);
+    let (mut client, _server) = trim_client(&[], TRIMMABLE).await;
+    expect("past the end", Kind::Protocol, client.trim(M, 1).await);
+    expect("empty", Kind::Protocol, client.trim(0, 0).await);
+}
+
+fn dirty_only_prefix(contexts: &[(u32, &str)]) -> Vec<u8> {
+    use script::*;
+    let mut v = greeting();
+    v.extend(ack(OPT_STRUCTURED_REPLY));
+    for (id, name) in contexts {
+        v.extend(context(*id, name));
+    }
+    v.extend(ack(OPT_SET_META_CONTEXT));
+    v.extend(info_export(M));
+    v.extend(ack(OPT_GO));
+    v
+}
+
+#[tokio::test(start_paused = true)]
+async fn dirty_only_unrequested_context() {
+    let b0 = format!("{BITMAP_CONTEXT_PREFIX}b0");
+    let other = format!("{BITMAP_CONTEXT_PREFIX}other");
+    let rows: [(&str, Vec<(u32, &str)>); 5] = [
+        (
+            "base:allocation as well",
+            vec![(1, CONTEXT_ALLOCATION), (2, &b0)],
+        ),
+        ("another bitmap", vec![(1, &other)]),
+        (
+            "another bitmap and the asked one",
+            vec![(1, &b0), (2, &other)],
+        ),
+        ("nothing confirmed", vec![]),
+        ("the same context twice", vec![(1, &b0), (2, &b0)]),
+    ];
+    for (name, contexts) in rows {
+        let (client, _server) = scripted(&dirty_only_prefix(&contexts)).await;
+        let got = Client::handshake_dirty_only(client, "", "b0", limits()).await;
+        expect(name, Kind::Protocol, got.map(|_| ()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dirty_only_descriptor_past_request() {
+    use script::*;
+    let b0 = format!("{BITMAP_CONTEXT_PREFIX}b0");
+    let hs = dirty_only_prefix(&[(1, &b0)]);
+    let rows = [
+        (
+            "one descriptor past the request",
+            status(D, 1, 1, &[(8192, 0)]),
+        ),
+        (
+            "two descriptors past the request",
+            status(D, 1, 1, &[(4096, 0), (1, 1)]),
+        ),
+        ("a base:allocation chunk", status(D, 1, 2, &[(4096, 0)])),
+        (
+            "base:allocation after the dirty chunk",
+            [status(0, 1, 1, &[(4096, 0)]), status(D, 1, 2, &[(4096, 0)])].concat(),
+        ),
+        ("an empty descriptor", status(D, 1, 1, &[(0, 0)])),
+        ("no descriptors", status(D, 1, 1, &[])),
+        ("no chunk at all", structured_chunk(D, REPLY_NONE, 1, &[])),
+        (
+            "a repeated dirty chunk",
+            [status(0, 1, 1, &[(4096, 1)]), status(D, 1, 1, &[(4096, 1)])].concat(),
+        ),
+        ("a flag the context lacks", status(D, 1, 1, &[(4096, 2)])),
+    ];
+    for (name, reply) in rows {
+        let (client, _server) = scripted(&[hs.clone(), reply].concat()).await;
+        let mut client = Client::handshake_dirty_only(client, "", "b0", limits())
+            .await
+            .unwrap();
+        expect(name, Kind::Protocol, client.block_status(0, 4096).await);
+    }
+
+    let ok = status(D, 1, 1, &[(4000, 0), (96, 1)]);
+    let (client, _server) = scripted(&[hs, ok].concat()).await;
+    let mut client = Client::handshake_dirty_only(client, "", "b0", limits())
+        .await
+        .unwrap();
+    let got = client.block_status(0, 4096).await.unwrap();
+    assert!(got.allocation.is_empty());
+    assert_eq!(got.dirty.unwrap().len(), 2);
 }

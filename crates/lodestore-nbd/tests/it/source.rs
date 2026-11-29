@@ -1,7 +1,7 @@
 use lodestore_format::image::{ImageExtent, ImageSource};
 use lodestore_nbd::source::{MAX_PIECES, MAX_STATUS_STEPS};
 use lodestore_nbd::wire::{
-    BITMAP_CONTEXT_PREFIX, CONTEXT_ALLOCATION, FLAG_FIXED_NEWSTYLE, FLAG_NO_ZEROES, IHAVEOPT,
+    BITMAP_CONTEXT_PREFIX, CONTEXT_ALLOCATION, EIO, FLAG_FIXED_NEWSTYLE, FLAG_NO_ZEROES, IHAVEOPT,
     NBDMAGIC, OPT_SET_META_CONTEXT, OPT_STRUCTURED_REPLY, REP_ACK, REP_META_CONTEXT, STATE_DIRTY,
     STATE_ZERO, option_reply,
 };
@@ -340,6 +340,7 @@ async fn nbd_source_caps_status_steps() {
 
 async fn with_dirty_source<E: Export, T>(
     export: &mut E,
+    trim: bool,
     f: impl AsyncFnOnce(&mut NbdSource<tokio::io::DuplexStream>) -> T,
 ) -> T {
     let limits = Limits::default();
@@ -349,7 +350,7 @@ async fn with_dirty_source<E: Export, T>(
         let client = Client::handshake_dirty_only(c, "", "b0", limits)
             .await
             .unwrap();
-        let mut source = NbdSource::dirty_only(client);
+        let mut source = NbdSource::dirty_only(client).trim_after_read(trim);
         let out = f(&mut source).await;
         source.into_client().disconnect().await.unwrap();
         out
@@ -366,7 +367,7 @@ async fn dirty_only_reads_only_dirty() {
     let mut export = MemExport::new(data.clone())
         .with_bitmap("b0", dirty)
         .pve_strict(true);
-    with_dirty_source(&mut export, async |s| {
+    with_dirty_source(&mut export, false, async |s| {
         assert!(s.has_dirty());
         assert_eq!(
             s.extents(0, 20 * M).await.unwrap(),
@@ -421,4 +422,56 @@ async fn strict_export_refuses_full_handshake() {
     })
     .await;
     assert!(export.reads_outside_dirty() > 0);
+}
+
+#[tokio::test]
+async fn trim_after_read_trims_each_range() {
+    let data = pattern(8 * M);
+    let mut export = MemExport::new(data.clone())
+        .with_bitmap("b0", vec![M..2 * M, 3 * M..3 * M + 64 * K])
+        .send_trim(true);
+    with_dirty_source(&mut export, true, async |s| {
+        assert_eq!(
+            s.read(M, M as usize).await.unwrap(),
+            data[(M as usize)..(2 * M as usize)]
+        );
+        assert_eq!(
+            s.read(3 * M, (64 * K) as usize).await.unwrap(),
+            data[(3 * M as usize)..(3 * M + 64 * K) as usize]
+        );
+        assert_eq!(s.trim_failures(), 0);
+    })
+    .await;
+    assert_eq!(export.trims(), vec![M..2 * M, 3 * M..3 * M + 64 * K]);
+}
+
+#[tokio::test]
+async fn trim_skipped_without_flag() {
+    let mut export = MemExport::new(pattern(4 * M)).with_bitmap("b0", vec![0..M]);
+    with_dirty_source(&mut export, true, async |s| {
+        s.read(0, M as usize).await.unwrap();
+        assert_eq!(s.trim_failures(), 0);
+    })
+    .await;
+    assert!(export.trims().is_empty());
+}
+
+#[tokio::test]
+async fn trim_refusal_is_counted() {
+    let data = pattern(4 * M);
+    let mut export = MemExport::new(data.clone())
+        .with_bitmap("b0", vec![0..2 * M])
+        .send_trim(true)
+        .trim_errno(EIO);
+    with_dirty_source(&mut export, true, async |s| {
+        assert_eq!(s.read(0, M as usize).await.unwrap(), data[..M as usize]);
+        assert_eq!(s.trim_failures(), 1);
+        assert_eq!(
+            s.read(M, M as usize).await.unwrap(),
+            data[M as usize..(2 * M) as usize]
+        );
+        assert_eq!(s.trim_failures(), 2);
+    })
+    .await;
+    assert!(export.trims().is_empty());
 }

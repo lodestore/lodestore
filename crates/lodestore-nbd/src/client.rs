@@ -1,14 +1,14 @@
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::wire::{
-    BITMAP_CONTEXT_PREFIX, CMD_BLOCK_STATUS, CMD_DISC, CMD_READ, CONTEXT_ALLOCATION,
-    FLAG_FIXED_NEWSTYLE, FLAG_HAS_FLAGS, FLAG_NO_ZEROES, FLAG_READ_ONLY, IHAVEOPT, INFO_BLOCK_SIZE,
-    INFO_EXPORT, NBDMAGIC, OPT_GO, OPT_REPLY_MAGIC, OPT_SET_META_CONTEXT, OPT_STRUCTURED_REPLY,
-    REP_ACK, REP_ERROR_BIT, REP_INFO, REP_META_CONTEXT, REPLY_BLOCK_STATUS, REPLY_ERROR_BIT,
-    REPLY_ERROR_OFFSET, REPLY_FLAG_DONE, REPLY_NONE, REPLY_OFFSET_DATA, REPLY_OFFSET_HOLE,
-    SIMPLE_REPLY_MAGIC, STATE_DIRTY, STATE_HOLE, STATE_ZERO, STRUCTURED_REPLY_MAGIC, Take,
-    option_request, read_exact, read_exact_bounded, read_u16, read_u32, read_u64, request,
-    to_usize, within,
+    BITMAP_CONTEXT_PREFIX, CMD_BLOCK_STATUS, CMD_DISC, CMD_READ, CMD_TRIM, CONTEXT_ALLOCATION,
+    FLAG_FIXED_NEWSTYLE, FLAG_HAS_FLAGS, FLAG_NO_ZEROES, FLAG_READ_ONLY, FLAG_SEND_TRIM, IHAVEOPT,
+    INFO_BLOCK_SIZE, INFO_EXPORT, NBDMAGIC, OPT_GO, OPT_REPLY_MAGIC, OPT_SET_META_CONTEXT,
+    OPT_STRUCTURED_REPLY, REP_ACK, REP_ERROR_BIT, REP_INFO, REP_META_CONTEXT, REPLY_BLOCK_STATUS,
+    REPLY_ERROR_BIT, REPLY_ERROR_OFFSET, REPLY_FLAG_DONE, REPLY_NONE, REPLY_OFFSET_DATA,
+    REPLY_OFFSET_HOLE, SIMPLE_REPLY_MAGIC, STATE_DIRTY, STATE_HOLE, STATE_ZERO,
+    STRUCTURED_REPLY_MAGIC, Take, option_request, read_exact, read_exact_bounded, read_u16,
+    read_u32, read_u64, request, to_usize, within,
 };
 use crate::{Error, Limits, NbdUri, Result};
 
@@ -38,11 +38,18 @@ pub struct BlockStatus {
     pub dirty: Option<Vec<Descriptor>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrimOutcome {
+    Done,
+    Refused(u32),
+}
+
 pub struct Client<S> {
     stream: S,
     limits: Limits,
     size: u64,
     read_only: bool,
+    can_trim: bool,
     block: BlockSize,
     alloc_id: Option<u32>,
     bitmaps: Vec<(String, Option<u32>)>,
@@ -53,6 +60,7 @@ pub struct Client<S> {
 struct Negotiated {
     size: u64,
     read_only: bool,
+    can_trim: bool,
     block: BlockSize,
     alloc_id: Option<u32>,
     ids: Vec<Option<u32>>,
@@ -286,6 +294,7 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Negotiated {
         size,
         read_only: flags & FLAG_HAS_FLAGS != 0 && flags & FLAG_READ_ONLY != 0,
+        can_trim: flags & FLAG_HAS_FLAGS != 0 && flags & FLAG_SEND_TRIM != 0,
         block,
         alloc_id,
         ids,
@@ -377,6 +386,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
             limits,
             size: n.size,
             read_only: n.read_only,
+            can_trim: n.can_trim,
             block: n.block,
             alloc_id: n.alloc_id,
             bitmaps: bitmaps.iter().map(|b| (*b).to_owned()).zip(n.ids).collect(),
@@ -399,6 +409,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
 
     pub fn block_size(&self) -> BlockSize {
         self.block
+    }
+
+    pub fn can_trim(&self) -> bool {
+        self.can_trim
     }
 
     pub fn has_dirty(&self) -> bool {
@@ -675,6 +689,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                 return Ok(BlockStatus { allocation, dirty });
             }
         }
+    }
+
+    /// Releases `len` bytes at `offset`, cut into parts the server accepts. A refusal is reported, a protocol violation breaks the client.
+    pub async fn trim(&mut self, offset: u64, len: u32) -> Result<TrimOutcome> {
+        self.guard()?;
+        if !self.can_trim {
+            return protocol("the export does not accept TRIM");
+        }
+        if len == 0
+            || offset
+                .checked_add(u64::from(len))
+                .is_none_or(|e| e > self.size)
+        {
+            return protocol("a trim outside the export");
+        }
+        let limits = self.limits;
+        within(&limits, self.trim_inner(offset, len)).await
+    }
+
+    async fn trim_inner(&mut self, offset: u64, len: u32) -> Result<TrimOutcome> {
+        let part = u64::from(self.max_read());
+        let end = offset + u64::from(len);
+        let mut pos = offset;
+        while pos < end {
+            let n = (end - pos).min(part);
+            if let TrimOutcome::Refused(errno) = self.trim_once(pos, n as u32).await? {
+                return Ok(TrimOutcome::Refused(errno));
+            }
+            pos += n;
+        }
+        Ok(TrimOutcome::Done)
+    }
+
+    async fn trim_once(&mut self, offset: u64, len: u32) -> Result<TrimOutcome> {
+        self.broken = true;
+        let cookie = self.next_cookie();
+        self.send(&request(CMD_TRIM, cookie, offset, len)).await?;
+        let outcome = match self.read_header(cookie).await? {
+            Header::Simple { errno: 0 } => TrimOutcome::Done,
+            Header::Simple { errno } => TrimOutcome::Refused(errno),
+            Header::Chunk {
+                flags,
+                ty: REPLY_NONE,
+                len: 0,
+            } if flags & REPLY_FLAG_DONE != 0 => TrimOutcome::Done,
+            Header::Chunk { flags, ty, len } if ty & REPLY_ERROR_BIT != 0 => {
+                let Error::Remote { errno, .. } = self.read_error_chunk(ty, len).await? else {
+                    return protocol("an error chunk that is not an error");
+                };
+                if flags & REPLY_FLAG_DONE == 0 {
+                    return protocol("an error chunk that does not end the reply");
+                }
+                TrimOutcome::Refused(errno)
+            }
+            Header::Chunk { .. } => return protocol("an unexpected reply to a trim"),
+        };
+        self.broken = false;
+        Ok(outcome)
     }
 
     pub async fn disconnect(mut self) -> Result<()> {
