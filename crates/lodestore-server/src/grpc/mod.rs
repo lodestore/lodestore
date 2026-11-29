@@ -2,6 +2,7 @@ pub mod agent;
 mod capped;
 pub mod dispatch;
 pub mod enrollment;
+pub mod parent_table;
 pub mod registry;
 pub mod restore;
 pub mod sas_reissue;
