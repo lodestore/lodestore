@@ -8,15 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use lodestore_format::crypto::{BLOB_TYPE_TREE, BlobId};
-use lodestore_format::image::ImageState;
+use lodestore_format::image::{FullReason, ImageState, ReadMode};
 use lodestore_format::index::open_shard;
 use lodestore_format::pack::{ENTRY_LEN, PACK_MAGIC, PACK_PREFIX_LEN, read_pack_header};
-use lodestore_format::pb::{Node, NodeType};
+use lodestore_format::pb::{Node, NodeType, Snapshot, Tree};
 use lodestore_format::reader::Reader;
 use lodestore_format::repo::Repository;
-use lodestore_format::source::SourceKey;
+use lodestore_format::source::{self, SourceKey};
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::tree::decode_tree;
+use lodestore_format::vm::{
+    DiskVerification, FsFreeze, VerificationResult, VmDiskInfo, VmMeta, VmMode, encode_disks,
+};
 use lodestore_nbd::{Client, serve};
 use lodestore_proto::agent::v1::plan_item::Kind;
 use lodestore_proto::agent::v1::{
@@ -320,6 +323,83 @@ fn nbd_transcripts() -> Result<Seeds, String> {
     Ok(out)
 }
 
+fn vm_file(name: &[u8]) -> Node {
+    Node {
+        name: name.to_vec(),
+        r#type: NodeType::File as i32,
+        size: 8,
+        ..Default::default()
+    }
+}
+
+fn vm_dir(name: &[u8]) -> Node {
+    Node {
+        name: name.to_vec(),
+        r#type: NodeType::Dir as i32,
+        ..Default::default()
+    }
+}
+
+/// A manifest, its source, a top tree, a `/config` listing and a disk list
+/// that a snapshot of a VM holds.
+fn vm_layout_seeds() -> lodestore_format::Result<Seeds> {
+    let key = SourceKey::proxmox_vm("cluster", "0b0e6b8e-6d4f-4c1a-9a43-3f6c4b8e2a11")?;
+    let meta = VmMeta {
+        mode: VmMode::Snapshot,
+        fs_freeze: FsFreeze::Frozen,
+        vm_uuid: Some("0b0e6b8e-6d4f-4c1a-9a43-3f6c4b8e2a11".to_owned()),
+        vmgenid: Some("5d8f5c0e-7b35-4c0d-9d5c-0d1f0e6f9a42".to_owned()),
+    }
+    .to_meta()?;
+    let mut out = Seeds::new();
+    if let Some(source) = source::encode(&key, &meta)? {
+        out.push(("vm_layout", source.encode_to_vec()));
+        let snapshot = Snapshot {
+            paths: vec![b"/disks".to_vec()],
+            source: Some(source),
+            ..Default::default()
+        };
+        out.push(("vm_layout", snapshot.encode_to_vec()));
+    }
+    let top = Tree {
+        nodes: vec![vm_dir(b"config"), vm_dir(b"disks")],
+    };
+    let config = Tree {
+        nodes: vec![
+            vm_file(b"disks"),
+            vm_file(b"qemu-server.conf"),
+            vm_file(b"qemu-server.fw"),
+        ],
+    };
+    out.push(("vm_layout", top.encode_to_vec()));
+    out.push(("vm_layout", config.encode_to_vec()));
+    let disk = |name: &str, read_mode, full_reason, verification| VmDiskInfo {
+        name: name.to_owned(),
+        size: 6 << 20,
+        read_mode,
+        full_reason,
+        bytes_read: 6 << 20,
+        bytes_new: 1 << 20,
+        verification,
+    };
+    let disks = [
+        disk(
+            "scsi0",
+            ReadMode::Incremental,
+            None,
+            Some(DiskVerification {
+                result: VerificationResult::Matched,
+                snapshot: [7; 32],
+                checked: 1,
+                total: 2,
+            }),
+        ),
+        disk("efidisk0", ReadMode::Full, Some(FullReason::NoParent), None),
+    ];
+    out.push(("vm_layout", encode_disks(&disks)?));
+    Ok(out)
+}
+
 pub fn seeds(fixtures: &Path) -> Seeds {
     try_seeds(fixtures).unwrap_or_else(|e| panic!("seed inputs: {e}"))
 }
@@ -601,6 +681,7 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
         b"lodestore-agent 1.2.3 x86_64".to_vec(),
     ));
     out.extend(listing_seeds());
+    out.extend(vm_layout_seeds().map_err(|e| format!("VM layout seeds: {e}"))?);
     out.extend(nbd_transcripts()?);
     out.extend(
         restore_plan_seeds()
