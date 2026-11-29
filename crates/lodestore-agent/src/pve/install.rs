@@ -9,13 +9,14 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::config::valid_storage_id;
 use crate::discovery::proxmox::{
     DPKG_STATUS, PLUGIN_FILE, PLUGIN_MARKER_DIR, PROVIDER_FILE, node_name_valid, parse_members,
     pve_manager_version,
 };
 use crate::discovery::{MAX_PLUGIN_MARKER, MAX_PVE_FILE_BYTES, read_bounded};
 use crate::identity::{write_atomic, write_private_file};
-use crate::pve::{MIN_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL, STORAGE_ID};
+use crate::pve::{MIN_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL, STORAGE_ID, VERIFY_STORAGE_ID};
 use crate::update::switch::SERVICE;
 
 pub const MIN_PVE_MANAGER: &str = "9.2.33";
@@ -63,6 +64,8 @@ impl Default for InstallRoots {
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     pub allow_guest_in_place: bool,
+    /// The storage fleecing of machine backups uses on this node.
+    pub fleecing_storage: Option<String>,
     pub wait: Duration,
 }
 
@@ -326,11 +329,14 @@ fn writable_by_others(perl: &Path) -> Option<PathBuf> {
         .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| unsafe_owner_or_mode(&m)))
 }
 
-/// Sets `restore.allow_guest_in_place: true` in this node's `agent.yaml` and
-/// restarts the agent. Only a root shell on the node gets here; the server
-/// has no path to this file.
-fn allow_guest_in_place(
+/// Sets `{section}.{key}` in this node's `agent.yaml` and restarts the agent.
+/// Only a root shell on the node gets here; the server has no path to this
+/// file.
+fn set_agent_yaml(
     path: &Path,
+    section: &str,
+    key: &str,
+    value: yaml_serde::Value,
     commands: &dyn Commands,
     out: &mut dyn Write,
 ) -> Result<(), InstallError> {
@@ -347,14 +353,23 @@ fn allow_guest_in_place(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Value::Null, None),
         Err(e) => return Err(failed(path.display())(e)),
     };
-    if doc["restore"]["allow_guest_in_place"] == Value::Bool(true) {
+    if doc[section][key] == value {
         return Ok(());
     }
     let mapping = |v: &Value| matches!(v, Value::Null | Value::Mapping(_));
-    if !mapping(&doc) || !mapping(&doc["restore"]) {
-        return Err(invalid(&"the file and its `restore` key must be mappings"));
+    if !mapping(&doc) || !mapping(&doc[section]) {
+        return Err(invalid(&format!(
+            "the file and its `{section}` key must be mappings"
+        )));
     }
-    doc["restore"]["allow_guest_in_place"] = Value::Bool(true);
+    let shown = match &value {
+        Value::String(text) => text.clone(),
+        other => yaml_serde::to_string(other)
+            .map_err(|e| invalid(&e))?
+            .trim()
+            .to_owned(),
+    };
+    doc[section][key] = value;
     let text = yaml_serde::to_string(&doc).map_err(|e| invalid(&e))?;
     match mode {
         Some(mode) => write_atomic(path, text.as_bytes(), mode),
@@ -363,7 +378,7 @@ fn allow_guest_in_place(
     .map_err(failed(path.display()))?;
     let _ = writeln!(
         out,
-        "set restore.allow_guest_in_place: true in {} (comments in that file are not kept)",
+        "set {section}.{key}: {shown} in {} (comments in that file are not kept)",
         path.display()
     );
     commands
@@ -518,21 +533,84 @@ fn storage_section(text: &str, id: &str) -> Option<String> {
         .map(|(kind, _)| kind.trim().to_string())
 }
 
-/// Whether `storage.cfg` already has the `lodestore` storage; a section of
-/// that name with another type is an error.
-fn lodestore_section(pve: &Path) -> Result<bool, InstallError> {
-    let text = match read_bounded(&pve.join("storage.cfg"), MAX_PVE_FILE_BYTES) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(failed("storage.cfg")(e)),
-    };
-    match storage_section(&text, STORAGE_ID) {
+fn storage_cfg(pve: &Path) -> Result<String, InstallError> {
+    match read_bounded(&pve.join("storage.cfg"), MAX_PVE_FILE_BYTES) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(failed("storage.cfg")(e)),
+    }
+}
+
+/// Whether `storage.cfg` already has the storage `id` of the Lodestore type;
+/// a section of that name with another type is an error.
+fn lodestore_section(pve: &Path, id: &str) -> Result<bool, InstallError> {
+    match storage_section(&storage_cfg(pve)?, id) {
         None => Ok(false),
         Some(kind) if kind == STORAGE_ID => Ok(true),
         Some(kind) => Err(InstallError::Failed(format!(
-            "storage.cfg already has a storage named {STORAGE_ID} of type {kind}"
+            "storage.cfg already has a storage named {id} of type {kind}"
         ))),
     }
+}
+
+/// The content types of the storage `id` of `storage.cfg`, `None` without
+/// such a section.
+fn storage_content(text: &str, id: &str) -> Option<Vec<String>> {
+    let mut content = None;
+    let mut inside = false;
+    for line in text.lines() {
+        if line.starts_with([' ', '\t']) {
+            if inside && let Some(("content", value)) = line.trim().split_once(char::is_whitespace)
+            {
+                content = Some(value.split(',').map(|c| c.trim().to_owned()).collect());
+            }
+        } else if !line.trim().is_empty() && !line.starts_with('#') {
+            inside = line
+                .split_once(':')
+                .is_some_and(|(_, name)| name.trim() == id);
+            if inside && content.is_none() {
+                content = Some(Vec::new());
+            }
+        }
+    }
+    content
+}
+
+/// The fleecing storage must exist and hold disk images.
+fn check_fleecing_storage(pve: &Path, id: &str) -> Result<(), InstallError> {
+    let refused = |why: &str| InstallError::Refused(format!("--fleecing-storage {id}: {why}"));
+    if !valid_storage_id(id) {
+        return Err(refused("this is not a storage id"));
+    }
+    match storage_content(&storage_cfg(pve)?, id) {
+        None => Err(refused("storage.cfg has no such storage")),
+        Some(content) if content.iter().any(|c| c == "images") => Ok(()),
+        Some(_) => Err(refused("the storage does not have the content type images")),
+    }
+}
+
+/// Adds the storage `id` unless `storage.cfg` has it.
+fn add_storage(pve: &Path, id: &str, commands: &dyn Commands) -> Result<(), InstallError> {
+    if lodestore_section(pve, id)? {
+        return Ok(());
+    }
+    let added = commands.run(&[
+        "pvesm",
+        "add",
+        STORAGE_ID,
+        id,
+        "--content",
+        "backup",
+        "--prune-backups",
+        "keep-all=1",
+    ]);
+    // Another node that waited at the same time may have added it first.
+    if let Err(e) = added
+        && !lodestore_section(pve, id)?
+    {
+        return Err(InstallError::Failed(e.to_string()));
+    }
+    Ok(())
 }
 
 pub fn install(
@@ -551,6 +629,9 @@ pub fn install(
         }
         Err(e) => return Err(failed(".members")(e)),
     };
+    if let Some(id) = &options.fleecing_storage {
+        check_fleecing_storage(&roots.pve, id)?;
+    }
     let version = pve_manager_version(&roots.dpkg_status);
     if !new_enough(&version) {
         let found = if version.is_empty() {
@@ -593,7 +674,24 @@ pub fn install(
     };
     put_marker(&roots.pve, &members.node, &marker.to_string())?;
     if options.allow_guest_in_place {
-        allow_guest_in_place(&roots.agent_yaml, commands, out)?;
+        set_agent_yaml(
+            &roots.agent_yaml,
+            "restore",
+            "allow_guest_in_place",
+            yaml_serde::Value::Bool(true),
+            commands,
+            out,
+        )?;
+    }
+    if let Some(id) = &options.fleecing_storage {
+        set_agent_yaml(
+            &roots.agent_yaml,
+            "pve",
+            "fleecing_storage",
+            yaml_serde::Value::String(id.clone()),
+            commands,
+            out,
+        )?;
     }
 
     let started = Instant::now();
@@ -628,24 +726,8 @@ pub fn install(
         std::thread::sleep(POLL.min(options.wait.saturating_sub(started.elapsed())));
     };
 
-    if lodestore_section(&roots.pve)? {
-        return Ok(InstallReport { nodes: states });
-    }
-    let added = commands.run(&[
-        "pvesm",
-        "add",
-        STORAGE_ID,
-        STORAGE_ID,
-        "--content",
-        "backup",
-        "--prune-backups",
-        "keep-all=1",
-    ]);
-    // Another node that waited at the same time may have added it first.
-    if let Err(e) = added
-        && !lodestore_section(&roots.pve)?
-    {
-        return Err(InstallError::Failed(e.to_string()));
+    for id in [STORAGE_ID, VERIFY_STORAGE_ID] {
+        add_storage(&roots.pve, id, commands)?;
     }
     Ok(InstallReport { nodes: states })
 }
@@ -736,12 +818,21 @@ mod tests {
             allow_guest_in_place: bool,
             commands: &Recorder,
         ) -> (Result<InstallReport, InstallError>, String) {
-            let mut out = Vec::new();
             let options = InstallOptions {
                 allow_guest_in_place,
+                fleecing_storage: None,
                 wait,
             };
-            let result = install(&self.roots, &options, commands, &mut out);
+            self.run_options(&options, commands)
+        }
+
+        pub fn run_options(
+            &self,
+            options: &InstallOptions,
+            commands: &Recorder,
+        ) -> (Result<InstallReport, InstallError>, String) {
+            let mut out = Vec::new();
+            let result = install(&self.roots, options, commands, &mut out);
             (result, String::from_utf8(out).unwrap())
         }
     }
@@ -802,18 +893,23 @@ mod tests {
                     "pvestatd",
                     "pvescheduler"
                 ],
-                vec![
-                    "pvesm",
-                    "add",
-                    "lodestore",
-                    "lodestore",
-                    "--content",
-                    "backup",
-                    "--prune-backups",
-                    "keep-all=1"
-                ],
+                add_call("lodestore"),
+                add_call("lodestore-verify"),
             ]
         );
+    }
+
+    fn add_call(id: &str) -> Vec<&str> {
+        vec![
+            "pvesm",
+            "add",
+            "lodestore",
+            id,
+            "--content",
+            "backup",
+            "--prune-backups",
+            "keep-all=1",
+        ]
     }
 
     #[test]
@@ -897,10 +993,10 @@ mod tests {
         let cluster = ready_cluster();
         let commands = Recorder::default();
         cluster.run(Duration::from_secs(5), &commands).0.unwrap();
-        assert_eq!(commands.pvesm_calls(), 1);
+        assert_eq!(commands.pvesm_calls(), 2);
         std::fs::write(
             cluster.roots.pve.join("storage.cfg"),
-            "dir: local\n\tpath /var/lib/vz\n\nlodestore: lodestore\n\tcontent backup\n\tprune-backups keep-all=1\n",
+            "dir: local\n\tpath /var/lib/vz\n\nlodestore: lodestore\n\tcontent backup\n\tprune-backups keep-all=1\n\nlodestore: lodestore-verify\n\tcontent backup\n\tprune-backups keep-all=1\n",
         )
         .unwrap();
         let files = [
@@ -967,7 +1063,10 @@ mod tests {
         impl Commands for Racer<'_> {
             fn run(&self, argv: &[&str]) -> anyhow::Result<()> {
                 if argv[0] == "pvesm" {
-                    std::fs::write(self.0, "lodestore: lodestore\n\tcontent backup\n")?;
+                    std::fs::write(
+                        self.0,
+                        "lodestore: lodestore\n\tcontent backup\n\nlodestore: lodestore-verify\n\tcontent backup\n",
+                    )?;
                     anyhow::bail!("storage ID 'lodestore' already defined");
                 }
                 Ok(())
@@ -977,6 +1076,7 @@ mod tests {
         let cfg = cluster.roots.pve.join("storage.cfg");
         let options = InstallOptions {
             allow_guest_in_place: false,
+            fleecing_storage: None,
             wait: Duration::from_secs(5),
         };
         install(&cluster.roots, &options, &Racer(&cfg), &mut io::sink()).unwrap();
@@ -989,6 +1089,121 @@ mod tests {
             &mut io::sink(),
         );
         assert_eq!(error.unwrap_err().exit_code(), 1);
+    }
+
+    #[test]
+    fn pve_install_adds_verify_storage() {
+        let cluster = ready_cluster();
+        let cfg = cluster.roots.pve.join("storage.cfg");
+        std::fs::write(
+            &cfg,
+            "dir: local\n\tpath /var/lib/vz\n\nlodestore: lodestore\n\tcontent backup\n",
+        )
+        .unwrap();
+        let commands = Recorder::default();
+        cluster.run(Duration::from_secs(5), &commands).0.unwrap();
+        let calls = commands.0.lock().unwrap().clone();
+        assert_eq!(calls.last().unwrap(), &add_call("lodestore-verify"));
+        assert_eq!(commands.pvesm_calls(), 1);
+
+        std::fs::write(
+            &cfg,
+            "lodestore: lodestore\n\tcontent backup\n\nlodestore: lodestore-verify\n\tcontent backup\n",
+        )
+        .unwrap();
+        let again = Recorder::default();
+        cluster.run(Duration::from_secs(5), &again).0.unwrap();
+        assert_eq!(again.pvesm_calls(), 0);
+
+        std::fs::write(
+            &cfg,
+            "lodestore: lodestore\n\tcontent backup\n\ndir: lodestore-verify\n\tpath /srv\n",
+        )
+        .unwrap();
+        let (result, _) = cluster.run(Duration::from_secs(5), &Recorder::default());
+        assert_eq!(result.unwrap_err().exit_code(), 1);
+    }
+
+    fn fleecing_cluster() -> Cluster {
+        let cluster = ready_cluster();
+        std::fs::write(
+            cluster.roots.pve.join("storage.cfg"),
+            "dir: local\n\tpath /var/lib/vz\n\tcontent iso,backup\n\nlvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent rootdir,images\n\nlodestore: lodestore\n\tcontent backup\n\nlodestore: lodestore-verify\n\tcontent backup\n",
+        )
+        .unwrap();
+        cluster
+    }
+
+    fn fleecing_options(storage: &str) -> InstallOptions {
+        InstallOptions {
+            allow_guest_in_place: false,
+            fleecing_storage: Some(storage.to_owned()),
+            wait: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn pve_install_fleecing_storage_sets_the_key() {
+        let cluster = fleecing_cluster();
+        let yaml = &cluster.roots.agent_yaml;
+        std::fs::create_dir_all(yaml.parent().unwrap()).unwrap();
+        std::fs::write(
+            yaml,
+            "hooks: {allow_inline: true}\nrestore: {allow_in_place: true}\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let paths = crate::Paths {
+            config_dir: yaml.parent().unwrap().to_path_buf(),
+            state_dir: yaml.parent().unwrap().join("state"),
+        };
+
+        let commands = Recorder::default();
+        let (result, out) = cluster.run_options(&fleecing_options("local-lvm"), &commands);
+        result.unwrap();
+        assert!(out.contains("set pve.fleecing_storage: local-lvm"), "{out}");
+        let settings = crate::config::AgentSettings::load(&paths);
+        assert_eq!(settings.pve.fleecing_storage.as_deref(), Some("local-lvm"));
+        assert!(settings.hooks.allow_inline);
+        assert!(settings.restore.allow_in_place);
+        assert_eq!(
+            std::fs::metadata(yaml).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            restarts(&commands),
+            [vec!["systemctl", "try-restart", "lodestore-agent.service"]]
+        );
+
+        let again = Recorder::default();
+        cluster
+            .run_options(&fleecing_options("local-lvm"), &again)
+            .0
+            .unwrap();
+        assert!(
+            restarts(&again).is_empty(),
+            "a key already set is left alone"
+        );
+    }
+
+    #[test]
+    fn pve_install_fleecing_storage_refuses_before_writing() {
+        for (storage, why) in [
+            ("nowhere", "no such storage"),
+            ("local", "images"),
+            ("lodestore", "images"),
+            ("Local-Lvm", "storage id"),
+        ] {
+            let cluster = fleecing_cluster();
+            let commands = Recorder::default();
+            let (result, _) = cluster.run_options(&fleecing_options(storage), &commands);
+            let error = result.unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{storage}");
+            assert!(error.to_string().contains(why), "{storage}: {error}");
+            assert!(!cluster.roots.agent_yaml.exists());
+            assert!(!cluster.roots.perl.join(PLUGIN_FILE).exists());
+            assert!(commands.0.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
