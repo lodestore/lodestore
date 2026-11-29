@@ -847,3 +847,147 @@ fn vm_props_incremental_equals_full_read() {
         }
     }
 }
+
+#[test]
+/// The reads of an increment stay inside its dirty chunks, for every run of every case.
+fn vm_props_bounded_reads() {
+    let tally = run_props("vm_props_bounded", case(true, true, 3), |_, reports| {
+        bounded(reports)
+    });
+    if cases() >= 16 {
+        assert!(
+            tally.incrementals.get() >= 4,
+            "too few cases with an increment"
+        );
+    }
+}
+
+#[test]
+/// Without a write around QEMU the comparison of a verification read never
+/// finds a mismatch, whatever rollbacks come between the read and the increment.
+fn vm_props_verification_no_false_positive() {
+    let tally = run_props(
+        "vm_props_verification",
+        case(false, true, 2),
+        |_, reports| no_false_positive(reports),
+    );
+    if cases() >= 16 {
+        assert!(
+            tally.compared.get() >= 2,
+            "too few cases compared a verification read"
+        );
+        assert!(
+            tally.inconclusive.get() >= 1,
+            "too few cases with an inconclusive comparison"
+        );
+    }
+}
+
+/// The decisions of a case, run by run; the clock plays no part in them.
+fn decisions(reports: &[RunReport]) -> Vec<(Vec<String>, bool, Option<Stage>)> {
+    reports
+        .iter()
+        .map(|r| (plans(r), r.ok, r.failed_at))
+        .collect()
+}
+
+#[test]
+/// D-02: the decision does not depend on the manifest times the server holds,
+/// and a run of ours after a foreign consumer reads in full.
+fn vm_props_foreign_attach_clock_skew() {
+    let strategy = (case(true, false, 1), prop_oneof![Just(30i64), Just(-30i64)]).prop_map(
+        |(mut case, skew)| {
+            case.events
+                .extend([backup(), Event::ForeignAttach { skew_days: skew }, backup()]);
+            (case, skew)
+        },
+    );
+    let mut runner = new_runner(REGRESSIONS, cases());
+    runner
+        .run(&strategy, |(case, skew)| {
+            let plain: Vec<Event> = case
+                .events
+                .iter()
+                .map(|e| match e {
+                    Event::ForeignAttach { .. } => Event::ForeignAttach { skew_days: 0 },
+                    other => other.clone(),
+                })
+                .collect();
+            let (without, a) = rt().block_on(run_events(&case.lab, None, 0, plain));
+            let (with, b) = rt().block_on(run_events(&case.lab, None, skew, case.events.clone()));
+            a.map_err(fail)?;
+            b.map_err(fail)?;
+            if decisions(&without) != decisions(&with) {
+                return Err(fail(format!(
+                    "the decisions follow the clock: {:?} against {:?}",
+                    decisions(&without),
+                    decisions(&with)
+                )));
+            }
+            let [.., foreign, ours] = &with[..] else {
+                return Err(fail("too few runs".to_owned()));
+            };
+            let read_in_full = foreign.ok
+                && !foreign
+                    .disks
+                    .iter()
+                    .any(|d| matches!(d.plan, VmReadPlan::Full(FullReason::VmStopped)));
+            if read_in_full && !all_full(ours, FullReason::BitmapOtherConsumer) {
+                return Err(fail(format!(
+                    "a run after a foreign consumer read {:?}",
+                    plans(ours)
+                )));
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+/// A write around QEMU into a chunk the guest does not touch before the next
+/// run is a mismatch in that run, and the run after it reads in full.
+fn vm_props_bypass_write_detected() {
+    let strategy = (1usize..=3).prop_flat_map(|n| {
+        (
+            Just(n),
+            0..n as u8,
+            proptest::collection::vec(0u8..8, 0..=2),
+            proptest::collection::vec(0u8..8, 0..=2),
+        )
+    });
+    let mut runner = new_runner(REGRESSIONS, cases());
+    runner
+        .run(&strategy, |(n, hit, before, between)| {
+            let other = |chunk: u8| {
+                let chunk = chunk % n as u8;
+                (chunk != hit).then(|| Event::Write(write(0, chunk)))
+            };
+            let mut events = vec![backup()];
+            events.extend(before.into_iter().filter_map(other));
+            events.push(Event::BypassWrite(write(0, hit)));
+            events.push(verification());
+            events.extend(between.into_iter().filter_map(other));
+            events.extend([backup(), backup()]);
+            let (reports, result) = rt().block_on(run_events(&one_disk(n), None, 0, events));
+            result.map_err(fail)?;
+            let [.., checked, next] = &reports[..] else {
+                return Err(fail("too few runs".to_owned()));
+            };
+            match &checked.disks[0].compare {
+                Some(CompareResult::Mismatch { first, .. }) if first.contains(&u64::from(hit)) => {}
+                other => {
+                    return Err(fail(format!(
+                        "a write around QEMU into chunk {hit} was not found: {other:?}"
+                    )));
+                }
+            }
+            if !all_full(next, FullReason::ParentUnreliable) {
+                return Err(fail(format!(
+                    "the run after a mismatch read {:?}",
+                    plans(next)
+                )));
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
