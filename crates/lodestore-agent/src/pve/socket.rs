@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{MIN_PROVIDER_PROTOCOL, MIN_VM_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL};
+use super::{
+    MIN_PROVIDER_PROTOCOL, MIN_VM_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL, STORAGE_ID,
+    VERIFY_STORAGE_ID,
+};
 use crate::socket::FIRST_LINE_TIMEOUT;
 
 pub const MAX_PVE_LINE: usize = 256 << 10;
@@ -494,16 +497,22 @@ impl Guest {
     }
 }
 
+struct VmLink {
+    vmid: u32,
+    storeid: String,
+    devices: BTreeSet<String>,
+}
+
 enum LinkKind {
     Ct,
-    Vm { devices: BTreeSet<String> },
+    Vm(VmLink),
 }
 
 impl LinkKind {
     fn guest(&self) -> Guest {
         match self {
             LinkKind::Ct => Guest::Ct,
-            LinkKind::Vm { .. } => Guest::Vm,
+            LinkKind::Vm(_) => Guest::Vm,
         }
     }
 }
@@ -759,6 +768,12 @@ impl Conn<'_> {
         devices: BTreeMap<String, DeviceIn>,
     ) -> Result<Flow, Rejection> {
         let (id, tx) = self.claim(token, vmid)?;
+        if storeid != STORAGE_ID && storeid != VERIFY_STORAGE_ID {
+            return Err(reject(
+                "wrong_storage",
+                "virtual machines are backed up to the storages lodestore and lodestore-verify",
+            ));
+        }
         let devices = check_vm_devices(devices)?;
         let peer_pid = self
             .peer
@@ -799,9 +814,11 @@ impl Conn<'_> {
         self.backup = Some(Link {
             id,
             tx,
-            kind: LinkKind::Vm {
+            kind: LinkKind::Vm(VmLink {
+                vmid,
+                storeid: storeid.to_string(),
                 devices: pve_names.into_keys().collect(),
-            },
+            }),
             data_seen: false,
             finished: false,
         });
@@ -818,13 +835,13 @@ impl Conn<'_> {
     ) -> Result<Flow, Rejection> {
         let tx = self.link_for(token, Guest::Vm, true)?;
         let Some(Link {
-            kind: LinkKind::Vm { devices, .. },
+            kind: LinkKind::Vm(link),
             ..
         }) = &self.backup
         else {
             return Err(reject("bad_request", "pve_vm_open must come first"));
         };
-        let volumes = check_vm_volumes(volumes, devices)?;
+        let volumes = check_vm_volumes(volumes, link, &self.sessions.run_root)?;
         let (reply, answer) = oneshot::channel();
         tx.blocking_send(BackupEvent::VmData {
             config: config.into_bytes(),
@@ -1018,9 +1035,46 @@ fn check_vm_devices(devices: BTreeMap<String, DeviceIn>) -> Result<Vec<VmDevice>
     Ok(out)
 }
 
+/// The socket of the backup access of machine `vmid`, which qemu-server puts at
+/// `{run_root}/{vmid}.backup-access.{pid}/{vmid}-nbd.backup-access`, with a
+/// double slash in front of the last part. Anything else is refused.
+fn check_nbd_path(run_root: &Path, vmid: u32, raw: &str) -> Result<PathBuf, Rejection> {
+    let bad = || {
+        reject(
+            "bad_volume",
+            "a disk has an NBD path outside the backup access of this machine",
+        )
+    };
+    if raw.len() > MAX_PATH || raw.contains('\0') || raw.split('/').any(|c| c == "." || c == "..") {
+        return Err(bad());
+    }
+    let mut parts = Path::new(raw).components();
+    for want in run_root.components() {
+        if parts.next() != Some(want) {
+            return Err(bad());
+        }
+    }
+    let (Some(Component::Normal(dir)), Some(Component::Normal(file)), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(bad());
+    };
+    let (Some(dir), Some(file)) = (dir.to_str(), file.to_str()) else {
+        return Err(bad());
+    };
+    let pid = dir.strip_prefix(&format!("{vmid}.backup-access."));
+    if !pid.is_some_and(|p| (1..=10).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+        || file != format!("{vmid}-nbd.backup-access")
+    {
+        return Err(bad());
+    }
+    Ok(run_root.join(dir).join(file))
+}
+
 fn check_vm_volumes(
     volumes: BTreeMap<String, VolumeIn>,
-    expected: &BTreeSet<String>,
+    link: &VmLink,
+    run_root: &Path,
 ) -> Result<Vec<VmVolume>, Rejection> {
     if volumes.len() > MAX_VM_DISKS {
         return Err(reject("bad_volume", "the machine has too many disks"));
@@ -1032,6 +1086,18 @@ fn check_vm_volumes(
         check_size(volume.size)?;
         let bitmap_mode = VmBitmapMode::parse(&volume.bitmap_mode)
             .ok_or_else(|| reject("bad_volume", "a disk has an unknown bitmap mode"))?;
+        let want = format!("snapshot-access:{}", link.storeid);
+        match (bitmap_mode, volume.bitmap_name.as_deref()) {
+            (VmBitmapMode::None, None) => {}
+            (VmBitmapMode::New | VmBitmapMode::Reuse, Some(name)) if name == want => {}
+            _ => {
+                return Err(reject(
+                    "bad_volume",
+                    "a disk has a bitmap name other than the one of this storage",
+                ));
+            }
+        }
+        let nbd_path = check_nbd_path(run_root, link.vmid, &volume.nbd_path)?;
         if !seen.insert(device.clone()) {
             return Err(reject("bad_volume", "a disk is listed twice"));
         }
@@ -1041,10 +1107,10 @@ fn check_vm_volumes(
             size: volume.size,
             bitmap_mode,
             bitmap_name: volume.bitmap_name,
-            nbd_path: PathBuf::from(volume.nbd_path),
+            nbd_path,
         });
     }
-    if &seen != expected {
+    if seen != link.devices {
         return Err(reject(
             "bad_volume",
             "the disks differ from those of pve_vm_open",

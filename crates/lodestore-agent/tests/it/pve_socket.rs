@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use lodestore_agent::jobs::JobHub;
 use lodestore_agent::pve::socket::{
-    BackupEvent, MAX_PVE_LINE, MAX_PVE_SESSIONS, PveSessions, RestoreEvent, Token, VmDevice,
-    VmVolume,
+    BackupEvent, BackupSession, MAX_PVE_LINE, MAX_PVE_SESSIONS, PveSessions, RestoreEvent, Token,
+    VmDevice, VmVolume,
 };
 use lodestore_agent::pve::{PROVIDER_PROTOCOL, TOKEN_ENV};
 use lodestore_agent::socket::{self, MAX_HANDLERS};
+use lodestore_format::image::MAX_IMAGE_SIZE;
 use lodestore_format::vm_binding::VmBitmapMode;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -883,4 +884,321 @@ async fn pve_socket_vm_backup() {
     assert!(output.status.success(), "{stdout}{stderr}");
     assert!(stdout.contains("modes: drive-scsi0=use\n"), "{stdout}");
     assert!(stdout.contains("archive-size: 0"), "{stdout}");
+}
+
+const VM: u32 = 900;
+
+struct VmRun {
+    run: Running,
+    root: tempfile::TempDir,
+}
+
+impl VmRun {
+    async fn new() -> VmRun {
+        let root = tempfile::tempdir().unwrap();
+        let run = start_with(PveSessions::new(own_uid()).with_run_root(root.path())).await;
+        VmRun { run, root }
+    }
+
+    fn volume(&self, mode: &str, name: Option<&str>) -> Value {
+        json!({"size": 1u64 << 30, "bitmap_mode": mode, "bitmap_name": name,
+            "nbd_path": nbd_path(self.root.path(), VM, 1234)})
+    }
+
+    fn data(&self, token: &Token, volumes: Value) -> Value {
+        request(
+            "pve_vm_data",
+            token,
+            json!({"config": "balloon: 0\n", "firewall": null, "volumes": volumes}),
+        )
+    }
+
+    fn register(&self) -> (Token, BackupSession) {
+        let (token, session) = self.run.pve.register_backup(VM);
+        self.run.pve.set_spawned_pid(&token, std::process::id());
+        (token, session)
+    }
+
+    async fn open(&self, storeid: &str, devices: Value) -> (Client, Token, BackupSession) {
+        let (token, mut session) = self.register();
+        let mut client = Client::connect(&self.run.socket);
+        client.send(&vm_open(&token, VM, storeid, devices));
+        let Some(BackupEvent::VmOpen { reply, .. }) = session.events.recv().await else {
+            panic!("no VmOpen event");
+        };
+        reply.send(Ok(Default::default())).unwrap();
+        assert_eq!(client.recv()["ok"], true);
+        (client, token, session)
+    }
+
+    async fn refused_open(&self, message: impl FnOnce(&Token) -> Value, expected: &str) {
+        let (token, mut session) = self.register();
+        let mut client = Client::connect(&self.run.socket);
+        let reply = client.ask(&message(&token));
+        assert_eq!(code(&reply), expected, "{reply}");
+        assert!(client.at_eof());
+        assert!(session.events.try_recv().is_err());
+    }
+
+    async fn refused_data(&self, storeid: &str, devices: Value, volumes: Value, expected: &str) {
+        let (mut client, token, mut session) = self.open(storeid, devices).await;
+        let reply = client.ask(&self.data(&token, volumes.clone()));
+        assert_eq!(code(&reply), expected, "{volumes}: {reply}");
+        assert!(client.at_eof());
+        assert_no_vm_event(&mut session);
+    }
+}
+
+fn vm_open(token: &Token, vmid: u32, storeid: &str, devices: Value) -> Value {
+    request(
+        "pve_vm_open",
+        token,
+        json!({"vmid": vmid, "storeid": storeid, "devices": devices}),
+    )
+}
+
+fn one_disk() -> Value {
+    json!({"drive-scsi0": {"size": 1u64 << 30}})
+}
+
+fn assert_no_vm_event(session: &mut BackupSession) {
+    while let Ok(event) = session.events.try_recv() {
+        assert!(
+            matches!(event, BackupEvent::Aborted),
+            "the job saw {event:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_wrong_vmid() {
+    let vm = VmRun::new().await;
+    vm.refused_open(
+        |t| vm_open(t, VM + 1, "lodestore", one_disk()),
+        "wrong_guest",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_wrong_storage() {
+    let vm = VmRun::new().await;
+    for storeid in ["other", "", "Lodestore", "lodestore-verify2"] {
+        vm.refused_open(|t| vm_open(t, VM, storeid, one_disk()), "wrong_storage")
+            .await;
+    }
+    let (_client, _token, _session) = vm.open("lodestore-verify", one_disk()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_old_protocol() {
+    let vm = VmRun::new().await;
+    let (token, mut session) = vm.register();
+    let messages = [
+        vm_open(&token, VM, "lodestore", one_disk()),
+        vm.data(&token, json!({})),
+        request("pve_vm_finish", &token, json!({"success": true})),
+    ];
+    for mut message in messages {
+        message["v"] = json!(1);
+        let mut client = Client::connect(&vm.run.socket);
+        let reply = client.ask(&message);
+        assert_eq!(code(&reply), "protocol_mismatch", "{reply}");
+        let text = reply["message"].as_str().unwrap();
+        assert!(
+            text.contains("run lodestore-agent pve install on this node"),
+            "{reply}"
+        );
+        assert!(client.at_eof());
+    }
+    assert!(session.events.try_recv().is_err());
+    let mut message = job_check(&token);
+    message["v"] = json!(1);
+    let mut client = Client::connect(&vm.run.socket);
+    assert_eq!(client.ask(&message)["ok"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_too_many_devices() {
+    let vm = VmRun::new().await;
+    let devices: serde_json::Map<String, Value> = (0..65)
+        .map(|n| (format!("drive-scsi{n}"), json!({"size": 4096})))
+        .collect();
+    let devices = Value::Object(devices);
+    vm.refused_open(|t| vm_open(t, VM, "lodestore", devices), "bad_volume")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_bad_device() {
+    let vm = VmRun::new().await;
+    for name in [
+        "scsi0",
+        "drive-unused0",
+        "drive-scsi31",
+        "drive-scsi0/../x",
+        "drive-tpmstate0",
+        "drive-scsi00",
+        "",
+    ] {
+        let devices = json!({name: {"size": 4096}});
+        vm.refused_open(|t| vm_open(t, VM, "lodestore", devices), "bad_volume")
+            .await;
+    }
+    for size in [json!(0), json!(MAX_IMAGE_SIZE + 1)] {
+        let devices = json!({"drive-scsi0": {"size": size}});
+        vm.refused_open(|t| vm_open(t, VM, "lodestore", devices), "bad_volume")
+            .await;
+    }
+    let volumes = json!({"drive-scsi31": vm.volume("none", None)});
+    vm.refused_data("lodestore", one_disk(), volumes, "bad_volume")
+        .await;
+    let (mut client, token, mut session) = vm
+        .open(
+            "lodestore",
+            json!({"drive-scsi0": {"size": MAX_IMAGE_SIZE}}),
+        )
+        .await;
+    client.send(&vm.data(&token, json!({"drive-scsi0": vm.volume("none", None)})));
+    let Some(BackupEvent::VmData { reply, .. }) = session.events.recv().await else {
+        panic!("no VmData event");
+    };
+    reply.send(Ok(())).unwrap();
+    assert_eq!(client.recv()["ok"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_bad_nbd_path() {
+    let vm = VmRun::new().await;
+    let root = vm.root.path().display().to_string();
+    let bad = [
+        "/tmp/900.backup-access.1/900-nbd.backup-access".to_string(),
+        format!("{root}/900.backup-access.1/../900.backup-access.1/900-nbd.backup-access"),
+        format!("{root}/900.backup-access.1/./900-nbd.backup-access"),
+        format!("{root}/901.backup-access.1/901-nbd.backup-access"),
+        format!("{root}/900.backup-access.1/901-nbd.backup-access"),
+        format!("{root}/900.backup-access.1/900-nbd.other"),
+        format!("{root}/900.backup-access.x/900-nbd.backup-access"),
+        format!("{root}/900.backup-access./900-nbd.backup-access"),
+        format!("{root}/900.backup-access.1/900-nbd.backup-access/more"),
+        format!("{root}/900.backup-access.1"),
+        format!("{root}/x/900.backup-access.1/900-nbd.backup-access"),
+        format!("{root}/900.backup-access.1/900-nbd.backup-access\0"),
+        "900.backup-access.1/900-nbd.backup-access".to_string(),
+        String::new(),
+    ];
+    for path in &bad {
+        let mut volume = vm.volume("none", None);
+        volume["nbd_path"] = json!(path);
+        let volumes = json!({"drive-scsi0": volume});
+        vm.refused_data("lodestore", one_disk(), volumes, "bad_volume")
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_bad_bitmap() {
+    let vm = VmRun::new().await;
+    let name = Some("snapshot-access:lodestore");
+    for (mode, name) in [
+        ("bogus", None),
+        ("", None),
+        ("None", None),
+        ("new", None),
+        ("reuse", None),
+        ("none", name),
+        ("new", Some("")),
+    ] {
+        let volumes = json!({"drive-scsi0": vm.volume(mode, name)});
+        vm.refused_data("lodestore", one_disk(), volumes, "bad_volume")
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_bitmap_name_other_target() {
+    let vm = VmRun::new().await;
+    for (storeid, name) in [
+        ("lodestore", "snapshot-access:other"),
+        ("lodestore", "snapshot-access:lodestore-verify"),
+        ("lodestore", "g1"),
+        ("lodestore-verify", "snapshot-access:lodestore"),
+        ("lodestore-verify", "snapshot-access:lodestore-verify "),
+    ] {
+        let volumes = json!({"drive-scsi0": vm.volume("reuse", Some(name))});
+        vm.refused_data(storeid, one_disk(), volumes, "bad_volume")
+            .await;
+    }
+    let (mut client, token, mut session) = vm.open("lodestore-verify", one_disk()).await;
+    let own = "snapshot-access:lodestore-verify";
+    client.send(&vm.data(&token, json!({"drive-scsi0": vm.volume("new", Some(own))})));
+    let Some(BackupEvent::VmData { volumes, reply, .. }) = session.events.recv().await else {
+        panic!("no VmData event");
+    };
+    assert_eq!(volumes[0].bitmap_name.as_deref(), Some(own));
+    reply.send(Ok(())).unwrap();
+    assert_eq!(client.recv()["ok"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_order() {
+    let vm = VmRun::new().await;
+    let volumes = json!({"drive-scsi0": vm.volume("none", None)});
+
+    let (token, _session) = vm.register();
+    let mut client = Client::connect(&vm.run.socket);
+    let reply = client.ask(&vm.data(&token, volumes.clone()));
+    assert_eq!(code(&reply), "bad_request", "{reply}");
+    assert!(reply["message"].as_str().unwrap().contains("pve_vm_open"));
+    let mut client = Client::connect(&vm.run.socket);
+    let reply = client.ask(&request("pve_vm_finish", &token, json!({"success": true})));
+    assert_eq!(code(&reply), "bad_request", "{reply}");
+
+    let (mut client, token, mut session) = vm.open("lodestore", one_disk()).await;
+    client.send(&vm.data(&token, volumes.clone()));
+    let Some(BackupEvent::VmData { reply, .. }) = session.events.recv().await else {
+        panic!("no VmData event");
+    };
+    reply.send(Ok(())).unwrap();
+    assert_eq!(client.recv()["ok"], true);
+    let reply = client.ask(&vm.data(&token, volumes.clone()));
+    assert_eq!(code(&reply), "bad_request", "{reply}");
+    assert!(client.at_eof());
+
+    let (mut client, token, _session) = vm.open("lodestore", one_disk()).await;
+    let reply = client.ask(&vm_open(&token, VM, "lodestore", one_disk()));
+    assert_eq!(code(&reply), "bad_request", "{reply}");
+
+    for message in [
+        |t: &Token| vm_open(t, VM, "lodestore", one_disk()),
+        |t: &Token| request("pve_vm_finish", t, json!({"success": true})),
+    ] {
+        let (token, mut session) = vm.register();
+        let mut client = Client::connect(&vm.run.socket);
+        client.send(&open_message(token.expose(), VM));
+        let Some(BackupEvent::Open { reply, .. }) = session.events.recv().await else {
+            panic!("no Open event");
+        };
+        reply.send(Ok(())).unwrap();
+        assert_eq!(client.recv()["ok"], true);
+        let reply = client.ask(&message(&token));
+        assert_eq!(code(&reply), "bad_request", "{reply}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_devices_changed() {
+    let vm = VmRun::new().await;
+    let none = |name: &str| (name.to_string(), vm.volume("none", None));
+    let set = |names: &[&str]| Value::Object(names.iter().map(|n| none(n)).collect());
+    let both = json!({"drive-scsi0": {"size": 4096}, "drive-virtio0": {"size": 4096}});
+    for volumes in [
+        set(&["drive-scsi0", "drive-ide0"]),
+        set(&["drive-scsi0"]),
+        set(&["drive-scsi0", "drive-virtio0", "drive-sata0"]),
+        json!({}),
+    ] {
+        vm.refused_data("lodestore", both.clone(), volumes, "bad_volume")
+            .await;
+    }
 }
