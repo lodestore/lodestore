@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# End-to-end test of Proxmox VE container backups on a one-node nested lab.
+# End-to-end test of Proxmox VE backups on a nested lab.
 #
-#   scripts/pve/e2e.sh
+#   scripts/pve/e2e.sh [--suite ct|vm|vm-lifecycle|vm-storage|ceph]
+#
+# The suite `ct` (the default) is described below. The virtual machine suites
+# live in e2e-vm.sh: `vm` (two nodes: the chain, stop, resize, live migration,
+# two policies, the verification read), `vm-lifecycle` (RAM snapshots,
+# hibernation, disk move, writes during a backup, a shared disk),
+# `vm-storage` (one machine per storage type) and `ceph` (one attempt).
 #
 # Builds the server, the agent and lode, boots the lab with nested-pve.sh while
 # they build, runs MinIO and the server on this machine and the agent on the
@@ -53,6 +59,22 @@ storage=local-lvm
 # Not /data itself: pct restore mounts the new volumes before tar runs, and tar
 # keeps the owner, mode and ACLs of a folder that exists (--skip-old-files).
 files=(/srv/e2e/owned.txt /srv/e2e/acl.txt /srv/e2e/capbin /srv/e2e/suid /srv/e2e/dacl /data/f)
+suite=ct
+while [ $# -gt 0 ]; do
+  case $1 in
+    --suite) suite=${2:-}; shift 2 ;;
+    *) echo "usage: $0 [--suite ct|vm|vm-lifecycle|vm-storage|ceph]" >&2; exit 2 ;;
+  esac
+done
+lab_nodes=1
+lab_args=()
+case $suite in
+  ct | vm-lifecycle) ;;
+  vm) lab_nodes=2 ;;
+  vm-storage) lab_args=(--extra-disk 8G) ;;
+  ceph) lab_args=(--extra-disk 8G --no-zfs) ;;
+  *) echo "unknown suite $suite" >&2; exit 2 ;;
+esac
 mkdir -p "$logs"
 
 cleanup() {
@@ -62,6 +84,7 @@ cleanup() {
     tail -n 60 "$logs/server.log" >&2 2>/dev/null
     "$lab" ssh 1 journalctl -u lodestore-agent --no-pager -n 120 >"$logs/agent.log" 2>&1
     tail -n 60 "$logs/agent.log" >&2
+    [ "$lab_nodes" -lt 2 ] || "$lab" ssh 2 journalctl -u lodestore-agent --no-pager -n 120 >"$logs/agent2.log" 2>&1
     cp "${PVE_WORKDIR:-$HOME/.cache/lodestore-nested-pve}/node1/serial.log" "$logs/" 2>/dev/null
   fi
   [ -z "$lab_pid" ] || kill "$lab_pid" 2>/dev/null
@@ -105,16 +128,26 @@ api() {
   curl "${args[@]}" "$base$path"
 }
 
-# Runs a fixed command on the node.
-node() {
-  "$lab" ssh 1 "$(printf '%q ' "$@")"
+# Runs a fixed command on node N (node 1 for `node`).
+node_at() {
+  local n=$1
+  shift
+  "$lab" ssh "$n" "$(printf '%q ' "$@")"
 }
 
-# Runs one of the node_* functions below on the node, shipped by `declare -f`.
+node() {
+  node_at 1 "$@"
+}
+
+# Runs one of the node_* functions below on node N, shipped by `declare -f`.
+on_node_at() {
+  local n=$1 fn=$2
+  shift 2
+  { declare -f "$fn"; printf '%s' "$fn"; printf ' %q' "$@"; echo; } | "$lab" ssh "$n" bash -s
+}
+
 on_node() {
-  local fn=$1
-  shift
-  { declare -f "$fn"; printf '%s' "$fn"; printf ' %q' "$@"; echo; } | "$lab" ssh 1 bash -s
+  on_node_at 1 "$@"
 }
 
 push() {
@@ -129,13 +162,15 @@ step() {
 }
 
 build() {
-  "$lab" up --nodes 1 >"$logs/lab.log" 2>&1 &
+  "$lab" up --nodes "$lab_nodes" "${lab_args[@]}" >"$logs/lab.log" 2>&1 &
   lab_pid=$!
   cargo build --release --locked -p lodestore-server -p lodestore-agent -p lode-cli
-  rm -f "$corpus"
-  LODE_GUEST_CONFIG_CORPUS=$corpus cargo nextest run --cargo-profile release -p lodestore-format \
-    --run-ignored only -E 'test(guest_config_corpus_dump)'
-  [ -s "$corpus" ] || fail "guest_config_corpus_dump wrote no corpus to $corpus"
+  if [ "$suite" = ct ]; then
+    rm -f "$corpus"
+    LODE_GUEST_CONFIG_CORPUS=$corpus cargo nextest run --cargo-profile release -p lodestore-format \
+      --run-ignored only -E 'test(guest_config_corpus_dump)'
+    [ -s "$corpus" ] || fail "guest_config_corpus_dump wrote no corpus to $corpus"
+  fi
   local status=0
   wait "$lab_pid" || status=$?
   lab_pid=
@@ -216,7 +251,7 @@ node_install_agent() {
   curl -fsSL "$1/install.sh" | sh -s -- --insecure --join "$2"
   lodestore-agent pve install --wait-seconds 300
   pvesm status | grep -q '^lodestore '
-  test -f /etc/pve/lodestore/plugin/pve1
+  test -f "/etc/pve/lodestore/plugin/$(hostname -s)"
 }
 
 install_agent() {
@@ -523,10 +558,18 @@ recover_from_bucket() {
   compare_ct "$recovered"
 }
 
+# shellcheck source=scripts/pve/e2e-vm.sh
+. "$root/scripts/pve/e2e-vm.sh"
+
 SECONDS=0
-for name in build start_storage start_server install_agent setup_ct backup_running \
-  backup_stopped_and_native compare_native restore_whole restore_file refuse_manual_vzdump \
-  filter_differential recover_from_bucket; do
+if [ "$suite" = ct ]; then
+  steps=(build start_storage start_server install_agent setup_ct backup_running
+    backup_stopped_and_native compare_native restore_whole restore_file refuse_manual_vzdump
+    filter_differential recover_from_bucket)
+else
+  steps=(build start_storage start_server vm_install_agents "suite_${suite//-/_}")
+fi
+for name in "${steps[@]}"; do
   step "$name"
 done
-echo "pve e2e ok in ${SECONDS}s"
+echo "pve e2e ($suite) ok in ${SECONDS}s"
