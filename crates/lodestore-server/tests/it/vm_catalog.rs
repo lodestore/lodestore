@@ -8,8 +8,10 @@ use crate::vm_parent_table::{
 use lodestore_format::crypto::BlobId;
 use lodestore_format::image::{FullReason, ReadMode};
 use lodestore_format::index::{hex32, parse_hex32};
+use lodestore_format::pack::pack_object_key;
 use lodestore_format::pb;
 use lodestore_format::reader::Reader;
+use lodestore_format::verify_snapshot::snapshot_index_refs;
 use lodestore_format::vm::{DiskVerification, SliceTable, VerificationResult, VmSnapshot};
 use lodestore_format::writer::{BackupOptions, VmDiskParent, Writer};
 use lodestore_proto::agent::v1::server_message::Body as ServerBody;
@@ -19,6 +21,7 @@ use lodestore_server::catalog::open_repository;
 use lodestore_server::catalog::retention::forget_snapshot;
 use lodestore_server::catalog::vm::{needs_verification, queue_after_verification};
 use lodestore_server::db::now_ms;
+use lodestore_server::maintenance::attest::{record_verified, tick_once};
 use prost::Message;
 use sqlx::Row;
 
@@ -242,13 +245,26 @@ pub(crate) fn one_disk(uuid: &str, order: i64, verify: bool) -> Snap<'_> {
 }
 
 pub(crate) struct Check<'a> {
-    result: VerificationResult,
-    against: &'a Made,
-    checked: u64,
+    pub result: VerificationResult,
+    pub against: &'a Made,
+    pub checked: u64,
 }
 
 /// An increment of scsi0 from `parent` that carries the result of a verification read.
 pub(crate) async fn increment(
+    env: &Env,
+    host: &Host,
+    parent: &Made,
+    snap: &Snap<'_>,
+    check: Option<Check<'_>>,
+) -> Made {
+    let made = unverified_increment(env, host, parent, snap, check).await;
+    env.verify(&made).await;
+    made
+}
+
+/// [`increment`] with its job finished and its row in the catalog, not verified yet.
+pub(crate) async fn unverified_increment(
     env: &Env,
     host: &Host,
     parent: &Made,
@@ -300,9 +316,7 @@ pub(crate) async fn increment(
             .unwrap()
             .snapshot_id,
     );
-    let made = env.record(host, snap, id).await;
-    env.verify(&made).await;
-    made
+    env.record(host, snap, id).await
 }
 
 /// A full read of scsi0 for the reason the agent gives.
@@ -393,7 +407,7 @@ pub(crate) async fn checked(
     .await
 }
 
-async fn unreliable(env: &Env, snapshot: &str) -> bool {
+pub(crate) async fn unreliable(env: &Env, snapshot: &str) -> bool {
     sqlx::query(
         "SELECT unreliable FROM vm_snapshot_disks WHERE snapshot_id = $1 AND disk = 'scsi0'",
     )
@@ -431,13 +445,8 @@ async fn alerts_of(env: &Env) -> Vec<(String, String, String)> {
     .collect()
 }
 
-fn key_of_vm(env: &Env, uuid: &str) -> String {
-    format!(
-        "incremental_mismatch:{}:{}:{}",
-        env.host.id,
-        POLICY,
-        key_of(CLUSTER, uuid)
-    )
+fn key_of_vm(uuid: &str) -> String {
+    format!("incremental_mismatch:{}:{}", POLICY, key_of(CLUSTER, uuid))
 }
 
 async fn snapshot_rows(env: &Env) -> Vec<(String, i64, Option<i64>)> {
@@ -496,7 +505,7 @@ async fn vm_catalog_mismatch_marks_chain_and_alerts() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            [(key_of_vm(VM_A), "firing".into(), "critical".into())],
             "[{}]",
             backend.name()
         );
@@ -544,7 +553,7 @@ async fn vm_catalog_mismatch_marks_chain_and_alerts() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "resolved".into(), "critical".into())]
+            [(key_of_vm(VM_A), "resolved".into(), "critical".into())]
         );
         env.ts.stop().await;
     }
@@ -580,7 +589,7 @@ async fn vm_catalog_partial_keeps_alert() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            [(key_of_vm(VM_A), "firing".into(), "critical".into())],
             "[{}]",
             backend.name()
         );
@@ -611,7 +620,7 @@ async fn vm_catalog_inconclusive_resolution() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())]
+            [(key_of_vm(VM_A), "firing".into(), "critical".into())]
         );
         env.ts.stop().await;
     }
@@ -633,7 +642,7 @@ async fn vm_catalog_unreliable_without_mismatch_alerts() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            [(key_of_vm(VM_A), "firing".into(), "critical".into())],
             "[{}]",
             backend.name()
         );
@@ -669,7 +678,7 @@ async fn vm_catalog_unreliable_without_mismatch_alerts() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "resolved".into(), "critical".into())]
+            [(key_of_vm(VM_A), "resolved".into(), "critical".into())]
         );
 
         let c = chain(&env, VM_B).await;
@@ -689,7 +698,7 @@ async fn vm_catalog_unreliable_without_mismatch_alerts() {
             .collect();
         assert_eq!(
             open,
-            [(key_of_vm(&env, VM_B), "firing".into(), "critical".into())],
+            [(key_of_vm(VM_B), "firing".into(), "critical".into())],
             "a known mismatch makes no second alert"
         );
         env.ts.stop().await;
@@ -728,7 +737,7 @@ async fn vm_catalog_alert_closes_across_hosts() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "resolved".into(), "critical".into())],
+            [(key_of_vm(VM_A), "resolved".into(), "critical".into())],
             "[{}]",
             backend.name()
         );
@@ -753,7 +762,7 @@ async fn vm_catalog_alert_silenced() {
         tick(&env).await;
         assert_eq!(
             alerts_of(&env).await,
-            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            [(key_of_vm(VM_A), "firing".into(), "critical".into())],
             "[{}]",
             backend.name()
         );
@@ -1193,6 +1202,284 @@ async fn vm_catalog_dispatch_leaves_an_ordinary_run_alone() {
         let spec = run_and_list(&env, &mut agent).await;
         assert!(spec.instance.is_some());
         assert!(!spec.vm_verify, "[{}]", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+/// The pack that holds `/config/disks` of a snapshot, in the local repository.
+async fn config_pack(env: &Env, snapshot: &str) -> std::path::PathBuf {
+    let source = open_repository(env.ts.state(), &env.repo).await.unwrap();
+    let mut reader = Reader::open(source.store, source.keys, &source.config).unwrap();
+    let id = parse_hex32(snapshot).unwrap();
+    let nodes = reader.list_dir(&id, b"/config").await.unwrap();
+    let node = nodes.iter().find(|n| n.name == b"disks").unwrap();
+    let pack = reader.chunk_locations(node).await.unwrap()[0].pack_id;
+    env.ts.local_repo_root("main").join(pack_object_key(&pack))
+}
+
+/// Marks the index shards of a snapshot verified, so that its verification reads no pack.
+async fn shards_verified(env: &Env, snapshot: &str) {
+    let source = open_repository(env.ts.state(), &env.repo).await.unwrap();
+    let refs = snapshot_index_refs(&source.store, &source.keys, &parse_hex32(snapshot).unwrap())
+        .await
+        .unwrap();
+    record_verified(env.ts.state(), &env.repo, &refs)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_ingest_retried_after_store_error() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let check = Check {
+            result: VerificationResult::Mismatch,
+            against: &c.control,
+            checked: 1,
+        };
+        let found = unverified_increment(
+            &env,
+            &env.host,
+            &c.second,
+            &one_disk(VM_A, 5, false),
+            Some(check),
+        )
+        .await;
+        shards_verified(&env, &found.id).await;
+        let pack = config_pack(&env, &found.id).await;
+        let aside = pack.with_extension("aside");
+        std::fs::rename(&pack, &aside).unwrap();
+        std::fs::create_dir(&pack).unwrap();
+
+        env.verify(&found).await;
+        assert_eq!(
+            env.verify_state(&found.job).await.as_deref(),
+            Some("verified"),
+            "[{}]",
+            backend.name()
+        );
+        assert_eq!(count(&env, "disks", &found.id).await, 0);
+        assert!(!unreliable(&env, &c.first.id).await);
+
+        std::fs::remove_dir(&pack).unwrap();
+        std::fs::rename(&aside, &pack).unwrap();
+        tick_once(env.ts.state()).await.unwrap();
+        assert_eq!(
+            count(&env, "disks", &found.id).await,
+            0,
+            "a failed read waits before the next attempt"
+        );
+        sqlx::query("UPDATE vm_ingest_pending SET retry_at = 0")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        tick_once(env.ts.state()).await.unwrap();
+        for (made, marked) in [
+            (&c.base, false),
+            (&c.first, true),
+            (&c.second, true),
+            (&found, true),
+        ] {
+            assert_eq!(unreliable(&env, &made.id).await, marked, "{}", made.id);
+        }
+        let left: i64 = sqlx::query("SELECT COUNT(*) AS n FROM vm_ingest_pending")
+            .fetch_one(env.pool())
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(left, 0);
+        env.ts.stop().await;
+    }
+}
+
+/// Drops the rows of a snapshot, as if its disks were never read.
+pub(crate) async fn unrecord(env: &Env, snapshot: &str) {
+    for sql in [
+        "DELETE FROM vm_snapshot_disks WHERE snapshot_id = $1",
+        "DELETE FROM vm_snapshots WHERE snapshot_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(snapshot)
+            .execute(env.pool())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_count_spans_unrecorded() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let host = &env.host;
+        let base = full_read(&env, host, &one_disk(VM_A, 1, false), FullReason::NoParent).await;
+        let a = increment(&env, host, &base, &one_disk(VM_A, 2, false), None).await;
+        let b = increment(&env, host, &a, &one_disk(VM_A, 3, false), None).await;
+        increment(&env, host, &b, &one_disk(VM_A, 4, false), None).await;
+        unrecord(&env, &b.id).await;
+        assert!(needs(&env, VM_A, 3).await, "[{}]", backend.name());
+        unrecord(&env, &a.id).await;
+        assert!(needs(&env, VM_A, 3).await);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_alert_survives_revoked_host() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let found = checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        tick(&env).await;
+        let firing = [(key_of_vm(VM_A), "firing".into(), "critical".into())];
+        assert_eq!(alerts_of(&env).await, firing);
+
+        sqlx::query("UPDATE agents SET status = 'revoked' WHERE id = $1")
+            .bind(&env.host.id)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            firing,
+            "revoking the host closes nothing [{}]",
+            backend.name()
+        );
+
+        let other = env.second_host("pve2", CLUSTER).await;
+        let again = full_read(
+            &env,
+            &other,
+            &one_disk(VM_A, 6, true),
+            FullReason::Verification,
+        )
+        .await;
+        increment(
+            &env,
+            &other,
+            &found,
+            &one_disk(VM_A, 7, false),
+            Some(Check {
+                result: VerificationResult::Matched,
+                against: &again,
+                checked: 2,
+            }),
+        )
+        .await;
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(VM_A), "resolved".into(), "critical".into())]
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_mismatch_on_another_node_keeps_one_alert() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let found = checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        tick(&env).await;
+        let other = env.second_host("pve2", CLUSTER).await;
+        let again = full_read(
+            &env,
+            &other,
+            &one_disk(VM_A, 6, true),
+            FullReason::Verification,
+        )
+        .await;
+        increment(
+            &env,
+            &other,
+            &found,
+            &one_disk(VM_A, 7, false),
+            Some(Check {
+                result: VerificationResult::Mismatch,
+                against: &again,
+                checked: 1,
+            }),
+        )
+        .await;
+        tick(&env).await;
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query(
+            "SELECT key, state, host_id FROM alerts WHERE type = 'incremental_mismatch'",
+        )
+        .fetch_all(env.pool())
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get("key"), r.get("state"), r.get("host_id")))
+        .collect();
+        assert_eq!(
+            rows,
+            [(key_of_vm(VM_A), "firing".into(), Some(env.host.id.clone()))],
+            "[{}]",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_alert_survives_retention() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let host = &env.host;
+        let c = chain(&env, VM_A).await;
+        let found = checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        let lost = full_read(
+            &env,
+            host,
+            &one_disk(VM_A, 6, false),
+            FullReason::ParentUnreliable,
+        )
+        .await;
+        let next = increment(&env, host, &lost, &one_disk(VM_A, 7, false), None).await;
+        let last = increment(&env, host, &next, &one_disk(VM_A, 8, false), None).await;
+        tick(&env).await;
+        let firing = [(key_of_vm(VM_A), "firing".into(), "critical".into())];
+        assert_eq!(alerts_of(&env).await, firing);
+
+        for gone in [&c.base, &c.first, &c.second, &c.control, &found, &lost] {
+            forget_snapshot(env.ts.state(), &env.repo, &gone.id)
+                .await
+                .unwrap();
+        }
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            firing,
+            "retention closes nothing [{}]",
+            backend.name()
+        );
+
+        let again = full_read(
+            &env,
+            host,
+            &one_disk(VM_A, 9, true),
+            FullReason::Verification,
+        )
+        .await;
+        increment(
+            &env,
+            host,
+            &last,
+            &one_disk(VM_A, 10, false),
+            Some(Check {
+                result: VerificationResult::Matched,
+                against: &again,
+                checked: 2,
+            }),
+        )
+        .await;
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(VM_A), "resolved".into(), "critical".into())]
+        );
         env.ts.stop().await;
     }
 }

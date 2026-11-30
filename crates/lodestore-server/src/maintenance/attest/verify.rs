@@ -131,24 +131,21 @@ async fn verify_state_of(state: &AppState, job_id: &str) -> anyhow::Result<Optio
         .flatten())
 }
 
-/// The disks of a verified virtual machine snapshot go into the catalog; a
-/// failure here leaves the verdict as it is.
-async fn record_vm_disks(state: &AppState, job_id: &str, target: &Target) {
+/// The disks of a verified virtual machine snapshot go into the catalog. When the repository
+/// cannot be read now, the snapshot waits for the maintenance loop; the verdict stays as it is.
+async fn record_vm_disks(state: &AppState, job_id: &str, target: &Target) -> anyhow::Result<()> {
     let is_vm = SourceKey::parse(&target.source_ref)
         .is_ok_and(|key| key.kind() == source::SourceType::ProxmoxVm);
     if !is_vm {
-        return;
+        return Ok(());
     }
-    if let Err(error) = catalog::vm::ingest_vm_snapshot(
+    catalog::vm::ingest_or_defer(
         state,
         &target.repository_id,
         &target.snapshot_id,
         Some(job_id),
     )
     .await
-    {
-        tracing::warn!(%job_id, error = %format!("{error:#}"), "recording the disks of a virtual machine failed");
-    }
 }
 
 async fn run_one(state: &AppState, job_id: &str) -> anyhow::Result<()> {
@@ -189,7 +186,7 @@ async fn run_one(state: &AppState, job_id: &str) -> anyhow::Result<()> {
                 "server",
             )
             .await?;
-            record_vm_disks(state, job_id, &target).await;
+            record_vm_disks(state, job_id, &target).await?;
             set_verify_state(state, job_id, Some("verified")).await?;
             after_backup(state, job_id).await
         }

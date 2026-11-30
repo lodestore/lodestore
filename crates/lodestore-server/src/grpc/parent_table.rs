@@ -220,10 +220,18 @@ async fn load_rows(
     {
         disks = vm_disks(state, snapshot).await?;
     }
+    let marked = sqlx::query("SELECT disk FROM vm_unreliable_marks WHERE snapshot_id = $1")
+        .bind(snapshot)
+        .fetch_all(&state.db.pool)
+        .await?
+        .iter()
+        .map(|row| row.try_get("disk"))
+        .collect::<Result<Vec<String>, _>>()?;
     x_row.unreliable_disks = disks
         .iter()
         .filter(|d| d.unreliable)
         .map(|d| d.name.clone())
+        .chain(marked)
         .collect();
     x_row.disks = disks.into_iter().map(|d| (d.name, d.size)).collect();
     if x_row.verified != RowVerified::Yes && x_row.disks.is_empty() {

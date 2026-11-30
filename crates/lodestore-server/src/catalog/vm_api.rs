@@ -12,7 +12,7 @@ use serde::Serialize;
 use sqlx::Row;
 use utoipa::ToSchema;
 
-use super::vm::{FULL, MAX_CHAIN_STEPS, VM_ROLE_BACKUP};
+use super::vm::{FULL, VM_ROLE_BACKUP, chain_of};
 use crate::auth::tokens::{Scoped, SnapshotsRead};
 use crate::browse::tree::{read_error, reader};
 use crate::error::{ApiError, ErrorBody};
@@ -159,32 +159,20 @@ async fn chain_base(
     at: &Position,
     disk: &str,
 ) -> Result<Option<SnapshotRef>, ApiError> {
-    let chain = sqlx::query(
-        "SELECT d.snapshot_id, d.read_mode, s.time_ms FROM vm_snapshot_disks d \
-         JOIN vm_snapshots v ON v.snapshot_id = d.snapshot_id \
-         JOIN snapshots s ON s.id = d.snapshot_id \
-         WHERE d.disk = $1 AND v.role = $2 AND s.repository_id = $3 \
-         AND COALESCE(s.policy_name, '') = $4 AND s.source_ref = $5 AND s.received_at < $6 \
-         ORDER BY s.received_at DESC, s.id DESC LIMIT $7",
-    )
-    .bind(disk)
-    .bind(VM_ROLE_BACKUP)
-    .bind(&at.repository_id)
-    .bind(&at.policy)
-    .bind(&at.source_ref)
-    .bind(at.received_at)
-    .bind(i64::try_from(MAX_CHAIN_STEPS).unwrap_or(i64::MAX))
-    .fetch_all(&state.db.pool)
-    .await?;
-    for row in &chain {
-        if row.try_get::<String, _>("read_mode")? == FULL {
-            return Ok(Some(SnapshotRef {
-                id: row.try_get("snapshot_id")?,
-                time: row.try_get("time_ms")?,
-            }));
-        }
-    }
-    Ok(None)
+    let mut conn = state.db.pool.acquire().await?;
+    let instance = (
+        at.repository_id.as_str(),
+        at.policy.as_str(),
+        at.source_ref.as_str(),
+    );
+    let chain = chain_of(&mut conn, instance, at.received_at, disk).await?;
+    drop(conn);
+    let Some(id) = chain.base else {
+        return Ok(None);
+    };
+    Ok(snapshot_time(state, &id)
+        .await?
+        .map(|time| SnapshotRef { id, time }))
 }
 
 async fn unreliable_of(
@@ -199,8 +187,10 @@ async fn unreliable_of(
     let marked = match &found_by {
         Some(found_by) => count(
             &sqlx::query(
-                "SELECT COUNT(DISTINCT snapshot_id) AS n FROM vm_snapshot_disks \
-                 WHERE disk = $1 AND unreliable = 1 AND unreliable_verification_id = $2",
+                "SELECT COUNT(DISTINCT m.snapshot_id) AS n FROM \
+                 (SELECT snapshot_id FROM vm_snapshot_disks WHERE disk = $1 AND unreliable = 1 \
+                  AND unreliable_verification_id = $2 UNION SELECT snapshot_id \
+                  FROM vm_unreliable_marks WHERE disk = $1 AND verification_id = $2) m",
             )
             .bind(&disk)
             .bind(found_by)
@@ -382,6 +372,18 @@ pub async fn vm_facts(
             unreliable: marked,
             verification: own,
         });
+    }
+    if unreliable.is_none()
+        && let Some(mark) = sqlx::query(
+            "SELECT disk, verification_id AS unreliable_verification_id, \
+             marked_at AS unreliable_at FROM vm_unreliable_marks WHERE snapshot_id = $1 \
+             ORDER BY disk LIMIT 1",
+        )
+        .bind(&id)
+        .fetch_optional(&state.db.pool)
+        .await?
+    {
+        unreliable = Some(unreliable_of(&state, &at, &id, &mark).await?);
     }
     Ok(Json(VmFacts {
         vmid: meta.get("vmid").and_then(|v| v.parse().ok()),

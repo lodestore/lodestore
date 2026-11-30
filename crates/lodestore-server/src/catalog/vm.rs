@@ -3,18 +3,22 @@
 //! the verification reads found.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use anyhow::Context;
+use lodestore_format::check::is_data_error;
+use lodestore_format::image::FullReason;
 use lodestore_format::index::hex32;
 use lodestore_format::index::parse_hex32;
 use lodestore_format::reader::Reader;
-use lodestore_format::vm::VmSnapshot;
+use lodestore_format::vm::{VerificationResult, VmSnapshot};
 use lodestore_proto::agent::v1::JobSpec;
 use prost::Message;
 use sqlx::Row;
 
 use crate::catalog::open_repository;
 use crate::db::now_ms;
+use crate::grpc::dispatch::messages::clip;
 use crate::jobs::ACTIVE_STATES;
 use crate::state::AppState;
 
@@ -23,6 +27,10 @@ pub const VM_ROLE_VERIFICATION: &str = "verification";
 
 /// The most snapshots one mismatch walks back through.
 pub const MAX_CHAIN_STEPS: usize = 10_000;
+
+/// How long a snapshot whose disks could not be read waits before the next attempt.
+pub const INGEST_RETRY: Duration = Duration::from_secs(60);
+const INGEST_BATCH: i64 = 32;
 
 pub(crate) const FULL: &str = "full";
 const MATCHED: &str = "matched";
@@ -62,17 +70,24 @@ pub async fn ingest_vm_snapshot(
     job_id: Option<&str>,
 ) -> anyhow::Result<bool> {
     let id = parse_hex32(snapshot_id).context("snapshot id must be 64 hex characters")?;
+    let snapshot = hex32(&id);
     let role = job_role(state, job_id).await?;
     let source = open_repository(state, repository_id).await?;
     let mut reader = Reader::open(source.store, source.keys, &source.config)?;
     let vm = match VmSnapshot::open(&mut reader, &id).await {
         Ok(vm) => vm,
-        Err(error) => {
+        Err(error) if is_data_error(&error) => {
             tracing::warn!(snapshot = snapshot_id, %error, "the snapshot does not open as a virtual machine");
+            sqlx::query("DELETE FROM vm_ingest_pending WHERE snapshot_id = $1")
+                .bind(&snapshot)
+                .execute(&state.db.pool)
+                .await?;
             return Ok(false);
         }
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context("reading the virtual machine snapshot"));
+        }
     };
-    let snapshot = hex32(&id);
     let mut tx = state.db.pool.begin().await?;
     let own = own_row(&mut tx, &snapshot).await?;
     let mut control: HashMap<String, bool> = HashMap::new();
@@ -137,6 +152,22 @@ pub async fn ingest_vm_snapshot(
         .bind(verification.map(|v| i64::try_from(v.total)).transpose()?)
         .execute(&mut *tx)
         .await?;
+        if let Some(own) = &own {
+            if let Some(v) = verification.filter(|v| {
+                matches!(
+                    v.result,
+                    VerificationResult::Matched | VerificationResult::Mismatch
+                )
+            }) {
+                let verified = hex32(&v.snapshot);
+                let mismatch = v.result == VerificationResult::Mismatch;
+                let sighting = (DECIDED, Some(verified.as_str()), mismatch);
+                record_sighting(&mut tx, own, &snapshot, &disk.name, sighting).await?;
+            }
+            if disk.full_reason == Some(FullReason::ParentUnreliable) {
+                record_sighting(&mut tx, own, &snapshot, &disk.name, (LOST, None, false)).await?;
+            }
+        }
     }
     for row in sqlx::query("SELECT disk FROM vm_snapshot_disks WHERE snapshot_id = $1")
         .bind(&snapshot)
@@ -156,6 +187,11 @@ pub async fn ingest_vm_snapshot(
     if let Some(own) = own.filter(|_| role == VM_ROLE_BACKUP) {
         resolve_inconclusive(&mut tx, &own, &snapshot).await?;
     }
+    settle_marks(&mut tx).await?;
+    sqlx::query("DELETE FROM vm_ingest_pending WHERE snapshot_id = $1")
+        .bind(&snapshot)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     if role == VM_ROLE_VERIFICATION
         && let Err(error) = queue_after_verification(state, &snapshot).await
@@ -226,21 +262,29 @@ pub async fn needs_verification(
                 row.try_get::<String, _>("read_mode")? == FULL,
             );
     }
-    let mut run: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
-    for (position, (id, role)) in roles.iter().enumerate() {
-        let Some(rows) = disks.get(id).filter(|_| *role == VM_ROLE_BACKUP) else {
+    // The disks of the newest snapshot the catalog has the disks of.
+    let mut run: BTreeMap<&str, (u32, bool)> = roles
+        .iter()
+        .find_map(|(id, _)| disks.get(id))
+        .map(|rows| {
+            rows.keys()
+                .map(|disk| (disk.as_str(), (0, false)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (id, role) in &roles {
+        if *role != VM_ROLE_BACKUP {
             break;
-        };
-        if position == 0 {
-            run.extend(rows.keys().map(|disk| (disk.as_str(), (0, false))));
         }
+        // An ordinary snapshot whose disks are not recorded yet counts as an increment of each.
+        let rows = disks.get(id);
         for (disk, (count, ended)) in &mut run {
             if *ended {
                 continue;
             }
-            match rows.get(*disk) {
-                Some(false) => *count += 1,
-                _ => *ended = true,
+            match rows.map(|rows| rows.get(*disk)) {
+                None | Some(Some(false)) => *count += 1,
+                Some(_) => *ended = true,
             }
         }
     }
@@ -359,6 +403,79 @@ pub async fn delete_vm_rows(
         .bind(snapshot_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM vm_unreliable_marks WHERE snapshot_id = $1")
+        .bind(snapshot_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM vm_ingest_pending WHERE snapshot_id = $1")
+        .bind(snapshot_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// Records the disks of a verified snapshot, or leaves the snapshot to the maintenance loop when
+/// the repository cannot be read now. Until its rows exist the result it carries is unknown, so
+/// it is retried until it is read or turns out not to be a virtual machine.
+pub async fn ingest_or_defer(
+    state: &AppState,
+    repository_id: &str,
+    snapshot_id: &str,
+    job_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let snapshot = parse_hex32(snapshot_id)
+        .map(|id| hex32(&id))
+        .context("snapshot id must be 64 hex characters")?;
+    sqlx::query(
+        "INSERT INTO vm_ingest_pending (snapshot_id, repository_id, job_id, retry_at) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (snapshot_id) DO NOTHING",
+    )
+    .bind(&snapshot)
+    .bind(repository_id)
+    .bind(job_id)
+    .bind(now_ms())
+    .execute(&state.db.pool)
+    .await?;
+    if let Err(error) = ingest_vm_snapshot(state, repository_id, &snapshot, job_id).await {
+        defer(state, &snapshot, &error).await?;
+    }
+    Ok(())
+}
+
+async fn defer(state: &AppState, snapshot: &str, error: &anyhow::Error) -> anyhow::Result<()> {
+    let error = format!("{error:#}");
+    tracing::warn!(snapshot, %error, "recording the disks of a virtual machine failed; it is retried");
+    let retry = i64::try_from(INGEST_RETRY.as_millis()).unwrap_or(i64::MAX);
+    sqlx::query("UPDATE vm_ingest_pending SET retry_at = $1, error = $2 WHERE snapshot_id = $3")
+        .bind(now_ms().saturating_add(retry))
+        .bind(clip(&error))
+        .bind(snapshot)
+        .execute(&state.db.pool)
+        .await?;
+    Ok(())
+}
+
+/// Tries again the snapshots whose disks could not be read, those whose time has come.
+pub async fn retry_deferred_ingests(state: &AppState) -> anyhow::Result<()> {
+    let due = sqlx::query(
+        "SELECT snapshot_id, repository_id, job_id FROM vm_ingest_pending WHERE retry_at <= $1 \
+         ORDER BY retry_at, snapshot_id LIMIT $2",
+    )
+    .bind(now_ms())
+    .bind(INGEST_BATCH)
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in &due {
+        let snapshot: String = row.try_get("snapshot_id")?;
+        let repository: String = row.try_get("repository_id")?;
+        let job: Option<String> = row.try_get("job_id")?;
+        if let Err(error) = ingest_vm_snapshot(state, &repository, &snapshot, job.as_deref()).await
+        {
+            defer(state, &snapshot, &error).await?;
+        }
+    }
+    let mut conn = state.db.pool.acquire().await?;
+    settle_marks(&mut conn).await?;
     Ok(())
 }
 
@@ -368,6 +485,8 @@ pub struct OwnRow {
     pub policy: String,
     pub source_ref: String,
     pub received_at: i64,
+    host_id: Option<String>,
+    label: Option<String>,
     spec: Option<Vec<u8>>,
 }
 
@@ -377,8 +496,8 @@ async fn own_row(
 ) -> Result<Option<OwnRow>, sqlx::Error> {
     sqlx::query(
         "SELECT s.repository_id, COALESCE(s.policy_name, '') AS policy, s.source_ref, \
-         s.received_at, j.spec FROM snapshots s LEFT JOIN jobs j ON j.id = s.job_id \
-         WHERE s.id = $1",
+         s.received_at, s.host_id, s.source_label, j.spec FROM snapshots s \
+         LEFT JOIN jobs j ON j.id = s.job_id WHERE s.id = $1",
     )
     .bind(snapshot)
     .fetch_optional(&mut *tx)
@@ -389,6 +508,8 @@ async fn own_row(
             policy: row.try_get("policy")?,
             source_ref: row.try_get("source_ref")?,
             received_at: row.try_get("received_at")?,
+            host_id: row.try_get("host_id")?,
+            label: row.try_get("source_label")?,
             spec: row.try_get("spec")?,
         })
     })
@@ -468,10 +589,81 @@ fn outcome_of<'a>(results: impl Iterator<Item = &'a str>) -> &'static str {
     }
 }
 
+/// The ordinary snapshots of a disk's chain of increments before a point of its source instance.
+pub struct Chain {
+    /// Newest first, with whether the catalog has the disks of each. One that it does not have
+    /// yet is kept and the walk goes on past it: it may be an increment.
+    pub links: Vec<(String, bool)>,
+    /// The full read of the disk the chain starts after.
+    pub base: Option<String>,
+}
+
+/// Walks the ordinary snapshots of the source instance received before `received_at`, newest
+/// first, back to the last full read of `disk`. The parent of an increment is the newest
+/// ordinary snapshot, so the chain is the ordinary snapshots in the order they were received;
+/// verification reads are not part of it. A snapshot the catalog has no disks of yet takes its
+/// role from its job.
+pub async fn chain_of(
+    conn: &mut sqlx::AnyConnection,
+    (repository_id, policy, source_ref): (&str, &str, &str),
+    received_at: i64,
+    disk: &str,
+) -> Result<Chain, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT s.id, d.read_mode, v.role, j.spec FROM snapshots s \
+         LEFT JOIN vm_snapshot_disks d ON d.snapshot_id = s.id AND d.disk = $1 \
+         LEFT JOIN vm_snapshots v ON v.snapshot_id = s.id \
+         LEFT JOIN jobs j ON j.id = s.job_id \
+         WHERE s.job_id IS NOT NULL AND s.repository_id = $2 \
+         AND COALESCE(s.policy_name, '') = $3 AND s.source_ref = $4 AND s.received_at < $5 \
+         ORDER BY s.received_at DESC, s.id DESC LIMIT $6",
+    )
+    .bind(disk)
+    .bind(repository_id)
+    .bind(policy)
+    .bind(source_ref)
+    .bind(received_at)
+    .bind(i64::try_from(MAX_CHAIN_STEPS).unwrap_or(i64::MAX))
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.len() >= MAX_CHAIN_STEPS {
+        tracing::warn!(
+            source_ref,
+            disk,
+            "a chain of increments is longer than the walk"
+        );
+    }
+    let mut chain = Chain {
+        links: Vec::new(),
+        base: None,
+    };
+    for row in &rows {
+        let recorded: Option<String> = row.try_get("role")?;
+        let spec: Option<Vec<u8>> = row.try_get("spec")?;
+        let role = recorded
+            .as_deref()
+            .unwrap_or_else(|| role_of_spec(spec.as_deref()));
+        if role != VM_ROLE_BACKUP {
+            continue;
+        }
+        let id: String = row.try_get("id")?;
+        match row.try_get::<Option<String>, _>("read_mode")?.as_deref() {
+            Some(FULL) => {
+                chain.base = Some(id);
+                break;
+            }
+            Some(_) => chain.links.push((id, true)),
+            None if recorded.is_none() => chain.links.push((id, false)),
+            None => {}
+        }
+    }
+    Ok(chain)
+}
+
 /// Marks `disk` unreliable in `snapshot_id` and in every earlier ordinary snapshot of its source
-/// instance back to the last full read of that disk, which the mismatch does not touch. The
-/// parent of an increment is the newest ordinary snapshot, so the chain is the ordinary
-/// snapshots in the order they were received; verification reads are not part of it.
+/// instance back to the last full read of that disk, which the mismatch does not touch. A
+/// snapshot of the chain whose disks are not recorded yet gets a mark that its rows take on
+/// when they are written.
 pub async fn apply_mismatch(
     tx: &mut sqlx::AnyConnection,
     snapshot_id: &str,
@@ -481,51 +673,54 @@ pub async fn apply_mismatch(
     let Some(own) = own_row(tx, snapshot_id).await? else {
         return Ok(());
     };
-    let chain = sqlx::query(
-        "SELECT d.snapshot_id, d.read_mode FROM vm_snapshot_disks d \
-         JOIN vm_snapshots v ON v.snapshot_id = d.snapshot_id \
-         JOIN snapshots s ON s.id = d.snapshot_id \
-         WHERE d.disk = $1 AND v.role = $2 AND s.repository_id = $3 \
-         AND COALESCE(s.policy_name, '') = $4 AND s.source_ref = $5 AND s.received_at < $6 \
-         ORDER BY s.received_at DESC, s.id DESC LIMIT $7",
-    )
-    .bind(disk)
-    .bind(VM_ROLE_BACKUP)
-    .bind(&own.repository_id)
-    .bind(&own.policy)
-    .bind(&own.source_ref)
-    .bind(own.received_at)
-    .bind(i64::try_from(MAX_CHAIN_STEPS).unwrap_or(i64::MAX))
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut marked = vec![snapshot_id.to_owned()];
-    for row in &chain {
-        if row.try_get::<String, _>("read_mode")? == FULL {
-            break;
-        }
-        marked.push(row.try_get("snapshot_id")?);
-    }
-    if chain.len() >= MAX_CHAIN_STEPS {
-        tracing::warn!(
-            snapshot = snapshot_id,
-            disk,
-            "a mismatch chain is longer than the walk"
-        );
-    }
+    let instance = (
+        own.repository_id.as_str(),
+        own.policy.as_str(),
+        own.source_ref.as_str(),
+    );
+    let chain = chain_of(tx, instance, own.received_at, disk).await?;
     let now = now_ms();
-    for id in marked {
-        sqlx::query(
+    let own_link = (snapshot_id.to_owned(), true);
+    for (id, recorded) in std::iter::once(own_link).chain(chain.links) {
+        let sql = if recorded {
             "UPDATE vm_snapshot_disks SET unreliable = 1, \
              unreliable_at = COALESCE(unreliable_at, $1), unreliable_verification_id = $2 \
-             WHERE snapshot_id = $3 AND disk = $4",
-        )
-        .bind(now)
-        .bind(verified)
-        .bind(&id)
-        .bind(disk)
-        .execute(&mut *tx)
-        .await?;
+             WHERE snapshot_id = $3 AND disk = $4"
+        } else {
+            "INSERT INTO vm_unreliable_marks (marked_at, verification_id, snapshot_id, disk) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (snapshot_id, disk) DO NOTHING"
+        };
+        sqlx::query(sql)
+            .bind(now)
+            .bind(verified)
+            .bind(&id)
+            .bind(disk)
+            .execute(&mut *tx)
+            .await?;
     }
+    Ok(())
+}
+
+/// Moves the marks of snapshots whose disks are now recorded onto their rows. A disk read in full
+/// is not part of any chain and keeps no mark.
+pub async fn settle_marks(conn: &mut sqlx::AnyConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE vm_snapshot_disks SET unreliable = 1, \
+         unreliable_at = COALESCE(unreliable_at, (SELECT m.marked_at FROM vm_unreliable_marks m \
+         WHERE m.snapshot_id = vm_snapshot_disks.snapshot_id AND m.disk = vm_snapshot_disks.disk)), \
+         unreliable_verification_id = COALESCE(unreliable_verification_id, \
+         (SELECT m.verification_id FROM vm_unreliable_marks m \
+         WHERE m.snapshot_id = vm_snapshot_disks.snapshot_id AND m.disk = vm_snapshot_disks.disk)) \
+         WHERE read_mode <> 'full' AND EXISTS (SELECT 1 FROM vm_unreliable_marks m \
+         WHERE m.snapshot_id = vm_snapshot_disks.snapshot_id AND m.disk = vm_snapshot_disks.disk)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM vm_unreliable_marks WHERE snapshot_id IN (SELECT snapshot_id FROM vm_snapshots)",
+    )
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -559,6 +754,7 @@ pub async fn resolve_inconclusive(
 /// The disks of one source instance whose increments are wrong, for the alert of the instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MismatchFinding {
+    /// The host of the snapshot that showed the finding; it may be revoked by now.
     pub host_id: String,
     pub policy: String,
     pub source_ref: String,
@@ -573,7 +769,7 @@ pub struct MismatchFinding {
 type Instance = (String, String, String);
 type Disks = BTreeMap<(Instance, String), Sighting>;
 
-/// The newest snapshot of a disk that a query picked.
+/// The newest snapshot of a disk of one kind.
 struct Sighting {
     received_at: i64,
     host_id: Option<String>,
@@ -582,24 +778,57 @@ struct Sighting {
     mismatch: bool,
 }
 
-macro_rules! sighting_sql {
-    ($filter:expr) => {
-        concat!(
-            "SELECT s.repository_id, COALESCE(s.policy_name, '') AS policy, s.source_ref, \
-             s.source_label, s.host_id, s.received_at, d.disk, d.verification, \
-             d.verification_snapshot FROM vm_snapshot_disks d \
-             JOIN snapshots s ON s.id = d.snapshot_id WHERE ",
-            $filter,
-            " ORDER BY s.received_at, s.id"
-        )
-    };
+/// A verification decided the disk: `matched` or `mismatch`.
+const DECIDED: &str = "decided";
+/// The agent read the disk in full because its parent was unreliable.
+const LOST: &str = "lost";
+
+/// Keeps the newest snapshot of each disk of a source instance that a verification decided or
+/// that was read in full for an unreliable parent. The alert follows these rows and not the
+/// snapshots, so retention, which forgets the snapshots, never closes it.
+async fn record_sighting(
+    tx: &mut sqlx::AnyConnection,
+    own: &OwnRow,
+    snapshot: &str,
+    disk: &str,
+    (kind, verified, mismatch): (&str, Option<&str>, bool),
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO vm_disk_sightings (repository_id, policy, source_ref, disk, kind, \
+         snapshot_id, received_at, host_id, label, verified, mismatch) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         ON CONFLICT (repository_id, policy, source_ref, disk, kind) DO UPDATE SET \
+         snapshot_id = excluded.snapshot_id, received_at = excluded.received_at, \
+         host_id = excluded.host_id, label = excluded.label, verified = excluded.verified, \
+         mismatch = excluded.mismatch \
+         WHERE vm_disk_sightings.received_at < excluded.received_at \
+         OR (vm_disk_sightings.received_at = excluded.received_at \
+         AND vm_disk_sightings.snapshot_id <= excluded.snapshot_id)",
+    )
+    .bind(&own.repository_id)
+    .bind(&own.policy)
+    .bind(&own.source_ref)
+    .bind(disk)
+    .bind(kind)
+    .bind(snapshot)
+    .bind(own.received_at)
+    .bind(&own.host_id)
+    .bind(&own.label)
+    .bind(verified)
+    .bind(i64::from(mismatch))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
-const DECIDED: &str = sighting_sql!("d.verification IN ('matched', 'mismatch')");
-const LOST: &str = sighting_sql!("d.full_reason = 'parent_unreliable'");
-
-async fn sightings(state: &AppState, sql: &'static str) -> anyhow::Result<Disks> {
-    let rows = sqlx::query(sql).fetch_all(&state.db.pool).await?;
+async fn sightings(state: &AppState, kind: &str) -> anyhow::Result<Disks> {
+    let rows = sqlx::query(
+        "SELECT repository_id, policy, source_ref, disk, received_at, host_id, label, verified, \
+         mismatch FROM vm_disk_sightings WHERE kind = $1",
+    )
+    .bind(kind)
+    .fetch_all(&state.db.pool)
+    .await?;
     let mut newest = Disks::new();
     for row in &rows {
         let instance = (
@@ -607,15 +836,14 @@ async fn sightings(state: &AppState, sql: &'static str) -> anyhow::Result<Disks>
             row.try_get("policy")?,
             row.try_get("source_ref")?,
         );
-        let result: Option<String> = row.try_get("verification")?;
         newest.insert(
             (instance, row.try_get("disk")?),
             Sighting {
                 received_at: row.try_get("received_at")?,
                 host_id: row.try_get("host_id")?,
-                label: row.try_get("source_label")?,
-                verified: row.try_get("verification_snapshot")?,
-                mismatch: result.as_deref() == Some(MISMATCH),
+                label: row.try_get("label")?,
+                verified: row.try_get("verified")?,
+                mismatch: row.try_get::<i64, _>("mismatch")? != 0,
             },
         );
     }
@@ -661,16 +889,19 @@ impl Group {
     }
 }
 
-/// What the alert `incremental_mismatch` follows: per source instance, the disks whose latest
-/// decided verification found a mismatch, and those whose unreliable parent has no result. A
-/// `partial` or `inconclusive` verification decides nothing, so it neither opens nor closes.
+/// What the alert `incremental_mismatch` follows: per policy and source key, whatever host or
+/// repository the snapshots came from, the disks whose latest decided verification found a
+/// mismatch, and those whose unreliable parent has no result. A `partial` or `inconclusive`
+/// verification decides nothing, so it neither opens nor closes.
 pub async fn mismatch_findings(state: &AppState) -> anyhow::Result<Vec<MismatchFinding>> {
     let decided = sightings(state, DECIDED).await?;
     let lost = unreliable_without_mismatch(state, &decided).await?;
     let marked: HashMap<String, u64> = sqlx::query(
-        "SELECT unreliable_verification_id AS verified, COUNT(DISTINCT snapshot_id) AS n \
-         FROM vm_snapshot_disks WHERE unreliable = 1 AND unreliable_verification_id IS NOT NULL \
-         GROUP BY unreliable_verification_id",
+        "SELECT m.verified, COUNT(DISTINCT m.snapshot_id) AS n FROM \
+         (SELECT unreliable_verification_id AS verified, snapshot_id FROM vm_snapshot_disks \
+          WHERE unreliable = 1 AND unreliable_verification_id IS NOT NULL \
+          UNION SELECT verification_id AS verified, snapshot_id FROM vm_unreliable_marks) m \
+         GROUP BY m.verified",
     )
     .fetch_all(&state.db.pool)
     .await?
@@ -682,16 +913,18 @@ pub async fn mismatch_findings(state: &AppState) -> anyhow::Result<Vec<MismatchF
         ))
     })
     .collect::<Result<_, _>>()?;
-    let mut groups: BTreeMap<Instance, Group> = BTreeMap::new();
-    for ((instance, disk), sighting) in decided.iter().filter(|(_, s)| s.mismatch).chain(&lost) {
+    let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+    for (((_, policy, source_ref), disk), sighting) in
+        decided.iter().filter(|(_, s)| s.mismatch).chain(&lost)
+    {
         groups
-            .entry(instance.clone())
+            .entry((policy.clone(), source_ref.clone()))
             .or_default()
             .add(disk, sighting);
     }
     Ok(groups
         .into_iter()
-        .filter_map(|((_, policy, source_ref), group)| {
+        .filter_map(|((policy, source_ref), group)| {
             Some(MismatchFinding {
                 host_id: group.host_id?,
                 policy,
