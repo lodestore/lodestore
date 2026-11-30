@@ -270,11 +270,20 @@ wait_members() {
 }
 
 # Joins pve2 to the cluster of pve1. `--use_ssh 1` ends with status 0 and does
-# nothing (the 1 is not taken as the value of the flag); the flag stands alone.
+# nothing (the 1 is not taken as the value of the flag; the flag stands alone).
+# The first `pvecm add` on a fresh node ends the same way after "unable to copy
+# ssh ID: cat: write error: Permission denied", having set up the ssh keys, and
+# the second one joins, so the join is tried up to three times.
 join_node2() {
-  on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh >/var/log/pvecm-add.log 2>&1; \
-    status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add exit \$status\"" || true
-  wait_members 2 120 || join_failed
+  local attempt
+  for attempt in 1 2 3; do
+    on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh >/var/log/pvecm-add.log 2>&1; \
+      status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add attempt $attempt exit \$status\"" || true
+    if wait_members 2 30; then
+      return
+    fi
+  done
+  join_failed
 }
 
 cmd_up() {
