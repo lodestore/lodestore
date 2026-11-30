@@ -57,7 +57,8 @@ pub(crate) const SNAPSHOT_COLUMNS: &str = "id, time_ms, hostname, paths_json, ta
      (SELECT 1 FROM policies p WHERE p.name = snapshots.policy_name) THEN 1 ELSE 0 END AS BIGINT) \
      AS policy_deleted, \
      CAST(CASE WHEN EXISTS (SELECT 1 FROM vm_snapshot_disks d WHERE d.snapshot_id = snapshots.id \
-     AND d.unreliable = 1) THEN 1 ELSE 0 END AS BIGINT) AS vm_unreliable, \
+     AND d.unreliable = 1) OR EXISTS (SELECT 1 FROM vm_unreliable_marks m \
+     WHERE m.snapshot_id = snapshots.id) THEN 1 ELSE 0 END AS BIGINT) AS vm_unreliable, \
      (SELECT v.role FROM vm_snapshots v WHERE v.snapshot_id = snapshots.id) AS vm_role, \
      (SELECT v.verification_result FROM vm_snapshots v WHERE v.snapshot_id = snapshots.id) \
      AS vm_result, \

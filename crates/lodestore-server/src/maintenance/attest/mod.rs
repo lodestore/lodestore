@@ -497,6 +497,7 @@ pub async fn tick_once(state: &AppState) -> anyhow::Result<()> {
     for row in pending {
         verify::verify_then_retain(state.clone(), row.try_get("id")?).await;
     }
+    crate::catalog::vm::retry_deferred_ingests(state).await?;
     Ok(())
 }
 

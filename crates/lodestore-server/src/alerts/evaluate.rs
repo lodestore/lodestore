@@ -213,27 +213,27 @@ pub fn evaluate(
             )
         });
     }
+    // Keyed by the guest, not the host: a revoked host or a migration neither closes nor splits it.
     for m in &inputs.mismatches {
-        let Some(h) = inputs.hosts.iter().find(|h| h.host_id == m.host_id) else {
-            continue;
-        };
+        let host = inputs.hosts.iter().find(|h| h.host_id == m.host_id);
         out.push(Candidate {
+            kind: AlertType::IncrementalMismatch,
+            key: format!("incremental_mismatch:{}:{}", m.policy, m.source_ref),
+            severity: Severity::Critical,
+            host_id: Some(m.host_id.clone()),
+            hostname: host.map(|h| h.hostname.clone()),
+            agent_online: host.is_some_and(|h| h.online),
+            repository_id: None,
+            repository_name: None,
             policy: Some(m.policy.clone()),
+            check_level: None,
+            cert: None,
             facts: AlertFacts {
                 source_label: m.label.clone(),
                 disks: Some(m.disks.clone()),
                 findings: m.unreliable,
                 ..AlertFacts::default()
             },
-            ..Candidate::for_host(
-                h,
-                AlertType::IncrementalMismatch,
-                format!(
-                    "incremental_mismatch:{}:{}:{}",
-                    h.host_id, m.policy, m.source_ref
-                ),
-                Severity::Critical,
-            )
         });
     }
     for failure in &inputs.update_failures {

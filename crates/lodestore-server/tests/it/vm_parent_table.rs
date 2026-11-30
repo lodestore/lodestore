@@ -1074,3 +1074,103 @@ async fn vm_parent_table_forgotten_snapshot_is_gone() {
         );
     });
 }
+
+async fn open_stream(
+    env: &Env,
+    agent: &str,
+    job: &str,
+    x: &Made,
+    limits: Limits,
+) -> Result<lodestore_server::grpc::parent_table::ParentStream, tonic::Status> {
+    parent_table_with(
+        env.ts.state(),
+        agent,
+        request(
+            job,
+            &x.id,
+            &["scsi0", "virtio0"],
+            ParentTablePurpose::Parent,
+        ),
+        limits,
+    )
+    .await
+}
+
+async fn chunk_disks(
+    mut stream: lodestore_server::grpc::parent_table::ParentStream,
+) -> Vec<String> {
+    let mut order = Vec::new();
+    while let Some(batch) = stream.next().await {
+        if let Some(Body::Chunks(chunks)) = batch.unwrap().body {
+            order.push(chunks.disk);
+        }
+    }
+    order
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_parent_table_one_stream_per_agent() {
+    each_backend!(env, {
+        let x = env.verified(&Snap::new(VM_A, 1)).await;
+        let job = env.running_job(&env.host, POLICY, VM_A).await;
+        let limits = Limits {
+            permit_wait: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let unread = open_stream(&env, &env.host.id, &job, &x, limits)
+            .await
+            .unwrap();
+        let busy = open_stream(&env, &env.host.id, &job, &x, limits)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(busy.code(), Code::Unavailable, "{busy:?}");
+        assert!(PARENT_TABLE_SLOTS.available_permits() > 0);
+
+        let other = env.second_host("pve2", CLUSTER).await;
+        let other_job = env.running_job(&other, POLICY, VM_A).await;
+        let served = open_stream(&env, &other.id, &other_job, &x, limits)
+            .await
+            .unwrap();
+        assert_eq!(chunk_disks(served).await, ["scsi0", "virtio0"]);
+
+        drop(unread);
+        let again = open_stream(&env, &env.host.id, &job, &x, limits)
+            .await
+            .unwrap();
+        assert_eq!(chunk_disks(again).await, ["scsi0", "virtio0"]);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_parent_table_slow_reader_dropped() {
+    each_backend!(env, {
+        let x = env.verified(&Snap::new(VM_A, 1)).await;
+        let job = env.running_job(&env.host, POLICY, VM_A).await;
+        let limits = Limits {
+            permit_wait: Duration::from_millis(200),
+            send_timeout: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let unread = open_stream(&env, &env.host.id, &job, &x, limits)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while PARENT_TABLE_SLOTS.available_permits() < PARENT_TABLE_PERMITS {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a stream nobody reads keeps its slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            chunk_disks(unread).await,
+            ["scsi0"],
+            "the stream ends before the table does"
+        );
+        let again = open_stream(&env, &env.host.id, &job, &x, limits)
+            .await
+            .unwrap();
+        assert_eq!(chunk_disks(again).await, ["scsi0", "virtio0"]);
+    });
+}

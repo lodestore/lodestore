@@ -1,12 +1,13 @@
 use crate::common::{Api, backends, bearer_client};
 use crate::guest_restore::{files_snapshot, node_facts, seed_facts};
 use crate::sources::{guest, options_of, seed_policy};
-use crate::vm_catalog::{chain, checked};
+use crate::vm_catalog::{chain, checked, unrecord, unreliable};
 use crate::vm_parent_table::{CLUSTER, Env, POLICY, Snap, VM_A, VM_B};
 
 use lodestore_format::vm::VerificationResult;
 use lodestore_proto::agent::v1::GuestKind;
 use lodestore_server::catalog::retention::forget_snapshot;
+use lodestore_server::catalog::vm::ingest_vm_snapshot;
 use serde_json::Value;
 
 async fn get(api: &Api, path: &str) -> (u16, Value) {
@@ -288,3 +289,46 @@ async fn vm_api_guest_option_policies() {
 const UUID_104: &str = "00000104-2222-4222-8222-222222222222";
 const UUID_105: &str = "00000105-2222-4222-8222-222222222222";
 const UUID_200: &str = "00000200-2222-4222-8222-222222222222";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_api_unrecorded_snapshot_in_mismatch_chain() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        unrecord(&env, &c.second.id).await;
+        checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        assert!(
+            unreliable(&env, &c.first.id).await,
+            "[{name}] the walk goes past a snapshot without rows"
+        );
+
+        let list = format!("/api/v1/hosts/{}/snapshots", env.host.id);
+        let (status, page) = get(&env.api, &list).await;
+        assert_eq!(status, 200, "[{name}] {page}");
+        let second = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == c.second.id)
+            .unwrap();
+        assert_eq!(second["unreliable"], true, "[{name}] {second}");
+
+        let (status, facts) = get(&env.api, &facts_path(&c.second.id)).await;
+        assert_eq!(status, 200, "[{name}] {facts}");
+        assert_eq!(facts["recorded"], false);
+        assert_eq!(facts["unreliable"]["disk"], "scsi0");
+        assert_eq!(facts["unreliable"]["from_id"], c.base.id);
+        assert_eq!(facts["unreliable"]["marked"], 3);
+
+        ingest_vm_snapshot(env.ts.state(), &env.repo, &c.second.id, Some(&c.second.job))
+            .await
+            .unwrap();
+        assert!(unreliable(&env, &c.second.id).await, "[{name}]");
+        let (_, facts) = get(&env.api, &facts_path(&c.second.id)).await;
+        assert_eq!(facts["recorded"], true);
+        assert_eq!(disk(&facts, "scsi0")["unreliable"], true);
+        assert_eq!(facts["unreliable"]["marked"], 3);
+        env.ts.stop().await;
+    }
+}
