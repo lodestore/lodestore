@@ -11,7 +11,7 @@ The agent on a Proxmox VE node backs up the containers (CT) of that node through
 - The Lodestore agent on every node, installed as on any host ([Add a host](/docs/quickstart/#add-a-host)).
 - A [backup policy](/docs/guides/policies/#source-what-a-policy-backs-up) of type `proxmox-ct` that selects the nodes.
 
-Virtual machines are not backed up yet; see the [roadmap](/roadmap/).
+Virtual machines are backed up through the same plugin and have a page of their own: [Proxmox VE virtual machines](/docs/guides/proxmox-vms/).
 
 ## Install the plugin
 
@@ -21,7 +21,7 @@ vzdump and `pct restore` reach Lodestore through a storage plugin. Run this as r
 lodestore-agent pve install
 ```
 
-The command installs the plugin into `/usr/share/perl5`, reloads the Proxmox services and writes a marker for the node into `/etc/pve/lodestore/plugin/`. Then it waits until every node of the cluster has the same plugin and adds the storage `lodestore` once for the cluster. It prints one line per node (`ready`, `waiting` or `outdated (...)`) while it waits. Run it on all nodes at the same time, or one after another within `--wait-seconds` (default 600).
+The command installs the plugin into `/usr/share/perl5`, reloads the Proxmox services and writes a marker for the node into `/etc/pve/lodestore/plugin/`. Then it waits until every node of the cluster has the same plugin and adds the storages `lodestore` and `lodestore-verify` once for the cluster. The second one is used only by the verification reads of virtual machine backups; containers never touch it. It prints one line per node (`ready`, `waiting` or `outdated (...)`) while it waits. Run it on all nodes at the same time, or one after another within `--wait-seconds` (default 600).
 
 | Code | Meaning |
 |------|---------|
@@ -30,9 +30,9 @@ The command installs the plugin into `/usr/share/perl5`, reloads the Proxmox ser
 | 2 | Refused: not root, not a Proxmox VE node, or pve-manager older than 9.2.33 |
 | 3 | Not every node got ready in time; the message lists the nodes where the command still has to run |
 
-`--allow-guest-in-place` also allows replacing an existing container on this node (see [Replace a container](#replace-a-container)). All flags are in the [command reference](/docs/reference/cli/#proxmox-ve-node).
+`--allow-guest-in-place` also allows replacing an existing container on this node (see [Replace a container](#replace-a-container)), and `--fleecing-storage` names the storage that backups of virtual machines use for fleecing (see [Proxmox VE virtual machines](/docs/guides/proxmox-vms/)). All flags are in the [command reference](/docs/reference/cli/#proxmox-ve-node).
 
-Install the plugin on a new node **before** you join it with `pvecm add`. A node without the plugin drops the `lodestore` section of the shared `storage.cfg` the first time it writes that file, for the whole cluster. The server raises the alert **Proxmox plugin missing** (`pve_plugin_missing`) for such a node. Run `lodestore-agent pve install` again on a node when that alert names it, after an agent update, and when a job failed with `protocol_mismatch`.
+Install the plugin on a new node **before** you join it with `pvecm add`. A node without the plugin drops the `lodestore` section of the shared `storage.cfg` the first time it writes that file, for the whole cluster. The server raises the alert **Proxmox plugin missing** (`pve_plugin_missing`) for such a node. Run `lodestore-agent pve install` again on a node when that alert names it, after an agent update, and when a job failed with `protocol_mismatch`. A cluster that was set up for containers before virtual machines were supported needs it once more, so that the node gets the new plugin and the storage `lodestore-verify`.
 
 ## Choose the containers
 
@@ -177,7 +177,7 @@ Proxmox VE unpacks the archive in the namespace of the new container, so the fil
 ## Alerts
 
 - **Guest not protected** (`guest_unprotected`): a container that was backed up is selected by no policy for an hour. See [Guest not protected](/docs/guides/alerts/#guest-not-protected).
-- **Proxmox plugin missing** (`pve_plugin_missing`): a node of a cluster that a container policy covers has no plugin, or a plugin that does not match its agent. See [Proxmox plugin missing](/docs/guides/alerts/#proxmox-plugin-missing).
+- **Proxmox plugin missing** (`pve_plugin_missing`): a node of a cluster that a container or virtual machine policy covers has no plugin, or a plugin that does not match its agent. See [Proxmox plugin missing](/docs/guides/alerts/#proxmox-plugin-missing).
 - A failed container backup raises **Backup failed** as any job does.
 
 ## Trust

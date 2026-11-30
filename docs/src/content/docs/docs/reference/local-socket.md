@@ -92,7 +92,7 @@ The snapshot written through the agent has no parent snapshot, because the agent
 
 ## Proxmox provider operations
 
-On a Proxmox VE node the agent installs a backup provider (a Perl module that vzdump and `pct restore` load through the `lodestore` storage). The provider only passes messages: it holds no repository key and writes no backup data. The provider and the storage plugin find the socket in `LODESTORE_AGENT_SOCKET`, which the agent sets for the processes it starts, then in `socket` of `/etc/lodestore/agent.yaml`, then at `/run/lodestore/agent.sock`. The storage counts as active only while a connection to the socket succeeds, so a socket file left by a stopped agent does not. It talks to the agent over this socket with these operations:
+On a Proxmox VE node the agent installs a backup provider (a Perl module that vzdump and `pct restore` load through the `lodestore` and `lodestore-verify` storages). The provider only passes messages: it holds no repository key and writes no backup data. The provider and the storage plugin find the socket in `LODESTORE_AGENT_SOCKET`, which the agent sets for the processes it starts, then in `socket` of `/etc/lodestore/agent.yaml`, then at `/run/lodestore/agent.sock`. The storage counts as active only while a connection to the socket succeeds, so a socket file left by a stopped agent does not. It talks to the agent over this socket with these operations:
 
 | `op` | Called when | Fields besides `v` and `token` |
 | --- | --- | --- |
@@ -100,6 +100,9 @@ On a Proxmox VE node the agent installs a backup provider (a Perl module that vz
 | `pve_ct_open` | vzdump has prepared a container backup | `vmid`, `info` (what vzdump passes as `$info`: `directory`, `sources`, `backup-user-id`, and when present `bandwidth-limit`, `firewall-config`, `guest-uid`, `guest-rtime`, `cluster-id`) |
 | `pve_ct_data` | vzdump hands over the container configuration | `config` (UTF-8 text), `excludes` |
 | `pve_ct_finish` | vzdump ends the backup | `success`, `error` |
+| `pve_vm_open` | vzdump asks which disks of a virtual machine can be read for their changes only (`backup_vm_query_incremental`) | `vmid`, `storeid` (`lodestore` or `lodestore-verify`), `devices` (the disks by the names PVE uses, each with its `size`) |
+| `pve_vm_data` | vzdump hands over the configuration and the exports of the disks | `config` (UTF-8 text), `firewall` (UTF-8 text or `null`), `volumes` (for each disk `size`, `bitmap_mode`, `bitmap_name` and `nbd_path`) |
+| `pve_vm_finish` | vzdump ends the backup | `success`, `error` |
 | `pve_restore_config` | `pct restore` asks for the configuration of the snapshot (twice per restore) | `restore_id` |
 | `pve_restore_open` | `pct restore` asks where the files are | `restore_id` |
 | `pve_restore_close` | `pct restore` is done with the files | `restore_id` |
@@ -107,21 +110,21 @@ On a Proxmox VE node the agent installs a backup provider (a Perl module that vz
 You do not call these operations. The agent serves them only when all of this holds:
 
 - The caller is root (`SO_PEERCRED`).
-- `token` is the token of a job the agent started, 64 lowercase hex digits. The agent gives it to the process it starts in the environment variable `LODESTORE_JOB_TOKEN`, one token per container and per restore, and compares it in constant time. The token never appears in the agent's log, in a reply or in the provider's output.
+- `token` is the token of a job the agent started, 64 lowercase hex digits. The agent gives it to the process it starts in the environment variable `LODESTORE_JOB_TOKEN`, one token per guest and per restore, and compares it in constant time. The token never appears in the agent's log, in a reply or in the provider's output.
 - The token was issued for this `vmid`, or for this `restore_id`.
 - The calling process descends from the process the agent started for the job.
 
-A backup runs over one connection: `pve_ct_open`, then `pve_ct_data`, then `pve_ct_finish`. The agent answers `pve_ct_data` when it has finished reading the container, and `pve_ct_finish` when the snapshot is committed or dropped. A token opens one backup connection only. The restore operations each use a connection of their own, and the agent returns for `pve_restore_config` exactly the bytes it registered for the restore, so the two calls of one restore always agree. The reply never carries firewall rules: the snapshot's firewall configuration is not restored, because Proxmox VE writes whatever the provider returns for it into `/etc/pve/firewall/{vmid}.fw` without checking it.
+A backup runs over one connection: `pve_ct_open`, then `pve_ct_data`, then `pve_ct_finish`; a virtual machine backup runs `pve_vm_open`, then `pve_vm_data`, then `pve_vm_finish` the same way, and a call of the other kind on the connection is `bad_request`. The agent answers `pve_ct_data` when it has finished reading the container, and `pve_ct_finish` when the snapshot is committed or dropped. A token opens one backup connection only. For a virtual machine the agent answers `pve_vm_open` with `modes`, `use` or `new` for each disk (`use` only when the bitmap of the disk can be trusted, see [ADR 0009](/docs/adr/0009-proxmox-vms/#the-decision)), and `pve_vm_data` when it has read every disk from the NBD exports, whose sockets are the ones of the backup access that qemu-server created for this virtual machine and no other. `pve_vm_finish` answers with `archive_size`. The disks go by the names PVE gives them (`drive-scsi0`, `drive-virtio1`, `drive-efidisk0`, and `drive-tpmstate0-backup` for the TPM), which the agent maps to `scsi0`, `virtio1`, `efidisk0` and `tpmstate0`; the other names, more than 64 disks and a disk of size 0 are refused with `bad_volume`. `bitmap_name` is `snapshot-access:{storeid}` of the connection for `new` and `reuse`, and absent for `none`. The restore operations each use a connection of their own, and the agent returns for `pve_restore_config` exactly the bytes it registered for the restore, so the two calls of one restore always agree. The reply never carries firewall rules: the snapshot's firewall configuration is not restored, because Proxmox VE writes whatever the provider returns for it into `/etc/pve/firewall/{vmid}.fw` without checking it.
 
 ### Messages
 
-One JSON object per line, in both directions, at most 262 144 bytes per line. Every request carries `"v"`, the provider protocol version, which is `1` today. A request from a provider outside the range the agent supports is refused with `protocol_mismatch` and the text `run lodestore-agent pve install on this node`: update the plugin files of the node.
+One JSON object per line, in both directions, at most 262 144 bytes per line. Every request carries `"v"`, the provider protocol version. The agent supports 1 and 2; the operations for containers work with both, the operations for virtual machines need 2, which is what the provider of this version speaks. A request from a provider outside that range, or a virtual machine operation from a provider of protocol 1, is refused with `protocol_mismatch` and the text `run lodestore-agent pve install on this node`: update the plugin files of the node.
 
 ```json
-{"v":1,"op":"pve_job_check","token":"<job token>"}
+{"v":2,"op":"pve_job_check","token":"<job token>"}
 ```
 
-A reply is `{"ok":true,...}` or `{"ok":false,"code":"...","message":"..."}`. `pve_ct_finish` answers with `archive_size`, `pve_restore_config` with `config`, and `pve_restore_open` with `directory`. After a refusal, and after `pve_job_check`, `pve_ct_finish` and the restore operations, the agent closes the connection.
+A reply is `{"ok":true,...}` or `{"ok":false,"code":"...","message":"..."}`. `pve_ct_finish` and `pve_vm_finish` answer with `archive_size`, `pve_restore_config` with `config`, and `pve_restore_open` with `directory`. After a refusal, and after `pve_job_check`, `pve_ct_finish`, `pve_vm_finish` and the restore operations, the agent closes the connection.
 
 The first line of a connection must arrive within 5 seconds, like the header of `backup_stdin`. At most 8 provider connections are served at the same time; a ninth gets `busy`. They count apart from the connections of `backup_stdin`. Only root gets a provider slot, and a caller that is not root cannot take one of the 16 slots root has for its first line, so no other member of the `lodestore` group can keep the provider out.
 
@@ -132,6 +135,8 @@ The first line of a connection must arrive within 5 seconds, like the header of 
 | `forbidden` | The caller is not root |
 | `bad_token` | The token is malformed, unknown, no longer valid, or already used for a backup connection |
 | `wrong_guest` | The token was issued for another guest or another restore |
+| `wrong_storage` | A virtual machine backup names a storage other than `lodestore` and `lodestore-verify` |
+| `bad_volume` | A disk of a virtual machine has a name PVE does not use, a size of 0 or over the limit, an unknown bitmap mode, a bitmap name that is not `snapshot-access:{storeid}` of this connection, an NBD socket outside the backup access of this virtual machine, or a set of disks that differs from the one `pve_vm_open` gave |
 | `wrong_process` | The calling process is not part of the job |
 | `protocol_mismatch` | The provider's protocol version is outside the supported range |
 | `bad_request` | A malformed, missing or oversized field, a line over the limit, or a message out of order |
