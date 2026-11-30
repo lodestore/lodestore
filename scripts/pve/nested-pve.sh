@@ -342,7 +342,8 @@ cmd_up() {
     on_node 1 pvecm create "$CLUSTER_NAME" --link0 "$CLUSTER_NET.1"
     on_node 2 "ssh-keyscan -t ed25519 $CLUSTER_NET.1 >>/root/.ssh/known_hosts"
     if [ "$join" = 1 ]; then
-      on_node 2 pvecm add "$CLUSTER_NET.1" --link0 "$CLUSTER_NET.2" --use_ssh 1 || join_failed
+      on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh 1 >/var/log/pvecm-add.log 2>&1; \
+        status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add exit \$status\"; exit \$status" || join_failed
       wait_members 2
       on_node 1 pvecm status
     else
