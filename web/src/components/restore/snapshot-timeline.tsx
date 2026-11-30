@@ -1,4 +1,5 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
+import { TriangleAlert } from "lucide-react";
 import { type KeyboardEvent, memo, useId, useState } from "react";
 import {
 	getListRestoreSnapshotsQueryKey,
@@ -15,6 +16,7 @@ import {
 	SuspiciousBadge,
 	UnverifiedBadge,
 } from "@/components/snapshots/suspicious-badge";
+import { UnreliableBadge } from "@/components/snapshots/unreliable-badge";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -88,6 +90,27 @@ function moveFocus(event: KeyboardEvent<HTMLButtonElement>) {
 	stops[next as number]?.focus();
 }
 
+function vmLine(vm: NonNullable<RestoreSnapshot["vm"]>) {
+	const t = copy.restore.timeline;
+	if (vm.role === "verification") {
+		const checked = formatCount(vm.checked);
+		const total = formatCount(vm.total);
+		switch (vm.verification_result) {
+			case "matched":
+				return { text: t.verificationMatched(checked, total) };
+			case "partial":
+				return { text: t.verificationPartial(checked, total), warn: true };
+			case "mismatch":
+				return { text: t.verificationMismatch };
+			default:
+				return { text: t.verificationRead };
+		}
+	}
+	if (vm.all_incremental) return { text: t.changesOnly };
+	const reason = copy.restore.vm.fullReason[vm.full_reason ?? ""];
+	return { text: reason ? t.readInFullBecause(reason) : t.readInFull };
+}
+
 function Stop({
 	snapshot,
 	selected,
@@ -102,7 +125,9 @@ function Stop({
 	onFocus: () => void;
 }) {
 	const id = useId();
+	const vm = snapshot.vm ? vmLine(snapshot.vm) : undefined;
 	const described = [
+		snapshot.unreliable && `${id}-unreliable`,
 		snapshot.verified_by == null && `${id}-unverified`,
 		snapshot.suspicious && `${id}-suspicious`,
 		snapshot.incomplete && `${id}-incomplete`,
@@ -138,7 +163,7 @@ function Stop({
 						: "border-border",
 				)}
 			/>
-			<span className="flex min-w-0 flex-col">
+			<span className="flex min-w-0 flex-1 flex-col">
 				<span className="flex flex-wrap items-center gap-x-2 gap-y-1">
 					<span className="font-semibold tabular-nums">
 						{formatClock(snapshot.received_at)}
@@ -172,18 +197,37 @@ function Stop({
 				<span
 					className={cn(
 						"text-sm text-muted-foreground",
-						snapshot.policy_deleted ? "wrap-anywhere" : "truncate",
+						snapshot.policy_deleted || vm ? "wrap-anywhere" : "truncate",
 					)}
 				>
-					{snapshotSource(snapshot)}
-					{snapshot.policy_deleted &&
-						` · ${copy.snapshots.policyDeletedInline}`}{" "}
-					· <span className="font-mono">{shortId(snapshot.id)}</span> ·{" "}
-					<span className="tabular-nums">
-						{formatBytes(snapshot.stats.bytes_total)}
-					</span>
+					{vm ? (
+						<>
+							{vm.warn && (
+								<TriangleAlert
+									aria-hidden
+									className="mr-1 inline size-4 text-warning"
+								/>
+							)}
+							{vm.text}
+						</>
+					) : (
+						<>
+							{snapshotSource(snapshot)}
+							{snapshot.policy_deleted &&
+								` · ${copy.snapshots.policyDeletedInline}`}{" "}
+							· <span className="font-mono">{shortId(snapshot.id)}</span> ·{" "}
+							<span className="tabular-nums">
+								{formatBytes(snapshot.stats.bytes_total)}
+							</span>
+						</>
+					)}
 				</span>
 			</span>
+			{snapshot.unreliable && (
+				<span id={`${id}-unreliable`} className="flex shrink-0">
+					<UnreliableBadge />
+				</span>
+			)}
 		</button>
 	);
 }
