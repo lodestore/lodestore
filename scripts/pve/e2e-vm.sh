@@ -181,7 +181,7 @@ node_ceph_setup() {
   echo '>>> pveceph mon create' >&2
   pveceph mon create
   echo '>>> pveceph mgr create' >&2
-  pveceph mgr create
+  [ -d "/var/lib/ceph/mgr/ceph-$(hostname -s)" ] || pveceph mgr create
   echo '>>> ceph config set' >&2
   ceph config set global mon_allow_pool_size_one true
   ceph config set osd osd_memory_target 1073741824
