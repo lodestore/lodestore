@@ -182,9 +182,22 @@ node_qmp_sample() {
   done
 }
 
+# Waits for the vzdump of a machine to start, then takes the global lock of vzdump
+# behind it, so that the next vzdump waits until the stop file appears.
+node_hold_vzdump_lock() {
+  local vmid=$1 stop=$2 _
+  for _ in $(seq 240); do
+    pgrep -f "vzdump $vmid " >/dev/null && break
+    sleep 0.5
+  done
+  # shellcheck disable=SC2016
+  flock /var/run/vzdump.lock bash -c 'while [ ! -e "$1" ]; do sleep 0.5; done' _ "$stop"
+}
+
 # Stops and destroys every machine of the node, with its disks.
 node_vm_cleanup() {
   local id
+  pkill -f 'flock /var/run/vzdump.lock' || true
   for id in $(qm list | awk 'NR > 1 {print $1}'); do
     qm unlock "$id" </dev/null >/dev/null 2>&1 || true
     qm stop "$id" --skiplock 1 --timeout 10 </dev/null >/dev/null 2>&1 || true
@@ -762,9 +775,11 @@ vm_shared_disk() {
 }
 
 # A RAM snapshot is rolled back between a verification read and the ordinary run
-# behind it: that run is an increment and its result is inconclusive.
+# behind it: that run is an increment and its result is inconclusive. The run
+# behind the verification read is held back by the global lock of vzdump, which a
+# waiting flock takes the moment the verification read lets it go.
 vm_verify_rollback() {
-  local p=vm926 state facts
+  local p=vm926 hold=/var/tmp/e2e-hold-926 hpid facts
   vm_new 926 local-lvm:1
   vm_policy "$p" 926 1
   vm_write 926 scsi0 4 0x71
@@ -773,15 +788,16 @@ vm_verify_rollback() {
   bc "increment" "$p" 926 scsi0 incremental
   vm_cmd 926 qm snapshot 926 ram2 --vmstate 1
   vm_write 926 scsi0 8 0x73
+  node_at 1 rm -f "$hold"
+  remote 1 node_hold_vzdump_lock 926 "$hold" >"$logs/hold-926.log" 2>&1 &
+  hpid=$!
   vm_backup "$p"
-  node_at 1 systemctl stop lodestore-agent
   check_snapshot "verification read" 926 scsi0 full:verification
   find_followup "$p"
-  state=$(api GET "/api/v1/jobs/$followup" | jq -r .state)
-  [ "$state" = queued ] || fail "verification window missed: the ordinary run is $state before the rollback"
   vm_cmd 926 qm rollback 926 ram2
   vm_start 926
-  node_at 1 systemctl start lodestore-agent
+  node_at 1 touch "$hold"
+  wait "$hpid" || true
   finish_job "$followup"
   check_snapshot "ordinary run after the rollback" 926 scsi0 incremental
   facts=$(vm_facts "$last_snap")
