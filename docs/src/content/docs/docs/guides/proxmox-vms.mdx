@@ -1,0 +1,234 @@
+---
+title: Proxmox VE virtual machines
+description: Back up Proxmox VE virtual machines with the Lodestore agent. Disks are read changes-only through the Proxmox VE dirty bitmap and checked by periodic verification reads, and a disk can be recovered from the bucket alone.
+---
+
+import ThemeImage from '../../../../components/site/ThemeImage.astro';
+import vmDisksLight from '../../../../assets/media/vm-disks.light.webp';
+import vmDisksDark from '../../../../assets/media/vm-disks.dark.webp';
+
+The agent on a Proxmox VE node backs up the virtual machines (VM) of that node through vzdump, straight into the repository of the host. A VM snapshot holds the configuration and one disk image per disk, so it deduplicates with every other snapshot in the repository. After the first backup, each disk is read changes-only through the dirty bitmap of Proxmox VE, and a periodic verification read checks that the increments match the disk. The decisions behind this page are in [ADR 0009](/docs/adr/0009-proxmox-vms/).
+
+Restoring a whole VM from the web interface is not available yet. A snapshot restores with `lode`, and its disks and configuration are plain files; see [Without the server](#without-the-server).
+
+## Requirements
+
+- Proxmox VE 9 with pve-manager 9.2.33 or newer on every node of the cluster. Earlier versions have no backup provider API and are not supported for VMs.
+- The Lodestore agent on every node, installed as on any host ([Add a host](/docs/quickstart/#add-a-host)).
+- The Lodestore plugin on every node, see below.
+- A [backup policy](/docs/guides/policies/#source-what-a-policy-backs-up) of type `proxmox-vm` that selects the nodes.
+
+## Install or update the plugin
+
+VMs and [containers](/docs/guides/proxmox-containers/) share one plugin and one storage. Run this as root on every node, after the agent is installed there:
+
+```sh
+lodestore-agent pve install
+```
+
+The command installs the plugin, reloads the Proxmox services, waits until every node of the cluster has the same plugin and adds two storages once for the cluster: `lodestore` for backups and `lodestore-verify` for [verification reads](#verification-reads). The output, the exit codes and the rules for a new node are the same as for containers, see [Install the plugin](/docs/guides/proxmox-containers/#install-the-plugin).
+
+After an update of the agent to the version that backs up VMs, run `lodestore-agent pve install` again on every node: the plugin protocol changed, and the storage `lodestore-verify` is new. A job fails with `protocol_mismatch` when the plugin on the node is older than the agent, and the server raises **Proxmox plugin missing** (`pve_plugin_missing`) for such a node.
+
+`--fleecing-storage STORAGE` names the storage for [fleecing](#fleecing) on this node. All flags are in the [command reference](/docs/reference/cli/#proxmox-ve-node).
+
+Only Lodestore starts backups to the `lodestore` and `lodestore-verify` storages. A backup started from the Proxmox VE web interface or by hand fails with a message that says to start it from Lodestore.
+
+## Choose the VMs
+
+A policy of type `proxmox-vm` selects VMs by VMID, pool or tag, as `proxmox-ct` does for containers. A VM that matches any of the three is backed up:
+
+```yaml
+apiVersion: lodestore.io/v1alpha2
+kind: BackupPolicy
+metadata:
+  name: vms
+spec:
+  repository: main
+  selector:
+    matchLabels:
+      cluster: pve
+  schedule:
+    cron: "0 2 * * *"
+  source:
+    type: proxmox-vm
+    pool: production
+    tags: [backup]
+    verify_every: 7
+```
+
+`verify_every` is the number of backups of a VM between two verification reads, 1 to 100, 7 when left out. It applies to VMs only.
+
+The server makes one job per VM, one after another on a node, and expands the selector against the latest list of VMs when it hands the jobs out. A VM that moved to another node is backed up there, and the other reasons a job does not start are the same as for containers, see [Choose the containers](/docs/guides/proxmox-containers/#choose-the-containers) and [Jobs that do not start](/docs/guides/policies/#jobs-that-do-not-start). Lodestore follows a VM by the UUID in its configuration, not by its VMID, so a new VM on a reused VMID starts a new history.
+
+The agent runs `vzdump VMID --storage lodestore --mode snapshot --fleecing enabled=1,storage=STORAGE --remove 0 --protected 0` itself. Lodestore never stops a VM: a running VM is backed up from a snapshot while it keeps running, and a stopped VM is started by vzdump in a prelaunch state, without running the guest, and backed up as it is. `--remove 0` keeps vzdump from pruning, because Lodestore retention decides what is kept.
+
+## How each disk is read
+
+A snapshot holds `/disks/DEVICE` for every disk (`scsi0`, `virtio1`, `sata0`, `efidisk0`, `tpmstate0`) and the configuration of the VM (`/config/qemu-server.conf`, and `/config/qemu-server.fw` for the firewall). Every disk is read in one of two ways:
+
+- **Changes only.** Proxmox VE keeps a record of the blocks that changed since the last backup, the dirty bitmap, in the memory of the running VM. The agent reads only those blocks and takes the rest of the disk from the previous snapshot. The snapshot still lists every chunk of the disk, so it restores on its own, even after retention has forgotten the snapshot it was based on.
+- **Read in full.** The agent reads the whole disk. Deduplication stores only the chunks that are new to the repository, so a full read costs time and disk I/O on the node, not space in the bucket.
+
+The restore page of a VM snapshot shows how each disk was read and why:
+
+<ThemeImage light={vmDisksLight} dark={vmDisksDark} alt="The snapshot of VM 104 in the web interface: a table of its disks with the way each was read. scsi0 changes only from the previous snapshot, scsi1 read in full because the VM was restarted since the last backup, efidisk0 changes only with no changes, tpmstate0 read in full because the TPM state is always read in full." />
+
+A full read is not a failure. These are the reasons, with the text the web interface shows:
+
+| Code | What you see | What happened |
+|------|--------------|---------------|
+| `no_parent` | First backup of this disk | The policy has no earlier backup of this disk on this VM. |
+| `bitmap_recreated` | VM was restarted since the last backup | The change tracking of the disk is gone: the VM was stopped and started, QEMU crashed, the node rebooted, the VM was migrated while stopped, or the disk was moved with `qm disk move`. |
+| `vm_state_loaded` | VM was started from a saved state (snapshot rollback or resume) | The VM started from a saved state that does not match the last backup, see [Restarts, snapshots with RAM and full reads](#restarts-snapshots-with-ram-and-full-reads). |
+| `vm_stopped` | VM is stopped | A stopped VM has no change tracking. |
+| `tpm_state` | TPM state is always read in full | The TPM state disk (`tpmstate0`) is read in full every time. |
+| `size_changed` | Disk was resized | The size differs from the last backup. The agent compares sizes itself, because Proxmox VE reports the grown area of a resized disk as unchanged. |
+| `disk_shared` | Disk is shared or passed through; it is always read in full | Something other than this VM can write the volume, see [Shared and passthrough disks](#shared-and-passthrough-disks). |
+| `bitmap_other_consumer` | Bitmap was used by another policy | Another policy backed up the VM in between, see [Two policies on one VM](#two-policies-on-one-vm). |
+| `verification` | Verification read | A [verification read](#verification-reads). |
+| `parent_unreliable` | Earlier incremental backups missed writes; a new chain starts | A verification read found a mismatch, see [Unreliable snapshots](#unreliable-snapshots). |
+| `parent_unverified` | Parent snapshot could not be confirmed | The server could not confirm the previous snapshot: it was unreachable, the snapshot was not signed yet, or its chunk table did not match the record of the node. |
+| `parent_not_newest` | Parent snapshot is not the newest | The previous backup of this disk is no longer the newest snapshot of this VM and policy. |
+| `record_changed` | Another backup of this VM ran while this one was starting | The record of the last backup changed between the start of the job and the moment the agent decided. |
+| `unaligned_dirty` | Changed blocks did not line up with chunks | The changed areas that Proxmox VE reported did not line up with the chunks of 4 MiB, so the agent reads the disk in full instead of guessing. |
+| `source_changed` | VM was recreated with the same ID | The VM on this VMID is another VM than the one backed up before. |
+| `state_unreadable` | Backup state on the node could not be read | The record of the last backup or the QEMU monitor could not be read. |
+| `no_bitmap` | The storage gave no change tracking | Proxmox VE offered no change tracking for the disk. |
+
+Every one of these makes the next backup read the disk in full and nothing else: a disk is never read as an increment unless the agent can show that the increment is right. When the server cannot be reached, a disk is read in full too (`parent_unverified`), so a backup does not depend on the server being up.
+
+## Restarts, snapshots with RAM and full reads
+
+- **A restart of the VM, a crash of QEMU, a reboot of the node.** Proxmox VE keeps the change tracking in the running VM. After a restart the next backup reads every disk in full and stores only what is new. This is the normal cost of a restart, not a problem.
+- **A rollback to a snapshot with RAM.** `qm rollback` to a snapshot made with `--vmstate 1` brings back the change tracking as it was when the snapshot was taken. A rollback to a snapshot that was taken before the last Lodestore backup would make an increment miss writes, so the agent notices that the saved state does not match the last backup and reads the disks in full (`vm_state_loaded`).
+- **Hibernation.** A VM that was suspended to disk and resumed keeps its change tracking, and the next backup is an increment.
+- **A resize.** The agent compares the size of each disk with the last backup, so a resized disk is read in full once.
+- **The TPM state** is read in full every time. The EFI disk is an ordinary disk.
+
+## Shared and passthrough disks
+
+A volume that something other than this QEMU writes loses writes in any dirty bitmap, so the agent reads such a disk in full on every backup (`disk_shared`). A disk counts as shared when it is:
+
+- a passthrough path, such as a host device;
+- a volume that belongs to another VMID by its name;
+- the same volume as a disk in the configuration of another guest of the cluster.
+
+The agent checks this at the start of every job, from the configurations of the cluster. When it cannot read them all, it reads every disk of the VM in full.
+
+## Two policies on one VM
+
+Two policies can select the same VM, and Lodestore backs it up under both. The change tracking of Proxmox VE belongs to the storage, not to a policy: there is one bitmap per disk, and it is reset by every backup. So only the policy that made the last backup of the VM can read changes only. When the other policy runs, it reads the disks in full (`bitmap_other_consumer`) and becomes the one that can read changes only. With two policies that alternate, every backup is a full read.
+
+The policy editor warns when a selected VM is also in another policy, and the Sources tab of a host shows "also in" next to it. Saving is not blocked. Use one policy for a VM when you can.
+
+## Verification reads
+
+An increment can be wrong in a way no check of the chain sees: the dirty bitmap missed a write. To find that, every `verify_every` increments in a row the server replaces the next ordinary run with a verification read:
+
+1. The agent reads every disk in full through the second storage, `lodestore-verify`. It has its own change tracking, so the bitmap of ordinary backups is not touched. The result is an ordinary snapshot, marked as a verification read in the timeline.
+2. Right after the server accepts that snapshot, it queues an ordinary run. That run reads changes only, and for every chunk it took from the previous snapshot as unchanged it compares the chunk of the verification read with the chunk of the previous snapshot. Only the part that stayed unchanged since the verification read can be compared, so the result carries how many chunks were checked.
+3. The result is stored in the snapshot of the ordinary run and shown in the timeline: **matched on 1,024 of 1,280 chunks**. When fewer than half of the chunks could be compared, it is **partial**. When the VM restarted, was rolled back or changed size between the two backups, the result is **inconclusive** and nothing is concluded.
+
+A verification read is a full read of every disk, so it starts the count again. One backup in `verify_every` plus one is a full read of every disk of the VM. The verification snapshot is an ordinary snapshot: it takes a slot in retention, as any snapshot does.
+
+A node without the `lodestore-verify` storage cannot run the read: the job fails with `vm_verify_storage_missing`, and the next run of the VM is an ordinary one, so the node still backs up. Run `lodestore-agent pve install` on it.
+
+## Unreliable snapshots
+
+When a verification read finds that an increment differs from a full read, Lodestore:
+
+- raises the critical alert **Incremental backup missed writes** (`incremental_mismatch`) for that VM;
+- marks the snapshots of the affected disk, from its last full read to the snapshot that found the mismatch, as **Unreliable**, with a warning on the snapshot page;
+- reads the disks in full at the next backup (`parent_unreliable`), which starts a new chain.
+
+Nothing is deleted and retention does not change. To restore a disk with no doubt, restore the verification snapshot or the snapshot of the full read at the base of the chain; the warning on the page links to them while they are still in the catalog. If retention has forgotten them, restore a snapshot that was read in full. The alert closes when a later verification of the same disk matches.
+
+A mismatch means that something changed the disk without going through QEMU, see [What the guarantee covers](#what-the-guarantee-covers).
+
+## Fleecing
+
+vzdump copies blocks that the guest is about to overwrite into a temporary image, the fleecing image, so that a slow backup does not slow the guest. A backup through a provider requires it. The agent picks the storage like this:
+
+1. The key `pve.fleecing_storage` in `agent.yaml` of the node, when set. Set it with `lodestore-agent pve install --fleecing-storage STORAGE`; the storage must have the content type `images`.
+2. Otherwise the storage that holds every disk of the VM, `efidisk0` and `tpmstate0` included, if it has the content type `images`.
+3. When the disks are on several storages and the key is not set, the job fails with `vm_fleecing_storage` and a message that names the key.
+
+Before it starts vzdump, the agent checks the free space of the fleecing storage. It refuses with `vm_fleecing_no_space` when less than the larger of 10 % of the storage and the total size of the disks of the VM is free, or when the metadata of an LVM-thin pool is more than 90 % used.
+
+On LVM-thin and ZFS the default storage is a pool that every guest of the node shares, and a full pool is an error for all of them. For a shared thin pool, give fleecing a storage of its own with `--fleecing-storage`.
+
+## File systems and guest agent
+
+When the VM runs the QEMU guest agent, vzdump freezes the file systems of the guest for the moment the snapshot is taken, and the file systems of the backup are consistent. Without the agent, or when the freeze fails, the backup is crash-consistent: the disks are as they would be after a power cut. A failed freeze is a warning on the job and the backup goes on. The snapshot records the mode and the result of the freeze, and the snapshot page shows it (**Frozen by guest agent**, **Not frozen**, **No guest agent**).
+
+## Storage support
+
+Proxmox VE reads every disk through the same interface, so the contract does not depend on the storage type. The agent was checked on these:
+
+| Storage | Backup | Changes only | Fleecing |
+|---------|--------|--------------|-------------------------------------|
+| Directory, qcow2 | Checked | Checked | On the storage of the disk |
+| Directory, raw | Checked | Checked | On the storage of the disk |
+| LVM-thin | Checked | Checked | On the storage of the disk |
+| ZFS | Checked | Checked | On the storage of the disk |
+| Ceph RBD | Checked | Checked | On the storage of the disk |
+
+Every row is checked on a nested Proxmox VE lab in CI: after each backup the checksum of the disk image that `lode restore` rebuilds from the bucket equals the checksum of the volume at that moment. HA-managed VMs and a Proxmox Backup Server storage on the same VM are not covered by these runs.
+
+In the lab runs, a full read of a disk on a directory storage or Ceph RBD covered the allocated blocks, and on LVM-thin and ZFS the whole volume was read. Zeros are stored as holes, so they take no space in the repository.
+
+## Live migration and disk moves
+
+- **Live migration.** The change tracking moves with a running VM, and so does the record of the last backup, which lives in the cluster file system (`/etc/pve/priv/lodestore/vm/`). The next backup on the new node continues the chain: an increment, not a full read. The CI run migrates a VM that is not writing during the migration; if a write were ever lost in a migration under load, the next verification read would raise `incremental_mismatch`.
+- **A migration that stops the VM.** The VM starts again on the new node without change tracking, so the next backup reads every disk in full (`bitmap_recreated`), then increments follow.
+- **Retention and alerts.** The new node starts a new group for the VM, with its own retention and its own missing-backup alert, as for any guest that changes host ([ADR 0007](/docs/adr/0007-source-model/)). On the old host the VM raises **Source no longer selected** (`source_instance_gone`) once, and its snapshots there keep the floor of two newest good snapshots. The policy has to select the new node for the VM to be backed up there.
+- **`qm disk move`.** The new volume has no change tracking, so the next backup reads the disk in full (`bitmap_recreated`) and increments follow. This was checked on an online move.
+
+## What the guarantee covers
+
+An increment never silently diverges from a full read of the disk for writes that go through QEMU: the writes of the guest, a snapshot rollback, a restart and a live migration without writes during it. This is tested with a model of the backup process that runs the same state machine as the agent and with end-to-end runs on Proxmox VE: after every backup the disk image restored from the bucket equals the volume at that moment, including backups taken under continuous writes.
+
+Writes that bypass QEMU are not seen by a dirty bitmap. These are `dd` into a logical volume, a storage rolled back outside Proxmox VE, and a volume that was attached to another VM, written and detached between two backups (the check for [shared disks](#shared-and-passthrough-disks) sees only the attachments at the moment of a backup). The verification read finds them at the latest `verify_every` increments later, and the result is the alert and the Unreliable marks above. In the end-to-end run, a `dd` behind QEMU is caught by the next verification read: the alert is raised as critical, the snapshots of the chain are marked Unreliable, none is deleted, and the next backup is a full read (`parent_unreliable`).
+
+Until that read, the increments can miss such a write. That is the window the verification read closes, and a lower `verify_every` narrows it.
+
+## Without the server
+
+The bucket and the repository password or recovery key are enough to get the disks of a VM back, with `lode` alone. Run this on any machine:
+
+1. Restore the snapshot into a folder, as in [Restore without the server](/docs/recipes/restore-without-server/):
+
+   ```sh
+   lode snapshots --source-type proxmox-vm
+   lode restore SNAPSHOT --target ./vm-recover
+   ```
+
+   The folder holds `config/qemu-server.conf` and a `disks/DEVICE` folder for every disk with the segments of the image (`000000`, `000001` and so on).
+
+2. Join the segments of each disk in the order of their names:
+
+   ```sh
+   cat ./vm-recover/disks/scsi0/* > scsi0.raw
+   ```
+
+3. On a Proxmox VE node, create a VM, import the disk and attach the volume that the import prints:
+
+   ```sh
+   qm create VMID --name restored --memory 4096 --net0 virtio,bridge=vmbr0
+   qm disk import VMID scsi0.raw local-lvm
+   qm set VMID --scsi0 local-lvm:vm-VMID-disk-0 --boot order=scsi0
+   ```
+
+Take the settings of the VM (memory, cores, firmware, network) from `config/qemu-server.conf`, and check them before you start the VM: they are those of the VM as it was backed up, with its network and passthrough settings. The cloud-init disk is not part of a backup; add one again in Proxmox VE.
+
+## Alerts
+
+- **Incremental backup missed writes** (`incremental_mismatch`): a verification read found that an increment differs from a full read. Critical, one per VM. See [Unreliable snapshots](#unreliable-snapshots).
+- **Proxmox plugin missing** (`pve_plugin_missing`): a node of a cluster that a guest policy covers has no plugin, or a plugin that does not match its agent. See [Proxmox plugin missing](/docs/guides/alerts/#proxmox-plugin-missing).
+- **Guest not protected** and **Source no longer selected** work for VMs as for containers, see [Alerts](/docs/guides/alerts/).
+- A failed VM backup raises **Backup failed** as any job does.
+
+## Trust
+
+A Proxmox VE cluster is one zone of trust: root on any node can change `/etc/pve`, and through it every node. The record of the last backup of a VM is a file under `/etc/pve/priv/lodestore/vm/` that only root can read. Lodestore keeps the repository safe from any node, compromised or not: an agent cannot delete backup data. The agent accepts the plugin's requests only from root, with the token of a job it started, for the VM of that job. Details are in the [threat model](/docs/security/threat-model/#proxmox-ve-nodes).

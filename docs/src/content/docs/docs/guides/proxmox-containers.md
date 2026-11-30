@@ -11,7 +11,7 @@ The agent on a Proxmox VE node backs up the containers (CT) of that node through
 - The Lodestore agent on every node, installed as on any host ([Add a host](/docs/quickstart/#add-a-host)).
 - A [backup policy](/docs/guides/policies/#source-what-a-policy-backs-up) of type `proxmox-ct` that selects the nodes.
 
-Virtual machines are not backed up yet; see the [roadmap](/roadmap/).
+Virtual machines are backed up by a policy of type `proxmox-vm`, see [Proxmox VE virtual machines](/docs/guides/proxmox-vms/).
 
 ## Install the plugin
 
