@@ -7,7 +7,7 @@ use crate::common::{TestAgent, local_agent, short_socket_dir};
 use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,8 @@ use lodestore_format::repo::Repository;
 use lodestore_format::source::{SourceKey, decode};
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::vm::{
-    self, ConsumerRecord, FsFreeze, RecordDisk, VmMode, VmSnapshot, load_vm_disk,
+    self, ConsumerRecord, DiskVerification, FsFreeze, RecordDisk, VerificationResult, VmMode,
+    VmSnapshot, load_vm_disk,
 };
 use lodestore_format::vm_binding::{BitmapState, ParentPurpose, RecordRead};
 use lodestore_nbd::{Limits, MemExport, serve};
@@ -55,7 +56,7 @@ const GENID: &str = "5d8f5c0e-7b35-4c0d-9d5c-0d1f0e6f9a42";
 const MIB: usize = 1 << 20;
 const KIB: usize = 1 << 10;
 
-const STORAGE_CFG: &str = "dir: local\n\tpath /var/lib/vz\n\tcontent iso,backup\n\nlvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent images,rootdir\n\nlvmthin: fast\n\tthinpool fast\n\tvgname ssd\n\tcontent images\n\ndir: plain\n\tpath /srv\n\tcontent backup\n";
+const STORAGE_CFG: &str = "dir: local\n\tpath /var/lib/vz\n\tcontent iso,backup\n\nlvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent images,rootdir\n\nlvmthin: fast\n\tthinpool fast\n\tvgname ssd\n\tcontent images\n\ndir: plain\n\tpath /srv\n\tcontent backup\n\nlodestore: lodestore\n\tcontent backup\n\nlodestore: lodestore-verify\n\tcontent backup\n";
 
 fn proxmox_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/proxmox")
@@ -301,6 +302,7 @@ struct Lab {
     jobs: AtomicUsize,
     parents: Arc<TestParents>,
     policy: Mutex<String>,
+    verify: AtomicBool,
     distrusted: Mutex<Vec<Vec<u8>>>,
     shutdown: CancellationToken,
     _socket_dir: tempfile::TempDir,
@@ -447,6 +449,7 @@ impl Lab {
             jobs: AtomicUsize::new(0),
             parents,
             policy: Mutex::new("vm".into()),
+            verify: AtomicBool::new(false),
             distrusted: Mutex::new(Vec::new()),
             shutdown,
             _socket_dir: socket_dir,
@@ -669,6 +672,7 @@ impl Lab {
                     key: Lab::key(),
                     vmid: VMID,
                 }),
+                vm_verify: self.verify.load(Ordering::Relaxed),
                 ..Default::default()
             }),
             restore: None,
@@ -791,6 +795,40 @@ impl Lab {
         self.qmp.teardown_access();
         self.take_reads(2).await;
         id
+    }
+
+    /// A verification read of the VM, which leaves `lodestore-pending-{F}` next to the marker of
+    /// the consumer.
+    async fn verification(&self) -> BlobId {
+        self.verify.store(true, Ordering::Relaxed);
+        let (_, f) = self.succeed().await;
+        self.verify.store(false, Ordering::Relaxed);
+        self.qmp.teardown_access();
+        self.take_reads(2).await;
+        f
+    }
+
+    /// A change of disk `i` that no dirty bitmap shows.
+    fn silent_write(&self, i: usize, at: usize) {
+        self.exports[i].spec.lock().unwrap().data[at] ^= 0xa5;
+    }
+
+    fn pending_markers(&self, node: &str) -> Vec<String> {
+        self.qmp
+            .bitmap_names(node)
+            .into_iter()
+            .filter(|n| n.starts_with(vm::PENDING_MARKER_PREFIX))
+            .collect()
+    }
+
+    /// The result of the comparison each disk of snapshot `id` carries.
+    async fn checks(&self, id: &BlobId) -> Vec<(String, Option<DiskVerification>)> {
+        self.snapshot_of(id)
+            .await
+            .disks
+            .into_iter()
+            .map(|d| (d.name, d.verification))
+            .collect()
     }
 
     /// The directories of parent tables still under the state directory.
@@ -1736,4 +1774,302 @@ async fn vm_incremental_new_answer_drops_markers() {
     let (_, z) = lab.succeed().await;
     lab.assert_full(&z, FullReason::VmStateLoaded).await;
     lab.assert_bytes(&z).await;
+}
+
+// The verification read and its comparison with the next increment (ADR 0009).
+
+async fn go(fifo: &Path) {
+    let fifo = fifo.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+        f.write_all(b"go\n").unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_compare_matched() {
+    let lab = Lab::incremental().await;
+    lab.qmp.cbw_on_setup();
+    let x = lab.first().await;
+
+    let f = lab.verification().await;
+    let argv = lab.argv().expect("vzdump ran");
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--storage", "lodestore-verify"]),
+        "{argv:?}"
+    );
+    lab.assert_full(&f, FullReason::Verification).await;
+    lab.assert_bytes(&f).await;
+    let record = lab.record();
+    assert_eq!(record.snapshot, x);
+    assert_eq!(record.restart, None);
+    assert_eq!(record.pending.as_ref().map(|p| p.snapshot), Some(f));
+    assert_eq!(lab.parents.asked.load(Ordering::SeqCst), 0);
+    for node in ["fmt-scsi0", "fmt-scsi1"] {
+        assert_eq!(lab.node_markers(node), [vm::marker_name(&x)], "{node}");
+        assert_eq!(
+            lab.pending_markers(node),
+            [vm::pending_marker_name(&f)],
+            "{node}"
+        );
+        assert!(lab.qmp.bitmap_names(node).contains(&MAIN_BITMAP.to_owned()));
+    }
+
+    lab.dirty(0, &[]);
+    lab.dirty(1, &[]);
+    let (done, y) = lab.succeed().await;
+    assert_eq!(done.parent_id, hex(&x), "{done:?}");
+    assert_eq!(lab.parents.asked.load(Ordering::SeqCst), 2);
+    for (name, check) in lab.checks(&y).await {
+        let check = check.unwrap_or_else(|| panic!("{name} carries no check"));
+        assert_eq!(check.result, VerificationResult::Matched, "{name}");
+        assert_eq!(check.snapshot, f, "{name}");
+        assert_eq!(check.checked, check.total, "{name}");
+        assert_eq!(check.total, if name == "scsi0" { 3 } else { 1 }, "{name}");
+    }
+    let record = lab.record();
+    assert_eq!(
+        (record.snapshot, record.pending, record.restart),
+        (y, None, None)
+    );
+    lab.qmp.teardown_access();
+    for node in ["fmt-scsi0", "fmt-scsi1"] {
+        assert_eq!(lab.node_markers(node), [vm::marker_name(&y)], "{node}");
+        assert!(lab.pending_markers(node).is_empty(), "{node}");
+    }
+    assert!(lab.parent_dirs().is_empty());
+    assert!(lab.events("vm_verification_mismatch").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_compare_mismatch() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    lab.silent_write(0, 100);
+    let f = lab.verification().await;
+
+    lab.dirty(0, &[8 * MIB..12 * MIB]);
+    lab.dirty(1, &[]);
+    let (_, y) = lab.succeed().await;
+    let checks = lab.checks(&y).await;
+    let scsi0 = checks[0].1.as_ref().expect("scsi0 was compared");
+    assert_eq!(scsi0.result, VerificationResult::Mismatch);
+    assert_eq!(scsi0.snapshot, f);
+    assert_eq!((scsi0.total, scsi0.checked > 0), (3, true));
+    assert_eq!(
+        checks[1].1.as_ref().map(|c| c.result),
+        Some(VerificationResult::Matched)
+    );
+    let events = lab.events("vm_verification_mismatch");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].level, JobEventLevel::Error as i32);
+    assert!(events[0].message.contains("scsi0"), "{events:?}");
+    let record = lab.record();
+    assert_eq!(record.restart, Some(FullReason::ParentUnreliable));
+    assert_eq!((record.snapshot, record.pending), (y, None));
+
+    lab.clean_exports();
+    let (_, z) = lab.succeed().await;
+    lab.assert_full(&z, FullReason::ParentUnreliable).await;
+    lab.assert_bytes(&z).await;
+    assert_eq!(lab.record().restart, None);
+}
+
+/// The result is in the signed snapshot, so that a job that never reports its end still
+/// leaves the mismatch where the server reads it from.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_mismatch_survives_lost_finish() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.silent_write(0, 100);
+    let f = lab.verification().await;
+
+    lab.dirty(0, &[8 * MIB..12 * MIB]);
+    lab.dirty(1, &[]);
+    let fifo = lab.tmp.path().join("hold");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    lab.scenario(json!({"pause_after_cleanup": fifo}));
+    lab.assign();
+    lab.output("cleanup returned ok").await;
+    assert!(finished(&lab.seen.lock().unwrap()).is_none());
+
+    let (store, repo) = lab.reader().await;
+    let reader = Reader::open(&store, repo.read_keys().duplicate(), repo.config()).unwrap();
+    let ids: Vec<BlobId> = reader
+        .list_snapshots()
+        .await
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    let y = *ids.iter().find(|id| **id != x && **id != f).expect("x'");
+    let checks = lab.checks(&y).await;
+    let scsi0 = checks[0].1.as_ref().expect("scsi0 was compared");
+    assert_eq!(scsi0.result, VerificationResult::Mismatch);
+    assert_eq!(scsi0.snapshot, f);
+    assert_eq!(lab.record().restart, Some(FullReason::ParentUnreliable));
+
+    go(&fifo).await;
+    let done = lab.finished().await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_partial() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    let f = lab.verification().await;
+
+    lab.dirty(0, &[0..4 * MIB, 4 * MIB..8 * MIB]);
+    lab.dirty(1, &[]);
+    let (_, y) = lab.succeed().await;
+    let checks = lab.checks(&y).await;
+    let scsi0 = checks[0].1.as_ref().expect("scsi0 was compared");
+    assert_eq!(scsi0.result, VerificationResult::Partial);
+    assert_eq!(scsi0.snapshot, f);
+    assert!(scsi0.checked * 2 < scsi0.total, "{scsi0:?}");
+    assert_eq!(
+        checks[1].1.as_ref().map(|c| c.result),
+        Some(VerificationResult::Matched)
+    );
+    let events = lab.events("vm_verification_partial");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].level, JobEventLevel::Info as i32);
+    assert!(lab.events("vm_verification_mismatch").is_empty());
+    assert_eq!(lab.record().restart, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_inconclusive_after_restart() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    let f = lab.verification().await;
+
+    lab.scenario(json!({"qemu": {"volumes": {"drive-scsi0": {"bitmap-mode": "new"}}}}));
+    lab.dirty(1, &[]);
+    let (_, y) = lab.succeed().await;
+    let modes = lab.modes(&y).await;
+    assert_eq!(
+        (modes[0].1, modes[0].2),
+        (ReadMode::Full, Some(FullReason::BitmapRecreated))
+    );
+    let checks = lab.checks(&y).await;
+    let scsi0 = checks[0].1.as_ref().expect("scsi0 carries a check");
+    assert_eq!(scsi0.result, VerificationResult::Inconclusive);
+    assert_eq!((scsi0.snapshot, scsi0.checked, scsi0.total), (f, 0, 3));
+    assert_eq!(
+        checks[1].1.as_ref().map(|c| c.result),
+        Some(VerificationResult::Matched)
+    );
+    assert!(lab.events("vm_verification_mismatch").is_empty());
+    let record = lab.record();
+    assert_eq!(
+        (record.snapshot, record.pending, record.restart),
+        (y, None, None)
+    );
+}
+
+/// A rollback to a saved state removes the marker of the verification read: whatever the
+/// export holds, nothing is compared (R2-02).
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_inconclusive_without_pending_marker() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    lab.silent_write(0, 100);
+    let f = lab.verification().await;
+    lab.qmp
+        .remove_bitmap("fmt-scsi0", &vm::pending_marker_name(&f));
+
+    lab.dirty(0, &[8 * MIB..12 * MIB]);
+    lab.dirty(1, &[]);
+    let (_, y) = lab.succeed().await;
+    let modes = lab.modes(&y).await;
+    assert_eq!(modes[0].1, ReadMode::Incremental);
+    let checks = lab.checks(&y).await;
+    let scsi0 = checks[0].1.as_ref().expect("scsi0 carries a check");
+    assert_eq!(scsi0.result, VerificationResult::Inconclusive);
+    assert_eq!((scsi0.snapshot, scsi0.checked, scsi0.total), (f, 0, 3));
+    assert_eq!(
+        checks[1].1.as_ref().map(|c| c.result),
+        Some(VerificationResult::Matched)
+    );
+    assert!(lab.events("vm_verification_mismatch").is_empty());
+    let record = lab.record();
+    assert_eq!(
+        (record.snapshot, record.pending, record.restart),
+        (y, None, None)
+    );
+    lab.qmp.teardown_access();
+    for node in ["fmt-scsi0", "fmt-scsi1"] {
+        assert!(lab.pending_markers(node).is_empty(), "{node}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_other_policy() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    let before = std::fs::read(lab.record_path()).unwrap();
+    *lab.policy.lock().unwrap() = "other".into();
+    lab.verification().await;
+    assert_eq!(std::fs::read(lab.record_path()).unwrap(), before);
+
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::BitmapOtherConsumer).await;
+    assert!(
+        lab.checks(&y)
+            .await
+            .iter()
+            .all(|(_, check)| check.is_none())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_storage_missing() {
+    let lab = Lab::incremental().await;
+    write(
+        &lab.pve.join("storage.cfg"),
+        "dir: local\n\tpath /var/lib/vz\n\tcontent iso,backup\n\nlvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent images,rootdir\n\nlodestore: lodestore\n\tcontent backup\n",
+    );
+    lab.verify.store(true, Ordering::Relaxed);
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "vm_verify_storage_missing", "{done:?}");
+    assert!(
+        done.error_message.contains("lodestore-agent pve install"),
+        "{done:?}"
+    );
+    assert!(lab.argv().is_none(), "vzdump ran");
+    assert_eq!(lab.snapshot_count().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_verify_wrong_storage() {
+    let lab = Lab::incremental().await;
+    let path = lab.tmp.path().join("bin/vzdump");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replacen(
+        '\n',
+        "\nfor a in \"$@\"; do shift; [ \"$a\" = lodestore-verify ] && a=lodestore; set -- \"$@\" \"$a\"; done\n",
+        1,
+    );
+    write(&path, &text);
+    lab.verify.store(true, Ordering::Relaxed);
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "vm_refused", "{done:?}");
+    assert!(done.error_message.contains("wrong_storage"), "{done:?}");
+    assert_eq!(lab.snapshot_count().await, 0);
 }
