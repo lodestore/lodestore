@@ -2073,3 +2073,47 @@ async fn vm_verify_wrong_storage() {
     assert!(done.error_message.contains("wrong_storage"), "{done:?}");
     assert_eq!(lab.snapshot_count().await, 0);
 }
+
+// A disk another guest or the host can write is read in full whatever its bitmap says.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_shared_disk_read_in_full() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    write(
+        &lab.pve.join(format!("nodes/{NODE}/qemu-server/105.conf")),
+        "name: other\nscsi0: local-lvm:vm-104-disk-1,size=3M\n",
+    );
+    lab.dirty(0, &[]);
+    let (done, y) = lab.succeed().await;
+    assert_eq!(done.parent_id, hex(&x), "{done:?}");
+    let modes = lab.modes(&y).await;
+    assert_eq!(modes[0], ("scsi0".into(), ReadMode::Incremental, None));
+    assert_eq!(
+        modes[1],
+        ("scsi1".into(), ReadMode::Full, Some(FullReason::DiskShared))
+    );
+    lab.assert_bytes(&y).await;
+    lab.take_reads(2).await;
+    for (node, markers) in lab.consumer_markers() {
+        assert_eq!(markers, [vm::marker_name(&y)], "{node}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_shared_passthrough_and_foreign_volume() {
+    let lab = Lab::incremental().await;
+    lab.conf(&conf(&[
+        "scsi0: local-lvm:vm-104-disk-0,size=12M",
+        "scsi1: local-lvm:vm-105-disk-1,size=3M",
+    ]));
+    lab.first().await;
+    lab.dirty(0, &[]);
+    let (_, y) = lab.succeed().await;
+    let modes = lab.modes(&y).await;
+    assert_eq!(modes[0].1, ReadMode::Incremental);
+    assert_eq!(
+        (modes[1].1, modes[1].2),
+        (ReadMode::Full, Some(FullReason::DiskShared))
+    );
+}

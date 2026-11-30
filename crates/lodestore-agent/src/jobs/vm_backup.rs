@@ -52,7 +52,7 @@ use super::throttle::Throttled;
 use super::{JobCtx, distrusted, failed};
 use crate::config::AgentSettings;
 use crate::discovery::proxmox::{
-    lookup_vm, node_storages, parse_guest_conf, parse_members, vm_running,
+    lookup_vm, node_storages, parse_guest_conf, parse_members, vm_disk_facts, vm_running,
 };
 use crate::discovery::{MAX_PVE_FILE_BYTES, open_nofollow, read_bounded};
 use crate::pve::install::{marker_protocol, plugin_health};
@@ -1014,6 +1014,11 @@ impl Job<'_> {
         let mut facts: BTreeMap<String, DiskFacts> = BTreeMap::new();
         let mut qmp = None;
         if self.target.running {
+            let roots = self.pve.roots();
+            let (vmid, conf) = (self.target.vmid, self.target.conf.clone());
+            let shares = tokio::task::spawn_blocking(move || vm_disk_facts(&roots, vmid, &conf))
+                .await
+                .unwrap_or_default();
             qmp = self.qmp().await.ok();
             for device in devices {
                 let bitmap = match qmp.as_mut() {
@@ -1029,7 +1034,7 @@ impl Job<'_> {
                 facts.insert(
                     device.device.clone(),
                     DiskFacts {
-                        shared: false,
+                        shared: shares.get(&device.device).is_none_or(|s| s.shared),
                         bitmap,
                     },
                 );
