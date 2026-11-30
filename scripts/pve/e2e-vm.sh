@@ -46,9 +46,16 @@ node_vm_write() {
   node_qio "$vmid" "qemu-io -d $dev \"flush\"" >/dev/null
 }
 
+# Writes until the stop file appears. With a fourth argument it also stops when
+# the RAM of the machine starts to migrate: qemu-io, unlike a guest, still writes
+# when QEMU has handed its disks over, and QEMU aborts on that write.
 node_vm_write_loop() {
-  local vmid=$1 dev=$2 stop=$3 i=0
+  local vmid=$1 dev=$2 stop=$3 migration=${4:-} i=0 state
   while [ ! -e "$stop" ] && [ "$i" -lt 300 ]; do
+    if [ -n "$migration" ]; then
+      state=$(perl -MPVE::QemuServer::Monitor=mon_cmd -e 'print mon_cmd($ARGV[0], "query-migrate")->{status} // "none"' "$vmid" 2>/dev/null || echo none)
+      [ "$state" = none ] || break
+    fi
     node_vm_write "$vmid" "$dev" $((i % 100 * 4 + 8)) "0x$(printf '%02x' $((i % 250 + 1)))" || break
     i=$((i + 1))
   done
@@ -595,7 +602,7 @@ vm_migrate() {
   vm_write 912 scsi0 4 0xd1
   bc "full on pve1" "$p" 912 scsi0 full
   node_at 1 rm -f "$stop"
-  remote 1 node_vm_write_loop 912 scsi0 "$stop" >"$logs/writer-912.log" 2>&1 &
+  remote 1 node_vm_write_loop 912 scsi0 "$stop" migration >"$logs/writer-912.log" 2>&1 &
   wpid=$!
   sleep 4
   node_at 1 qm migrate 912 pve2 --online --with-local-disks --targetstorage local-lvm
