@@ -1,5 +1,6 @@
 use crate::common::backends;
-use crate::common::fake_agent::Host;
+use crate::common::fake_agent::{Fake, Host};
+use crate::guest_restore::{node_facts, seed_facts};
 use crate::vm_parent_table::{
     CLUSTER, Env, Made, MemDisk, POLICY, Snap, VM_A, VM_B, key_of, pattern, vm_backup,
 };
@@ -11,10 +12,14 @@ use lodestore_format::pb;
 use lodestore_format::reader::Reader;
 use lodestore_format::vm::{DiskVerification, SliceTable, VerificationResult, VmSnapshot};
 use lodestore_format::writer::{BackupOptions, VmDiskParent, Writer};
+use lodestore_proto::agent::v1::server_message::Body as ServerBody;
+use lodestore_proto::agent::v1::{GuestKind, JobSpec, ProxmoxGuest};
 use lodestore_server::alerts;
 use lodestore_server::catalog::open_repository;
 use lodestore_server::catalog::retention::forget_snapshot;
+use lodestore_server::catalog::vm::{needs_verification, queue_after_verification};
 use lodestore_server::db::now_ms;
+use prost::Message;
 use sqlx::Row;
 
 const MIB: usize = 1 << 20;
@@ -795,6 +800,394 @@ async fn vm_catalog_foreign_verification_ignored() {
         }
         tick(&env).await;
         assert!(alerts_of(&env).await.is_empty(), "[{}]", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+async fn needs(env: &Env, uuid: &str, every: u32) -> bool {
+    needs_verification(
+        env.ts.state(),
+        &env.repo,
+        POLICY,
+        &key_of(CLUSTER, uuid),
+        every,
+    )
+    .await
+    .unwrap()
+}
+
+/// Both disks of the VM in one snapshot; `incremental[i]` says whether disk `i` builds on `parent`.
+async fn two_disks(
+    env: &Env,
+    parent: Option<&Made>,
+    snap: &Snap<'_>,
+    incremental: [bool; 2],
+) -> Made {
+    let (store, keys) = env.writer_parts().await;
+    let mut writer = Writer::connect(&store, keys).await.unwrap();
+    let mut outcomes = Vec::new();
+    for ((name, data), incremental) in snap.disks.iter().zip(incremental) {
+        let parent = match parent.filter(|_| incremental) {
+            Some(parent) => Some((
+                parse_hex32(&parent.id).unwrap(),
+                env.chunk_refs(&parent.id, name).await,
+            )),
+            None => None,
+        };
+        let mut table = parent.as_ref().map(|(_, refs)| SliceTable::new(refs));
+        outcomes.push(
+            writer
+                .vm_disk(
+                    name,
+                    &mut MemDisk {
+                        data: data.clone(),
+                        incremental,
+                    },
+                    parent
+                        .as_ref()
+                        .zip(table.as_mut())
+                        .map(|((snapshot_id, _), table)| VmDiskParent {
+                            snapshot_id: *snapshot_id,
+                            table,
+                        }),
+                    Some(FullReason::NoParent),
+                    BackupOptions::default(),
+                    &|_| {},
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let options = BackupOptions {
+        agent_id: Some(env.host.id.as_bytes().to_vec()),
+        time: snap.time,
+        ..BackupOptions::default()
+    };
+    let id = hex32(
+        &writer
+            .backup_vm(vm_backup(snap.uuid), outcomes, options, &|_| {})
+            .await
+            .unwrap()
+            .commit(&mut writer)
+            .await
+            .unwrap()
+            .snapshot_id,
+    );
+    let made = env.record(&env.host, snap, id).await;
+    env.verify(&made).await;
+    made
+}
+
+/// A full read followed by `count` increments of scsi0, orders 1 to `count + 1`.
+async fn increments(env: &Env, uuid: &str, count: i64) -> Made {
+    let mut last = full_read(
+        env,
+        &env.host,
+        &one_disk(uuid, 1, false),
+        FullReason::NoParent,
+    )
+    .await;
+    for order in 2..=count + 1 {
+        last = increment(env, &env.host, &last, &one_disk(uuid, order, false), None).await;
+    }
+    last
+}
+
+async fn queued_runs(env: &Env) -> Vec<(String, String, bool, String)> {
+    sqlx::query(
+        "SELECT host_id, source_ref, spec, origin FROM jobs WHERE state = 'queued' ORDER BY id",
+    )
+    .fetch_all(env.pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| {
+        let spec = JobSpec::decode(r.get::<Vec<u8>, _>("spec").as_slice()).unwrap();
+        (
+            r.get("host_id"),
+            r.get("source_ref"),
+            spec.vm_verify,
+            r.get("origin"),
+        )
+    })
+    .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_schedules_verification() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let last = increments(&env, VM_A, 2).await;
+        assert!(!needs(&env, VM_A, 3).await, "two increments of three");
+        assert!(needs(&env, VM_A, 2).await);
+        increment(&env, &env.host, &last, &one_disk(VM_A, 4, false), None).await;
+        assert!(needs(&env, VM_A, 3).await, "[{}]", backend.name());
+        assert!(
+            !needs(&env, VM_B, 3).await,
+            "another instance has no snapshots"
+        );
+
+        let f = full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 5, true),
+            FullReason::Verification,
+        )
+        .await;
+        assert!(
+            !needs(&env, VM_A, 1).await,
+            "a verification read is the newest"
+        );
+        increment(&env, &env.host, &f, &one_disk(VM_A, 6, false), None).await;
+        assert!(
+            !needs(&env, VM_A, 3).await,
+            "the read starts the count again"
+        );
+        assert!(needs(&env, VM_A, 1).await);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_queues_run_after_verification() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let base = increments(&env, VM_A, 3).await;
+        assert!(queued_runs(&env).await.is_empty());
+        let f = full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 5, true),
+            FullReason::Verification,
+        )
+        .await;
+        assert_eq!(
+            queued_runs(&env).await,
+            [(
+                env.host.id.clone(),
+                key_of(CLUSTER, VM_A),
+                false,
+                "schedule".into()
+            )],
+            "[{}]",
+            backend.name()
+        );
+        assert!(
+            !queue_after_verification(env.ts.state(), &f.id)
+                .await
+                .unwrap(),
+            "one run waits already"
+        );
+        sqlx::query("UPDATE jobs SET state = 'succeeded' WHERE state = 'queued'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        increment(&env, &env.host, &f, &one_disk(VM_A, 6, false), None).await;
+        assert!(
+            !queue_after_verification(env.ts.state(), &f.id)
+                .await
+                .unwrap(),
+            "a newer snapshot exists"
+        );
+        assert!(
+            !queue_after_verification(env.ts.state(), &base.id)
+                .await
+                .unwrap(),
+            "an ordinary snapshot queues nothing"
+        );
+        assert!(queued_runs(&env).await.is_empty());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_no_two_verifications_in_row() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        increments(&env, VM_A, 3).await;
+        assert!(needs(&env, VM_A, 3).await);
+        full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 5, true),
+            FullReason::Verification,
+        )
+        .await;
+        for every in [1, 2, 3] {
+            assert!(
+                !needs(&env, VM_A, every).await,
+                "every {every} [{}]",
+                backend.name()
+            );
+        }
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_full_read_resets_count() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        increments(&env, VM_A, 2).await;
+        let full = full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 4, false),
+            FullReason::BitmapRecreated,
+        )
+        .await;
+        assert!(!needs(&env, VM_A, 2).await, "[{}]", backend.name());
+        let next = increment(&env, &env.host, &full, &one_disk(VM_A, 5, false), None).await;
+        assert!(!needs(&env, VM_A, 2).await);
+        increment(&env, &env.host, &next, &one_disk(VM_A, 6, false), None).await;
+        assert!(needs(&env, VM_A, 2).await);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_count_per_disk() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let snap = |order| Snap::new(VM_A, order);
+        let base = two_disks(&env, None, &snap(1), [false, false]).await;
+        let a = two_disks(&env, Some(&base), &snap(2), [true, true]).await;
+        let b = two_disks(&env, Some(&a), &snap(3), [true, false]).await;
+        assert!(!needs(&env, VM_A, 3).await, "[{}]", backend.name());
+        assert!(needs(&env, VM_A, 2).await, "scsi0 has two increments");
+        let c = two_disks(&env, Some(&b), &snap(4), [true, false]).await;
+        assert!(needs(&env, VM_A, 3).await, "scsi0 has three increments");
+        assert!(!needs(&env, VM_A, 4).await, "virtio0 was read in full last");
+        two_disks(&env, Some(&c), &snap(5), [true, true]).await;
+        assert!(needs(&env, VM_A, 4).await, "scsi0 has four increments");
+        assert!(!needs(&env, VM_A, 5).await);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_failed_verification_is_not_repeated() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        increments(&env, VM_A, 3).await;
+        assert!(needs(&env, VM_A, 3).await);
+        let spec = JobSpec {
+            policy_name: POLICY.to_string(),
+            vm_verify: true,
+            ..Default::default()
+        };
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, policy_name, source, state, spec, queued_at, \
+             source_ref) VALUES ('failed-verification', $1, $2, 'manual', 'failed', $3, $4, $5)",
+        )
+        .bind(&env.host.id)
+        .bind(POLICY)
+        .bind(spec.encode_to_vec())
+        .bind(now_ms() + 1000)
+        .bind(key_of(CLUSTER, VM_A))
+        .execute(env.pool())
+        .await
+        .unwrap();
+        assert!(
+            !needs(&env, VM_A, 3).await,
+            "an ordinary run follows a failed verification [{}]",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+async fn seed_vm_policy(env: &Env, every: u32) {
+    let yaml = format!(
+        "apiVersion: lodestore.io/v1alpha2\nkind: BackupPolicy\nmetadata:\n  name: {POLICY}\n\
+         spec:\n  repository: main\n  selector:\n    hosts: [{}]\n  source:\n    type: proxmox-vm\n\
+         \x20   vmids: [100]\n    verify_every: {every}\n",
+        env.host.id
+    );
+    let policy = lodestore_policy::parse_yaml(&yaml).unwrap();
+    sqlx::query(
+        "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, \
+         created_at, updated_at) VALUES ($1, $1, $2, $3, $4, 1, $5, $5)",
+    )
+    .bind(POLICY)
+    .bind(&env.repo)
+    .bind(&yaml)
+    .bind(serde_json::to_string(&policy).unwrap())
+    .bind(now_ms())
+    .execute(env.pool())
+    .await
+    .unwrap();
+}
+
+/// Queues a run of the policy and lets the agent list its guests after it, so that the server
+/// expands the run into the instance of VM 100.
+async fn run_and_list(env: &Env, agent: &mut Fake) -> JobSpec {
+    let run = env
+        .api
+        .post(
+            &format!("/api/v1/policies/{POLICY}/run"),
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(run.status(), 200);
+    let guest = ProxmoxGuest {
+        kind: GuestKind::Vm as i32,
+        vmid: 100,
+        name: "web".into(),
+        uuid: VM_A.into(),
+        ..Default::default()
+    };
+    seed_facts(
+        &env.ts,
+        &env.host,
+        node_facts(CLUSTER, "pve1", vec![guest]),
+        0,
+    )
+    .await;
+    agent
+        .recv(|body| match body {
+            ServerBody::JobAssign(a) => a.spec,
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_dispatch_marks_the_verification_run() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        seed_vm_policy(&env, 2).await;
+        increments(&env, VM_A, 2).await;
+        let mut agent = Fake::connect_with(&env.ts, &env.host, &["source:proxmox-vm"]).await;
+
+        let spec = run_and_list(&env, &mut agent).await;
+        let instance = spec.instance.expect("the run names the instance");
+        assert_eq!(instance.key, key_of(CLUSTER, VM_A));
+        assert!(spec.vm_verify, "[{}]", backend.name());
+        let stored: Vec<u8> = sqlx::query("SELECT spec FROM jobs WHERE state = 'assigned'")
+            .fetch_one(env.pool())
+            .await
+            .unwrap()
+            .get("spec");
+        assert!(
+            JobSpec::decode(stored.as_slice()).unwrap().vm_verify,
+            "the role of the snapshot is read from the stored spec"
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_dispatch_leaves_an_ordinary_run_alone() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        seed_vm_policy(&env, 3).await;
+        increments(&env, VM_A, 2).await;
+        let mut agent = Fake::connect_with(&env.ts, &env.host, &["source:proxmox-vm"]).await;
+
+        let spec = run_and_list(&env, &mut agent).await;
+        assert!(spec.instance.is_some());
+        assert!(!spec.vm_verify, "[{}]", backend.name());
         env.ts.stop().await;
     }
 }

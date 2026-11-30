@@ -15,6 +15,7 @@ use sqlx::Row;
 
 use crate::catalog::open_repository;
 use crate::db::now_ms;
+use crate::jobs::ACTIVE_STATES;
 use crate::state::AppState;
 
 pub const VM_ROLE_BACKUP: &str = "backup";
@@ -156,7 +157,193 @@ pub async fn ingest_vm_snapshot(
         resolve_inconclusive(&mut tx, &own, &snapshot).await?;
     }
     tx.commit().await?;
+    if role == VM_ROLE_VERIFICATION
+        && let Err(error) = queue_after_verification(state, &snapshot).await
+    {
+        tracing::warn!(snapshot = snapshot.as_str(), %error, "queueing the run after a verification read failed");
+    }
     Ok(true)
+}
+
+/// Whether the next run of a source instance is a verification read: some disk has had
+/// `verify_every` increments in a row since its last full read, and the newest snapshot of the
+/// instance is not itself a verification read. A verification read is a full read of every disk,
+/// so it starts the count again. A verification job that failed last is not repeated at once, so
+/// that a host that cannot run it still backs up.
+pub async fn needs_verification(
+    state: &AppState,
+    repository_id: &str,
+    policy: &str,
+    source_ref: &str,
+    verify_every: u32,
+) -> anyhow::Result<bool> {
+    let window = i64::from(verify_every.max(1));
+    let newest = sqlx::query(
+        "SELECT s.id, j.spec FROM snapshots s JOIN jobs j ON j.id = s.job_id \
+         WHERE s.repository_id = $1 AND COALESCE(s.policy_name, '') = $2 AND s.source_ref = $3 \
+         ORDER BY s.received_at DESC, s.id DESC LIMIT $4",
+    )
+    .bind(repository_id)
+    .bind(policy)
+    .bind(source_ref)
+    .bind(window)
+    .fetch_all(&state.db.pool)
+    .await?;
+    let mut roles = Vec::with_capacity(newest.len());
+    for row in &newest {
+        let spec: Option<Vec<u8>> = row.try_get("spec")?;
+        roles.push((
+            row.try_get::<String, _>("id")?,
+            role_of_spec(spec.as_deref()),
+        ));
+    }
+    if roles.len() < verify_every as usize
+        || roles
+            .first()
+            .is_none_or(|(_, role)| *role == VM_ROLE_VERIFICATION)
+    {
+        return Ok(false);
+    }
+    let mut disks: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+    for row in sqlx::query(
+        "SELECT snapshot_id, disk, read_mode FROM vm_snapshot_disks WHERE snapshot_id IN \
+         (SELECT s.id FROM snapshots s JOIN jobs j ON j.id = s.job_id \
+          WHERE s.repository_id = $1 AND COALESCE(s.policy_name, '') = $2 AND s.source_ref = $3 \
+          ORDER BY s.received_at DESC, s.id DESC LIMIT $4)",
+    )
+    .bind(repository_id)
+    .bind(policy)
+    .bind(source_ref)
+    .bind(window)
+    .fetch_all(&state.db.pool)
+    .await?
+    {
+        disks
+            .entry(row.try_get("snapshot_id")?)
+            .or_default()
+            .insert(
+                row.try_get("disk")?,
+                row.try_get::<String, _>("read_mode")? == FULL,
+            );
+    }
+    let mut run: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
+    for (position, (id, role)) in roles.iter().enumerate() {
+        let Some(rows) = disks.get(id).filter(|_| *role == VM_ROLE_BACKUP) else {
+            break;
+        };
+        if position == 0 {
+            run.extend(rows.keys().map(|disk| (disk.as_str(), (0, false))));
+        }
+        for (disk, (count, ended)) in &mut run {
+            if *ended {
+                continue;
+            }
+            match rows.get(*disk) {
+                Some(false) => *count += 1,
+                _ => *ended = true,
+            }
+        }
+    }
+    if !run.values().any(|(count, _)| *count >= verify_every) {
+        return Ok(false);
+    }
+    let last = sqlx::query(
+        "SELECT state, spec FROM jobs WHERE source_ref = $1 AND COALESCE(policy_name, '') = $2 \
+         AND state NOT IN ('queued', 'assigned', 'running') ORDER BY queued_at DESC LIMIT 1",
+    )
+    .bind(source_ref)
+    .bind(policy)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    Ok(match last {
+        Some(row) => {
+            let spec: Option<Vec<u8>> = row.try_get("spec")?;
+            let state: String = row.try_get("state")?;
+            role_of_spec(spec.as_deref()) != VM_ROLE_VERIFICATION
+                || matches!(state.as_str(), "succeeded" | "warnings")
+        }
+        None => true,
+    })
+}
+
+/// Queues one ordinary run of the instance right after a verification read, so that the result
+/// comes from the next backup and not from one a schedule away. Nothing is queued when the read
+/// is not the newest snapshot of its instance or the instance has a job waiting or running.
+pub async fn queue_after_verification(state: &AppState, snapshot_id: &str) -> anyhow::Result<bool> {
+    let Some(row) = sqlx::query(
+        "SELECT s.repository_id, COALESCE(s.policy_name, '') AS policy, s.source_ref, s.job_id, \
+         j.host_id, j.policy_id, j.policy_name, j.spec, j.source_meta_json \
+         FROM snapshots s JOIN jobs j ON j.id = s.job_id WHERE s.id = $1",
+    )
+    .bind(snapshot_id)
+    .fetch_optional(&state.db.pool)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let (repository, policy, source_ref): (String, String, String) = (
+        row.try_get("repository_id")?,
+        row.try_get("policy")?,
+        row.try_get("source_ref")?,
+    );
+    let host_id: String = row.try_get("host_id")?;
+    let raw: Vec<u8> = row.try_get("spec")?;
+    let Ok(mut spec) = JobSpec::decode(raw.as_slice()) else {
+        return Ok(false);
+    };
+    if !spec.vm_verify || source_ref.is_empty() {
+        return Ok(false);
+    }
+    let newer = sqlx::query(
+        "SELECT 1 FROM snapshots n JOIN snapshots f ON f.id = $1 WHERE n.job_id IS NOT NULL \
+         AND n.repository_id = $2 AND COALESCE(n.policy_name, '') = $3 AND n.source_ref = $4 \
+         AND n.id <> f.id AND (n.received_at > f.received_at \
+         OR (n.received_at = f.received_at AND n.id > f.id))",
+    )
+    .bind(snapshot_id)
+    .bind(&repository)
+    .bind(&policy)
+    .bind(&source_ref)
+    .fetch_optional(&state.db.pool)
+    .await?
+    .is_some();
+    if newer {
+        return Ok(false);
+    }
+    let busy = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM jobs WHERE host_id = $1 AND source_ref = $2 \
+         AND COALESCE(policy_name, '') = $3 AND state IN ({ACTIVE_STATES})"
+    )))
+    .bind(&host_id)
+    .bind(&source_ref)
+    .bind(&policy)
+    .fetch_optional(&state.db.pool)
+    .await?
+    .is_some();
+    if busy {
+        return Ok(false);
+    }
+    spec.vm_verify = false;
+    spec.instance = None;
+    let queued = sqlx::query(
+        "INSERT INTO jobs (id, host_id, policy_id, policy_name, source, state, spec, queued_at, \
+         origin, source_ref, source_meta_json) \
+         VALUES ($1, $2, $3, $4, 'manual', 'queued', $5, $6, 'schedule', $7, $8) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(&host_id)
+    .bind(row.try_get::<Option<String>, _>("policy_id")?)
+    .bind(row.try_get::<Option<String>, _>("policy_name")?)
+    .bind(spec.encode_to_vec())
+    .bind(now_ms())
+    .bind(&source_ref)
+    .bind(row.try_get::<Option<String>, _>("source_meta_json")?)
+    .execute(&state.db.pool)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(queued)
 }
 
 /// Drops the rows of a snapshot; callers run it in the transaction that deletes the snapshot.
