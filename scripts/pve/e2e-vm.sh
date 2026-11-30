@@ -499,8 +499,12 @@ qmp_log() {
   vm_remote "$1" node_qmp_dump "$1" "${3:-query-named-block-nodes}" >"$logs/qmp-$2-$1.json" 2>&1 || true
 }
 
+# E2E_ONLY, a list of scenario names separated by commas, limits a run to them.
 run_scenario() {
   local name=$1 rc n started=$SECONDS message
+  if [ -n "${E2E_ONLY:-}" ] && [[ ",$E2E_ONLY," != *",$name,"* ]]; then
+    return 0
+  fi
   scenario=$name
   seen=()
   followup=
@@ -519,6 +523,10 @@ run_scenario() {
     scenarios_failed+=("$name")
     "$lab" ssh 1 journalctl -u lodestore-agent --no-pager -n 80 >"$logs/agent-$name.log" 2>&1 || true
     tail -n 25 "$logs/agent-$name.log" >&2
+    for n in $(seq 1 "$lab_nodes"); do
+      node_at "$n" bash -c "journalctl --no-pager --since '-20min' | grep -Ei 'qemu|kvm|oom|killed|segfault|abort|assert|trap' | tail -n 80; dmesg | tail -n 30" \
+        >"$logs/node$n-$name.log" 2>&1 || true
+    done
   fi
   for n in $(seq 1 "$lab_nodes"); do
     node_at "$n" systemctl start lodestore-agent || true
@@ -533,7 +541,7 @@ scenarios_finish() {
   [ "${#scenarios_failed[@]}" = 0 ] || fail "scenarios failed: ${scenarios_failed[*]}"
 }
 
-# ---- scenarios: suite vm (two nodes) ------------------------------------
+# ---- scenarios: suite vm (two nodes) and suite vm-verify ----------------
 
 # A full read and two increments; each increment reads the one chunk written.
 vm_chain() {
@@ -701,6 +709,11 @@ suite_vm() {
   run_scenario vm_resize
   run_scenario vm_migrate
   run_scenario vm_two_policies
+  scenarios_finish
+}
+
+# The verification read has its own job: it needs one node and a few minutes.
+suite_vm_verify() {
   run_scenario vm_verify_match
   run_scenario vm_bypass_mismatch
   scenarios_finish

@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # End-to-end test of Proxmox VE backups on a nested lab.
 #
-#   scripts/pve/e2e.sh [--suite ct|vm|vm-lifecycle|vm-storage|ceph]
+#   scripts/pve/e2e.sh [--suite ct|vm|vm-verify|vm-lifecycle|vm-storage|ceph]
 #
 # The suite `ct` (the default) is described below. The virtual machine suites
 # live in e2e-vm.sh: `vm` (two nodes: the chain, stop, resize, live migration,
-# two policies, the verification read), `vm-lifecycle` (RAM snapshots,
+# two policies), `vm-verify` (the verification read and a write behind QEMU),
+# `vm-lifecycle` (RAM snapshots,
 # hibernation, disk move, writes during a backup, a shared disk),
 # `vm-storage` (one machine per storage type) and `ceph` (one attempt).
 #
@@ -63,13 +64,13 @@ suite=ct
 while [ $# -gt 0 ]; do
   case $1 in
     --suite) suite=${2:-}; shift 2 ;;
-    *) echo "usage: $0 [--suite ct|vm|vm-lifecycle|vm-storage|ceph]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--suite ct|vm|vm-verify|vm-lifecycle|vm-storage|ceph]" >&2; exit 2 ;;
   esac
 done
 lab_nodes=1
 lab_args=()
 case $suite in
-  ct | vm-lifecycle) ;;
+  ct | vm-verify | vm-lifecycle) ;;
   vm) lab_nodes=2 ;;
   vm-storage) lab_args=(--extra-disk 8G) ;;
   ceph) lab_args=(--extra-disk 8G --no-zfs) ;;
