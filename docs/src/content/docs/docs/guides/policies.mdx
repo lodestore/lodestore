@@ -53,7 +53,7 @@ Without `spec.source` a policy backs up the files in `spec.paths`, and every pol
 | `type` | Fields | Selects |
 | --- | --- | --- |
 | `files` | none | The files in `spec.paths`, as without a source. `paths`, `exclude`, `oneFileSystem` and `excludeCaches` belong to this type only; the other types refuse them. |
-| `proxmox-vm`, `proxmox-ct` | `vmids` (100 to 999999999, up to 1000), `pool`, `tags` (up to 20); `verify_every` for `proxmox-vm` only | Virtual machines or containers of a Proxmox node by id, pool or tag. At least one of the three is required. A guest is selected when it matches any one of the three, and matches `tags` when it carries any one of the tags. `verify_every` is a number of backups from 1 to 100, 7 by default, and `proxmox-ct` refuses it. |
+| `proxmox-vm`, `proxmox-ct` | `vmids` (100 to 999999999, up to 1000), `pool`, `tags` (up to 20); `verify_every` for `proxmox-vm` only | Virtual machines or containers of a Proxmox node by id, pool or tag. At least one of the three is required. A guest is selected when it matches any one of the three, and matches `tags` when it carries any one of the tags. `verify_every` is a number of incremental backups in a row from 1 to 100, 7 by default, and `proxmox-ct` refuses it. |
 | `postgres`, `mysql` | `databases`, `excludeDatabases` (names of 1 to 64 bytes, up to 1000 each) | Databases of a server (MySQL: schemas). With no `databases`, every database is selected, including ones created later. `excludeDatabases` is used only when `databases` is empty. |
 
 ```yaml

@@ -57,7 +57,7 @@ spec:
     verify_every: 7
 ```
 
-`verify_every` is the number of backups of a VM between two verification reads, 1 to 100, 7 when left out. It applies to VMs only.
+`verify_every` is the number of incremental backups of a VM in a row between two verification reads, 1 to 100, 7 when left out. It applies to VMs only.
 
 The server makes one job per VM, one after another on a node, and expands the selector against the latest list of VMs when it hands the jobs out. A VM that moved to another node is backed up there, and the other reasons a job does not start are the same as for containers, see [Choose the containers](/docs/guides/proxmox-containers/#choose-the-containers) and [Jobs that do not start](/docs/guides/policies/#jobs-that-do-not-start). Lodestore follows a VM by the UUID in its configuration, not by its VMID, so a new VM on a reused VMID starts a new history.
 
@@ -96,7 +96,7 @@ A full read is not a failure. These are the reasons, with the text the web inter
 | `state_unreadable` | Backup state on the node could not be read | The record of the last backup or the QEMU monitor could not be read, QEMU reported the change tracking unusable, or the previous backup failed at a point where the agent could not tell whether Proxmox VE kept the change tracking. |
 | `no_bitmap` | The storage gave no change tracking | Proxmox VE offered no change tracking for the disk. |
 
-Every one of these makes the next backup read the disk in full and nothing else: a disk is never read as an increment unless the agent can show that the increment is right. When the server cannot be reached, a disk is read in full too (`parent_unverified`), so a backup does not depend on the server being up.
+Every one of these makes the next backup read the disk in full and nothing else: a disk is never read as an increment unless the agent can show that the increment is right. When Proxmox VE starts new change tracking for a disk the agent asked to reuse, the agent drops the markers of that disk before it reads, and a run that fails after that leaves a note that makes the next run a full read in almost every case. In a few rare failures the agent leaves no note and relies on Proxmox VE marking the new change tracking fully dirty, see [ADR 0009](/docs/adr/0009-proxmox-vms/). When the server cannot be reached, a disk is read in full too (`parent_unverified`), so a backup does not depend on the server being up.
 
 ## Restarts, snapshots with RAM and full reads
 
@@ -138,11 +138,11 @@ A node without the `lodestore-verify` storage cannot run the read: the job fails
 
 When a verification read finds that an increment differs from a full read, Lodestore:
 
-- raises the critical alert **Incremental backup missed writes** (`incremental_mismatch`) for that VM;
+- raises the critical alert **Incremental mismatch** (`incremental_mismatch`) for that VM;
 - marks the snapshots of the affected disk, from its last full read to the snapshot that found the mismatch, as **Unreliable**, with a warning on the snapshot page;
 - reads the disks in full at the next backup (`parent_unreliable`), which starts a new chain.
 
-Nothing is deleted and retention does not change. To restore a disk with no doubt, restore the verification snapshot or the snapshot of the full read at the base of the chain; the warning on the page links to them while they are still in the catalog. If retention has forgotten them, restore a snapshot that was read in full. The alert closes when a later verification of the same disk matches.
+Nothing is deleted and retention does not change. To restore a disk with no doubt, restore the verification snapshot or the snapshot of the full read at the base of the chain; the warning on the page links to them while they are still in the catalog. If retention has forgotten them, restore a snapshot that was read in full. The alert is one per VM and policy, whichever node found the mismatch. It closes only when a later verification of the same disk matches: revoking the host or letting retention forget the snapshots does not close it.
 
 A mismatch means that something changed the disk without going through QEMU, see [What the guarantee covers](#what-the-guarantee-covers).
 
@@ -160,7 +160,7 @@ On LVM-thin and ZFS the default storage is a pool that every guest of the node s
 
 ## File systems and guest agent
 
-When the VM runs the QEMU guest agent, vzdump freezes the file systems of the guest for the moment the snapshot is taken, and the file systems of the backup are consistent. Without the agent, or when the freeze fails, the backup is crash-consistent: the disks are as they would be after a power cut. A failed freeze is a warning on the job and the backup goes on. The snapshot records the mode and the result of the freeze, and the snapshot page shows it (**Frozen by guest agent**, **Not frozen**, **No guest agent**).
+When the VM runs the QEMU guest agent, vzdump freezes the file systems of the guest for the moment the snapshot is taken, and the file systems of the backup are consistent. Without the agent, or when the freeze fails, the backup is crash-consistent: the disks are as they would be after a power cut. A failed freeze is a warning on the job and the backup goes on. The snapshot records the mode and the result of the freeze, and the snapshot page shows it (**Frozen by guest agent**, **Not frozen**, **Freeze off in VM options**, **No guest agent**).
 
 ## Storage support
 
@@ -224,7 +224,7 @@ Take the settings of the VM (memory, cores, firmware, network) from `config/qemu
 
 ## Alerts
 
-- **Incremental backup missed writes** (`incremental_mismatch`): a verification read found that an increment differs from a full read. Critical, one per VM. See [Unreliable snapshots](#unreliable-snapshots).
+- **Incremental mismatch** (`incremental_mismatch`): a verification read found that an increment differs from a full read. Critical, one per VM. See [Unreliable snapshots](#unreliable-snapshots).
 - **Proxmox plugin missing** (`pve_plugin_missing`): a node of a cluster that a guest policy covers has no plugin, or a plugin that does not match its agent. See [Proxmox plugin missing](/docs/guides/alerts/#proxmox-plugin-missing).
 - **Guest not protected** and **Source no longer selected** work for VMs as for containers, see [Alerts](/docs/guides/alerts/).
 - A failed VM backup raises **Backup failed** as any job does.
