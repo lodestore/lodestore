@@ -33,12 +33,14 @@ node_qio() {
 
 # Writes LEN bytes of a pattern at an offset of MiB through the device of the
 # guest, then flushes, so that the volume holds the data and qcow2 its tables.
+# qemu-io prints its result to the stdout of QEMU, not to the monitor: an empty
+# answer is success and any text is an error of the monitor.
 node_vm_write() {
   local vmid=$1 dev=$2 off=$3 pat=$4 len=${5:-4M} out
   out=$(node_qio "$vmid" "qemu-io -d $dev \"write -P $pat ${off}M $len\"") || return 1
-  if ! grep -Eq 'wrote [0-9]+/[0-9]+ bytes' <<<"$out"; then
+  if [ -n "${out//[[:space:]]/}" ]; then
     printf '%s\n' "$out" >&2
-    echo "the write to $dev of VM $vmid did not report written bytes" >&2
+    echo "the write to $dev of VM $vmid was refused" >&2
     return 1
   fi
   node_qio "$vmid" "qemu-io -d $dev \"flush\"" >/dev/null
