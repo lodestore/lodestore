@@ -196,9 +196,11 @@ Not observed, and therefore assumptions:
 
 ### Virtual machines (phase 26)
 
+The decisions for virtual machines are in [ADR 0009](/docs/adr/0009-proxmox-vms/); this section records what the lab observed.
+
 - A VM backup through a provider needs fleecing (`--fleecing enabled=1,storage=…`); without it vzdump refuses ("cannot setup backup access without fleecing").
 - The `nbd` mechanism exposes one Unix socket per backup with one export per drive, named `drive-{device}` (`drive-tpmstate0-backup` for the TPM state), with the contexts `base:allocation` and `qemu:dirty-bitmap:snapshot-access:{storeid}`. With a reused bitmap only the dirty areas can be read; block status outside them fails with "Invalid argument".
-- The dirty bitmap has a granularity of 4 MiB. It survives a live migration with local disks. It does not survive a stop and start or a crash of QEMU ("expected bitmap was missing and has been recreated"). After an online resize it is reused, and the grown area is reported clean: the provider has to compare the size with the previous backup itself.
+- The dirty bitmap has a granularity of 4 MiB. It survives a live migration with local disks. It does not survive a stop and start or a crash of QEMU ("expected bitmap was missing and has been recreated"). A start from saved state, a rollback to a snapshot with RAM or a resume from hibernation, brings the bitmap back; ADR 0009 covers it. After an online resize it is reused, and the grown area is reported clean: the provider has to compare the size with the previous backup itself.
 - The TPM state is backed up in full every time (a new bitmap each run); the EFI vars disk has a bitmap.
 - A bitmap of the provider and the bitmap of a PBS storage coexist and track the same writes independently; neither backup resets the other.
 - A full read of a thin, almost empty 1 GiB disk through `nbdcopy` took about one second; the speed on real data was not measured.
