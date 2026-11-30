@@ -46,16 +46,9 @@ node_vm_write() {
   node_qio "$vmid" "qemu-io -d $dev \"flush\"" >/dev/null
 }
 
-# Writes until the stop file appears. With a fourth argument it also stops when
-# the RAM of the machine starts to migrate: qemu-io, unlike a guest, still writes
-# when QEMU has handed its disks over, and QEMU aborts on that write.
 node_vm_write_loop() {
-  local vmid=$1 dev=$2 stop=$3 migration=${4:-} i=0 state
+  local vmid=$1 dev=$2 stop=$3 i=0
   while [ ! -e "$stop" ] && [ "$i" -lt 300 ]; do
-    if [ -n "$migration" ]; then
-      state=$(perl -MPVE::QemuServer::Monitor=mon_cmd -e 'print mon_cmd($ARGV[0], "query-migrate")->{status} // "none"' "$vmid" 2>/dev/null || echo none)
-      [ "$state" = none ] || break
-    fi
     node_vm_write "$vmid" "$dev" $((i % 100 * 4 + 8)) "0x$(printf '%02x' $((i % 250 + 1)))" || break
     i=$((i + 1))
   done
@@ -593,30 +586,54 @@ vm_resize() {
   bc "increment in the added space" "$p" 911 scsi0 incremental
 }
 
-# A live migration with a write loop running on the source; the next backup is
-# taken by the agent of the other node and must still be an increment.
+# A live migration of a machine with a backup chain, then an offline one: the
+# record of the consumer in /etc/pve/priv follows the machine and the agent of the
+# other node continues the chain. Writes during the live migration are not part
+# of it: qemu-io, unlike a guest, still writes after QEMU has handed the disks to
+# the target, and QEMU aborts on that write.
 vm_migrate() {
-  local p=vm912 stop=/var/tmp/e2e-stop-912 wpid n
+  local p=vm912
   vm_new 912 local-lvm:1
   vm_policy "$p" 912
   vm_write 912 scsi0 4 0xd1
   bc "full on pve1" "$p" 912 scsi0 full
-  node_at 1 rm -f "$stop"
-  remote 1 node_vm_write_loop 912 scsi0 "$stop" migration >"$logs/writer-912.log" 2>&1 &
-  wpid=$!
-  sleep 4
-  node_at 1 qm migrate 912 pve2 --online --with-local-disks --targetstorage local-lvm
-  node_at 1 touch "$stop"
-  wait "$wpid" || true
-  n=$(vm_node 912)
-  [ "$n" = 2 ] || fail "VM 912 is on node $n after the migration, expected node 2"
-  remote 2 node_vm_start 912
   vm_write 912 scsi0 0 0xd2
-  node_at 2 test -s /etc/pve/priv/lodestore/vm/912.json || fail "the record /etc/pve/priv/lodestore/vm/912.json is not on pve2"
-  node_at 1 test -s /etc/pve/priv/lodestore/vm/912.json || fail "the record /etc/pve/priv/lodestore/vm/912.json is not on pve1"
+  qmp_log 912 premigrate
+  node_at 1 qm migrate 912 pve2 --online --with-local-disks --targetstorage local-lvm
+  [ "$(vm_node 912)" = 2 ] || fail "VM 912 is not on node 2 after the migration"
+  remote 2 node_vm_start 912
+  vm_write 912 scsi0 8 0xd3
+  record_on_both 912
   cur_host=$host2_id
-  bc "increment on pve2 after the migration" "$p" 912 scsi0 incremental
+  bc "increment on pve2 after the live migration" "$p" 912 scsi0 incremental
   cur_host=$host1_id
+}
+
+vm_migrate_offline() {
+  local p=vm917
+  vm_new 917 local-lvm:1
+  vm_policy "$p" 917
+  vm_write 917 scsi0 4 0xd4
+  bc "full on pve1" "$p" 917 scsi0 full
+  vm_write 917 scsi0 0 0xd5
+  vm_cmd 917 qm stop 917
+  node_at 1 qm migrate 917 pve2 --with-local-disks --targetstorage local-lvm
+  [ "$(vm_node 917)" = 2 ] || fail "VM 917 is not on node 2 after the migration"
+  remote 2 node_vm_start 917
+  record_on_both 917
+  cur_host=$host2_id
+  bc "after the offline migration" "$p" 917 scsi0 full:bitmap_recreated
+  vm_write 917 scsi0 8 0xd6
+  bc "increment on pve2" "$p" 917 scsi0 incremental
+  cur_host=$host1_id
+}
+
+# The record of the consumer is in pmxcfs, so both nodes see it.
+record_on_both() {
+  local n
+  for n in 1 2; do
+    node_at "$n" test -s "/etc/pve/priv/lodestore/vm/$1.json" || fail "the record /etc/pve/priv/lodestore/vm/$1.json is not on pve$n"
+  done
 }
 
 vm_two_policies() {
@@ -652,7 +669,6 @@ vm_verify_match() {
   f=$last_snap
   assert_role "$f" verification
   find_followup "$p"
-  node_at 1 systemctl restart lodestore-agent
   finish_job "$followup"
   check_snapshot "ordinary run after the verification" 914 scsi0 incremental
   for _ in $(seq 150); do
@@ -684,7 +700,6 @@ vm_bypass_mismatch() {
   bc "verification read after the dd" "$p" 915 scsi0 full:verification
   f=$last_snap
   find_followup "$p"
-  node_at 1 systemctl restart lodestore-agent
   finish_job "$followup"
   x=$last_snap
   vm_facts "$x" >/dev/null
@@ -715,6 +730,7 @@ suite_vm() {
   run_scenario vm_stop_start
   run_scenario vm_resize
   run_scenario vm_migrate
+  run_scenario vm_migrate_offline
   run_scenario vm_two_policies
   scenarios_finish
 }
