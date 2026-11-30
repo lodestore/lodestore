@@ -37,6 +37,7 @@ pub mod actions;
 pub mod anomaly;
 pub mod retention;
 pub mod vm;
+pub mod vm_api;
 
 use self::actions::{SuspicionDto, suspicion_from_row};
 
@@ -54,7 +55,26 @@ pub(crate) const SNAPSHOT_COLUMNS: &str = "id, time_ms, hostname, paths_json, ta
      stats_json, received_at, suspicious, suspicious_by, suspicious_reason, suspicious_at, \
      anomaly_json, unverified_reason, verified_by, source_type, source_label, CAST(CASE WHEN policy_name IS NOT NULL AND NOT EXISTS \
      (SELECT 1 FROM policies p WHERE p.name = snapshots.policy_name) THEN 1 ELSE 0 END AS BIGINT) \
-     AS policy_deleted";
+     AS policy_deleted, \
+     CAST(CASE WHEN EXISTS (SELECT 1 FROM vm_snapshot_disks d WHERE d.snapshot_id = snapshots.id \
+     AND d.unreliable = 1) THEN 1 ELSE 0 END AS BIGINT) AS vm_unreliable, \
+     (SELECT v.role FROM vm_snapshots v WHERE v.snapshot_id = snapshots.id) AS vm_role, \
+     (SELECT v.verification_result FROM vm_snapshots v WHERE v.snapshot_id = snapshots.id) \
+     AS vm_result, \
+     (SELECT CAST(COALESCE(SUM(d.checked), 0) AS BIGINT) FROM vm_snapshots v \
+     JOIN vm_snapshot_disks d ON d.snapshot_id = v.verification_checked_by \
+     WHERE v.snapshot_id = snapshots.id AND d.verification_snapshot = snapshots.id \
+     AND d.verification <> 'inconclusive') AS vm_checked, \
+     (SELECT CAST(COALESCE(SUM(d.total), 0) AS BIGINT) FROM vm_snapshots v \
+     JOIN vm_snapshot_disks d ON d.snapshot_id = v.verification_checked_by \
+     WHERE v.snapshot_id = snapshots.id AND d.verification_snapshot = snapshots.id \
+     AND d.verification <> 'inconclusive') AS vm_total, \
+     (SELECT CAST(COUNT(*) AS BIGINT) FROM vm_snapshot_disks d \
+     WHERE d.snapshot_id = snapshots.id) AS vm_disks, \
+     (SELECT CAST(COUNT(*) AS BIGINT) FROM vm_snapshot_disks d \
+     WHERE d.snapshot_id = snapshots.id AND d.read_mode <> 'incremental') AS vm_full_disks, \
+     (SELECT d.full_reason FROM vm_snapshot_disks d WHERE d.snapshot_id = snapshots.id \
+     AND d.read_mode <> 'incremental' ORDER BY d.position LIMIT 1) AS vm_full_reason";
 
 pub struct JobLink<'a> {
     pub job_id: &'a str,
@@ -1243,6 +1263,27 @@ pub struct SnapshotItem {
     /// Human label of the source instance, taken from the signed source; null for `files`.
     pub source_label: Option<String>,
     pub policy_deleted: bool,
+    /// A verification read found that a disk of this virtual machine snapshot may miss writes; `GET /api/v1/restore/snapshots/{id}/vm` names the safe snapshots.
+    pub unreliable: bool,
+    /// How the catalog recorded a `proxmox-vm` snapshot was read; null for other snapshots and for virtual machine snapshots the catalog has no rows for.
+    pub vm: Option<SnapshotVmBrief>,
+}
+
+/// The reading of a virtual machine snapshot in one line, for the timeline.
+#[derive(Serialize, ToSchema)]
+pub struct SnapshotVmBrief {
+    /// `backup` or `verification`.
+    pub role: String,
+    /// For a verification read: `matched`, `mismatch`, `partial` or `inconclusive`; null until an ordinary snapshot after it carries the result.
+    pub verification_result: Option<String>,
+    /// Chunks the verification compared; with `total`, the coverage of the result.
+    pub checked: u64,
+    /// Chunks of the compared disks.
+    pub total: u64,
+    /// Every disk was read for its changes only.
+    pub all_incremental: bool,
+    /// Why the first disk read in full was read in full, as in `/config/disks`.
+    pub full_reason: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1318,6 +1359,21 @@ async fn sync_catalog(
     }))
 }
 
+fn vm_brief(row: &sqlx::any::AnyRow) -> Result<Option<SnapshotVmBrief>, ApiError> {
+    let Some(role) = row.try_get::<Option<String>, _>("vm_role")? else {
+        return Ok(None);
+    };
+    let count = |column: &str| row.try_get::<i64, _>(column).map(|n| n.max(0) as u64);
+    Ok(Some(SnapshotVmBrief {
+        role,
+        verification_result: row.try_get("vm_result")?,
+        checked: count("vm_checked")?,
+        total: count("vm_total")?,
+        all_incremental: count("vm_disks")? > 0 && count("vm_full_disks")? == 0,
+        full_reason: row.try_get("vm_full_reason")?,
+    }))
+}
+
 pub(crate) fn item_from_row(row: &sqlx::any::AnyRow) -> Result<SnapshotItem, ApiError> {
     let parse = |e: serde_json::Error| ApiError::Internal(e.into());
     Ok(SnapshotItem {
@@ -1341,6 +1397,8 @@ pub(crate) fn item_from_row(row: &sqlx::any::AnyRow) -> Result<SnapshotItem, Api
         source_type: row.try_get("source_type")?,
         source_label: row.try_get("source_label")?,
         policy_deleted: row.try_get::<i64, _>("policy_deleted")? != 0,
+        unreliable: row.try_get::<i64, _>("vm_unreliable")? != 0,
+        vm: vm_brief(row)?,
     })
 }
 

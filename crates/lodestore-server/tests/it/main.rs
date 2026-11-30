@@ -104,5 +104,6 @@ mod storage_access;
 mod token_upgrade;
 mod tokens;
 mod tree_limits;
+mod vm_api;
 mod vm_catalog;
 mod vm_parent_table;

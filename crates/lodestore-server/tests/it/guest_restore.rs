@@ -525,7 +525,7 @@ async fn guest_preview_matches_filter() {
     }
 }
 
-async fn files_snapshot(ts: &TestServer, repo_id: &str) -> String {
+pub(crate) async fn files_snapshot(ts: &TestServer, repo_id: &str) -> String {
     let store = LocalFsStore::new(ts.local_repo_root("main"));
     let repo = Repository::open(&store, PASSWORD).await.unwrap();
     let keys = repo.read_keys().write_keys(repo.config_hash());

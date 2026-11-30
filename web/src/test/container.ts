@@ -28,6 +28,7 @@ export const ctSnapshot: RestoreSnapshot = {
 	paths: [],
 	policy_name: "proxmox-nightly",
 	policy_deleted: false,
+	unreliable: false,
 	received_at: Date.UTC(2026, 10, 26, 2, 11),
 	verified_by: "server",
 	source_type: "proxmox-ct",
