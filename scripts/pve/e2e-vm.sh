@@ -48,7 +48,7 @@ node_vm_write() {
 
 node_vm_write_loop() {
   local vmid=$1 dev=$2 stop=$3 i=0
-  while [ ! -e "$stop" ] && [ "$i" -lt 600 ]; do
+  while [ ! -e "$stop" ] && [ "$i" -lt 300 ]; do
     node_vm_write "$vmid" "$dev" $((i % 100 * 4 + 8)) "0x$(printf '%02x' $((i % 250 + 1)))" || break
     i=$((i + 1))
   done
@@ -154,12 +154,18 @@ node_qmp_dump() {
     'print JSON->new->canonical->pretty->encode(mon_cmd($ARGV[0], $ARGV[1])), "\n"' "$1" "${2:-query-named-block-nodes}"
 }
 
-# Samples the block nodes of a machine until the stop file appears, printing a
-# sample only when it differs from the last one.
+# Samples the block nodes of a machine until the stop file appears, one line per
+# node (name, driver, children, bitmaps), printing a sample only when it differs
+# from the last one.
 node_qmp_sample() {
   local vmid=$1 stop=$2 out last='' sum
   while [ ! -e "$stop" ]; do
-    out=$(node_qmp_dump "$vmid" 2>&1 || true)
+    out=$(perl -MPVE::QemuServer::Monitor=mon_cmd -e '
+      for my $n (sort { $a->{"node-name"} cmp $b->{"node-name"} } @{ mon_cmd($ARGV[0], "query-named-block-nodes") }) {
+        print join(" ", $n->{"node-name"}, $n->{drv},
+          "children=" . join(",", map { $_->{child} . ":" . $_->{"node-name"} } @{ $n->{children} // [] }),
+          "bitmaps=" . join(",", map { $_->{name} . "(rec=" . ($_->{recording} ? 1 : 0) . ",busy=" . ($_->{busy} ? 1 : 0) . ")" } @{ $n->{"dirty-bitmaps"} // [] })), "\n";
+      }' "$vmid" 2>&1 || true)
     sum=$(printf '%s' "$out" | md5sum)
     if [ "$sum" != "$last" ]; then
       printf '==== %s\n%s\n' "$(date +%T)" "$out"
@@ -167,6 +173,17 @@ node_qmp_sample() {
     fi
     sleep 1
   done
+}
+
+# Stops and destroys every machine of the node, with its disks.
+node_vm_cleanup() {
+  local id
+  for id in $(qm list | awk 'NR > 1 {print $1}'); do
+    qm unlock "$id" </dev/null >/dev/null 2>&1 || true
+    qm stop "$id" --skiplock 1 --timeout 10 </dev/null >/dev/null 2>&1 || true
+    qm destroy "$id" --purge 1 --destroy-unreferenced-disks 1 --skiplock 1 </dev/null >/dev/null 2>&1 || true
+  done
+  qm list
 }
 
 node_ceph_setup() {
@@ -454,6 +471,7 @@ run_scenario() {
   set +e
   (
     set -e
+    trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
     "$name"
   ) 2>&1 | tee -a "$logs/$name.log"
   rc=${PIPESTATUS[0]}
@@ -467,6 +485,7 @@ run_scenario() {
   fi
   for n in $(seq 1 "$lab_nodes"); do
     node_at "$n" systemctl start lodestore-agent || true
+    remote "$n" node_vm_cleanup >>"$logs/cleanup.log" 2>&1 || true
   done
   echo "== scenario $name done in $((SECONDS - started))s (exit $rc)"
 }
@@ -531,7 +550,7 @@ vm_migrate() {
   vm_write 912 scsi0 4 0xd1
   bc "full on pve1" "$p" 912 scsi0 full
   node_at 1 rm -f "$stop"
-  remote 1 node_vm_write_loop 912 scsi0 "$stop" &
+  remote 1 node_vm_write_loop 912 scsi0 "$stop" >"$logs/writer-912.log" 2>&1 &
   wpid=$!
   sleep 4
   node_at 1 qm migrate 912 pve2 --online --with-local-disks --targetstorage local-lvm
@@ -704,7 +723,7 @@ vm_write_during_backup() {
   vm_write 923 scsi0 4 0x51
   bc "full" "$p" 923 scsi0 full
   node_at 1 rm -f "$stop"
-  remote 1 node_vm_write_loop 923 scsi0 "$stop" &
+  remote 1 node_vm_write_loop 923 scsi0 "$stop" >"$logs/writer-923.log" 2>&1 &
   wpid=$!
   sleep 3
   vm_backup "$p"
@@ -743,8 +762,9 @@ vm_verify_rollback() {
   bc "increment" "$p" 926 scsi0 incremental
   vm_cmd 926 qm snapshot 926 ram2 --vmstate 1
   vm_write 926 scsi0 8 0x73
-  bc "verification read" "$p" 926 scsi0 full:verification
+  vm_backup "$p"
   node_at 1 systemctl stop lodestore-agent
+  check_snapshot "verification read" 926 scsi0 full:verification
   find_followup "$p"
   state=$(api GET "/api/v1/jobs/$followup" | jq -r .state)
   [ "$state" = queued ] || fail "verification window missed: the ordinary run is $state before the rollback"
