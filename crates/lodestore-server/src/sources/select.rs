@@ -124,6 +124,7 @@ mod tests {
             vmids: vmids.to_vec(),
             pool: pool.map(str::to_string),
             tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
         })
     }
 
@@ -132,6 +133,7 @@ mod tests {
             vmids: vmids.to_vec(),
             pool: pool.map(str::to_string),
             tags: Vec::new(),
+            ..Default::default()
         })
     }
 

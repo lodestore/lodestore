@@ -1,5 +1,6 @@
 use lodestore_policy::{
-    BackupPolicy, IoniceClass, Problem, Selector, Source, parse_yaml, to_yaml, validate,
+    BackupPolicy, IoniceClass, Problem, ProxmoxGuests, Selector, Source, parse_yaml, to_yaml,
+    validate,
 };
 
 const QUICKSTART: &str = r#"apiVersion: lodestore.io/v1alpha1
@@ -761,4 +762,59 @@ fn source_minimal_export() {
     );
     assert!(text.contains("source:\n    type: postgres\n"), "{text}");
     assert_eq!(parse_yaml(&text).unwrap(), db);
+}
+
+fn verifying(field: &str) -> String {
+    sourced(&format!(
+        "    type: proxmox-vm\n    vmids: [101]\n    verify_every: {field}\n"
+    ))
+}
+
+fn guests_of(policy: &BackupPolicy) -> ProxmoxGuests {
+    match &policy.spec.source {
+        Some(Source::ProxmoxVm(guests)) => guests.clone(),
+        other => panic!("not a proxmox-vm source: {other:?}"),
+    }
+}
+
+#[test]
+fn verify_every_parse() {
+    let policy = parse_yaml(&verifying("3")).unwrap();
+    assert!(validate(&policy).is_empty());
+    let guests = guests_of(&policy);
+    assert_eq!(guests.verify_every, Some(3));
+    assert_eq!(guests.verify_every_or_default(), 3);
+    let text = to_yaml(&policy);
+    assert!(text.contains("verify_every: 3"), "{text}");
+    assert_eq!(parse_yaml(&text).unwrap(), policy);
+
+    let plain = parse_yaml(&sourced("    type: proxmox-vm\n    vmids: [101]\n")).unwrap();
+    let guests = guests_of(&plain);
+    assert_eq!(guests.verify_every, None);
+    assert_eq!(guests.verify_every_or_default(), 7);
+    assert!(!to_yaml(&plain).contains("verify_every"));
+}
+
+#[test]
+fn verify_every_range() {
+    for ok in ["1", "100"] {
+        assert!(parse_yaml(&verifying(ok)).is_ok(), "{ok}");
+    }
+    for bad in ["0", "101"] {
+        one_problem(&verifying(bad), "spec.source.verify_every", "1 to 100");
+    }
+    for bad in ["many", "-1", "1.5"] {
+        let all = parse_yaml(&verifying(bad)).unwrap_err();
+        assert_eq!(all.len(), 1, "{bad}: {all:?}");
+        assert_eq!(all[0].path.as_deref(), Some("spec.source"), "{bad}");
+    }
+}
+
+#[test]
+fn verify_every_vm_only() {
+    one_problem(
+        &sourced("    type: proxmox-ct\n    vmids: [101]\n    verify_every: 3\n"),
+        "spec.source.verify_every",
+        "virtual machines only",
+    );
 }
