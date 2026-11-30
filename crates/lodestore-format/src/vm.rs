@@ -344,23 +344,46 @@ pub trait ChunkTableRead: Send {
 
     /// The next entry, `None` after the last one.
     fn next_entry(&mut self) -> Result<Option<ChunkRef>>;
+
+    /// The size of the disk the table belongs to, where the source of the
+    /// table knows it; a writer refuses it as the parent of a disk of another size.
+    fn disk_size(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A [`ChunkTableRead`] over a table in memory.
 pub struct SliceTable<'a> {
     table: &'a [ChunkRef],
     next: usize,
+    disk_size: Option<u64>,
 }
 
 impl<'a> SliceTable<'a> {
     pub fn new(table: &'a [ChunkRef]) -> Self {
-        SliceTable { table, next: 0 }
+        SliceTable {
+            table,
+            next: 0,
+            disk_size: None,
+        }
+    }
+
+    /// The table of a disk of `disk_size` bytes.
+    pub fn sized(table: &'a [ChunkRef], disk_size: u64) -> Self {
+        SliceTable {
+            disk_size: Some(disk_size),
+            ..SliceTable::new(table)
+        }
     }
 }
 
 impl ChunkTableRead for SliceTable<'_> {
     fn len(&self) -> u64 {
         self.table.len() as u64
+    }
+
+    fn disk_size(&self) -> Option<u64> {
+        self.disk_size
     }
 
     fn next_entry(&mut self) -> Result<Option<ChunkRef>> {

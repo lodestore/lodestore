@@ -453,6 +453,41 @@ async fn vm_partial_chunk_refused() {
     assert_eq!(r.list_snapshots().await.unwrap().entries.len(), 1);
 }
 
+#[tokio::test]
+async fn vm_parent_of_another_size_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    let store = init_repo(&repo_dir).await;
+    let mut w = writer(&store).await;
+    let base = pattern_disk(2 * C, 0, 3);
+    let first = full_disk(&mut w, "scsi0", &base).await;
+    let first_id = commit_all(&mut w, backup(CONFIG, None), vec![first]).await;
+    let mut r = reader(&store).await;
+    let table = table_of(&mut r, &first_id, "scsi0").await;
+
+    let mut shorter = base.clone();
+    shorter.truncate(usize::try_from(2 * C).unwrap() - 512);
+    let mut source = MemDisk::incremental(shorter, vec![(0, C)]);
+    let mut parent_table = SliceTable::sized(&table, 2 * C);
+    let err = w
+        .vm_disk(
+            "scsi0",
+            &mut source,
+            Some(VmDiskParent {
+                snapshot_id: first_id,
+                table: &mut parent_table,
+            }),
+            None,
+            BackupOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    assert_eq!(source.reads, 0);
+}
+
 struct CountingTable<'a> {
     inner: SliceTable<'a>,
     calls: u64,

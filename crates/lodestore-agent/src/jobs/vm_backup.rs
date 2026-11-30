@@ -1304,7 +1304,15 @@ impl Job<'_> {
                     .parents
                     .get(name)
                     .ok_or_else(|| broken("the table of the parent is missing".into()))?;
-                let table = FileTable::open(path).map_err(|e| broken(e.to_string()))?;
+                let size = match &self.record {
+                    RecordRead::Found(r) => r.disks.iter().find(|d| d.name == name),
+                    _ => None,
+                }
+                .map(|d| d.size)
+                .ok_or_else(|| broken("the record names no size of the disk".into()))?;
+                let table = FileTable::open(path)
+                    .map_err(|e| broken(e.to_string()))?
+                    .with_disk_size(size);
                 (Some(parent), None, Some(table))
             }
             VmReadPlan::FailRestart(_) => {

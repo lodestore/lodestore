@@ -819,6 +819,10 @@ impl Lab {
             }
             None => (ParentAnswer::NotAsked, BTreeMap::new()),
         };
+        let x_sizes: BTreeMap<String, u64> = match &parent {
+            ParentAnswer::Ok { disks } => disks.iter().map(|(n, d)| (n.clone(), d.size)).collect(),
+            _ => BTreeMap::new(),
+        };
         let store = run.parents(parent, pending);
 
         let between = std::mem::take(&mut self.interleave);
@@ -942,7 +946,9 @@ impl Lab {
                 name,
                 &frozen[i],
                 bits,
-                parent.zip(table),
+                parent
+                    .zip(table)
+                    .map(|(p, t)| (p, t, x_sizes.get(name).copied().unwrap_or_default())),
                 reason,
                 options(self.node),
             )
@@ -1309,7 +1315,7 @@ async fn upload(
     name: &str,
     frozen: &[u8],
     bits: Option<&BTreeSet<u64>>,
-    parent: Option<(BlobId, &[ChunkRef])>,
+    parent: Option<(BlobId, &[ChunkRef], u64)>,
     reason: Option<FullReason>,
     options: BackupOptions<'_>,
 ) -> (Result<VmDiskOutcome, Error>, (u64, u64)) {
@@ -1327,11 +1333,13 @@ async fn upload(
         let served = serve(server_side, &mut export, &limits).await;
         (served, export)
     });
-    let mut table = parent.map(|(_, t)| SliceTable::new(t));
-    let parent = parent.zip(table.as_mut()).map(|((id, _), t)| VmDiskParent {
-        snapshot_id: id,
-        table: t,
-    });
+    let mut table = parent.map(|(_, t, size)| SliceTable::sized(t, size));
+    let parent = parent
+        .zip(table.as_mut())
+        .map(|((id, _, _), t)| VmDiskParent {
+            snapshot_id: id,
+            table: t,
+        });
     let result = if ranges.is_some() {
         match Client::handshake_dirty_only(client_side, "", BITMAP, limits).await {
             Ok(client) => {

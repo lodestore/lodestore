@@ -294,6 +294,7 @@ where
 pub struct FileTable {
     reader: BufReader<File>,
     len: u64,
+    disk_size: Option<u64>,
 }
 
 impl FileTable {
@@ -309,13 +310,25 @@ impl FileTable {
         Ok(FileTable {
             reader: BufReader::new(file),
             len: bytes / ENTRY as u64,
+            disk_size: None,
         })
+    }
+
+    /// The table of a disk of `disk_size` bytes.
+    #[must_use]
+    pub fn with_disk_size(mut self, disk_size: u64) -> Self {
+        self.disk_size = Some(disk_size);
+        self
     }
 }
 
 impl ChunkTableRead for FileTable {
     fn len(&self) -> u64 {
         self.len
+    }
+
+    fn disk_size(&self) -> Option<u64> {
+        self.disk_size
     }
 
     fn next_entry(&mut self) -> lodestore_format::Result<Option<ChunkRef>> {
