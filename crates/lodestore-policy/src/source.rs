@@ -8,6 +8,9 @@ use crate::{PolicySpec, Problem};
 
 const MAX_VMIDS: usize = 1000;
 const MAX_TAGS: usize = 20;
+const MIN_VERIFY_EVERY: u32 = 1;
+const MAX_VERIFY_EVERY: u32 = 100;
+pub const DEFAULT_VERIFY_EVERY: u32 = 7;
 const MAX_DATABASES: usize = 1000;
 const MAX_NAME_BYTES: usize = 64;
 const MIN_VMID: u32 = 100;
@@ -18,6 +21,8 @@ const VMID_RULE: &str = "Enter a VMID from 100 to 999999999.";
 const POOL_RULE: &str =
     "Use up to 64 letters, digits, \"-\", \"_\" and \".\"; start with a letter or digit.";
 const TAG_RULE: &str = "Use up to 64 letters, digits, \"-\", \"_\", \"+\" and \".\"; start with a letter, digit or \"_\".";
+const VERIFY_EVERY_RULE: &str = "Verify every is a number of runs from 1 to 100.";
+const VERIFY_VM_ONLY_RULE: &str = "Verification reads apply to virtual machines only.";
 const DATABASE_RULE: &str = "Use a name of 1 to 64 bytes without control characters.";
 
 /// The `type` selects the variant and the other fields of the block sit next to it.
@@ -49,6 +54,19 @@ pub struct ProxmoxGuests {
     pub pool: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Backups of a virtual machine between two verification reads, 1 to 100; `DEFAULT_VERIFY_EVERY` when left out.
+    #[serde(
+        default,
+        rename = "verify_every",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verify_every: Option<u32>,
+}
+
+impl ProxmoxGuests {
+    pub fn verify_every_or_default(&self) -> u32 {
+        self.verify_every.unwrap_or(DEFAULT_VERIFY_EVERY)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -113,7 +131,20 @@ pub(crate) fn validate_source(spec: &PolicySpec, out: &mut Vec<Problem>) {
     }
     match source {
         Source::Files(_) => {}
-        Source::ProxmoxVm(g) | Source::ProxmoxCt(g) => validate_guests(g, out),
+        Source::ProxmoxVm(g) => {
+            validate_guests(g, out);
+            if let Some(n) = g.verify_every
+                && !(MIN_VERIFY_EVERY..=MAX_VERIFY_EVERY).contains(&n)
+            {
+                out.push(Problem::at("spec.source.verify_every", VERIFY_EVERY_RULE));
+            }
+        }
+        Source::ProxmoxCt(g) => {
+            validate_guests(g, out);
+            if g.verify_every.is_some() {
+                out.push(Problem::at("spec.source.verify_every", VERIFY_VM_ONLY_RULE));
+            }
+        }
         Source::Postgres(d) | Source::Mysql(d) => validate_databases(d, out),
     }
 }

@@ -473,6 +473,7 @@ pub fn selector_of(source: &Source) -> SourceSelector {
             selector.vmids = g.vmids.clone();
             selector.pool = g.pool.clone().unwrap_or_default();
             selector.tags = g.tags.clone();
+            selector.verify_every = g.verify_every.unwrap_or(0);
         }
         Source::Postgres(d) | Source::Mysql(d) => {
             selector.databases = d.databases.clone();
@@ -494,6 +495,7 @@ pub(crate) fn source_of(spec: &JobSpec) -> Result<Option<Source>, UnknownSource>
         vmids: selector.vmids.clone(),
         pool: Some(selector.pool.clone()).filter(|p| !p.is_empty()),
         tags: selector.tags.clone(),
+        verify_every: Some(selector.verify_every).filter(|n| *n > 0),
     };
     let databases = || DatabaseSource {
         databases: selector.databases.clone(),

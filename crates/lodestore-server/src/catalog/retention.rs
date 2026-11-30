@@ -306,6 +306,7 @@ pub async fn forget_snapshot(
                 .bind(repository_id)
                 .execute(&mut *tx)
                 .await?;
+            super::vm::delete_vm_rows(&mut tx, &hex).await?;
             tx.commit().await?;
             find::cache::remove(&find::cache::dir(&state.config.data_dir), &hex);
             Ok(ForgetOutcome::Blocked { reason: message })
@@ -325,11 +326,14 @@ pub async fn forget_snapshot(
 }
 
 async fn drop_row(state: &AppState, repository_id: &str, hex: &str) -> anyhow::Result<()> {
+    let mut tx = state.db.pool.begin().await?;
     sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
         .bind(hex)
         .bind(repository_id)
-        .execute(&state.db.pool)
+        .execute(&mut *tx)
         .await?;
+    super::vm::delete_vm_rows(&mut tx, hex).await?;
+    tx.commit().await?;
     find::cache::remove(&find::cache::dir(&state.config.data_dir), hex);
     Ok(())
 }

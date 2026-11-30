@@ -2481,6 +2481,7 @@ fn vm_facts(age_ms: u64, truncated: bool, vmids: &[u32]) -> SourceFacts {
         proxmox: Some(ProxmoxFacts {
             cluster: "pve-prod".to_string(),
             node: "pve1".to_string(),
+            plugin_installed: true,
             guests: vmids
                 .iter()
                 .map(|vmid| ProxmoxGuest {
@@ -2576,6 +2577,8 @@ async fn dispatch_refuses_a_source_the_agent_does_not_back_up() {
 }
 
 const VM_CAPABILITY: &str = "source:proxmox-vm";
+const PG_CAPABILITY: &str = "source:postgres";
+const PG_SOURCE: &str = "  source:\n    type: postgres\n    databases: [app]\n";
 const STALE_MS: u64 = 16 * 60 * 1000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2610,28 +2613,46 @@ async fn dispatch_refuses_a_source_missing_on_the_host() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dispatch_sends_on_stale_or_incomplete_discovery() {
+    let pg = || db_server(DatabaseKind::Postgres, false, &["billing"]);
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
         let api = ts.api().await;
         let repo = ts.create_local_repository("main").await;
         let cases = [
-            ("stale", Some(vm_facts(STALE_MS, false, &[102]))),
-            ("truncated", Some(vm_facts(0, true, &[102]))),
-            ("older-than-the-job", Some(vm_facts(1000, false, &[102]))),
+            (
+                "stale",
+                Some(SourceFacts {
+                    age_ms: STALE_MS,
+                    ..db_facts(vec![pg()])
+                }),
+            ),
+            (
+                "truncated",
+                Some(SourceFacts {
+                    truncated: true,
+                    ..db_facts(vec![pg()])
+                }),
+            ),
+            (
+                "older-than-the-job",
+                Some(SourceFacts {
+                    age_ms: 1000,
+                    ..db_facts(vec![pg()])
+                }),
+            ),
             ("unknown", None),
         ];
         for (name, facts) in cases {
             let host = enroll(&ts, &api, &repo, name).await;
-            seed_source_policy(&ts, &repo, name, &host, VM_SOURCE).await;
+            seed_source_policy(&ts, &repo, name, &host, PG_SOURCE).await;
             if let Some(facts) = &facts {
                 seed_facts(&ts, &host, facts).await;
             }
             run_now(&api, name).await;
-            let mut agent = Fake::connect_with(&ts, &host, &[VM_CAPABILITY]).await;
+            let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY]).await;
             let spec = agent.recv(assigned_spec).await;
             let source = spec.source.unwrap_or_else(|| panic!("[{name}] no source"));
-            assert_eq!(source.r#type, "proxmox-vm", "[{name}]");
-            assert_eq!(source.vmids, [101], "[{name}]");
+            assert_eq!(source.r#type, "postgres", "[{name}]");
             assert!(spec.paths.is_empty(), "[{name}]");
         }
         ts.stop().await;
@@ -2726,6 +2747,7 @@ fn dispatch_agent_and_server_agree_on_missing_sources() {
         vmids: vmids.to_vec(),
         pool: pool.map(str::to_string),
         tags: tags.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
     };
     let dbs = |databases: &[&str], exclude: &[&str]| DatabaseSource {
         databases: databases.iter().map(|d| d.to_string()).collect(),

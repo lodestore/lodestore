@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use lodestore_format::guest_config::guest_identity;
+use lodestore_format::guest_config::{guest_identity, parse_boolean, parse_property};
+use lodestore_format::vm;
 use lodestore_proto::agent::v1::{
     ClusterNode, ConfigLine, GuestKind, ProxmoxFacts, ProxmoxGuest, ProxmoxStorage,
 };
@@ -810,6 +811,49 @@ pub(crate) fn ct_target_facts(
     }))
 }
 
+/// A virtual machine on this node: the main section of its configuration and
+/// its identity, the SMBIOS uuid, hyphenated in lower case.
+pub(crate) struct VmIdentity {
+    pub uuid: Option<String>,
+    pub text: String,
+}
+
+/// `Ok(None)` when `vmid` has no configuration on `node`.
+pub(crate) fn lookup_vm(
+    roots: &ScanRoots,
+    node: &str,
+    vmid: u32,
+) -> Result<Option<VmIdentity>, ScanFailed> {
+    let path = roots
+        .pve
+        .join("nodes")
+        .join(node)
+        .join("qemu-server")
+        .join(format!("{vmid}.conf"));
+    match read_conf(&path) {
+        Ok(text) => Ok(Some(VmIdentity {
+            uuid: smbios_uuid(&parse_guest_conf(&text)).map(|u| u.hyphenated().to_string()),
+            text,
+        })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(failed("the VM config")(e)),
+    }
+}
+
+/// Whether the QEMU process of `vmid` is there: `{run_root}/{vmid}.pid` names
+/// a live process.
+pub(crate) fn vm_running(run_root: &Path, vmid: u32) -> bool {
+    let Ok(bytes) = read_bounded(&run_root.join(format!("{vmid}.pid")), 32) else {
+        return false;
+    };
+    String::from_utf8_lossy(&bytes)
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+}
+
 /// The saved id of a container and the `meta uid` it was given with; the uid
 /// is empty for a container without one and for an entry of the old format.
 pub(crate) struct CtIdentity {
@@ -1108,6 +1152,167 @@ fn unreadable_ct(roots: &ScanRoots, vmid: u32, uuid: &str, ha: &HashSet<u32>) ->
         ct_facts(roots, vmid, &conf, ha, uuid.to_string()),
     );
     guest
+}
+
+const MAX_CLUSTER_CONFS: usize = 10_000;
+
+/// Whether a disk of a VM can be written around the dirty bitmap of its own QEMU, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskShare {
+    pub shared: bool,
+    pub why: &'static str,
+}
+
+const NOT_SHARED: DiskShare = DiskShare {
+    shared: false,
+    why: "",
+};
+
+/// The volume ids of the disks the main section of a VM configuration names, by device name.
+fn conf_volumes(conf: &str) -> Vec<(String, String)> {
+    conf.lines()
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if !vm::valid_disk_name(key) {
+                return None;
+            }
+            let props = parse_property(value.trim(), Some("file"))?;
+            let file = props.get("file").filter(|f| *f != "none")?;
+            let skipped = props.get("media").is_some_and(|m| m == "cdrom")
+                || props.get("backup").and_then(|b| parse_boolean(b)) == Some(false);
+            (!skipped).then(|| (key.to_owned(), file.to_owned()))
+        })
+        .collect()
+}
+
+/// Whether the name of a volume names `vmid` as its owner: `vm-{vmid}-…` or `base-{vmid}-…` as
+/// the last part, and no other number as a directory (`{vmid}/vm-{vmid}-disk-0.qcow2`).
+fn volume_owned_by(volid: &str, vmid: u32) -> bool {
+    let Some((_, name)) = volid.split_once(':') else {
+        return false;
+    };
+    let id = vmid.to_string();
+    let numbered = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if name.split('/').any(|part| numbered(part) && part != id) {
+        return false;
+    }
+    let last = name.rsplit('/').next().unwrap_or_default();
+    last.strip_prefix("vm-")
+        .or_else(|| last.strip_prefix("base-"))
+        .and_then(|rest| rest.split('-').next())
+        .is_some_and(|owner| owner == id)
+}
+
+/// The configurations of the other guests of the cluster; `Err` when there are too many to read
+/// or one cannot be read within its limit, and the disks are then not known to be alone.
+fn other_confs(roots: &ScanRoots, vmid: u32) -> io::Result<Vec<PathBuf>> {
+    let too_many = || io::Error::other("the cluster has too many guest configurations");
+    let mut confs = Vec::new();
+    for node in std::fs::read_dir(roots.pve.join("nodes"))? {
+        let node = node?.path();
+        for kind in ["qemu-server", "lxc"] {
+            let entries = match std::fs::read_dir(node.join(kind)) {
+                Ok(entries) => entries,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                let Some(stem) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".conf"))
+                else {
+                    continue;
+                };
+                if kind == "qemu-server" && stem == vmid.to_string() {
+                    continue;
+                }
+                if confs.len() >= MAX_CLUSTER_CONFS {
+                    return Err(too_many());
+                }
+                confs.push(path);
+            }
+        }
+    }
+    Ok(confs)
+}
+
+/// The volumes among `wanted` that some other guest of the cluster names, in any of its lines
+/// (a snapshot section and an `unusedN` line count) and in any property of the line.
+fn referenced_elsewhere(
+    roots: &ScanRoots,
+    vmid: u32,
+    wanted: &HashSet<&str>,
+) -> io::Result<HashSet<String>> {
+    let mut found = HashSet::new();
+    for path in other_confs(roots, vmid)? {
+        let bytes = match read_bounded(&path, MAX_GUEST_CONF_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Some((_, value)) = line.split_once(':') else {
+                continue;
+            };
+            for token in value.split(',') {
+                let token = token.trim();
+                let volume = token.split_once('=').map_or(token, |(_, v)| v);
+                if wanted.contains(volume) {
+                    found.insert(volume.to_owned());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Which disks of the VM `vmid`, whose configuration is `conf`, something other than its own
+/// QEMU can write: a device of the host, a volume of another guest, or one that another guest
+/// of the cluster names too. Such a disk is read in full whatever its bitmap says. When the
+/// configurations of the other guests cannot all be read, no disk is known to be alone.
+pub(crate) fn vm_disk_facts(
+    roots: &ScanRoots,
+    vmid: u32,
+    conf: &str,
+) -> BTreeMap<String, DiskShare> {
+    let volumes = conf_volumes(conf);
+    let shared = |why| DiskShare { shared: true, why };
+    let mut facts: BTreeMap<String, DiskShare> = BTreeMap::new();
+    let mut open: Vec<&(String, String)> = Vec::new();
+    for entry in &volumes {
+        let (name, file) = entry;
+        if file.starts_with('/') {
+            facts.insert(name.clone(), shared("passthrough"));
+        } else if !volume_owned_by(file, vmid) {
+            facts.insert(name.clone(), shared("foreign_owner"));
+        } else {
+            open.push(entry);
+        }
+    }
+    let wanted: HashSet<&str> = open.iter().map(|(_, file)| file.as_str()).collect();
+    let elsewhere = if wanted.is_empty() {
+        Ok(HashSet::new())
+    } else {
+        referenced_elsewhere(roots, vmid, &wanted)
+    };
+    for (name, file) in open {
+        let share = match &elsewhere {
+            Ok(found) if !found.contains(file) => NOT_SHARED,
+            _ => shared("attached_elsewhere"),
+        };
+        facts.insert(name.clone(), share);
+    }
+    facts
 }
 
 #[cfg(test)]
@@ -2287,5 +2492,114 @@ mod tests {
         let vmids: Vec<u32> = found.proxmox.guests.iter().map(|g| g.vmid).collect();
         assert_eq!(vmids, [101]);
         assert!(!format!("{:?}", found.proxmox).contains("leak"));
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::tests::Pve;
+    use super::*;
+
+    fn facts(pve: &Pve, conf: &str) -> BTreeMap<String, (bool, &'static str)> {
+        vm_disk_facts(&pve.roots(), 100, conf)
+            .into_iter()
+            .map(|(name, share)| (name, (share.shared, share.why)))
+            .collect()
+    }
+
+    const ALONE: &str = "scsi0: local-lvm:vm-100-disk-0,size=32G\n";
+
+    #[test]
+    fn vm_disk_facts_names_the_device_and_the_foreign_volume() {
+        let pve = Pve::new();
+        pve.write("nodes/pve1/qemu-server/100.conf", ALONE);
+        let conf = "scsi0: local-lvm:vm-100-disk-0,size=32G\nscsi1: /dev/disk/by-id/ata-X,size=1T\nscsi2: local-lvm:vm-101-disk-1,size=8G\nvirtio0: tank:100/vm-101-disk-0.raw\nide2: local:iso/x.iso,media=cdrom\n";
+        let got = facts(&pve, conf);
+        assert_eq!(got["scsi0"], (false, ""));
+        assert_eq!(got["scsi1"], (true, "passthrough"));
+        assert_eq!(got["scsi2"], (true, "foreign_owner"));
+        assert_eq!(got["virtio0"], (true, "foreign_owner"));
+        assert!(!got.contains_key("ide2"));
+    }
+
+    #[test]
+    fn vm_disk_facts_a_volume_another_guest_names_is_shared() {
+        for (other, text) in [
+            (
+                "nodes/pve2/qemu-server/101.conf",
+                "scsi0: local-lvm:vm-100-disk-0,size=32G\n",
+            ),
+            (
+                "nodes/pve2/lxc/105.conf",
+                "mp0: local-lvm:vm-100-disk-0,mp=/data\n",
+            ),
+            (
+                "nodes/pve3/qemu-server/102.conf",
+                "scsi0: x:y\n[snap]\nscsi0: local-lvm:vm-100-disk-0\n",
+            ),
+            (
+                "nodes/pve3/qemu-server/103.conf",
+                "unused3: local-lvm:vm-100-disk-0\n",
+            ),
+            (
+                "nodes/pve3/qemu-server/104.conf",
+                "scsi0: file=local-lvm:vm-100-disk-0,size=1G\n",
+            ),
+        ] {
+            let pve = Pve::new();
+            pve.write("nodes/pve1/qemu-server/100.conf", ALONE);
+            pve.write(other, text);
+            assert_eq!(
+                facts(&pve, ALONE)["scsi0"],
+                (true, "attached_elsewhere"),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn vm_disk_facts_a_volume_of_its_own_is_alone() {
+        let pve = Pve::new();
+        pve.write("nodes/pve1/qemu-server/100.conf", ALONE);
+        pve.write(
+            "nodes/pve2/qemu-server/101.conf",
+            "scsi0: local-lvm:vm-101-disk-0\nscsi1: local-lvm:vm-1000-disk-0\n",
+        );
+        pve.write(
+            "nodes/pve2/lxc/105.conf",
+            "rootfs: local-lvm:vm-105-disk-0\n",
+        );
+        pve.write("nodes/pve4/qemu-server/100.conf", ALONE);
+        let conf = "scsi0: dirstore:100/vm-100-disk-0.qcow2\nscsi1: local-lvm:vm-100-disk-0\nscsi2: rbd:vm-100-disk-1\nscsi3: local-zfs:base-100-disk-0/vm-100-disk-0\nefidisk0: local-lvm:vm-100-disk-2,size=4M\n";
+        for (disk, share) in facts(&pve, conf) {
+            assert_eq!(share, (false, ""), "{disk}");
+        }
+    }
+
+    #[test]
+    fn vm_disk_facts_refuses_what_it_cannot_read_in_full() {
+        let pve = Pve::new();
+        pve.write("nodes/pve1/qemu-server/100.conf", ALONE);
+        let big = format!("# {}\n", "x".repeat(MAX_GUEST_CONF_BYTES as usize));
+        pve.write("nodes/pve2/qemu-server/101.conf", &big);
+        let conf = format!("{ALONE}scsi1: /dev/sdb\n");
+        let got = facts(&pve, &conf);
+        assert_eq!(got["scsi0"], (true, "attached_elsewhere"));
+        assert_eq!(got["scsi1"], (true, "passthrough"));
+
+        let pve = Pve::new();
+        pve.write("nodes/pve1/qemu-server/100.conf", ALONE);
+        for n in 0..MAX_CLUSTER_CONFS {
+            pve.write(
+                &format!("nodes/pve2/qemu-server/{}.conf", 1000 + n),
+                "name: x\n",
+            );
+        }
+        assert_eq!(facts(&pve, ALONE)["scsi0"], (false, ""));
+        pve.write("nodes/pve2/qemu-server/999999.conf", "name: x\n");
+        assert_eq!(facts(&pve, ALONE)["scsi0"], (true, "attached_elsewhere"));
+
+        let none = Pve::new();
+        assert_eq!(facts(&none, ALONE)["scsi0"], (true, "attached_elsewhere"));
     }
 }

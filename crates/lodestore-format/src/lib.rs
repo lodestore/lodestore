@@ -26,6 +26,9 @@ pub mod store;
 pub mod tree;
 pub mod tree_cache;
 pub mod verify_snapshot;
+pub mod vm;
+pub mod vm_binding;
+pub mod vm_run;
 pub mod writer;
 
 #[allow(clippy::all, clippy::pedantic)]

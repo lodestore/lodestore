@@ -39,6 +39,8 @@ pub struct Inputs {
     pub plugin_scopes: HashSet<String>,
     /// Hosts a Proxmox guest policy applies to; the plugin alert watches only their clusters.
     pub guest_policy_hosts: HashSet<String>,
+    /// Virtual machine disks whose increments a verification read found wrong.
+    pub mismatches: Vec<crate::catalog::vm::MismatchFinding>,
 }
 
 /// A guest that was protected and is not any more.
@@ -342,6 +344,7 @@ pub async fn gather_with(
     let unavailable = unavailable_repositories(state).await?;
     let security = security_alerts(state).await?;
     let guarantees = guarantees(state).await?;
+    let mismatches = crate::catalog::vm::mismatch_findings(state).await?;
     Ok(Inputs {
         hosts,
         server_cert,
@@ -353,6 +356,7 @@ pub async fn gather_with(
         unreadable_policies,
         guarantees,
         daily_recheck: state.config.schedule_tick_secs > 0,
+        mismatches,
         ..Inputs::default()
     })
 }

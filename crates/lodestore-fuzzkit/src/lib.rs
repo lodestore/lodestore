@@ -46,6 +46,7 @@ use lodestore_format::snapshot::{ENVELOPE_VERSION, open_snapshot};
 use lodestore_format::source::{self, SourceKey};
 use lodestore_format::store::sftp::{RawEntry, RawKind, check_listing};
 use lodestore_format::tree::{decode_tree, hooks};
+use lodestore_format::vm::{self, VmMeta};
 use lodestore_nbd::{Client, Limits as NbdLimits, MemExport, NbdSource, serve};
 use prost::Message;
 use rand_chacha::ChaCha20Rng;
@@ -341,6 +342,59 @@ pub fn ct_layout(data: &[u8]) {
         if let Ok(Some(out)) = translate_caps(data, dir, &map, &mut 0) {
             assert!(translate_caps(&out, dir, &map, &mut 0).is_ok());
         }
+    }
+}
+
+/// A hostile VM manifest, top tree, `/config` listing, source meta or
+/// `/config/disks` is refused or checks out; a parsed meta encodes back to
+/// itself and a parsed disk list is exactly the bytes the writer produces.
+pub fn vm_layout(data: &[u8]) {
+    if let Ok(snapshot) = pb::Snapshot::decode(data) {
+        let _ = vm::check_manifest(&snapshot);
+    }
+    if let Ok(claimed) = pb::Source::decode(data)
+        && let Ok((_, meta)) = source::decode(Some(&claimed))
+        && let Ok(parsed) = VmMeta::from_meta(&meta)
+    {
+        let again = parsed.to_meta().expect("a parsed VM meta encodes");
+        assert_eq!(
+            VmMeta::from_meta(&again).ok(),
+            Some(parsed),
+            "a VM meta must decode to what was encoded"
+        );
+    }
+    if let Ok(tree) = pb::Tree::decode(data) {
+        let _ = vm::check_top(&tree.nodes);
+        if let Ok(files) = vm::check_config_dir(&tree.nodes) {
+            assert!(files.conf.size <= vm::MAX_VM_CONFIG_BYTES as u64);
+            assert!(
+                files
+                    .firewall
+                    .is_none_or(|n| n.size <= vm::MAX_VM_CONFIG_BYTES as u64)
+            );
+            assert!(files.disks.size <= vm::MAX_VM_DISKS_FILE_BYTES as u64);
+        }
+    }
+    if let Ok(disks) = vm::decode_disks(data) {
+        assert!(disks.len() <= vm::MAX_VM_DISKS);
+        assert_eq!(
+            vm::encode_disks(&disks).ok().as_deref(),
+            Some(data),
+            "a parsed disk list must be canonical"
+        );
+    }
+}
+
+/// A hostile consumer record is refused, or it is exactly the bytes that
+/// encoding what it parses to gives.
+pub fn vm_record(data: &[u8]) {
+    if let Ok(record) = vm::ConsumerRecord::parse(data) {
+        assert_eq!(record.encode(), data, "a parsed record must be canonical");
+        assert_eq!(
+            vm::ConsumerRecord::parse(&record.encode()).ok(),
+            Some(record),
+            "an encoded record must parse to what was encoded"
+        );
     }
 }
 
@@ -685,7 +739,28 @@ pub fn nbd_client(data: &[u8]) {
             client = nbd_extents(client).await.0;
         }
         let _ = client.disconnect().await;
+        nbd_dirty_only(data).await;
     });
+}
+
+/// The same bytes read as a reused PVE export: one dirty context, extents and a read that is released with TRIM.
+async fn nbd_dirty_only(data: &[u8]) {
+    let stream = Scripted {
+        input: data,
+        pos: 0,
+    };
+    let Ok(client) = Client::handshake_dirty_only(stream, "", NBD_BITMAPS[0], nbd_limits()).await
+    else {
+        return;
+    };
+    let size = client.size();
+    let mut source = NbdSource::dirty_only(client).trim_after_read(true);
+    if size > 0 {
+        let window = NBD_STATUS_LEN.min(size).saturating_sub(NBD_EXTENTS_SHIFT);
+        let _ = source.extents(NBD_EXTENTS_SHIFT, window).await;
+        let _ = source.read(0, NBD_READ_LEN.min(size) as usize).await;
+    }
+    let _ = source.into_client().disconnect().await;
 }
 
 /// The bytes a hostile client sends: the server answers or hangs up, and
@@ -781,6 +856,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("source_decode", source_decode),
     ("image_layout", image_layout),
     ("ct_layout", ct_layout),
+    ("vm_layout", vm_layout),
+    ("vm_record", vm_record),
     ("guest_config", guest_config),
     ("image_state", image_state),
     ("nbd_client", nbd_client),

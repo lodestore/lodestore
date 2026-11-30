@@ -25,6 +25,7 @@ export const notifications = {
 		host_key_changed: "SFTP host key changed",
 		guest_unprotected: "Guest not protected",
 		pve_plugin_missing: "Proxmox plugin missing",
+		incremental_mismatch: "Incremental mismatch",
 	},
 	kinds: {
 		telegram: "Telegram",

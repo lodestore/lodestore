@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
+use super::parent_table::ParentTables;
 use super::runner::{
     backup_error, gc_locks_gate, interrupted, open_writer_with, read_write_keys, record_progress,
     report_issue, time_limit, written,
@@ -46,6 +47,7 @@ const OUTPUT_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 const OUTPUT_EVENTS: usize = 500;
 const TAIL_LINES: usize = 10;
+const FREEZE_LINES: usize = 32;
 const MAX_LINE: usize = 1024;
 
 /// The Proxmox VE programs the agent runs; tests put wrappers in their place.
@@ -53,6 +55,8 @@ const MAX_LINE: usize = 1024;
 pub struct PveCommands {
     pub vzdump: PathBuf,
     pub pct: PathBuf,
+    pub pvesm: PathBuf,
+    pub lvs: PathBuf,
 }
 
 impl Default for PveCommands {
@@ -60,6 +64,8 @@ impl Default for PveCommands {
         PveCommands {
             vzdump: PathBuf::from("/usr/bin/vzdump"),
             pct: PathBuf::from("/usr/sbin/pct"),
+            pvesm: PathBuf::from("/usr/sbin/pvesm"),
+            lvs: PathBuf::from("/usr/sbin/lvs"),
         }
     }
 }
@@ -75,6 +81,10 @@ pub struct PveJobs {
     pub sys_root: PathBuf,
     /// The agent socket, handed to the provider through vzdump's environment.
     pub socket: PathBuf,
+    /// `/run/qemu-server`: the monitor sockets and pid files of the machines.
+    pub run_root: PathBuf,
+    /// Where a machine job gets the chunk tables of its parent.
+    pub parent_tables: Arc<dyn ParentTables>,
 }
 
 impl PveJobs {
@@ -279,6 +289,7 @@ async fn backup(
 pub(super) struct Output {
     mode: watch::Receiver<Option<CtMode>>,
     tail: Arc<Mutex<VecDeque<String>>>,
+    freeze: Arc<Mutex<Vec<String>>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -292,6 +303,7 @@ impl Output {
         let (mode, seen) = watch::channel(None);
         let mode = Arc::new(mode);
         let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let freeze = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(AtomicUsize::new(0));
         let mut readers = Vec::new();
         let streams: [Option<Box<dyn AsyncRead + Send + Unpin>>; 2] = [
@@ -305,6 +317,7 @@ impl Output {
                 token: token.expose().to_string(),
                 mode: Arc::clone(&mode),
                 tail: is_stderr.then(|| Arc::clone(&tail)),
+                freeze: Arc::clone(&freeze),
                 events: Arc::clone(&events),
                 kind,
             };
@@ -313,15 +326,24 @@ impl Output {
         Output {
             mode: seen,
             tail,
+            freeze,
             readers,
         }
     }
 
     /// The mode vzdump printed; it prints it before the provider is called,
     /// so a short wait covers a line still in the pipe.
-    async fn mode(&mut self) -> Option<CtMode> {
+    pub(super) async fn mode(&mut self) -> Option<CtMode> {
         let seen = tokio::time::timeout(MODE_WAIT, self.mode.wait_for(Option::is_some)).await;
         seen.ok()?.ok().and_then(|m| *m)
+    }
+
+    /// The lines about the freeze of the guest file systems seen so far.
+    pub(super) fn freeze_lines(&self) -> Vec<String> {
+        self.freeze
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(super) async fn finish(&mut self) -> String {
@@ -338,6 +360,7 @@ struct Lines {
     token: String,
     mode: Arc<watch::Sender<Option<CtMode>>>,
     tail: Option<Arc<Mutex<VecDeque<String>>>>,
+    freeze: Arc<Mutex<Vec<String>>>,
     events: Arc<AtomicUsize>,
     kind: &'static str,
 }
@@ -361,6 +384,12 @@ impl Lines {
             if let Some(mode) = parse_backup_mode(&line) {
                 self.mode
                     .send_if_modified(|m| m.is_none() && m.replace(mode).is_none());
+            }
+            if line.contains("freeze") {
+                let mut lines = self.freeze.lock().unwrap_or_else(|e| e.into_inner());
+                if lines.len() < FREEZE_LINES {
+                    lines.push(line.clone());
+                }
             }
             if let Some(tail) = &self.tail {
                 let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
@@ -481,6 +510,22 @@ impl Run<'_> {
                             });
                         }
                     }
+                }
+                Wake::Event(Some(BackupEvent::VmOpen { reply, .. })) => {
+                    let f = refuse(
+                        "vzdump_failed",
+                        "a virtual machine call came to a container",
+                    );
+                    let _ = reply.send(Err(f.error_message.clone()));
+                    refused.get_or_insert(*f);
+                }
+                Wake::Event(Some(BackupEvent::VmData { reply, .. })) => {
+                    let f = refuse(
+                        "vzdump_failed",
+                        "a virtual machine call came to a container",
+                    );
+                    let _ = reply.send(Err(f.error_message.clone()));
+                    refused.get_or_insert(*f);
                 }
                 Wake::Event(Some(BackupEvent::Aborted)) => pending = None,
                 Wake::Event(None) => events_open = false,

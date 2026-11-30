@@ -11,6 +11,8 @@ description: Back up a raw disk image file or a block device with lode, and rest
 - Fixed chunks of 4 MiB. A chunk of zeros is stored as a hole and takes no space in the repository, and a chunk seen before is stored once.
 - The image is split into segments of 256 GiB in the snapshot. The largest image is 16 TiB (64 segments).
 
+The disks of Proxmox VE virtual machines are not backed up by hand with this command: the agent backs up the whole machine with its configuration and reads the changes for you, see [Proxmox VE virtual machines](/docs/guides/proxmox-vms/).
+
 Back up a quiet disk. A device that a running virtual machine or database writes to is read while it changes, and the copy is not consistent. Take a snapshot of the volume first (for example an LVM snapshot) or stop the machine, and back up that. An image of a disk in use is crash-consistent at best, like a disk after a power cut. `lode` warns when the device is mounted or held by another device, and checks the source again after the last read: when a file changed its size, modification time or change time, or a device changed its size, the backup fails and writes no snapshot. A write that leaves the size of a device as it was is not seen.
 
 ## Back up
@@ -30,7 +32,7 @@ Use one name for one disk. Two different disks backed up under the same name are
 
 A disk that qemu exports over NBD can keep a dirty bitmap, a record of which parts of the disk changed. `lode backup --image nbd+unix://... --bitmap NAME` reads only those parts and takes the rest from the previous snapshot. The result is an ordinary snapshot of the image that restores like any other, and it is never trusted blindly: when anything about the bitmap, the previous snapshot or the disk is in doubt, `lode` reads the whole image and says why.
 
-The commands below are the ones the test `qemu_incremental_matches_the_disk_at_every_granularity` runs, on a qcow2 file that no virtual machine uses. It was run with qemu 10.1 and 10.2; older versions have not been checked. Managing the bitmaps of a disk that a running machine uses, and managers that reset a bitmap when a client connects (the Proxmox provider does), are not covered and not supported.
+The commands below are the ones the test `qemu_incremental_matches_the_disk_at_every_granularity` runs, on a qcow2 file that no virtual machine uses. It was run with qemu 10.1 and 10.2; older versions have not been checked. Managing the bitmaps of a disk that a running machine uses, and managers that reset a bitmap when a client connects, are not covered by `lode backup --image` and not supported by it. The Proxmox VE provider is such a manager; the agent backs up virtual machines through it with a contract of its own ([ADR 0009](/docs/adr/0009-proxmox-vms/)), not through this command.
 
 ### The rotation
 

@@ -36,6 +36,13 @@ groups:
         annotations:
           summary: "The Lodestore plugin is missing or outdated on a Proxmox node"
           description: "A node without the plugin removes the Lodestore storage for the whole cluster the next time it writes storage.cfg. Run lodestore-agent pve install on the node named in the alert in Lodestore."
+      - alert: LodestoreIncrementalMismatch
+        expr: lodestore_alerts_active{type="incremental_mismatch"} > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "An incremental backup of a virtual machine missed writes"
+          description: "A verification read found blocks that the dirty bitmap reported unchanged. The affected snapshots are marked Unreliable and the next backup reads the disk in full. The virtual machine and host are named in the alert in Lodestore."
   - name: lodestore-agents
     rules:
       - alert: LodestoreAgentOffline

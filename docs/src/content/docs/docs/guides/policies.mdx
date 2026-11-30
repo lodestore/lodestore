@@ -53,7 +53,7 @@ Without `spec.source` a policy backs up the files in `spec.paths`, and every pol
 | `type` | Fields | Selects |
 | --- | --- | --- |
 | `files` | none | The files in `spec.paths`, as without a source. `paths`, `exclude`, `oneFileSystem` and `excludeCaches` belong to this type only; the other types refuse them. |
-| `proxmox-vm`, `proxmox-ct` | `vmids` (100 to 999999999, up to 1000), `pool`, `tags` (up to 20) | Virtual machines or containers of a Proxmox node by id, pool or tag. At least one of the three is required. A guest is selected when it matches any one of the three, and matches `tags` when it carries any one of the tags. |
+| `proxmox-vm`, `proxmox-ct` | `vmids` (100 to 999999999, up to 1000), `pool`, `tags` (up to 20); `verify_every` for `proxmox-vm` only | Virtual machines or containers of a Proxmox node by id, pool or tag. At least one of the three is required. A guest is selected when it matches any one of the three, and matches `tags` when it carries any one of the tags. `verify_every` is a number of incremental backups in a row from 1 to 100, 7 by default, and `proxmox-ct` refuses it. |
 | `postgres`, `mysql` | `databases`, `excludeDatabases` (names of 1 to 64 bytes, up to 1000 each) | Databases of a server (MySQL: schemas). With no `databases`, every database is selected, including ones created later. `excludeDatabases` is used only when `databases` is empty. |
 
 ```yaml
@@ -72,7 +72,17 @@ The server stores a policy of every type, whether it comes from the form, the YA
 
 For guests, `vmids: [101]` with `tags: [prod]` selects VM 101 and every guest tagged `prod`; it does not require both. The selector of the policy chooses the hosts as for any policy; what the policy backs up on each host comes from what the agent of that host found there.
 
-A policy of containers runs as one job for each selected container of the node that reported it, one at a time on a node. The selector is resolved against the list that the node sent after the job was queued, so a container created just before the run is included, and a container that already has a job in progress from this policy is skipped. The job waits in the queue for such a list for up to 30 minutes, and then fails with `source_unknown`. A container that moved to another node since the last list fails on the old node with `guest_not_local`, and the policy is run at once for it on the other host of the policy that now lists it, as a new job of that host. A node without the Lodestore plugin fails the job with `guest_plugin_missing`.
+A policy of containers or virtual machines runs as one job for each selected guest of the node that reported it, one at a time on a node. The selector is resolved against the list that the node sent after the job was queued, so a guest created just before the run is included, and a guest that already has a job in progress from this policy is skipped. The job waits in the queue for such a list for up to 30 minutes, and then fails with `source_unknown`. A guest that moved to another node since the last list fails on the old node with `guest_not_local`, and the policy is run at once for it on the other host of the policy that now lists it, as a new job of that host. A node without the Lodestore plugin fails the job with `guest_plugin_missing`.
+
+A virtual machine is backed up while it runs, and Lodestore never stops it. After the first backup a disk is read for its changes only, and a disk that cannot be trusted to have a complete list of changes is read in full, see [Proxmox VE virtual machines](/docs/guides/proxmox-vms/). `verify_every` sets how often that is checked: after this many backups in a row that read a disk for its changes only, the server queues a verification, a read of every disk in full that is compared with the increments, and then an ordinary backup right after it. The verification is an ordinary snapshot of the machine and takes a slot in [retention](#retention) like any other. A mismatch raises [Incremental mismatch](/docs/guides/alerts/#incremental-mismatch). A smaller number checks more often and reads more data; a verification needs the storage `lodestore-verify` that `lodestore-agent pve install` adds.
+
+```yaml
+spec:
+  source:
+    type: proxmox-vm
+    vmids: [101]
+    verify_every: 14
+```
 
 `lode policy validate FILE...` checks policy files offline, with the same rules as the server, and prints the path, line and column of each problem. It exits 0 when every file is valid and 3 when one is not; it needs no server and no token.
 
@@ -107,7 +117,7 @@ What the agent finds, and where it stops:
 - Only a running server is found: a stopped cluster leaves no socket and disappears from the list. If a policy expected one of its databases, [Source no longer selected](/docs/guides/alerts/#source-no-longer-selected) is raised an hour later.
 - Limits: 1000 guests, 20 tags per guest, 16 database servers, 1000 databases per server, 64 bytes per name, 256 KiB per list. A tag or pool longer than 64 bytes is left out, and so is a cluster or node name longer than 63 bytes. A list over the size limit is not stored at all and counts as unknown. When anything is dropped, including tags past the twentieth, the list is marked as cut short, and the tab and the form say so.
 
-The agents of this version find guests and databases but back up files only: guest and database backups are not part of them yet.
+The agents of this version back up files, containers and virtual machines. They find databases and report them, but do not back them up yet.
 
 ## Jobs that do not start
 
@@ -115,13 +125,13 @@ A job of a guest or database policy fails at once, before any hook runs, in the 
 
 | Code | When | What to do |
 | --- | --- | --- |
-| `source_agent_outdated` | The agent has not declared the capability `source:<type>` for the type of the policy. Agents of this version declare `source:files` and `source:proxmox-ct`. | Update the agent to a version that backs up the type. |
+| `source_agent_outdated` | The agent has not declared the capability `source:<type>` for the type of the policy. Agents of this version declare `source:files`, `source:proxmox-ct` and `source:proxmox-vm`. | Update the agent to a version that backs up the type. |
 | `source_not_found` | The host has no source of the type, or the policy selects none of the guests or databases found on it. | Check what the policy backs up and where it runs. |
-| `source_unknown` | A job of containers waited 30 minutes and the agent did not list its containers after the job was queued. | Check that the agent is online and up to date. |
-| `guest_not_local` | The container is no longer on this node. The agent says which node it is on. | Nothing: the job is queued on the node that lists the container, if it is a host of the policy. Add that host to the policy otherwise. |
+| `source_unknown` | A job of containers or virtual machines waited 30 minutes and the agent did not list its guests after the job was queued. | Check that the agent is online and up to date. |
+| `guest_not_local` | The guest is no longer on this node. The agent says which node it is on. | Nothing: the job is queued on the node that lists the guest, if it is a host of the policy. Add that host to the policy otherwise. |
 | `guest_plugin_missing` | The node reports that the Lodestore plugin is missing or was changed. | Run `lodestore-agent pve install` on the node. |
 
-The server refuses a job for the second reason only on a recent, complete list: under 15 minutes old, collected after the job was queued, not cut short, and with no database server that could not be read. If the agent is offline, or its list is old, older than the job (a guest created while the job waited) or incomplete, a job of a virtual machine or a database goes to the agent, which checks its own scan and refuses with the same code. A job of containers waits for a list instead. What an agent reports never widens what it may do: it only narrows what the form offers and which jobs are handed out.
+The server refuses a job for the second reason only on a recent, complete list: under 15 minutes old, collected after the job was queued, not cut short, and with no database server that could not be read. If the agent is offline, or its list is old, older than the job (a guest created while the job waited) or incomplete, a job of a database goes to the agent, which checks its own scan and refuses with the same code. A job of containers or virtual machines waits for a list instead. What an agent reports never widens what it may do: it only narrows what the form offers and which jobs are handed out.
 
 ## Durations and rates
 

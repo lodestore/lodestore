@@ -150,8 +150,7 @@ async fn runner_refuses_a_source_job_before_hooks() {
     let mut job = JobSpec {
         policy_name: "guests".into(),
         source: Some(SourceSelector {
-            r#type: "proxmox-vm".into(),
-            vmids: vec![101],
+            r#type: "postgres".into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -163,7 +162,7 @@ async fn runner_refuses_a_source_job_before_hooks() {
     let f = finished(&msgs).unwrap();
     assert_eq!(f.outcome, JobOutcome::Failed as i32);
     assert_eq!(f.error_code, "source_agent_outdated");
-    assert_eq!(f.error_detail["source_type"], "proxmox-vm");
+    assert_eq!(f.error_detail["source_type"], "postgres");
     assert!(!marker.exists(), "a hook ran");
     assert!(
         events(&msgs).iter().all(|e| !e.kind.contains("hook")),

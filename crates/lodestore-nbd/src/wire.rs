@@ -59,6 +59,7 @@ pub const FLAG_FIXED_NEWSTYLE: u16 = 1;
 pub const FLAG_NO_ZEROES: u16 = 2;
 pub const FLAG_HAS_FLAGS: u16 = 1;
 pub const FLAG_READ_ONLY: u16 = 2;
+pub const FLAG_SEND_TRIM: u16 = 32;
 
 pub const CONTEXT_ALLOCATION: &str = "base:allocation";
 pub const BITMAP_CONTEXT_PREFIX: &str = "qemu:dirty-bitmap:";

@@ -6191,6 +6191,79 @@
         ]
       }
     },
+    "/api/v1/restore/snapshots/{id}/vm": {
+      "get": {
+        "tags": [
+          "Restore"
+        ],
+        "summary": "How the disks of a virtual machine snapshot were read",
+        "description": "The mode of each disk, why a disk was read in full, what the verification reads found and, for a disk that may miss writes, the snapshots that do not. The configuration of the virtual machine is not returned, only the storage of each disk.",
+        "operationId": "vm_facts",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The virtual machine snapshot and its disks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmFacts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown snapshot, or gone from storage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`restore_snapshot_not_vm`: the snapshot is not of a virtual machine; `guest_config_unreadable`: the snapshot cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "snapshots:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/restores": {
       "post": {
         "tags": [
@@ -7692,6 +7765,16 @@
             ],
             "description": "The last check found that the agents' credentials cannot write to the storage."
           },
+          "disks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The disks of a virtual machine whose increments a verification read found wrong."
+          },
           "error": {
             "type": [
               "string",
@@ -7928,7 +8011,8 @@
           "guarantee_downgraded",
           "host_key_changed",
           "guest_unprotected",
-          "pve_plugin_missing"
+          "pve_plugin_missing",
+          "incremental_mismatch"
         ]
       },
       "Alerts": {
@@ -11341,7 +11425,8 @@
           "vmid",
           "kind",
           "tags",
-          "hosts"
+          "hosts",
+          "policies"
         ],
         "properties": {
           "hosts": {
@@ -11360,6 +11445,13 @@
               "null"
             ],
             "description": "Name, pool and tags come from the first host by name that reports the guest."
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the policies of the repository that select the guest on a host reporting it, by name. The policy being edited is among them once saved."
           },
           "pool": {
             "type": [
@@ -13748,6 +13840,15 @@
               "type": "string"
             }
           },
+          "verify_every": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Backups of a virtual machine between two verification reads, 1 to 100; `DEFAULT_VERIFY_EVERY` when left out.",
+            "minimum": 0
+          },
           "vmids": {
             "type": "array",
             "items": {
@@ -15370,7 +15471,8 @@
           "stats",
           "received_at",
           "source_type",
-          "policy_deleted"
+          "policy_deleted",
+          "unreliable"
         ],
         "properties": {
           "errors_total": {
@@ -15458,6 +15560,10 @@
             "type": "integer",
             "format": "int64"
           },
+          "unreliable": {
+            "type": "boolean",
+            "description": "A verification read found that a disk of this virtual machine snapshot may miss writes; `GET /api/v1/restore/snapshots/{id}/vm` names the safe snapshots."
+          },
           "unverified_reason": {
             "type": [
               "string",
@@ -15471,6 +15577,17 @@
               "null"
             ],
             "description": "Who signed this snapshot's provenance: `server` (the server checked a backup job of the host named by its certificate) or `owner` (a `lode backup` run with the repository password). Null when nothing signed it; such a snapshot is never the latest, is not counted by retention and cannot be restored in place."
+          },
+          "vm": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SnapshotVmBrief",
+                "description": "How the catalog recorded a `proxmox-vm` snapshot was read; null for other snapshots and for virtual machine snapshots the catalog has no rows for."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "warnings_total": {
             "type": "integer",
@@ -15516,6 +15633,24 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "SnapshotRef": {
+        "type": "object",
+        "description": "A snapshot of the catalog, by id and time.",
+        "required": [
+          "id",
+          "time"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the snapshot was taken, in milliseconds."
           }
         }
       },
@@ -15565,6 +15700,52 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "SnapshotVmBrief": {
+        "type": "object",
+        "description": "The reading of a virtual machine snapshot in one line, for the timeline.",
+        "required": [
+          "role",
+          "checked",
+          "total",
+          "all_incremental"
+        ],
+        "properties": {
+          "all_incremental": {
+            "type": "boolean",
+            "description": "Every disk was read for its changes only."
+          },
+          "checked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Chunks the verification compared; with `total`, the coverage of the result.",
+            "minimum": 0
+          },
+          "full_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the first disk read in full was read in full, as in `/config/disks`."
+          },
+          "role": {
+            "type": "string",
+            "description": "`backup` or `verification`."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Chunks of the compared disks.",
+            "minimum": 0
+          },
+          "verification_result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a verification read: `matched`, `mismatch`, `partial` or `inconclusive`; null until an ordinary snapshot after it carries the result."
           }
         }
       },
@@ -16391,6 +16572,254 @@
         "properties": {
           "token": {
             "type": "string"
+          }
+        }
+      },
+      "VmDiskFacts": {
+        "type": "object",
+        "required": [
+          "name",
+          "size_bytes",
+          "mode",
+          "bytes_read",
+          "bytes_new",
+          "unreliable"
+        ],
+        "properties": {
+          "bytes_new": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "bytes_read": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "full_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the disk was read in full, as the agent recorded it."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`incremental` or `full`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The device name, like `scsi0`."
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The snapshot an incremental disk was read against: the ordinary snapshot before this one\nthat the catalog still has. Null for a full read."
+          },
+          "parent_time": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "storage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The storage the configuration puts the disk on; null when it does not list the disk."
+          },
+          "unreliable": {
+            "type": "boolean",
+            "description": "A verification read marked this disk of this snapshot as possibly missing writes."
+          },
+          "verification": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VmVerification",
+                "description": "What this snapshot found when it compared the disk with a verification read."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "VmFacts": {
+        "type": "object",
+        "required": [
+          "hostname",
+          "mode",
+          "fs_freeze",
+          "recorded",
+          "read_bytes",
+          "size_bytes",
+          "disks"
+        ],
+        "properties": {
+          "disks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VmDiskFacts"
+            }
+          },
+          "fs_freeze": {
+            "type": "string",
+            "description": "`frozen`, `failed`, `disabled` (freeze switched off in the VM options), `no_agent` or `stopped` (a stop-mode backup, nothing to freeze)."
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "description": "`snapshot` or `stop`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "read_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "recorded": {
+            "type": "boolean",
+            "description": "The catalog has the disks of the snapshot. False for a snapshot older than the rows."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`backup` or `verification`; null when the catalog has no rows for the snapshot."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unreliable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VmUnreliable",
+                "description": "The first disk marked as possibly missing writes."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "verification": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VmVerification",
+                "description": "For a verification read: the result its comparison with the next ordinary snapshot gave."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vmid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "VmUnreliable": {
+        "type": "object",
+        "description": "A disk that may miss writes, and the snapshots that do not.",
+        "required": [
+          "disk",
+          "found_at",
+          "marked",
+          "safe"
+        ],
+        "properties": {
+          "disk": {
+            "type": "string"
+          },
+          "found_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the server marked the disk, in milliseconds."
+          },
+          "from_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The full read the marked chain of the disk starts after; null when retention forgot it."
+          },
+          "from_time": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "marked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many snapshots of the disk the same verification read marked.",
+            "minimum": 0
+          },
+          "safe": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SnapshotRef"
+            },
+            "description": "The verification read and the full read the chain starts after, whichever the catalog\nstill has, oldest first. Empty when retention forgot both."
+          }
+        }
+      },
+      "VmVerification": {
+        "type": "object",
+        "description": "The result of a verification read and how much of the disk it compared.",
+        "required": [
+          "result",
+          "checked",
+          "total"
+        ],
+        "properties": {
+          "against_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The snapshot on the other side of the comparison: the ordinary snapshot that carried the\nresult for a verification read, the verification read for an ordinary snapshot."
+          },
+          "checked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Chunks the comparison covered.",
+            "minimum": 0
+          },
+          "result": {
+            "type": "string",
+            "description": "`matched`, `mismatch`, `partial` or `inconclusive`."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Chunks of the compared disks; `result` says nothing about the ones beyond `checked`.",
+            "minimum": 0
           }
         }
       },

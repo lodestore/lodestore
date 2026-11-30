@@ -17,6 +17,7 @@ import {
 	useSnapshotTimeline,
 } from "@/components/restore/snapshot-timeline";
 import { useSelection } from "@/components/restore/use-selection";
+import { VmDisksTable } from "@/components/restore/vm-disks-table";
 import { isPendingVerification } from "@/components/snapshots/suspicious-badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -221,6 +222,7 @@ function ByHostTab() {
 		const current =
 			timeline.data?.items.find((item) => item.id === snapshotId) ??
 			detail.data;
+		const isVm = current?.source_type === "proxmox-vm";
 		const detailStack = (
 			<div className="flex min-w-0 flex-col gap-6">
 				{currentHost?.agent === false && !empty && (
@@ -232,7 +234,14 @@ function ByHostTab() {
 					</Alert>
 				)}
 				{detailPane}
-				{showBrowser && (
+				{showBrowser && isVm && (
+					<VmDisksTable
+						key={snapshotId}
+						snapshotId={snapshotId}
+						host={hostKey}
+					/>
+				)}
+				{showBrowser && !isVm && (
 					<FileBrowser
 						key={snapshotId}
 						snapshot={snapshotId}

@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 lodestore-proto = { path = "../lodestore-proto" }
 lodestore-format = { path = "../lodestore-format" }
+lodestore-nbd = { path = "../lodestore-nbd" }
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "net", "signal", "time", "fs", "sync", "process", "io-util"] }
 bytes = "1"
 tokio-util = "0.7"

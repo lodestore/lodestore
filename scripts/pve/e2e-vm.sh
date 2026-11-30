@@ -1,0 +1,959 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# shellcheck disable=SC2154,SC2034
+# Virtual machine scenarios of scripts/pve/e2e.sh, sourced by it (--suite vm,
+# vm-lifecycle, vm-storage, ceph). Every scenario backs up a machine of its own
+# and, after each snapshot, compares the sha256 of the disk image that
+# `lode restore` builds from the bucket with the sha256 of the volume at the same
+# moment: an increment must equal a full read. The machines are empty (SeaBIOS
+# finds nothing to boot and writes nothing), so the volumes change only when the
+# test writes through the monitor of QEMU. A scenario that fails does not stop the
+# others; the run fails at the end. The table of what each step found goes to
+# $logs/vm-matrix.md.
+
+vm_matrix=$logs/vm-matrix.md
+host1_id=
+host2_id=
+cur_host=
+scenario=
+last_job=
+last_snap=
+last_secs=0
+seen=()
+scenarios_failed=()
+
+# ---- the node side -------------------------------------------------------
+
+# Runs one HMP command through the QMP socket of a machine and prints what it said
+# (`qm monitor` on a pipe exits before the answer arrives).
+node_qio() {
+  perl -MPVE::QemuServer::Monitor=mon_cmd -e \
+    'print mon_cmd($ARGV[0], "human-monitor-command", "command-line" => $ARGV[1]), "\n"' "$1" "$2"
+}
+
+# Writes LEN bytes of a pattern at an offset of MiB through the device of the
+# guest, then flushes, so that the volume holds the data and qcow2 its tables.
+# qemu-io prints its result to the stdout of QEMU, not to the monitor: an empty
+# answer is success and any text is an error of the monitor.
+node_vm_write() {
+  local vmid=$1 dev=$2 off=$3 pat=$4 len=${5:-4M} out
+  out=$(node_qio "$vmid" "qemu-io -d $dev \"write -P $pat ${off}M $len\"") || return 1
+  if [ -n "${out//[[:space:]]/}" ]; then
+    printf '%s\n' "$out" >&2
+    echo "the write to $dev of VM $vmid was refused" >&2
+    return 1
+  fi
+  node_qio "$vmid" "qemu-io -d $dev \"flush\"" >/dev/null
+}
+
+node_vm_write_loop() {
+  local vmid=$1 dev=$2 stop=$3 i=0
+  while [ ! -e "$stop" ] && [ "$i" -lt 300 ]; do
+    node_vm_write "$vmid" "$dev" $((i % 100 * 4 + 8)) "0x$(printf '%02x' $((i % 250 + 1)))" || break
+    i=$((i + 1))
+  done
+  echo "$i writes before the loop ended" >&2
+}
+
+node_vm_new() {
+  set -euo pipefail
+  local vmid=$1 disk=$2 _
+  shift 2
+  qm create "$vmid" --name "e2e$vmid" --memory 256 --cores 1 --scsi0 "$disk" --boot order=scsi0 --agent 0 "$@" </dev/null
+  qm start "$vmid" </dev/null
+  for _ in $(seq 30); do
+    [ "$(qm status "$vmid")" = "status: running" ] && break
+    sleep 1
+  done
+  [ "$(qm status "$vmid")" = "status: running" ]
+  sleep 3
+}
+
+node_vm_start() {
+  set -euo pipefail
+  local vmid=$1 conf _
+  if [ "$(qm status "$vmid")" != "status: running" ]; then
+    qm start "$vmid" </dev/null
+  fi
+  for _ in $(seq 60); do
+    [ "$(qm status "$vmid")" = "status: running" ] && break
+    sleep 1
+  done
+  [ "$(qm status "$vmid")" = "status: running" ]
+  for _ in $(seq 60); do
+    conf=$(qm config "$vmid")
+    if ! grep -q '^lock:' <<<"$conf" && flock -n "/var/lock/qemu-server/lock-$vmid.conf" true; then
+      break
+    fi
+    sleep 1
+  done
+  sleep 3
+}
+
+# The volume id of a disk of a machine.
+node_volid() {
+  qm config "$1" | sed -n "/^$2: /{s/^$2: \\([^,]*\\).*/\\1/p;q}"
+}
+
+# sha256 of the volume of a disk as the guest sees it.
+node_vm_sum() {
+  set -euo pipefail
+  local vmid=$1 dev=$2 volid path fmt tmp pool image
+  volid=$(node_volid "$vmid" "$dev")
+  [ -n "$volid" ] || { echo "VM $vmid has no disk $dev" >&2; exit 1; }
+  case $volid in
+    local-lvm:*) lvchange -ay -K "pve/${volid#*:}" >/dev/null 2>&1 || true ;;
+  esac
+  path=$(pvesm path "$volid")
+  case $path in
+    rbd:*)
+      pool=${path#rbd:}
+      pool=${pool%%/*}
+      image=${path#*/}
+      image=${image%%:*}
+      rbd export "$pool/$image" - | sha256sum | cut -d ' ' -f 1
+      return
+      ;;
+    *.qcow2) fmt=qcow2 ;;
+    *) fmt=raw ;;
+  esac
+  tmp=/var/tmp/e2e-sum-$vmid-$dev.raw
+  qemu-img convert -U -f "$fmt" -O raw "$path" "$tmp" >&2
+  sha256sum "$tmp" | cut -d ' ' -f 1
+  rm -f "$tmp"
+}
+
+# Overwrites a chunk of a volume behind the back of QEMU.
+node_dd_bypass() {
+  set -euo pipefail
+  local vmid=$1 dev=$2 chunk=$3 volid path
+  volid=$(node_volid "$vmid" "$dev")
+  path=$(pvesm path "$volid")
+  [ -b "$path" ] || [ -f "$path" ] || { echo "$path is not a volume to write to" >&2; exit 1; }
+  dd if=/dev/urandom of="$path" bs=4M seek="$chunk" count=1 conv=notrunc oflag=direct status=none
+}
+
+# A second machine that lists the disk of the first, without starting.
+node_share_disk() {
+  set -euo pipefail
+  local holder=$1 vmid=$2 dev=$3 volid conf new
+  volid=$(node_volid "$vmid" "$dev")
+  qm create "$holder" --name "holder$holder" --memory 128 </dev/null
+  conf=/etc/pve/qemu-server/$holder.conf
+  new=$(cat "$conf"; printf 'scsi1: %s,size=1G\n' "$volid")
+  printf '%s\n' "$new" >"$conf"
+}
+
+node_unshare_disk() {
+  set -euo pipefail
+  local holder=$1 conf new
+  conf=/etc/pve/qemu-server/$holder.conf
+  new=$(grep -v '^scsi1: ' "$conf")
+  printf '%s\n' "$new" >"$conf"
+}
+
+node_fleecing_volume() {
+  grep -rh 'attaching fleecing image' /var/log/pve/tasks/ 2>/dev/null | grep "vm-$1-fleece" | tail -n 1 | sed 's/.*attaching fleecing image //' || true
+}
+
+node_qmp_dump() {
+  perl -MPVE::QemuServer::Monitor=mon_cmd -MJSON -e \
+    'print JSON->new->canonical->pretty->encode(mon_cmd($ARGV[0], $ARGV[1])), "\n"' "$1" "${2:-query-named-block-nodes}"
+}
+
+# Samples the block nodes of a machine until the stop file appears, one line per
+# node (name, driver, children, bitmaps), printing a sample only when it differs
+# from the last one.
+node_qmp_sample() {
+  local vmid=$1 stop=$2 out last='' sum
+  while [ ! -e "$stop" ]; do
+    out=$(perl -MPVE::QemuServer::Monitor=mon_cmd -e '
+      for my $n (sort { $a->{"node-name"} cmp $b->{"node-name"} } @{ mon_cmd($ARGV[0], "query-named-block-nodes") }) {
+        print join(" ", $n->{"node-name"}, $n->{drv},
+          "children=" . join(",", map { $_->{child} . ":" . $_->{"node-name"} } @{ $n->{children} // [] }),
+          "bitmaps=" . join(",", map { $_->{name} . "(rec=" . ($_->{recording} ? 1 : 0) . ",busy=" . ($_->{busy} ? 1 : 0) . ")" } @{ $n->{"dirty-bitmaps"} // [] })), "\n";
+      }' "$vmid" 2>&1 || true)
+    sum=$(printf '%s' "$out" | md5sum)
+    if [ "$sum" != "$last" ]; then
+      printf '==== %s\n%s\n' "$(date +%T)" "$out"
+      last=$sum
+    fi
+    sleep 1
+  done
+}
+
+# Waits until the vzdump of a machine holds the global lock of vzdump, then takes
+# the lock behind it, so that the next vzdump waits until the stop file appears.
+node_hold_vzdump_lock() {
+  local vmid=$1 stop=$2 _
+  for _ in $(seq 240); do
+    pgrep -f "vzdump $vmid " >/dev/null && break
+    sleep 0.5
+  done
+  for _ in $(seq 240); do
+    flock -n /var/run/vzdump.lock true || break
+    sleep 0.25
+  done
+  # shellcheck disable=SC2016
+  flock /var/run/vzdump.lock bash -c 'while [ ! -e "$1" ]; do sleep 0.5; done' _ "$stop"
+}
+
+# Stops and destroys every machine of the node, with its disks.
+node_vm_cleanup() {
+  local id
+  pkill -f 'flock /var/run/vzdump.lock' || true
+  for id in $(qm list | awk 'NR > 1 {print $1}'); do
+    qm unlock "$id" </dev/null >/dev/null 2>&1 || true
+    qm stop "$id" --skiplock 1 --timeout 10 </dev/null >/dev/null 2>&1 || true
+    qm destroy "$id" --purge 1 --destroy-unreferenced-disks 1 --skiplock 1 </dev/null >/dev/null 2>&1 || true
+  done
+  qm list
+}
+
+node_ceph_setup() {
+  set -euo pipefail
+  export DEBIAN_FRONTEND=noninteractive
+  local dev _
+  dev=/dev/vdd
+  echo '>>> pveceph install' >&2
+  pveceph install --repository no-subscription < <(yes)
+  echo '>>> pveceph init' >&2
+  pveceph init --network 10.10.10.0/24
+  echo '>>> pveceph mon create' >&2
+  pveceph mon create
+  echo '>>> pveceph mgr create' >&2
+  [ -d "/var/lib/ceph/mgr/ceph-$(hostname -s)" ] || pveceph mgr create
+  echo '>>> ceph config set' >&2
+  ceph config set global mon_allow_pool_size_one true
+  ceph config set osd osd_memory_target 1073741824
+  echo '>>> pveceph osd create' >&2
+  pveceph osd create "$dev"
+  echo '>>> pveceph pool create' >&2
+  pveceph pool create rbd-lab --size 1 --min_size 1 --pg_num 16 --add_storages || true
+  ceph osd pool set rbd-lab size 1 --yes-i-really-mean-it
+  ceph osd pool set rbd-lab min_size 1
+  ceph osd pool application enable rbd-lab rbd 2>/dev/null || true
+  pvesm status | grep -q '^rbd-lab ' || pvesm add rbd rbd-lab --pool rbd-lab --content images,rootdir
+  echo '>>> wait for active+clean' >&2
+  for _ in $(seq 60); do
+    ceph pg stat | grep -q 'active+clean' && break
+    sleep 5
+  done
+  ceph pg stat | grep -q 'active+clean' || { ceph -s >&2; exit 1; }
+  pvesm status >&2
+}
+
+# ---- the runner side -----------------------------------------------------
+
+# Runs a node_* function on node N; the helpers every function may call travel with it.
+remote() {
+  local n=$1 fn=$2
+  shift 2
+  { declare -f node_qio node_vm_write node_volid node_qmp_dump "$fn"; printf '%s' "$fn"; printf ' %q' "$@"; echo; } |
+    "$lab" ssh "$n" bash -s
+}
+
+# The node a machine runs on.
+vm_node() {
+  local n
+  for n in $(seq 1 "$lab_nodes"); do
+    if node_at "$n" test -e "/etc/pve/local/qemu-server/$1.conf"; then
+      echo "$n"
+      return 0
+    fi
+  done
+  fail "VM $1 is on no node"
+}
+
+# Runs a fixed command on the node of a machine: vm_cmd VMID command...
+vm_cmd() {
+  local vmid=$1 n
+  shift
+  n=$(vm_node "$vmid")
+  node_at "$n" "$@"
+}
+
+vm_remote() {
+  local vmid=$1 n
+  shift
+  n=$(vm_node "$vmid")
+  remote "$n" "$@"
+}
+
+row() {
+  printf '| %s | %s | %s | %s | %s | %s | %s | %s |\n' "$@" >>"$vm_matrix"
+}
+
+matrix_start() {
+  {
+    printf '# Virtual machine backups on a nested Proxmox VE (%s)\n\n' "$suite"
+    printf '| scenario | step | disk | storage | read | how it was read | sha256 (volume = restored) | seconds |\n'
+    printf '|---|---|---|---|---|---|---|---|\n'
+  } >"$vm_matrix"
+}
+
+host_named_online() {
+  api GET /api/v1/hosts | jq -e --arg h "$1" '[.[] | select(.hostname == $h and .status == "online")] | length > 0'
+}
+
+host_id_of() {
+  api GET /api/v1/hosts | jq -r --arg h "$1" '[.[] | select(.hostname == $h)][0].id // ""'
+}
+
+# On a cluster the storage is added once every node has the plugin, so the nodes
+# install at the same time.
+vm_install_agents() {
+  local n token pids=() status=0
+  matrix_start
+  for n in $(seq 1 "$lab_nodes"); do
+    token=$(api POST /api/v1/join-tokens "$(jq -n --arg r "$repo_id" \
+      '{repository_id: $r, labels: [{key: "agent", value: "pve-e2e"}]}')" | jq -r .token)
+    on_node_at "$n" node_install_agent "$base" "$token" &
+    pids+=("$!")
+  done
+  for n in "${pids[@]}"; do
+    wait "$n" || status=1
+  done
+  [ "$status" = 0 ] || fail "the agent did not install on every node"
+  for n in $(seq 1 "$lab_nodes"); do
+    wait_for "pve$n to be online" host_named_online "pve$n"
+  done
+  host1_id=$(host_id_of pve1)
+  [ -n "$host1_id" ] || fail "no host pve1"
+  if [ "$lab_nodes" = 2 ]; then
+    host2_id=$(host_id_of pve2)
+    [ -n "$host2_id" ] || fail "no host pve2"
+  fi
+  cur_host=$host1_id
+  printf '%s' "$repo_password" >"$work/repository-key"
+}
+
+vm_policy() {
+  local name=$1 vmid=$2 verify=${3:-100} yaml
+  yaml=$(printf 'apiVersion: lodestore.io/v1alpha2\nkind: BackupPolicy\nmetadata:\n  name: %s\nspec:\n  repository: %s\n  selector:\n    matchLabels:\n      agent: pve-e2e\n  source:\n    type: proxmox-vm\n    vmids: [%s]\n    verify_every: %s\n' \
+    "$name" "$repo_name" "$vmid" "$verify")
+  api POST /api/v1/policies "$(jq -n --arg y "$yaml" '{yaml: $y}')" >/dev/null
+}
+
+vm_new() {
+  local vmid=$1 disk=$2
+  shift 2
+  on_node_at 1 node_vm_new "$vmid" "$disk" "$@"
+}
+
+vm_start() {
+  vm_remote "$1" node_vm_start "$1"
+}
+
+vm_write() {
+  vm_remote "$1" node_vm_write "$1" "$2" "$3" "$4" "${5:-4M}"
+}
+
+volume_sum() {
+  local n
+  n=$(vm_node "$1")
+  remote "$n" node_vm_sum "$1" "$2"
+}
+
+snapshot_disk_sum() {
+  local snap=$1 dev=$2 dir files sum
+  dir=$(mktemp -d "$work/restore.XXXXXX")
+  if ! AWS_ACCESS_KEY_ID=$minio_user AWS_SECRET_ACCESS_KEY=$minio_password AWS_REGION=us-east-1 \
+    LODE_REPOSITORY="s3:http://127.0.0.1:9000/$bucket" LODE_PASSWORD_FILE=$work/repository-key \
+    "$bin/lode" restore "$snap" --target "$dir" >"$logs/restore.log" 2>&1; then
+    tail -n 30 "$logs/restore.log" >&2
+    rm -rf "$dir"
+    fail "lode restore of snapshot $snap failed"
+  fi
+  files=$(find "$dir" -path "*/disks/$dev/*" -type f | sort)
+  if [ -z "$files" ]; then
+    find "$dir" | head -n 30 >&2
+    rm -rf "$dir"
+    fail "the restored snapshot $snap has no image of $dev"
+  fi
+  sum=$(printf '%s\n' "$files" | xargs cat | sha256sum | cut -d ' ' -f 1)
+  rm -rf "$dir"
+  printf '%s' "$sum"
+}
+
+# Queues the policy on a host and waits for the job; sets last_job, last_snap, last_secs.
+vm_backup() {
+  local policy=$1 host=${2:-$cur_host} n job
+  n=1
+  [ "$host" != "${host2_id:-}" ] || n=2
+  job=$(api POST "/api/v1/hosts/$host/run" "$(jq -n --arg p "$policy" '{policies: [$p]}')" | jq -r '.jobs[0].id')
+  [ -n "$job" ] && [ "$job" != null ] || fail "the run of policy $policy on host $host queued no job"
+  node_at "$n" systemctl restart lodestore-agent
+  finish_job "$job"
+}
+
+finish_job() {
+  local job=$1 detail started finished
+  last_job=$job
+  seen+=("$job")
+  wait_job "$job" >&2
+  detail=$(api GET "/api/v1/jobs/$job")
+  last_snap=$(jq -r .snapshot_id <<<"$detail")
+  [ -n "$last_snap" ] && [ "$last_snap" != null ] || fail "job $job has no snapshot"
+  started=$(jq -r '.started_at // 0' <<<"$detail")
+  finished=$(jq -r '.finished_at // 0' <<<"$detail")
+  last_secs=$(((finished - started) / 1000))
+}
+
+# Waits until the server has queued a job of the policy that this run does not
+# know, the follow-up of a verification read; sets last_job and prints nothing.
+find_followup() {
+  local policy=$1 id
+  followup=
+  for _ in $(seq 450); do
+    for id in $(api GET "/api/v1/jobs?policy=$policy&kind=backup" | jq -r '.items[].id'); do
+      case " ${seen[*]} " in
+        *" $id "*) ;;
+        *) followup=$id ;;
+      esac
+    done
+    [ -z "$followup" ] || return 0
+    sleep 2
+  done
+  fail "the server queued no follow-up job of policy $policy"
+}
+
+# The facts of a snapshot of a machine once the catalog has its disks.
+vm_facts() {
+  local facts _
+  for _ in $(seq 150); do
+    facts=$(api GET "/api/v1/restore/snapshots/$1/vm" 2>/dev/null) || facts=
+    if [ -n "$facts" ] && [ "$(jq -r .recorded <<<"$facts")" = true ]; then
+      printf '%s' "$facts"
+      return 0
+    fi
+    sleep 2
+  done
+  fail "the catalog has no disks of snapshot $1 after 5 minutes"
+}
+
+# accepts MODE REASON ALT...: ALT is `*`, `mode` or `mode:reason`.
+accepts() {
+  local mode=$1 reason=$2 alt
+  shift 2
+  for alt in "$@"; do
+    case $alt in
+      '*') return 0 ;;
+      *:*) if [ "$alt" = "$mode:$reason" ]; then return 0; fi ;;
+      *) if [ "$alt" = "$mode" ]; then return 0; fi ;;
+    esac
+  done
+  return 1
+}
+
+# Checks how the disk of $last_snap was read and that the restored image equals
+# the volume: check_snapshot LABEL VMID DEV ALT... (see accepts).
+check_snapshot() {
+  local label=$1 vmid=$2 dev=$3 facts disk mode reason read storage want got status=ok
+  shift 3
+  facts=$(vm_facts "$last_snap")
+  disk=$(jq -c --arg d "$dev" '[.disks[] | select(.name == $d)][0] // {}' <<<"$facts")
+  mode=$(jq -r '.mode // ""' <<<"$disk")
+  reason=$(jq -r '.full_reason // "-"' <<<"$disk")
+  read=$(jq -r '.bytes_read // 0' <<<"$disk")
+  storage=$(jq -r '.storage // "-"' <<<"$disk")
+  [ -n "$mode" ] || fail "$scenario/$label: snapshot $last_snap has no disk $dev"
+  want=$(volume_sum "$vmid" "$dev")
+  got=$(snapshot_disk_sum "$last_snap" "$dev")
+  accepts "$mode" "$reason" "$@" || status="read as $mode ($reason), expected $*"
+  if [ "$want" != "$got" ]; then
+    status="sha256 of the restored image differs from the volume"
+  fi
+  if [ -n "${expect_read:-}" ] && [ "$read" != "$expect_read" ]; then
+    status="read $read bytes, expected $expect_read"
+  fi
+  row "$scenario" "$label" "$dev" "$storage" "$((read / 1048576)) MiB" "$mode ($reason)" "${got:0:16}" "$last_secs"
+  [ "$status" = ok ] || fail "$scenario/$label: $status (volume $want, restored $got)"
+}
+
+# Backs up and checks: bc LABEL POLICY VMID DEV ALT...
+bc() {
+  local label=$1 policy=$2 vmid=$3 dev=$4
+  shift 4
+  vm_backup "$policy"
+  check_snapshot "$label" "$vmid" "$dev" "$@"
+}
+
+assert_vm_mode() {
+  local facts
+  facts=$(vm_facts "$1")
+  [ "$(jq -r .mode <<<"$facts")" = "$2" ] || fail "$scenario: snapshot $1 was taken in mode $(jq -r .mode <<<"$facts"), expected $2"
+}
+
+assert_role() {
+  local facts
+  facts=$(vm_facts "$1")
+  [ "$(jq -r .role <<<"$facts")" = "$2" ] || fail "$scenario: snapshot $1 has the role $(jq -r .role <<<"$facts"), expected $2"
+}
+
+alerts_firing() {
+  api GET /api/v1/alerts | jq -r --arg t "$1" '[.alerts[] | select(.type == $t and (.state | ascii_downcase) == "firing")] | length'
+}
+
+qmp_log() {
+  vm_remote "$1" node_qmp_dump "$1" "${3:-query-named-block-nodes}" >"$logs/qmp-$2-$1.json" 2>&1 || true
+}
+
+# E2E_ONLY, a list of scenario names separated by commas, limits a run to them.
+run_scenario() {
+  local name=$1 rc n started=$SECONDS message
+  if [ -n "${E2E_ONLY:-}" ] && [[ ",$E2E_ONLY," != *",$name,"* ]]; then
+    return 0
+  fi
+  scenario=$name
+  seen=()
+  followup=
+  echo "== scenario $name (at ${SECONDS}s)"
+  set +e
+  (
+    set -e
+    trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+    "$name"
+  ) 2>&1 | tee -a "$logs/$name.log"
+  rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$rc" != 0 ]; then
+    message=$(grep 'pve e2e failed' "$logs/$name.log" | tail -n 1 || true)
+    row "$name" "FAILED" "-" "-" "-" "${message#pve e2e failed: }" "-" "$((SECONDS - started))"
+    scenarios_failed+=("$name")
+    "$lab" ssh 1 journalctl -u lodestore-agent --no-pager -n 80 >"$logs/agent-$name.log" 2>&1 || true
+    tail -n 25 "$logs/agent-$name.log" >&2
+    for n in $(seq 1 "$lab_nodes"); do
+      node_at "$n" bash -c "journalctl --no-pager --since '-20min' | grep -Ei 'qemu|kvm|oom|killed|segfault|abort|assert|trap' | tail -n 80; dmesg | tail -n 30" \
+        >"$logs/node$n-$name.log" 2>&1 || true
+    done
+  fi
+  for n in $(seq 1 "$lab_nodes"); do
+    node_at "$n" systemctl start lodestore-agent || true
+    remote "$n" node_vm_cleanup >>"$logs/cleanup.log" 2>&1 || true
+  done
+  echo "== scenario $name done in $((SECONDS - started))s (exit $rc)"
+}
+
+scenarios_finish() {
+  printf '\nsuite %s: %ss in the steps after the lab came up\n' "$suite" "$SECONDS" >>"$vm_matrix"
+  cat "$vm_matrix"
+  [ "${#scenarios_failed[@]}" = 0 ] || fail "scenarios failed: ${scenarios_failed[*]}"
+}
+
+# ---- scenarios: suite vm (two nodes) and suite vm-verify ----------------
+
+# A full read and two increments; each increment reads the one chunk written.
+vm_chain() {
+  local p=vm900
+  vm_new 900 local-lvm:1
+  qmp_log 900 nodes
+  vm_policy "$p" 900
+  vm_write 900 scsi0 4 0xa1
+  bc "full" "$p" 900 scsi0 full
+  vm_write 900 scsi0 0 0xa2
+  expect_read=4194304 bc "increment 1" "$p" 900 scsi0 incremental
+  vm_write 900 scsi0 8 0xa3
+  expect_read=4194304 bc "increment 2" "$p" 900 scsi0 incremental
+}
+
+vm_stop_start() {
+  local p=vm910
+  vm_new 910 local-lvm:1
+  vm_policy "$p" 910
+  vm_write 910 scsi0 4 0xb1
+  bc "full" "$p" 910 scsi0 full
+  vm_write 910 scsi0 0 0xb2
+  bc "increment" "$p" 910 scsi0 incremental
+  vm_cmd 910 qm stop 910
+  bc "stopped" "$p" 910 scsi0 full:vm_stopped
+  assert_vm_mode "$last_snap" stop
+  vm_start 910
+  bc "started again" "$p" 910 scsi0 full:bitmap_recreated
+  vm_write 910 scsi0 8 0xb3
+  bc "increment after the restart" "$p" 910 scsi0 incremental
+}
+
+vm_resize() {
+  local p=vm911
+  vm_new 911 local-lvm:1
+  vm_policy "$p" 911
+  vm_write 911 scsi0 4 0xc1
+  bc "full" "$p" 911 scsi0 full
+  vm_cmd 911 qm disk resize 911 scsi0 +64M
+  bc "after the resize" "$p" 911 scsi0 full:size_changed
+  vm_write 911 scsi0 1000 0xc2
+  bc "increment in the added space" "$p" 911 scsi0 incremental
+}
+
+# A live migration of a machine with a backup chain, then an offline one: the
+# record of the consumer in /etc/pve/priv follows the machine and the agent of the
+# other node continues the chain. Writes during the live migration are not part
+# of it: qemu-io, unlike a guest, still writes after QEMU has handed the disks to
+# the target, and QEMU aborts on that write.
+vm_migrate() {
+  local p=vm912
+  vm_new 912 local-lvm:1
+  vm_policy "$p" 912
+  vm_write 912 scsi0 4 0xd1
+  bc "full on pve1" "$p" 912 scsi0 full
+  vm_write 912 scsi0 0 0xd2
+  qmp_log 912 premigrate
+  node_at 1 qm migrate 912 pve2 --online --with-local-disks --targetstorage local-lvm
+  [ "$(vm_node 912)" = 2 ] || fail "VM 912 is not on node 2 after the migration"
+  remote 2 node_vm_start 912
+  vm_write 912 scsi0 8 0xd3
+  record_on_both 912
+  cur_host=$host2_id
+  bc "increment on pve2 after the live migration" "$p" 912 scsi0 incremental
+  cur_host=$host1_id
+}
+
+vm_migrate_offline() {
+  local p=vm917
+  vm_new 917 local-lvm:1
+  vm_policy "$p" 917
+  vm_write 917 scsi0 4 0xd4
+  bc "full on pve1" "$p" 917 scsi0 full
+  vm_write 917 scsi0 0 0xd5
+  vm_cmd 917 qm stop 917
+  node_at 1 qm migrate 917 pve2 --with-local-disks --targetstorage local-lvm
+  [ "$(vm_node 917)" = 2 ] || fail "VM 917 is not on node 2 after the migration"
+  remote 2 node_vm_start 917
+  record_on_both 917
+  cur_host=$host2_id
+  bc "after the offline migration" "$p" 917 scsi0 full:bitmap_recreated
+  vm_write 917 scsi0 8 0xd6
+  bc "increment on pve2" "$p" 917 scsi0 incremental
+  cur_host=$host1_id
+}
+
+# The record of the consumer is in pmxcfs, so both nodes see it.
+record_on_both() {
+  local n
+  for n in 1 2; do
+    node_at "$n" test -s "/etc/pve/priv/lodestore/vm/$1.json" || fail "the record /etc/pve/priv/lodestore/vm/$1.json is not on pve$n"
+  done
+}
+
+vm_two_policies() {
+  local a=vm913 b=vm913b
+  vm_new 913 local-lvm:1
+  vm_policy "$a" 913
+  vm_policy "$b" 913
+  vm_write 913 scsi0 4 0xe1
+  bc "policy A full" "$a" 913 scsi0 full
+  vm_write 913 scsi0 0 0xe2
+  bc "policy B" "$b" 913 scsi0 full:bitmap_other_consumer
+  vm_write 913 scsi0 8 0xe3
+  bc "policy A after B" "$a" 913 scsi0 full:bitmap_other_consumer
+  vm_write 913 scsi0 12 0xe4
+  bc "policy A again" "$a" 913 scsi0 incremental
+}
+
+# After two increments the next run is a verification read; the server queues an
+# ordinary run right behind it, which must be an increment (the main bitmap is
+# untouched) and carries the result.
+vm_verify_match() {
+  local p=vm914 verify facts f
+  vm_new 914 local-lvm:1
+  vm_policy "$p" 914 2
+  vm_write 914 scsi0 4 0xf1
+  bc "full" "$p" 914 scsi0 full
+  vm_write 914 scsi0 0 0xf2
+  bc "increment 1" "$p" 914 scsi0 incremental
+  vm_write 914 scsi0 8 0xf3
+  bc "increment 2" "$p" 914 scsi0 incremental
+  vm_write 914 scsi0 12 0xf4
+  bc "verification read" "$p" 914 scsi0 full:verification
+  f=$last_snap
+  assert_role "$f" verification
+  find_followup "$p"
+  finish_job "$followup"
+  check_snapshot "ordinary run after the verification" 914 scsi0 incremental
+  for _ in $(seq 150); do
+    facts=$(vm_facts "$f")
+    verify=$(jq -r '.verification.result // ""' <<<"$facts")
+    [ -z "$verify" ] || break
+    sleep 2
+  done
+  [ "$verify" = matched ] || fail "the verification read $f ended as '$verify', expected matched"
+  row "$scenario" "verification result" scsi0 - "$(jq -r '.verification.checked' <<<"$facts") of $(jq -r '.verification.total' <<<"$facts") chunks" "$verify" - -
+}
+
+# A write behind the back of QEMU: the verification read finds it, the chain is
+# marked, nothing is deleted and the next backup reads the disk in full.
+vm_bypass_mismatch() {
+  local p=vm915 s0 s1 s2 f x before after alerts marks id _
+  vm_new 915 local-lvm:1
+  vm_policy "$p" 915 2
+  vm_write 915 scsi0 4 0x11
+  bc "full" "$p" 915 scsi0 full
+  s0=$last_snap
+  vm_write 915 scsi0 0 0x12
+  bc "increment 1" "$p" 915 scsi0 incremental
+  s1=$last_snap
+  vm_write 915 scsi0 8 0x13
+  bc "increment 2" "$p" 915 scsi0 incremental
+  s2=$last_snap
+  vm_remote 915 node_dd_bypass 915 scsi0 3
+  bc "verification read after the dd" "$p" 915 scsi0 full:verification
+  f=$last_snap
+  find_followup "$p"
+  finish_job "$followup"
+  x=$last_snap
+  vm_facts "$x" >/dev/null
+  before=$(api GET "/api/v1/hosts/$host1_id/snapshots?source_type=proxmox-vm" | jq -r .total)
+  for _ in $(seq 150); do
+    alerts=$(alerts_firing incremental_mismatch)
+    [ "$alerts" != 0 ] || sleep 2
+    [ "$alerts" = 0 ] || break
+  done
+  [ "$alerts" != 0 ] || fail "no incremental_mismatch alert is firing"
+  api GET /api/v1/alerts | jq -e '[.alerts[] | select(.type == "incremental_mismatch")][0].severity | ascii_downcase == "critical"' >/dev/null ||
+    fail "the incremental_mismatch alert is not critical"
+  after=$(api GET "/api/v1/hosts/$host1_id/snapshots?source_type=proxmox-vm" | jq -r .total)
+  [ "$before" = "$after" ] || fail "the number of snapshots changed from $before to $after"
+  marks=$(api GET "/api/v1/hosts/$host1_id/snapshots?source_type=proxmox-vm" | jq -c '[.items[] | {id, unreliable}]')
+  for id in "$x" "$s2" "$s1"; do
+    jq -e --arg i "$id" '.[] | select(.id == $i) | .unreliable' <<<"$marks" >/dev/null || fail "snapshot $id is not marked unreliable: $marks"
+  done
+  for id in "$s0" "$f"; do
+    jq -e --arg i "$id" '.[] | select(.id == $i) | .unreliable | not' <<<"$marks" >/dev/null || fail "snapshot $id is marked unreliable: $marks"
+  done
+  row "$scenario" "alert and marks" scsi0 - "$alerts alert, 3 snapshots marked, $before = $after snapshots" "incremental_mismatch" - -
+  bc "backup after the mismatch" "$p" 915 scsi0 full:parent_unreliable
+}
+
+suite_vm() {
+  run_scenario vm_chain
+  run_scenario vm_stop_start
+  run_scenario vm_resize
+  run_scenario vm_migrate
+  run_scenario vm_migrate_offline
+  run_scenario vm_two_policies
+  scenarios_finish
+}
+
+# The verification read has its own job: it needs one node and a few minutes.
+suite_vm_verify() {
+  run_scenario vm_verify_match
+  run_scenario vm_bypass_mismatch
+  scenarios_finish
+}
+
+# ---- scenarios: suite vm-lifecycle --------------------------------------
+
+# A RAM snapshot taken between two backups and rolled back: the next backup of
+# the disk reads it in full.
+vm_rollback_vmstate() {
+  local p=vm920
+  vm_new 920 local-lvm:1
+  vm_policy "$p" 920
+  vm_write 920 scsi0 4 0x21
+  bc "full" "$p" 920 scsi0 full
+  vm_cmd 920 qm snapshot 920 ram1 --vmstate 1
+  vm_write 920 scsi0 8 0x22
+  bc "increment after the RAM snapshot" "$p" 920 scsi0 incremental
+  vm_cmd 920 qm rollback 920 ram1
+  vm_start 920
+  bc "after the rollback" "$p" 920 scsi0 full:vm_state_loaded full:bitmap_recreated
+  vm_write 920 scsi0 12 0x23
+  bc "increment after the full read" "$p" 920 scsi0 incremental
+  vm_cmd 920 qm delsnapshot 920 ram1
+}
+
+vm_hibernate_resume() {
+  local p=vm921
+  vm_new 921 local-lvm:1
+  vm_policy "$p" 921
+  vm_write 921 scsi0 4 0x31
+  bc "full" "$p" 921 scsi0 full
+  vm_write 921 scsi0 8 0x32
+  vm_cmd 921 qm suspend 921 --todisk 1
+  vm_start 921
+  bc "after hibernation" "$p" 921 scsi0 incremental full:vm_state_loaded full:bitmap_recreated
+}
+
+vm_disk_move() {
+  local p=vm922
+  vm_new 922 local-lvm:1
+  vm_policy "$p" 922
+  vm_write 922 scsi0 4 0x41
+  bc "full" "$p" 922 scsi0 full
+  vm_write 922 scsi0 8 0x42
+  vm_cmd 922 qm disk move 922 scsi0 dirstore --format qcow2 --delete 1
+  bc "after qm disk move" "$p" 922 scsi0 incremental full:bitmap_recreated
+  vm_write 922 scsi0 12 0x43
+  bc "increment after the move" "$p" 922 scsi0 incremental
+}
+
+# Writes that arrive while a backup runs are in the next one.
+vm_write_during_backup() {
+  local p=vm923 stop=/var/tmp/e2e-stop-923 wpid
+  vm_new 923 local-lvm:1
+  vm_policy "$p" 923
+  vm_write 923 scsi0 4 0x51
+  bc "full" "$p" 923 scsi0 full
+  node_at 1 rm -f "$stop"
+  remote 1 node_vm_write_loop 923 scsi0 "$stop" >"$logs/writer-923.log" 2>&1 &
+  wpid=$!
+  sleep 3
+  vm_backup "$p"
+  node_at 1 touch "$stop"
+  wait "$wpid" || true
+  row "$scenario" "backup under writes" scsi0 - - incremental - "$last_secs"
+  bc "after the writes stopped" "$p" 923 scsi0 incremental
+}
+
+# A disk that a second machine lists is read in full, and goes back to
+# increments once the second machine lets go of it.
+vm_shared_disk() {
+  local p=vm924
+  vm_new 924 local-lvm:1
+  vm_policy "$p" 924
+  vm_write 924 scsi0 4 0x61
+  bc "full" "$p" 924 scsi0 full
+  vm_remote 924 node_share_disk 925 924 scsi0
+  vm_write 924 scsi0 8 0x62
+  bc "disk listed by VM 925" "$p" 924 scsi0 full:disk_shared
+  vm_remote 924 node_unshare_disk 925
+  vm_write 924 scsi0 12 0x63
+  bc "disk no longer listed" "$p" 924 scsi0 incremental
+  vm_cmd 924 qm destroy 925 --skiplock 1
+}
+
+# A RAM snapshot is rolled back between a verification read and the ordinary run
+# behind it: that run is an increment and its result is inconclusive. The run
+# behind the verification read is held back by the global lock of vzdump, which a
+# waiting flock takes the moment the verification read lets it go.
+vm_verify_rollback() {
+  local p=vm926 hold=/var/tmp/e2e-hold-926 hpid facts
+  vm_new 926 local-lvm:1
+  vm_policy "$p" 926 1
+  vm_write 926 scsi0 4 0x71
+  bc "full" "$p" 926 scsi0 full
+  vm_write 926 scsi0 0 0x72
+  bc "increment" "$p" 926 scsi0 incremental
+  vm_cmd 926 qm snapshot 926 ram2 --vmstate 1
+  vm_write 926 scsi0 8 0x73
+  node_at 1 rm -f "$hold"
+  remote 1 node_hold_vzdump_lock 926 "$hold" >"$logs/hold-926.log" 2>&1 &
+  hpid=$!
+  vm_backup "$p"
+  check_snapshot "verification read" 926 scsi0 full:verification
+  find_followup "$p"
+  vm_cmd 926 qm rollback 926 ram2
+  vm_start 926
+  node_at 1 touch "$hold"
+  wait "$hpid" || true
+  finish_job "$followup"
+  check_snapshot "ordinary run after the rollback" 926 scsi0 incremental
+  facts=$(vm_facts "$last_snap")
+  [ "$(jq -r '[.disks[] | select(.name == "scsi0")][0].verification.result // ""' <<<"$facts")" = inconclusive ] ||
+    fail "the result of the run after the rollback is not inconclusive: $(jq -c '.disks' <<<"$facts")"
+  [ "$(alerts_firing incremental_mismatch)" = 0 ] || fail "an incremental_mismatch alert is firing after a rollback"
+  [ "$(api GET "/api/v1/hosts/$host1_id/snapshots?source_type=proxmox-vm" | jq '[.items[] | select(.unreliable)] | length')" = 0 ] ||
+    fail "a snapshot is marked unreliable after a rollback"
+  vm_cmd 926 qm delsnapshot 926 ram2
+}
+
+# EFI disk and TPM: the names of the block nodes are logged and each disk is recorded.
+vm_efi_tpm() {
+  local p=vm928 stop=/var/tmp/e2e-stop-928 spid facts
+  vm_new 928 local-lvm:1 --bios ovmf --efidisk0 local-lvm:1,efitype=4m --tpmstate0 local-lvm:1,version=v2.0
+  qmp_log 928 nodes
+  vm_policy "$p" 928
+  vm_write 928 scsi0 4 0x81
+  node_at 1 rm -f "$stop"
+  remote 1 node_qmp_sample 928 "$stop" >"$logs/qmp-sampled-928.log" 2>&1 &
+  spid=$!
+  vm_backup "$p"
+  node_at 1 touch "$stop"
+  wait "$spid" || true
+  check_snapshot "full" 928 scsi0 full
+  facts=$(vm_facts "$last_snap")
+  row "$scenario" "disks recorded" "-" "-" "-" "$(jq -r '[.disks[] | "\(.name) \(.mode) \(.full_reason // "-")"] | join(", ")' <<<"$facts")" - -
+  jq -e '[.disks[].name] | (index("efidisk0") != null) and (index("tpmstate0") != null)' <<<"$facts" >/dev/null ||
+    fail "the snapshot does not list efidisk0 and tpmstate0: $(jq -c '[.disks[].name]' <<<"$facts")"
+  [ "$(jq -r '[.disks[] | select(.name == "tpmstate0")][0].full_reason' <<<"$facts")" = tpm_state ] ||
+    fail "tpmstate0 was not read in full for tpm_state"
+  vm_write 928 scsi0 8 0x82
+  bc "increment" "$p" 928 scsi0 incremental
+}
+
+suite_vm_lifecycle() {
+  run_scenario vm_rollback_vmstate
+  run_scenario vm_hibernate_resume
+  run_scenario vm_disk_move
+  run_scenario vm_write_during_backup
+  run_scenario vm_shared_disk
+  run_scenario vm_verify_rollback
+  run_scenario vm_efi_tpm
+  scenarios_finish
+}
+
+# ---- scenarios: suite vm-storage ----------------------------------------
+
+# One machine on one storage: a full read, a write, an increment, and where the
+# fleecing image lived.
+storage_matrix() {
+  local vmid=$1 disk=$2 p fleece
+  p=vm$vmid
+  vm_new "$vmid" "$disk"
+  vm_policy "$p" "$vmid"
+  vm_write "$vmid" scsi0 4 0x91
+  bc "full" "$p" "$vmid" scsi0 full
+  vm_write "$vmid" scsi0 0 0x92
+  expect_read=4194304 bc "increment" "$p" "$vmid" scsi0 incremental
+  fleece=$(vm_remote "$vmid" node_fleecing_volume "$vmid")
+  row "$scenario" "fleecing image" scsi0 "${disk%%:*}" - "${fleece:-not found in the task logs}" - -
+}
+
+storage_dir_qcow2() {
+  storage_matrix 931 dirstore:1,format=qcow2
+}
+
+storage_dir_raw() {
+  storage_matrix 932 dirstore:1,format=raw
+}
+
+storage_lvm_thin() {
+  storage_matrix 933 local-lvm:1
+}
+
+storage_zfs() {
+  storage_matrix 934 zfs-lab:1
+}
+
+suite_vm_storage() {
+  run_scenario storage_dir_qcow2
+  run_scenario storage_dir_raw
+  run_scenario storage_lvm_thin
+  run_scenario storage_zfs
+  scenarios_finish
+}
+
+# ---- suite ceph: one attempt --------------------------------------------
+
+ceph_attempt() {
+  local step p=vm940
+  if ! on_node node_ceph_setup >"$logs/ceph-setup.log" 2>&1; then
+    step=$(grep '^>>> ' "$logs/ceph-setup.log" | tail -n 1)
+    tail -n 40 "$logs/ceph-setup.log" >&2
+    row "$scenario" "Ceph RBD" - - - "failed: ${step#>>> }" - -
+    fail "Ceph did not come up at: ${step#>>> }"
+  fi
+  vm_new 940 rbd-lab:1
+  vm_policy "$p" 940
+  vm_write 940 scsi0 4 0xa1
+  bc "full" "$p" 940 scsi0 full
+  vm_write 940 scsi0 0 0xa2
+  expect_read=4194304 bc "increment" "$p" 940 scsi0 incremental
+  row "$scenario" "Ceph RBD" - rbd-lab - "verified on nested PVE" - -
+}
+
+suite_ceph() {
+  run_scenario ceph_attempt
+  scenarios_finish
+}

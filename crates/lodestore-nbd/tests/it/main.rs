@@ -5,3 +5,5 @@ mod image_model;
 mod image_props;
 mod roundtrip;
 mod source;
+mod vm_model;
+mod vm_props;

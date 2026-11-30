@@ -85,6 +85,7 @@ export const snapshots = {
 	policyDeletedTip:
 		"The policy was deleted. Retention no longer applies to this snapshot. Delete it by hand when you no longer need it.",
 	suspiciousLabel: (reasons: string) => `Suspicious. ${reasons}`,
+	unreliable: "Unreliable",
 	unverified: "Unverified",
 	unverifiedTip,
 	verifying: "Verifying",

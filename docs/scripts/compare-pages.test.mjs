@@ -68,8 +68,9 @@ test('proxmox-backup-server.md: scenarios are split honestly', () => {
 	const row = text.split('\n').find((l) => l.startsWith('| Proxmox VM'));
 	assert.ok(row, 'no "Proxmox VM" row');
 	const lastCell = row.split('|').filter((c) => c.trim()).pop();
-	assert.match(lastCell, /Not yet/);
+	assert.match(lastCell, /from the next release/);
 	assert.ok(lastCell.includes('](/roadmap/)'), 'the Lodestore cell does not link to /roadmap/');
+	assert.ok(lastCell.includes('](/docs/guides/proxmox-vms/)'), 'the Lodestore cell does not link to the VM guide');
 	assert.doesNotMatch(
 		section(text, '## Why teams pick Lodestore'),
 		/cannot delete|can't delete|without (the|a) (running )?server|write-only/i,

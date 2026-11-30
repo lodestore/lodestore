@@ -128,6 +128,18 @@ struct Context<'a> {
     unprotected: &'a HashSet<String>,
 }
 
+/// Names of the policies whose `spec.source` selects an instance.
+fn selecting<'a>(
+    policies: impl IntoIterator<Item = &'a PolicyRow>,
+    selected: impl Fn(&Source) -> bool,
+) -> Vec<String> {
+    policies
+        .into_iter()
+        .filter(|p| normalized(&p.policy.spec.source).is_some_and(&selected))
+        .map(|p| p.policy.metadata.name.clone())
+        .collect()
+}
+
 impl Context<'_> {
     fn protection(&self, source_type: &str, selected: impl Fn(&Source) -> bool) -> Protection {
         if !declares(self.capabilities, source_type) {
@@ -136,12 +148,7 @@ impl Context<'_> {
                 policies: Vec::new(),
             };
         }
-        let policies: Vec<String> = self
-            .policies
-            .iter()
-            .filter(|p| normalized(&p.policy.spec.source).is_some_and(&selected))
-            .map(|p| p.policy.metadata.name.clone())
-            .collect();
+        let policies = selecting(self.policies, selected);
         Protection {
             state: if policies.is_empty() {
                 ProtectionState::Unprotected
@@ -454,6 +461,8 @@ pub struct GuestOption {
     pub pool: Option<String>,
     pub tags: Vec<String>,
     pub hosts: Vec<String>,
+    /// Names of the policies of the repository that select the guest on a host reporting it, by name. The policy being edited is among them once saved.
+    pub policies: Vec<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -531,6 +540,7 @@ pub(crate) async fn source_options(
     let repository_id: String = repository.try_get("id")?;
     let agents = load_agents(&state).await?;
     let sources = load_all(&state).await?;
+    let policies = all_policies(&state).await?;
     let wanted = match source_type {
         "proxmox-vm" => Some(GuestType::Vm),
         "proxmox-ct" => Some(GuestType::Ct),
@@ -561,23 +571,32 @@ pub(crate) async fn source_options(
         }
         let node = found.proxmox.iter().flat_map(|p| &p.guests);
         for guest in node.filter(|g| Some(g.kind) == wanted) {
-            guests
-                .entry(guest.vmid)
-                .or_insert_with(|| GuestOption {
-                    vmid: guest.vmid,
-                    kind: if guest.kind == GuestType::Vm {
-                        "vm"
-                    } else {
-                        "ct"
-                    }
-                    .to_string(),
-                    name: guest.name.clone(),
-                    pool: guest.pool.clone(),
-                    tags: guest.tags.clone(),
-                    hosts: Vec::new(),
-                })
-                .hosts
-                .push(agent.hostname.clone());
+            let selecting = selecting(
+                policies
+                    .iter()
+                    .filter(|p| agent.applies(&p.repository_id, &p.policy.spec.selector)),
+                |source| selects_guest(source, guest),
+            );
+            let option = guests.entry(guest.vmid).or_insert_with(|| GuestOption {
+                vmid: guest.vmid,
+                kind: if guest.kind == GuestType::Vm {
+                    "vm"
+                } else {
+                    "ct"
+                }
+                .to_string(),
+                name: guest.name.clone(),
+                pool: guest.pool.clone(),
+                tags: guest.tags.clone(),
+                hosts: Vec::new(),
+                policies: Vec::new(),
+            });
+            option.hosts.push(agent.hostname.clone());
+            for name in selecting {
+                if !option.policies.contains(&name) {
+                    option.policies.push(name);
+                }
+            }
         }
         for server in found.servers.iter().filter(|s| Some(s.kind) == db_kind) {
             if server.unreachable && !unreachable_hosts.contains(&agent.hostname) {
@@ -600,6 +619,9 @@ pub(crate) async fn source_options(
         for tag in &guest.tags {
             *tags.entry(tag.clone()).or_default() += 1;
         }
+    }
+    for guest in guests.values_mut() {
+        guest.policies.sort();
     }
     Ok(Json(SourceOptions {
         guests: guests.into_values().collect(),

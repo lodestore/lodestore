@@ -30,12 +30,14 @@ pub mod ct_restore;
 pub(crate) mod distrusted;
 pub mod fetch;
 pub(crate) mod own_shards;
+pub mod parent_table;
 pub mod priority;
 pub mod restore;
 pub mod runner;
 mod store;
 pub(crate) mod stream;
 pub mod throttle;
+pub mod vm_backup;
 
 use store::{ACCEPTED, FINISHED, JobRecord, JobStore, RUNNING};
 

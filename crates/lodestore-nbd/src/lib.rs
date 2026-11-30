@@ -7,7 +7,7 @@ pub mod source;
 pub mod uri;
 pub mod wire;
 
-pub use client::{BlockSize, BlockStatus, Client, Descriptor};
+pub use client::{BlockSize, BlockStatus, Client, Descriptor, TrimOutcome};
 pub use limits::Limits;
 pub use server::{Export, MemExport, serve};
 pub use source::NbdSource;

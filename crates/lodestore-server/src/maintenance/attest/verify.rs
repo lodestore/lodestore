@@ -82,6 +82,72 @@ pub async fn verify_then_retain(state: AppState, job_id: String) {
     }
 }
 
+/// Waits for or runs the verification of the snapshot of `job_id` and answers
+/// with its outcome. A verification already running is waited for, not repeated.
+/// `Retry` when the deadline passes first or the check has to be tried again.
+pub async fn verify_now(state: &AppState, job_id: &str, deadline: Duration) -> Verdict {
+    let end = tokio::time::Instant::now() + deadline;
+    let mut ran = false;
+    loop {
+        let current = match verify_state_of(state, job_id).await {
+            Ok(current) => current,
+            Err(error) => return Verdict::Retry(format!("{error:#}")),
+        };
+        match current.as_deref() {
+            Some("verified") => return Verdict::Verified,
+            Some("failed") => return Verdict::Failed(VERIFICATION_FAILED.into()),
+            Some("pending") if !ran => {
+                let Ok(Ok(_permit)) = tokio::time::timeout_at(end, PERMITS.acquire()).await else {
+                    return Verdict::Retry("the verification queue is busy".into());
+                };
+                ran = true;
+                match tokio::time::timeout_at(end, run_one(state, job_id)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Verdict::Retry(format!("{error:#}")),
+                    Err(_) => {
+                        return Verdict::Retry("the verification did not finish in time".into());
+                    }
+                }
+                continue;
+            }
+            Some("pending") => return Verdict::Retry("the verification will be retried".into()),
+            Some("running") => {}
+            _ => return Verdict::Retry("the backup has no verification to wait for".into()),
+        }
+        if tokio::time::Instant::now() >= end {
+            return Verdict::Retry("the verification did not finish in time".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn verify_state_of(state: &AppState, job_id: &str) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query("SELECT verify_state FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_optional(&state.db.pool)
+        .await?
+        .map(|row| row.try_get("verify_state"))
+        .transpose()?
+        .flatten())
+}
+
+/// The disks of a verified virtual machine snapshot go into the catalog. When the repository
+/// cannot be read now, the snapshot waits for the maintenance loop; the verdict stays as it is.
+async fn record_vm_disks(state: &AppState, job_id: &str, target: &Target) -> anyhow::Result<()> {
+    let is_vm = SourceKey::parse(&target.source_ref)
+        .is_ok_and(|key| key.kind() == source::SourceType::ProxmoxVm);
+    if !is_vm {
+        return Ok(());
+    }
+    catalog::vm::ingest_or_defer(
+        state,
+        &target.repository_id,
+        &target.snapshot_id,
+        Some(job_id),
+    )
+    .await
+}
+
 async fn run_one(state: &AppState, job_id: &str) -> anyhow::Result<()> {
     let claimed = sqlx::query(
         "UPDATE jobs SET verify_state = 'running' WHERE id = $1 AND verify_state = 'pending'",
@@ -120,6 +186,7 @@ async fn run_one(state: &AppState, job_id: &str) -> anyhow::Result<()> {
                 "server",
             )
             .await?;
+            record_vm_disks(state, job_id, &target).await?;
             set_verify_state(state, job_id, Some("verified")).await?;
             after_backup(state, job_id).await
         }

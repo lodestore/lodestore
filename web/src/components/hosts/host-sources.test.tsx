@@ -184,12 +184,44 @@ describe("Host sources tab", () => {
 			"href",
 			"/policies/vms",
 		);
-		expect(within(rows[1]).getByText("+1")).toBeInTheDocument();
+		expect(within(rows[1]).getByText("also in weekly")).toBeInTheDocument();
 		expect(within(rows[1]).getByText("14 minutes ago")).toBeInTheDocument();
 
 		expect(within(rows[2]).getByText("CT 200 · dns")).toBeInTheDocument();
 		expect(within(rows[2]).getByText("Not protected")).toBeInTheDocument();
 		expect(screen.getByRole("table").textContent).not.toMatch(/source_ref/);
+	});
+
+	it("names the other policies of a VM and keeps the count for a container", async () => {
+		await openSources(
+			makeHost(),
+			makeSources({
+				items: [
+					vm(104, "web", {
+						protection: {
+							state: "protected",
+							policies: ["weekly", "nightly", "zz"],
+						},
+					}),
+					vm(105, "db", {
+						protection: { state: "protected", policies: ["nightly"] },
+					}),
+					ct(200, "dns", {
+						protection: { state: "protected", policies: ["a", "b"] },
+					}),
+				],
+			}),
+		);
+
+		await screen.findByText("VM 104 · web");
+		const rows = bodyRows();
+		expect(
+			within(rows[0]).getByRole("link", { name: "nightly" }),
+		).toBeVisible();
+		expect(within(rows[0]).getByText("also in weekly, zz")).toBeVisible();
+		expect(within(rows[1]).queryByText(/also in/)).not.toBeInTheDocument();
+		expect(within(rows[2]).getByText("+1")).toBeInTheDocument();
+		expect(within(rows[2]).queryByText(/also in/)).not.toBeInTheDocument();
 	});
 
 	it("marks a guest whose alert is open, and only that one", async () => {

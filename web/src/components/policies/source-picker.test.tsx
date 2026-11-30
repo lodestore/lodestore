@@ -99,6 +99,7 @@ const guest = (
 	pool: null,
 	tags: [],
 	hosts: ["pve-01"],
+	policies: [],
 	...over,
 });
 
@@ -203,6 +204,57 @@ describe("Source picker", () => {
 				spec: { source: { type: "proxmox-vm", vmids: [101, 103] } },
 			},
 		});
+	});
+
+	it("warns about a VM another policy also selects and still saves", async () => {
+		mockValidate();
+		mockOptions({
+			...empty,
+			guests: [
+				guest(104, "web", { policies: ["nightly-vms", "own"], tags: ["prod"] }),
+				guest(105, "db", { policies: ["nightly-vms"], tags: ["prod"] }),
+				guest(106, "mail"),
+			],
+			tags: [{ name: "prod", count: 2 }],
+		});
+		const user = await openForm(/Virtual machines/);
+		await user.type(screen.getByLabelText("Name"), "own");
+
+		await user.click(
+			await screen.findByRole("checkbox", { name: "VM 106 · mail" }),
+		);
+		expect(screen.queryByText(/is also in/)).not.toBeInTheDocument();
+
+		await user.click(screen.getByRole("checkbox", { name: "VM 104 · web" }));
+		const note = await screen.findByRole("note");
+		expect(note).toHaveTextContent("VM 104 · web is also in nightly-vms");
+		expect(note).toHaveTextContent(copy.policies.form.source.alsoInBody);
+		expect(within(note).getByRole("link", { name: "Why" })).toHaveAttribute(
+			"href",
+			"https://lodestore.dev/docs/guides/proxmox-vms/#two-policies-on-one-vm",
+		);
+		expect(screen.getAllByRole("note")).toHaveLength(1);
+		await waitFor(() =>
+			expect(screen.getByRole("button", { name: "Save policy" })).toBeEnabled(),
+		);
+
+		await user.click(screen.getByRole("radio", { name: "By tags" }));
+		await user.click(await screen.findByRole("button", { name: "prod 2" }));
+		await waitFor(() => expect(screen.getAllByRole("note")).toHaveLength(2));
+		expect(screen.getAllByRole("note")[1]).toHaveTextContent(
+			"VM 105 · db is also in nightly-vms",
+		);
+	});
+
+	it("shows no warning when the list of other policies is unavailable", async () => {
+		mockValidate();
+		mockOptions(() => new Response(null, { status: 500 }));
+		await openForm(/Virtual machines/);
+
+		expect(
+			await screen.findByText(copy.policies.form.source.loadFailed),
+		).toBeVisible();
+		expect(screen.queryByRole("note")).not.toBeInTheDocument();
 	});
 
 	it("picks a pool or tags", async () => {

@@ -1,15 +1,20 @@
+import type { LucideIcon } from "lucide-react";
 import {
 	Box,
 	Copy,
+	Monitor,
 	RotateCcw,
 	ShieldAlert,
 	ShieldQuestion,
+	Snowflake,
+	TriangleAlert,
 } from "lucide-react";
-import { memo, useRef, useState } from "react";
+import { type ComponentProps, Fragment, memo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { useContainerPreview } from "@/api/gen/endpoints";
-import type { ContainerFacts, RestoreSnapshot } from "@/api/gen/model";
+import { useContainerPreview, useVmFacts } from "@/api/gen/endpoints";
+import type { ContainerFacts, RestoreSnapshot, VmFacts } from "@/api/gen/model";
 import { ContainerRestoreDialog } from "@/components/restore/container-restore-dialog";
+import { SnapshotDateLink } from "@/components/restore/vm-disks-table";
 import { SnapshotActionsMenu } from "@/components/snapshots/snapshot-actions-menu";
 import {
 	type SnapshotAction,
@@ -22,32 +27,145 @@ import {
 	SuspiciousBadge,
 	suspicionReasons,
 } from "@/components/snapshots/suspicious-badge";
+import { UnreliableBadge } from "@/components/snapshots/unreliable-badge";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
 import { copyText } from "@/lib/clipboard";
-import { formatBytes, formatCount, formatDateTime } from "@/lib/format";
+import {
+	formatBytes,
+	formatCount,
+	formatDateTime,
+	formatMonthDay,
+} from "@/lib/format";
 import { shortId, snapshotFiles, snapshotSource } from "@/lib/snapshot";
+import { cn } from "@/lib/utils";
 
 function Fact({
 	label,
 	value,
-	box,
+	icon: Icon,
+	warn,
 }: {
 	label: string;
 	value: string;
-	box?: boolean;
+	icon?: LucideIcon;
+	warn?: boolean;
 }) {
 	return (
 		<div className="flex flex-col">
 			<dt className="text-sm font-semibold text-muted-foreground">{label}</dt>
 			<dd className="flex items-center gap-1 tabular-nums">
-				{box && <Box aria-hidden className="size-4 text-muted-foreground" />}
+				{Icon && (
+					<Icon
+						aria-hidden
+						className={cn(
+							"size-4",
+							warn ? "text-warning" : "text-muted-foreground",
+						)}
+					/>
+				)}
 				{value}
 			</dd>
 		</div>
+	);
+}
+
+const vmText = copy.restore.vm;
+
+function vmFacts(facts: VmFacts) {
+	const rows: ComponentProps<typeof Fact>[] = [
+		{
+			label: vmText.source,
+			value: vmText.title(facts.vmid, facts.name),
+			icon: Monitor,
+		},
+		{
+			label: vmText.modeLabel,
+			value: vmText.mode[facts.mode] ?? facts.mode,
+		},
+	];
+	if (facts.mode !== "stop") {
+		const frozen = facts.fs_freeze;
+		rows.push({
+			label: vmText.facts.fileSystems,
+			value:
+				frozen === "frozen"
+					? vmText.facts.frozen
+					: frozen === "failed"
+						? vmText.facts.notFrozen
+						: frozen === "disabled"
+							? vmText.facts.freezeDisabled
+							: vmText.facts.noAgent,
+			icon:
+				frozen === "frozen"
+					? Snowflake
+					: frozen === "failed"
+						? TriangleAlert
+						: undefined,
+			warn: frozen === "failed",
+		});
+	}
+	const verification =
+		facts.role === "verification" ? facts.verification : null;
+	if (verification) {
+		const checked = formatCount(verification.checked);
+		const total = formatCount(verification.total);
+		const result = {
+			matched: vmText.facts.matched(checked, total),
+			partial: vmText.facts.partial(checked, total),
+			mismatch: vmText.facts.mismatch,
+		}[verification.result as "matched" | "partial" | "mismatch"];
+		rows.push({
+			label: vmText.facts.verification,
+			value: result ?? vmText.facts.inconclusive,
+			icon: verification.result === "partial" ? TriangleAlert : undefined,
+			warn: verification.result === "partial",
+		});
+	}
+	rows.push({
+		label: vmText.facts.readLabel,
+		value: vmText.facts.read(
+			formatBytes(facts.read_bytes),
+			formatBytes(facts.size_bytes),
+		),
+	});
+	return rows;
+}
+
+function UnreliableAlert({ facts, host }: { facts: VmFacts; host: string }) {
+	const unreliable = facts.unreliable;
+	if (!unreliable) return null;
+	const t = vmText.unreliable;
+	const from =
+		unreliable.from_time != null
+			? formatMonthDay(unreliable.from_time)
+			: undefined;
+	return (
+		<Alert role="status">
+			<TriangleAlert aria-hidden className="text-warning" />
+			<AlertTitle>{t.title(unreliable.disk)}</AlertTitle>
+			<AlertDescription>
+				{unreliable.safe.length === 0 ? (
+					t.bodyNoRange
+				) : (
+					<>
+						{t.found(formatMonthDay(unreliable.found_at))}{" "}
+						{t.marked(unreliable.marked, unreliable.disk, from)} {t.kept}{" "}
+						{t.safeCopy}{" "}
+						{unreliable.safe.map((ref, index) => (
+							<Fragment key={ref.id}>
+								{index > 0 && ` ${t.or} `}
+								<SnapshotDateLink host={host} id={ref.id} time={ref.time} />
+							</Fragment>
+						))}
+						.
+					</>
+				)}
+			</AlertDescription>
+		</Alert>
 	);
 }
 
@@ -59,7 +177,7 @@ function containerFacts(facts: ContainerFacts) {
 		{
 			label: containerText.source,
 			value: containerText.container(facts.vmid, facts.name),
-			box: true,
+			icon: Box,
 		},
 		{ label: containerText.modeLabel, value: mode[facts.mode] ?? facts.mode },
 		{
@@ -88,6 +206,10 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 	const isContainer = snapshot?.source_type === "proxmox-ct";
 	const container = useContainerPreview(snapshot?.id ?? "", undefined, {
 		query: { enabled: isContainer },
+	}).data;
+	const isVm = snapshot?.source_type === "proxmox-vm";
+	const vm = useVmFacts(snapshot?.id ?? "", {
+		query: { enabled: isVm },
 	}).data;
 	if (snapshot === undefined) {
 		return (
@@ -132,6 +254,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 								</Button>
 								<ProvenanceBadge snapshot={snapshot} />
 								{snapshot.suspicious && <SuspiciousBadge snapshot={snapshot} />}
+								{snapshot.unreliable && <UnreliableBadge />}
 								{snapshot.incomplete && (
 									<StatusBadge status="warning">
 										{copy.restore.header.incomplete}
@@ -148,6 +271,8 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 								containerFacts(container).map((fact) => (
 									<Fact key={fact.label} {...fact} />
 								))
+							) : isVm && vm ? (
+								vmFacts(vm).map((fact) => <Fact key={fact.label} {...fact} />)
 							) : (
 								<Fact
 									label={copy.restore.header.source}
@@ -158,7 +283,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 								label={copy.restore.header.size}
 								value={formatBytes(snapshot.stats.bytes_total)}
 							/>
-							{!isContainer && (
+							{!isContainer && !isVm && (
 								<Fact
 									label={copy.restore.header.files}
 									value={formatCount(snapshotFiles(snapshot))}
@@ -192,6 +317,9 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 						{copy.restore.header.unverifiedBody}
 					</AlertDescription>
 				</Alert>
+			)}
+			{isVm && vm && snapshot.unreliable && (
+				<UnreliableAlert facts={vm} host={snapshot.host_key} />
 			)}
 			{snapshot.suspicious && (
 				<Alert role="status">

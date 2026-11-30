@@ -22,6 +22,7 @@ pub fn alertname(kind: AlertType) -> &'static str {
         AlertType::HostKeyChanged => "LodestoreHostKeyChanged",
         AlertType::GuestUnprotected => "LodestoreGuestUnprotected",
         AlertType::PvePluginMissing => "LodestorePvePluginMissing",
+        AlertType::IncrementalMismatch => "LodestoreIncrementalMismatch",
     }
 }
 
@@ -44,6 +45,18 @@ pub fn title(c: &Candidate, now_ms: i64) -> String {
         AlertType::GuestUnprotected => format!(
             "{} on {host} is not backed up by any policy",
             c.facts.source_label.as_deref().unwrap_or("A guest"),
+        ),
+        AlertType::IncrementalMismatch => format!(
+            "Incremental backup of {} missed writes on {}",
+            c.facts
+                .source_label
+                .as_deref()
+                .unwrap_or("a virtual machine"),
+            c.facts
+                .disks
+                .as_ref()
+                .map(|disks| disks.join(", "))
+                .unwrap_or_default(),
         ),
         AlertType::PvePluginMissing => {
             let node = c.facts.pve_node.as_deref().unwrap_or("unknown node");
@@ -152,6 +165,16 @@ pub fn detail(c: &Candidate) -> String {
             };
             format!("{last} Add it to a policy or silence the alert.")
         }
+        AlertType::IncrementalMismatch => match c.facts.findings {
+            Some(n) => {
+                let n = i64::try_from(n).unwrap_or(i64::MAX);
+                format!(
+                    "A verification read found blocks the dirty bitmap reported unchanged. {n} {} marked Unreliable. The next clean verification read closes the alert.",
+                    if n == 1 { "snapshot is" } else { "snapshots are" },
+                )
+            }
+            None => "The agent read a disk in full because its parent was unreliable, and the server has no verification result for it. The next clean verification read closes the alert.".to_string(),
+        },
         AlertType::PvePluginMissing => {
             let node = c.facts.pve_node.as_deref().unwrap_or("the node");
             let scope = if c.facts.pve_cluster.is_some() {

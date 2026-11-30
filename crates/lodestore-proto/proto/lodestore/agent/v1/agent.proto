@@ -14,6 +14,7 @@ service Agent {
   rpc RefreshPackAccess(RefreshPackAccessRequest) returns (RefreshPackAccessResponse);
   rpc ReadPackRange(ReadPackRangeRequest) returns (stream PackBytes);
   rpc FetchAgentUpdate(FetchAgentUpdateRequest) returns (stream UpdateChunk);
+  rpc ParentTable(ParentTableRequest) returns (stream ParentTableBatch);
 }
 
 message Versions {
@@ -298,6 +299,8 @@ message JobSpec {
   SourceSelector source = 14;
   // Set by the server for a job of one guest or database instance; the agent backs up only this instance.
   SourceInstance instance = 15;
+  // A job that reads a virtual machine for the check of the increments before it.
+  bool vm_verify = 16;
 }
 
 message SourceInstance {
@@ -313,6 +316,8 @@ message SourceSelector {
   repeated string tags = 4;
   repeated string databases = 5;
   repeated string exclude_databases = 6;
+  // Backups of a virtual machine between two verification reads; 0 is the default.
+  uint32 verify_every = 7;
 }
 
 enum IoniceClass {
@@ -569,6 +574,54 @@ message GuestRestoreResult {
 
 message RestorePlanRequest {
   string job_id = 1;
+}
+
+enum ParentTablePurpose {
+  PARENT_TABLE_PURPOSE_UNSPECIFIED = 0;
+  PARENT_TABLE_PURPOSE_PARENT = 1;
+  PARENT_TABLE_PURPOSE_VERIFICATION = 2;
+}
+
+message ParentTableRequest {
+  string job_id = 1;
+  string snapshot_id = 2;
+  repeated string disks = 3;
+  ParentTablePurpose purpose = 4;
+}
+
+enum ParentTableVerdict {
+  PARENT_TABLE_VERDICT_UNSPECIFIED = 0;
+  PARENT_TABLE_VERDICT_OK = 1;
+  PARENT_TABLE_VERDICT_UNVERIFIED = 2;
+  PARENT_TABLE_VERDICT_UNRELIABLE = 3;
+  PARENT_TABLE_VERDICT_NOT_NEWEST = 4;
+  PARENT_TABLE_VERDICT_NOT_FOUND = 5;
+  PARENT_TABLE_VERDICT_OTHER_SOURCE = 6;
+}
+
+message ParentDisk {
+  string name = 1;
+  uint64 size = 2;
+  uint64 chunks = 3;
+}
+
+message ParentTableHead {
+  ParentTableVerdict verdict = 1;
+  repeated ParentDisk disks = 2;
+}
+
+// The ids of `first`, `first + 1`, ... of one disk; empty bytes are a hole.
+message ParentTableChunks {
+  string disk = 1;
+  uint64 first = 2;
+  repeated bytes ids = 3;
+}
+
+message ParentTableBatch {
+  oneof body {
+    ParentTableHead head = 1;
+    ParentTableChunks chunks = 2;
+  }
 }
 
 message RestoreTotals {

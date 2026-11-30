@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,8 +22,9 @@ use crate::discovery::{self, Discovery};
 use crate::identity::{AgentConfig, Identity, Paths, load_pair, replace_pair, write_json_file};
 use crate::jobs::JobHub;
 use crate::jobs::ct_backup::{PveCommands, PveJobs};
+use crate::jobs::parent_table::GrpcParentTables;
 use crate::pve::ROOT_UID;
-use crate::pve::socket::PveSessions;
+use crate::pve::socket::{DEFAULT_RUN_ROOT, PveSessions};
 use crate::shared_channel::SharedChannel;
 use crate::update::control::{
     Action, SWITCHING_WAIT, UpdateControl, deliver, send_switching, status,
@@ -37,7 +39,7 @@ const STABLE_STREAM: Duration = Duration::from_secs(60);
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_SKEW_SECS: i64 = 300;
 const JOBS_DRAIN: Duration = Duration::from_secs(30);
-pub const CAPABILITIES: [&str; 11] = [
+pub const CAPABILITIES: [&str; 12] = [
     "restore_v1",
     "limits_v1",
     "gc_v1",
@@ -45,6 +47,7 @@ pub const CAPABILITIES: [&str; 11] = [
     "shard_limit_v1",
     "source:files",
     "source:proxmox-ct",
+    "source:proxmox-vm",
     "host_key_v1",
     "location_v1",
     "sas_refresh_v1",
@@ -160,6 +163,8 @@ pub async fn run_with(
         perl_root: discovery.perl_root.clone(),
         sys_root: discovery.sys_root.clone(),
         socket: socket_path.clone(),
+        run_root: PathBuf::from(DEFAULT_RUN_ROOT),
+        parent_tables: Arc::new(GrpcParentTables::new(hub.channel())),
     });
     tokio::spawn(socket::serve_with(
         Arc::clone(&hub),

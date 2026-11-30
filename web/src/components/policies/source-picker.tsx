@@ -3,6 +3,7 @@ import { Search, TriangleAlert } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { sourceOptions } from "@/api/gen/endpoints";
 import type {
+	GuestOption,
 	Selector,
 	SourceOptions,
 	SourceOptionsRequest,
@@ -10,7 +11,7 @@ import type {
 import { ErrorText } from "@/components/policies/form-field";
 import type { SourceDraft } from "@/components/policies/policy-form";
 import { Truncated } from "@/components/truncated";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldLegend, FieldSet } from "@/components/ui/field";
@@ -89,6 +90,7 @@ export function SourcePicker({
 	repository,
 	selector,
 	hostsSelected,
+	policyName,
 	notice,
 	error,
 }: {
@@ -98,6 +100,7 @@ export function SourcePicker({
 	repository: string;
 	selector: Selector;
 	hostsSelected: boolean;
+	policyName: string;
 	notice?: string;
 	error?: string;
 }) {
@@ -138,6 +141,13 @@ export function SourcePicker({
 							query={query}
 							mixed={mixed}
 							dbType={dbType}
+						/>
+					)}
+					{data && isGuest && type === "proxmox-vm" && !mixed && (
+						<Overlaps
+							guests={data.guests}
+							value={value.guests}
+							policyName={policyName}
 						/>
 					)}
 					{data && <PickerNotes data={data} noun={noun} />}
@@ -659,6 +669,58 @@ function TagChips({
 			{full && (
 				<p className="text-sm text-muted-foreground">{text.guests.tagLimit}</p>
 			)}
+		</>
+	);
+}
+
+function selectedBy(guest: GuestOption, draft: SourceDraft["guests"]) {
+	if (draft.mode === "pick") return draft.vmids.includes(guest.vmid);
+	if (draft.mode === "pool") {
+		return draft.pool !== "" && guest.pool === draft.pool;
+	}
+	return guest.tags.some((tag) => draft.tags.includes(tag));
+}
+
+function Overlaps({
+	guests,
+	value,
+	policyName,
+}: {
+	guests: GuestOption[];
+	value: SourceDraft["guests"];
+	policyName: string;
+}) {
+	const overlaps = guests
+		.filter((g) => g.kind === "vm" && selectedBy(g, value))
+		.map((g) => ({
+			guest: g,
+			others: g.policies.filter((name) => name !== policyName),
+		}))
+		.filter((o) => o.others.length > 0);
+	return (
+		<>
+			{overlaps.map(({ guest, others }) => (
+				<Alert key={guest.vmid} role="note" className="border-warning/60">
+					<TriangleAlert aria-hidden className="text-warning" />
+					<AlertTitle>
+						{text.alsoIn(
+							text.guestRow(guest.kind, guest.vmid, guest.name),
+							others,
+						)}
+					</AlertTitle>
+					<AlertDescription className="text-foreground">
+						{text.alsoInBody}{" "}
+						<a
+							href={text.alsoInUrl}
+							target="_blank"
+							rel="noreferrer"
+							className="rounded-sm text-primary-strong"
+						>
+							{text.alsoInWhy}
+						</a>
+					</AlertDescription>
+				</Alert>
+			))}
 		</>
 	);
 }

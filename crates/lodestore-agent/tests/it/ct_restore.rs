@@ -166,6 +166,8 @@ impl Lab {
             perl_root: perl,
             sys_root: sys.clone(),
             socket: socket_path.clone(),
+            run_root: PathBuf::from("/run/qemu-server"),
+            parent_tables: std::sync::Arc::new(lodestore_agent::jobs::parent_table::NoParentTables),
         });
         let shutdown = CancellationToken::new();
         tokio::spawn(socket::serve_with(

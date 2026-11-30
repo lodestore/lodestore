@@ -1,0 +1,214 @@
+{
+  "bitmap_modes": [
+    "none",
+    "new",
+    "reuse"
+  ],
+  "device_names": {
+    "accepted": [
+      {
+        "name": "scsi0",
+        "pve": "drive-scsi0"
+      },
+      {
+        "name": "scsi30",
+        "pve": "drive-scsi30"
+      },
+      {
+        "name": "virtio15",
+        "pve": "drive-virtio15"
+      },
+      {
+        "name": "sata5",
+        "pve": "drive-sata5"
+      },
+      {
+        "name": "ide3",
+        "pve": "drive-ide3"
+      },
+      {
+        "name": "efidisk0",
+        "pve": "drive-efidisk0"
+      },
+      {
+        "name": "tpmstate0",
+        "pve": "drive-tpmstate0-backup"
+      },
+      {
+        "name": "scsi10",
+        "pve": "drive-scsi10"
+      }
+    ],
+    "rejected": [
+      "drive-scsi0x",
+      "scsi0",
+      "drive-tpmstate0",
+      "drive-unused0",
+      "drive-scsi31",
+      "drive-virtio16",
+      "drive-sata6",
+      "drive-ide4",
+      "drive-scsi00",
+      "drive-scsi01",
+      "drive-scsi",
+      "drive-",
+      "",
+      "drive-efidisk1",
+      "drive-scsi0-backup",
+      "DRIVE-scsi0",
+      "drive-scsi+1",
+      "drive-scsi-1",
+      "drive-scsi256",
+      "drive-scsi0 "
+    ]
+  },
+  "full_reasons": [
+    "no_bitmap",
+    "bitmap_missing",
+    "no_state",
+    "state_unreadable",
+    "no_parent",
+    "parent_not_newest",
+    "parent_unreadable",
+    "name_changed",
+    "gen_mismatch",
+    "size_changed",
+    "source_changed",
+    "bitmap_recreated",
+    "bitmap_other_consumer",
+    "vm_stopped",
+    "verification",
+    "tpm_state",
+    "parent_unverified",
+    "parent_unreliable",
+    "unaligned_dirty",
+    "vm_state_loaded",
+    "record_changed",
+    "disk_shared"
+  ],
+  "image_full_reasons_prefix": [
+    "no_bitmap",
+    "bitmap_missing",
+    "no_state",
+    "state_unreadable",
+    "no_parent",
+    "parent_not_newest",
+    "parent_unreadable",
+    "name_changed",
+    "gen_mismatch",
+    "size_changed",
+    "source_changed"
+  ],
+  "limits": {
+    "max_config_bytes": 65536,
+    "max_disks": 64,
+    "max_disks_file_bytes": 65536,
+    "max_record_bytes": 65536
+  },
+  "marker": {
+    "example": "lodestore-consumer-1111111111111111111111111111111111111111111111111111111111111111",
+    "pending_example": "lodestore-pending-1111111111111111111111111111111111111111111111111111111111111111",
+    "pending_prefix": "lodestore-pending-",
+    "prefix": "lodestore-consumer-",
+    "snapshot": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "paths": {
+    "config": "qemu-server.conf",
+    "config_dir": "config",
+    "disks": "disks",
+    "disks_dir": "disks",
+    "firewall": "qemu-server.fw",
+    "snapshot_paths": [
+      "/disks"
+    ]
+  },
+  "record": {
+    "dir": "priv/lodestore/vm",
+    "disk_fields": [
+      "name",
+      "size",
+      "table"
+    ],
+    "example_key": "proxmox-vm/cluster-a/5f0c1d2e-0000-4000-8000-000000000001",
+    "example_path": "priv/lodestore/vm/104.json",
+    "fields": [
+      "v",
+      "key",
+      "repository",
+      "policy",
+      "storage",
+      "snapshot",
+      "disks",
+      "pending",
+      "restart"
+    ],
+    "pending_fields": [
+      "snapshot",
+      "disks"
+    ],
+    "version": 1
+  },
+  "table_digest": {
+    "cases": [
+      {
+        "case": "an empty disk",
+        "digest": "4e65f90da14b92aa4686c37d5189c05551f8b750bc3330c4af6d7c130dd0273a",
+        "size": 0,
+        "table": []
+      },
+      {
+        "case": "a hole of one chunk",
+        "digest": "e74c0f73438b0b76bafbb3a132fc81bfae45d77201ba77f40a73ba9daee1b735",
+        "size": 4194304,
+        "table": [
+          "zero"
+        ]
+      },
+      {
+        "case": "a data chunk",
+        "digest": "95b6c852d6269c934375b2c20807615abc40f817c4ddb38bbde7589f57e27293",
+        "size": 4194304,
+        "table": [
+          "1111111111111111111111111111111111111111111111111111111111111111"
+        ]
+      },
+      {
+        "case": "data around a hole, the last chunk partly",
+        "digest": "230aac78e7ebde9673577a7cb56e70b820f02a2bd1c7e40e5c98b1e5756b459c",
+        "size": 12582913,
+        "table": [
+          "1111111111111111111111111111111111111111111111111111111111111111",
+          "zero",
+          "1111111111111111111111111111111111111111111111111111111111111111"
+        ]
+      }
+    ],
+    "context": "lodestore 2026-11-27 vm chunk table v1"
+  },
+  "verification_results": [
+    "matched",
+    "partial",
+    "mismatch",
+    "inconclusive"
+  ],
+  "vm_fs_freeze": [
+    "frozen",
+    "failed",
+    "disabled",
+    "no_agent",
+    "stopped"
+  ],
+  "vm_meta_keys": {
+    "chunk_size": "chunk_size",
+    "fs_freeze": "vm_fs_freeze",
+    "layout": "vm_layout",
+    "layout_version": "1",
+    "mode": "vm_mode",
+    "uuid": "vm_uuid",
+    "vmgenid": "vmgenid"
+  },
+  "vm_modes": [
+    "snapshot",
+    "stop"
+  ]
+}

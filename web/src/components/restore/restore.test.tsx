@@ -6,10 +6,20 @@ import type {
 	RestoreHost,
 	RestoreSnapshot,
 	RestoreSnapshotPage,
+	VmFacts,
 } from "@/api/gen/model";
 import { formatDay } from "@/lib/format";
 import { apiError, renderApp, useSignedIn } from "@/test/app";
 import { server } from "@/test/server";
+import {
+	mockVm,
+	unreliable,
+	VM_HOST,
+	vmDisk,
+	vmFacts,
+	vmId,
+	vmSnapshot,
+} from "@/test/vm";
 
 const DAY = 86_400_000;
 const iso = (text: string) => `\u2068${text}\u2069`;
@@ -38,6 +48,7 @@ function snapshot(
 		paths: ["/etc"],
 		policy_name: "etc-and-home",
 		policy_deleted: false,
+		unreliable: false,
 		received_at: time,
 		verified_by: "server",
 		source_type: "files",
@@ -595,5 +606,134 @@ describe("Restore states", () => {
 		);
 		await waitFor(() => expect(stops()).toHaveLength(0));
 		expect(screen.getByText(/^Snapshot .+ · aaaaaaa3$/)).toBeVisible();
+	});
+
+	describe("virtual machine snapshots", () => {
+		const brief = (over: Partial<NonNullable<RestoreSnapshot["vm"]>> = {}) => ({
+			role: "backup",
+			all_incremental: true,
+			checked: 0,
+			total: 0,
+			...over,
+		});
+		const checked = vmSnapshot(vmId("f"), 27, {
+			vm: brief({
+				role: "verification",
+				verification_result: "matched",
+				checked: 1024,
+				total: 1280,
+			}),
+		});
+		const marked = vmSnapshot(vmId("b"), 26, {
+			unreliable: true,
+			vm: brief(),
+		});
+		const base = vmSnapshot(vmId("e"), 23, {
+			vm: brief({ all_incremental: false, full_reason: "bitmap_recreated" }),
+		});
+
+		async function openMarked(facts: VmFacts, items = [checked, marked, base]) {
+			mockVm(items, { [marked.id]: facts, [checked.id]: vmFacts() });
+			useSignedIn();
+			renderApp(`/restore?host=${VM_HOST}&snapshot=${marked.id}`);
+			await screen.findByRole("heading", { name: /Snapshots/ });
+		}
+
+		const stop = (snapshot: RestoreSnapshot) =>
+			screen.findByRole("button", {
+				name: new RegExp(`Snapshot ${snapshot.id.slice(0, 8)}`),
+			});
+
+		it("marks unreliable snapshots and says how each was read, with the coverage of a verification read", async () => {
+			await openMarked(vmFacts());
+			expect(
+				within(await stop(checked)).getByText(
+					"Verification read · matched on 1,024 of 1,280 chunks",
+				),
+			).toBeVisible();
+			const unreliableStop = await stop(marked);
+			expect(within(unreliableStop).getByText("Unreliable")).toBeVisible();
+			expect(within(unreliableStop).getByText("Changes only")).toBeVisible();
+			const baseStop = await stop(base);
+			expect(
+				within(baseStop).getByText(
+					"Read in full · VM was restarted since the last backup",
+				),
+			).toBeVisible();
+			expect(within(baseStop).queryByText("Unreliable")).toBeNull();
+		});
+
+		it("shows a partial verification read with its coverage", async () => {
+			const partial = vmSnapshot(vmId("c"), 27, {
+				vm: brief({
+					role: "verification",
+					verification_result: "partial",
+					checked: 120,
+					total: 1280,
+				}),
+			});
+			await openMarked(vmFacts(), [partial, marked, base]);
+			expect(
+				within(await stop(partial)).getByText(
+					"Verification read · partial, 120 of 1,280 chunks checked",
+				),
+			).toBeVisible();
+		});
+
+		it("names the disk and the safe snapshots in the header of an unreliable snapshot, and deletes nothing", async () => {
+			await openMarked(
+				vmFacts({
+					disks: [vmDisk("scsi0", { unreliable: true })],
+					unreliable: unreliable(),
+				}),
+			);
+			const alert = await screen.findByText(
+				"scsi0 may be missing writes in this snapshot",
+			);
+			const box = alert.closest("[role=status]") as HTMLElement;
+			expect(box).toHaveTextContent(
+				"The verification read on Nov 27 found blocks that changed although the dirty bitmap reported them unchanged. The 3 snapshots of scsi0 since the full read on Nov 23 are marked. They are kept and retention is unchanged. For a safe copy, restore Nov 23 or Nov 27.",
+			);
+			expect(within(box).getByRole("link", { name: "Nov 23" })).toHaveAttribute(
+				"href",
+				expect.stringContaining(`snapshot=${vmId("e")}`),
+			);
+			expect(within(box).getByRole("link", { name: "Nov 27" })).toHaveAttribute(
+				"href",
+				expect.stringContaining(`snapshot=${vmId("f")}`),
+			);
+			expect(within(box).queryByRole("button")).toBeNull();
+			const table = await screen.findByRole("table", { name: "Disks" });
+			expect(within(table).getByText("Unreliable")).toBeVisible();
+		});
+
+		it("says to restore a snapshot that was read in full when the catalog has no safe one left", async () => {
+			await openMarked(
+				vmFacts({
+					unreliable: unreliable({ safe: [], from_id: null, from_time: null }),
+				}),
+			);
+			const box = (
+				await screen.findByText("scsi0 may be missing writes in this snapshot")
+			).closest("[role=status]") as HTMLElement;
+			expect(box).toHaveTextContent(
+				"Restore a snapshot that was read in full.",
+			);
+			expect(within(box).queryByRole("link")).toBeNull();
+		});
+
+		it("shows the coverage of a verification read in the header", async () => {
+			mockVm([checked], {
+				[checked.id]: vmFacts({
+					role: "verification",
+					verification: { result: "partial", checked: 120, total: 1280 },
+				}),
+			});
+			useSignedIn();
+			renderApp(`/restore?host=${VM_HOST}&snapshot=${checked.id}`);
+			expect(
+				await screen.findByText("Partial, 120 of 1,280 chunks checked"),
+			).toBeVisible();
+		});
 	});
 });
