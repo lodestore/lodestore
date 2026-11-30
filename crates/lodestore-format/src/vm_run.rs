@@ -627,3 +627,27 @@ impl VmRun {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::RESTART_CODES;
+
+    #[test]
+    fn every_restart_a_run_writes_parses() {
+        let failures = [
+            DiskFailure::PartialChunk,
+            DiskFailure::ParentChunkMissing,
+            DiskFailure::Read,
+        ];
+        let others = [
+            FullReason::StateUnreadable,
+            FullReason::SizeChanged,
+            FullReason::ParentUnreliable,
+            FullReason::BitmapRecreated,
+        ];
+        for code in failures.map(DiskFailure::restart).into_iter().chain(others) {
+            assert!(RESTART_CODES.contains(&code), "{code:?}");
+        }
+    }
+}

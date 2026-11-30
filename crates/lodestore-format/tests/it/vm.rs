@@ -1207,7 +1207,7 @@ fn record_strategy() -> impl Strategy<Value = ConsumerRecord> {
         ("\\PC{1,40}", "[a-z][a-z0-9._-]{0,63}", any::<[u8; 32]>()),
         disk_strategy(),
         prop::option::of((any::<[u8; 32]>(), disk_strategy())),
-        prop::option::of(0..FullReason::ALL.len()),
+        prop::option::of(0..vm::RESTART_CODES.len()),
     )
         .prop_map(
             |(
@@ -1235,7 +1235,7 @@ fn record_strategy() -> impl Strategy<Value = ConsumerRecord> {
                     disks,
                     pending: pending
                         .map(|(snapshot, disks)| PendingVerification { snapshot, disks }),
-                    restart: restart.map(|i| FullReason::ALL[i]),
+                    restart: restart.map(|i| vm::RESTART_CODES[i]),
                 }
             },
         )
@@ -1334,6 +1334,10 @@ fn vm_record_rejects() {
             text.replacen(&"cd".repeat(32), &"cd".repeat(33), 1),
         ),
         ("unknown restart", text.replace("parent_unreliable", "nope")),
+        (
+            "restart no run writes",
+            text.replace("parent_unreliable", "no_parent"),
+        ),
         (
             "restart in upper case",
             text.replace("parent_unreliable", "Parent_unreliable"),

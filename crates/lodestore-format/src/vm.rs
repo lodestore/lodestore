@@ -142,6 +142,17 @@ pub const RECORD_VERSION: u32 = 1;
 /// The largest consumer record an agent reads.
 pub const MAX_RECORD_BYTES: usize = 64 << 10;
 
+/// The codes a run writes into `restart` of the record; the record of any
+/// other code does not parse.
+pub const RESTART_CODES: [FullReason; 6] = [
+    FullReason::ParentUnreliable,
+    FullReason::StateUnreadable,
+    FullReason::SizeChanged,
+    FullReason::UnalignedDirty,
+    FullReason::ParentUnverified,
+    FullReason::BitmapRecreated,
+];
+
 /// The file of the consumer record of a VM, relative to the root of pmxcfs.
 pub fn record_path(vmid: u32) -> String {
     format!("{RECORD_DIR}/{vmid}.json")
@@ -993,7 +1004,8 @@ impl ConsumerRecord {
                 value
                     .as_str()
                     .and_then(FullReason::parse)
-                    .ok_or_else(|| bad_record("restart is not a known code"))?,
+                    .filter(|code| RESTART_CODES.contains(code))
+                    .ok_or_else(|| bad_record("restart is not a code a run writes"))?,
             ),
         };
         let record = ConsumerRecord {
