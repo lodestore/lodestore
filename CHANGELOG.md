@@ -90,6 +90,7 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - A repeat write that the storage refuses (`409` `ObjectLockedByBucketPolicy` on a Cloudflare R2 bucket lock, `403` on Google Cloud Storage or Azure) counts as already written only when the stored object has the same bytes; the same length and other bytes is an error.
 - The level of an Azure Blob Storage repository with a SAS of its own, or with a SAS from the server, drops to `host_can_overwrite_or_delete` with `shared_credentials` when the agents of another repository of the same account hold the account key, an account SAS or a SAS wider than read, create and list, or another repository uses the same container. The account is told by its name; a name that cannot be read counts as the same account. The drop happens when such a repository is registered or widened, at creation, and in the daily check, so it can show on the first recheck after the update.
 - After updating the agent to the version that backs up VMs, run `lodestore-agent pve install` again on every Proxmox VE node: the plugin protocol changed and the storage `lodestore-verify` is new. Jobs of a `proxmox-vm` policy now wait for a fresh list of the guests of the node, as jobs of `proxmox-ct` do.
+- A verification read of a VM that failed is not repeated at once: the next run is an ordinary backup, so a node without the storage `lodestore-verify` still backs up while the error stays visible.
 
 ### Fixed
 
