@@ -182,13 +182,17 @@ node_qmp_sample() {
   done
 }
 
-# Waits for the vzdump of a machine to start, then takes the global lock of vzdump
-# behind it, so that the next vzdump waits until the stop file appears.
+# Waits until the vzdump of a machine holds the global lock of vzdump, then takes
+# the lock behind it, so that the next vzdump waits until the stop file appears.
 node_hold_vzdump_lock() {
   local vmid=$1 stop=$2 _
   for _ in $(seq 240); do
     pgrep -f "vzdump $vmid " >/dev/null && break
     sleep 0.5
+  done
+  for _ in $(seq 240); do
+    flock -n /var/run/vzdump.lock true || break
+    sleep 0.25
   done
   # shellcheck disable=SC2016
   flock /var/run/vzdump.lock bash -c 'while [ ! -e "$1" ]; do sleep 0.5; done' _ "$stop"
@@ -296,13 +300,22 @@ host_id_of() {
   api GET /api/v1/hosts | jq -r --arg h "$1" '[.[] | select(.hostname == $h)][0].id // ""'
 }
 
+# On a cluster the storage is added once every node has the plugin, so the nodes
+# install at the same time.
 vm_install_agents() {
-  local n token
+  local n token pids=() status=0
   matrix_start
   for n in $(seq 1 "$lab_nodes"); do
     token=$(api POST /api/v1/join-tokens "$(jq -n --arg r "$repo_id" \
       '{repository_id: $r, labels: [{key: "agent", value: "pve-e2e"}]}')" | jq -r .token)
-    on_node_at "$n" node_install_agent "$base" "$token"
+    on_node_at "$n" node_install_agent "$base" "$token" &
+    pids+=("$!")
+  done
+  for n in "${pids[@]}"; do
+    wait "$n" || status=1
+  done
+  [ "$status" = 0 ] || fail "the agent did not install on every node"
+  for n in $(seq 1 "$lab_nodes"); do
     wait_for "pve$n to be online" host_named_online "pve$n"
   done
   host1_id=$(host_id_of pve1)
