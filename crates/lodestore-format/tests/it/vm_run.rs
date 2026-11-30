@@ -432,7 +432,12 @@ fn vm_run_disk_failed_sets_restart_on_the_incremental_path() {
         assert_eq!(actions[1], VmAction::ReplyError);
         assert_eq!(run.exit(false), JobVerdict::Failed("vm_not_committed"));
     }
-    let (mut run, _) = ready(false, Some(record()), SEEN, Some(VmBitmapMode::New));
+    let (mut run, _) = ready(
+        false,
+        Some(record()),
+        BitmapState::Unreadable,
+        Some(VmBitmapMode::New),
+    );
     assert_eq!(
         run.disk_failed("scsi0", DiskFailure::Read),
         vec![VmAction::ReplyError]
@@ -504,6 +509,88 @@ fn vm_run_finish_without_success_discards() {
         vec![VmAction::Discard, VmAction::ReplyOk]
     );
     assert_eq!(run.exit(false), JobVerdict::Failed("vm_not_committed"));
+}
+
+fn restart_of(actions: &[VmAction]) -> Option<Option<FullReason>> {
+    actions.iter().find_map(|a| match a {
+        VmAction::WriteRecord { expected, record } => {
+            assert_eq!(expected, &bytes());
+            assert_eq!(record.snapshot, X);
+            Some(record.restart)
+        }
+        _ => None,
+    })
+}
+
+/// The provider answered `use` and PVE started a new bitmap anyway: a run
+/// that ends without a commit, however it ends, leaves `restart`.
+#[test]
+fn vm_run_bitmap_replaced_after_use_leaves_restart() {
+    let replaced = || ready(false, Some(record()), SEEN, Some(VmBitmapMode::New));
+    let (run, plans) = replaced();
+    assert_eq!(plans[0].1, VmReadPlan::Full(FullReason::BitmapRecreated));
+    assert!(run.recreated().is_empty());
+    assert_eq!(run.recreated_anyway(), ["scsi0"]);
+    let want = Some(Some(FullReason::BitmapRecreated));
+
+    let (mut run, _) = replaced();
+    let actions = run.finish(false, None, None);
+    assert_eq!(restart_of(&actions), want);
+    assert_eq!(actions.last(), Some(&VmAction::ReplyOk));
+
+    let (mut run, _) = replaced();
+    let actions = run.disk_failed("scsi0", DiskFailure::Read);
+    assert_eq!(restart_of(&actions), want);
+    assert_eq!(actions.last(), Some(&VmAction::ReplyError));
+
+    let (mut run, _) = replaced();
+    assert_eq!(restart_of(&run.abandon()), want);
+    assert!(run.abandon().is_empty());
+
+    let (mut run, _) = replaced();
+    run.disk_done("scsi0", done(false, None));
+    assert_eq!(restart_of(&run.finish(true, None, bytes())), want);
+
+    let (mut run, _) = replaced();
+    run.disk_done("scsi0", done(false, None));
+    let actions = run.finish(true, Some(NEW), bytes());
+    let after = run.failed(&actions[0]);
+    assert_eq!(restart_of(&after), want);
+    assert_eq!(after.last(), Some(&VmAction::ReplyError));
+
+    let (mut run, _) = ready(false, Some(record()), SEEN, Some(VmBitmapMode::Reuse));
+    assert!(run.recreated_anyway().is_empty());
+    assert!(run.abandon().is_empty());
+}
+
+/// Between `open` and `data` the agent cannot know whether PVE kept a bitmap
+/// it answered `use` for: a run that ends there leaves `restart`.
+#[test]
+fn vm_run_end_before_data_after_use_leaves_restart() {
+    let opened = |bitmap: BitmapState| {
+        let (mut run, _) = VmRun::start(job(false), bytes(), RecordRead::Found(record()));
+        let store = run.parents(answer(1), ParentAnswer::NotAsked);
+        let answers = run.open(open_input(store, bytes(), bitmap)).unwrap();
+        (run, answers)
+    };
+    let (mut run, answers) = opened(SEEN);
+    assert_eq!(answers["scsi0"], "use");
+    assert_eq!(
+        restart_of(&run.finish(false, None, None)),
+        Some(Some(FullReason::StateUnreadable))
+    );
+    let (mut run, _) = opened(SEEN);
+    assert_eq!(
+        restart_of(&run.abandon()),
+        Some(Some(FullReason::StateUnreadable))
+    );
+
+    let (mut run, answers) = opened(BitmapState::Unreadable);
+    assert_eq!(answers["scsi0"], "new");
+    assert_eq!(
+        run.finish(false, None, None),
+        vec![VmAction::Discard, VmAction::ReplyOk]
+    );
 }
 
 #[test]

@@ -321,9 +321,54 @@ fn vm_props_scenario_new_then_failure() {
     assert!(all_full(&reports[2], FullReason::VmStateLoaded));
 }
 
+/// A run after which the agent answered `use` and PVE started a new bitmap
+/// anyway, failing after the disks were read.
+fn recreated_then(fail: impl FnOnce(&mut BackupSpec)) -> Vec<Event> {
+    let mut spec = BackupSpec::new(Policy::A, Repo::R1);
+    spec.recreate_on_use = true;
+    fail(&mut spec);
+    vec![
+        backup(),
+        Event::Write(write(0, 0)),
+        Event::Backup(spec),
+        backup(),
+    ]
+}
+
+#[test]
+/// PVE replaced a bitmap the agent answered `use` for and the run failed:
+/// the old record and marker must not vouch for the new bitmap.
+fn vm_props_scenario_recreated_on_use_then_failure() {
+    for events in [
+        recreated_then(|s| s.fail_at = Some(Stage::BeforeCommit)),
+        recreated_then(|s| s.crash_after_read = true),
+    ] {
+        let reports = ok(&one_disk(3), events);
+        assert!(
+            all_full(&reports[1], FullReason::BitmapRecreated),
+            "{:?}",
+            plans(&reports[1])
+        );
+        assert!(
+            !reports[2].incremental(),
+            "an increment over the new bitmap: {:?}",
+            plans(&reports[2])
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Negative controls: each one changes an input of VmRun or the order of its
 // actions and the property must find it.
+
+#[test]
+fn vm_props_keep_markers_on_recreate_is_caught() {
+    caught(
+        &one_disk(3),
+        Tamper::KeepMarkersOnRecreate,
+        recreated_then(|s| s.crash_after_read = true),
+    );
+}
 
 #[test]
 fn vm_props_size_from_record_is_caught() {
@@ -534,11 +579,10 @@ fn backup_spec() -> impl Strategy<Value = BackupSpec> {
     )
         .prop_map(
             |(policy, repo, fail_at, write_during, fail_action)| BackupSpec {
-                policy,
-                repo,
                 fail_at,
                 write_during,
                 fail_action,
+                ..BackupSpec::new(policy, repo)
             },
         )
 }
@@ -617,7 +661,7 @@ fn fragment(verification_heavy: bool) -> BoxedStrategy<Vec<Event>> {
     let w = write_op;
     let spec = backup_spec;
     let verified = if verification_heavy { 6 } else { 1 };
-    prop_oneof![
+    let base = prop_oneof![
         4 => (w(), spec(), w(), spec()).prop_map(|(w1, s1, w2, s2)| vec![
             backup(), Event::Write(w1), Event::Backup(s1), Event::Write(w2), Event::Backup(s2),
         ]),
@@ -673,7 +717,22 @@ fn fragment(verification_heavy: bool) -> BoxedStrategy<Vec<Event>> {
             backup(), Event::Stop, Event::Backup(s), Event::Start, Event::Write(w1), backup(),
         ]),
     ]
-    .boxed()
+    .boxed();
+    if verification_heavy {
+        return base;
+    }
+    let recreated = (w(), spec(), any::<bool>(), w()).prop_map(|(w1, mut s, crash, w2)| {
+        s.recreate_on_use = true;
+        s.crash_after_read = crash;
+        vec![
+            backup(),
+            Event::Write(w1),
+            Event::Backup(s),
+            Event::Write(w2),
+            backup(),
+        ]
+    });
+    prop_oneof![35 => base, 2 => recreated].boxed()
 }
 
 fn case(bypass: bool, verification_heavy: bool, loose: usize) -> impl Strategy<Value = Case> {

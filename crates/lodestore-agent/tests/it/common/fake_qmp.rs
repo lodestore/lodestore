@@ -31,6 +31,8 @@ pub struct FakeBitmap {
     pub name: String,
     pub recording: bool,
     pub busy: bool,
+    /// Fields reported as `true`, such as `inconsistent`.
+    pub flags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +119,13 @@ fn node_json(node: &FakeNode) -> Value {
         value["dirty-bitmaps"] = Value::Array(
             node.bitmaps
                 .iter()
-                .map(|b| bitmap_json(&b.name, b.recording, b.busy))
+                .map(|b| {
+                    let mut value = bitmap_json(&b.name, b.recording, b.busy);
+                    for flag in &b.flags {
+                        value[flag.as_str()] = json!(true);
+                    }
+                    value
+                })
                 .collect(),
         );
     }
@@ -187,6 +195,7 @@ impl FakeQmp {
                     name: MAIN_BITMAP.into(),
                     recording: true,
                     busy: false,
+                    flags: Vec::new(),
                 }]
             } else {
                 Vec::new()
@@ -206,6 +215,7 @@ impl FakeQmp {
                     name: MAIN_BITMAP.into(),
                     recording: true,
                     busy: false,
+                    flags: Vec::new(),
                 }]
             } else {
                 Vec::new()
@@ -220,7 +230,17 @@ impl FakeQmp {
             name: name.into(),
             recording,
             busy,
+            flags: Vec::new(),
         });
+    }
+
+    /// Reports `flag: true` on bitmap `name` of `node` from now on.
+    pub fn flag_bitmap(&self, node: &str, name: &str, flag: &str) {
+        let mut state = self.state();
+        let node = state.node_mut(node).expect("a node of the fake");
+        for bitmap in node.bitmaps.iter_mut().filter(|b| b.name == name) {
+            bitmap.flags.push(flag.into());
+        }
     }
 
     pub fn remove_bitmap(&self, node: &str, name: &str) {
@@ -398,6 +418,7 @@ fn reply(state: &Mutex<State>, name: &str, arguments: &Value) -> Vec<String> {
                 name: bitmap,
                 recording: !disabled,
                 busy: false,
+                flags: Vec::new(),
             });
             vec![json!({"return": {}}).to_string()]
         }

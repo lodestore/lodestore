@@ -136,6 +136,11 @@ pub struct BackupSpec {
     pub fail_at: Option<Stage>,
     pub write_during: Option<(WriteStage, WriteOp)>,
     pub fail_action: Option<ActionFail>,
+    /// PVE finds no bitmap to `use` at setup and starts a new one
+    /// (`missing-recreated`), although the agent saw it at `open`.
+    pub recreate_on_use: bool,
+    /// The agent dies once the disks are read: nothing of the run is executed after.
+    pub crash_after_read: bool,
 }
 
 impl BackupSpec {
@@ -146,6 +151,8 @@ impl BackupSpec {
             fail_at: None,
             write_during: None,
             fail_action: None,
+            recreate_on_use: false,
+            crash_after_read: false,
         }
     }
 }
@@ -186,6 +193,8 @@ pub enum Tamper {
     PendingMarkerIgnored,
     /// The executor leaves the markers of a disk answered `new` where they are.
     KeepMarkersOnNew,
+    /// The executor leaves the markers of a disk PVE gave a new bitmap after a `use`.
+    KeepMarkersOnRecreate,
 }
 
 // ---------------------------------------------------------------------------
@@ -241,10 +250,12 @@ impl Eager {
 
     /// `used` reuses the main bitmap, `missing-recreated` and `new` start an
     /// empty one, an absent answer drops the bitmap of the storage. The main
-    /// bitmap is disabled and a background bitmap collects the writes.
-    fn setup(&mut self, disk: usize, store: usize, answer: Option<&str>) -> Setup {
+    /// bitmap is disabled and a background bitmap collects the writes. PVE
+    /// marks every block of a new bitmap dirty (`0042`); the model starts it
+    /// empty, which is stricter. `recreate` drops the bitmap before a `use`.
+    fn setup(&mut self, disk: usize, store: usize, answer: Option<&str>, recreate: bool) -> Setup {
         let node = &mut self.nodes[disk];
-        let existing = node.mains[store].take();
+        let existing = node.mains[store].take().filter(|_| !recreate);
         match answer {
             Some("use") => match existing {
                 Some(main) => {
@@ -819,6 +830,10 @@ impl Lab {
             }
             None => (ParentAnswer::NotAsked, BTreeMap::new()),
         };
+        let x_sizes: BTreeMap<String, u64> = match &parent {
+            ParentAnswer::Ok { disks } => disks.iter().map(|(n, d)| (n.clone(), d.size)).collect(),
+            _ => BTreeMap::new(),
+        };
         let store = run.parents(parent, pending);
 
         let between = std::mem::take(&mut self.interleave);
@@ -884,7 +899,7 @@ impl Lab {
         for (i, name) in names.iter().enumerate() {
             let answer = answers.get(name).copied();
             setups.push(match self.qemu.as_mut().filter(|_| self.running) {
-                Some(q) => q.setup(i, store_index(store), answer),
+                Some(q) => q.setup(i, store_index(store), answer, spec.recreate_on_use),
                 None => Setup {
                     mode: None,
                     bits: None,
@@ -903,6 +918,15 @@ impl Lab {
         let plans = run
             .data(volumes, !self.running)
             .map_err(|r| format!("data refused: {}", r.code()))?;
+        if self.tamper != Some(Tamper::KeepMarkersOnRecreate)
+            && let Some(q) = self.qemu.as_mut().filter(|_| self.running)
+        {
+            for name in run.recreated_anyway() {
+                if let Some(i) = names.iter().position(|n| *n == name) {
+                    q.nodes[i].markers.clear();
+                }
+            }
+        }
 
         let time = self.next_time();
         let options = |hostname: u8| BackupOptions {
@@ -942,7 +966,9 @@ impl Lab {
                 name,
                 &frozen[i],
                 bits,
-                parent.zip(table),
+                parent
+                    .zip(table)
+                    .map(|(p, t)| (p, t, x_sizes.get(name).copied().unwrap_or_default())),
                 reason,
                 options(self.node),
             )
@@ -992,6 +1018,11 @@ impl Lab {
             disk.compare = info.verification;
         }
         self.guest_write_during(spec, WriteStage::AfterRead, &mut report);
+        if spec.crash_after_read {
+            self.teardown(store_index(store), false);
+            self.reports.push(report);
+            return Ok(());
+        }
 
         let unexpected = |why: &str| Err(format!("the run did not end with OK: {why}"));
         if let Some(actions) = failure {
@@ -1309,7 +1340,7 @@ async fn upload(
     name: &str,
     frozen: &[u8],
     bits: Option<&BTreeSet<u64>>,
-    parent: Option<(BlobId, &[ChunkRef])>,
+    parent: Option<(BlobId, &[ChunkRef], u64)>,
     reason: Option<FullReason>,
     options: BackupOptions<'_>,
 ) -> (Result<VmDiskOutcome, Error>, (u64, u64)) {
@@ -1327,11 +1358,13 @@ async fn upload(
         let served = serve(server_side, &mut export, &limits).await;
         (served, export)
     });
-    let mut table = parent.map(|(_, t)| SliceTable::new(t));
-    let parent = parent.zip(table.as_mut()).map(|((id, _), t)| VmDiskParent {
-        snapshot_id: id,
-        table: t,
-    });
+    let mut table = parent.map(|(_, t, size)| SliceTable::sized(t, size));
+    let parent = parent
+        .zip(table.as_mut())
+        .map(|((id, _, _), t)| VmDiskParent {
+            snapshot_id: id,
+            table: t,
+        });
     let result = if ranges.is_some() {
         match Client::handshake_dirty_only(client_side, "", BITMAP, limits).await {
             Ok(client) => {

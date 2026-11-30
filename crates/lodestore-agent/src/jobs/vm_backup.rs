@@ -124,10 +124,11 @@ fn parse_size(text: &str) -> Option<u64> {
 }
 
 /// The disks vzdump backs up, in the order of the configuration, `efidisk0`
-/// and `tpmstate0` last.
+/// and `tpmstate0` last; the sections of snapshots are not the VM.
 fn conf_disks(conf: &str) -> Vec<ConfDisk> {
     let mut disks: Vec<ConfDisk> = conf
         .lines()
+        .take_while(|line| !line.starts_with('['))
         .filter_map(|line| {
             let (key, value) = line.split_once(':')?;
             if !vm::valid_disk_name(key) {
@@ -494,7 +495,9 @@ pub fn bitmap_facts(nodes: &NodeBitmaps, record: &RecordRead) -> BitmapState {
     };
     BitmapState::Seen {
         main: nodes.main.is_some(),
-        recording: nodes.main.is_some_and(|m| m.recording && !m.busy),
+        recording: nodes
+            .main
+            .is_some_and(|m| m.recording && !m.busy && !m.unusable),
         consumer_markers: nodes
             .markers
             .iter()
@@ -641,6 +644,7 @@ async fn backup(
         verification_files: verified.files,
         main_name: format!("snapshot-access:{STORE_ORDINARY}"),
         nodes: BTreeMap::new(),
+        running_at_open: false,
         marked: Vec::new(),
         payload: None,
         order: Vec::new(),
@@ -839,6 +843,9 @@ struct Job<'a> {
     /// The monitor node that holds the main bitmap of each disk, as seen
     /// before backup access put a filter above it.
     nodes: BTreeMap<String, String>,
+    /// QEMU ran when the provider asked for the modes, under the lock of
+    /// vzdump; the VM may have started since the checks before vzdump.
+    running_at_open: bool,
     /// The disks with a bitmap and the node of it, `None` where the monitor
     /// could not say.
     marked: Vec<(String, Option<String>)>,
@@ -983,6 +990,8 @@ impl Job<'_> {
     }
 
     async fn stop(mut self) -> JobFinished {
+        let actions = self.run.abandon();
+        self.exec(actions, &mut Reply::Data(None)).await;
         terminate(&mut self.child, self.pid).await;
         self.output.finish().await;
         if !self.ctx.cancel_flag().load(Ordering::Relaxed) && self.deadline.expired() {
@@ -1013,7 +1022,8 @@ impl Job<'_> {
     ) -> Result<BTreeMap<String, String>, Refused> {
         let mut facts: BTreeMap<String, DiskFacts> = BTreeMap::new();
         let mut qmp = None;
-        if self.target.running {
+        self.running_at_open = vm_running(&self.pve.run_root, self.target.vmid);
+        if self.running_at_open {
             let roots = self.pve.roots();
             let (vmid, conf) = (self.target.vmid, self.target.conf.clone());
             let shares = tokio::task::spawn_blocking(move || vm_disk_facts(&roots, vmid, &conf))
@@ -1045,7 +1055,7 @@ impl Job<'_> {
             storeid: storeid.to_owned(),
             devices: devices.iter().map(|d| (d.pve.clone(), d.size)).collect(),
             record_now,
-            vm_running: self.target.running,
+            vm_running: self.target.running && self.running_at_open,
             disks: facts,
         };
         let answers = self.run.open(input).map_err(|refusal| {
@@ -1054,7 +1064,7 @@ impl Job<'_> {
                 &format!("the provider's request was refused ({})", refusal.code()),
             )
         })?;
-        self.forget_markers(&mut qmp).await?;
+        self.forget_markers(&mut qmp, self.run.recreated()).await?;
         drop(qmp);
         Ok(answers
             .into_iter()
@@ -1062,16 +1072,20 @@ impl Job<'_> {
             .collect())
     }
 
-    /// Proxmox VE drops the main bitmap of a disk it is told `new` for and
-    /// starts an empty one, and a run that fails merges only the writes since
-    /// into it. No marker may outlive the bitmap it vouched for, so every
-    /// marker of these disks goes before PVE sets the access up; the next run
-    /// of such a disk reads in full until some run commits. Where the markers
-    /// of a recorded disk cannot be removed the job stops, because answering
-    /// `new` would leave a record and a marker that vouch for a bitmap that no
-    /// longer holds the changes since the parent.
-    async fn forget_markers(&self, qmp: &mut Option<Qmp>) -> Result<(), Refused> {
-        if !self.target.running {
+    /// Proxmox VE drops the main bitmap of a disk it is told `new` for, or
+    /// finds none to `use`, and starts another one. No marker may outlive the
+    /// bitmap it vouched for, so every marker of `disks` goes: those answered
+    /// `new` before PVE sets the access up, those PVE replaced on its own
+    /// before they are read. The next run of such a disk reads in full until
+    /// some run commits. Where the markers of a recorded disk cannot be
+    /// removed the job stops, because a record and a marker would vouch for a
+    /// bitmap that no longer holds the changes since the parent.
+    async fn forget_markers(
+        &self,
+        qmp: &mut Option<Qmp>,
+        disks: Vec<String>,
+    ) -> Result<(), Refused> {
+        if !self.running_at_open {
             return Ok(());
         }
         let recorded: Vec<&str> = match &self.record {
@@ -1086,7 +1100,7 @@ impl Job<'_> {
                 ),
             )
         };
-        for disk in self.run.recreated() {
+        for disk in disks {
             match (self.nodes.get(&disk), qmp.as_mut()) {
                 (Some(node), Some(qmp)) => qmp
                     .drop_markers(node, &[])
@@ -1157,6 +1171,16 @@ impl Job<'_> {
                 return;
             }
         };
+        let replaced = self.run.recreated_anyway();
+        if let Some(first) = replaced.first().cloned() {
+            let mut qmp = self.qmp().await.ok();
+            if let Err(stopped) = self.forget_markers(&mut qmp, replaced).await {
+                self.refuse(*stopped);
+                let actions = self.run.disk_failed(&first, DiskFailure::Read);
+                self.exec(actions, &mut reply).await;
+                return;
+            }
+        }
         let order: Vec<String> = conf_disks(&config).into_iter().map(|d| d.name).collect();
         let position = |name: &str| order.iter().position(|n| n == name).unwrap_or(usize::MAX);
         plans.sort_by_key(|(name, _)| {
@@ -1304,7 +1328,15 @@ impl Job<'_> {
                     .parents
                     .get(name)
                     .ok_or_else(|| broken("the table of the parent is missing".into()))?;
-                let table = FileTable::open(path).map_err(|e| broken(e.to_string()))?;
+                let size = match &self.record {
+                    RecordRead::Found(r) => r.disks.iter().find(|d| d.name == name),
+                    _ => None,
+                }
+                .map(|d| d.size)
+                .ok_or_else(|| broken("the record names no size of the disk".into()))?;
+                let table = FileTable::open(path)
+                    .map_err(|e| broken(e.to_string()))?
+                    .with_disk_size(size);
                 (Some(parent), None, Some(table))
             }
             VmReadPlan::FailRestart(_) => {
@@ -1677,5 +1709,19 @@ mod tests {
         assert!(!agent_configured("agent: enabled=0\n"));
         assert!(agent_configured("agent: enabled=1,fstrim_cloned_disks=1\n"));
         assert!(!agent_configured("name: x\n"));
+    }
+
+    #[test]
+    fn disks_of_snapshots_are_not_the_vm() {
+        let conf = "scsi0: local-lvm:vm-1-disk-0,size=8G\n\n[before]\nscsi0: other:vm-1-disk-0,size=8G\nscsi1: nfs:vm-1-disk-1,size=1G\n";
+        let disks = conf_disks(conf);
+        assert_eq!(
+            disks,
+            [ConfDisk {
+                name: "scsi0".into(),
+                storage: Some("local-lvm".into()),
+                size: 8 << 30,
+            }]
+        );
     }
 }

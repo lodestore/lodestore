@@ -171,7 +171,7 @@ impl<S: BlobStore> Writer<S> {
         let size = source.size();
         let chunk_count = check_shape(size, SEGMENT_CHUNKS)?;
         if let Some(p) = &parent {
-            if p.table.len() != chunk_count {
+            if p.table.len() != chunk_count || p.table.disk_size().is_some_and(|s| s != size) {
                 return Err(Error::InvalidInput(
                     "the parent chunk table does not match the size of the disk".into(),
                 ));

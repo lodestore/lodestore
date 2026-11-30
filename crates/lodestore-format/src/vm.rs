@@ -142,6 +142,17 @@ pub const RECORD_VERSION: u32 = 1;
 /// The largest consumer record an agent reads.
 pub const MAX_RECORD_BYTES: usize = 64 << 10;
 
+/// The codes a run writes into `restart` of the record; the record of any
+/// other code does not parse.
+pub const RESTART_CODES: [FullReason; 6] = [
+    FullReason::ParentUnreliable,
+    FullReason::StateUnreadable,
+    FullReason::SizeChanged,
+    FullReason::UnalignedDirty,
+    FullReason::ParentUnverified,
+    FullReason::BitmapRecreated,
+];
+
 /// The file of the consumer record of a VM, relative to the root of pmxcfs.
 pub fn record_path(vmid: u32) -> String {
     format!("{RECORD_DIR}/{vmid}.json")
@@ -333,23 +344,46 @@ pub trait ChunkTableRead: Send {
 
     /// The next entry, `None` after the last one.
     fn next_entry(&mut self) -> Result<Option<ChunkRef>>;
+
+    /// The size of the disk the table belongs to, where the source of the
+    /// table knows it; a writer refuses it as the parent of a disk of another size.
+    fn disk_size(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A [`ChunkTableRead`] over a table in memory.
 pub struct SliceTable<'a> {
     table: &'a [ChunkRef],
     next: usize,
+    disk_size: Option<u64>,
 }
 
 impl<'a> SliceTable<'a> {
     pub fn new(table: &'a [ChunkRef]) -> Self {
-        SliceTable { table, next: 0 }
+        SliceTable {
+            table,
+            next: 0,
+            disk_size: None,
+        }
+    }
+
+    /// The table of a disk of `disk_size` bytes.
+    pub fn sized(table: &'a [ChunkRef], disk_size: u64) -> Self {
+        SliceTable {
+            disk_size: Some(disk_size),
+            ..SliceTable::new(table)
+        }
     }
 }
 
 impl ChunkTableRead for SliceTable<'_> {
     fn len(&self) -> u64 {
         self.table.len() as u64
+    }
+
+    fn disk_size(&self) -> Option<u64> {
+        self.disk_size
     }
 
     fn next_entry(&mut self) -> Result<Option<ChunkRef>> {
@@ -993,7 +1027,8 @@ impl ConsumerRecord {
                 value
                     .as_str()
                     .and_then(FullReason::parse)
-                    .ok_or_else(|| bad_record("restart is not a known code"))?,
+                    .filter(|code| RESTART_CODES.contains(code))
+                    .ok_or_else(|| bad_record("restart is not a code a run writes"))?,
             ),
         };
         let record = ConsumerRecord {

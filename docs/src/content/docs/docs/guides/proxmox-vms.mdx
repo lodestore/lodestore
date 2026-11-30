@@ -79,7 +79,7 @@ A full read is not a failure. These are the reasons, with the text the web inter
 | Code | What you see | What happened |
 |------|--------------|---------------|
 | `no_parent` | First backup of this disk | The policy has no earlier backup of this disk on this VM. |
-| `bitmap_recreated` | VM was restarted since the last backup | The change tracking of the disk is gone: the VM was stopped and started, QEMU crashed, the node rebooted, the VM was migrated while stopped, or the disk was moved with `qm disk move`. |
+| `bitmap_recreated` | VM was restarted since the last backup | The change tracking of the disk is gone: the VM was stopped and started, QEMU crashed, the node rebooted, the VM was migrated while stopped, or the disk was moved with `qm disk move`; or the previous backup failed after Proxmox VE had started the change tracking anew. |
 | `vm_state_loaded` | VM was started from a saved state (snapshot rollback or resume) | The VM started from a saved state that does not match the last backup, see [Restarts, snapshots with RAM and full reads](#restarts-snapshots-with-ram-and-full-reads). |
 | `vm_stopped` | VM is stopped | A stopped VM has no change tracking. |
 | `tpm_state` | TPM state is always read in full | The TPM state disk (`tpmstate0`) is read in full every time. |
@@ -93,7 +93,7 @@ A full read is not a failure. These are the reasons, with the text the web inter
 | `record_changed` | Another backup of this VM ran while this one was starting | The record of the last backup changed between the start of the job and the moment the agent decided. |
 | `unaligned_dirty` | Changed blocks did not line up with chunks | The changed areas that Proxmox VE reported did not line up with the chunks of 4 MiB, so the agent reads the disk in full instead of guessing. |
 | `source_changed` | VM was recreated with the same ID | The VM on this VMID is another VM than the one backed up before. |
-| `state_unreadable` | Backup state on the node could not be read | The record of the last backup or the QEMU monitor could not be read. |
+| `state_unreadable` | Backup state on the node could not be read | The record of the last backup or the QEMU monitor could not be read, QEMU reported the change tracking unusable, or the previous backup failed at a point where the agent could not tell whether Proxmox VE kept the change tracking. |
 | `no_bitmap` | The storage gave no change tracking | Proxmox VE offered no change tracking for the disk. |
 
 Every one of these makes the next backup read the disk in full and nothing else: a disk is never read as an increment unless the agent can show that the increment is right. When the server cannot be reached, a disk is read in full too (`parent_unverified`), so a backup does not depend on the server being up.

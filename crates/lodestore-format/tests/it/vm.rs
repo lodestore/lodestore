@@ -453,6 +453,41 @@ async fn vm_partial_chunk_refused() {
     assert_eq!(r.list_snapshots().await.unwrap().entries.len(), 1);
 }
 
+#[tokio::test]
+async fn vm_parent_of_another_size_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    let store = init_repo(&repo_dir).await;
+    let mut w = writer(&store).await;
+    let base = pattern_disk(2 * C, 0, 3);
+    let first = full_disk(&mut w, "scsi0", &base).await;
+    let first_id = commit_all(&mut w, backup(CONFIG, None), vec![first]).await;
+    let mut r = reader(&store).await;
+    let table = table_of(&mut r, &first_id, "scsi0").await;
+
+    let mut shorter = base.clone();
+    shorter.truncate(usize::try_from(2 * C).unwrap() - 512);
+    let mut source = MemDisk::incremental(shorter, vec![(0, C)]);
+    let mut parent_table = SliceTable::sized(&table, 2 * C);
+    let err = w
+        .vm_disk(
+            "scsi0",
+            &mut source,
+            Some(VmDiskParent {
+                snapshot_id: first_id,
+                table: &mut parent_table,
+            }),
+            None,
+            BackupOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    assert_eq!(source.reads, 0);
+}
+
 struct CountingTable<'a> {
     inner: SliceTable<'a>,
     calls: u64,
@@ -1207,7 +1242,7 @@ fn record_strategy() -> impl Strategy<Value = ConsumerRecord> {
         ("\\PC{1,40}", "[a-z][a-z0-9._-]{0,63}", any::<[u8; 32]>()),
         disk_strategy(),
         prop::option::of((any::<[u8; 32]>(), disk_strategy())),
-        prop::option::of(0..FullReason::ALL.len()),
+        prop::option::of(0..vm::RESTART_CODES.len()),
     )
         .prop_map(
             |(
@@ -1235,7 +1270,7 @@ fn record_strategy() -> impl Strategy<Value = ConsumerRecord> {
                     disks,
                     pending: pending
                         .map(|(snapshot, disks)| PendingVerification { snapshot, disks }),
-                    restart: restart.map(|i| FullReason::ALL[i]),
+                    restart: restart.map(|i| vm::RESTART_CODES[i]),
                 }
             },
         )
@@ -1334,6 +1369,10 @@ fn vm_record_rejects() {
             text.replacen(&"cd".repeat(32), &"cd".repeat(33), 1),
         ),
         ("unknown restart", text.replace("parent_unreliable", "nope")),
+        (
+            "restart no run writes",
+            text.replace("parent_unreliable", "no_parent"),
+        ),
         (
             "restart in upper case",
             text.replace("parent_unreliable", "Parent_unreliable"),
