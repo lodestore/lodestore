@@ -269,19 +269,12 @@ wait_members() {
   return 1
 }
 
-# Joins pve2 to the cluster of pve1. The first runs showed `pvecm add` ending
-# with status 0, no output and pve2 outside the cluster, so the spellings of the
-# SSH option are tried in turn and everything it says is kept in the log.
+# Joins pve2 to the cluster of pve1. `--use_ssh 1` ends with status 0 and does
+# nothing (the 1 is not taken as the value of the flag); the flag stands alone.
 join_node2() {
-  local variant
-  for variant in "--use_ssh 1" "--use_ssh" "--use_ssh 1 --force 1"; do
-    on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 $variant >/var/log/pvecm-add.log 2>&1; \
-      status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add $variant exit \$status\"" || true
-    if wait_members 2 60; then
-      return
-    fi
-  done
-  join_failed
+  on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh >/var/log/pvecm-add.log 2>&1; \
+    status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add exit \$status\"" || true
+  wait_members 2 120 || join_failed
 }
 
 cmd_up() {
@@ -357,7 +350,7 @@ cmd_up() {
       join_node2
       on_node 1 pvecm status
     else
-      echo "pve2 not joined; run: pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh 1"
+      echo "pve2 not joined; run: pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh"
     fi
   fi
   on_node 1 pvesm add lvmthin local-lvm --vgname pve --thinpool data --content rootdir,images
