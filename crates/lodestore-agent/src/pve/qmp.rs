@@ -66,6 +66,8 @@ pub type Result<T> = std::result::Result<T, QmpError>;
 pub struct BitmapInfo {
     pub recording: bool,
     pub busy: bool,
+    /// QEMU reports it `inconsistent` or `readonly`: it cannot be used.
+    pub unusable: bool,
 }
 
 /// What the node that holds the main bitmap of a disk carries.
@@ -91,6 +93,10 @@ struct Bitmap {
     recording: bool,
     #[serde(default)]
     busy: bool,
+    #[serde(default)]
+    inconsistent: bool,
+    #[serde(default)]
+    readonly: bool,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +318,7 @@ impl Qmp {
             main: found.bitmap(main_name).map(|b| BitmapInfo {
                 recording: b.recording,
                 busy: b.busy,
+                unusable: b.inconsistent || b.readonly,
             }),
             markers: found.markers(),
         })

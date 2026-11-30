@@ -58,7 +58,8 @@ async fn pve_qmp_bitmap_state() {
         state.main,
         Some(BitmapInfo {
             recording: true,
-            busy: false
+            busy: false,
+            unusable: false,
         })
     );
     assert_eq!(state.markers, [consumer("aa"), pending("bb")]);
@@ -87,9 +88,29 @@ async fn pve_qmp_bitmap_state() {
         state.main,
         Some(BitmapInfo {
             recording: false,
-            busy: true
+            busy: true,
+            unusable: false,
         })
     );
+
+    for flag in ["inconsistent", "readonly"] {
+        fake.remove_bitmap("fmt-virtio0", MAIN_BITMAP);
+        fake.add_bitmap("fmt-virtio0", MAIN_BITMAP, true, false);
+        fake.flag_bitmap("fmt-virtio0", MAIN_BITMAP, flag);
+        let state = qmp
+            .bitmap_state("drive-virtio0", MAIN_BITMAP)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.main,
+            Some(BitmapInfo {
+                recording: true,
+                busy: false,
+                unusable: true,
+            }),
+            "{flag}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -1776,6 +1776,30 @@ async fn vm_incremental_new_answer_drops_markers() {
     lab.assert_bytes(&z).await;
 }
 
+/// A main bitmap QEMU reports as inconsistent or read-only is never reused.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_unusable_bitmap() {
+    for flag in ["inconsistent", "readonly"] {
+        let lab = Lab::incremental().await;
+        lab.first().await;
+        lab.qmp.flag_bitmap("fmt-scsi0", MAIN_BITMAP, flag);
+        lab.dirty(1, &[]);
+        let (_, y) = lab.succeed().await;
+        let modes = lab.modes(&y).await;
+        assert_eq!(
+            modes[0],
+            (
+                "scsi0".into(),
+                ReadMode::Full,
+                Some(FullReason::StateUnreadable)
+            ),
+            "{flag}"
+        );
+        assert_eq!(modes[1].1, ReadMode::Incremental, "{flag}");
+        lab.assert_bytes(&y).await;
+    }
+}
+
 // The verification read and its comparison with the next increment (ADR 0009).
 
 async fn go(fifo: &Path) {

@@ -495,7 +495,9 @@ pub fn bitmap_facts(nodes: &NodeBitmaps, record: &RecordRead) -> BitmapState {
     };
     BitmapState::Seen {
         main: nodes.main.is_some(),
-        recording: nodes.main.is_some_and(|m| m.recording && !m.busy),
+        recording: nodes
+            .main
+            .is_some_and(|m| m.recording && !m.busy && !m.unusable),
         consumer_markers: nodes
             .markers
             .iter()
