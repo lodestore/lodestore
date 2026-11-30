@@ -3,7 +3,8 @@
 //! server reads the table and answers only when the rules of
 //! `vm_binding::parent_verdict` hold over the rows of the catalog.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use lodestore_format::image::ChunkRef;
@@ -21,7 +22,7 @@ use lodestore_proto::agent::v1::{
     ParentTableRequest, ParentTableVerdict,
 };
 use sqlx::Row;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
@@ -31,21 +32,51 @@ use crate::grpc::{internal, internal_or_unavailable};
 use crate::maintenance::attest::verify::{Verdict, verify_now};
 use crate::state::AppState;
 
+type SendError = mpsc::error::SendError<Result<ParentTableBatch, Status>>;
+
 pub const MAX_PARENT_BATCH: usize = 65_536;
 pub const MAX_PARENT_DISKS: usize = 64;
 pub const PARENT_VERIFY_DEADLINE: Duration = Duration::from_secs(600);
 pub const PARENT_PERMIT_WAIT: Duration = Duration::from_secs(60);
 pub const PARENT_TABLE_PERMITS: usize = 4;
+pub const PARENT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PARENT_VERIFY_WAITS: usize = 8;
 const STREAM_DEPTH: usize = 2;
 const CHUNK_SIZE: u64 = lodestore_format::image::IMAGE_CHUNK_SIZE;
 
 /// Streams in flight, all agents together. A stream holds the tree of one disk.
 pub static PARENT_TABLE_SLOTS: Semaphore = Semaphore::const_new(PARENT_TABLE_PERMITS);
 
+/// Requests that wait for a parent to be verified, all agents together.
+pub static PARENT_VERIFY_SLOTS: Semaphore = Semaphore::const_new(PARENT_VERIFY_WAITS);
+
+/// One request per agent at a time, from the verification wait to the end of its stream, so
+/// that one agent cannot hold every stream or every verification wait.
+static AGENT_SLOTS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> =
+    LazyLock::new(Mutex::default);
+
+async fn agent_slot(agent_id: &str, wait: Duration) -> Result<OwnedSemaphorePermit, Status> {
+    let slot = AGENT_SLOTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(agent_id.to_owned())
+        .or_insert_with(|| Arc::new(Semaphore::new(1)))
+        .clone();
+    match tokio::time::timeout(wait, slot.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(error)) => Err(internal(error)),
+        Err(_) => Err(Status::unavailable(
+            "this agent is already being sent a chunk table",
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub verify_deadline: Duration,
     pub permit_wait: Duration,
+    /// How long one batch may wait for the agent to read; the stream is dropped after that.
+    pub send_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -53,6 +84,7 @@ impl Default for Limits {
         Limits {
             verify_deadline: PARENT_VERIFY_DEADLINE,
             permit_wait: PARENT_PERMIT_WAIT,
+            send_timeout: PARENT_SEND_TIMEOUT,
         }
     }
 }
@@ -344,6 +376,7 @@ pub async fn parent_table_with(
         ));
     }
     let job = authorize(state, agent_id, &request.job_id).await?;
+    let slot = agent_slot(agent_id, limits.permit_wait).await?;
     let hex = hex32(&snapshot);
     let mut verified_once = false;
     let (verdict, loaded) = loop {
@@ -370,6 +403,11 @@ pub async fn parent_table_with(
             break (verdict, loaded);
         };
         verified_once = true;
+        let Ok(_waiting) = PARENT_VERIFY_SLOTS.try_acquire() else {
+            return Err(Status::unavailable(
+                "too many parents are being verified; try again",
+            ));
+        };
         match verify_now(state, x_job, limits.verify_deadline).await {
             Verdict::Verified | Verdict::Failed(_) => {}
             Verdict::Retry(reason) => {
@@ -394,7 +432,7 @@ pub async fn parent_table_with(
                 .cloned()
         })
         .collect();
-    stream(state, &job, snapshot, sizes, limits).await
+    stream(state, &job, snapshot, sizes, (limits, slot)).await
 }
 
 async fn stream(
@@ -402,7 +440,7 @@ async fn stream(
     job: &Job,
     snapshot: lodestore_format::crypto::BlobId,
     disks: Vec<(String, u64)>,
-    limits: Limits,
+    (limits, slot): (Limits, OwnedSemaphorePermit),
 ) -> Result<ParentStream, Status> {
     let permit = match tokio::time::timeout(limits.permit_wait, PARENT_TABLE_SLOTS.acquire()).await
     {
@@ -430,21 +468,29 @@ async fn stream(
         body: Some(Body::Head(head)),
     }));
     tokio::spawn(async move {
-        let _permit = permit;
-        if let Err(status) = send_disks(&mut reader, &snapshot, &disks, &tx).await {
-            let _ = tx.send(Err(status)).await;
+        let _permits = (permit, slot);
+        let send = |batch| tokio::time::timeout(limits.send_timeout, tx.send(batch));
+        if let Err(status) = send_disks(&mut reader, &snapshot, &disks, &send).await {
+            let _ = send(Err(status)).await;
         }
     });
     Ok(ReceiverStream::new(rx))
 }
 
 /// One disk at a time: its table is built, sent in batches and dropped before the next.
-async fn send_disks<S: lodestore_format::store::BlobStore>(
+/// A batch that the agent does not take within the send timeout ends the stream: the agent
+/// sees a table shorter than its head and does not use it.
+async fn send_disks<S, F, Sent>(
     reader: &mut Reader<S>,
     snapshot: &lodestore_format::crypto::BlobId,
     disks: &[(String, u64)],
-    tx: &mpsc::Sender<Result<ParentTableBatch, Status>>,
-) -> Result<(), Status> {
+    send: &F,
+) -> Result<(), Status>
+where
+    S: lodestore_format::store::BlobStore,
+    F: Fn(Result<ParentTableBatch, Status>) -> Sent,
+    Sent: Future<Output = Result<Result<(), SendError>, tokio::time::error::Elapsed>>,
+{
     for (name, size) in disks {
         let table = {
             let image = load_vm_disk(reader, snapshot, name)
@@ -470,7 +516,7 @@ async fn send_disks<S: lodestore_format::store::BlobStore>(
             let batch = ParentTableBatch {
                 body: Some(Body::Chunks(chunks)),
             };
-            if tx.send(Ok(batch)).await.is_err() {
+            if !matches!(send(Ok(batch)).await, Ok(Ok(()))) {
                 return Ok(());
             }
         }
