@@ -1776,6 +1776,36 @@ async fn vm_incremental_new_answer_drops_markers() {
     lab.assert_bytes(&z).await;
 }
 
+/// The VM was stopped when the job was checked and runs again when the provider asks for the
+/// modes (it was resumed while the parent tables were fetched): its markers are removed with the
+/// bitmaps PVE replaces, so a failed run leaves nothing that vouches for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_started_during_fetch() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    let pid = lab.run.path().join(format!("{VMID}.pid"));
+    let content = std::fs::read(&pid).unwrap();
+    std::fs::remove_file(&pid).unwrap();
+    let path = pid.clone();
+    *lab.parents.hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(&path, &content).unwrap();
+    }));
+    lab.scenario(json!({"qemu": {"fail_after_data": true}}));
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(lab.record().snapshot, x);
+    for (node, markers) in lab.consumer_markers() {
+        assert!(markers.is_empty(), "{node}: {markers:?}");
+    }
+
+    *lab.parents.hook.lock().unwrap() = None;
+    lab.scenario(json!({}));
+    lab.clean_exports();
+    let (_, z) = lab.succeed().await;
+    lab.assert_full(&z, FullReason::VmStateLoaded).await;
+    lab.assert_bytes(&z).await;
+}
+
 /// A main bitmap QEMU reports as inconsistent or read-only is never reused.
 #[tokio::test(flavor = "multi_thread")]
 async fn vm_incremental_unusable_bitmap() {

@@ -644,6 +644,7 @@ async fn backup(
         verification_files: verified.files,
         main_name: format!("snapshot-access:{STORE_ORDINARY}"),
         nodes: BTreeMap::new(),
+        running_at_open: false,
         marked: Vec::new(),
         payload: None,
         order: Vec::new(),
@@ -842,6 +843,9 @@ struct Job<'a> {
     /// The monitor node that holds the main bitmap of each disk, as seen
     /// before backup access put a filter above it.
     nodes: BTreeMap<String, String>,
+    /// QEMU ran when the provider asked for the modes, under the lock of
+    /// vzdump; the VM may have started since the checks before vzdump.
+    running_at_open: bool,
     /// The disks with a bitmap and the node of it, `None` where the monitor
     /// could not say.
     marked: Vec<(String, Option<String>)>,
@@ -1016,7 +1020,8 @@ impl Job<'_> {
     ) -> Result<BTreeMap<String, String>, Refused> {
         let mut facts: BTreeMap<String, DiskFacts> = BTreeMap::new();
         let mut qmp = None;
-        if self.target.running {
+        self.running_at_open = vm_running(&self.pve.run_root, self.target.vmid);
+        if self.running_at_open {
             let roots = self.pve.roots();
             let (vmid, conf) = (self.target.vmid, self.target.conf.clone());
             let shares = tokio::task::spawn_blocking(move || vm_disk_facts(&roots, vmid, &conf))
@@ -1048,7 +1053,7 @@ impl Job<'_> {
             storeid: storeid.to_owned(),
             devices: devices.iter().map(|d| (d.pve.clone(), d.size)).collect(),
             record_now,
-            vm_running: self.target.running,
+            vm_running: self.target.running && self.running_at_open,
             disks: facts,
         };
         let answers = self.run.open(input).map_err(|refusal| {
@@ -1074,7 +1079,7 @@ impl Job<'_> {
     /// `new` would leave a record and a marker that vouch for a bitmap that no
     /// longer holds the changes since the parent.
     async fn forget_markers(&self, qmp: &mut Option<Qmp>) -> Result<(), Refused> {
-        if !self.target.running {
+        if !self.running_at_open {
             return Ok(());
         }
         let recorded: Vec<&str> = match &self.record {
