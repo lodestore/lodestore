@@ -124,10 +124,11 @@ fn parse_size(text: &str) -> Option<u64> {
 }
 
 /// The disks vzdump backs up, in the order of the configuration, `efidisk0`
-/// and `tpmstate0` last.
+/// and `tpmstate0` last; the sections of snapshots are not the VM.
 fn conf_disks(conf: &str) -> Vec<ConfDisk> {
     let mut disks: Vec<ConfDisk> = conf
         .lines()
+        .take_while(|line| !line.starts_with('['))
         .filter_map(|line| {
             let (key, value) = line.split_once(':')?;
             if !vm::valid_disk_name(key) {
@@ -1685,5 +1686,19 @@ mod tests {
         assert!(!agent_configured("agent: enabled=0\n"));
         assert!(agent_configured("agent: enabled=1,fstrim_cloned_disks=1\n"));
         assert!(!agent_configured("name: x\n"));
+    }
+
+    #[test]
+    fn disks_of_snapshots_are_not_the_vm() {
+        let conf = "scsi0: local-lvm:vm-1-disk-0,size=8G\n\n[before]\nscsi0: other:vm-1-disk-0,size=8G\nscsi1: nfs:vm-1-disk-1,size=1G\n";
+        let disks = conf_disks(conf);
+        assert_eq!(
+            disks,
+            [ConfDisk {
+                name: "scsi0".into(),
+                storage: Some("local-lvm".into()),
+                size: 8 << 30,
+            }]
+        );
     }
 }
