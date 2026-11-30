@@ -6,35 +6,41 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read};
-use std::path::Path;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use lodestore_format::Error;
 use lodestore_format::crypto::{BlobId, RepoId};
 use lodestore_format::guest_config::{parse_boolean, parse_property};
-use lodestore_format::image::FullReason;
+use lodestore_format::index::hex32;
 use lodestore_format::source::{MAX_META_VALUE_LEN, Meta, SourceKey, SourceType};
 use lodestore_format::vm::{
     self, ConsumerRecord, FsFreeze, MARKER_PREFIX, RECORD_DIR, VmMeta, VmMode,
 };
-use lodestore_format::vm_binding::{BitmapState, ParentAnswer, RecordRead, VmReadPlan};
+use lodestore_format::vm_binding::{
+    BitmapState, ParentAnswer, ParentPurpose, RecordRead, VmBitmapMode, VmReadPlan,
+};
 use lodestore_format::vm_run::{
     DiskDone, DiskFacts, DiskFailure, JobVerdict, OpenInput, STORE_ORDINARY, VmAction, VmJob,
     VmRun, VolumeInput,
 };
 use lodestore_format::writer::{
     BackupOptions, BackupOutcome, BackupProgress, Deadline, PendingVm, VmBackup, VmDiskOutcome,
-    Writer,
+    VmDiskParent, Writer,
 };
 use lodestore_nbd::{Client, Limits, NbdSource, NbdUri};
 use lodestore_proto::agent::v1::{JobEventLevel, JobFinished, JobOutcome, JobSpec};
+use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
 use super::ct_backup::{
     Output, PveJobs, Refused, SOCKET_ENV, VMIDS, parse_backup_mode, refuse, terminate,
 };
+use super::parent_table::{FetchedParent, FileTable, PARENT_TABLE_DEADLINE, ParentError};
 use super::runner::{
     backup_error, gc_locks_gate, interrupted, open_writer_with, read_write_keys, record_progress,
     time_limit, written,
@@ -544,8 +550,21 @@ async fn backup(
         storage: STORE_ORDINARY.to_owned(),
         verification: false,
     };
-    let (mut run, _fetch) = VmRun::start(job, record_bytes, record.clone());
-    let storeid = run.parents(ParentAnswer::Unavailable, ParentAnswer::Unavailable);
+    let (mut run, fetch) = VmRun::start(job, record_bytes, record.clone());
+    let dir = ParentDir::new(ctx.paths(), ctx.job_id());
+    let fetched = match (&fetch.parent, &record) {
+        (Some((snapshot, _)), RecordRead::Found(r)) => {
+            match fetch_parent(ctx, pve, &dir, snapshot, r, deadline).await {
+                Ok(fetched) => fetched,
+                Err(stopped) => return *stopped,
+            }
+        }
+        _ => FetchedParent {
+            answer: ParentAnswer::NotAsked,
+            files: BTreeMap::new(),
+        },
+    };
+    let storeid = run.parents(fetched.answer, ParentAnswer::Unavailable);
 
     let (token, session) = pve.sessions.register_backup(target.vmid);
     let mut command = Command::new(&pve.commands.vzdump);
@@ -589,6 +608,7 @@ async fn backup(
         output,
         run,
         record,
+        parents: fetched.files,
         main_name: String::new(),
         nodes: BTreeMap::new(),
         marked: Vec::new(),
@@ -603,6 +623,136 @@ async fn backup(
     }
     .drive()
     .await
+}
+
+/// The directory of the parent tables of one job; it goes with the job.
+struct ParentDir(PathBuf);
+
+impl ParentDir {
+    const STALE: Duration = Duration::from_secs(24 * 3600);
+
+    fn new(paths: &crate::Paths, job_id: &str) -> ParentDir {
+        let root = paths.state_dir.join("vm-parent");
+        let dir = root.join(job_id);
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let old = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Self::STALE);
+                if old || entry.path() == dir {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        ParentDir(dir)
+    }
+}
+
+impl Drop for ParentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Asks the server for the tables of the parent the record names. Anything
+/// but tables the record vouches for is an answer that sends every disk to a
+/// full read; a server that breaks the rules of the stream is reported as an
+/// error. `Err` is a stop of the job while it waited.
+async fn fetch_parent(
+    ctx: &JobCtx,
+    pve: &PveJobs,
+    dir: &ParentDir,
+    snapshot: &BlobId,
+    record: &ConsumerRecord,
+    deadline: Deadline,
+) -> Result<FetchedParent, Box<JobFinished>> {
+    let flag = ctx.cancel_flag();
+    let work = tokio::time::timeout(
+        PARENT_TABLE_DEADLINE,
+        pve.parent_tables.fetch(
+            ctx.job_id(),
+            snapshot,
+            &record.disks,
+            ParentPurpose::Parent,
+            &dir.0,
+        ),
+    );
+    let stopped = async {
+        while !flag.load(Ordering::Relaxed) && !deadline.expired() {
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = stopped => {
+            return Err(Box::new(if flag.load(Ordering::Relaxed) {
+                interrupted(ctx)
+            } else {
+                time_limit(deadline.limit().as_secs())
+            }));
+        }
+    };
+    let unusable = |level: JobEventLevel, kind: &str, text: &str| {
+        ctx.event(level, kind, b"", "", text);
+        FetchedParent {
+            answer: ParentAnswer::Unavailable,
+            files: BTreeMap::new(),
+        }
+    };
+    Ok(match result {
+        Ok(Ok(fetched)) => {
+            if let ParentAnswer::Ok { disks } = &fetched.answer {
+                for (name, got) in disks {
+                    if record
+                        .disks
+                        .iter()
+                        .any(|d| d.name == *name && d.table != got.digest)
+                    {
+                        ctx.event(
+                            JobEventLevel::Error,
+                            "parent_table_digest_mismatch",
+                            b"",
+                            "",
+                            &format!(
+                                "disk {name}: the table the server sent for snapshot {} is not the one this agent recorded; the disk is read in full",
+                                hex32(snapshot)
+                            ),
+                        );
+                    }
+                }
+            }
+            fetched
+        }
+        Ok(Err(ParentError::Malformed(text))) => unusable(
+            JobEventLevel::Error,
+            "parent_table_malformed",
+            &format!(
+                "the parent tables of snapshot {} are refused: {text}",
+                hex32(snapshot)
+            ),
+        ),
+        Ok(Err(ParentError::Unavailable(text))) => unusable(
+            JobEventLevel::Warning,
+            "parent_table_unavailable",
+            &format!(
+                "the parent tables of snapshot {} are not available: {text}",
+                hex32(snapshot)
+            ),
+        ),
+        Err(_) => unusable(
+            JobEventLevel::Warning,
+            "parent_table_unavailable",
+            "the server did not send the parent tables in time",
+        ),
+    })
 }
 
 enum Wake {
@@ -652,6 +802,8 @@ struct Job<'a> {
     output: Output,
     run: VmRun,
     record: RecordRead,
+    /// The files of the chunk tables of the parent, by canonical disk name.
+    parents: BTreeMap<String, PathBuf>,
     /// `snapshot-access:{storeid}`, the bitmap PVE keeps for this storage.
     main_name: String,
     /// The monitor node that holds the main bitmap of each disk, as seen
@@ -774,6 +926,12 @@ impl Job<'_> {
     /// vzdump failing after the commit.
     fn finished(&self, outcome: &BackupOutcome, late: Option<&str>) -> JobFinished {
         let mut finished = written(self.ctx, outcome);
+        if let Some(parent) = self.run.disk_infos().iter().find_map(|d| match d.plan {
+            VmReadPlan::Incremental { parent } => Some(parent),
+            _ => None,
+        }) {
+            finished.parent_id = hex32(&parent);
+        }
         let mut warn = |kind: &str, text: &str| {
             self.ctx.event(JobEventLevel::Warning, kind, b"", "", text);
             finished.warnings_total += 1;
@@ -825,8 +983,9 @@ impl Job<'_> {
     ) -> Result<BTreeMap<String, String>, Refused> {
         self.main_name = format!("snapshot-access:{storeid}");
         let mut facts: BTreeMap<String, DiskFacts> = BTreeMap::new();
+        let mut qmp = None;
         if self.target.running {
-            let mut qmp = self.qmp().await.ok();
+            qmp = self.qmp().await.ok();
             for device in devices {
                 let bitmap = match qmp.as_mut() {
                     Some(qmp) => match qmp.bitmap_state(&device.pve, &self.main_name).await {
@@ -855,16 +1014,57 @@ impl Job<'_> {
             vm_running: self.target.running,
             disks: facts,
         };
-        match self.run.open(input) {
-            Ok(answers) => Ok(answers
-                .into_iter()
-                .map(|(disk, answer)| (disk, answer.to_owned()))
-                .collect()),
-            Err(refusal) => Err(refuse(
+        let answers = self.run.open(input).map_err(|refusal| {
+            refuse(
                 "vm_refused",
                 &format!("the provider's request was refused ({})", refusal.code()),
-            )),
+            )
+        })?;
+        self.forget_markers(&mut qmp).await?;
+        drop(qmp);
+        Ok(answers
+            .into_iter()
+            .map(|(disk, answer)| (disk, answer.to_owned()))
+            .collect())
+    }
+
+    /// Proxmox VE drops the main bitmap of a disk it is told `new` for and
+    /// starts an empty one, and a run that fails merges only the writes since
+    /// into it. No marker may outlive the bitmap it vouched for, so every
+    /// marker of these disks goes before PVE sets the access up; the next run
+    /// of such a disk reads in full until some run commits. Where the markers
+    /// of a recorded disk cannot be removed the job stops, because answering
+    /// `new` would leave a record and a marker that vouch for a bitmap that no
+    /// longer holds the changes since the parent.
+    async fn forget_markers(&self, qmp: &mut Option<Qmp>) -> Result<(), Refused> {
+        if !self.target.running {
+            return Ok(());
         }
+        let recorded: Vec<&str> = match &self.record {
+            RecordRead::Found(r) => r.disks.iter().map(|d| d.name.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        let stop = |disk: &str, why: &str| {
+            refuse(
+                "vm_marker_failed",
+                &format!(
+                    "The markers of disk {disk} could not be removed before Proxmox VE starts a new bitmap ({why}). No snapshot was written."
+                ),
+            )
+        };
+        for disk in self.run.recreated() {
+            match (self.nodes.get(&disk), qmp.as_mut()) {
+                (Some(node), Some(qmp)) => qmp
+                    .drop_markers(node, &[])
+                    .await
+                    .map_err(|e| stop(&disk, &e.to_string()))?,
+                _ if recorded.contains(&disk.as_str()) => {
+                    return Err(stop(&disk, "the monitor did not show its bitmap node"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// `backup_vm`: reads every disk through its export and answers when the
@@ -934,25 +1134,33 @@ impl Job<'_> {
         self.order = plans.iter().map(|(name, _)| name.clone()).collect();
         self.marked = volumes
             .iter()
-            .filter(|v| v.bitmap_mode != lodestore_format::vm_binding::VmBitmapMode::None)
+            .filter(|v| v.bitmap_mode != VmBitmapMode::None)
             .map(|v| (v.pve.clone(), self.nodes.get(&v.device).cloned()))
             .collect();
+        if let Some((name, VmReadPlan::FailRestart(reason))) = plans
+            .iter()
+            .find(|(_, plan)| matches!(plan, VmReadPlan::FailRestart(_)))
+        {
+            self.refuse(failed(
+                "vm_incremental_failed",
+                &format!(
+                    "disk {name}: Proxmox VE reuses a bitmap this backup cannot read an increment from ({}); the next backup reads the disk in full",
+                    reason.as_str()
+                ),
+            ));
+            let actions = self.run.disk_failed(name, DiskFailure::Read);
+            self.exec(actions, &mut reply).await;
+            return;
+        }
         for (name, plan) in plans {
             let Some(volume) = volumes.iter().find(|v| v.device == name) else {
                 continue;
             };
-            let read = match plan {
-                VmReadPlan::Full(reason) => self.read_disk(&name, volume, reason).await,
-                _ => Err(Box::new((
-                    DiskFailure::Read,
-                    failed("backup_failed", "the disk cannot be read as the plan says"),
-                ))),
-            };
-            match read {
+            match self.read_disk(&name, volume, plan).await {
                 Ok(outcome) => {
                     let done = DiskDone {
                         digest: outcome.digest,
-                        incremental: false,
+                        incremental: matches!(plan, VmReadPlan::Incremental { .. }),
                         compare: None,
                     };
                     self.disks.push((name.clone(), outcome));
@@ -975,26 +1183,67 @@ impl Job<'_> {
         reply.ok();
     }
 
+    /// Reads one disk through its export: in full, or only the dirty parts of
+    /// a reused one on top of the table of the parent. An increment that
+    /// fails leaves a reason in the record through the state machine, so that
+    /// the next run does not fail the same way.
     async fn read_disk(
         &mut self,
         name: &str,
         volume: &VmVolume,
-        reason: FullReason,
+        plan: VmReadPlan,
     ) -> Result<VmDiskOutcome, Box<(DiskFailure, JobFinished)>> {
-        let unreadable = |what: String| {
+        let incremental = matches!(plan, VmReadPlan::Incremental { .. });
+        let broken = |what: String| {
+            let code = if incremental {
+                "vm_incremental_failed"
+            } else {
+                "backup_failed"
+            };
             Box::new((
                 DiskFailure::Read,
-                failed("backup_failed", &format!("disk {name}: {what}")),
+                failed(code, &format!("disk {name}: {what}")),
             ))
         };
-        let uri = NbdUri {
-            socket: volume.nbd_path.clone(),
-            export: volume.pve.clone(),
+        let (parent, reason, mut table) = match plan {
+            VmReadPlan::Full(reason) => (None, Some(reason), None),
+            VmReadPlan::Incremental { parent } => {
+                let path = self
+                    .parents
+                    .get(name)
+                    .ok_or_else(|| broken("the table of the parent is missing".into()))?;
+                let table = FileTable::open(path).map_err(|e| broken(e.to_string()))?;
+                (Some(parent), None, Some(table))
+            }
+            VmReadPlan::FailRestart(_) => {
+                return Err(broken("the disk cannot be read as the plan says".into()));
+            }
         };
-        let client = Client::connect(&uri, &[], Limits::default())
-            .await
-            .map_err(|e| unreadable(e.to_string()))?;
-        let mut source = NbdSource::new(client).trim_after_read(true);
+        let mut source = if incremental {
+            let bitmap = volume
+                .bitmap_name
+                .as_deref()
+                .ok_or_else(|| broken("the export names no bitmap".into()))?;
+            let stream = tokio::time::timeout(QMP_WAIT, UnixStream::connect(&volume.nbd_path))
+                .await
+                .map_err(|_| broken("the export did not answer in time".into()))?
+                .map_err(|e| broken(e.to_string()))?;
+            let client =
+                Client::handshake_dirty_only(stream, &volume.pve, bitmap, Limits::default())
+                    .await
+                    .map_err(|e| broken(e.to_string()))?;
+            NbdSource::dirty_only(client)
+        } else {
+            let uri = NbdUri {
+                socket: volume.nbd_path.clone(),
+                export: volume.pve.clone(),
+            };
+            let client = Client::connect(&uri, &[], Limits::default())
+                .await
+                .map_err(|e| broken(e.to_string()))?;
+            NbdSource::new(client)
+        }
+        .trim_after_read(true);
         let ctx = self.ctx;
         let cell = ctx.progress_cell();
         let progress = move |p: &BackupProgress| record_progress(&cell, p);
@@ -1004,17 +1253,28 @@ impl Job<'_> {
             deadline: Some(self.deadline),
             ..Default::default()
         };
+        let parent = parent
+            .zip(table.as_mut())
+            .map(|(snapshot_id, table)| VmDiskParent { snapshot_id, table });
         let outcome = self
             .writer
-            .vm_disk(name, &mut source, None, Some(reason), options, &progress)
+            .vm_disk(name, &mut source, parent, reason, options, &progress)
             .await;
         let _ = source.into_client().disconnect().await;
         outcome.map_err(|e| {
-            let failure = match e {
-                lodestore_format::Error::PartialChunk { .. } => DiskFailure::PartialChunk,
-                _ => DiskFailure::Read,
+            let (failure, code) = match &e {
+                Error::PartialChunk { .. } => (DiskFailure::PartialChunk, "vm_partial_chunk"),
+                Error::InvalidInput(_) if incremental => {
+                    (DiskFailure::ParentChunkMissing, "vm_incremental_failed")
+                }
+                _ if incremental => (DiskFailure::Read, "vm_incremental_failed"),
+                _ => (DiskFailure::Read, "backup_failed"),
             };
-            Box::new((failure, backup_error(ctx, e)))
+            let finished = match e {
+                Error::Interrupted | Error::DeadlineExceeded { .. } => backup_error(ctx, e),
+                e => failed(code, &format!("disk {name}: {e}")),
+            };
+            Box::new((failure, finished))
         })
     }
 

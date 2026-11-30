@@ -223,6 +223,12 @@ impl FakeQmp {
         });
     }
 
+    pub fn remove_bitmap(&self, node: &str, name: &str) {
+        let mut state = self.state();
+        let node = state.node_mut(node).expect("a node of the fake");
+        node.bitmaps.retain(|b| b.name != name);
+    }
+
     pub fn bitmaps(&self, node: &str) -> Vec<FakeBitmap> {
         let mut state = self.state();
         state

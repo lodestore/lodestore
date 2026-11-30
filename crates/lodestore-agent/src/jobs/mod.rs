@@ -30,6 +30,7 @@ pub mod ct_restore;
 pub(crate) mod distrusted;
 pub mod fetch;
 pub(crate) mod own_shards;
+pub mod parent_table;
 pub mod priority;
 pub mod restore;
 pub mod runner;

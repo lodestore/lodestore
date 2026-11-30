@@ -1,17 +1,22 @@
 #![cfg(target_os = "linux")]
+#![allow(clippy::single_range_in_vec_init)]
 
-use crate::common::fake_qmp::{FakeQmp, MAIN_BITMAP};
+use crate::common::fake_qmp::{FakeQmp, Hostile, MAIN_BITMAP};
 use crate::common::{TestAgent, local_agent, short_socket_dir};
 
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
 use lodestore_agent::jobs::JobHub;
 use lodestore_agent::jobs::ct_backup::{PveCommands, PveJobs};
+use lodestore_agent::jobs::parent_table::{
+    BoxFuture, FetchedParent, ParentError, ParentTables, assemble,
+};
 use lodestore_agent::jobs::vm_backup::{bitmap_facts, read_record};
 use lodestore_agent::pve::install::embedded_plugin_hash;
 use lodestore_agent::pve::qmp::Qmp;
@@ -20,14 +25,19 @@ use lodestore_agent::session::CAPABILITIES;
 use lodestore_agent::socket;
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId};
 use lodestore_format::image::{ChunkRef, FullReason, ReadMode};
+use lodestore_format::index::parse_hex32;
 use lodestore_format::reader::Reader;
 use lodestore_format::repo::Repository;
 use lodestore_format::source::{SourceKey, decode};
 use lodestore_format::store::LocalFsStore;
-use lodestore_format::vm::{self, ConsumerRecord, FsFreeze, VmMode, VmSnapshot, load_vm_disk};
-use lodestore_format::vm_binding::{BitmapState, RecordRead};
+use lodestore_format::vm::{
+    self, ConsumerRecord, FsFreeze, RecordDisk, VmMode, VmSnapshot, load_vm_disk,
+};
+use lodestore_format::vm_binding::{BitmapState, ParentPurpose, RecordRead};
 use lodestore_nbd::{Limits, MemExport, serve};
+use lodestore_proto::agent::v1 as pb;
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
+use lodestore_proto::agent::v1::parent_table_batch::Body as BatchBody;
 use lodestore_proto::agent::v1::server_message::Body as ServerBody;
 use lodestore_proto::agent::v1::{
     AgentMessage, JobAssign, JobEvent, JobEventLevel, JobFinished, JobOutcome, JobSpec,
@@ -43,6 +53,7 @@ const NODE: &str = "pve1";
 const VMID: u32 = 104;
 const GENID: &str = "5d8f5c0e-7b35-4c0d-9d5c-0d1f0e6f9a42";
 const MIB: usize = 1 << 20;
+const KIB: usize = 1 << 10;
 
 const STORAGE_CFG: &str = "dir: local\n\tpath /var/lib/vz\n\tcontent iso,backup\n\nlvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent images,rootdir\n\nlvmthin: fast\n\tthinpool fast\n\tvgname ssd\n\tcontent images\n\ndir: plain\n\tpath /srv\n\tcontent backup\n";
 
@@ -85,10 +96,193 @@ fn default_conf() -> String {
     ])
 }
 
+/// What the export of a disk serves from now on; each connection takes a copy.
+struct Spec {
+    data: Vec<u8>,
+    /// Dirty ranges of the reused export of Proxmox VE, which is strict.
+    bitmap: Option<Vec<Range<u64>>>,
+    fail_after: Option<u64>,
+}
+
+#[derive(Default)]
+struct Reads {
+    bytes: AtomicU64,
+    outside: AtomicU64,
+    closed: AtomicUsize,
+}
+
 struct Export {
     pve: String,
     nbd: String,
-    data: Vec<u8>,
+    spec: Arc<Mutex<Spec>>,
+    reads: Arc<Reads>,
+}
+
+impl Export {
+    fn data(&self) -> Vec<u8> {
+        self.spec.lock().unwrap().data.clone()
+    }
+
+    fn len(&self) -> usize {
+        self.spec.lock().unwrap().data.len()
+    }
+}
+
+/// The tables of the parent as the server would stream them, with faults a
+/// lying or broken server shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    Lie,
+    Verdict(pb::ParentTableVerdict),
+    Down,
+    SkippedBatch,
+    RepeatedBatch,
+    ShortId,
+    ExtraEntry,
+    OtherName,
+    OtherSize,
+    HugeHead,
+}
+
+struct TestParents {
+    repo_root: PathBuf,
+    password: String,
+    fault: Mutex<Fault>,
+    asked: AtomicUsize,
+    hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl TestParents {
+    async fn tables(
+        &self,
+        snapshot: &BlobId,
+        disks: &[RecordDisk],
+    ) -> Vec<(String, u64, Vec<Vec<u8>>)> {
+        let store = LocalFsStore::new(self.repo_root.clone());
+        let repo = Repository::open(&store, self.password.as_bytes())
+            .await
+            .unwrap();
+        let mut reader = Reader::open(&store, repo.read_keys().duplicate(), repo.config()).unwrap();
+        let mut out = Vec::new();
+        for disk in disks {
+            let image = load_vm_disk(&mut reader, snapshot, &disk.name)
+                .await
+                .unwrap();
+            let ids = image
+                .layout
+                .chunk_table()
+                .unwrap()
+                .into_iter()
+                .map(|entry| match entry {
+                    ChunkRef::Zero => Vec::new(),
+                    ChunkRef::Data(id) => id.to_vec(),
+                })
+                .collect();
+            out.push((disk.name.clone(), disk.size, ids));
+        }
+        out
+    }
+}
+
+fn head(verdict: pb::ParentTableVerdict, disks: &[(String, u64)]) -> pb::ParentTableBatch {
+    pb::ParentTableBatch {
+        body: Some(BatchBody::Head(pb::ParentTableHead {
+            verdict: verdict as i32,
+            disks: disks
+                .iter()
+                .map(|(name, size)| pb::ParentDisk {
+                    name: name.clone(),
+                    size: *size,
+                    chunks: size.div_ceil(4 << 20),
+                })
+                .collect(),
+        })),
+    }
+}
+
+fn ids_batch(disk: &str, first: u64, ids: Vec<Vec<u8>>) -> pb::ParentTableBatch {
+    pb::ParentTableBatch {
+        body: Some(BatchBody::Chunks(pb::ParentTableChunks {
+            disk: disk.into(),
+            first,
+            ids,
+        })),
+    }
+}
+
+impl ParentTables for TestParents {
+    fn fetch<'a>(
+        &'a self,
+        _job_id: &'a str,
+        snapshot: &'a BlobId,
+        disks: &'a [RecordDisk],
+        _purpose: ParentPurpose,
+        dir: &'a Path,
+    ) -> BoxFuture<'a, Result<FetchedParent, ParentError>> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.hook.lock().unwrap().as_ref() {
+                hook();
+            }
+            let fault = *self.fault.lock().unwrap();
+            if fault == Fault::Down {
+                return Err(ParentError::Unavailable("the server is down".into()));
+            }
+            let mut tables = self.tables(snapshot, disks).await;
+            let mut named: Vec<(String, u64)> =
+                tables.iter().map(|(n, s, _)| (n.clone(), *s)).collect();
+            let ok = pb::ParentTableVerdict::Ok;
+            let mut batches = Vec::new();
+            match fault {
+                Fault::Verdict(verdict) => batches.push(head(verdict, &[])),
+                _ => {
+                    match fault {
+                        Fault::Lie => {
+                            for (_, _, ids) in &mut tables {
+                                if let Some(id) = ids.iter_mut().find(|id| !id.is_empty()) {
+                                    *id = vec![0xee; 32];
+                                }
+                            }
+                        }
+                        Fault::ShortId => tables[0].2[0] = vec![1; 31],
+                        Fault::ExtraEntry => tables[0].2.push(vec![2; 32]),
+                        Fault::OtherName => named[1].0 = "scsi9".into(),
+                        Fault::OtherSize => named[0].1 += 4 << 20,
+                        Fault::HugeHead => {
+                            named = (0..64).map(|n| (format!("scsi{n}"), 16 << 40)).collect();
+                        }
+                        _ => {}
+                    }
+                    batches.push(head(ok, &named));
+                    let part = if matches!(fault, Fault::SkippedBatch | Fault::RepeatedBatch) {
+                        1
+                    } else {
+                        usize::MAX
+                    };
+                    for (name, _, ids) in &tables {
+                        let mut parts: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+                        let mut first = 0;
+                        for chunk in ids.chunks(part.min(ids.len().max(1))) {
+                            parts.push((first, chunk.to_vec()));
+                            first += chunk.len() as u64;
+                        }
+                        match fault {
+                            Fault::SkippedBatch if parts.len() > 1 => {
+                                parts.remove(1);
+                            }
+                            Fault::RepeatedBatch => parts.insert(0, parts[0].clone()),
+                            _ => {}
+                        }
+                        for (first, ids) in parts {
+                            batches.push(ids_batch(name, first, ids));
+                        }
+                    }
+                }
+            }
+            assemble(tokio_stream::iter(batches.into_iter().map(Ok)), disks, dir).await
+        })
+    }
 }
 
 /// A Proxmox VE node in temporary directories: `/etc/pve` with VM 104 on
@@ -105,6 +299,9 @@ struct Lab {
     servers: Vec<tokio::task::JoinHandle<()>>,
     seen: Mutex<Vec<AgentMessage>>,
     jobs: AtomicUsize,
+    parents: Arc<TestParents>,
+    policy: Mutex<String>,
+    distrusted: Mutex<Vec<Vec<u8>>>,
     shutdown: CancellationToken,
     _socket_dir: tempfile::TempDir,
 }
@@ -124,6 +321,15 @@ impl Lab {
     }
 
     async fn with(running: bool) -> Lab {
+        Lab::build(running, 5 * MIB + 17, 3 * MIB).await
+    }
+
+    /// Disks of 12 and 3 MiB: three chunks of the first one, the middle one a hole.
+    async fn incremental() -> Lab {
+        Lab::build(true, 12 * MIB, 3 * MIB).await
+    }
+
+    async fn build(running: bool, first: usize, second: usize) -> Lab {
         let tmp = tempfile::tempdir().unwrap();
         let agent = local_agent(&tmp.path().join("agent")).await;
         let (pve, perl) = (tmp.path().join("pve"), tmp.path().join("perl"));
@@ -193,6 +399,13 @@ impl Lab {
         write(&tmp.path().join("space"), "1000000000 1000000 999000000\n");
         write(&tmp.path().join("lvs.out"), "  12.00\n");
 
+        let parents = Arc::new(TestParents {
+            repo_root: agent.repo_root.clone(),
+            password: agent.password.clone(),
+            fault: Mutex::new(Fault::None),
+            asked: AtomicUsize::new(0),
+            hook: Mutex::new(None),
+        });
         let hub = JobHub::open(&agent.paths, &agent.agent_id).unwrap();
         let socket_dir = short_socket_dir();
         let socket_path = socket_dir.path().join("a.sock");
@@ -212,6 +425,7 @@ impl Lab {
             sys_root: tmp.path().join("sys"),
             socket: socket_path.clone(),
             run_root: run.path().to_path_buf(),
+            parent_tables: Arc::clone(&parents) as Arc<dyn ParentTables>,
         });
         let shutdown = CancellationToken::new();
         tokio::spawn(socket::serve_with(
@@ -231,11 +445,14 @@ impl Lab {
             servers: Vec::new(),
             seen: Mutex::new(Vec::new()),
             jobs: AtomicUsize::new(0),
+            parents,
+            policy: Mutex::new("vm".into()),
+            distrusted: Mutex::new(Vec::new()),
             shutdown,
             _socket_dir: socket_dir,
         };
-        lab.disk("scsi0", pattern(5 * MIB + 17, 1));
-        lab.disk("scsi1", pattern(3 * MIB, 2));
+        lab.disk("scsi0", pattern(first, 1));
+        lab.disk("scsi1", pattern(second, 2));
         lab.scenario(json!({}));
         lab
     }
@@ -254,13 +471,34 @@ impl Lab {
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join(format!("{VMID}-nbd.backup-access"));
         let listener = UnixListener::bind(&socket).unwrap();
-        let (served, export_name) = (data.clone(), pve.clone());
+        let spec = Arc::new(Mutex::new(Spec {
+            data,
+            bitmap: None,
+            fail_after: None,
+        }));
+        let reads = Arc::new(Reads::default());
+        let (served, seen, export_name) = (Arc::clone(&spec), Arc::clone(&reads), pve.clone());
         self.servers.push(tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (data, name) = (served.clone(), export_name.clone());
+                let (served, seen, name) =
+                    (Arc::clone(&served), Arc::clone(&seen), export_name.clone());
                 tokio::spawn(async move {
+                    let (data, bitmap, fail_after) = {
+                        let spec = served.lock().unwrap();
+                        (spec.data.clone(), spec.bitmap.clone(), spec.fail_after)
+                    };
                     let mut export = MemExport::new(data).with_name(&name);
+                    if let Some(ranges) = bitmap {
+                        export = export.with_bitmap(MAIN_BITMAP, ranges).pve_strict(true);
+                    }
+                    if let Some(after) = fail_after {
+                        export = export.fail_reads_after(after);
+                    }
                     let _ = serve(stream, &mut export, &Limits::default()).await;
+                    seen.bytes.fetch_add(export.bytes_read(), Ordering::SeqCst);
+                    seen.outside
+                        .fetch_add(export.reads_outside_dirty(), Ordering::SeqCst);
+                    seen.closed.fetch_add(1, Ordering::SeqCst);
                 });
             }
         }));
@@ -270,8 +508,63 @@ impl Lab {
                 "{}/{VMID}.backup-access.{pid}//{VMID}-nbd.backup-access",
                 self.run.path().display()
             ),
-            data,
+            spec,
+            reads,
         });
+    }
+
+    /// The next job reads these ranges of disk `i` as dirty, from a strict
+    /// export of Proxmox VE, and finds the bytes changed.
+    fn dirty(&self, i: usize, ranges: &[Range<usize>]) {
+        let mut spec = self.exports[i].spec.lock().unwrap();
+        for range in ranges {
+            for byte in &mut spec.data[range.clone()] {
+                *byte ^= 0x5a;
+            }
+        }
+        spec.bitmap = Some(
+            ranges
+                .iter()
+                .map(|r| r.start as u64..r.end as u64)
+                .collect(),
+        );
+    }
+
+    fn clean_exports(&self) {
+        for export in &self.exports {
+            let mut spec = export.spec.lock().unwrap();
+            spec.bitmap = None;
+            spec.fail_after = None;
+        }
+    }
+
+    fn resize(&self, i: usize, len: usize) {
+        self.exports[i].spec.lock().unwrap().data.resize(len, 7);
+    }
+
+    /// The bytes and the reads outside the dirty parts the exports served
+    /// since the last call, once `connections` of them have closed.
+    async fn take_reads(&self, connections: usize) -> (u64, u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let closed: usize = self
+                .exports
+                .iter()
+                .map(|e| e.reads.closed.load(Ordering::SeqCst))
+                .sum();
+            if closed >= connections || tokio::time::Instant::now() > deadline {
+                assert_eq!(closed, connections, "connections to the exports");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.exports.iter().fold((0, 0), |(bytes, outside), e| {
+            e.reads.closed.store(0, Ordering::SeqCst);
+            (
+                bytes + e.reads.bytes.swap(0, Ordering::SeqCst),
+                outside + e.reads.outside.swap(0, Ordering::SeqCst),
+            )
+        })
     }
 
     fn conf(&self, text: &str) {
@@ -305,17 +598,12 @@ impl Lab {
         let devices: serde_json::Map<String, Value> = self
             .exports
             .iter()
-            .map(|e| (e.pve.clone(), json!({"size": e.data.len()})))
+            .map(|e| (e.pve.clone(), json!({"size": e.len()})))
             .collect();
         let volumes: serde_json::Map<String, Value> = self
             .exports
             .iter()
-            .map(|e| {
-                (
-                    e.pve.clone(),
-                    json!({"size": e.data.len(), "nbd-path": e.nbd}),
-                )
-            })
+            .map(|e| (e.pve.clone(), json!({"size": e.len(), "nbd-path": e.nbd})))
             .collect();
         let config = std::fs::read_to_string(
             self.pve
@@ -370,7 +658,8 @@ impl Lab {
         self.hub.handle(ServerBody::JobAssign(JobAssign {
             job_id: format!("job-vm-{}", self.jobs.fetch_add(1, Ordering::Relaxed)),
             spec: Some(JobSpec {
-                policy_name: "vm".into(),
+                policy_name: self.policy.lock().unwrap().clone(),
+                distrusted_shards: self.distrusted.lock().unwrap().clone(),
                 source: Some(SourceSelector {
                     r#type: "proxmox-vm".into(),
                     vmids: vec![VMID],
@@ -453,6 +742,89 @@ impl Lab {
         let id = entries[0].id;
         let snap = VmSnapshot::open(&mut reader, &id).await.unwrap();
         (id, snap, entries[0].snapshot.clone())
+    }
+
+    /// What the snapshot `id` holds, among the several the repository may have.
+    async fn snapshot_of(&self, id: &BlobId) -> VmSnapshot {
+        let (store, repo) = self.reader().await;
+        let mut reader = Reader::open(&store, repo.read_keys().duplicate(), repo.config()).unwrap();
+        VmSnapshot::open(&mut reader, id).await.unwrap()
+    }
+
+    /// How each disk of snapshot `id` was read and why in full.
+    async fn modes(&self, id: &BlobId) -> Vec<(String, ReadMode, Option<FullReason>)> {
+        self.snapshot_of(id)
+            .await
+            .disks
+            .iter()
+            .map(|d| (d.name.clone(), d.read_mode, d.full_reason))
+            .collect()
+    }
+
+    async fn assert_full(&self, id: &BlobId, reason: FullReason) {
+        for (name, mode, why) in self.modes(id).await {
+            assert_eq!((mode, why), (ReadMode::Full, Some(reason)), "{name}");
+        }
+    }
+
+    /// Both disks of snapshot `id` hold what the exports hold now.
+    async fn assert_bytes(&self, id: &BlobId) {
+        for (name, i) in [("scsi0", 0), ("scsi1", 1)] {
+            assert!(
+                self.disk_bytes(id, name).await == self.exports[i].data(),
+                "the disk {name} differs"
+            );
+        }
+    }
+
+    /// A job that succeeds, and the snapshot it wrote.
+    async fn succeed(&self) -> (JobFinished, BlobId) {
+        let done = self.run().await;
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+        let id = blob(&done.snapshot_id);
+        (done, id)
+    }
+
+    /// The first backup of the VM: it leaves a record and a marker.
+    async fn first(&self) -> BlobId {
+        let (_, id) = self.succeed().await;
+        self.qmp.teardown_access();
+        self.take_reads(2).await;
+        id
+    }
+
+    /// The directories of parent tables still under the state directory.
+    fn parent_dirs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.agent.paths.state_dir.join("vm-parent"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+
+    fn consumer_markers(&self) -> Vec<(String, Vec<String>)> {
+        ["fmt-scsi0", "fmt-scsi1"]
+            .into_iter()
+            .map(|n| (n.to_owned(), self.node_markers(n)))
+            .collect()
+    }
+
+    fn fault(&self, fault: Fault) {
+        *self.parents.fault.lock().unwrap() = fault;
+    }
+
+    /// The VM moves to node `pve2`: its configuration, the plugin of the
+    /// node and the name of the node, while the record and the monitor stay.
+    fn migrate(&self) {
+        std::fs::rename(self.pve.join("nodes/pve1"), self.pve.join("nodes/pve2")).unwrap();
+        std::fs::copy(
+            self.pve.join("lodestore/plugin/pve1"),
+            self.pve.join("lodestore/plugin/pve2"),
+        )
+        .unwrap();
+        write(
+            &self.pve.join(".members"),
+            &json!({"nodename": "pve2", "cluster": {"name": "lab"}, "nodelist": {"pve2": {"online": 1}}})
+                .to_string(),
+        );
     }
 
     async fn disk_bytes(&self, id: &BlobId, name: &str) -> Vec<u8> {
@@ -546,14 +918,14 @@ async fn vm_backup_writes_vm_snapshot() {
     for (info, export) in snap.disks.iter().zip(&lab.exports) {
         assert_eq!(info.read_mode, ReadMode::Full);
         assert_eq!(info.full_reason, Some(FullReason::NoParent));
-        assert_eq!(info.size, export.data.len() as u64);
+        assert_eq!(info.size, export.len() as u64);
         let name = if info.name == "scsi0" {
             "scsi0"
         } else {
             "scsi1"
         };
         assert!(
-            lab.disk_bytes(&id, name).await == export.data,
+            lab.disk_bytes(&id, name).await == export.data(),
             "the disk {name} differs"
         );
     }
@@ -960,7 +1332,7 @@ async fn vm_backup_tpm_full() {
     let tpm = &snap.disks[2];
     assert_eq!(tpm.read_mode, ReadMode::Full);
     assert_eq!(tpm.full_reason, Some(FullReason::TpmState));
-    assert!(lab.disk_bytes(&id, "tpmstate0").await == lab.exports[2].data);
+    assert!(lab.disk_bytes(&id, "tpmstate0").await == lab.exports[2].data());
     assert!(
         lab.events("vzdump_output").iter().any(|e| e
             .message
@@ -977,4 +1349,391 @@ async fn vm_backup_tpm_full() {
             .all(|(_, args)| !args.to_string().contains("tpmstate0")),
         "the monitor was asked about the TPM state"
     );
+}
+
+// The increment of a machine from the parent the server vouches for (ADR 0009).
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_reads_only_dirty() {
+    let lab = Lab::incremental().await;
+    lab.qmp.cbw_on_setup();
+    let x = lab.first().await;
+
+    lab.dirty(0, &[0..4 * MIB, 8 * MIB..12 * MIB]);
+    lab.dirty(1, &[]);
+    let (done, y) = lab.succeed().await;
+    assert_eq!(done.parent_id, hex(&x), "{done:?}");
+    let snap = lab.snapshot_of(&y).await;
+    for disk in &snap.disks {
+        assert_eq!(disk.read_mode, ReadMode::Incremental, "{}", disk.name);
+        assert_eq!(disk.full_reason, None, "{}", disk.name);
+    }
+    assert_eq!(snap.disks[0].bytes_read, 8 * MIB as u64);
+    assert_eq!(snap.disks[1].bytes_read, 0);
+    lab.assert_bytes(&y).await;
+    assert_eq!(lab.take_reads(2).await, (8 * MIB as u64, 0));
+    assert!(lab.parent_dirs().is_empty(), "{:?}", lab.parent_dirs());
+    assert_eq!(lab.record().snapshot, y);
+    lab.qmp.teardown_access();
+    for (node, markers) in lab.consumer_markers() {
+        assert_eq!(markers, [vm::marker_name(&y)], "{node}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_server_lie() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.fault(Fault::Lie);
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::ParentUnverified).await;
+    lab.assert_bytes(&y).await;
+    let events = lab.events("parent_table_digest_mismatch");
+    assert_eq!(events.len(), 2, "{events:?}");
+    for event in &events {
+        assert_eq!(event.level, JobEventLevel::Error as i32);
+        assert!(event.message.contains(&hex(&x)), "{event:?}");
+        assert!(!event.message.contains(&HEXLOWER.encode(&[0xee; 32])));
+    }
+    assert!(lab.events("parent_table_malformed").is_empty());
+    assert!(lab.parent_dirs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_verdicts() {
+    use pb::ParentTableVerdict as V;
+    let lab = Lab::new().await;
+    lab.first().await;
+    for (fault, reason) in [
+        (Fault::Verdict(V::Unverified), FullReason::ParentUnverified),
+        (Fault::Verdict(V::Unreliable), FullReason::ParentUnreliable),
+        (Fault::Verdict(V::NotNewest), FullReason::ParentNotNewest),
+        (Fault::Verdict(V::NotFound), FullReason::ParentUnverified),
+        (Fault::Verdict(V::OtherSource), FullReason::ParentUnverified),
+        (Fault::Down, FullReason::ParentUnverified),
+    ] {
+        lab.fault(fault);
+        let (_, id) = lab.succeed().await;
+        lab.take_reads(2).await;
+        lab.assert_full(&id, reason).await;
+        lab.assert_bytes(&id).await;
+    }
+    assert_eq!(lab.parents.asked.load(Ordering::SeqCst), 6);
+}
+
+/// Each fault in turn makes the server's stream unusable; the job writes a
+/// full snapshot, says so as an error and leaves no table file behind.
+async fn malformed(lab: &Lab, faults: &[Fault]) {
+    let mut parent = lab.first().await;
+    for fault in faults {
+        lab.fault(*fault);
+        let (_, id) = lab.succeed().await;
+        lab.take_reads(2).await;
+        lab.assert_full(&id, FullReason::ParentUnverified).await;
+        lab.assert_bytes(&id).await;
+        let events = lab.events("parent_table_malformed");
+        assert_eq!(events.len(), 1, "{fault:?}: {events:?}");
+        assert_eq!(events[0].level, JobEventLevel::Error as i32);
+        assert!(events[0].message.contains(&hex(&parent)), "{events:?}");
+        assert!(lab.events("parent_table_digest_mismatch").is_empty());
+        assert!(lab.parent_dirs().is_empty(), "{fault:?}");
+        parent = id;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_malformed_stream() {
+    let lab = Lab::incremental().await;
+    malformed(
+        &lab,
+        &[
+            Fault::SkippedBatch,
+            Fault::RepeatedBatch,
+            Fault::ShortId,
+            Fault::ExtraEntry,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_head_mismatch() {
+    let lab = Lab::incremental().await;
+    malformed(&lab, &[Fault::OtherName, Fault::OtherSize, Fault::HugeHead]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_bitmap_recreated() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.scenario(json!({"qemu": {"volumes": {"drive-scsi0": {"bitmap-mode": "new"}}}}));
+    lab.dirty(1, &[]);
+    let (done, y) = lab.succeed().await;
+    assert_eq!(done.parent_id, hex(&x));
+    let modes = lab.modes(&y).await;
+    assert_eq!(
+        modes[0],
+        (
+            "scsi0".into(),
+            ReadMode::Full,
+            Some(FullReason::BitmapRecreated)
+        )
+    );
+    assert_eq!(modes[1], ("scsi1".into(), ReadMode::Incremental, None));
+    lab.assert_bytes(&y).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_no_bitmap() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    lab.scenario(json!({"qemu": {"volumes": {"drive-scsi0": {"bitmap-mode": "none"}}}}));
+    lab.dirty(1, &[]);
+    let (_, y) = lab.succeed().await;
+    let modes = lab.modes(&y).await;
+    assert_eq!(
+        modes[0],
+        ("scsi0".into(), ReadMode::Full, Some(FullReason::NoBitmap))
+    );
+    assert_eq!(modes[1], ("scsi1".into(), ReadMode::Incremental, None));
+    lab.assert_bytes(&y).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_resized() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    lab.resize(0, 16 * MIB);
+    lab.scenario(json!({}));
+    lab.dirty(1, &[]);
+    let (_, y) = lab.succeed().await;
+    let modes = lab.modes(&y).await;
+    assert_eq!(
+        modes[0],
+        (
+            "scsi0".into(),
+            ReadMode::Full,
+            Some(FullReason::SizeChanged)
+        )
+    );
+    assert_eq!(modes[1], ("scsi1".into(), ReadMode::Incremental, None));
+    lab.assert_bytes(&y).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_resized_after_reuse() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.dirty(0, &[]);
+    lab.dirty(1, &[]);
+    lab.scenario(json!({"qemu": {"volumes": {"drive-scsi0": {"size": 16 * MIB}}}}));
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "vm_incremental_failed", "{done:?}");
+    assert_eq!(lab.snapshot_count().await, 1);
+    let record = lab.record();
+    assert_eq!(record.snapshot, x);
+    assert_eq!(record.restart, Some(FullReason::SizeChanged));
+
+    lab.clean_exports();
+    lab.scenario(json!({}));
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::SizeChanged).await;
+    assert_eq!(lab.record().restart, None);
+    assert_eq!(lab.record().snapshot, y);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_other_policy() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    *lab.policy.lock().unwrap() = "other".into();
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::BitmapOtherConsumer).await;
+    assert_eq!(lab.parents.asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_after_migration() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.migrate();
+    lab.dirty(0, &[4 * MIB..8 * MIB]);
+    lab.dirty(1, &[0..3 * MIB]);
+    let (done, y) = lab.succeed().await;
+    assert_eq!(done.parent_id, hex(&x), "{done:?}");
+    for (name, mode, why) in lab.modes(&y).await {
+        assert_eq!((mode, why), (ReadMode::Incremental, None), "{name}");
+    }
+    lab.assert_bytes(&y).await;
+    assert_eq!(lab.take_reads(2).await, (7 * MIB as u64, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_state_loaded() {
+    let other = vm::marker_name(&[9; 32]);
+
+    // A rollback to a snapshot with its RAM brings its bitmap and its marker.
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    for node in ["fmt-scsi0", "fmt-scsi1"] {
+        lab.qmp.remove_bitmap(node, &vm::marker_name(&x));
+        lab.qmp.add_bitmap(node, &other, false, false);
+    }
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::VmStateLoaded).await;
+    lab.assert_bytes(&y).await;
+    for (node, markers) in lab.consumer_markers() {
+        assert_eq!(markers, [vm::marker_name(&y)], "{node}");
+    }
+
+    // A marker left behind by a failed cleanup next to the one of the record.
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    for node in ["fmt-scsi0", "fmt-scsi1"] {
+        lab.qmp.add_bitmap(node, &other, false, false);
+    }
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::VmStateLoaded).await;
+    for (node, markers) in lab.consumer_markers() {
+        assert_eq!(markers, [vm::marker_name(&y)], "{node}");
+    }
+
+    // The main bitmap is gone.
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    for node in ["fmt-scsi0", "fmt-scsi1"] {
+        lab.qmp.remove_bitmap(node, MAIN_BITMAP);
+    }
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::BitmapRecreated).await;
+    lab.assert_bytes(&y).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_monitor_down() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.qmp.set_hostile(Hostile::ErrorReply);
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "vm_marker_failed", "{done:?}");
+    assert_eq!(lab.snapshot_count().await, 1);
+    assert_eq!(lab.record().snapshot, x);
+
+    lab.qmp.set_hostile(Hostile::None);
+    lab.dirty(0, &[]);
+    lab.dirty(1, &[]);
+    let (done, y) = lab.succeed().await;
+    assert_eq!(done.parent_id, hex(&x), "{done:?}");
+    assert_eq!(lab.modes(&y).await[0].1, ReadMode::Incremental);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_record_changed_before_open() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    let mut elsewhere = lab.record();
+    elsewhere.snapshot = [7; 32];
+    let (path, bytes) = (lab.record_path(), elsewhere.encode());
+    *lab.parents.hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(&path, &bytes).unwrap();
+    }));
+    let (_, y) = lab.succeed().await;
+    lab.qmp.teardown_access();
+    lab.assert_full(&y, FullReason::RecordChanged).await;
+    lab.assert_bytes(&y).await;
+    assert_eq!(lab.record().snapshot, y);
+    for (node, markers) in lab.consumer_markers() {
+        assert_eq!(markers, [vm::marker_name(&y)], "{node}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_partial_chunk() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.dirty(0, &[0..64 * KIB]);
+    lab.dirty(1, &[]);
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "vm_partial_chunk", "{done:?}");
+    assert_eq!(lab.snapshot_count().await, 1);
+    let record = lab.record();
+    assert_eq!(record.snapshot, x);
+    assert_eq!(record.restart, Some(FullReason::UnalignedDirty));
+
+    lab.clean_exports();
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::UnalignedDirty).await;
+    lab.assert_bytes(&y).await;
+    assert_eq!(lab.record().restart, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_parent_chunk_distrusted() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    let shards: Vec<Vec<u8>> = std::fs::read_dir(lab.agent.repo_root.join("index"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| parse_hex32(e.file_name().to_str()?))
+        .map(|id| id.to_vec())
+        .collect();
+    assert!(!shards.is_empty());
+    *lab.distrusted.lock().unwrap() = shards;
+    lab.dirty(0, &[0..4 * MIB]);
+    lab.dirty(1, &[]);
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "vm_incremental_failed", "{done:?}");
+    assert_eq!(lab.record().restart, Some(FullReason::ParentUnverified));
+
+    lab.distrusted.lock().unwrap().clear();
+    lab.clean_exports();
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::ParentUnverified).await;
+    lab.assert_bytes(&y).await;
+    assert_eq!(lab.record().restart, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_read_error_restarts() {
+    let lab = Lab::incremental().await;
+    lab.first().await;
+    lab.dirty(0, &[0..4 * MIB]);
+    lab.dirty(1, &[]);
+    lab.exports[0].spec.lock().unwrap().fail_after = Some(0);
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "vm_incremental_failed", "{done:?}");
+    assert_eq!(lab.record().restart, Some(FullReason::StateUnreadable));
+
+    lab.clean_exports();
+    let (_, y) = lab.succeed().await;
+    lab.assert_full(&y, FullReason::StateUnreadable).await;
+    assert_eq!(lab.record().restart, None);
+}
+
+/// A disk the provider answered `new` loses its markers before Proxmox VE
+/// replaces its bitmap, so that a failed run cannot leave a record and a
+/// marker that vouch for a bitmap without the changes since the parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_new_answer_drops_markers() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    *lab.policy.lock().unwrap() = "other".into();
+    lab.scenario(json!({"qemu": {"fail_after_data": true}}));
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(lab.record().snapshot, x);
+    for (node, markers) in lab.consumer_markers() {
+        assert!(markers.is_empty(), "{node}: {markers:?}");
+    }
+
+    *lab.policy.lock().unwrap() = "vm".into();
+    lab.scenario(json!({}));
+    let (_, z) = lab.succeed().await;
+    lab.assert_full(&z, FullReason::VmStateLoaded).await;
+    lab.assert_bytes(&z).await;
 }
