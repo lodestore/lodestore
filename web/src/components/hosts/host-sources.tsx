@@ -105,7 +105,7 @@ function PolicyLinks({
 	const sorted = [...policies].sort((a, b) => a.localeCompare(b));
 	const [first, ...rest] = sorted;
 	return (
-		<span className="flex items-center gap-1">
+		<span className="flex flex-wrap items-center gap-x-1">
 			<Link
 				to="/policies/$name"
 				params={{ name: first }}
@@ -203,7 +203,7 @@ function ItemRow({ item }: { item: SourceItem }) {
 						: copy.common.dash
 					: guestDetails(item)}
 			</TableCell>
-			<TableCell className={cn(PAD, "text-sm")}>
+			<TableCell className={cn(PAD, "text-sm whitespace-normal")}>
 				<Protection
 					protection={item.protection}
 					alertOpen={item.alert_open}
