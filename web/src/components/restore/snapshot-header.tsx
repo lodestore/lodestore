@@ -96,7 +96,9 @@ function vmFacts(facts: VmFacts) {
 					? vmText.facts.frozen
 					: frozen === "failed"
 						? vmText.facts.notFrozen
-						: vmText.facts.noAgent,
+						: frozen === "disabled"
+							? vmText.facts.freezeDisabled
+							: vmText.facts.noAgent,
 			icon:
 				frozen === "frozen"
 					? Snowflake
