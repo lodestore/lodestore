@@ -246,6 +246,32 @@ install_node() {
   on_node_fn "$n" remote_stage3
 }
 
+join_failed() {
+  node_ssh 2 journalctl -u corosync -u pve-cluster --no-pager -n 60 || true
+  die "pve2 could not join the cluster"
+}
+
+# Waits until pve1 sees N cluster members; on a timeout shows what both nodes say.
+wait_members() {
+  local want=$1 deadline=$((SECONDS + 180)) out
+  if [ "$dry_run" = 1 ]; then
+    printf '+ [pve1] wait for %s cluster members\n' "$want"
+    return
+  fi
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    out=$(node_ssh 1 pvecm status 2>/dev/null || true)
+    if grep -q "^Nodes: *$want\$" <<<"$out"; then
+      return
+    fi
+    sleep 5
+  done
+  printf '%s\n' "$out"
+  node_ssh 1 journalctl -u corosync -u pve-cluster --no-pager -n 40 || true
+  node_ssh 2 journalctl -u corosync -u pve-cluster --no-pager -n 60 || true
+  node_ssh 2 pvecm status || true
+  die "pve1 does not see $want cluster members"
+}
+
 cmd_up() {
   local nodes=1 join=1 n pids=() status=0
   while [ $# -gt 0 ]; do
@@ -316,7 +342,8 @@ cmd_up() {
     on_node 1 pvecm create "$CLUSTER_NAME" --link0 "$CLUSTER_NET.1"
     on_node 2 "ssh-keyscan -t ed25519 $CLUSTER_NET.1 >>/root/.ssh/known_hosts"
     if [ "$join" = 1 ]; then
-      on_node 2 pvecm add "$CLUSTER_NET.1" --link0 "$CLUSTER_NET.2" --use_ssh 1
+      on_node 2 pvecm add "$CLUSTER_NET.1" --link0 "$CLUSTER_NET.2" --use_ssh 1 || join_failed
+      wait_members 2
       on_node 1 pvecm status
     else
       echo "pve2 not joined; run: pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh 1"
