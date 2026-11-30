@@ -184,6 +184,13 @@ export const policies = {
 				truncatedHint: "Use All except to include the rest.",
 			},
 			notFoundRow: "Not found on the selected hosts",
+			alsoIn: (guest: string, policies: string[]) =>
+				`${guest} is also in ${policies.join(", ")}`,
+			alsoInBody:
+				"Both policies back it up, but only one of them can read changes only. The other reads the disks in full on each run.",
+			alsoInWhy: "Why",
+			alsoInUrl:
+				"https://lodestore.dev/docs/guides/proxmox-vms/#two-policies-on-one-vm",
 			truncated: (host: string, n: number, noun: string, hint: string) =>
 				`The agent on ${host} reported the first ${n} ${noun} only. ${hint}`,
 			unreachable: (host: string, noun: string) =>

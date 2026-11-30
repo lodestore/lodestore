@@ -1061,6 +1061,7 @@ export function PolicyForm({
 						repository={draft.repository}
 						selector={selectorFromDraft(draft)}
 						hostsSelected={draft.hostMode !== "list" || draft.hosts.length > 0}
+						policyName={draft.name.trim()}
 						error={
 							[...problems]
 								.filter(([path]) => path.startsWith("spec.source."))

@@ -41,6 +41,7 @@ const snapshot: RestoreSnapshot = {
 	paths: ["/etc"],
 	policy_name: "etc",
 	policy_deleted: false,
+	unreliable: false,
 	received_at: Date.UTC(2026, 9, 14, 23, 31),
 	verified_by: "server",
 	source_type: "files",

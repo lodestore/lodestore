@@ -225,7 +225,7 @@ async fn vm_rows_deleted_with_snapshot() {
 const SCSI0: usize = 5 * MIB;
 const FIRST_SECOND: i64 = 1_800_000_000;
 
-fn one_disk(uuid: &str, order: i64, verify: bool) -> Snap<'_> {
+pub(crate) fn one_disk(uuid: &str, order: i64, verify: bool) -> Snap<'_> {
     let mut snap = Snap::new(uuid, order);
     snap.verify = verify;
     snap.disks = vec![("scsi0", pattern(SCSI0, 3))];
@@ -236,14 +236,14 @@ fn one_disk(uuid: &str, order: i64, verify: bool) -> Snap<'_> {
     snap
 }
 
-struct Check<'a> {
+pub(crate) struct Check<'a> {
     result: VerificationResult,
     against: &'a Made,
     checked: u64,
 }
 
 /// An increment of scsi0 from `parent` that carries the result of a verification read.
-async fn increment(
+pub(crate) async fn increment(
     env: &Env,
     host: &Host,
     parent: &Made,
@@ -301,7 +301,7 @@ async fn increment(
 }
 
 /// A full read of scsi0 for the reason the agent gives.
-async fn full_read(env: &Env, host: &Host, snap: &Snap<'_>, reason: FullReason) -> Made {
+pub(crate) async fn full_read(env: &Env, host: &Host, snap: &Snap<'_>, reason: FullReason) -> Made {
     let (store, keys) = env.writer_parts().await;
     let mut writer = Writer::connect(&store, keys).await.unwrap();
     let outcome = writer
@@ -339,14 +339,14 @@ async fn full_read(env: &Env, host: &Host, snap: &Snap<'_>, reason: FullReason) 
 }
 
 /// F0 (full) -> X1 -> X2 (increments) -> F (verification read), orders 1 to 4.
-struct Chain {
-    base: Made,
-    first: Made,
-    second: Made,
-    control: Made,
+pub(crate) struct Chain {
+    pub base: Made,
+    pub first: Made,
+    pub second: Made,
+    pub control: Made,
 }
 
-async fn chain(env: &Env, uuid: &str) -> Chain {
+pub(crate) async fn chain(env: &Env, uuid: &str) -> Chain {
     let host = &env.host;
     let base = full_read(env, host, &one_disk(uuid, 1, false), FullReason::NoParent).await;
     let first = increment(env, host, &base, &one_disk(uuid, 2, false), None).await;
@@ -367,7 +367,12 @@ async fn chain(env: &Env, uuid: &str) -> Chain {
 }
 
 /// The ordinary run after the verification read, with its result, orders 5.
-async fn checked(env: &Env, chain: &Chain, uuid: &str, result: VerificationResult) -> Made {
+pub(crate) async fn checked(
+    env: &Env,
+    chain: &Chain,
+    uuid: &str,
+    result: VerificationResult,
+) -> Made {
     let check = Check {
         result,
         against: &chain.control,

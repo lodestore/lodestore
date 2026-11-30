@@ -38,6 +38,7 @@ function snapshot(
 		paths: ["/etc"],
 		policy_name: "etc-and-home",
 		policy_deleted: false,
+		unreliable: false,
 		received_at: time,
 		verified_by: "server",
 		source_type: "files",

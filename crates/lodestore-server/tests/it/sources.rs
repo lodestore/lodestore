@@ -34,7 +34,7 @@ async fn enroll(ts: &TestServer, api: &Api, repo: &str, hostname: &str) -> Host 
     }
 }
 
-fn guest(kind: GuestKind, vmid: u32, name: &str, uuid: &str) -> ProxmoxGuest {
+pub(crate) fn guest(kind: GuestKind, vmid: u32, name: &str, uuid: &str) -> ProxmoxGuest {
     ProxmoxGuest {
         kind: kind as i32,
         vmid,
@@ -296,7 +296,7 @@ fn yaml_policy(name: &str, host: &str, spec: &str) -> String {
     )
 }
 
-async fn seed_policy(pool: &AnyPool, repo: &str, name: &str, host: &str, spec: &str) {
+pub(crate) async fn seed_policy(pool: &AnyPool, repo: &str, name: &str, host: &str, spec: &str) {
     let yaml = yaml_policy(name, host, spec);
     let policy = lodestore_policy::parse_yaml(&yaml).unwrap();
     sqlx::query(
@@ -595,9 +595,13 @@ async fn sources_tab_requires_hosts_read() {
     }
 }
 
-const OPTIONS: &str = "/api/v1/policies/source-options";
+pub(crate) const OPTIONS: &str = "/api/v1/policies/source-options";
 
-async fn options_of(api: &Api, hosts: &[&Host], source_type: &str) -> (u16, serde_json::Value) {
+pub(crate) async fn options_of(
+    api: &Api,
+    hosts: &[&Host],
+    source_type: &str,
+) -> (u16, serde_json::Value) {
     let ids: Vec<_> = hosts.iter().map(|h| h.id.as_str()).collect();
     let response = api
         .post(

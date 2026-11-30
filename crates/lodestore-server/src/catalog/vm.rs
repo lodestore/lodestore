@@ -23,7 +23,7 @@ pub const VM_ROLE_VERIFICATION: &str = "verification";
 /// The most snapshots one mismatch walks back through.
 pub const MAX_CHAIN_STEPS: usize = 10_000;
 
-const FULL: &str = "full";
+pub(crate) const FULL: &str = "full";
 const MATCHED: &str = "matched";
 const MISMATCH: &str = "mismatch";
 const PARTIAL: &str = "partial";
