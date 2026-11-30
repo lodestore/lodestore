@@ -455,25 +455,26 @@ The memory of the checks is in `$XDG_CACHE_HOME/lode/<repository id>/` (`$HOME/.
 
 ## Proxmox VE node
 
-`lodestore-agent pve install` prepares a Proxmox VE node for container backups. Run it as root on every node of the cluster, after the agent is installed there:
+`lodestore-agent pve install` prepares a Proxmox VE node for container and virtual machine backups. Run it as root on every node of the cluster, after the agent is installed there:
 
 ```sh
 lodestore-agent pve install
 ```
 
-It installs the Lodestore storage plugin and backup provider into `/usr/share/perl5`, reloads `pvedaemon`, `pveproxy`, `pvestatd` and `pvescheduler`, and writes the node's marker into `/etc/pve/lodestore/plugin/`. Then it waits until every node of the cluster has a marker with the same plugin and pve-manager 9.2.33 or newer, printing one line per node (`ready`, `waiting` or `outdated (...)`), and only then adds the `lodestore` storage (`pvesm add lodestore lodestore --content backup --prune-backups keep-all=1`). The storage is added once for the cluster, by whichever waiting node gets there first; running the command again changes nothing that is already in place.
+It installs the Lodestore storage plugin and backup provider into `/usr/share/perl5`, reloads `pvedaemon`, `pveproxy`, `pvestatd` and `pvescheduler`, and writes the node's marker into `/etc/pve/lodestore/plugin/`. Then it waits until every node of the cluster has a marker with the same plugin and pve-manager 9.2.33 or newer, printing one line per node (`ready`, `waiting` or `outdated (...)`), and only then adds the storages `lodestore` and `lodestore-verify` (`pvesm add lodestore lodestore --content backup --prune-backups keep-all=1` and the same for `lodestore-verify`). The second storage is the one the verification reads of virtual machines go through. Each storage is added once for the cluster, by whichever waiting node gets there first; running the command again changes nothing that is already in place.
 
 | Flag | Meaning |
 |------|---------|
 | `--allow-guest-in-place` | Allow restoring a container over an existing one on this node: sets `restore.allow_guest_in_place: true` in this node's `agent.yaml` and restarts the agent. Other nodes keep their own setting, and the server cannot change it. Rewriting `agent.yaml` drops its comments |
+| `--fleecing-storage STORAGE` | The storage that fleecing of virtual machine backups uses on this node: sets `pve.fleecing_storage` in this node's `agent.yaml` and restarts the agent. The storage must be in `storage.cfg` and have the content type `images`, otherwise the command refuses. Without it the agent uses the storage that holds every disk of the virtual machine, and a machine whose disks sit on several storages fails with `vm_fleecing_storage`. Rewriting `agent.yaml` drops its comments |
 | `--wait-seconds N` | How long to wait for the other nodes, default 600 |
 | `--config-dir DIR` | Where `agent.yaml` is, default `/etc/lodestore` |
 
-How backups and restores of containers work is in [Proxmox VE containers](/docs/guides/proxmox-containers/). Every node needs pve-manager 9.2.33 or newer. Install the plugin on a new node before you join it with `pvecm add`: a node without the plugin drops the `lodestore` section of the shared `storage.cfg` the first time it writes that file. Run the command again on a node after an agent update, when the alert `pve_plugin_missing` is open for it, or when a job failed with `protocol_mismatch`.
+How backups and restores of containers work is in [Proxmox VE containers](/docs/guides/proxmox-containers/), and the backup of virtual machines in [Proxmox VE virtual machines](/docs/guides/proxmox-vms/). Every node needs pve-manager 9.2.33 or newer. Install the plugin on a new node before you join it with `pvecm add`: a node without the plugin drops the `lodestore` section of the shared `storage.cfg` the first time it writes that file. Run the command again on a node after an agent update, when the alert `pve_plugin_missing` is open for it, or when a job failed with `protocol_mismatch`. A node that was installed before virtual machines were supported needs the command once more.
 
 | Code | Meaning |
 |------|---------|
 | 0 | The plugin is on every node and the storage exists |
 | 1 | A file, a command or `storage.cfg` failed; the message says which |
-| 2 | Refused: not root, not a Proxmox VE node, or pve-manager older than 9.2.33 |
+| 2 | Refused: not root, not a Proxmox VE node, pve-manager older than 9.2.33, or a `--fleecing-storage` that is not in `storage.cfg` or has no content type `images` |
 | 3 | Not every node got ready within `--wait-seconds`; the message lists the nodes where the command still has to run |

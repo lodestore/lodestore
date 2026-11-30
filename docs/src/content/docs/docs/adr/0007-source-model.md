@@ -124,7 +124,7 @@ The binding is written since phase 22.1. The names of the keys, the codes of `fu
 - `disk_{h}_full_reason`: why a backup of an NBD export read the whole image. A backup of an image file does not write it.
 - `read_mode` is `full` or `incremental`. `Snapshot.parent` is the snapshot an increment was made against, and is set only on an increment.
 
-Still reserved, not written by any phase so far: `vm_uuid` and `vmgenid` (phase 26).
+Reserved here and written from phase 26 on, for the snapshots of virtual machines: `vm_uuid` and `vmgenid`. Their meaning and the rest of the layout of a virtual machine snapshot are in [ADR 0009](/docs/adr/0009-proxmox-vms/#snapshot-layout-and-metadata).
 
 The codes of `full_reason` are `no_bitmap`, `bitmap_missing`, `no_state`, `state_unreadable`, `source_changed`, `no_parent`, `parent_not_newest`, `parent_unreadable`, `name_changed`, `gen_mismatch` and `size_changed`.
 
@@ -167,7 +167,7 @@ A `postgres-wal` instance is keyed by the cluster. WAL batches have their own po
 
 The chunk size of 4 MiB is no longer provisional: it is final with phase 22, the first phase that writes an image. The shape of the NBD export of PVE 9.2 (`nbdinfo --map`, `query-block`, speed) is a spike of phase 25; the format does not depend on its result.
 
-The incremental read of phase 22.1 supports one way of managing bitmaps, the rotation described above. A bitmap manager that resets a bitmap when a client connects to the export, as the Proxmox provider does, is outside what this version supports: `lode` cannot tell a reset bitmap from a good one, and an increment made from it would silently miss writes. Support for such managers is phase 26 and needs a contract of its own.
+The incremental read of phase 22.1 supports one way of managing bitmaps, the rotation described above. A bitmap manager that resets a bitmap when a client connects to the export, as the Proxmox provider does, is outside what this version supports: `lode` cannot tell a reset bitmap from a good one, and an increment made from it would silently miss writes. The backup of Proxmox VE virtual machines, which is such a manager, has a contract of its own in [ADR 0009](/docs/adr/0009-proxmox-vms/). It does not change the decision of this ADR: `lode backup --image` still supports only the rotation.
 
 Deferred:
 
