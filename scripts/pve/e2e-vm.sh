@@ -71,7 +71,7 @@ node_vm_new() {
 
 node_vm_start() {
   set -euo pipefail
-  local vmid=$1 _
+  local vmid=$1 conf _
   if [ "$(qm status "$vmid")" != "status: running" ]; then
     qm start "$vmid" </dev/null
   fi
@@ -80,6 +80,13 @@ node_vm_start() {
     sleep 1
   done
   [ "$(qm status "$vmid")" = "status: running" ]
+  for _ in $(seq 60); do
+    conf=$(qm config "$vmid")
+    if ! grep -q '^lock:' <<<"$conf" && flock -n "/var/lock/qemu-server/lock-$vmid.conf" true; then
+      break
+    fi
+    sleep 1
+  done
   sleep 3
 }
 
@@ -205,7 +212,11 @@ node_ceph_setup() {
   echo '>>> pveceph osd create' >&2
   pveceph osd create "$dev"
   echo '>>> pveceph pool create' >&2
-  pveceph pool create rbd-lab --size 1 --min_size 1 --add_storages
+  pveceph pool create rbd-lab --size 1 --min_size 1 --pg_num 16 --add_storages || true
+  ceph osd pool set rbd-lab size 1 --yes-i-really-mean-it
+  ceph osd pool set rbd-lab min_size 1
+  ceph osd pool application enable rbd-lab rbd 2>/dev/null || true
+  pvesm status | grep -q '^rbd-lab ' || pvesm add rbd rbd-lab --pool rbd-lab --content images,rootdir
   echo '>>> wait for active+clean' >&2
   for _ in $(seq 60); do
     ceph pg stat | grep -q 'active+clean' && break
