@@ -172,7 +172,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
         Some(agent) => {
             sqlx::query(
                 "SELECT id, host_id, spec, kind, restore_json, queued_at, source_ref, \
-                 source_meta_json FROM jobs \
+                 source_meta_json, policy_name FROM jobs \
                  WHERE state = 'queued' AND source = 'manual' \
                  AND host_id = $1 ORDER BY queued_at, id",
             )
@@ -183,7 +183,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
         None => {
             sqlx::query(
                 "SELECT id, host_id, spec, kind, restore_json, queued_at, source_ref, \
-                 source_meta_json FROM jobs \
+                 source_meta_json, policy_name FROM jobs \
                  WHERE state = 'queued' AND source = 'manual' ORDER BY queued_at, id",
             )
             .fetch_all(&state.db.pool)
@@ -277,7 +277,9 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                         spec.max_runtime_s = DEFAULT_MAX_RUNTIME.as_secs();
                     }
                     match source_of(&spec) {
-                        Ok(Some(source)) if matches!(source, Source::ProxmoxCt(_)) => {
+                        Ok(Some(source))
+                            if matches!(source, Source::ProxmoxCt(_) | Source::ProxmoxVm(_)) =>
+                        {
                             let source_ref: String = row.try_get("source_ref")?;
                             let meta: Option<String> = row.try_get("source_meta_json")?;
                             let queued_at: i64 = row.try_get("queued_at")?;
@@ -300,7 +302,20 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                                     fail_unreadable(state, &job_id, &kind).await?;
                                     continue;
                                 }
-                                GuestStep::Go(instance) => spec.instance = Some(instance),
+                                GuestStep::Go(instance) => {
+                                    if let Source::ProxmoxVm(guests) = &source {
+                                        let policy: Option<String> = row.try_get("policy_name")?;
+                                        spec.vm_verify = decide_vm_verify(
+                                            state,
+                                            (&job_id, &host_id),
+                                            (policy.as_deref().unwrap_or_default(), &instance.key),
+                                            guests.verify_every_or_default(),
+                                            (&raw, spec.vm_verify),
+                                        )
+                                        .await?;
+                                    }
+                                    spec.instance = Some(instance);
+                                }
                             }
                         }
                         Ok(Some(source)) => {
@@ -432,6 +447,40 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
         }
     }
     Ok(())
+}
+
+/// Whether this run of a virtual machine is a verification read. The decision is stored in the
+/// spec of the job: the role of the snapshot the job writes is read from there.
+async fn decide_vm_verify(
+    state: &AppState,
+    (job_id, host_id): (&str, &str),
+    (policy, source_ref): (&str, &str),
+    verify_every: u32,
+    (raw, stored): (&[u8], bool),
+) -> anyhow::Result<bool> {
+    let repository: String = sqlx::query("SELECT repository_id FROM agents WHERE id = $1")
+        .bind(host_id)
+        .fetch_one(&state.db.pool)
+        .await?
+        .try_get("repository_id")?;
+    let wanted = crate::catalog::vm::needs_verification(
+        state,
+        &repository,
+        policy,
+        source_ref,
+        verify_every,
+    )
+    .await?;
+    if wanted != stored {
+        let mut spec = JobSpec::decode(raw)?;
+        spec.vm_verify = wanted;
+        sqlx::query("UPDATE jobs SET spec = $1 WHERE id = $2 AND state = 'queued'")
+            .bind(spec.encode_to_vec())
+            .bind(job_id)
+            .execute(&state.db.pool)
+            .await?;
+    }
+    Ok(wanted)
 }
 
 async fn with_source_keys(

@@ -316,6 +316,8 @@ message SourceSelector {
   repeated string tags = 4;
   repeated string databases = 5;
   repeated string exclude_databases = 6;
+  // Backups of a virtual machine between two verification reads; 0 is the default.
+  uint32 verify_every = 7;
 }
 
 enum IoniceClass {

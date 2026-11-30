@@ -15,17 +15,20 @@ use std::time::{Duration, Instant};
 use lodestore_format::Error;
 use lodestore_format::crypto::{BlobId, RepoId};
 use lodestore_format::guest_config::{parse_boolean, parse_property};
+use lodestore_format::image::IMAGE_CHUNK_SIZE;
 use lodestore_format::index::hex32;
 use lodestore_format::source::{MAX_META_VALUE_LEN, Meta, SourceKey, SourceType};
 use lodestore_format::vm::{
-    self, ConsumerRecord, FsFreeze, MARKER_PREFIX, RECORD_DIR, VmMeta, VmMode,
+    self, ConsumerRecord, DiskVerification, FsFreeze, MARKER_PREFIX, RECORD_DIR, RecordDisk,
+    VmMeta, VmMode,
 };
 use lodestore_format::vm_binding::{
-    BitmapState, ParentAnswer, ParentPurpose, RecordRead, VmBitmapMode, VmReadPlan,
+    BitmapState, CompareResult, ParentAnswer, ParentPurpose, RecordRead, VmBitmapMode, VmReadPlan,
+    compare_clean,
 };
 use lodestore_format::vm_run::{
-    DiskDone, DiskFacts, DiskFailure, JobVerdict, OpenInput, STORE_ORDINARY, VmAction, VmJob,
-    VmRun, VolumeInput,
+    DiskDone, DiskFacts, DiskFailure, JobVerdict, OpenInput, STORE_ORDINARY, STORE_VERIFY,
+    VmAction, VmJob, VmRun, VolumeInput,
 };
 use lodestore_format::writer::{
     BackupOptions, BackupOutcome, BackupProgress, Deadline, PendingVm, VmBackup, VmDiskOutcome,
@@ -49,7 +52,7 @@ use super::throttle::Throttled;
 use super::{JobCtx, distrusted, failed};
 use crate::config::AgentSettings;
 use crate::discovery::proxmox::{
-    lookup_vm, node_storages, parse_guest_conf, parse_members, vm_running,
+    lookup_vm, node_storages, parse_guest_conf, parse_members, vm_disk_facts, vm_running,
 };
 use crate::discovery::{MAX_PVE_FILE_BYTES, open_nofollow, read_bounded};
 use crate::pve::install::{marker_protocol, plugin_health};
@@ -276,6 +279,18 @@ fn target(ctx: &JobCtx, pve: &PveJobs, spec: &JobSpec) -> Result<Target, Refused
         ));
     }
     let storages = node_storages(&roots, &node).map_err(|e| refuse("backup_failed", &e.0))?;
+    if spec.vm_verify
+        && !storages
+            .iter()
+            .any(|s| s.id == STORE_VERIFY && s.r#type == "lodestore")
+    {
+        return Err(refuse(
+            "vm_verify_storage_missing",
+            &format!(
+                "The storage {STORE_VERIFY} is missing from the storage configuration of node {node}, so the verification read of virtual machine {vmid} cannot run: run lodestore-agent pve install on {node}."
+            ),
+        ));
+    }
     let disks = conf_disks(&found.text);
     let settings = AgentSettings::load(ctx.paths());
     let fleecing = fleecing_storage(settings.pve.fleecing_storage.as_deref(), &disks, &storages)?;
@@ -548,23 +563,37 @@ async fn backup(
         repository,
         policy: spec.policy_name.clone(),
         storage: STORE_ORDINARY.to_owned(),
-        verification: false,
+        verification: spec.vm_verify,
     };
     let (mut run, fetch) = VmRun::start(job, record_bytes, record.clone());
     let dir = ParentDir::new(ctx.paths(), ctx.job_id());
+    let not_asked = || FetchedParent {
+        answer: ParentAnswer::NotAsked,
+        files: BTreeMap::new(),
+    };
     let fetched = match (&fetch.parent, &record) {
         (Some((snapshot, _)), RecordRead::Found(r)) => {
-            match fetch_parent(ctx, pve, &dir, snapshot, r, deadline).await {
+            let at = (snapshot, ParentPurpose::Parent);
+            match fetch_parent(ctx, pve, (&dir.0, &r.disks), at, deadline).await {
                 Ok(fetched) => fetched,
                 Err(stopped) => return *stopped,
             }
         }
-        _ => FetchedParent {
-            answer: ParentAnswer::NotAsked,
-            files: BTreeMap::new(),
-        },
+        _ => not_asked(),
     };
-    let storeid = run.parents(fetched.answer, ParentAnswer::Unavailable);
+    let verified = match (&fetch.verification, &record) {
+        (Some((snapshot, _)), RecordRead::Found(r)) => {
+            let at = (snapshot, ParentPurpose::Verification);
+            let disks = r.pending.iter().flat_map(|p| p.disks.iter());
+            let disks: Vec<RecordDisk> = disks.cloned().collect();
+            match fetch_parent(ctx, pve, (&dir.verification(), &disks), at, deadline).await {
+                Ok(fetched) => fetched,
+                Err(stopped) => return *stopped,
+            }
+        }
+        _ => not_asked(),
+    };
+    let storeid = run.parents(fetched.answer, verified.answer);
 
     let (token, session) = pve.sessions.register_backup(target.vmid);
     let mut command = Command::new(&pve.commands.vzdump);
@@ -609,7 +638,8 @@ async fn backup(
         run,
         record,
         parents: fetched.files,
-        main_name: String::new(),
+        verification_files: verified.files,
+        main_name: format!("snapshot-access:{STORE_ORDINARY}"),
         nodes: BTreeMap::new(),
         marked: Vec::new(),
         payload: None,
@@ -654,6 +684,10 @@ impl ParentDir {
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
         ParentDir(dir)
     }
+
+    fn verification(&self) -> PathBuf {
+        self.0.join("verification")
+    }
 }
 
 impl Drop for ParentDir {
@@ -669,21 +703,15 @@ impl Drop for ParentDir {
 async fn fetch_parent(
     ctx: &JobCtx,
     pve: &PveJobs,
-    dir: &ParentDir,
-    snapshot: &BlobId,
-    record: &ConsumerRecord,
+    (dir, expected): (&Path, &[RecordDisk]),
+    (snapshot, purpose): (&BlobId, ParentPurpose),
     deadline: Deadline,
 ) -> Result<FetchedParent, Box<JobFinished>> {
     let flag = ctx.cancel_flag();
     let work = tokio::time::timeout(
         PARENT_TABLE_DEADLINE,
-        pve.parent_tables.fetch(
-            ctx.job_id(),
-            snapshot,
-            &record.disks,
-            ParentPurpose::Parent,
-            &dir.0,
-        ),
+        pve.parent_tables
+            .fetch(ctx.job_id(), snapshot, expected, purpose, dir),
     );
     let stopped = async {
         while !flag.load(Ordering::Relaxed) && !deadline.expired() {
@@ -711,8 +739,7 @@ async fn fetch_parent(
         Ok(Ok(fetched)) => {
             if let ParentAnswer::Ok { disks } = &fetched.answer {
                 for (name, got) in disks {
-                    if record
-                        .disks
+                    if expected
                         .iter()
                         .any(|d| d.name == *name && d.table != got.digest)
                     {
@@ -722,7 +749,7 @@ async fn fetch_parent(
                             b"",
                             "",
                             &format!(
-                                "disk {name}: the table the server sent for snapshot {} is not the one this agent recorded; the disk is read in full",
+                                "disk {name}: the table the server sent for snapshot {} is not the one this agent recorded; the disk is not trusted",
                                 hex32(snapshot)
                             ),
                         );
@@ -804,7 +831,10 @@ struct Job<'a> {
     record: RecordRead,
     /// The files of the chunk tables of the parent, by canonical disk name.
     parents: BTreeMap<String, PathBuf>,
-    /// `snapshot-access:{storeid}`, the bitmap PVE keeps for this storage.
+    /// The same for the verification read the record names.
+    verification_files: BTreeMap<String, PathBuf>,
+    /// `snapshot-access:lodestore`, the bitmap PVE keeps for the ordinary storage; a verification
+    /// read looks for the nodes of it too, because the markers it sets belong there.
     main_name: String,
     /// The monitor node that holds the main bitmap of each disk, as seen
     /// before backup access put a filter above it.
@@ -981,10 +1011,14 @@ impl Job<'_> {
         storeid: &str,
         devices: &[VmDevice],
     ) -> Result<BTreeMap<String, String>, Refused> {
-        self.main_name = format!("snapshot-access:{storeid}");
         let mut facts: BTreeMap<String, DiskFacts> = BTreeMap::new();
         let mut qmp = None;
         if self.target.running {
+            let roots = self.pve.roots();
+            let (vmid, conf) = (self.target.vmid, self.target.conf.clone());
+            let shares = tokio::task::spawn_blocking(move || vm_disk_facts(&roots, vmid, &conf))
+                .await
+                .unwrap_or_default();
             qmp = self.qmp().await.ok();
             for device in devices {
                 let bitmap = match qmp.as_mut() {
@@ -1000,7 +1034,7 @@ impl Job<'_> {
                 facts.insert(
                     device.device.clone(),
                     DiskFacts {
-                        shared: false,
+                        shared: shares.get(&device.device).is_none_or(|s| s.shared),
                         bitmap,
                     },
                 );
@@ -1132,9 +1166,16 @@ impl Job<'_> {
             )
         });
         self.order = plans.iter().map(|(name, _)| name.clone()).collect();
+        let verification = self.spec.vm_verify;
         self.marked = volumes
             .iter()
-            .filter(|v| v.bitmap_mode != VmBitmapMode::None)
+            .filter(|v| {
+                if verification {
+                    v.device != "tpmstate0"
+                } else {
+                    v.bitmap_mode != VmBitmapMode::None
+                }
+            })
             .map(|v| (v.pve.clone(), self.nodes.get(&v.device).cloned()))
             .collect();
         if let Some((name, VmReadPlan::FailRestart(reason))) = plans
@@ -1158,10 +1199,11 @@ impl Job<'_> {
             };
             match self.read_disk(&name, volume, plan).await {
                 Ok(outcome) => {
+                    let compare = self.compare(&name, &outcome);
                     let done = DiskDone {
                         digest: outcome.digest,
                         incremental: matches!(plan, VmReadPlan::Incremental { .. }),
-                        compare: None,
+                        compare,
                     };
                     self.disks.push((name.clone(), outcome));
                     if let Some(actions) = self.run.disk_done(&name, done) {
@@ -1181,6 +1223,56 @@ impl Job<'_> {
         }
         self.payload = Some(Payload { config, firewall });
         reply.ok();
+    }
+
+    /// Compares the verification read the record names with the chunks this increment took from
+    /// the consumer as unchanged. `None` where there is nothing to compare or the tables cannot be
+    /// read: the state machine then records the disk as inconclusive.
+    fn compare(&self, name: &str, outcome: &VmDiskOutcome) -> Option<CompareResult> {
+        if !self.run.compare_wanted(name) {
+            return None;
+        }
+        let (verification, parent) = (self.verification_files.get(name)?, self.parents.get(name)?);
+        let result = FileTable::open(verification)
+            .and_then(|f| Ok((f, FileTable::open(parent)?)))
+            .map_err(|e| e.to_string())
+            .and_then(|(mut f, mut x)| {
+                compare_clean(&mut f, &mut x, &outcome.clean).map_err(|e| e.to_string())
+            });
+        match &result {
+            Ok(CompareResult::Mismatch {
+                first,
+                count,
+                checked,
+                ..
+            }) => self.ctx.event(
+                JobEventLevel::Error,
+                "vm_verification_mismatch",
+                b"",
+                "",
+                &format!(
+                    "disk {name}: {count} of the {checked} chunks the increment took as unchanged differ from the full read; writes went around the dirty bitmap. First chunks: {first:?}"
+                ),
+            ),
+            Ok(CompareResult::Partial { checked, total }) => self.ctx.event(
+                JobEventLevel::Info,
+                "vm_verification_partial",
+                b"",
+                "",
+                &format!(
+                    "disk {name}: only {checked} of {total} chunks were unchanged since the consumer and could be compared with the full read"
+                ),
+            ),
+            Err(e) => self.ctx.event(
+                JobEventLevel::Warning,
+                "vm_verification_unreadable",
+                b"",
+                "",
+                &format!("disk {name}: the verification read could not be compared: {e}"),
+            ),
+            Ok(_) => {}
+        }
+        result.ok()
     }
 
     /// Reads one disk through its export: in full, or only the dirty parts of
@@ -1288,6 +1380,27 @@ impl Job<'_> {
             disks.push(self.disks.swap_remove(at).1);
         }
         self.disks.clear();
+        let infos = self.run.disk_infos();
+        for disk in &mut disks {
+            let Some((result, snapshot)) = infos
+                .iter()
+                .find(|i| i.name == disk.info.name)
+                .and_then(|i| Some((i.verification.as_ref()?, i.verification_snapshot?)))
+            else {
+                continue;
+            };
+            let total = disk.info.size.div_ceil(IMAGE_CHUNK_SIZE);
+            let (checked, total) = match result {
+                CompareResult::Inconclusive => (0, total),
+                compared => compared.coverage(),
+            };
+            disk.info.verification = Some(DiskVerification {
+                result: result.result(),
+                snapshot,
+                checked,
+                total,
+            });
+        }
         self.output_settle().await;
         let freeze = self.output.freeze_lines();
         let mode = self

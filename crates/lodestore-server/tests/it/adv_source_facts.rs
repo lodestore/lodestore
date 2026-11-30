@@ -60,6 +60,7 @@ fn facts(guests: Vec<ProxmoxGuest>) -> SourceFacts {
         proxmox: Some(ProxmoxFacts {
             cluster: "pve-prod".to_string(),
             node: "pve".to_string(),
+            plugin_installed: true,
             guests,
             ..Default::default()
         }),
@@ -252,6 +253,13 @@ async fn adv_source_facts_never_widen_rights() {
 
         // The forged capability yields exactly the job of A's own policy.
         let vm_job = run(&api, "vms-a").await;
+        let after_queue = SourceFacts {
+            age_ms: 0,
+            ..facts(vec![guest(101, SHARED_UUID)])
+        };
+        sources::record(ts.state(), &a.id, &after_queue, &mut None, now_ms())
+            .await
+            .unwrap();
         let spec = agent.recv(assigned).await;
         assert_eq!(spec.policy_name, "vms-a");
         assert!(spec.paths.is_empty());
@@ -289,7 +297,7 @@ async fn adv_source_facts_never_widen_rights() {
             Some("source_not_found")
         );
 
-        // B never connected: its job stayed queued, and no job of A names an instance.
+        // B never connected: its job stayed queued, and A's jobs name no instance but its own.
         let b_jobs = sqlx::query("SELECT state FROM jobs WHERE host_id = $1")
             .bind(&b.id)
             .fetch_all(pool)
@@ -301,10 +309,21 @@ async fn adv_source_facts_never_widen_rights() {
             .fetch_all(pool)
             .await
             .unwrap();
-        assert_eq!(a_jobs.len(), 3);
-        for row in a_jobs {
-            assert_eq!(row.try_get::<String, _>(0).unwrap(), "");
-        }
+        let mut refs: Vec<String> = a_jobs
+            .iter()
+            .map(|row| row.try_get::<String, _>(0).unwrap())
+            .collect();
+        refs.sort();
+        assert_eq!(
+            refs,
+            [
+                "",
+                "",
+                format!("proxmox-vm/pve-prod/{SHARED_UUID}").as_str()
+            ],
+            "[{}]",
+            backend.name()
+        );
         assert_eq!(rights(pool).await, before, "[{}]", backend.name());
         ts.stop().await;
     }
