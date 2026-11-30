@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
+use super::parent_table::ParentTables;
 use super::runner::{
     backup_error, gc_locks_gate, interrupted, open_writer_with, read_write_keys, record_progress,
     report_issue, time_limit, written,
@@ -82,6 +83,8 @@ pub struct PveJobs {
     pub socket: PathBuf,
     /// `/run/qemu-server`: the monitor sockets and pid files of the machines.
     pub run_root: PathBuf,
+    /// Where a machine job gets the chunk tables of its parent.
+    pub parent_tables: Arc<dyn ParentTables>,
 }
 
 impl PveJobs {

@@ -22,6 +22,7 @@ use crate::discovery::{self, Discovery};
 use crate::identity::{AgentConfig, Identity, Paths, load_pair, replace_pair, write_json_file};
 use crate::jobs::JobHub;
 use crate::jobs::ct_backup::{PveCommands, PveJobs};
+use crate::jobs::parent_table::GrpcParentTables;
 use crate::pve::ROOT_UID;
 use crate::pve::socket::{DEFAULT_RUN_ROOT, PveSessions};
 use crate::shared_channel::SharedChannel;
@@ -163,6 +164,7 @@ pub async fn run_with(
         sys_root: discovery.sys_root.clone(),
         socket: socket_path.clone(),
         run_root: PathBuf::from(DEFAULT_RUN_ROOT),
+        parent_tables: Arc::new(GrpcParentTables::new(hub.channel())),
     });
     tokio::spawn(socket::serve_with(
         Arc::clone(&hub),
