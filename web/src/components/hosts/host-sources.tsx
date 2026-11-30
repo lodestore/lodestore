@@ -95,7 +95,13 @@ function SourceCell({
 	);
 }
 
-function PolicyLinks({ policies }: { policies: string[] }) {
+function PolicyLinks({
+	policies,
+	overlap = false,
+}: {
+	policies: string[];
+	overlap?: boolean;
+}) {
 	const sorted = [...policies].sort((a, b) => a.localeCompare(b));
 	const [first, ...rest] = sorted;
 	return (
@@ -107,7 +113,12 @@ function PolicyLinks({ policies }: { policies: string[] }) {
 			>
 				{first}
 			</Link>
-			{rest.length > 0 && (
+			{rest.length > 0 && overlap && (
+				<span className="text-sm text-muted-foreground">
+					{text.protection.alsoIn(rest)}
+				</span>
+			)}
+			{rest.length > 0 && !overlap && (
 				<Tooltip>
 					<TooltipTrigger asChild>
 						<span className="text-muted-foreground">
@@ -124,7 +135,8 @@ function PolicyLinks({ policies }: { policies: string[] }) {
 function Protection({
 	protection,
 	alertOpen,
-}: Pick<SourceItem, "protection"> & { alertOpen: boolean }) {
+	overlap,
+}: Pick<SourceItem, "protection"> & { alertOpen: boolean; overlap: boolean }) {
 	if (protection.state === "agent_too_old") {
 		return (
 			<Badge variant="outline" className="gap-1 text-neutral">
@@ -134,7 +146,7 @@ function Protection({
 		);
 	}
 	if (protection.state === "protected" && protection.policies.length > 0) {
-		return <PolicyLinks policies={protection.policies} />;
+		return <PolicyLinks policies={protection.policies} overlap={overlap} />;
 	}
 	return (
 		<span className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -192,7 +204,11 @@ function ItemRow({ item }: { item: SourceItem }) {
 					: guestDetails(item)}
 			</TableCell>
 			<TableCell className={cn(PAD, "text-sm")}>
-				<Protection protection={item.protection} alertOpen={item.alert_open} />
+				<Protection
+					protection={item.protection}
+					alertOpen={item.alert_open}
+					overlap={item.source_type === "proxmox-vm"}
+				/>
 			</TableCell>
 			<TableCell className={cn(PAD, FROM_680, "text-sm")}>
 				<LastSnapshot at={item.last_snapshot_at} />

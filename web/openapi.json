@@ -11425,7 +11425,8 @@
           "vmid",
           "kind",
           "tags",
-          "hosts"
+          "hosts",
+          "policies"
         ],
         "properties": {
           "hosts": {
@@ -11444,6 +11445,13 @@
               "null"
             ],
             "description": "Name, pool and tags come from the first host by name that reports the guest."
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the policies of the repository that select the guest on a host reporting it, by name. The policy being edited is among them once saved."
           },
           "pool": {
             "type": [

@@ -1,9 +1,11 @@
 use crate::common::{Api, backends, bearer_client};
-use crate::guest_restore::files_snapshot;
+use crate::guest_restore::{files_snapshot, node_facts, seed_facts};
+use crate::sources::{guest, options_of, seed_policy};
 use crate::vm_catalog::{chain, checked};
-use crate::vm_parent_table::{Env, POLICY, Snap, VM_A, VM_B};
+use crate::vm_parent_table::{CLUSTER, Env, POLICY, Snap, VM_A, VM_B};
 
 use lodestore_format::vm::VerificationResult;
+use lodestore_proto::agent::v1::GuestKind;
 use lodestore_server::catalog::retention::forget_snapshot;
 use serde_json::Value;
 
@@ -217,3 +219,72 @@ async fn vm_api_snapshot_item_brief() {
         env.ts.stop().await;
     }
 }
+
+fn policies_of(options: &Value, vmid: u64) -> Vec<&str> {
+    options["guests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["vmid"] == vmid)
+        .unwrap_or_else(|| panic!("no guest {vmid} in {options}"))["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_api_guest_option_policies() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = Env::new(&backend).await;
+        let mut web = guest(GuestKind::Vm, 104, "web", UUID_104);
+        web.tags = vec!["prod".to_string()];
+        let mut db = guest(GuestKind::Vm, 105, "db", UUID_105);
+        db.tags = vec!["prod".to_string()];
+        let dns = guest(GuestKind::Ct, 200, "dns", UUID_200);
+        seed_facts(
+            &env.ts,
+            &env.host,
+            node_facts(CLUSTER, "pve1", vec![web, db, dns]),
+            0,
+        )
+        .await;
+        let host = env.host.id.as_str();
+        let vms = "  source:\n    type: proxmox-vm\n";
+        for (policy, on, spec) in [
+            ("nightly", host, format!("{vms}    vmids: [104]\n")),
+            ("tagged", host, format!("{vms}    tags: [prod]\n")),
+            (
+                "cts",
+                host,
+                "  source:\n    type: proxmox-ct\n    vmids: [104, 200]\n".to_string(),
+            ),
+            (
+                "elsewhere",
+                "other-host",
+                format!("{vms}    vmids: [104, 105]\n"),
+            ),
+        ] {
+            seed_policy(env.pool(), &env.repo, policy, on, &spec).await;
+        }
+
+        let (status, options) = options_of(&env.api, &[&env.host], "proxmox-vm").await;
+        assert_eq!(status, 200, "[{name}] {options}");
+        assert_eq!(
+            policies_of(&options, 104),
+            ["nightly", "tagged"],
+            "[{name}]"
+        );
+        assert_eq!(policies_of(&options, 105), ["tagged"], "[{name}]");
+
+        let (_, options) = options_of(&env.api, &[&env.host], "proxmox-ct").await;
+        assert_eq!(policies_of(&options, 200), ["cts"], "[{name}]");
+        env.ts.stop().await;
+    }
+}
+
+const UUID_104: &str = "00000104-2222-4222-8222-222222222222";
+const UUID_105: &str = "00000105-2222-4222-8222-222222222222";
+const UUID_200: &str = "00000200-2222-4222-8222-222222222222";

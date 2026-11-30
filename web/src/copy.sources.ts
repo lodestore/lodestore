@@ -41,6 +41,7 @@ export const sources = {
 			notProtected: "Not protected",
 			alertOpen: "alert open",
 			agentTooOld: "Agent too old",
+			alsoIn: (policies: string[]) => `also in ${policies.join(", ")}`,
 		},
 		never: "Never",
 		more: (n: number) => `+${n}`,
