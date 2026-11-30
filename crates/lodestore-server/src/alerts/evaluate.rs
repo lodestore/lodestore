@@ -213,6 +213,29 @@ pub fn evaluate(
             )
         });
     }
+    for m in &inputs.mismatches {
+        let Some(h) = inputs.hosts.iter().find(|h| h.host_id == m.host_id) else {
+            continue;
+        };
+        out.push(Candidate {
+            policy: Some(m.policy.clone()),
+            facts: AlertFacts {
+                source_label: m.label.clone(),
+                disks: Some(m.disks.clone()),
+                findings: m.unreliable,
+                ..AlertFacts::default()
+            },
+            ..Candidate::for_host(
+                h,
+                AlertType::IncrementalMismatch,
+                format!(
+                    "incremental_mismatch:{}:{}:{}",
+                    h.host_id, m.policy, m.source_ref
+                ),
+                Severity::Critical,
+            )
+        });
+    }
     for failure in &inputs.update_failures {
         let Some(h) = inputs.hosts.iter().find(|h| h.host_id == failure.host_id) else {
             continue;

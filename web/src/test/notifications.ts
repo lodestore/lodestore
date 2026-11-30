@@ -25,6 +25,7 @@ export const ALL_TYPES: ChannelDto["alert_types"] = [
 	"host_key_changed",
 	"guest_unprotected",
 	"pve_plugin_missing",
+	"incremental_mismatch",
 ];
 
 export const channel = (
