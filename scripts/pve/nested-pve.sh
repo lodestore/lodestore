@@ -3,7 +3,7 @@
 # Builds and runs a nested Proxmox VE 9 lab (one or two nodes) for the Proxmox
 # spikes and end-to-end tests. Needs a Linux host with a usable /dev/kvm.
 #
-#   scripts/pve/nested-pve.sh up [--nodes 1|2] [--no-join] [--dry-run]
+#   scripts/pve/nested-pve.sh up [--nodes 1|2] [--no-join] [--extra-disk SIZE [--no-zfs]] [--dry-run]
 #   scripts/pve/nested-pve.sh ssh N [command...]
 #   scripts/pve/nested-pve.sh down
 #
@@ -11,9 +11,12 @@
 # proxmox-ve from the no-subscription repository, forms a cluster with --nodes 2
 # (--no-join creates it on pve1 and leaves `pvecm add` on pve2 to the caller),
 # adds a directory storage `dirstore` and an LVM-thin storage `local-lvm`, and
-# downloads the newest Debian 13 CT template on every node. `--dry-run` prints the
-# steps without running them. `ssh N` opens a root shell on node N. `down` stops the
-# VMs and deletes their disks; the downloaded base image stays cached.
+# downloads the newest Debian 13 CT template on every node. `--extra-disk SIZE`
+# gives every node a second disk (/dev/vdd) and builds the
+# ZFS pool `lab` and the storage `zfs-lab` on it on pve1; `--no-zfs` leaves the
+# disk untouched (Ceph takes it). `--dry-run` prints the steps without running them.
+# `ssh N` opens a root shell on node N. `down` stops the VMs and deletes their
+# disks; the downloaded base image stays cached.
 #
 # Node N is pveN: ssh on 127.0.0.1:$((2220 + N)), cluster network 10.10.10.N/24 on
 # a QEMU multicast socket (the host's `lo` must have the MULTICAST flag:
@@ -40,9 +43,11 @@ ssh_pub=${PVE_SSH_KEY:-$HOME/.ssh/id_ed25519.pub}
 memory=${PVE_NODE_MEMORY_MIB:-6144}
 cpus=${PVE_NODE_CPUS:-2}
 dry_run=0
+extra_disk=
+zfs=1
 
 usage() {
-  sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -214,12 +219,16 @@ EOF
 }
 
 start_node() {
-  local n=$1 dir=$workdir/node$1
+  local n=$1 dir=$workdir/node$1 extra=()
+  if [ -n "$extra_disk" ]; then
+    extra+=(-drive "file=$dir/extra.qcow2,if=virtio,format=qcow2")
+  fi
   run qemu-system-x86_64 -name "pve$n" -machine q35,accel=kvm -enable-kvm -cpu host \
     -smp "$cpus" -m "$memory" \
     -drive "file=$dir/os.qcow2,if=virtio,format=qcow2" \
     -drive "file=$dir/data.qcow2,if=virtio,format=qcow2" \
     -drive "file=$dir/seed.iso,if=virtio,format=raw,readonly=on" \
+    "${extra[@]}" \
     -netdev "user,id=wan,hostfwd=tcp:127.0.0.1:$((2220 + n))-:22" \
     -device "virtio-net-pci,netdev=wan,mac=52:54:00:00:00:0$n" \
     -netdev "socket,id=lan,mcast=$CLUSTER_MCAST,localaddr=127.0.0.1" \
@@ -237,12 +246,54 @@ install_node() {
   on_node_fn "$n" remote_stage3
 }
 
+join_failed() {
+  node_ssh 2 "pvecm status; ls -la /etc/corosync /root/.ssh; journalctl --no-pager -n 80" || true
+  node_ssh 1 "journalctl -u corosync -u pve-cluster -u ssh --no-pager -n 60" || true
+  die "pve2 could not join the cluster"
+}
+
+# Returns 0 when pve1 sees N cluster members within SECONDS_LIMIT seconds.
+wait_members() {
+  local want=$1 deadline=$((SECONDS + $2)) out
+  if [ "$dry_run" = 1 ]; then
+    printf '+ [pve1] wait for %s cluster members\n' "$want"
+    return 0
+  fi
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    out=$(node_ssh 1 pvecm status 2>/dev/null || true)
+    if grep -q "^Nodes: *$want\$" <<<"$out"; then
+      return 0
+    fi
+    sleep 5
+  done
+  return 1
+}
+
+# Joins pve2 to the cluster of pve1. `--use_ssh 1` ends with status 0 and does
+# nothing (the 1 is not taken as the value of the flag; the flag stands alone).
+# The first `pvecm add` on a fresh node ends the same way after "unable to copy
+# ssh ID: cat: write error: Permission denied", having set up the ssh keys, and
+# the second one joins, so the join is tried up to three times.
+join_node2() {
+  local attempt
+  for attempt in 1 2 3; do
+    on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh >/var/log/pvecm-add.log 2>&1; \
+      status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add attempt $attempt exit \$status\"" || true
+    if wait_members 2 30; then
+      return
+    fi
+  done
+  join_failed
+}
+
 cmd_up() {
   local nodes=1 join=1 n pids=() status=0
   while [ $# -gt 0 ]; do
     case $1 in
       --nodes) nodes=${2:-}; shift 2 ;;
       --no-join) join=0; shift ;;
+      --extra-disk) extra_disk=${2:-}; [ -n "$extra_disk" ] || usage; shift 2 ;;
+      --no-zfs) zfs=0; shift ;;
       --dry-run) dry_run=1; shift ;;
       *) usage ;;
     esac
@@ -276,6 +327,7 @@ cmd_up() {
     run mkdir -p "$workdir/node$n"
     run qemu-img create -q -f qcow2 -F qcow2 -b "$base" "$workdir/node$n/os.qcow2" 32G
     run qemu-img create -q -f qcow2 "$workdir/node$n/data.qcow2" 16G
+    [ -z "$extra_disk" ] || run qemu-img create -q -f qcow2 "$workdir/node$n/extra.qcow2" "$extra_disk"
     if [ "$dry_run" = 1 ]; then
       printf '+ cloud-localds %s/node%s/seed.iso (hostname pve%s, %s.%s/24)\n' "$workdir" "$n" "$n" "$CLUSTER_NET" "$n"
     else
@@ -304,14 +356,19 @@ cmd_up() {
     on_node 1 pvecm create "$CLUSTER_NAME" --link0 "$CLUSTER_NET.1"
     on_node 2 "ssh-keyscan -t ed25519 $CLUSTER_NET.1 >>/root/.ssh/known_hosts"
     if [ "$join" = 1 ]; then
-      on_node 2 pvecm add "$CLUSTER_NET.1" --link0 "$CLUSTER_NET.2" --use_ssh 1
+      join_node2
       on_node 1 pvecm status
     else
-      echo "pve2 not joined; run: pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh 1"
+      echo "pve2 not joined; run: pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh"
     fi
   fi
   on_node 1 pvesm add lvmthin local-lvm --vgname pve --thinpool data --content rootdir,images
   on_node 1 pvesm add dir dirstore --path /srv/dirstore --content rootdir,images
+  if [ -n "$extra_disk" ] && [ "$zfs" = 1 ]; then
+    on_node 1 zpool create -f lab /dev/vdd
+    on_node 1 "echo 536870912 >/sys/module/zfs/parameters/zfs_arc_max"
+    on_node 1 pvesm add zfspool zfs-lab --pool lab --content images,rootdir --sparse 1
+  fi
   on_node 1 pvesm status
   echo "nested PVE ready after ${SECONDS}s"
 }
