@@ -16674,7 +16674,7 @@
           },
           "fs_freeze": {
             "type": "string",
-            "description": "`frozen`, `failed` or `no_agent`."
+            "description": "`frozen`, `failed`, `disabled` (freeze switched off in the VM options), `no_agent` or `stopped` (a stop-mode backup, nothing to freeze)."
           },
           "hostname": {
             "type": "string"

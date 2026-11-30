@@ -86,7 +86,7 @@ pub struct VmFacts {
     pub hostname: String,
     /// `snapshot` or `stop`.
     pub mode: String,
-    /// `frozen`, `failed` or `no_agent`.
+    /// `frozen`, `failed`, `disabled` (freeze switched off in the VM options), `no_agent` or `stopped` (a stop-mode backup, nothing to freeze).
     pub fs_freeze: String,
     /// `backup` or `verification`; null when the catalog has no rows for the snapshot.
     pub role: Option<String>,

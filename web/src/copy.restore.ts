@@ -358,6 +358,7 @@ export const restore = {
 			fileSystems: "File systems",
 			frozen: "Frozen by guest agent",
 			notFrozen: "Not frozen",
+			freezeDisabled: "Freeze off in VM options",
 			noAgent: "No guest agent",
 			read: (read: string, total: string) => `${read} of ${total}`,
 			readLabel: "Read",

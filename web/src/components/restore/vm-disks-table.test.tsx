@@ -49,6 +49,16 @@ describe("VM snapshot page", { timeout: 30_000 }, () => {
 		expect(await screen.findByText("Not frozen")).toBeVisible();
 	});
 
+	it("says the freeze is off in the VM options, not that the guest agent is missing", async () => {
+		mockVm([vmSnapshot(VM_SNAP, 27)], {
+			[VM_SNAP]: vmFacts({ fs_freeze: "disabled" }),
+		});
+		useSignedIn();
+		renderApp(PAGE);
+		expect(await screen.findByText("Freeze off in VM options")).toBeVisible();
+		expect(screen.queryByText("No guest agent")).toBeNull();
+	});
+
 	it("leaves the file systems out for a stopped VM", async () => {
 		await open(vmFacts({ mode: "stop", fs_freeze: "no_agent" }));
 		expect(screen.getByText("Stop", { selector: "dd" })).toBeVisible();
