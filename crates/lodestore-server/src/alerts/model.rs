@@ -158,6 +158,7 @@ pub enum AlertType {
     HostKeyChanged,
     GuestUnprotected,
     PvePluginMissing,
+    IncrementalMismatch,
 }
 
 impl AlertType {
@@ -178,6 +179,7 @@ impl AlertType {
             AlertType::HostKeyChanged => "host_key_changed",
             AlertType::GuestUnprotected => "guest_unprotected",
             AlertType::PvePluginMissing => "pve_plugin_missing",
+            AlertType::IncrementalMismatch => "incremental_mismatch",
         }
     }
 
@@ -198,6 +200,7 @@ impl AlertType {
             "host_key_changed" => AlertType::HostKeyChanged,
             "guest_unprotected" => AlertType::GuestUnprotected,
             "pve_plugin_missing" => AlertType::PvePluginMissing,
+            "incremental_mismatch" => AlertType::IncrementalMismatch,
             _ => return None,
         })
     }
@@ -325,6 +328,9 @@ pub struct AlertFacts {
     /// The plugin is installed but not the current one, as opposed to missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_outdated: Option<bool>,
+    /// The disks of a virtual machine whose increments a verification read found wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disks: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

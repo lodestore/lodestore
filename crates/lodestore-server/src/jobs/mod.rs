@@ -494,6 +494,7 @@ pub(crate) fn source_of(spec: &JobSpec) -> Result<Option<Source>, UnknownSource>
         vmids: selector.vmids.clone(),
         pool: Some(selector.pool.clone()).filter(|p| !p.is_empty()),
         tags: selector.tags.clone(),
+        ..Default::default()
     };
     let databases = || DatabaseSource {
         databases: selector.databases.clone(),

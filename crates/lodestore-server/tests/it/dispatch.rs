@@ -2726,6 +2726,7 @@ fn dispatch_agent_and_server_agree_on_missing_sources() {
         vmids: vmids.to_vec(),
         pool: pool.map(str::to_string),
         tags: tags.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
     };
     let dbs = |databases: &[&str], exclude: &[&str]| DatabaseSource {
         databases: databases.iter().map(|d| d.to_string()).collect(),

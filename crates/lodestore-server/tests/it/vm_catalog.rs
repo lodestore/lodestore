@@ -1,14 +1,20 @@
 use crate::common::backends;
-use crate::vm_parent_table::{Env, MemDisk, Snap, VM_A, pattern, vm_backup};
+use crate::common::fake_agent::Host;
+use crate::vm_parent_table::{
+    CLUSTER, Env, Made, MemDisk, POLICY, Snap, VM_A, VM_B, key_of, pattern, vm_backup,
+};
 
 use lodestore_format::crypto::BlobId;
 use lodestore_format::image::{FullReason, ReadMode};
 use lodestore_format::index::{hex32, parse_hex32};
+use lodestore_format::pb;
 use lodestore_format::reader::Reader;
 use lodestore_format::vm::{DiskVerification, SliceTable, VerificationResult, VmSnapshot};
 use lodestore_format::writer::{BackupOptions, VmDiskParent, Writer};
+use lodestore_server::alerts;
 use lodestore_server::catalog::open_repository;
 use lodestore_server::catalog::retention::forget_snapshot;
+use lodestore_server::db::now_ms;
 use sqlx::Row;
 
 const MIB: usize = 1 << 20;
@@ -106,7 +112,11 @@ async fn vm_catalog_ingest_verification_fields() {
     for backend in backends() {
         let env = Env::new(&backend).await;
         let x = env.verified(&Snap::new(VM_A, 1)).await;
+        let mut control = Snap::new(VM_A, 2);
+        control.verify = true;
+        let f = env.verified(&control).await;
         let parent: BlobId = parse_hex32(&x.id).unwrap();
+        let checked_against: BlobId = parse_hex32(&f.id).unwrap();
         let refs = env.chunk_refs(&x.id, "scsi0").await;
         let (store, keys) = env.writer_parts().await;
         let mut writer = Writer::connect(&store, keys).await.unwrap();
@@ -131,7 +141,7 @@ async fn vm_catalog_ingest_verification_fields() {
         assert_eq!(incremental.info.read_mode, ReadMode::Incremental);
         incremental.info.verification = Some(DiskVerification {
             result: VerificationResult::Mismatch,
-            snapshot: parent,
+            snapshot: checked_against,
             checked: 1,
             total: 2,
         });
@@ -151,7 +161,7 @@ async fn vm_catalog_ingest_verification_fields() {
             .unwrap();
         full.info.verification = Some(DiskVerification {
             result: VerificationResult::Inconclusive,
-            snapshot: parent,
+            snapshot: checked_against,
             checked: 0,
             total: 1,
         });
@@ -169,7 +179,7 @@ async fn vm_catalog_ingest_verification_fields() {
                 .unwrap()
                 .snapshot_id,
         );
-        let made = env.record(&env.host, &Snap::new(VM_A, 2), id).await;
+        let made = env.record(&env.host, &Snap::new(VM_A, 3), id).await;
         env.verify(&made).await;
         let rows = disk_rows(&env, &made.id).await;
         let expect = [
@@ -180,7 +190,7 @@ async fn vm_catalog_ingest_verification_fields() {
         for (row, (disk, result, checked, total)) in rows.iter().zip(expect) {
             assert_eq!(row.get::<String, _>("disk"), disk);
             assert_eq!(row.get::<String, _>("verification"), result);
-            assert_eq!(row.get::<String, _>("verification_snapshot"), x.id);
+            assert_eq!(row.get::<String, _>("verification_snapshot"), f.id);
             assert_eq!(row.get::<i64, _>("checked"), checked);
             assert_eq!(row.get::<i64, _>("total"), total);
         }
@@ -208,6 +218,583 @@ async fn vm_rows_deleted_with_snapshot() {
         assert_eq!(count(&env, "disks", &gone.id).await, 0);
         assert_eq!(count(&env, "heads", &kept.id).await, 1);
         assert_eq!(count(&env, "disks", &kept.id).await, 2);
+        env.ts.stop().await;
+    }
+}
+
+const SCSI0: usize = 5 * MIB;
+const FIRST_SECOND: i64 = 1_800_000_000;
+
+fn one_disk(uuid: &str, order: i64, verify: bool) -> Snap<'_> {
+    let mut snap = Snap::new(uuid, order);
+    snap.verify = verify;
+    snap.disks = vec![("scsi0", pattern(SCSI0, 3))];
+    snap.time = Some(pb::Timestamp {
+        seconds: FIRST_SECOND + order,
+        nanos: 0,
+    });
+    snap
+}
+
+struct Check<'a> {
+    result: VerificationResult,
+    against: &'a Made,
+    checked: u64,
+}
+
+/// An increment of scsi0 from `parent` that carries the result of a verification read.
+async fn increment(
+    env: &Env,
+    host: &Host,
+    parent: &Made,
+    snap: &Snap<'_>,
+    check: Option<Check<'_>>,
+) -> Made {
+    let refs = env.chunk_refs(&parent.id, "scsi0").await;
+    let (store, keys) = env.writer_parts().await;
+    let mut writer = Writer::connect(&store, keys).await.unwrap();
+    let mut table = SliceTable::new(&refs);
+    let mut outcome = writer
+        .vm_disk(
+            "scsi0",
+            &mut MemDisk {
+                data: pattern(SCSI0, 3),
+                incremental: true,
+            },
+            Some(VmDiskParent {
+                snapshot_id: parse_hex32(&parent.id).unwrap(),
+                table: &mut table,
+            }),
+            None,
+            BackupOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.info.read_mode, ReadMode::Incremental);
+    if let Some(check) = check {
+        outcome.info.verification = Some(DiskVerification {
+            result: check.result,
+            snapshot: parse_hex32(&check.against.id).unwrap(),
+            checked: check.checked,
+            total: 2,
+        });
+    }
+    let options = BackupOptions {
+        agent_id: Some(host.id.as_bytes().to_vec()),
+        time: snap.time,
+        ..BackupOptions::default()
+    };
+    let id = hex32(
+        &writer
+            .backup_vm(vm_backup(snap.uuid), vec![outcome], options, &|_| {})
+            .await
+            .unwrap()
+            .commit(&mut writer)
+            .await
+            .unwrap()
+            .snapshot_id,
+    );
+    let made = env.record(host, snap, id).await;
+    env.verify(&made).await;
+    made
+}
+
+/// A full read of scsi0 for the reason the agent gives.
+async fn full_read(env: &Env, host: &Host, snap: &Snap<'_>, reason: FullReason) -> Made {
+    let (store, keys) = env.writer_parts().await;
+    let mut writer = Writer::connect(&store, keys).await.unwrap();
+    let outcome = writer
+        .vm_disk(
+            "scsi0",
+            &mut MemDisk {
+                data: pattern(SCSI0, 3),
+                incremental: false,
+            },
+            None,
+            Some(reason),
+            BackupOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    let options = BackupOptions {
+        agent_id: Some(host.id.as_bytes().to_vec()),
+        time: snap.time,
+        ..BackupOptions::default()
+    };
+    let id = hex32(
+        &writer
+            .backup_vm(vm_backup(snap.uuid), vec![outcome], options, &|_| {})
+            .await
+            .unwrap()
+            .commit(&mut writer)
+            .await
+            .unwrap()
+            .snapshot_id,
+    );
+    let made = env.record(host, snap, id).await;
+    env.verify(&made).await;
+    made
+}
+
+/// F0 (full) -> X1 -> X2 (increments) -> F (verification read), orders 1 to 4.
+struct Chain {
+    base: Made,
+    first: Made,
+    second: Made,
+    control: Made,
+}
+
+async fn chain(env: &Env, uuid: &str) -> Chain {
+    let host = &env.host;
+    let base = full_read(env, host, &one_disk(uuid, 1, false), FullReason::NoParent).await;
+    let first = increment(env, host, &base, &one_disk(uuid, 2, false), None).await;
+    let second = increment(env, host, &first, &one_disk(uuid, 3, false), None).await;
+    let control = full_read(
+        env,
+        host,
+        &one_disk(uuid, 4, true),
+        FullReason::Verification,
+    )
+    .await;
+    Chain {
+        base,
+        first,
+        second,
+        control,
+    }
+}
+
+/// The ordinary run after the verification read, with its result, orders 5.
+async fn checked(env: &Env, chain: &Chain, uuid: &str, result: VerificationResult) -> Made {
+    let check = Check {
+        result,
+        against: &chain.control,
+        checked: 1,
+    };
+    increment(
+        env,
+        &env.host,
+        &chain.second,
+        &one_disk(uuid, 5, false),
+        Some(check),
+    )
+    .await
+}
+
+async fn unreliable(env: &Env, snapshot: &str) -> bool {
+    sqlx::query(
+        "SELECT unreliable FROM vm_snapshot_disks WHERE snapshot_id = $1 AND disk = 'scsi0'",
+    )
+    .bind(snapshot)
+    .fetch_one(env.pool())
+    .await
+    .unwrap()
+    .get::<i64, _>("unreliable")
+        != 0
+}
+
+async fn result_of(env: &Env, snapshot: &str) -> Option<String> {
+    sqlx::query("SELECT verification_result FROM vm_snapshots WHERE snapshot_id = $1")
+        .bind(snapshot)
+        .fetch_one(env.pool())
+        .await
+        .unwrap()
+        .get("verification_result")
+}
+
+async fn tick(env: &Env) {
+    alerts::tick(env.ts.state(), now_ms()).await.unwrap();
+}
+
+/// Key, state and severity of the alerts `incremental_mismatch`.
+async fn alerts_of(env: &Env) -> Vec<(String, String, String)> {
+    sqlx::query(
+        "SELECT key, state, severity FROM alerts WHERE type = 'incremental_mismatch' ORDER BY key",
+    )
+    .fetch_all(env.pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get("key"), r.get("state"), r.get("severity")))
+    .collect()
+}
+
+fn key_of_vm(env: &Env, uuid: &str) -> String {
+    format!(
+        "incremental_mismatch:{}:{}:{}",
+        env.host.id,
+        POLICY,
+        key_of(CLUSTER, uuid)
+    )
+}
+
+async fn snapshot_rows(env: &Env) -> Vec<(String, i64, Option<i64>)> {
+    sqlx::query("SELECT id, suspicious, verified_at FROM snapshots ORDER BY id")
+        .fetch_all(env.pool())
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get("id"), r.get("suspicious"), r.get("verified_at")))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_mismatch_marks_chain_and_alerts() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let before = snapshot_rows(&env).await;
+        let found = checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+
+        for (made, marked) in [
+            (&c.base, false),
+            (&c.first, true),
+            (&c.second, true),
+            (&c.control, false),
+            (&found, true),
+        ] {
+            assert_eq!(unreliable(&env, &made.id).await, marked, "{}", made.id);
+        }
+        assert_eq!(
+            result_of(&env, &c.control.id).await.as_deref(),
+            Some("mismatch")
+        );
+        let by =
+            sqlx::query("SELECT verification_checked_by FROM vm_snapshots WHERE snapshot_id = $1")
+                .bind(&c.control.id)
+                .fetch_one(env.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            by.get::<Option<String>, _>("verification_checked_by"),
+            Some(found.id.clone())
+        );
+
+        let after = snapshot_rows(&env).await;
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(
+            &after
+                .iter()
+                .filter(|r| r.0 != found.id)
+                .cloned()
+                .collect::<Vec<_>>(),
+            &before
+        );
+
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            "[{}]",
+            backend.name()
+        );
+        let alert =
+            sqlx::query("SELECT title, detail FROM alerts WHERE type = 'incremental_mismatch'")
+                .fetch_one(env.pool())
+                .await
+                .unwrap();
+        assert!(
+            alert
+                .get::<String, _>("title")
+                .ends_with("missed writes on scsi0")
+        );
+        assert!(
+            alert
+                .get::<String, _>("detail")
+                .contains("3 snapshots are marked Unreliable")
+        );
+
+        let again = full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 6, true),
+            FullReason::Verification,
+        )
+        .await;
+        let clean = increment(
+            &env,
+            &env.host,
+            &found,
+            &one_disk(VM_A, 7, false),
+            Some(Check {
+                result: VerificationResult::Matched,
+                against: &again,
+                checked: 2,
+            }),
+        )
+        .await;
+        assert_eq!(result_of(&env, &again.id).await.as_deref(), Some("matched"));
+        assert!(
+            unreliable(&env, &found.id).await,
+            "the marks stay on old snapshots"
+        );
+        assert!(!unreliable(&env, &clean.id).await);
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "resolved".into(), "critical".into())]
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_partial_keeps_alert() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let found = checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        tick(&env).await;
+        let again = full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 6, true),
+            FullReason::Verification,
+        )
+        .await;
+        increment(
+            &env,
+            &env.host,
+            &found,
+            &one_disk(VM_A, 7, false),
+            Some(Check {
+                result: VerificationResult::Partial,
+                against: &again,
+                checked: 1,
+            }),
+        )
+        .await;
+        assert_eq!(result_of(&env, &again.id).await.as_deref(), Some("partial"));
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            "[{}]",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_inconclusive_resolution() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let found = checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        tick(&env).await;
+        let pending = full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 6, true),
+            FullReason::Verification,
+        )
+        .await;
+        assert_eq!(result_of(&env, &pending.id).await, None);
+        increment(&env, &env.host, &found, &one_disk(VM_A, 7, false), None).await;
+        assert_eq!(
+            result_of(&env, &pending.id).await.as_deref(),
+            Some("inconclusive")
+        );
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())]
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_unreliable_without_mismatch_alerts() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let host = &env.host;
+        full_read(&env, host, &one_disk(VM_A, 1, false), FullReason::NoParent).await;
+        let lost = full_read(
+            &env,
+            host,
+            &one_disk(VM_A, 2, false),
+            FullReason::ParentUnreliable,
+        )
+        .await;
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            "[{}]",
+            backend.name()
+        );
+        let detail = sqlx::query("SELECT detail FROM alerts WHERE type = 'incremental_mismatch'")
+            .fetch_one(env.pool())
+            .await
+            .unwrap();
+        assert!(
+            detail
+                .get::<String, _>("detail")
+                .contains("no verification result")
+        );
+
+        let control = full_read(
+            &env,
+            host,
+            &one_disk(VM_A, 3, true),
+            FullReason::Verification,
+        )
+        .await;
+        increment(
+            &env,
+            host,
+            &lost,
+            &one_disk(VM_A, 4, false),
+            Some(Check {
+                result: VerificationResult::Matched,
+                against: &control,
+                checked: 2,
+            }),
+        )
+        .await;
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "resolved".into(), "critical".into())]
+        );
+
+        let c = chain(&env, VM_B).await;
+        checked(&env, &c, VM_B, VerificationResult::Mismatch).await;
+        full_read(
+            &env,
+            host,
+            &one_disk(VM_B, 6, false),
+            FullReason::ParentUnreliable,
+        )
+        .await;
+        tick(&env).await;
+        let open: Vec<_> = alerts_of(&env)
+            .await
+            .into_iter()
+            .filter(|a| a.1 == "firing")
+            .collect();
+        assert_eq!(
+            open,
+            [(key_of_vm(&env, VM_B), "firing".into(), "critical".into())],
+            "a known mismatch makes no second alert"
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_alert_closes_across_hosts() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let found = checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        tick(&env).await;
+        assert_eq!(alerts_of(&env).await.len(), 1);
+
+        let other = env.second_host("pve2", CLUSTER).await;
+        let again = full_read(
+            &env,
+            &other,
+            &one_disk(VM_A, 6, true),
+            FullReason::Verification,
+        )
+        .await;
+        increment(
+            &env,
+            &other,
+            &found,
+            &one_disk(VM_A, 7, false),
+            Some(Check {
+                result: VerificationResult::Matched,
+                against: &again,
+                checked: 2,
+            }),
+        )
+        .await;
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "resolved".into(), "critical".into())],
+            "[{}]",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_alert_silenced() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        sqlx::query(
+            "INSERT INTO alert_silences (host_id, until_ms, created_by, created_at) \
+             VALUES ($1, NULL, 'admin', 0)",
+        )
+        .bind(&env.host.id)
+        .execute(env.pool())
+        .await
+        .unwrap();
+        let c = chain(&env, VM_A).await;
+        checked(&env, &c, VM_A, VerificationResult::Mismatch).await;
+        tick(&env).await;
+        assert_eq!(
+            alerts_of(&env).await,
+            [(key_of_vm(&env, VM_A), "firing".into(), "critical".into())],
+            "[{}]",
+            backend.name()
+        );
+        let sent = sqlx::query("SELECT COUNT(*) AS n FROM alert_events")
+            .fetch_one(env.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            sent.get::<i64, _>("n"),
+            0,
+            "a silenced host is not notified"
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_foreign_verification_ignored() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let c = chain(&env, VM_A).await;
+        let other = chain(&env, VM_B).await;
+        for (order, against) in [(5, &c.second), (6, &other.control)] {
+            let made = increment(
+                &env,
+                &env.host,
+                &c.second,
+                &one_disk(VM_A, order, false),
+                Some(Check {
+                    result: VerificationResult::Mismatch,
+                    against,
+                    checked: 1,
+                }),
+            )
+            .await;
+            let row = sqlx::query(
+                "SELECT verification FROM vm_snapshot_disks WHERE snapshot_id = $1 AND disk = 'scsi0'",
+            )
+            .bind(&made.id)
+            .fetch_one(env.pool())
+            .await
+            .unwrap();
+            assert_eq!(row.get::<Option<String>, _>("verification"), None);
+            assert!(!unreliable(&env, &made.id).await);
+        }
+        for made in [&c.base, &c.first, &c.second, &c.control, &other.control] {
+            assert!(!unreliable(&env, &made.id).await);
+            assert_ne!(result_of(&env, &made.id).await.as_deref(), Some("mismatch"));
+        }
+        tick(&env).await;
+        assert!(alerts_of(&env).await.is_empty(), "[{}]", backend.name());
         env.ts.stop().await;
     }
 }

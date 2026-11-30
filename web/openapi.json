@@ -7692,6 +7692,16 @@
             ],
             "description": "The last check found that the agents' credentials cannot write to the storage."
           },
+          "disks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The disks of a virtual machine whose increments a verification read found wrong."
+          },
           "error": {
             "type": [
               "string",
@@ -7928,7 +7938,8 @@
           "guarantee_downgraded",
           "host_key_changed",
           "guest_unprotected",
-          "pve_plugin_missing"
+          "pve_plugin_missing",
+          "incremental_mismatch"
         ]
       },
       "Alerts": {
@@ -13747,6 +13758,15 @@
             "items": {
               "type": "string"
             }
+          },
+          "verify_every": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Backups of a virtual machine between two verification reads, 1 to 100; `DEFAULT_VERIFY_EVERY` when left out.",
+            "minimum": 0
           },
           "vmids": {
             "type": "array",
