@@ -247,29 +247,41 @@ install_node() {
 }
 
 join_failed() {
-  node_ssh 2 journalctl -u corosync -u pve-cluster --no-pager -n 60 || true
+  node_ssh 2 "pvecm status; ls -la /etc/corosync /root/.ssh; journalctl --no-pager -n 80" || true
+  node_ssh 1 "journalctl -u corosync -u pve-cluster -u ssh --no-pager -n 60" || true
   die "pve2 could not join the cluster"
 }
 
-# Waits until pve1 sees N cluster members; on a timeout shows what both nodes say.
+# Returns 0 when pve1 sees N cluster members within SECONDS_LIMIT seconds.
 wait_members() {
-  local want=$1 deadline=$((SECONDS + 180)) out
+  local want=$1 deadline=$((SECONDS + $2)) out
   if [ "$dry_run" = 1 ]; then
     printf '+ [pve1] wait for %s cluster members\n' "$want"
-    return
+    return 0
   fi
   while [ "$SECONDS" -lt "$deadline" ]; do
     out=$(node_ssh 1 pvecm status 2>/dev/null || true)
     if grep -q "^Nodes: *$want\$" <<<"$out"; then
-      return
+      return 0
     fi
     sleep 5
   done
-  printf '%s\n' "$out"
-  node_ssh 1 journalctl -u corosync -u pve-cluster --no-pager -n 40 || true
-  node_ssh 2 journalctl -u corosync -u pve-cluster --no-pager -n 60 || true
-  node_ssh 2 pvecm status || true
-  die "pve1 does not see $want cluster members"
+  return 1
+}
+
+# Joins pve2 to the cluster of pve1. The first runs showed `pvecm add` ending
+# with status 0, no output and pve2 outside the cluster, so the spellings of the
+# SSH option are tried in turn and everything it says is kept in the log.
+join_node2() {
+  local variant
+  for variant in "--use_ssh 1" "--use_ssh" "--use_ssh 1 --force 1"; do
+    on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 $variant >/var/log/pvecm-add.log 2>&1; \
+      status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add $variant exit \$status\"" || true
+    if wait_members 2 60; then
+      return
+    fi
+  done
+  join_failed
 }
 
 cmd_up() {
@@ -342,9 +354,7 @@ cmd_up() {
     on_node 1 pvecm create "$CLUSTER_NAME" --link0 "$CLUSTER_NET.1"
     on_node 2 "ssh-keyscan -t ed25519 $CLUSTER_NET.1 >>/root/.ssh/known_hosts"
     if [ "$join" = 1 ]; then
-      on_node 2 "pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh 1 >/var/log/pvecm-add.log 2>&1; \
-        status=\$?; cat /var/log/pvecm-add.log; echo \"pvecm add exit \$status\"; exit \$status" || join_failed
-      wait_members 2
+      join_node2
       on_node 1 pvecm status
     else
       echo "pve2 not joined; run: pvecm add $CLUSTER_NET.1 --link0 $CLUSTER_NET.2 --use_ssh 1"
