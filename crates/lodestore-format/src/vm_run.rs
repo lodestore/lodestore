@@ -185,6 +185,8 @@ struct DiskRun {
     facts: DiskFacts,
     pre: PreDecision,
     plan: Option<VmReadPlan>,
+    /// The mode of the bitmap PVE reported at `data`.
+    mode: Option<VmBitmapMode>,
     volume_size: u64,
     done: Option<([u8; 32], Option<CompareResult>)>,
 }
@@ -331,6 +333,7 @@ impl VmRun {
                 facts,
                 pre,
                 plan: None,
+                mode: None,
                 volume_size: 0,
                 done: None,
             });
@@ -368,6 +371,7 @@ impl VmRun {
             let volume = given[&disk.name];
             let plan = decide_vm_post(&disk.pre, volume.bitmap_mode, volume.size, stop_mode);
             disk.plan = Some(plan);
+            disk.mode = volume.bitmap_mode;
             disk.volume_size = volume.size;
             plans.push((disk.name.clone(), plan));
         }
@@ -376,17 +380,64 @@ impl VmRun {
     }
 
     /// The disks the provider answered `new` for, by canonical name. Proxmox VE
-    /// drops their main bitmap and starts an empty one when the access is set
-    /// up, and a failed run merges only the writes since then into it. A
-    /// marker or record that vouched for the dropped bitmap must not outlive
-    /// it, so the executor removes every marker of these disks' nodes after
-    /// `open` and before the access is set up.
+    /// drops their main bitmap and starts another one when the access is set
+    /// up. A marker or record that vouched for the dropped bitmap must not
+    /// outlive it, so the executor removes every marker of these disks' nodes
+    /// after `open` and before the access is set up.
     pub fn recreated(&self) -> Vec<String> {
         self.disks
             .iter()
             .filter(|d| d.pre.answer(&d.name) == Some("new"))
             .map(|d| d.name.clone())
             .collect()
+    }
+
+    /// The disks the provider answered `use` for and PVE gave a new bitmap
+    /// anyway (`missing-recreated`), known once `data` has the modes. The
+    /// executor removes their markers before it reads, as for
+    /// [`VmRun::recreated`], and a run that ends without a commit leaves
+    /// `restart` in the record for them.
+    pub fn recreated_anyway(&self) -> Vec<String> {
+        self.disks
+            .iter()
+            .filter(|d| {
+                matches!(d.pre, PreDecision::Use { .. }) && d.mode == Some(VmBitmapMode::New)
+            })
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
+    /// The `restart` of a run that ends without a commit because a bitmap may
+    /// no longer hold the changes since the consumer: between `open` and
+    /// `data` PVE may have replaced one the provider answered `use` for, and
+    /// after `data` such a replacement is known.
+    fn replaced_bitmaps(&self) -> Option<FullReason> {
+        match self.state {
+            State::Opened
+                if self
+                    .disks
+                    .iter()
+                    .any(|d| matches!(d.pre, PreDecision::Use { .. })) =>
+            {
+                Some(FullReason::StateUnreadable)
+            }
+            State::Data | State::Finishing if !self.recreated_anyway().is_empty() => {
+                Some(FullReason::BitmapRecreated)
+            }
+            _ => None,
+        }
+    }
+
+    /// The record of a run that ends without a commit: `restart` of a failed
+    /// increment, else that of a replaced bitmap; nothing when neither applies
+    /// or there is no record to carry it.
+    fn restart_record(&self, restart: Option<FullReason>) -> Option<VmAction> {
+        let restart = restart.or_else(|| self.replaced_bitmaps())?;
+        let record = record_after_failure(&self.write_base(), restart)?;
+        Some(VmAction::WriteRecord {
+            expected: self.opened_bytes.clone(),
+            record,
+        })
     }
 
     fn disk(&self, name: &str) -> Option<&DiskRun> {
@@ -461,7 +512,8 @@ impl VmRun {
 
     /// A disk could not be read. An increment, and a disk PVE reuses although
     /// it cannot be read in full, leave `restart` in the record so that the
-    /// next run does not fail the same way (R11); the run ends in an error.
+    /// next run does not fail the same way (R11), and so does a bitmap PVE
+    /// replaced; the run ends in an error.
     pub fn disk_failed(&mut self, name: &str, failure: DiskFailure) -> Vec<VmAction> {
         if matches!(self.state, State::Finishing | State::Done) {
             return Vec::new();
@@ -471,15 +523,20 @@ impl VmRun {
             Some(VmReadPlan::Incremental { .. }) => Some(failure.restart()),
             _ => None,
         };
+        let mut actions: Vec<VmAction> = self.restart_record(restart).into_iter().collect();
         self.state = State::Done;
-        let mut actions = Vec::new();
-        if let Some(record) = restart.and_then(|r| record_after_failure(&self.write_base(), r)) {
-            actions.push(VmAction::WriteRecord {
-                expected: self.opened_bytes.clone(),
-                record,
-            });
-        }
         actions.push(VmAction::ReplyError);
+        actions
+    }
+
+    /// The job stops without the end of the provider, on a cancel or at the
+    /// time limit: what a failure leaves in the record.
+    pub fn abandon(&mut self) -> Vec<VmAction> {
+        if matches!(self.state, State::Finishing | State::Done) {
+            return Vec::new();
+        }
+        let actions = self.restart_record(None).into_iter().collect();
+        self.state = State::Done;
         actions
     }
 
@@ -501,16 +558,23 @@ impl VmRun {
         if self.state == State::Finishing {
             return Vec::new();
         }
-        if !success {
-            self.state = State::Done;
-            return vec![VmAction::Discard, VmAction::ReplyOk];
-        }
-        let ready = self.state == State::Data
+        let ready = success
+            && self.state == State::Data
             && record_now == self.opened_bytes
             && self.disks.iter().all(|d| d.done.is_some());
         let Some(snapshot) = snapshot.filter(|_| ready) else {
+            let write = self.restart_record(None);
             self.state = State::Done;
-            return vec![VmAction::Discard, VmAction::ReplyError];
+            let reply = if success {
+                VmAction::ReplyError
+            } else {
+                VmAction::ReplyOk
+            };
+            return [VmAction::Discard]
+                .into_iter()
+                .chain(write)
+                .chain([reply])
+                .collect();
         };
         let disks: Vec<RecordDisk> = self
             .disks
@@ -576,7 +640,10 @@ impl VmRun {
         match action {
             VmAction::Commit => {
                 self.committed = false;
-                vec![VmAction::ReplyError]
+                self.restart_record(None)
+                    .into_iter()
+                    .chain([VmAction::ReplyError])
+                    .collect()
             }
             VmAction::AddMarkers { .. } => match &self.finishing {
                 Some(f) => write(&f.expected, f.marker_failed.as_ref())

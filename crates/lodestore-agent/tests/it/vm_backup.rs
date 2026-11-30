@@ -1776,6 +1776,34 @@ async fn vm_incremental_new_answer_drops_markers() {
     lab.assert_bytes(&z).await;
 }
 
+/// The provider answered `use`, Proxmox VE found no bitmap at setup and started a new one
+/// (`missing-recreated`), and the run failed after the data: neither the marker nor the record of
+/// the old consumer may vouch for the new bitmap.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_incremental_recreated_on_use_then_failure() {
+    let lab = Lab::incremental().await;
+    let x = lab.first().await;
+    lab.scenario(json!({"qemu": {
+        "volumes": {"drive-scsi0": {"bitmap-mode": "new"}},
+        "fail_after_data": true,
+    }}));
+    lab.dirty(1, &[]);
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    let record = lab.record();
+    assert_eq!(
+        (record.snapshot, record.restart),
+        (x, Some(FullReason::BitmapRecreated))
+    );
+    assert!(lab.node_markers("fmt-scsi0").is_empty());
+
+    lab.scenario(json!({}));
+    lab.clean_exports();
+    let (_, z) = lab.succeed().await;
+    lab.assert_full(&z, FullReason::BitmapRecreated).await;
+    lab.assert_bytes(&z).await;
+}
+
 /// The VM was stopped when the job was checked and runs again when the provider asks for the
 /// modes (it was resumed while the parent tables were fetched): its markers are removed with the
 /// bitmaps PVE replaces, so a failed run leaves nothing that vouches for them.

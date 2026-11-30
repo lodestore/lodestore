@@ -136,6 +136,11 @@ pub struct BackupSpec {
     pub fail_at: Option<Stage>,
     pub write_during: Option<(WriteStage, WriteOp)>,
     pub fail_action: Option<ActionFail>,
+    /// PVE finds no bitmap to `use` at setup and starts a new one
+    /// (`missing-recreated`), although the agent saw it at `open`.
+    pub recreate_on_use: bool,
+    /// The agent dies once the disks are read: nothing of the run is executed after.
+    pub crash_after_read: bool,
 }
 
 impl BackupSpec {
@@ -146,6 +151,8 @@ impl BackupSpec {
             fail_at: None,
             write_during: None,
             fail_action: None,
+            recreate_on_use: false,
+            crash_after_read: false,
         }
     }
 }
@@ -186,6 +193,8 @@ pub enum Tamper {
     PendingMarkerIgnored,
     /// The executor leaves the markers of a disk answered `new` where they are.
     KeepMarkersOnNew,
+    /// The executor leaves the markers of a disk PVE gave a new bitmap after a `use`.
+    KeepMarkersOnRecreate,
 }
 
 // ---------------------------------------------------------------------------
@@ -241,10 +250,12 @@ impl Eager {
 
     /// `used` reuses the main bitmap, `missing-recreated` and `new` start an
     /// empty one, an absent answer drops the bitmap of the storage. The main
-    /// bitmap is disabled and a background bitmap collects the writes.
-    fn setup(&mut self, disk: usize, store: usize, answer: Option<&str>) -> Setup {
+    /// bitmap is disabled and a background bitmap collects the writes. PVE
+    /// marks every block of a new bitmap dirty (`0042`); the model starts it
+    /// empty, which is stricter. `recreate` drops the bitmap before a `use`.
+    fn setup(&mut self, disk: usize, store: usize, answer: Option<&str>, recreate: bool) -> Setup {
         let node = &mut self.nodes[disk];
-        let existing = node.mains[store].take();
+        let existing = node.mains[store].take().filter(|_| !recreate);
         match answer {
             Some("use") => match existing {
                 Some(main) => {
@@ -888,7 +899,7 @@ impl Lab {
         for (i, name) in names.iter().enumerate() {
             let answer = answers.get(name).copied();
             setups.push(match self.qemu.as_mut().filter(|_| self.running) {
-                Some(q) => q.setup(i, store_index(store), answer),
+                Some(q) => q.setup(i, store_index(store), answer, spec.recreate_on_use),
                 None => Setup {
                     mode: None,
                     bits: None,
@@ -907,6 +918,15 @@ impl Lab {
         let plans = run
             .data(volumes, !self.running)
             .map_err(|r| format!("data refused: {}", r.code()))?;
+        if self.tamper != Some(Tamper::KeepMarkersOnRecreate)
+            && let Some(q) = self.qemu.as_mut().filter(|_| self.running)
+        {
+            for name in run.recreated_anyway() {
+                if let Some(i) = names.iter().position(|n| *n == name) {
+                    q.nodes[i].markers.clear();
+                }
+            }
+        }
 
         let time = self.next_time();
         let options = |hostname: u8| BackupOptions {
@@ -998,6 +1018,11 @@ impl Lab {
             disk.compare = info.verification;
         }
         self.guest_write_during(spec, WriteStage::AfterRead, &mut report);
+        if spec.crash_after_read {
+            self.teardown(store_index(store), false);
+            self.reports.push(report);
+            return Ok(());
+        }
 
         let unexpected = |why: &str| Err(format!("the run did not end with OK: {why}"));
         if let Some(actions) = failure {

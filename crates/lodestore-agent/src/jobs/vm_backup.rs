@@ -990,6 +990,8 @@ impl Job<'_> {
     }
 
     async fn stop(mut self) -> JobFinished {
+        let actions = self.run.abandon();
+        self.exec(actions, &mut Reply::Data(None)).await;
         terminate(&mut self.child, self.pid).await;
         self.output.finish().await;
         if !self.ctx.cancel_flag().load(Ordering::Relaxed) && self.deadline.expired() {
@@ -1062,7 +1064,7 @@ impl Job<'_> {
                 &format!("the provider's request was refused ({})", refusal.code()),
             )
         })?;
-        self.forget_markers(&mut qmp).await?;
+        self.forget_markers(&mut qmp, self.run.recreated()).await?;
         drop(qmp);
         Ok(answers
             .into_iter()
@@ -1070,15 +1072,19 @@ impl Job<'_> {
             .collect())
     }
 
-    /// Proxmox VE drops the main bitmap of a disk it is told `new` for and
-    /// starts an empty one, and a run that fails merges only the writes since
-    /// into it. No marker may outlive the bitmap it vouched for, so every
-    /// marker of these disks goes before PVE sets the access up; the next run
-    /// of such a disk reads in full until some run commits. Where the markers
-    /// of a recorded disk cannot be removed the job stops, because answering
-    /// `new` would leave a record and a marker that vouch for a bitmap that no
-    /// longer holds the changes since the parent.
-    async fn forget_markers(&self, qmp: &mut Option<Qmp>) -> Result<(), Refused> {
+    /// Proxmox VE drops the main bitmap of a disk it is told `new` for, or
+    /// finds none to `use`, and starts another one. No marker may outlive the
+    /// bitmap it vouched for, so every marker of `disks` goes: those answered
+    /// `new` before PVE sets the access up, those PVE replaced on its own
+    /// before they are read. The next run of such a disk reads in full until
+    /// some run commits. Where the markers of a recorded disk cannot be
+    /// removed the job stops, because a record and a marker would vouch for a
+    /// bitmap that no longer holds the changes since the parent.
+    async fn forget_markers(
+        &self,
+        qmp: &mut Option<Qmp>,
+        disks: Vec<String>,
+    ) -> Result<(), Refused> {
         if !self.running_at_open {
             return Ok(());
         }
@@ -1094,7 +1100,7 @@ impl Job<'_> {
                 ),
             )
         };
-        for disk in self.run.recreated() {
+        for disk in disks {
             match (self.nodes.get(&disk), qmp.as_mut()) {
                 (Some(node), Some(qmp)) => qmp
                     .drop_markers(node, &[])
@@ -1165,6 +1171,16 @@ impl Job<'_> {
                 return;
             }
         };
+        let replaced = self.run.recreated_anyway();
+        if let Some(first) = replaced.first().cloned() {
+            let mut qmp = self.qmp().await.ok();
+            if let Err(stopped) = self.forget_markers(&mut qmp, replaced).await {
+                self.refuse(*stopped);
+                let actions = self.run.disk_failed(&first, DiskFailure::Read);
+                self.exec(actions, &mut reply).await;
+                return;
+            }
+        }
         let order: Vec<String> = conf_disks(&config).into_iter().map(|d| d.name).collect();
         let position = |name: &str| order.iter().position(|n| n == name).unwrap_or(usize::MAX);
         plans.sort_by_key(|(name, _)| {
