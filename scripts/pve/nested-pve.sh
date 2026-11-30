@@ -12,7 +12,7 @@
 # (--no-join creates it on pve1 and leaves `pvecm add` on pve2 to the caller),
 # adds a directory storage `dirstore` and an LVM-thin storage `local-lvm`, and
 # downloads the newest Debian 13 CT template on every node. `--extra-disk SIZE`
-# gives every node a second disk (/dev/disk/by-id/virtio-lab-extra) and builds the
+# gives every node a second disk (/dev/vdd) and builds the
 # ZFS pool `lab` and the storage `zfs-lab` on it on pve1; `--no-zfs` leaves the
 # disk untouched (Ceph takes it). `--dry-run` prints the steps without running them.
 # `ssh N` opens a root shell on node N. `down` stops the VMs and deletes their
@@ -221,7 +221,7 @@ EOF
 start_node() {
   local n=$1 dir=$workdir/node$1 extra=()
   if [ -n "$extra_disk" ]; then
-    extra+=(-drive "file=$dir/extra.qcow2,if=virtio,format=qcow2,serial=lab-extra")
+    extra+=(-drive "file=$dir/extra.qcow2,if=virtio,format=qcow2")
   fi
   run qemu-system-x86_64 -name "pve$n" -machine q35,accel=kvm -enable-kvm -cpu host \
     -smp "$cpus" -m "$memory" \
@@ -325,7 +325,7 @@ cmd_up() {
   on_node 1 pvesm add lvmthin local-lvm --vgname pve --thinpool data --content rootdir,images
   on_node 1 pvesm add dir dirstore --path /srv/dirstore --content rootdir,images
   if [ -n "$extra_disk" ] && [ "$zfs" = 1 ]; then
-    on_node 1 zpool create -f lab /dev/disk/by-id/virtio-lab-extra
+    on_node 1 zpool create -f lab /dev/vdd
     on_node 1 "echo 536870912 >/sys/module/zfs/parameters/zfs_arc_max"
     on_node 1 pvesm add zfspool zfs-lab --pool lab --content images,rootdir --sparse 1
   fi

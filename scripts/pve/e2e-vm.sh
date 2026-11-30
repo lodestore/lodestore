@@ -171,7 +171,7 @@ node_ceph_setup() {
   set -euo pipefail
   export DEBIAN_FRONTEND=noninteractive
   local dev _
-  dev=$(readlink -f /dev/disk/by-id/virtio-lab-extra)
+  dev=/dev/vdd
   echo '>>> pveceph install' >&2
   pveceph install --repository no-subscription < <(yes)
   echo '>>> pveceph init' >&2
