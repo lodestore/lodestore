@@ -899,6 +899,48 @@ describe("active alerts", () => {
 		).toHaveAttribute("href", "/hosts/host-1");
 	});
 
+	it("shows a critical incremental mismatch with the VM, the disk and the marked snapshots", async () => {
+		await openHostAlerts([
+			alertFixture("m1", {
+				type: "incremental_mismatch",
+				severity: "critical",
+				policy: "proxmox-nightly",
+				detail: "server text",
+				facts: {
+					source_label: "VM 104 \u00b7 web",
+					disks: ["scsi0"],
+					findings: 3,
+				},
+			}),
+			alertFixture("m2", {
+				type: "incremental_mismatch",
+				severity: "critical",
+				detail: "A disk was read in full after an unreliable parent.",
+				facts: { source_label: "VM 105 \u00b7 db", disks: ["scsi0", "scsi1"] },
+			}),
+		]);
+		const list = await screen.findByRole("list", { name: HOST_ALERTS });
+		expect(rows(HOST_ALERTS).map(titleOf)).toEqual(
+			expect.arrayContaining([
+				"Incremental backup of VM 104 \u00b7 web missed writes on scsi0",
+				"Incremental backup of VM 105 \u00b7 db missed writes on scsi0, scsi1",
+			]),
+		);
+		expect(
+			within(list).getByText(
+				"A verification read found blocks the dirty bitmap reported unchanged. 3 snapshots are marked Unreliable. The next clean verification read closes the alert.",
+			),
+		).toBeVisible();
+		expect(
+			within(list).getByText(
+				"A disk was read in full after an unreliable parent.",
+			),
+		).toBeVisible();
+		expect(
+			within(list).getByRole("link", { name: "VM 104 \u00b7 web" }),
+		).toHaveAttribute("href", "/hosts/host-1");
+	});
+
 	it("shows the server text of a missing Proxmox plugin", async () => {
 		await openHostAlerts([
 			alertFixture("p1", {

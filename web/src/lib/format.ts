@@ -65,6 +65,14 @@ export function dayName(ms: number) {
 
 export const formatDateTime = (ms: number) => dateTime.format(ms);
 
+const monthDay = new Intl.DateTimeFormat("en", {
+	month: "short",
+	day: "numeric",
+});
+
+/** `Nov 27`, for a snapshot named by its day in a sentence. */
+export const formatMonthDay = (ms: number) => monthDay.format(ms);
+
 const shortDateTime = new Intl.DateTimeFormat("en", {
 	dateStyle: "short",
 	timeStyle: "short",

@@ -48,6 +48,15 @@ export const restore = {
 			"Nothing signed any of this host's snapshots. Pick one from the list to restore it into another folder.",
 		loadFailed:
 			"Couldn't load snapshots. Check that the server is reachable, then retry.",
+		changesOnly: "Changes only",
+		readInFull: "Read in full",
+		readInFullBecause: (reason: string) => `Read in full · ${reason}`,
+		verificationRead: "Verification read",
+		verificationMatched: (checked: string, total: string) =>
+			`Verification read · matched on ${checked} of ${total} chunks`,
+		verificationPartial: (checked: string, total: string) =>
+			`Verification read · partial, ${checked} of ${total} chunks checked`,
+		verificationMismatch: "Verification read · found missed writes",
 	},
 	header: {
 		title: "Snapshot",
@@ -335,6 +344,90 @@ export const restore = {
 		failed: "start the restore",
 		queued: (node: string) => `Restore queued for ${node}.`,
 		dismiss: "Cancel",
+	},
+	vm: {
+		source: "Source",
+		title: (vmid: number | null | undefined, name?: string | null) =>
+			vmid == null ? "VM" : name ? `VM ${vmid} · ${name}` : `VM ${vmid}`,
+		mode: { snapshot: "Snapshot", stop: "Stop" } as Record<
+			string,
+			string | undefined
+		>,
+		modeLabel: "Mode",
+		facts: {
+			fileSystems: "File systems",
+			frozen: "Frozen by guest agent",
+			notFrozen: "Not frozen",
+			noAgent: "No guest agent",
+			read: (read: string, total: string) => `${read} of ${total}`,
+			readLabel: "Read",
+			verification: "Verification",
+			matched: (checked: string, total: string) =>
+				`Matched on ${checked} of ${total} chunks`,
+			partial: (checked: string, total: string) =>
+				`Partial, ${checked} of ${total} chunks checked`,
+			mismatch: "Found missed writes",
+			inconclusive: "Not compared",
+		},
+		disks: {
+			title: "Disks",
+			disk: "Disk",
+			how: "How it was read",
+			read: "Read",
+			sizeStorage: (size: string, storage: string | null | undefined) =>
+				storage ? `${size} · ${storage}` : size,
+			changesOnly: "Changes only",
+			fromSnapshot: "From snapshot",
+			noChanges: "No changes",
+			readInFull: "Read in full",
+			readNew: (size: string) => `${size} new`,
+			readTotal: (size: string) => `${size} read`,
+			notRecorded: "Not recorded",
+			fullHint:
+				"“Read in full” is normal after a restart, a resize or a verification read. Deduplication stores only what changed.",
+			fullHintLink: "How VM backups are read",
+			fullHintUrl: "https://lodestore.dev/docs/guides/proxmox-vms/",
+			loadFailed: "Couldn't read the disks of this snapshot",
+		},
+		fullReason: {
+			no_bitmap: "The storage gave no change tracking",
+			bitmap_missing: "The change tracking of this disk was lost",
+			no_state: "No backup state of this disk on the node",
+			state_unreadable: "Backup state on the node could not be read",
+			no_parent: "First backup of this disk",
+			parent_not_newest: "Parent snapshot is not the newest",
+			parent_unreadable: "Parent snapshot could not be read",
+			name_changed: "The disk was renamed",
+			gen_mismatch: "Change tracking did not match the parent snapshot",
+			size_changed: "Disk was resized",
+			source_changed: "VM was recreated with the same ID",
+			bitmap_recreated: "VM was restarted since the last backup",
+			bitmap_other_consumer: "Bitmap was used by another policy",
+			vm_stopped: "VM is stopped",
+			verification: "Verification read",
+			tpm_state: "TPM state is always read in full",
+			parent_unverified: "Parent snapshot could not be confirmed",
+			parent_unreliable:
+				"Earlier incremental backups missed writes; a new chain starts",
+			unaligned_dirty: "Changed blocks did not line up with chunks",
+			vm_state_loaded:
+				"VM was started from a saved state (snapshot rollback or resume)",
+			record_changed:
+				"Another backup of this VM ran while this one was starting",
+			disk_shared:
+				"Disk is shared or passed through; it is always read in full",
+		} as Record<string, string | undefined>,
+		unreliable: {
+			title: (disk: string) => `${disk} may be missing writes in this snapshot`,
+			found: (date: string) =>
+				`The verification read on ${date} found blocks that changed although the dirty bitmap reported them unchanged.`,
+			marked: (n: number, disk: string, from: string | undefined) =>
+				`The ${n === 1 ? "snapshot" : `${n} snapshots`} of ${disk}${from ? ` since the full read on ${from}` : ""} ${n === 1 ? "is" : "are"} marked.`,
+			kept: "They are kept and retention is unchanged.",
+			safeCopy: "For a safe copy, restore",
+			or: "or",
+			bodyNoRange: "Restore a snapshot that was read in full.",
+		},
 	},
 	cliSource: (name: string) => `CLI · ${name}`,
 	cliBadge: "CLI",

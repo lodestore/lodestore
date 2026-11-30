@@ -104,6 +104,24 @@ function titleOf(alert: AlertDto, now: number) {
 				link: hostLink,
 			};
 		}
+		case "incremental_mismatch": {
+			const label = alert.facts.source_label ?? text.unknownVm;
+			const disks = (alert.facts.disks ?? []).join(", ");
+			return {
+				build: (slot: string) => titles.incrementalMismatch(slot, disks),
+				link: alert.host ? (
+					<Link
+						to="/hosts/$id"
+						params={{ id: alert.host.id }}
+						className={linkClass}
+					>
+						{label}
+					</Link>
+				) : (
+					label
+				),
+			};
+		}
 		case "check_failed": {
 			const level = alert.check_level ?? "";
 			const name =
@@ -175,6 +193,10 @@ function detailOf(alert: AlertDto) {
 			return details.agentUpdateFailed(facts.error);
 		case "check_failed":
 			return details.checkFailed(facts.findings ?? 0);
+		case "incremental_mismatch":
+			return facts.findings == null
+				? alert.detail
+				: details.incrementalMismatch(facts.findings);
 		case "guest_unprotected":
 			return details.guestUnprotected(
 				relative(facts.last_success_at),
