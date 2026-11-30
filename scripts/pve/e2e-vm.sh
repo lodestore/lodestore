@@ -24,11 +24,11 @@ scenarios_failed=()
 
 # ---- the node side -------------------------------------------------------
 
-# Runs one HMP command in the monitor of a machine.
+# Runs one HMP command through the QMP socket of a machine and prints what it said
+# (`qm monitor` on a pipe exits before the answer arrives).
 node_qio() {
-  local out
-  out=$(printf '%s\n' "$2" | timeout 60 qm monitor "$1" 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
-  printf '%s\n' "$out"
+  perl -MPVE::QemuServer::Monitor=mon_cmd -e \
+    'print mon_cmd($ARGV[0], "human-monitor-command", "command-line" => $ARGV[1]), "\n"' "$1" "$2"
 }
 
 # Writes LEN bytes of a pattern at an offset of MiB through the device of the

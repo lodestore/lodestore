@@ -221,8 +221,7 @@ EOF
 start_node() {
   local n=$1 dir=$workdir/node$1 extra=()
   if [ -n "$extra_disk" ]; then
-    extra+=(-drive "file=$dir/extra.qcow2,if=none,id=extra,format=qcow2")
-    extra+=(-device "virtio-blk-pci,drive=extra,serial=lab-extra")
+    extra+=(-drive "file=$dir/extra.qcow2,if=virtio,format=qcow2,serial=lab-extra")
   fi
   run qemu-system-x86_64 -name "pve$n" -machine q35,accel=kvm -enable-kvm -cpu host \
     -smp "$cpus" -m "$memory" \
