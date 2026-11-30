@@ -138,6 +138,7 @@ export const overview = {
 		unknownPolicy: "unknown",
 		unknownSource: "A source",
 		unknownGuest: "A guest",
+		unknownVm: "a virtual machine",
 		unknownRepository: "unknown repository",
 		more: (n: number) => `and ${n} more. Use the API to list all alerts.`,
 		since: "Since ",
@@ -170,6 +171,8 @@ export const overview = {
 				`${label} of ${host} is no longer backed up by ${policy}`,
 			guestUnprotected: (host: string, label: string) =>
 				`${label} on ${host} is not backed up by any policy`,
+			incrementalMismatch: (vm: string, disks: string) =>
+				`Incremental backup of ${vm} missed writes on ${disks}`,
 			expiresIn: (name: string, days: number) =>
 				`${name} expires in ${plural(days, "day")}`,
 			expired: (name: string) => `${name} has expired`,
@@ -200,6 +203,8 @@ export const overview = {
 				`${problemCount(n)} found. Open the report in Integrity checks.`,
 			agentUpdateFailed: (error?: string | null) =>
 				`${error ? sentenceEnd(error) : "The update was rolled back"}.`,
+			incrementalMismatch: (n: number) =>
+				`A verification read found blocks the dirty bitmap reported unchanged. ${n === 1 ? "1 snapshot is" : `${n} snapshots are`} marked Unreliable. The next clean verification read closes the alert.`,
 			guestUnprotected: (relative?: string, policy?: string | null) =>
 				`${
 					relative
