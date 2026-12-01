@@ -919,6 +919,76 @@ args: -no-reboot
     );
 }
 
+/// The nested lab: `parse_vm_config` of Proxmox VE warns and ignores a drive
+/// line with a key its slot does not take, and a `name` that is not a DNS
+/// name; the filter drops both.
+#[test]
+fn vm_filter_keys_by_slot_and_name() {
+    let config = "\
+efidisk0: local-lvm:vm-1-disk-0,efitype=4m,pre-enrolled-keys=0,ms-cert=2023k,cache=none,iothread=1,size=4M
+tpmstate0: local-lvm:vm-1-disk-1,version=v2.0,ssd=1,bps_rd=100,efitype=4m,size=4M
+scsi0: local-lvm:vm-1-disk-2,iothread=1,product=x,vendor=y,ssd=1,ro=1,queues=2,wwn=0x5000c50015ea71ac,bps_rd=100,efitype=4m,version=v2.0,bpsx=1
+sata0: local-lvm:vm-1-disk-3,ssd=1,cache=none,iothread=1,product=x,mbps_rd_max=5
+virtio0: local-lvm:vm-1-disk-4,iothread=1,ro=1,ssd=1,product=x,iops_wr_max_length=3
+ide0: local-lvm:vm-1-disk-5,ssd=1,iothread=1,discard=on
+name: Z3=i,ZZ&(O{&?K{Y<3
+";
+    let disks =
+        ["efidisk0", "tpmstate0", "scsi0", "sata0", "virtio0", "ide0"].map(|d| vdisk(d, GIB));
+    let f = vm_plain(config, &disks);
+    for (slot, kept) in [
+        (
+            "efidisk0",
+            "efitype=4m,ms-cert=2023k,pre-enrolled-keys=0,size=4M",
+        ),
+        ("tpmstate0", "size=4M,version=v2.0"),
+        (
+            "scsi0",
+            "bps_rd=100,iothread=1,product=x,queues=2,ro=1,ssd=1,vendor=y,wwn=0x5000c50015ea71ac",
+        ),
+        ("sata0", "cache=none,mbps_rd_max=5,ssd=1"),
+        ("virtio0", "iops_wr_max_length=3,iothread=1,ro=1"),
+        ("ide0", "discard=on,ssd=1"),
+    ] {
+        let line = vm_lines(&f, &format!("{slot}: "));
+        assert_eq!(line.len(), 1, "{slot}: {}", f.text);
+        assert!(line[0].ends_with(&format!(",{kept}")), "{}", line[0]);
+    }
+    let dropped: Vec<_> = f
+        .dropped
+        .iter()
+        .map(|d| (d.key.as_str(), d.value.as_str()))
+        .collect();
+    for (slot, sub) in [
+        ("efidisk0", "cache=none"),
+        ("efidisk0", "iothread=1"),
+        ("tpmstate0", "ssd=1"),
+        ("tpmstate0", "bps_rd=100"),
+        ("tpmstate0", "efitype=4m"),
+        ("scsi0", "efitype=4m"),
+        ("scsi0", "version=v2.0"),
+        ("scsi0", "bpsx=1"),
+        ("sata0", "iothread=1"),
+        ("sata0", "product=x"),
+        ("virtio0", "ssd=1"),
+        ("virtio0", "product=x"),
+        ("ide0", "iothread=1"),
+    ] {
+        assert!(dropped.contains(&(slot, sub)), "{slot} {sub}: {dropped:?}");
+    }
+    assert_eq!(vm_reasons(&f, "name"), [DropReason::Unknown]);
+    assert!(vm_lines(&f, "name:").is_empty());
+
+    for good in ["web", "web-1.example.com", "a", "1"] {
+        let f = vm_plain(&format!("name: {good}\n"), &[]);
+        assert_eq!(f.text, format!("name: {good}\nonboot: 0\n"));
+    }
+    for bad in ["", "-web", "web-", "a..b", "a.", "web_1", "web 1", "wéb"] {
+        let f = vm_plain(&format!("name: {bad}\n"), &[]);
+        assert_eq!(f.text, "onboot: 0\n", "{bad:?}");
+    }
+}
+
 /// The filter of a configuration without a node: no `storages`.
 fn vm_plain(config: &str, disks: &[VmDiskInfo]) -> VmFiltered {
     vm_run(config, disks, ORIGINAL, None, None)
