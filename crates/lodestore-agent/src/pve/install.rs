@@ -26,6 +26,15 @@ pub(crate) const PLUGIN_SOURCE: &str =
 pub(crate) const PROVIDER_SOURCE: &str =
     include_str!("../../../../deploy/proxmox/PVE/BackupProvider/Plugin/Lodestore.pm");
 
+/// The agent runs with `ProtectKernelModules=yes` and cannot load a module, so
+/// a restore of a virtual machine finds `nbd` loaded, with partition scanning
+/// off, only if the installer, which runs outside that sandbox, did it.
+const NBD_FILES: [(&str, &str); 2] = [
+    ("modprobe.d/lodestore-nbd.conf", "options nbd max_part=0\n"),
+    ("modules-load.d/lodestore-nbd.conf", "nbd\n"),
+];
+const MODPROBE: &str = "/usr/sbin/modprobe";
+
 const SERVICES: [&str; 4] = ["pvedaemon", "pveproxy", "pvestatd", "pvescheduler"];
 const MAX_PERL_FILE: u64 = 1 << 20;
 const MAX_AGENT_YAML: u64 = 1 << 20;
@@ -48,6 +57,7 @@ pub struct InstallRoots {
     pub perl: PathBuf,
     pub dpkg_status: PathBuf,
     pub agent_yaml: PathBuf,
+    pub etc: PathBuf,
 }
 
 impl Default for InstallRoots {
@@ -57,6 +67,7 @@ impl Default for InstallRoots {
             perl: PathBuf::from("/usr/share/perl5"),
             dpkg_status: PathBuf::from("/var/lib/dpkg/status"),
             agent_yaml: PathBuf::from("/etc/lodestore/agent.yaml"),
+            etc: PathBuf::from("/etc"),
         }
     }
 }
@@ -613,6 +624,23 @@ fn add_storage(pve: &Path, id: &str, commands: &dyn Commands) -> Result<(), Inst
     Ok(())
 }
 
+fn prepare_nbd(
+    roots: &InstallRoots,
+    commands: &dyn Commands,
+    out: &mut dyn Write,
+) -> Result<(), InstallError> {
+    for (rel, text) in NBD_FILES {
+        put_file(&roots.etc, rel, text.as_bytes(), 0o644)?;
+    }
+    if let Err(e) = commands.run(&[MODPROBE, "nbd", "max_part=0"]) {
+        let _ = writeln!(
+            out,
+            "warning: the nbd kernel module could not be loaded ({e}); a virtual machine cannot be restored on this node until it is"
+        );
+    }
+    Ok(())
+}
+
 pub fn install(
     roots: &InstallRoots,
     options: &InstallOptions,
@@ -660,6 +688,7 @@ pub fn install(
     ] {
         put_file(&roots.perl, rel, source.as_bytes(), 0o644)?;
     }
+    prepare_nbd(roots, commands, out)?;
     let mut reload = vec!["systemctl", "reload-or-restart"];
     reload.extend(SERVICES);
     commands
@@ -781,6 +810,7 @@ mod tests {
                 perl: tmp.path().join("perl5"),
                 dpkg_status: tmp.path().join(&DPKG_STATUS[1..]),
                 agent_yaml: tmp.path().join("etc/agent.yaml"),
+                etc: tmp.path().join("etc-root"),
             };
             std::fs::create_dir_all(&roots.pve).unwrap();
             std::fs::create_dir_all(roots.dpkg_status.parent().unwrap()).unwrap();
@@ -885,6 +915,7 @@ mod tests {
         assert_eq!(
             calls.as_slice(),
             [
+                vec!["/usr/sbin/modprobe", "nbd", "max_part=0"],
                 vec![
                     "systemctl",
                     "reload-or-restart",
@@ -897,6 +928,44 @@ mod tests {
                 add_call("lodestore-verify"),
             ]
         );
+        for (rel, text) in NBD_FILES {
+            assert_eq!(
+                std::fs::read_to_string(cluster.roots.etc.join(rel)).unwrap(),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn pve_install_nbd_module_failure_is_a_warning() {
+        struct NoModule;
+        impl Commands for NoModule {
+            fn run(&self, argv: &[&str]) -> anyhow::Result<()> {
+                if argv[0] == MODPROBE {
+                    anyhow::bail!("{MODPROBE}: not found");
+                }
+                Ok(())
+            }
+        }
+        let cluster = ready_cluster();
+        let mut out = Vec::new();
+        install(
+            &cluster.roots,
+            &InstallOptions {
+                allow_guest_in_place: false,
+                fleecing_storage: None,
+                wait: Duration::from_secs(5),
+            },
+            &NoModule,
+            &mut out,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("the nbd kernel module could not be loaded"),
+            "{out}"
+        );
+        assert!(cluster.roots.etc.join(NBD_FILES[1].0).exists());
     }
 
     fn add_call(id: &str) -> Vec<&str> {

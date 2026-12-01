@@ -50,23 +50,45 @@ sub parse_conf {
     return PVE::QemuConfig->parse_config($file, $raw);
 }
 
-# restore_update_config_line($cookie, $vmid, $map, $line, $unique) returns the
-# text to write. Older and newer qemu-server differ (research R10): a probe
-# makes the difference loud instead of silent.
+# restore_update_config_line returns the text to write. Older and newer
+# qemu-server differ (research R10): 9.2.24 takes ($cookie, $map, $line,
+# $unique), the sources of a later version take ($cookie, $vmid, $map, $line,
+# $unique). A probe picks the one that returns the line itself and dies when
+# neither does, so that a third form is loud instead of silent.
+my $update_args;
+
 sub update_line {
     my ($cookie, $vmid, $map, $line, $unique) = @_;
     my $sub = PVE::QemuServer->can('restore_update_config_line')
         or die "PVE::QemuServer has no restore_update_config_line\n";
+    return $sub->($cookie, $map, $line, $unique) if $update_args == 4;
     return $sub->($cookie, $vmid, $map, $line, $unique);
 }
 
 {
-    my $probe = eval { update_line({}, 999, {}, "cores: 1\n", 1) };
+    my @tried;
+    for my $n (4, 5) {
+        $update_args = $n;
+        my $probe = eval { update_line({}, 999, {}, "cores: 1\n", 1) };
+        if (defined($probe) && !ref($probe) && $probe =~ /^cores: 1\s*$/) {
+            @tried = ();
+            last;
+        }
+        push @tried, "$n arguments: " . ($@ || 'got ' . (defined($probe) ? "'$probe'" : 'undef'));
+        $update_args = 0;
+    }
     die "restore_update_config_line has another signature or result than "
-        . "(\$cookie, \$vmid, \$map, \$line, \$unique) returning the text; "
-        . "adapt update_line in this script (research R10): "
-        . ($@ || 'got ' . (defined($probe) ? "'$probe'" : 'undef')) . "\n"
-        if !defined($probe) || ref($probe) || $probe !~ /^cores: 1\s*$/;
+        . "(\$cookie, [\$vmid,] \$map, \$line, \$unique) returning the text; "
+        . "adapt update_line in this script (research R10): @tried\n"
+        if !$update_args;
+}
+
+# parse_net moved from PVE::QemuServer to PVE::QemuServer::Network.
+sub parse_net {
+    my ($value) = @_;
+    my $sub = PVE::QemuServer::Network->can('parse_net') || PVE::QemuServer->can('parse_net')
+        or die "no parse_net in PVE::QemuServer::Network or PVE::QemuServer\n";
+    return $sub->($value);
 }
 
 my $storeid = qr/^[a-z][a-z0-9_.-]*[a-z0-9]$/i;
@@ -168,8 +190,8 @@ sub check_case {
         my $target = eval { parse_conf($vmid, $case->{target}) } || {};
         for my $key (grep { /^net\d+$/ } sort keys %$restored) {
             next if !defined($target->{$key});
-            my $mine = PVE::QemuServer::parse_net($restored->{$key});
-            my $theirs = PVE::QemuServer::parse_net($target->{$key});
+            my $mine = parse_net($restored->{$key});
+            my $theirs = parse_net($target->{$key});
             push @bad, "$key has the MAC " . ($mine->{macaddr} // 'none') . ", the target has "
                 . ($theirs->{macaddr} // 'none')
                 if ($mine->{macaddr} // '') ne ($theirs->{macaddr} // '');
@@ -190,8 +212,8 @@ sub check_case {
         for my $key (grep { /^net\d+$/ } sort keys %$restored) {
             my $before = $conf->{$key};
             next if !defined($before);
-            my $was = PVE::QemuServer::parse_net($before);
-            my $is = PVE::QemuServer::parse_net($restored->{$key});
+            my $was = parse_net($before);
+            my $is = parse_net($restored->{$key});
             push @bad, "$key keeps the MAC $is->{macaddr} of the snapshot"
                 if defined($was->{macaddr}) && ($is->{macaddr} // '') eq $was->{macaddr};
         }
