@@ -1592,6 +1592,15 @@ async fn vm_restore_replace_read_budget() {
     assert!(lab.clean(), "something of the restore is left");
 }
 
+#[test]
+fn vm_restore_capability_advertised() {
+    use lodestore_agent::session::CAPABILITIES;
+    assert!(CAPABILITIES.contains(&"guest_restore_vm_v1"));
+    assert!(CAPABILITIES.contains(&"guest_restore_ct_v1"));
+    // The server takes at most 16 (MAX_CAPABILITIES); the agent adds update_v1.
+    assert!(CAPABILITIES.len() < 16, "{}", CAPABILITIES.len());
+}
+
 const TARGET_STATE: &str = "Proxmox VE may already have freed the replaced disks of VM 300. Its other disks are still on their storages. Check the VM in Proxmox before you use it (qm config 300; qm rescan --vmid 300 adds the disks it no longer references as unused disks).";
 
 #[tokio::test(flavor = "multi_thread")]
