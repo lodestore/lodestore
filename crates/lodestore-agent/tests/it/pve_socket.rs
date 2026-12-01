@@ -1365,3 +1365,252 @@ async fn pve_socket_vm_restore_roundtrip() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains(token.expose()));
     assert!(!stderr.contains(token.expose()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_restore_protocol() {
+    let run = start().await;
+    let (token, mut session) = register_vm(&run);
+    let (ct_token, _ct) = run.pve.register_restore(
+        RESTORE_ID,
+        b"hostname: ct105\n".to_vec(),
+        run.tmp.path().into(),
+    );
+    run.pve.set_spawned_pid(&ct_token, std::process::id());
+    for op in [
+        "pve_restore_vm_init",
+        "pve_restore_vm_volume_init",
+        "pve_restore_vm_volume_cleanup",
+        "pve_restore_vm_cleanup",
+    ] {
+        let mut message = vm_request(op, &token, Some("drive-scsi0"));
+        message["v"] = json!(2);
+        let mut client = Client::connect(&run.socket);
+        let reply = client.ask(&message);
+        assert_eq!(code(&reply), "protocol_mismatch", "{op}: {reply}");
+        let text = reply["message"].as_str().unwrap();
+        assert!(text.contains("lodestore-agent pve install"), "{reply}");
+        assert!(client.at_eof());
+    }
+    assert!(session.events.try_recv().is_err());
+
+    for (token, kind) in [(&token, "qemu"), (&ct_token, "lxc")] {
+        for version in [1, 2, 3] {
+            let mut message = vm_request("pve_restore_kind", token, None);
+            message["v"] = json!(version);
+            let reply = Client::connect(&run.socket).ask(&message);
+            assert_eq!(reply["kind"], kind, "{reply}");
+        }
+    }
+    let mut message = vm_request("pve_restore_config", &token, None);
+    message["v"] = json!(2);
+    let reply = Client::connect(&run.socket).ask(&message);
+    assert_eq!(reply["config"], QM_CONFIG, "{reply}");
+
+    let reply = Client::connect(&run.socket).ask(&vm_request("pve_restore_vm_init", &token, None));
+    assert_eq!(
+        reply["disks"],
+        json!({"drive-scsi0": {"size": 1 << 20}, "drive-efidisk0": {"size": 4 << 20}})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_restore_busy() {
+    let run = start().await;
+    let (token, mut session) = register_vm(&run);
+    let init = |device| vm_request("pve_restore_vm_volume_init", &token, Some(device));
+
+    let mut first = Client::connect(&run.socket);
+    first.send(&init("drive-scsi0"));
+    let Some(VmRestoreEvent::VolumeInit { reply, .. }) = session.events.recv().await else {
+        panic!("no VolumeInit event");
+    };
+    let busy = Client::connect(&run.socket).ask(&init("drive-efidisk0"));
+    assert_eq!(code(&busy), "restore_volume_busy", "{busy}");
+    reply.send(Ok(PathBuf::from("/dev/nbd0"))).unwrap();
+    let opened = first.recv();
+    assert_eq!(opened["path"], "/dev/nbd0", "{opened}");
+    let busy = Client::connect(&run.socket).ask(&init("drive-efidisk0"));
+    assert_eq!(code(&busy), "restore_volume_busy", "{busy}");
+    assert!(session.events.try_recv().is_err());
+
+    let mut closing = Client::connect(&run.socket);
+    closing.send(&vm_request(
+        "pve_restore_vm_volume_cleanup",
+        &token,
+        Some("drive-scsi0"),
+    ));
+    let Some(VmRestoreEvent::VolumeCleanup { device, reply }) = session.events.recv().await else {
+        panic!("no VolumeCleanup event");
+    };
+    assert_eq!(device, "drive-scsi0");
+    reply.send(()).unwrap();
+    assert_eq!(closing.recv()["ok"], true);
+
+    let mut second = Client::connect(&run.socket);
+    second.send(&init("drive-efidisk0"));
+    let Some(VmRestoreEvent::VolumeInit { reply, .. }) = session.events.recv().await else {
+        panic!("no second VolumeInit event");
+    };
+    reply.send(Ok(PathBuf::from("/dev/nbd1"))).unwrap();
+    assert_eq!(second.recv()["path"], "/dev/nbd1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_restore_unknown_device() {
+    let run = start().await;
+    let (token, mut session) = register_vm(&run);
+    for op in [
+        "pve_restore_vm_volume_init",
+        "pve_restore_vm_volume_cleanup",
+    ] {
+        for device in ["drive-scsi9", "scsi0", "", "drive-scsi0 "] {
+            let reply = Client::connect(&run.socket).ask(&vm_request(op, &token, Some(device)));
+            assert_eq!(code(&reply), "bad_request", "{op} {device:?}: {reply}");
+        }
+    }
+    assert!(session.events.try_recv().is_err());
+
+    let (ct_token, _ct) = run.pve.register_restore(
+        RESTORE_ID,
+        b"hostname: ct105\n".to_vec(),
+        run.tmp.path().into(),
+    );
+    run.pve.set_spawned_pid(&ct_token, std::process::id());
+    for op in [
+        "pve_restore_vm_init",
+        "pve_restore_vm_volume_init",
+        "pve_restore_vm_volume_cleanup",
+        "pve_restore_vm_cleanup",
+    ] {
+        let message = vm_request(op, &ct_token, Some("drive-scsi0"));
+        let reply = Client::connect(&run.socket).ask(&message);
+        assert_eq!(code(&reply), "wrong_guest", "{op}: {reply}");
+    }
+    for op in ["pve_restore_open", "pve_restore_close"] {
+        let reply = Client::connect(&run.socket).ask(&vm_request(op, &token, None));
+        assert_eq!(code(&reply), "wrong_guest", "{op}: {reply}");
+    }
+    let mut other = vm_request("pve_restore_vm_init", &token, None);
+    other["restore_id"] = json!("f".repeat(32));
+    let reply = Client::connect(&run.socket).ask(&other);
+    assert_eq!(code(&reply), "wrong_guest", "{reply}");
+    let (backup, _backup_session) = run.pve.register_backup(112);
+    run.pve.set_spawned_pid(&backup, std::process::id());
+    let message = vm_request("pve_restore_vm_init", &backup, None);
+    let reply = Client::connect(&run.socket).ask(&message);
+    assert_eq!(code(&reply), "wrong_guest", "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_restore_bad_path() {
+    let run = start().await;
+    let (token, mut session) = register_vm(&run);
+    for path in [
+        "/dev/nbd",
+        "/dev/nbd1234",
+        "/dev/nbd0/../sda",
+        "/dev/nbd0 ",
+        "/dev/nbd-1",
+        "dev/nbd0",
+        "/dev/sda",
+        "/etc/passwd",
+    ] {
+        let mut client = Client::connect(&run.socket);
+        client.send(&vm_request(
+            "pve_restore_vm_volume_init",
+            &token,
+            Some("drive-scsi0"),
+        ));
+        let Some(VmRestoreEvent::VolumeInit { reply, .. }) = session.events.recv().await else {
+            panic!("no VolumeInit event");
+        };
+        reply.send(Ok(PathBuf::from(path))).unwrap();
+        let answer = client.recv();
+        assert_eq!(code(&answer), "refused", "{path}: {answer}");
+        assert!(client.at_eof());
+    }
+
+    let qm = spawn_qm(&run, &token, json!({}));
+    let (seen, output) = tokio::join!(
+        serve_job(&mut session, |_| Ok(PathBuf::from("/dev/sda"))),
+        qm.child.wait_with_output()
+    );
+    let output = output.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("unusable device"), "{stderr}");
+    assert_eq!(seen, ["init drive-scsi0", "end"]);
+    let calls = calls_of(&qm.out_calls);
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some("vm_cleanup"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("volume_cleanup")),
+        "{calls:?}"
+    );
+    assert!(!qm.out_config.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_restore_job_silent() {
+    let wait = Duration::from_millis(300);
+    let run = start_with(PveSessions::new(own_uid()).with_volume_wait(wait)).await;
+    let (token, mut session) = register_vm(&run);
+    let init = vm_request("pve_restore_vm_volume_init", &token, Some("drive-scsi0"));
+
+    let mut client = Client::connect(&run.socket);
+    client.send(&init);
+    let Some(VmRestoreEvent::VolumeInit { reply: _silent, .. }) = session.events.recv().await
+    else {
+        panic!("no VolumeInit event");
+    };
+    let answer = client.recv();
+    assert_eq!(code(&answer), "restore_volume_timeout", "{answer}");
+    assert!(client.at_eof());
+
+    let mut again = Client::connect(&run.socket);
+    again.send(&init);
+    let Some(VmRestoreEvent::VolumeInit { reply, .. }) = session.events.recv().await else {
+        panic!("the volume stayed busy after the timeout");
+    };
+    reply.send(Ok(PathBuf::from("/dev/nbd0"))).unwrap();
+    assert_eq!(again.recv()["path"], "/dev/nbd0");
+
+    let mut gone = Client::connect(&run.socket);
+    gone.send(&vm_request("pve_restore_vm_cleanup", &token, None));
+    let Some(VmRestoreEvent::Cleanup { reply: _silent }) = session.events.recv().await else {
+        panic!("no Cleanup event");
+    };
+    assert_eq!(code(&gone.recv()), "restore_volume_timeout");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_restore_fail_after_volume() {
+    let run = start().await;
+    let (token, mut session) = register_vm(&run);
+    let qm = spawn_qm(&run, &token, json!({"fail_after_volume": "drive-scsi0"}));
+    let (seen, output) = tokio::join!(
+        serve_job(&mut session, nbd_for),
+        qm.child.wait_with_output()
+    );
+    let output = output.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("the copy of drive-scsi0 failed"),
+        "{stderr}"
+    );
+    assert_eq!(seen, ["init drive-scsi0", "cleanup drive-scsi0", "end"]);
+    let calls = calls_of(&qm.out_calls);
+    assert_eq!(
+        calls[4..],
+        [
+            "volume_init drive-scsi0",
+            "volume_cleanup drive-scsi0",
+            "vm_cleanup"
+        ]
+    );
+    assert!(!qm.out_config.exists());
+}
