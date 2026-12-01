@@ -1,5 +1,6 @@
 #![allow(clippy::single_range_in_vec_init)]
 
+mod async_serve;
 mod hostile;
 mod image_model;
 mod image_props;
