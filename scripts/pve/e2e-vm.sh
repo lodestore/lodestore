@@ -1109,7 +1109,8 @@ wait_target() {
   node systemctl restart lodestore-agent
   for _ in $(seq 90); do
     if api GET "/api/v1/restore/guest-targets?snapshot_id=$snap" 2>/dev/null |
-      jq -e --argjson v "$vmid" "[.replace[] | select(.vmid == \$v)][0] | $pred" >/dev/null 2>&1; then
+      jq -e --argjson v "$vmid" "[.replace[] | select(.vmid == \$v)][0] | . != null and ($pred)" >/dev/null 2>&1; then
+      wait_for "pve1 to be online" host_named_online pve1
       return 0
     fi
     sleep 2
@@ -1222,15 +1223,462 @@ vm_filter_differential() {
   row "$scenario" "filter_vm against PVE::QemuServer" - - "$(wc -l <"$vm_corpus") cases" "0 violations" - -
 }
 
+# ---- the restore suites: replace, refusals, disks, guest LVM, slow and stalled bucket ----
+
+# A stopped machine without a guest: node_vm_stopped VMID KVM qm-create-args...
+node_vm_stopped() {
+  set -euo pipefail
+  local vmid=$1 kvm=$2
+  shift 2
+  qm create "$vmid" --name "e2e$vmid" --memory 128 --kvm "$kvm" "$@" </dev/null
+}
+
+# Builds a guest disk on the whole volume of scsi0: an LVM physical volume with
+# volume group VG, one logical volume with a file system (a label, a uuid and
+# 128 MiB of random data). LVM runs with a configuration of its own that sees
+# only the loop device, and udev is told to leave the loop device alone, so the
+# volume group never shows up in the LVM of the node.
+node_guest_pv() {
+  set -euo pipefail
+  local vmid=$1 vg=$2 path dir=/var/tmp/e2e-guest-lvm img loop rule=/run/udev/rules.d/00-lodestore-e2e-loop.rules
+  path=$(node_vm_path "$vmid" scsi0)
+  rm -rf "$dir"
+  mkdir -p "$dir/mnt" /run/udev/rules.d
+  img=$dir/disk.img
+  truncate -s "$(blockdev --getsize64 "$path")" "$img"
+  printf 'SUBSYSTEM=="block", KERNEL=="loop*", ENV{SYSTEMD_READY}="0", ENV{UDISKS_IGNORE}="1", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"\n' >"$rule"
+  udevadm control --reload
+  loop=$(losetup --find --show "$img")
+  printf 'devices {\n  filter = [ "a|^%s$|", "r|.*|" ]\n  use_devicesfile = 0\n  scan_lvs = 0\n}\nactivation {\n  udev_sync = 0\n  udev_rules = 0\n  verify_udev_operations = 0\n}\n' "$loop" >"$dir/lvm.conf"
+  export LVM_SYSTEM_DIR=$dir
+  pvcreate -ff -y "$loop" >&2
+  vgcreate "$vg" "$loop" >&2
+  lvcreate -y -n e2eguestlv -l '60%FREE' "$vg" >&2
+  mkfs.ext4 -q -L e2e-guest -U 3f0c2a52-9d7e-4a53-8c2b-0d1e2f3a4b5c "/dev/$vg/e2eguestlv"
+  mount "/dev/$vg/e2eguestlv" "$dir/mnt"
+  head -c 134217728 /dev/urandom >"$dir/mnt/data.bin"
+  sync
+  umount "$dir/mnt"
+  vgchange -an "$vg" >&2 || dmsetup remove -f "$vg-e2eguestlv" >&2
+  unset LVM_SYSTEM_DIR
+  losetup -d "$loop"
+  rm -f "$rule"
+  udevadm control --reload
+  dd if="$img" of="$path" bs=4M conv=notrunc oflag=direct status=none
+  rm -rf "$dir"
+}
+
+# Samples the host while a restore runs until the stop file shows (or 15 minutes
+# pass): by-* links to nbd, the udev properties of every attached device, the
+# device-mapper names of the guest volume and what `vgs` says.
+node_watch_nbd() {
+  local stop=$1 log=$2 end=$((SECONDS + 900)) dev name props flag fs
+  : >"$log"
+  while [ ! -e "$stop" ] && [ "$SECONDS" -lt "$end" ]; do
+    {
+      echo "T $(date +%s)"
+      find /dev/disk -lname '*nbd*' 2>/dev/null | sed 's/^/LINK /'
+      for dev in /sys/block/nbd*; do
+        [ -e "$dev/pid" ] || continue
+        name=${dev##*/}
+        props=$(udevadm info --query=property --name="/dev/$name" 2>&1 || true)
+        flag=$(grep -c '^UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG=1$' <<<"$props" || true)
+        fs=$(sed -n 's/^ID_FS_TYPE=\(.*\)$/\1/p' <<<"$props")
+        echo "NBD $name flag=$flag fstype=${fs:--} max_part=$(cat /sys/module/nbd/parameters/max_part)"
+        find /dev -maxdepth 1 -name "${name}p*" 2>/dev/null | sed 's/^/PART /'
+      done
+      dmsetup ls 2>/dev/null | grep -E 'e2eguestlv' | sed 's/^/DM /'
+      vgs --noheadings -o vg_name,vg_uuid 2>&1 | sed 's/^/VGS /'
+    } >>"$log" 2>&1
+    sleep 0.5
+  done
+}
+
+node_wait_nbd() {
+  local _
+  for _ in $(seq $(($1 * 2))); do
+    if ls /sys/block/nbd*/pid >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+node_dmesg_lines() {
+  dmesg | wc -l
+}
+
+node_dmesg_nbd() {
+  dmesg | tail -n +"$(($1 + 1))" | grep -iE 'nbd|stuck|timed out|I/O error' || true
+}
+
+node_lvm_state() {
+  vgs --noheadings -o vg_name,vg_uuid 2>&1
+  lvs --noheadings -o vg_name,lv_name 2>&1
+  dmsetup ls
+}
+
+tcx() {
+  if [ "$(id -u)" = 0 ]; then tc "$@"; else sudo tc "$@"; fi
+}
+
+# 300 ms more on every packet to the port of MinIO (the agent of the node reaches
+# it through the loopback of this machine).
+netem_on() {
+  tcx qdisc add dev lo root handle 1: prio
+  tcx qdisc add dev lo parent 1:3 handle 30: netem delay 300ms
+  tcx filter add dev lo parent 1:0 protocol ip prio 3 u32 match ip dport 9000 0xffff flowid 1:3
+  touch "$work/netem-on"
+}
+
+netem_off() {
+  tcx qdisc del dev lo root 2>/dev/null
+  rm -f "$work/netem-on"
+  return 0
+}
+
+# Pauses MinIO for $1 seconds as soon as a node has an nbd device attached.
+# Prints the epoch seconds of the pause and of its end.
+stall_minio() {
+  trap 'kill -CONT "$minio_pid" 2>/dev/null' EXIT
+  on_node node_wait_nbd 900 || { echo "no nbd device appeared" >&2; return 1; }
+  kill -STOP "$minio_pid"
+  echo "paused $(date +%s)"
+  sleep "$1"
+  kill -CONT "$minio_pid"
+  echo "resumed $(date +%s)"
+}
+
+# Posts a request without failing; sets api_code and api_body.
+api_try() {
+  local method=$1 path=$2 body=${3:-}
+  local args=(-sS -o "$work/api-try.out" -w '%{http_code}' -X "$method" -b "$jar" -c "$jar" -H "x-csrf-token: $csrf")
+  [ -z "$body" ] || args+=(-H 'content-type: application/json' --data "$body")
+  api_code=$(curl "${args[@]}" "$base$path") || api_code=000
+  api_body=$(cat "$work/api-try.out")
+}
+
+step_up() {
+  api POST /api/v1/auth/step-up "$(jq -n --arg p "$admin_password" '{password: $p}')" >/dev/null
+}
+
+replace_body() {
+  jq -n --arg s "$1" --arg h "$host1_id" --argjson v "$2" \
+    '{snapshot_id: $s, target_host_id: $h, replace_vmid: $v, confirm_other_guest: true}'
+}
+
+# Queues a replace of VM $2 with snapshot $1 and prints the job id.
+vm_replace() {
+  step_up
+  api_try POST /api/v1/restores/guest "$(replace_body "$1" "$2")"
+  [ "${api_code:0:1}" = 2 ] || { echo "the replace was refused: HTTP $api_code $api_body" >&2; return 1; }
+  jq -r .job_id <<<"$api_body"
+}
+
+# A replace the server or the agent must refuse with CODE: expect_refusal CODE SNAPSHOT VMID.
+expect_refusal() {
+  local code=$1 snap=$2 vmid=$3 job state ec
+  step_up
+  api_try POST /api/v1/restores/guest "$(replace_body "$snap" "$vmid")"
+  if [ "${api_code:0:1}" = 2 ]; then
+    job=$(jq -r .job_id <<<"$api_body")
+    state=$(job_end "$job")
+    ec=$(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""')
+    [ "$state" = failed ] && [ "$ec" = "$code" ] ||
+      fail "the replace of VM $vmid was queued and ended $state ($ec), expected a refusal $code"
+    echo "refused by the agent: $code"
+  else
+    grep -q "$code" <<<"$api_body" || fail "the replace of VM $vmid answered HTTP $api_code $api_body, expected $code"
+    echo "refused by the server: HTTP $api_code $code"
+  fi
+}
+
+# A restore of $last_snap as a new VM that is expected to fail; prints the job id.
+vm_restore_to_async() {
+  api_try POST /api/v1/restores/guest "$(jq -n --arg s "$last_snap" --arg h "$host1_id" --argjson v "$1" \
+    '{snapshot_id: $s, target_host_id: $h, vmid: $v}')"
+  [ "${api_code:0:1}" = 2 ] || { echo "the restore was refused: HTTP $api_code $api_body" >&2; return 1; }
+  jq -r .job_id <<<"$api_body"
+}
+
+# ---- scenarios: suite vm-restore, replace and refusals --------------------
+
+vm_restore_replace() {
+  local src=960 tgt=961 p=vm960 mac_t=AA:BB:CC:00:00:02 uuid_t uuid_s want got unused_vol unused_sum conf job
+  uuid_s=$(on_node node_uuid)
+  uuid_t=$(on_node node_uuid)
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio=AA:BB:CC:00:00:01,bridge=vmbr0 --smbios1 "uuid=$uuid_s"
+  remote 1 node_vm_pattern "$src" scsi0 A 4 4
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  want=$(volume_sum "$src" scsi0)
+  on_node node_vm_stopped "$tgt" "$vm_kvm" --scsi0 local-lvm:1 --scsi1 local-lvm:1 \
+    --net0 "virtio=$mac_t,bridge=vmbr0" --smbios1 "uuid=$uuid_t"
+  remote 1 node_vm_pattern "$tgt" scsi0 B 4 4
+  remote 1 node_vm_pattern "$tgt" scsi1 C 0 8
+  unused_vol=$(on_node node_volid "$tgt" scsi1)
+  unused_sum=$(volume_sum "$tgt" scsi1)
+  wait_target "$last_snap" "$tgt" '(.running | not) and (.has_snapshots | not)'
+  job=$(vm_replace "$last_snap" "$tgt")
+  [ -n "$job" ] && [ "$job" != null ] || fail "the replace of VM $tgt queued no job"
+  wait_job "$job"
+  rsecs=$(job_secs "$job")
+  jq -e '.restore_result.guest.replaced' <<<"$(api GET "/api/v1/jobs/$job")" >/dev/null || fail "the job report does not say replaced"
+  conf=$(node qm config "$tgt")
+  printf '%s\n' "$conf"
+  grep -q "^unused0: $unused_vol\$" <<<"$conf" || fail "the disk $unused_vol of VM $tgt is not unused0 after the replace (A10)"
+  got=$(volume_sum "$tgt" scsi0)
+  [ "$got" = "$want" ] || fail "scsi0 of VM $tgt differs from the snapshot (sha256 $got, $want)"
+  [ "$(volume_sum "$tgt" unused0)" = "$unused_sum" ] || fail "unused0 of VM $tgt changed during the replace"
+  [ "$(vm_mac "$tgt" net0 | tr a-f A-F)" = "$mac_t" ] || fail "VM $tgt lost its MAC address $mac_t"
+  [ "$(vm_uuid "$tgt")" = "$uuid_t" ] || fail "VM $tgt lost its smbios1 uuid $uuid_t"
+  row "$scenario" "replace of VM $tgt" scsi0 local-lvm "scsi1 kept as unused0 ($unused_vol), sha256 ${unused_sum:0:16}" "MAC and uuid of the target kept" "${got:0:16}" "$rsecs"
+}
+
+vm_restore_refusals() {
+  local src=965 tgt=966 p=vm965 s0 snap uuid
+  uuid=$(on_node node_uuid)
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1
+  remote 1 node_vm_pattern "$src" scsi0 A 4 4
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  snap=$last_snap
+  on_node node_vm_stopped "$tgt" "$vm_kvm" --scsi0 local-lvm:1 --smbios1 "uuid=$uuid"
+  remote 1 node_vm_pattern "$tgt" scsi0 B 4 4
+  s0=$(volume_sum "$tgt" scsi0)
+
+  vm_start "$tgt"
+  wait_target "$snap" "$tgt" '.running'
+  expect_refusal guest_running "$snap" "$tgt"
+  vm_cmd "$tgt" qm stop "$tgt"
+  [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal guest_running"
+  row "$scenario" "target running" scsi0 - - guest_running "${s0:0:16}" -
+
+  node ha-manager add "vm:$tgt" --state stopped
+  wait_target "$snap" "$tgt" '.ha_managed'
+  expect_refusal guest_ha_managed "$snap" "$tgt"
+  node ha-manager remove "vm:$tgt"
+  [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal guest_ha_managed"
+  row "$scenario" "target in HA" scsi0 - - guest_ha_managed "${s0:0:16}" -
+
+  node qm snapshot "$tgt" s1
+  wait_target "$snap" "$tgt" '.has_snapshots'
+  expect_refusal guest_target_has_snapshots "$snap" "$tgt"
+  node qm delsnapshot "$tgt" s1
+  [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal guest_target_has_snapshots"
+  row "$scenario" "target with a snapshot" scsi0 - - guest_target_has_snapshots "${s0:0:16}" -
+}
+
+# ---- scenarios: suite vm-restore-disks ------------------------------------
+
+vm_restore_multi_disk() {
+  local src=970 new=971 p=vm970 facts res conf want_s0 want_efi want_tpm got key
+  on_node node_vm_stopped "$src" "$vm_kvm" --bios ovmf --efidisk0 local-lvm:1,efitype=4m,pre-enrolled-keys=0 \
+    --tpmstate0 local-lvm:1,version=v2.0 --scsi0 local-lvm:1 --scsi1 local-lvm:1,backup=0 \
+    --ide2 none,media=cdrom --ide0 local:iso/e2e.iso,media=cdrom --ide1 local-lvm:cloudinit \
+    --ciuser e2euser --ipconfig0 ip=192.168.77.9/24
+  remote 1 node_vm_pattern "$src" scsi0 A 4 4
+  remote 1 node_vm_pattern "$src" efidisk0 E 1 1
+  remote 1 node_vm_pattern "$src" tpmstate0 T 1 1
+  remote 1 node_vm_pattern "$src" scsi1 Z 1 1
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  facts=$(vm_facts "$last_snap")
+  for key in scsi0 efidisk0 tpmstate0; do
+    jq -e --arg k "$key" '[.disks[].name] | index($k) != null' <<<"$facts" >/dev/null || fail "the snapshot has no disk $key: $(jq -c '[.disks[].name]' <<<"$facts")"
+  done
+  ! jq -e '[.disks[].name] | index("scsi1") != null' <<<"$facts" >/dev/null || fail "the snapshot has the disk scsi1 (backup=0)"
+  want_s0=$(volume_sum "$src" scsi0)
+  want_efi=$(volume_sum "$src" efidisk0)
+  want_tpm=$(volume_sum "$src" tpmstate0)
+  vm_restore_to "$new"
+  res=$(api GET "/api/v1/jobs/$rjob")
+  jq '.restore_result.guest' <<<"$res"
+  conf=$(node qm config "$new")
+  printf '%s\n' "$conf"
+  for key in efidisk0 tpmstate0 scsi0; do
+    grep -q "^$key: local-lvm:vm-$new-disk-" <<<"$conf" || fail "VM $new has no $key on local-lvm"
+  done
+  ! grep -q '^scsi1:' <<<"$conf" || fail "VM $new has the disk scsi1 that was not in the snapshot"
+  jq -e '.restore_result.guest.dropped | any(.key == "scsi1" and .reason == "not_in_snapshot")' <<<"$res" >/dev/null ||
+    fail "the job report does not list scsi1 as not_in_snapshot"
+  grep -qx 'ide2: none,media=cdrom' <<<"$conf" || fail "VM $new lost the empty cdrom"
+  grep -q '^ide0: local:iso/e2e.iso,media=cdrom' <<<"$conf" || fail "VM $new lost the ISO"
+  grep -q "^ide1: local-lvm:vm-$new-cloudinit,media=cdrom" <<<"$conf" || fail "VM $new has no new cloud-init disk on its own VMID"
+  node lvs "pve/vm-$new-cloudinit" >/dev/null || fail "the volume vm-$new-cloudinit does not exist"
+  grep -qx 'ciuser: e2euser' <<<"$conf" || fail "VM $new lost ciuser"
+  grep -q '^ipconfig0: ip=192.168.77.9/24' <<<"$conf" || fail "VM $new lost ipconfig0"
+  got=$(volume_sum "$new" scsi0)
+  [ "$got" = "$want_s0" ] || fail "scsi0 of VM $new differs (sha256 $got, $want_s0)"
+  [ "$(volume_sum "$new" efidisk0)" = "$want_efi" ] || fail "efidisk0 of VM $new differs from the original"
+  [ "$(volume_sum "$new" tpmstate0)" = "$want_tpm" ] || fail "tpmstate0 of VM $new differs from the original"
+  row "$scenario" "restore as VM $new" "scsi0 efidisk0 tpmstate0" local-lvm "scsi1 not_in_snapshot, cdrom, ISO, cloud-init recreated" "sha256 of three disks equal" "${got:0:16}" "$rsecs"
+}
+
+# A disk with a physical volume on the whole disk: while it is attached to the
+# node, no by-* link points at nbd, udev keeps its hands off, no volume of the
+# guest is active, and the volume group is gone after the restore.
+guest_lvm_case() {
+  local vg=$1 src=$2 new=$3 p=vm$2 want got stop log t0 attached links noflag fst dm vgs_seen lvmerr parts journal status=ok
+  local before_uuid before_lvs after_uuid after_lvs max_part
+  local logfile=/var/tmp/e2e-watch-$3.log
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1
+  remote 1 node_guest_pv "$src" "$vg"
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  want=$(volume_sum "$src" scsi0)
+  node vgs --noheadings -o vg_name | tr -d ' ' | grep -qx e2eguestvg && fail "the volume group e2eguestvg is visible to the node before the restore"
+  before_uuid=$(node vgs --noheadings -o vg_uuid pve | tr -d ' ')
+  before_lvs=$(node lvs --noheadings -o lv_name pve | tr -d ' ' | sort)
+  [ "$(wc -l <<<"$before_uuid")" = 1 ] || fail "the node does not have exactly one volume group pve before the restore"
+  max_part=$(node cat /sys/module/nbd/parameters/max_part 2>/dev/null || echo "module not loaded")
+  stop=/var/tmp/e2e-watch-stop-$new
+  node rm -f "$stop"
+  t0=$(node date +%s)
+  remote 1 node_watch_nbd "$stop" "$logfile" >/dev/null 2>&1 &
+  vm_restore_to "$new"
+  node touch "$stop"
+  sleep 2
+  node cat "$logfile" >"$logs/watch-$new.log"
+  got=$(volume_sum "$new" scsi0)
+  attached=$(grep -c '^NBD ' "$logs/watch-$new.log" || true)
+  links=$(grep -c '^LINK ' "$logs/watch-$new.log" || true)
+  noflag=$(grep '^NBD ' "$logs/watch-$new.log" | grep -vc 'flag=1' || true)
+  fst=$(grep '^NBD ' "$logs/watch-$new.log" | grep -vc 'fstype=-' || true)
+  dm=$(grep -c '^DM ' "$logs/watch-$new.log" || true)
+  vgs_seen=$(grep '^VGS ' "$logs/watch-$new.log" | grep -c e2eguestvg || true)
+  lvmerr=$(grep '^VGS ' "$logs/watch-$new.log" | grep -ciE 'warning|duplicate|cannot|error|not using' || true)
+  parts=$(grep -c '^PART ' "$logs/watch-$new.log" || true)
+  journal=$(node journalctl --no-pager --since "@$t0" | grep -E 'pvscan|vgchange' | grep -E 'nbd|43:[0-9]+' | head -n 5 || true)
+  [ "$attached" -gt 0 ] || status="no sample caught the device attached"
+  [ "$links" = 0 ] || status="$links by-* links pointed at nbd (A4)"
+  [ "$noflag" = 0 ] || status="udev flag missing on $noflag samples (A4)"
+  [ "$fst" = 0 ] || status="ID_FS_TYPE was set on $fst samples (A4)"
+  [ "$dm" = 0 ] || status="a volume of the guest was active in $dm samples (A4)"
+  [ "$parts" = 0 ] || status="partition devices of the guest appeared: $parts (max_part $max_part, A4)"
+  [ -z "$journal" ] || status="the journal has pvscan or vgchange for nbd: $journal (A4)"
+  [ "$got" = "$want" ] || status="sha256 of the restored disk differs ($got, $want)"
+  node dmsetup ls | grep -q e2eguestlv && status="a volume of the guest is active after the restore (A4)"
+  if [ "$vg" = pve ]; then
+    after_uuid=$(node vgs --noheadings -o vg_uuid pve | tr -d ' ')
+    after_lvs=$(node lvs --noheadings -o lv_name pve | tr -d ' ' | sort)
+    [ "$after_uuid" = "$before_uuid" ] || status="the volume group pve of the node changed ($before_uuid, $after_uuid)"
+    [ "$(comm -13 <(printf '%s\n' "$before_lvs") <(printf '%s\n' "$after_lvs") | tr '\n' ' ')" = "vm-$new-disk-0 " ] ||
+      status="the volumes of pve changed by more than the new disk"
+    [ -z "$(comm -23 <(printf '%s\n' "$before_lvs") <(printf '%s\n' "$after_lvs"))" ] || status="a volume of pve is gone"
+  else
+    ! node vgs --noheadings -o vg_name | tr -d ' ' | grep -qx "$vg" || status="the volume group $vg is visible after the restore (A4)"
+  fi
+  row "$scenario" "guest LVM, vg $vg" scsi0 local-lvm \
+    "$attached samples attached, max_part $max_part, by-* links $links, no udev flag $noflag, ID_FS_TYPE $fst, active volumes $dm, partitions $parts" \
+    "vgs showed the guest vg in $vgs_seen samples, LVM messages $lvmerr; $status" "${got:0:16}" "$rsecs"
+  [ "$status" = ok ] || fail "$scenario: $status"
+}
+
+vm_restore_guest_lvm() {
+  guest_lvm_case e2eguestvg 975 976
+}
+
+vm_restore_guest_lvm_pve() {
+  guest_lvm_case pve 977 978
+}
+
+# A 4 GiB disk with data at the start, the middle and the end, and 300 ms more
+# on every request to the bucket.
+vm_restore_sparse_slow() {
+  local src=985 new=986 p=vm985 want got off
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:4
+  for off in 0 2048 4092; do
+    remote 1 node_vm_pattern "$src" scsi0 random "$off" 4
+  done
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  want=$(volume_sum "$src" scsi0)
+  netem_on
+  vm_restore_to "$new"
+  netem_off
+  got=$(volume_sum "$new" scsi0)
+  [ "$got" = "$want" ] || fail "the 4 GiB disk of VM $new differs from the original (sha256 $got, $want)"
+  row "$scenario" "restore of a 4 GiB sparse disk, +300 ms to the bucket" scsi0 local-lvm "data at 0, 2 GiB, 4 GiB - 4 MiB" "sha256 equal" "${got:0:16}" "$rsecs"
+}
+
+# MinIO is paused for 50 s as soon as the job has a device attached. A replace
+# lives through it (its read deadline is ten minutes); a new VM ends
+# qm_restore_failed, and nothing stays behind.
+vm_restore_stall() {
+  local src=990 tgt=991 new=992 p=vm990 want got job state ec mark spid paused resumed fin left
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:4
+  remote 1 node_vm_spread "$src" scsi0 256 8 16
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  want=$(volume_sum "$src" scsi0)
+
+  on_node node_vm_stopped "$tgt" "$vm_kvm" --scsi0 local-lvm:1
+  wait_target "$last_snap" "$tgt" '(.running | not)'
+  mark=$(on_node node_dmesg_lines)
+  stall_minio 50 >"$logs/stall-replace.log" 2>&1 &
+  spid=$!
+  job=$(vm_replace "$last_snap" "$tgt")
+  [ -n "$job" ] && [ "$job" != null ] || fail "the replace queued no job"
+  state=$(job_end "$job")
+  wait "$spid" || true
+  on_node node_dmesg_nbd "$mark" >"$logs/dmesg-stall-replace.log" 2>&1 || true
+  rsecs=$(job_secs "$job")
+  paused=$(sed -n 's/^paused //p' "$logs/stall-replace.log")
+  resumed=$(sed -n 's/^resumed //p' "$logs/stall-replace.log")
+  fin=$(($(api GET "/api/v1/jobs/$job" | jq -r '.finished_at // 0') / 1000))
+  [ -n "$paused" ] && [ -n "$resumed" ] || fail "MinIO was not paused: $(cat "$logs/stall-replace.log")"
+  grep -iE 'connection timed out|dead connection|shutting down sockets|I/O error' "$logs/dmesg-stall-replace.log" &&
+    fail "the kernel ended the nbd connection of the replace during the pause (A5 refuted)"
+  [ "$state" = succeeded ] || [ "$state" = warnings ] || fail "the replace did not live through a 50 s pause of the bucket: $state, $(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""') (A5 refuted)"
+  [ "$fin" -ge "$resumed" ] || fail "the replace ended before MinIO resumed: the pause did not hit the copy"
+  got=$(volume_sum "$tgt" scsi0)
+  [ "$got" = "$want" ] || fail "scsi0 of VM $tgt differs after the pause (sha256 $got, $want)"
+  row "$scenario" "replace, MinIO paused 50 s" scsi0 local-lvm "dmesg: $(wc -l <"$logs/dmesg-stall-replace.log") nbd lines, $(grep -ci 'stuck' "$logs/dmesg-stall-replace.log" || true) stuck-request" \
+    "$state, pause at $((paused - fin + rsecs)) s of the job" "${got:0:16}" "$rsecs"
+
+  mark=$(on_node node_dmesg_lines)
+  stall_minio 50 >"$logs/stall-new.log" 2>&1 &
+  spid=$!
+  job=$(vm_restore_to_async "$new")
+  [ -n "$job" ] && [ "$job" != null ] || fail "the restore as VM $new queued no job"
+  state=$(job_end "$job")
+  wait "$spid" || true
+  on_node node_dmesg_nbd "$mark" >"$logs/dmesg-stall-new.log" 2>&1 || true
+  rsecs=$(job_secs "$job")
+  ec=$(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""')
+  paused=$(sed -n 's/^paused //p' "$logs/stall-new.log")
+  fin=$(($(api GET "/api/v1/jobs/$job" | jq -r '.finished_at // 0') / 1000))
+  [ "$state" = failed ] && [ "$ec" = qm_restore_failed ] ||
+    fail "the restore as a new VM ended $state ($ec) in a 50 s pause of the bucket, expected failed qm_restore_failed (A5)"
+  row "$scenario" "new VM, MinIO paused 50 s" scsi0 local-lvm "dmesg: $(wc -l <"$logs/dmesg-stall-new.log") nbd lines" \
+    "$state $ec ${paused:+$((fin - paused)) s after the pause started}" - "$rsecs"
+  node test ! -e "/etc/pve/qemu-server/$new.conf" || fail "VMID $new is not free after the failed restore"
+  for _ in $(seq 30); do
+    left=$(node bash -c 'ls /sys/block/nbd*/pid 2>/dev/null; ls -A /run/lodestore/restore /var/lib/lodestore/pve-staging 2>/dev/null' || true)
+    [ -z "$left" ] && break
+    sleep 2
+  done
+  [ -z "$left" ] || fail "the failed restore left behind: $left"
+}
+
 suite_vm_restore() {
   vm_restore_prepare
   run_scenario vm_restore_new
   run_scenario vm_filter_differential
+  run_scenario vm_restore_replace
+  run_scenario vm_restore_refusals
   scenarios_finish
 }
 
 suite_vm_restore_disks() {
   vm_restore_prepare
+  run_scenario vm_restore_multi_disk
+  run_scenario vm_restore_guest_lvm
+  run_scenario vm_restore_guest_lvm_pve
+  run_scenario vm_restore_sparse_slow
+  run_scenario vm_restore_stall
   scenarios_finish
 }
 
