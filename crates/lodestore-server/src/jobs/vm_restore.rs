@@ -50,6 +50,7 @@ impl OpenedVm {
     ) -> Result<VmFiltered, ApiError> {
         filter_vm(&FilterVmInput {
             config: self.vm.config.as_bytes(),
+            firewall: self.vm.firewall.as_deref().map(str::as_bytes),
             disks: &self.vm.disks,
             vmid,
             target: None,
@@ -354,13 +355,16 @@ pub async fn vm_config_preview(
     Path(id): Path<String>,
     Query(query): Query<PreviewQuery>,
 ) -> Result<Json<VmConfigPreview>, ApiError> {
-    let (row, kind) = load_guest_row(&state, &id).await?;
-    if kind != GuestRestoreKind::Vm {
-        return Err(ApiError::Unprocessable(
-            "restore_snapshot_not_vm",
-            "This snapshot is not of a Proxmox VE virtual machine.".into(),
-        ));
-    }
+    let row = match load_guest_row(&state, &id).await {
+        Ok((row, GuestRestoreKind::Vm)) => row,
+        Ok(_) | Err(ApiError::Unprocessable("restore_snapshot_not_ct", _)) => {
+            return Err(ApiError::Unprocessable(
+                "restore_snapshot_not_vm",
+                "This snapshot is not of a Proxmox VE virtual machine.".into(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let opened = open_vm(&state, &row).await?;
     let node = match &query.host_id {
         Some(host_id) => sources::load(&state, host_id)

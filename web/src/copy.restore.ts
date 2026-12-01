@@ -496,6 +496,7 @@ export const restore = {
 				"The storage of this ISO isn't on the node, so the drive is empty",
 			not_in_snapshot:
 				"The disk isn't in the snapshot, so there is nothing to restore",
+			root_only: "Only an administrator of the node may set this in Proxmox",
 		} as Record<string, string | undefined>,
 		unreliable: {
 			title: (disk: string) => `${disk} may be missing writes in this snapshot`,

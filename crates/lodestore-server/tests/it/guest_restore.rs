@@ -1248,6 +1248,7 @@ pub(crate) async fn write_vm(
     let uuid = vm_uuid_of(vmid);
     let mut backup = vm_backup(&uuid);
     backup.config = config.to_owned();
+    backup.firewall = Some("[OPTIONS]\nenable: 1\n".to_owned());
     backup
         .source_meta
         .insert("vmid".to_owned(), vmid.to_string());
@@ -1788,7 +1789,7 @@ async fn guest_restore_vm_config_preview() {
         let repo = ts.create_local_repository("main").await;
         let host = enroll(&ts, &api, &repo, "pve1").await;
         seed_facts(&ts, &host, vm_node_facts(vec![]), 0).await;
-        let config = "memory: 2048\nargs: -device x\ncicustom: user=local:snippets/u.yaml\n\
+        let config = "memory: 2048\nargs: -device x\ncicustom: user=local:snippets/u.yaml\nhugepages: 2\n\
                       hostpci0: 0000:01:00.0\nscsi0: local-lvm:vm-200-disk-0,size=10G\n\
                       net0: virtio=AA:BB:CC:00:00:01,bridge=vmbr9\n\
                       net1: virtio=AA:BB:CC:00:00:02,bridge=vmbr0\n";
@@ -1810,6 +1811,8 @@ async fn guest_restore_vm_config_preview() {
         assert_eq!(reasons("cicustom"), ["snippet"], "[{name}] {got}");
         assert_eq!(reasons("hostpci0"), ["hostpci"], "[{name}] {got}");
         assert_eq!(reasons("net0"), ["network"], "[{name}] {got}");
+        assert_eq!(reasons("hugepages"), ["root_only"], "[{name}] {got}");
+        assert_eq!(reasons("qemu-server.fw"), ["firewall"], "[{name}] {got}");
         assert_eq!(got["bridges_checked"], true, "[{name}]");
         assert_eq!(got["vmid"], 200, "[{name}]");
         assert_eq!(got["network"][0]["key"], "net1", "[{name}] {got}");
@@ -1832,9 +1835,13 @@ async fn guest_restore_vm_config_preview() {
             assert_eq!(status, want, "[{name}]");
         }
         let ct = write_ct(&ts, &repo, &host, 201, CONFIG, None).await;
-        let (status, got) = get(&api, &format!("/api/v1/restore/snapshots/{ct}/vm-config")).await;
-        assert_eq!(status, 422, "[{name}] {got}");
-        assert_eq!(got["code"], "restore_snapshot_not_vm", "[{name}]");
+        let files = files_snapshot(&ts, &repo).await;
+        for other in [ct, files] {
+            let path = format!("/api/v1/restore/snapshots/{other}/vm-config");
+            let (status, got) = get(&api, &path).await;
+            assert_eq!(status, 422, "[{name}] {got}");
+            assert_eq!(got["code"], "restore_snapshot_not_vm", "[{name}]");
+        }
         ts.stop().await;
     }
 }

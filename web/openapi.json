@@ -9827,7 +9827,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "One of hookscript, lxc, bind_mount, device, privileged, features, args, network, firewall, unknown, section, hostpci, usb, snippet, iso_missing, not_in_snapshot."
+            "description": "One of hookscript, lxc, bind_mount, device, privileged, features, args, network, firewall, unknown, section, hostpci, usb, snippet, iso_missing, not_in_snapshot, root_only."
           },
           "value": {
             "type": "string"
