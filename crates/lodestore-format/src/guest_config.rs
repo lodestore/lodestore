@@ -784,7 +784,6 @@ pub const VM_KEEP_KEYS: &[&str] = &[
     "sockets",
     "sshkeys",
     "tablet",
-    "tags",
     "vcpus",
     "watchdog",
 ];
@@ -851,7 +850,9 @@ const DISK_KEEP: &[&str] = &[
     "iops_rd_max_length",
     "iops_wr_max_length",
 ];
-const RNG_SOURCES: &[&str] = &["/dev/urandom", "/dev/random", "/dev/hwrng"];
+const RNG_SOURCES: &[&str] = &["/dev/urandom", "/dev/random"];
+/// A hardware source of `rng0`, which only root may set in Proxmox VE.
+const RNG_HARDWARE: &str = "/dev/hwrng";
 /// The name of a volume that no storage plugin of Proxmox VE reads as an
 /// image: no `vm-` or `base-` prefix, no `{vmid}/` directory.
 const STUB: &str = "lodestore-unmapped-";
@@ -894,6 +895,9 @@ pub struct FilterVmInput<'a> {
     /// skips the checks of `images` and `iso`.
     pub storages: Option<&'a [NodeStorage<'a>]>,
     pub storage: VmStorage<'a>,
+    /// Keys the MACs a replace makes for the `netN` the target lacks; random
+    /// in the agent, so the filter stays a function of its input.
+    pub mac_seed: [u8; 32],
 }
 
 /// A disk the filter keeps and prints with a `#qmdump#map` line.
@@ -1132,7 +1136,9 @@ fn classify_vm(key: &str) -> VmClass {
         "hookscript" => VmClass::Drop(DropReason::Hookscript),
         "cicustom" => VmClass::Drop(DropReason::Snippet),
         "ivshmem" | "audio0" => VmClass::Drop(DropReason::Device),
-        "affinity" | "arch" | "hugepages" | "keephugepages" | "startup" => {
+        // `tags` may hold privileged tags (`datacenter.cfg`), which need
+        // `Sys.Modify`; the filter cannot tell them apart, so none is kept.
+        "affinity" | "arch" | "hugepages" | "keephugepages" | "startup" | "tags" => {
             VmClass::Drop(DropReason::RootOnly)
         }
         _ if numbered(key, "unused") => VmClass::Silent,
@@ -1215,6 +1221,8 @@ struct VmState<'a, 'b> {
     out: Vec<String>,
     res: VmFiltered,
     cloudinit_seen: bool,
+    /// The MACs `fresh_mac` made.
+    fresh_macs: Vec<String>,
 }
 
 impl VmState<'_, '_> {
@@ -1236,15 +1244,20 @@ impl VmState<'_, '_> {
             let why = format!("bridge {bridge} is not on the node: {value}");
             return self.drop(key, &why, DropReason::Network);
         }
-        // A replaced VM keeps the MACs of its own interfaces and takes that of
-        // the snapshot for one it lacks; a new one keeps those of the snapshot
-        // and Proxmox VE makes them new (`--unique`).
-        let own = self.target.as_ref().and_then(|t| t.nets.get(key).cloned());
-        let mac = match (own, net.mac) {
-            (Some(own), _) => own,
-            (None, Some(m)) if valid_mac(&m) => Some(m),
+        // A replaced VM keeps the MACs of its own interfaces and gets a new
+        // one for an interface it lacks (`--force` keeps what it is given, so
+        // the snapshot's would be a second card with that MAC); a new VM keeps
+        // those of the snapshot and Proxmox VE makes them new (`--unique`).
+        let own = self
+            .target
+            .as_ref()
+            .map(|t| t.nets.get(key).cloned().flatten());
+        let (mac, new) = match (own, net.mac) {
+            (Some(Some(own)), _) => (Some(own), false),
+            (Some(None), _) => (Some(self.fresh_mac(key)), true),
+            (None, Some(m)) if valid_mac(&m) => (Some(m), true),
             (None, Some(_)) => return self.drop(key, value, DropReason::Network),
-            (None, None) => None,
+            (None, None) => (None, true),
         };
         let mut keep = BTreeMap::new();
         for (k, v) in net.props {
@@ -1254,7 +1267,7 @@ impl VmState<'_, '_> {
                 self.drop(key, &format!("{k}={v}"), DropReason::Network);
             }
         }
-        if self.target.is_none() || mac.is_none() {
+        if new {
             self.res.new_mac_nets.push(key.to_owned());
         }
         let head = match &mac {
@@ -1264,6 +1277,33 @@ impl VmState<'_, '_> {
         let text = print_property(Some(&head), &[], &keep);
         self.out.push(format!("{key}: {text}"));
         self.res.network.push((key.to_owned(), text));
+    }
+
+    /// A locally administered unicast MAC for `key`, keyed by `mac_seed`,
+    /// that no interface of the target and no MAC made before has.
+    fn fresh_mac(&mut self, key: &str) -> String {
+        let mut attempt = 0u32;
+        loop {
+            let mut hasher = blake3::Hasher::new_keyed(&self.input.mac_seed);
+            hasher.update(key.as_bytes());
+            hasher.update(&attempt.to_le_bytes());
+            let [a, b, c, d, e, f, ..] = *hasher.finalize().as_bytes();
+            let mac = format!(
+                "{:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}",
+                (a & 0xfe) | 0x02
+            );
+            let taken = self
+                .target
+                .iter()
+                .flat_map(|t| t.nets.values().flatten())
+                .chain(&self.fresh_macs)
+                .any(|m| m.eq_ignore_ascii_case(&mac));
+            if !taken {
+                self.fresh_macs.push(mac.clone());
+                return mac;
+            }
+            attempt = attempt.wrapping_add(1);
+        }
     }
 
     fn prop(&mut self, prop: Prop, key: &str, value: &str) {
@@ -1285,7 +1325,12 @@ impl VmState<'_, '_> {
                     .get("source")
                     .is_some_and(|s| !RNG_SOURCES.contains(&s.as_str())) =>
             {
-                return self.drop(key, value, DropReason::Device);
+                let reason = if keep.get("source").is_some_and(|s| s == RNG_HARDWARE) {
+                    DropReason::RootOnly
+                } else {
+                    DropReason::Device
+                };
+                return self.drop(key, value, reason);
             }
             Prop::Smbios => match &self.target {
                 Some(t) => match &t.uuid {
@@ -1440,6 +1485,7 @@ pub fn filter_vm(input: &FilterVmInput) -> Result<VmFiltered> {
             unplaced: Vec::new(),
         },
         cloudinit_seen: false,
+        fresh_macs: Vec::new(),
     };
     for (i, line) in lines.iter().enumerate() {
         let (line, key, value) = match line {
@@ -1610,6 +1656,18 @@ mod tests {
         ],
     ];
 
+    /// Kept though no option group of `PVE::API2::Qemu` has them, with why.
+    const KEPT_OUTSIDE_GROUPS: &[(&str, &str)] = &[
+        (
+            "meta",
+            "Proxmox VE writes it itself (creation time and version) and reads the identity from it",
+        ),
+        (
+            "vmgenid",
+            "Proxmox VE generates it; only 0, 1 or a uuid is kept, never a path or option",
+        ),
+    ];
+
     #[test]
     fn vm_keep_keys_are_not_root_only() {
         let user = |key: &str| PVE_USER_KEYS.iter().any(|group| group.contains(&key));
@@ -1621,7 +1679,21 @@ mod tests {
                 "{key} is dropped"
             );
         }
-        for key in ["affinity", "arch", "hugepages", "keephugepages", "startup"] {
+        for (key, why) in KEPT_OUTSIDE_GROUPS {
+            assert!(!why.is_empty() && !user(key), "{key} is in a group now");
+            assert!(
+                !matches!(classify_vm(key), VmClass::Drop(_) | VmClass::Keep),
+                "{key} is dropped or printed as it is"
+            );
+        }
+        for key in [
+            "affinity",
+            "arch",
+            "hugepages",
+            "keephugepages",
+            "startup",
+            "tags",
+        ] {
             assert_eq!(
                 classify_vm(key),
                 VmClass::Drop(DropReason::RootOnly),

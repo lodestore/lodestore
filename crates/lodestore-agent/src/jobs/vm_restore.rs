@@ -631,6 +631,9 @@ fn filter(guest: &GuestTarget, checked: &Checked, data: &Path) -> Result<VmFilte
     } else {
         VmStorage::All(&guest.storage)
     };
+    let mut mac_seed = [0u8; 32];
+    getrandom::fill(&mut mac_seed)
+        .map_err(|e| refuse("restore_failed", &format!("cannot get random bytes: {e}")))?;
     let filtered = filter_vm(&FilterVmInput {
         config: &config,
         firewall: firewall.as_deref(),
@@ -640,6 +643,7 @@ fn filter(guest: &GuestTarget, checked: &Checked, data: &Path) -> Result<VmFilte
         bridges: Some(&bridges),
         storages: Some(&nodes),
         storage,
+        mac_seed,
     })
     .map_err(|e| {
         refuse(

@@ -517,7 +517,6 @@ fn vm_key_allowed(key: &str) -> bool {
         "sockets",
         "sshkeys",
         "tablet",
-        "tags",
         "vcpus",
         "vga",
         "vmgenid",
@@ -590,6 +589,7 @@ pub fn guest_config_vm(data: &[u8]) {
         bridges: (mode & 2 == 2).then_some(&bridges),
         storages: (mode & 4 == 4).then_some(&storages[..]),
         storage,
+        mac_seed: [7; 32],
     };
     let Ok(out) = guest_config::filter_vm(&input) else {
         return;

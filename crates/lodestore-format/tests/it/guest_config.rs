@@ -848,6 +848,7 @@ fn vm_run(
         bridges: Some(&set),
         storages,
         storage,
+        mac_seed: [7; 32],
     })
     .unwrap()
 }
@@ -1011,6 +1012,7 @@ virtiofs0: share
 ivshmem: size=1
 audio0: device=ich9-intel-hda,driver=none
 rng0: source=/dev/sda
+tags: a;b
 scsi4: /dev/sdc
 scsi1: local:1/x.qcow2,backup=0
 scsi5: local:1/x.qcow2
@@ -1052,11 +1054,15 @@ x: y
         ("hugepages", DropReason::RootOnly),
         ("keephugepages", DropReason::RootOnly),
         ("startup", DropReason::RootOnly),
+        ("tags", DropReason::RootOnly),
         ("foo", DropReason::Unknown),
         ("[snap1]", DropReason::Section),
     ] {
         assert_eq!(vm_reasons(&f, key), [reason], "{key}");
     }
+    let hwrng = vm_plain("rng0: source=/dev/hwrng\n", &[]);
+    assert_eq!(hwrng.text, "onboot: 0\n");
+    assert_eq!(vm_reasons(&hwrng, "rng0"), [DropReason::RootOnly]);
     assert!(
         f.dropped
             .iter()
@@ -1225,6 +1231,7 @@ fn vm_filter_firewall_reported() {
         bridges: Some(&set),
         storages: None,
         storage: ORIGINAL,
+        mac_seed: [7; 32],
     })
     .unwrap();
     assert_eq!(f.text, "cores: 2\nonboot: 0\n");
@@ -1271,6 +1278,22 @@ scsi0: local:104/vm-104-disk-0.qcow2,size=1G
     assert_eq!(qcow2.disks[0].format, "raw");
 }
 
+/// The MAC of `{key}: {model}=…` in the output, checked to be a locally
+/// administered unicast address in upper case.
+fn fresh_mac(f: &VmFiltered, key: &str, model: &str) -> String {
+    let prefix = format!("{key}: {model}=");
+    let line = f
+        .text
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no {key}: {}", f.text));
+    let mac = &line[prefix.len()..prefix.len() + 17];
+    let first = u8::from_str_radix(&mac[..2], 16).unwrap();
+    assert_eq!(first & 0b11, 0b10, "{mac} is not local unicast");
+    assert_eq!(mac, mac.to_ascii_uppercase());
+    mac.to_owned()
+}
+
 #[test]
 fn vm_filter_replace() {
     let target = "\
@@ -1284,30 +1307,51 @@ net1: e1000=BC:24:11:00:00:02,bridge=vmbr0
 smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000bb,manufacturer=QQ
 ";
     let f = vm_run(config, &[], ORIGINAL, None, Some(target));
+    let net1 = fresh_mac(&f, "net1", "e1000");
     assert_eq!(
         f.text,
-        "net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\nnet1: model=e1000,bridge=vmbr0\n\
-         smbios1: manufacturer=QQ,uuid=0a1b2c3d-0000-4000-8000-0000000000aa\nonboot: 0\n"
+        format!(
+            "net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\nnet1: e1000={net1},bridge=vmbr0\n\
+             smbios1: manufacturer=QQ,uuid=0a1b2c3d-0000-4000-8000-0000000000aa\nonboot: 0\n"
+        )
     );
+    assert_ne!(net1, "BC:24:11:00:00:02");
     assert_eq!(f.new_mac_nets, ["net1"]);
 
-    // An interface the target lacks keeps the MAC of the snapshot, so it does
-    // not get a new one on every restore; a multicast one is dropped.
-    let f = vm_run(
-        "net0: virtio=BC:24:11:00:00:01,bridge=vmbr0\nnet1: e1000=BC:24:11:00:00:02,bridge=vmbr0\n\
-         net2: virtio=01:00:5E:00:00:01,bridge=vmbr0\n",
-        &[],
-        ORIGINAL,
-        None,
-        Some("net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\n"),
+    // An interface the target lacks gets a new MAC, not that of the
+    // snapshot: `--force` keeps what it is given, and the snapshot's could be
+    // a second card on the node with that MAC, or one a hostile bucket chose.
+    let snapshot = "net0: virtio=BC:24:11:00:00:01,bridge=vmbr0\nnet1: e1000=BC:24:11:00:00:02,bridge=vmbr0\n\
+         net2: virtio=01:00:5E:00:00:01,bridge=vmbr0\nnet3: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\n";
+    let lacking = "net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\n";
+    let f = vm_run(snapshot, &[], ORIGINAL, None, Some(lacking));
+    assert!(
+        f.text
+            .starts_with("net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\n"),
+        "{}",
+        f.text
     );
-    assert_eq!(
-        f.text,
-        "net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\nnet1: e1000=BC:24:11:00:00:02,bridge=vmbr0\n\
-         onboot: 0\n"
+    let made: Vec<String> = ["net1", "net2", "net3"]
+        .iter()
+        .map(|key| fresh_mac(&f, key, if *key == "net1" { "e1000" } else { "virtio" }))
+        .collect();
+    for (i, mac) in made.iter().enumerate() {
+        assert!(!snapshot.contains(mac.as_str()), "{mac} is of the snapshot");
+        assert!(!made[..i].contains(mac), "{mac} is given to two interfaces");
+    }
+    assert_eq!(f.new_mac_nets, ["net1", "net2", "net3"]);
+    assert!(vm_reasons(&f, "net2").is_empty());
+    let again = vm_run(snapshot, &[], ORIGINAL, None, Some(lacking));
+    assert_eq!(again.text, f.text, "the filter is a function of its input");
+
+    // A MAC of the target, in any case, is never made again.
+    let taken = format!(
+        "{lacking}net9: virtio={},bridge=vmbr0\n",
+        made[0].to_ascii_lowercase()
     );
-    assert!(f.new_mac_nets.is_empty());
-    assert_eq!(vm_reasons(&f, "net2"), [DropReason::Network]);
+    let f = vm_run(snapshot, &[], ORIGINAL, None, Some(&taken));
+    let net1 = fresh_mac(&f, "net1", "e1000");
+    assert!(!net1.eq_ignore_ascii_case(&made[0]), "{net1}");
 
     let f = vm_run(
         "smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000bb\nnet0: virtio=BC:24:11:00:00:01\n",
@@ -1680,6 +1724,7 @@ impl VmCase {
             bridges: Some(&set),
             storages: nodes.as_deref(),
             storage: self.choice.get(),
+            mac_seed: [7; 32],
         })
         .unwrap()
     }
@@ -1735,7 +1780,6 @@ const VM_ALLOWED_KEYS: &[&str] = &[
     "sockets",
     "sshkeys",
     "tablet",
-    "tags",
     "vcpus",
     "vga",
     "vmgenid",
