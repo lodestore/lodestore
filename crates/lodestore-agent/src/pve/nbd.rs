@@ -311,7 +311,7 @@ impl QemuNbd {
             return Ok(());
         }
         Err(NbdError::Unavailable(
-            "the nbd kernel module is not available on this node; load it with modprobe nbd max_part=0"
+            "the nbd kernel module is not loaded on this node and the agent cannot load it; run lodestore-agent pve install again, or modprobe nbd max_part=0 as root"
                 .into(),
         ))
     }
