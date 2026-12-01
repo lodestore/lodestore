@@ -575,6 +575,7 @@ pub async fn create_guest_restore(
                     target_pve_uid: target.clone(),
                 }
             }),
+            ..Default::default()
         })),
         guest_snapshot: true,
         ..Default::default()

@@ -113,6 +113,8 @@ pub struct Guest {
     pub volumes: Vec<VolumeLine>,
     #[serde(default)]
     pub volumes_truncated: bool,
+    #[serde(default)]
+    pub has_snapshots: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,16 +375,17 @@ fn bridges(names: &[String], truncated: &mut bool) -> Vec<String> {
     kept
 }
 
-fn volume_key_valid(key: &str) -> bool {
-    let digits = key
-        .strip_prefix("mp")
-        .or_else(|| key.strip_prefix("unused"));
-    key == "rootfs"
-        || digits
-            .is_some_and(|d| (1..=3).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+fn volume_key_valid(kind: GuestType, key: &str) -> bool {
+    let numbered = |d: &str| (1..=3).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit());
+    let unused = key.strip_prefix("unused").is_some_and(numbered);
+    match kind {
+        GuestType::Ct => unused || key == "rootfs" || key.strip_prefix("mp").is_some_and(numbered),
+        GuestType::Vm => unused || lodestore_format::vm::valid_disk_name(key),
+    }
 }
 
 fn guest_volumes(
+    kind: GuestType,
     lines: &[lodestore_proto::agent::v1::ConfigLine],
     agent_cut: bool,
 ) -> (Vec<VolumeLine>, bool) {
@@ -391,7 +394,7 @@ fn guest_volumes(
     for line in lines {
         if kept.len() >= MAX_GUEST_VOLUMES
             || line.value.len() > MAX_VOLUME_LINE
-            || !volume_key_valid(&line.key)
+            || !volume_key_valid(kind, &line.key)
         {
             cut = true;
         } else {
@@ -479,7 +482,7 @@ fn proxmox_guest(
     }
     vmids.insert(guest.vmid);
     seen.insert(key.as_str().to_string());
-    let (volumes, volumes_truncated) = guest_volumes(&guest.volumes, guest.volumes_truncated);
+    let (volumes, volumes_truncated) = guest_volumes(kind, &guest.volumes, guest.volumes_truncated);
     let mut tags: Vec<String> = guest
         .tags
         .iter()
@@ -508,6 +511,7 @@ fn proxmox_guest(
         ha_managed: guest.ha_managed,
         volumes,
         volumes_truncated,
+        has_snapshots: guest.has_snapshots,
     })
 }
 
