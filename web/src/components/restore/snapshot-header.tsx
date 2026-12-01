@@ -230,9 +230,9 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 	return (
 		<div className="flex flex-col gap-4">
 			<div className="flex flex-col gap-2 rounded-lg border bg-card p-4">
-				<div className="flex items-start justify-between gap-4">
-					<div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-4">
-						<div className="flex min-w-0 flex-col">
+				<div className="flex flex-wrap items-start gap-4 min-[680px]:flex-nowrap min-[680px]:justify-between">
+					<div className="contents min-[680px]:flex min-[680px]:min-w-0 min-[680px]:flex-1 min-[680px]:flex-wrap min-[680px]:items-center min-[680px]:justify-between min-[680px]:gap-4">
+						<div className="flex min-w-0 basis-full flex-col min-[680px]:basis-auto">
 							<div className="flex flex-wrap items-center gap-2">
 								<h2 className="text-base font-semibold">
 									{copy.restore.header.title}{" "}
@@ -267,7 +267,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 								{formatDateTime(snapshot.time)}
 							</p>
 						</div>
-						<dl className="flex flex-wrap gap-6">
+						<dl className="order-last flex basis-full flex-wrap gap-6 min-[680px]:order-none min-[680px]:basis-auto">
 							{isContainer && container ? (
 								containerFacts(container).map((fact) => (
 									<Fact key={fact.label} {...fact} />

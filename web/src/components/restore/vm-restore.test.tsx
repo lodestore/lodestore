@@ -217,6 +217,8 @@ describe("VM restore dialog", { timeout: 30_000 }, () => {
 		expect(
 			await view.findByText("No storage on pve-01 can hold VM disks"),
 		).toBeVisible();
+		expect(await view.findByText("scsi0 64 GiB")).toBeVisible();
+		expect(view.queryByText("Not on pve-01")).toBeNull();
 		expect(view.getByRole("button", { name: START })).toBeDisabled();
 	});
 
@@ -420,11 +422,14 @@ describe("VM restore dialog", { timeout: 30_000 }, () => {
 			expect(
 				view.getByText("VMID 303 and its MAC addresses stay."),
 			).toBeVisible();
-			expect(
-				view.getByText(
-					"scsi1 (not in the snapshot, 200 GiB) stays attached as an unused disk.",
-				),
-			).toBeVisible();
+			const unused = view.getByText(
+				(_, el) =>
+					el?.tagName === "P" &&
+					el.textContent ===
+						"scsi1 (not in the snapshot, 200 GiB) stays attached as an unused disk.",
+			);
+			expect(unused).toBeVisible();
+			expect(within(unused).getByText("scsi1")).toHaveClass("font-mono");
 			expect(
 				view.getByText("If the restore fails, the replaced disks are lost."),
 			).toBeVisible();
