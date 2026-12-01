@@ -38,6 +38,10 @@ pub enum NbdError {
     Unavailable(String),
     #[error("{0}")]
     Failed(String),
+    /// The attach failed after the device connected, and the device would
+    /// not detach: it stays connected and on record.
+    #[error("{message}")]
+    Stuck { device: PathBuf, message: String },
 }
 
 impl NbdError {
@@ -45,7 +49,7 @@ impl NbdError {
     pub fn code(&self) -> &'static str {
         match self {
             NbdError::Unavailable(_) => "restore_nbd_unavailable",
-            NbdError::Failed(_) => "restore_nbd_failed",
+            NbdError::Failed(_) | NbdError::Stuck { .. } => "restore_nbd_failed",
         }
     }
 }
@@ -403,9 +407,12 @@ impl QemuNbd {
         size: u64,
         record: &Path,
     ) -> Result<PathBuf, NbdError> {
-        let undo = |error: NbdError| {
-            let _ = self.detach_locked(&device, record);
-            error
+        let undo = |error: NbdError| match self.detach_locked(&device, record) {
+            Ok(()) => error,
+            Err(e) => NbdError::Stuck {
+                device: device.clone(),
+                message: format!("{error}; {e}"),
+            },
         };
         if !self.wait_until(|| self.pid_file(name).exists()) {
             return Err(undo(NbdError::Failed(format!(
@@ -698,6 +705,15 @@ esac"#
         );
         assert!(!record.exists());
         assert!(!lab.rule().exists());
+
+        lab.flag("stuck");
+        let Err(NbdError::Stuck { device, message }) = lab.attach("a", "drive-scsi0", DISK) else {
+            panic!("a device that would not detach was dropped");
+        };
+        assert_eq!(device, Path::new("/dev/nbd1"));
+        assert!(message.contains("still connected"), "{message}");
+        assert_eq!(fs::read_to_string(&record).unwrap(), "/dev/nbd1\n");
+        assert!(lab.rule().exists());
     }
 
     #[test]

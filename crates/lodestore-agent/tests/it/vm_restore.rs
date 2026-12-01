@@ -80,6 +80,8 @@ enum NbdMode {
     /// As `Read`, but the connection ends before the device is handed out.
     Detached,
     Fail,
+    /// The attach fails after the device connected, and it will not detach.
+    Stuck,
     Unavailable,
 }
 
@@ -138,6 +140,12 @@ impl NbdAttach for TestNbd {
             if matches!(mode, NbdMode::Fail | NbdMode::Unavailable) {
                 return Err(failed("the test device does not attach".into()));
             }
+            if mode == NbdMode::Stuck {
+                return Err(NbdError::Stuck {
+                    device: PathBuf::from("/dev/nbd9"),
+                    message: "the test device is the wrong size and still connected".into(),
+                });
+            }
             let connect = || async {
                 let stream = tokio::net::UnixStream::connect(socket)
                     .await
@@ -189,6 +197,9 @@ impl NbdAttach for TestNbd {
                 .lock()
                 .unwrap()
                 .push(format!("detach {}", device.display()));
+            if self.mode() == NbdMode::Stuck {
+                return Err(NbdError::Failed("still connected".into()));
+            }
             self.held.lock().unwrap().clear();
             Ok(())
         })
@@ -382,6 +393,19 @@ impl VmLab {
 
     /// As `pvesm`, for a storage of type `kind`.
     fn pvesm_as(&self, kind: &str, available: u64) {
+        self.pvesm_with(kind, "", available);
+    }
+
+    /// As `pvesm_as`, and `storage.cfg` gives `local-lvm` the type `kind`
+    /// and the option lines `options`.
+    fn pvesm_with(&self, kind: &str, options: &str, available: u64) {
+        write(
+            &self.lab.pve.join("storage.cfg"),
+            &STORAGES.replace(
+                "lvmthin: local-lvm\n",
+                &format!("{kind}: local-lvm\n{options}"),
+            ),
+        );
         let body = format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\nstate=active\n[ -e '{flag}' ] && state=inactive\necho 'Name Type Status Total Used Available %'\necho \"$3 {kind} $state 104857600 1024 {available} 0.00%\"\n",
             log = self.lab.path("pvesm-calls").display(),
@@ -1369,6 +1393,15 @@ async fn vm_restore_replace_refusals() {
             )
         );
     }
+    lab.target(&disks, "lock: create\n");
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    refused(&ran, "guest_target_locked");
+    assert_eq!(
+        message(&ran),
+        "VM 300 · old is locked (create) in Proxmox. A restore into it did not finish: check the VM, run qm unlock 300, then try again."
+    );
 
     lab.target(&disks, "template: 1\n");
     let ran = lab
@@ -1583,8 +1616,14 @@ async fn vm_restore_replace_thin_storage_needs_the_data() {
     let big = "local-lvm:vm-300-disk-0,size=10G";
     let expected = lab.target(&[("scsi0", big)], "");
 
-    for kind in ["lvmthin", "zfspool", "dir", "nfs"] {
-        lab.pvesm_as(kind, 4096);
+    for (kind, options) in [
+        ("lvmthin", ""),
+        ("rbd", ""),
+        ("zfspool", "\tsparse 1\n"),
+        ("dir", ""),
+        ("nfs", "\tpreallocation metadata\n"),
+    ] {
+        lab.pvesm_with(kind, options, 4096);
         let ran = lab
             .run(&snap, replace_vm(expected.clone()), Knobs::default())
             .await;
@@ -1612,6 +1651,47 @@ async fn vm_restore_replace_thin_storage_needs_the_data() {
     assert!(lab.clean(), "something of the restore is left");
 }
 
+/// A ZFS pool without `sparse` and a file storage with `preallocation full`
+/// or `falloc` allocate the whole disk: 5 MiB of data in a 9 MiB disk do not
+/// fit in 6 MiB beside a replaced disk of 1 MiB, though they would on a thin
+/// storage.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_thick_storage_needs_the_whole_disk() {
+    let lab = VmLab::new().await;
+    lab.lab.allow_replace();
+    let snap = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+    let small = lab.target(&[("scsi0", "local-lvm:vm-300-disk-0,size=1M")], "");
+
+    for (kind, options) in [
+        ("zfspool", ""),
+        ("zfspool", "\tsparse 0\n"),
+        ("zfs", ""),
+        ("dir", "\tpreallocation full\n"),
+        ("nfs", "\tpreallocation falloc\n"),
+        ("btrfs", "\tpreallocation full\n"),
+        ("lvm", ""),
+    ] {
+        lab.pvesm_with(kind, options, 6144);
+        let ran = lab
+            .run(&snap, replace_vm(small.clone()), Knobs::default())
+            .await;
+        refused_after_tables(&lab, &ran, "restore_storage_invalid");
+        let text = &ran.done.error_message;
+        assert!(
+            text.contains("local-lvm") && text.contains("of new disks minus"),
+            "{kind} {options:?}: {text}"
+        );
+    }
+
+    let big = lab.target(&[("scsi0", "local-lvm:vm-300-disk-0,size=10G")], "");
+    lab.pvesm_with("zfspool", "", 4096);
+    let ran = lab.run(&snap, replace_vm(big), Knobs::default()).await;
+    succeeded(&ran);
+    assert!(lab.clean(), "something of the restore is left");
+}
+
 /// A replace attaches every disk before `qm`, so a device that cannot be
 /// attached leaves the target as it was.
 #[tokio::test(flavor = "multi_thread")]
@@ -1633,7 +1713,9 @@ async fn vm_restore_replace_attaches_before_qm() {
     assert!(lab.clean(), "something of the restore is left");
 
     lab.nbd.set_mode(NbdMode::Detached);
-    let ran = lab.run(&snap, replace_vm(expected), Knobs::default()).await;
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
     failed_with(&ran, "restore_failed");
     assert!(
         ran.done.error_message.contains("not serving"),
@@ -1643,6 +1725,25 @@ async fn vm_restore_replace_attaches_before_qm() {
     assert!(ran.argv.is_none(), "qm ran though the device has no server");
     assert_eq!(lab.nbd.calls(), ["attach drive-scsi0", "detach /dev/nbd0"]);
     assert!(lab.clean(), "something of the restore is left");
+
+    lab.nbd.set_mode(NbdMode::Stuck);
+    let ran = lab.run(&snap, replace_vm(expected), Knobs::default()).await;
+    lab.nbd.set_mode(NbdMode::Read);
+    failed_with(&ran, "restore_nbd_failed");
+    assert!(
+        ran.argv.is_none(),
+        "qm ran though a device would not detach"
+    );
+    assert_eq!(
+        lab.nbd.calls(),
+        ["attach drive-scsi0", "detach /dev/nbd9", "detach /dev/nbd9"],
+        "the device is tried again"
+    );
+    assert_eq!(
+        fs::read_dir(&lab.run_root).unwrap().count(),
+        1,
+        "the folder of the record is kept for the start of the agent"
+    );
 }
 
 /// `qemu-nbd -c` connects once for each device it tries; a busy one drops
@@ -1712,7 +1813,9 @@ async fn vm_restore_recheck_before_qm() {
     let _ = fs::remove_file(lab.lab.path("pvesm-calls"));
     let flag = lab.lab.path("pvesm-inactive");
     *lab.nbd.on_attach.lock().unwrap() = Some(Arc::new(move || write(&flag, "")));
-    let ran = lab.run(&snap, replace_vm(expected), Knobs::default()).await;
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
     *lab.nbd.on_attach.lock().unwrap() = None;
     lab.pvesm_inactive(false);
     failed_with(&ran, "restore_storage_invalid");
@@ -1721,6 +1824,29 @@ async fn vm_restore_recheck_before_qm() {
     assert!(ran.argv.is_none(), "qm ran on a storage that went down");
     assert!(ran.calls.is_empty());
     assert!(lab.clean(), "something of the restore is left");
+
+    for cfg in [None, Some("dir: local\n\tpath /var/lib/vz\n")] {
+        let path = lab.lab.pve.join("storage.cfg");
+        *lab.nbd.on_attach.lock().unwrap() = Some(Arc::new(move || match cfg {
+            None => {
+                let _ = fs::remove_file(&path);
+            }
+            Some(text) => write(&path, text),
+        }));
+        let ran = lab
+            .run(&snap, replace_vm(expected.clone()), Knobs::default())
+            .await;
+        *lab.nbd.on_attach.lock().unwrap() = None;
+        lab.pvesm(PLENTY);
+        failed_with(&ran, "restore_storage_invalid");
+        assert!(
+            ran.done.error_message.contains("storage.cfg"),
+            "{}",
+            ran.done.error_message
+        );
+        assert!(ran.argv.is_none(), "qm ran without the type of the storage");
+        assert!(lab.clean(), "something of the restore is left");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

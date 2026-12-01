@@ -309,7 +309,7 @@ export const restore = {
 		replaceWarningTitle: (vmid: number, name?: string | null) =>
 			`All volumes of CT ${vmid}${name ? ` · ${name}` : ""} are replaced with the snapshot`,
 		replaceWarningBody: (vmid: number, n: number) =>
-			`VMID ${vmid} and its MAC addresses stay. Config comes from the snapshot${n > 0 ? ` without the ${n} ${n === 1 ? "key" : "keys"} listed below` : ""}.`,
+			`VMID ${vmid} and the MAC addresses of its interfaces stay; an interface it lacks gets a new one. Config comes from the snapshot${n > 0 ? ` without the ${n} ${n === 1 ? "key" : "keys"} listed below` : ""}.`,
 		replaceDestroyed: "Deleted with no copy in this snapshot:",
 		replaceDestroyedRow: (
 			key: string,
@@ -448,7 +448,7 @@ export const restore = {
 		replaceWarningTitle: (vmid: number, name?: string | null) =>
 			`All disks of VM ${vmid}${name ? ` · ${name}` : ""} are replaced with the snapshot`,
 		replaceWarningBody: (vmid: number) =>
-			`VMID ${vmid} and its MAC addresses stay.`,
+			`VMID ${vmid} and the MAC addresses of its interfaces stay; an interface it lacks gets a new one.`,
 		unusedKept: (disk: string, size: string | undefined) =>
 			`${disk} (not in the snapshot${size ? `, ${size}` : ""}) stays attached as an unused disk.`,
 		replaceFailureRisk: "If the restore fails, the replaced disks are lost.",

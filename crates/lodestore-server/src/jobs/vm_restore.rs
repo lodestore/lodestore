@@ -57,6 +57,7 @@ impl OpenedVm {
             bridges,
             storages,
             storage,
+            mac_seed: [0; 32],
         })
         .map_err(|error| {
             ApiError::Unprocessable(
