@@ -37,7 +37,7 @@ describe("VM snapshot page", { timeout: 30_000 }, () => {
 		expect(screen.getByText("4 GiB of 564 GiB")).toBeVisible();
 		expect(screen.getByText("564 GiB", { selector: "dd" })).toBeVisible();
 		expect(screen.queryByText("Files")).toBeNull();
-		expect(screen.queryByRole("button", { name: /^Restore/ })).toBeNull();
+		expect(screen.getByRole("button", { name: "Restore VM" })).toBeVisible();
 	});
 
 	it("names a file system that was not frozen and leaves the row out for a stopped VM", async () => {

@@ -418,6 +418,52 @@ export const restore = {
 			disk_shared:
 				"Disk is shared or passed through; it is always read in full",
 		} as Record<string, string | undefined>,
+		open: "Restore VM",
+		dialogTitle: (vmid: number | null | undefined, name?: string | null) =>
+			vmid == null
+				? "Restore VM"
+				: `Restore VM ${vmid}${name ? ` · ${name}` : ""}`,
+		storageOriginal: "Original",
+		storageFallback: (node: string) => `For disks not on ${node}`,
+		notOnNode: (node: string) => `Not on ${node}`,
+		disksLabel: "Disks",
+		diskRow: (name: string, size: string) => `${name} ${size}`,
+		noImagesStorage: (node: string) =>
+			`No storage on ${node} can hold VM disks`,
+		confirmNew: (vmid: number | string) => `Restore as VM ${vmid}`,
+		unverifiedConfirm: "Restore this unsigned snapshot as a new VM",
+		effectsTitle: "The new VM",
+		effects: {
+			stopped: "Stays stopped and won't start on boot",
+			newMacs: "Gets new MAC addresses",
+		},
+		unreliableRestore: {
+			title: "This snapshot is marked Unreliable",
+			body: (disk: string) => `${disk} may be missing writes.`,
+			safe: (dates: string, n: number) =>
+				`${dates} ${n === 1 ? "is a safe copy" : "are safe copies"}.`,
+		},
+		reasons: {
+			hookscript: "Runs a script as root on the node",
+			lxc: "A container setting that a VM doesn't use",
+			bind_mount: "A container setting that a VM doesn't use",
+			device: "Passes a device or file of the node into the VM",
+			privileged: "A container setting that a VM doesn't use",
+			features: "A container setting that a VM doesn't use",
+			args: "Raw QEMU arguments run as root on the node",
+			network:
+				"The interface uses a bridge that this node doesn't have, or a setting Lodestore doesn't restore",
+			firewall: "Firewall rules aren't restored. Add them in Proxmox",
+			unknown: "Lodestore doesn't know this setting",
+			section: "Snapshot sections and pending changes aren't restored",
+			hostpci: "Passes a device of the node into the VM",
+			usb: "Passes a USB device of the node",
+			snippet: "Reads a file of the node into the VM",
+			iso_missing:
+				"The storage of this ISO isn't on the node, so the drive is empty",
+			not_in_snapshot:
+				"The disk isn't in the snapshot, so there is nothing to restore",
+		} as Record<string, string | undefined>,
 		unreliable: {
 			title: (disk: string) => `${disk} may be missing writes in this snapshot`,
 			found: (date: string) =>
