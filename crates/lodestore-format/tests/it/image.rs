@@ -960,19 +960,42 @@ fn image_worst_segment_fits_a_tree_blob() {
     assert_eq!(parse_layout(&nodes).unwrap().chunk_table().unwrap(), chunks);
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn image_segment_chunks_concat_is_chunk_table(
+        (size, chunks, _) in image_cases(),
+        per_segment in 1u64..=8,
+    ) {
+        let layout = parse_layout(&segment_nodes(size, &chunks, per_segment).unwrap()).unwrap();
+        let mut joined = Vec::new();
+        for (index, segment) in layout.segments.iter().enumerate() {
+            let part = layout.segment_chunks(index).unwrap();
+            prop_assert_eq!(part.len() as u64, segment.size.div_ceil(C));
+            prop_assert!(part.len() as u64 <= SEGMENT_CHUNKS);
+            joined.extend(part);
+        }
+        prop_assert_eq!(&joined, &layout.chunk_table().unwrap());
+        prop_assert_eq!(joined, chunks);
+    }
+}
+
 #[test]
-fn image_segment_chunks_concat_is_chunk_table() {
-    let chunks: Vec<ChunkRef> = [Some(1u8), None, Some(3), Some(4), None, None, Some(7)]
-        .into_iter()
-        .map(|n| n.map_or(ChunkRef::Zero, |n| ChunkRef::Data([n; 32])))
-        .collect();
-    let size = 6 * C + 12_345;
-    let layout = parse_layout(&segment_nodes(size, &chunks, 3).unwrap()).unwrap();
-    let joined: Vec<ChunkRef> = (0..layout.segments.len())
-        .flat_map(|i| layout.segment_chunks(i).unwrap())
-        .collect();
-    assert_eq!(joined, layout.chunk_table().unwrap());
-    assert_eq!(joined, chunks);
+fn image_segment_chunks_index_out_of_range() {
+    let chunks: Vec<ChunkRef> = (1..=3u8).map(|i| ChunkRef::Data([i; 32])).collect();
+    let layout = parse_layout(&segment_nodes(3 * C, &chunks, 2).unwrap()).unwrap();
+    assert_eq!(layout.segments.len(), 2);
+    assert!(layout.segment_chunks(1).is_ok());
+    assert!(layout.segment_chunks(2).is_err());
+    assert!(layout.segment_chunks(usize::MAX).is_err());
+
+    let mut wide = layout.clone();
+    wide.segments[0].size = (SEGMENT_CHUNKS + 1) * C;
+    assert!(
+        wide.segment_chunks(0).is_err(),
+        "more chunks than a segment may have"
+    );
 }
 
 #[test]
