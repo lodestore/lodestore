@@ -420,7 +420,7 @@ describe("VM restore dialog", { timeout: 30_000 }, () => {
 				),
 			).toBeVisible();
 			expect(
-				view.getByText("VMID 303 and its MAC addresses stay."),
+				view.getByText("VMID 303 and the MAC addresses of its interfaces stay; an interface it lacks gets a new one."),
 			).toBeVisible();
 			const unused = view.getByText(
 				(_, el) =>
