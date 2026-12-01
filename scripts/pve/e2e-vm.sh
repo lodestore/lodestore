@@ -1671,6 +1671,7 @@ vm_restore_stall() {
   rsecs=$(job_secs "$job")
   ec=$(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""')
   paused=$(sed -n 's/^paused //p' "$logs/stall-new.log")
+  resumed=$(sed -n 's/^resumed //p' "$logs/stall-new.log")
   fin=$(($(api GET "/api/v1/jobs/$job" | jq -r '.finished_at // 0') / 1000))
   [ -n "$paused" ] || fail "MinIO was not paused: $(cat "$logs/stall-new.log")"
   # The agent answers a read of a new VM with EIO after 25 s. The first lab run showed the kernel
@@ -1678,10 +1679,11 @@ vm_restore_stall() {
   # also finish; then its bytes must be the original ones.
   case $state/$ec in
     succeeded/ | warnings/)
+      [ -n "$resumed" ] && [ "$fin" -ge "$resumed" ] || fail "the restore as VM $new ended before MinIO resumed: the pause did not hit the copy"
       got=$(volume_sum "$new" scsi0)
       [ "$got" = "$want" ] || fail "VM $new differs after the pause (sha256 $got, $want)"
       row "$scenario" "new VM, MinIO paused 50 s" scsi0 local-lvm "dmesg: $(wc -l <"$logs/dmesg-stall-new.log") nbd lines, $(grep -c 'I/O error' "$logs/dmesg-stall-new.log" || true) I/O error" \
-        "$state after the pause, sha256 equal" "${got:0:16}" "$rsecs"
+        "$state $((fin - resumed)) s after the pause, sha256 equal to the source" "${got:0:16}" "$rsecs"
       return 0
       ;;
     failed/qm_restore_failed) ;;
