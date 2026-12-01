@@ -2240,6 +2240,84 @@ mod tests {
     }
 
     #[test]
+    fn vm_running_needs_a_live_pid() {
+        let pve = Pve::new();
+        one_vm(&pve, 105, "name: web\n");
+        let running = |pve: &Pve| guest(&pve.found(), 105).unwrap().running;
+        assert!(!running(&pve), "no pid file");
+        pve.touch(&pve.run, "105.pid", "2147483646");
+        assert!(!running(&pve), "a dead process");
+        pve.touch(&pve.run, "105.pid", "not a pid");
+        assert!(!running(&pve), "garbage");
+        live_pid(&pve, 105);
+        assert!(running(&pve));
+    }
+
+    #[test]
+    fn vm_and_ct_ha_marks_are_separate() {
+        let pve = Pve::new();
+        pve.write(
+            "ha/resources.cfg",
+            "ct: 105\n\tstate started\n\nvm: 106\n\tstate started\n\n#vm: 107\n",
+        );
+        let ha = ha_guests(&pve.roots()).unwrap();
+        let sorted = |set: &HashSet<u32>| {
+            let mut ids: Vec<u32> = set.iter().copied().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!((sorted(&ha.ct), sorted(&ha.vm)), (vec![105], vec![106]));
+
+        one_vm(&pve, 106, "name: web\n");
+        assert!(guest(&pve.found(), 106).unwrap().ha_managed);
+        one_vm(&pve, 105, "name: web\n");
+        assert!(!guest(&pve.found(), 105).unwrap().ha_managed);
+    }
+
+    #[test]
+    fn vm_volume_limits_report_truncation() {
+        let pve = Pve::new();
+        let many: String = (0..70)
+            .map(|i| format!("unused{i}: l:vm-105-disk-{i}\n"))
+            .collect();
+        one_vm(&pve, 105, &format!("name: web\n{many}"));
+        let found = pve.found();
+        let vm = guest(&found, 105).unwrap();
+        assert_eq!(vm.volumes.len(), MAX_GUEST_VOLUMES);
+        assert!(vm.volumes_truncated && !found.truncated);
+
+        let long = "x".repeat(MAX_VOLUME_LINE + 1);
+        one_vm(
+            &pve,
+            105,
+            &format!("scsi0: l:vm-105-disk-0\nscsi1: {long}\n"),
+        );
+        let found = pve.found();
+        let vm = guest(&found, 105).unwrap();
+        assert_eq!(volume_lines(&vm.volumes), [("scsi0", "l:vm-105-disk-0")]);
+        assert!(vm.volumes_truncated);
+    }
+
+    #[test]
+    fn vm_target_facts_edge_cases() {
+        let pve = Pve::new();
+        one_vm(&pve, 105, "name: web\nscsi0: l:vm-105-disk-0\n");
+        let roots = pve.roots();
+        assert!(vm_target_facts(&roots, &pve.ids, 106).unwrap().is_none());
+        assert!(vm_target_facts(&roots, &pve.ids, 5).unwrap().is_none());
+
+        let plain = vm_target_facts(&roots, &pve.ids, 105).unwrap().unwrap();
+        assert_eq!(
+            (plain.running, plain.ha_managed, plain.has_snapshots),
+            (false, false, false)
+        );
+
+        std::fs::remove_file(pve.root.join("nodes/pve1/qemu-server/105.conf")).unwrap();
+        std::fs::create_dir(pve.root.join("nodes/pve1/qemu-server/105.conf")).unwrap();
+        assert!(vm_target_facts(&roots, &pve.ids, 105).is_err());
+    }
+
+    #[test]
     fn ct_volume_lines() {
         let pve = Pve::new();
         one_ct(

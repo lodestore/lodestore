@@ -889,3 +889,46 @@ async fn sources_vm_guest_facts_are_stored() {
         ts.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_volume_keys_follow_the_guest_kind() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let pool = &ts.state().db.pool;
+        let host = enroll(&ts, &api, &repo, "host-a").await;
+        let lines = || {
+            ["scsi0", "rootfs", "mp0", "unused1", "efidisk0", "scsi99"]
+                .map(|key| vm_line(key, "l:vol"))
+                .to_vec()
+        };
+        let mut vm = guest(GuestKind::Vm, 105, "web", UUID_A);
+        vm.volumes = lines();
+        let mut ct = guest(GuestKind::Ct, 200, "dns", UUID_B);
+        ct.volumes = lines();
+        let mut last: Option<Discovery> = None;
+        sources::record(
+            ts.state(),
+            &host.id,
+            &node(vec![vm, ct]),
+            &mut last,
+            now_ms(),
+        )
+        .await
+        .unwrap();
+
+        let kept: Discovery =
+            serde_json::from_str(&stored_json(pool, &host.id).await.unwrap()).unwrap();
+        let guests = kept.proxmox.unwrap().guests;
+        let keys = |vmid| -> Vec<String> {
+            let guest = guests.iter().find(|g| g.vmid == vmid).unwrap();
+            assert!(guest.volumes_truncated);
+            guest.volumes.iter().map(|v| v.key.clone()).collect()
+        };
+        assert_eq!(keys(105), ["scsi0", "unused1", "efidisk0"]);
+        assert_eq!(keys(200), ["rootfs", "mp0", "unused1"]);
+
+        ts.stop().await;
+    }
+}
