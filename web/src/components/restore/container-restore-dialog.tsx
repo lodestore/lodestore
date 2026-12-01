@@ -1,5 +1,5 @@
 import { Lock, Network, Power, RefreshCw, TriangleAlert } from "lucide-react";
-import { useId, useState } from "react";
+import { useState } from "react";
 import { useContainerPreview } from "@/api/gen/endpoints";
 import type {
 	GuestRestoreBody,
@@ -67,7 +67,6 @@ function Form({
 	reload: () => void;
 	onDone: () => void;
 }) {
-	const id = useId();
 	const { create, takenByServer, send } = useGuestRestoreStart(onDone);
 	const guest = targets.snapshot_guest;
 	const unverified = snapshot.verified_by == null;

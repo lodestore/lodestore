@@ -6,12 +6,13 @@ import type {
 	DroppedKey,
 	GuestRestoreBody,
 	GuestTargets,
+	ReplaceTarget,
 	RestoreSnapshot,
 	VmConfigPreview,
 	VmFacts,
 } from "@/api/gen/model";
 import { apiError, renderApp, useSignedIn } from "@/test/app";
-import { guestTargets, NODE_1 } from "@/test/container";
+import { guestTargets, NODE_1, NODE_2 } from "@/test/container";
 import { server } from "@/test/server";
 import {
 	mockVm,
@@ -52,13 +53,19 @@ async function open(
 		targets?: GuestTargets;
 		dropped?: DroppedKey[];
 		post?: (body: GuestRestoreBody) => Response | undefined;
+		stepUp?: boolean;
 	} = {},
 ) {
 	mockVm([options.snapshot ?? vmSnapshot(VM_SNAP, 27)], {
 		[VM_SNAP]: options.facts ?? vmFacts(),
 	});
 	const posts: GuestRestoreBody[] = [];
+	let steppedUp = false;
 	server.use(
+		http.post("/api/v1/auth/step-up", () => {
+			steppedUp = true;
+			return new HttpResponse(null, { status: 204 });
+		}),
 		http.get("/api/v1/restore/guest-targets", () =>
 			HttpResponse.json(options.targets ?? targets()),
 		),
@@ -67,6 +74,9 @@ async function open(
 		),
 		http.post("/api/v1/restores/guest", async ({ request }) => {
 			const body = (await request.json()) as GuestRestoreBody;
+			if (options.stepUp && !steppedUp) {
+				return apiError(403, "step_up_required", "password required");
+			}
 			posts.push(body);
 			return (
 				options.post?.(body) ??
@@ -290,5 +300,330 @@ describe("VM restore dialog", { timeout: 30_000 }, () => {
 		const { user, dialog, button } = await open();
 		await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
 		await waitFor(() => expect(button).toHaveFocus());
+	});
+
+	describe("replace", () => {
+		const GIB = 1024 ** 3;
+		const vol = (key: string, size: number, over = {}) => ({
+			key,
+			value: `local-lvm:vm-x-${key},size=${size}G`,
+			size_bytes: size * GIB,
+			destroyed_without_copy: false,
+			kept_unused: false,
+			...over,
+		});
+		const vmTarget = (
+			vmid: number,
+			name: string,
+			over: Partial<ReplaceTarget> = {},
+		): ReplaceTarget => ({
+			ha_managed: false,
+			has_snapshots: false,
+			host_id: NODE_1,
+			name,
+			node: "pve-01",
+			other_guest: false,
+			pve_uid: "uid-104",
+			running: false,
+			vmid,
+			volumes: [vol("scsi0", 64)],
+			volumes_truncated: false,
+			...over,
+		});
+		const withReplace = (
+			replace: ReplaceTarget[],
+			storages = targets().storages,
+			allowed = true,
+		): GuestTargets => {
+			const base = targets(storages);
+			return {
+				...base,
+				nodes: base.nodes.map((n) => ({ ...n, in_place_allowed: allowed })),
+				replace,
+				snapshot_guest: { vmid: 104, name: "web", uid: "uid-104" },
+			};
+		};
+		const radio = (dialog: HTMLElement) =>
+			within(dialog).getByRole("radio", { name: "Replace an existing VM" });
+		const lvmZfs = [
+			{ id: "local-lvm", shared: false, type: "lvmthin" },
+			{ id: "local-zfs", shared: false, type: "zfspool" },
+		];
+		const lvmCeph = [
+			{ id: "local-lvm", shared: false, type: "lvmthin" },
+			{ id: "ceph-vm", shared: true, type: "rbd" },
+		];
+		const onPve02 = (vmid: number, name: string) =>
+			vmTarget(vmid, name, { host_id: NODE_2, node: "pve-02" });
+		const row = (view: ReturnType<typeof within>, name: string) =>
+			view
+				.getAllByRole("listitem")
+				.find((r: HTMLElement) =>
+					r.textContent?.startsWith(name),
+				) as HTMLElement;
+		const stepUpWith = async (user: ReturnType<typeof userEvent.setup>) => {
+			const stepUp = await screen.findByRole("dialog", {
+				name: "Confirm your password",
+			});
+			await user.type(
+				within(stepUp).getByLabelText("Password"),
+				"hunter2hunter2",
+			);
+			await user.click(within(stepUp).getByRole("button", { name: "Confirm" }));
+		};
+
+		it("vm restore: replace with checkbox and step-up", async () => {
+			const { posts, app, user, dialog } = await open({
+				targets: withReplace([
+					vmTarget(300, "batch", { running: true }),
+					vmTarget(301, "ha-web", { ha_managed: true }),
+					vmTarget(302, "snap", { has_snapshots: true }),
+					vmTarget(303, "db", {
+						volumes: [
+							vol("scsi0", 64),
+							vol("scsi1", 200, { kept_unused: true }),
+						],
+					}),
+				]),
+				stepUp: true,
+			});
+			const view = within(dialog);
+			await user.click(radio(dialog));
+
+			await user.click(view.getByRole("combobox", { name: "VM" }));
+			for (const name of [
+				"VM 300 · batch on pve-01 · running",
+				"VM 301 · ha-web on pve-01 · managed by HA",
+				"VM 302 · snap on pve-01 · has Proxmox snapshots",
+			]) {
+				expect(await screen.findByRole("option", { name })).toHaveAttribute(
+					"aria-disabled",
+					"true",
+				);
+			}
+			await user.click(
+				screen.getByRole("option", { name: "VM 303 · db on pve-01 · stopped" }),
+			);
+
+			expect(view.getByRole("combobox", { name: "Storage" })).toHaveTextContent(
+				"Original",
+			);
+			expect(
+				view.queryByRole("combobox", { name: /For disks not on/ }),
+			).toBeNull();
+			expect(await view.findByText("scsi0 64 GiB")).toBeVisible();
+			expect(
+				view.getByText(
+					"All disks of VM 303 · db are replaced with the snapshot",
+				),
+			).toBeVisible();
+			expect(
+				view.getByText("VMID 303 and its MAC addresses stay."),
+			).toBeVisible();
+			expect(
+				view.getByText(
+					"scsi1 (not in the snapshot, 200 GiB) stays attached as an unused disk.",
+				),
+			).toBeVisible();
+			expect(
+				view.getByText("If the restore fails, the replaced disks are lost."),
+			).toBeVisible();
+
+			const replace = view.getByRole("button", { name: "Replace VM 303" });
+			expect(replace).toBeDisabled();
+			await user.click(
+				view.getByRole("checkbox", { name: "Replace VM 303 · db on pve-01" }),
+			);
+			expect(replace).toBeEnabled();
+			await user.click(replace);
+			await stepUpWith(user);
+			await waitFor(() =>
+				expect(app.router.state.location.pathname).toBe("/jobs/job-1"),
+			);
+			expect(posts).toEqual([
+				{
+					snapshot_id: VM_SNAP,
+					target_host_id: NODE_1,
+					replace_vmid: 303,
+					fallback_storage: "local-lvm",
+					confirm_other_guest: false,
+				},
+			]);
+			expect(posts[0]).not.toHaveProperty("storage");
+			expect(posts[0]).not.toHaveProperty("vmid");
+		});
+
+		it("vm restore: replace uses the storage of the node of the target VM", async () => {
+			const { posts, app, user, dialog } = await open({
+				facts: vmFacts({
+					disks: [
+						vmDisk("scsi0"),
+						vmDisk("efidisk0", { storage: "local-zfs" }),
+					],
+				}),
+				targets: withReplace([onPve02(304, "app")], {
+					[NODE_1]: lvmZfs,
+					[NODE_2]: lvmCeph,
+				}),
+			});
+			const view = within(dialog);
+			expect(
+				view.queryByRole("combobox", { name: /For disks not on/ }),
+			).toBeNull();
+			await user.click(radio(dialog));
+			await user.click(view.getByRole("combobox", { name: "VM" }));
+			await user.click(
+				await screen.findByRole("option", {
+					name: "VM 304 · app on pve-02 · stopped",
+				}),
+			);
+
+			const fallback = await view.findByRole("combobox", {
+				name: "For disks not on pve-02",
+			});
+			expect(fallback).toHaveTextContent("local-lvm");
+			await pick(user, dialog, "For disks not on pve-02", "ceph-vm");
+			expect(row(view, "scsi0")).toHaveTextContent("local-lvm");
+			expect(row(view, "scsi0")).not.toHaveTextContent("Not on pve-02");
+			expect(row(view, "efidisk0")).toHaveTextContent("ceph-vm");
+			expect(row(view, "efidisk0")).toHaveTextContent("Not on pve-02");
+
+			await user.click(
+				view.getByRole("checkbox", { name: "Replace VM 304 · app on pve-02" }),
+			);
+			await user.click(view.getByRole("button", { name: "Replace VM 304" }));
+			await waitFor(() =>
+				expect(app.router.state.location.pathname).toBe("/jobs/job-1"),
+			);
+			expect(posts).toEqual([
+				{
+					snapshot_id: VM_SNAP,
+					target_host_id: NODE_2,
+					replace_vmid: 304,
+					fallback_storage: "ceph-vm",
+					confirm_other_guest: false,
+				},
+			]);
+			expect(posts[0]).not.toHaveProperty("storage");
+		});
+
+		it("one storage chosen for a replace drops the fallback and is sent as storage", async () => {
+			const { posts, user, dialog } = await open({
+				facts: vmFacts({
+					disks: [vmDisk("scsi0"), vmDisk("efidisk0", { storage: "local" })],
+				}),
+				targets: withReplace([onPve02(304, "app")], {
+					[NODE_1]: lvmZfs,
+					[NODE_2]: lvmCeph,
+				}),
+			});
+			const view = within(dialog);
+			await user.click(radio(dialog));
+			await view.findByRole("combobox", { name: "For disks not on pve-02" });
+			await pick(user, dialog, "Storage", "ceph-vm");
+			expect(
+				view.queryByRole("combobox", { name: /For disks not on/ }),
+			).toBeNull();
+			await user.click(
+				view.getByRole("checkbox", { name: "Replace VM 304 · app on pve-02" }),
+			);
+			await user.click(view.getByRole("button", { name: "Replace VM 304" }));
+			await waitFor(() => expect(posts).toHaveLength(1));
+			expect(posts[0]).toMatchObject({ replace_vmid: 304, storage: "ceph-vm" });
+			expect(posts[0]).not.toHaveProperty("fallback_storage");
+		});
+
+		it("a target node without storage for VM disks cannot be replaced", async () => {
+			const { posts, user, dialog } = await open({
+				targets: withReplace([
+					vmTarget(305, "cache", { host_id: "h-pve-03", node: "pve-03" }),
+				]),
+			});
+			const view = within(dialog);
+			await user.click(radio(dialog));
+			expect(
+				await view.findByText("No storage on pve-03 can hold VM disks"),
+			).toBeVisible();
+			await user.click(
+				view.getByRole("checkbox", {
+					name: "Replace VM 305 · cache on pve-03",
+				}),
+			);
+			const replace = view.getByRole("button", { name: "Replace VM 305" });
+			expect(replace).toBeDisabled();
+			await user.click(replace);
+			expect(posts).toHaveLength(0);
+		});
+
+		it("replace is off when no node allows it, and says how to turn it on", async () => {
+			const { dialog } = await open({
+				targets: withReplace([vmTarget(303, "db")], undefined, false),
+			});
+			expect(radio(dialog)).toBeDisabled();
+			expect(radio(dialog)).toHaveAccessibleDescription(
+				"Replacing is turned off on pve-01. To allow it, run lodestore-agent pve install --allow-guest-in-place on the node.",
+			);
+		});
+
+		it("an unsigned snapshot cannot replace", async () => {
+			const { dialog } = await open({
+				snapshot: vmSnapshot(VM_SNAP, 27, { verified_by: null }),
+				targets: withReplace([vmTarget(303, "db")]),
+			});
+			expect(radio(dialog)).toBeDisabled();
+			expect(radio(dialog)).toHaveAccessibleDescription(
+				"An unsigned snapshot cannot replace an existing VM.",
+			);
+		});
+
+		it("an Unreliable signed snapshot can replace and warns first", async () => {
+			const { user, dialog } = await open({
+				snapshot: vmSnapshot(VM_SNAP, 27, { unreliable: true }),
+				facts: vmFacts({ unreliable: unreliable() }),
+				targets: withReplace([vmTarget(303, "db")]),
+			});
+			const view = within(dialog);
+			expect(radio(dialog)).toBeEnabled();
+			await user.click(radio(dialog));
+			expect(
+				await view.findByText("This snapshot is marked Unreliable"),
+			).toBeVisible();
+			expect(
+				view.getByRole("button", { name: "Replace VM 303" }),
+			).toBeDisabled();
+		});
+
+		it.each([
+			["restore_storage_invalid", /server says restore_storage_invalid/i],
+			["guest_ha_managed", /server says guest_ha_managed/i],
+			["guest_running", /server says guest_running/i],
+			["guest_target_has_snapshots", /server says guest_target_has_snapshots/i],
+			["guest_target_template", /server says guest_target_template/i],
+			["guest_in_place_disabled", /server says guest_in_place_disabled/i],
+			[
+				"restore_unverified_in_place",
+				/server says restore_unverified_in_place/i,
+			],
+			["guest_target_unverifiable", /VM 303 has too many disks to check/],
+			["guest_facts_stale", /hasn't reported its VMs recently/],
+		])("shows the refusal %s and resets the checkbox", async (code, text) => {
+			const { user, dialog } = await open({
+				targets: withReplace([vmTarget(303, "db")]),
+				post: () => apiError(409, code, `server says ${code}`),
+			});
+			const view = within(dialog);
+			await user.click(radio(dialog));
+			await view.findByText("scsi0 64 GiB");
+			const confirm = view.getByRole("checkbox", {
+				name: "Replace VM 303 · db on pve-01",
+			});
+			await user.click(confirm);
+			await user.click(view.getByRole("button", { name: "Replace VM 303" }));
+			expect(await view.findByText(text)).toBeVisible();
+			expect(confirm).not.toBeChecked();
+			expect(
+				view.getByRole("button", { name: "Replace VM 303" }),
+			).toBeDisabled();
+		});
 	});
 });
