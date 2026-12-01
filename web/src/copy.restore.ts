@@ -86,6 +86,8 @@ export const restore = {
 		container: (vmid: number | null | undefined, name?: string | null) =>
 			vmid == null ? "CT" : name ? `CT ${vmid} · ${name}` : `CT ${vmid}`,
 		volume: (key: string, size: string) => `${key} ${size}`,
+		vm: (vmid: number | null | undefined, name?: string | null) =>
+			vmid == null ? "VM" : name ? `VM ${vmid} · ${name}` : `VM ${vmid}`,
 	},
 	snapshot: {
 		openFailed: (message?: string) =>

@@ -17,6 +17,7 @@ import type {
 import { apiError, renderApp, useSignedIn } from "@/test/app";
 import { containerFacts } from "@/test/container";
 import { server } from "@/test/server";
+import { vmFacts } from "@/test/vm";
 
 Element.prototype.hasPointerCapture ??= () => false;
 Element.prototype.setPointerCapture ??= () => {};
@@ -1432,6 +1433,183 @@ describe("Container restore job page", () => {
 		await openJob();
 		const alert = await screen.findByRole("alert");
 		expect(alert).toHaveTextContent(text);
+	});
+});
+
+describe("VM restore job page", () => {
+	const mockVmSource = () =>
+		server.use(
+			http.get("/api/v1/restore/snapshots/:id/vm", () =>
+				HttpResponse.json(vmFacts()),
+			),
+		);
+
+	const makeVmRestore = (
+		guestOver: { replace?: boolean; storage?: string; vmid?: number } = {},
+		over: Partial<JobDetail> = {},
+	) => {
+		const base = makeContainerRestore();
+		return makeContainerRestore({
+			restore: {
+				...base.restore,
+				guest: {
+					kind: "vm",
+					node: "pve-01",
+					replace: false,
+					storage: "local-lvm",
+					vmid: 112,
+					...guestOver,
+				},
+			} as NonNullable<JobDetail["restore"]>,
+			...over,
+		});
+	};
+
+	const vmReport = (
+		over: NonNullable<NonNullable<JobDetail["restore_result"]>["guest"]> = {},
+	) => {
+		const report = guestReport({
+			vmid: 112,
+			name: "web",
+			unprivileged: false,
+			root_host_uid: undefined,
+			new_mac_nets: ["net0"],
+			...over,
+		});
+		return report;
+	};
+
+	it("names the VM, its storage, the effects and the keys it dropped", async () => {
+		mockVmSource();
+		mockJob(
+			makeVmRestore(
+				{},
+				{
+					restore_result: vmReport({
+						dropped: [
+							{ key: "hostpci0", value: "0000:01:00", reason: "hostpci" },
+						],
+						dropped_total: 1,
+					}),
+				},
+			),
+		);
+		await openJob();
+		expect(
+			await screen.findByText("Restore of VM 104 · web as VM 112"),
+		).toBeVisible();
+		const job = (await screen.findByRole("heading", { name: "Job" })).closest(
+			"[data-slot=card]",
+		) as HTMLElement;
+		expect(
+			await within(job).findByText("VM 104 · web on pve-01"),
+		).toBeVisible();
+		expect(within(job).getByText("VM 112 · web, local-lvm")).toBeVisible();
+		const result = screen
+			.getByRole("heading", { name: "Result" })
+			.closest("[data-slot=card]") as HTMLElement;
+		expect(
+			within(result).getByText("VM 112 is stopped, start on boot is off"),
+		).toBeVisible();
+		expect(within(result).getByText("New MAC addresses on net0")).toBeVisible();
+		expect(within(result).queryByText(/Unprivileged/)).toBeNull();
+		const dropped = screen
+			.getByRole("heading", { name: "Config keys not restored · 1" })
+			.closest("[data-slot=card]") as HTMLElement;
+		expect(
+			within(dropped).getByText("Passes a device of the node into the VM"),
+		).toBeVisible();
+	});
+
+	it("lists every storage of the VM", async () => {
+		mockVmSource();
+		mockJob(
+			makeVmRestore(
+				{},
+				{
+					restore_result: vmReport({ storage: "local-lvm, local-zfs" }),
+				},
+			),
+		);
+		await openJob();
+		expect(
+			await screen.findByText("VM 112 · web, local-lvm, local-zfs"),
+		).toBeVisible();
+	});
+
+	it("says a replaced VM was replaced", async () => {
+		mockVmSource();
+		mockJob(
+			makeVmRestore(
+				{ replace: true, vmid: 303 },
+				{
+					restore_result: vmReport({
+						vmid: 303,
+						name: "db",
+						replaced: true,
+						new_mac_nets: [],
+					}),
+				},
+			),
+		);
+		await openJob();
+		expect(
+			await screen.findByText("Restore of VM 104 · web over VM 303"),
+		).toBeVisible();
+		expect(
+			screen.getByText("All disks of VM 303 were replaced with the snapshot"),
+		).toBeVisible();
+	});
+
+	it.each([
+		"guest_ha_managed",
+		"guest_running",
+		"guest_target_has_snapshots",
+		"guest_target_template",
+		"guest_target_changed",
+		"restore_storage_invalid",
+		"restore_config_invalid",
+		"restore_nbd_unavailable",
+		"restore_no_space",
+		"qm_restore_failed",
+		"restore_plan_invalid",
+		"restore_snapshot_not_vm",
+	])("shows the text of the agent for %s as it is", async (code) => {
+		mockVmSource();
+		mockJob(
+			makeVmRestore(
+				{},
+				{
+					state: "failed",
+					error_code: code,
+					error_message: `agent says ${code}`,
+				},
+			),
+		);
+		await openJob();
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			`agent says ${code}`,
+		);
+	});
+
+	it("keeps the line breaks of the agent about the state of the target", async () => {
+		mockVmSource();
+		const message =
+			"VM 303 was replaced only in part.\nscsi0 is restored.\nscsi1 stays attached as unused0.";
+		mockJob(
+			makeVmRestore(
+				{ replace: true, vmid: 303 },
+				{
+					state: "failed",
+					error_code: "qm_restore_failed",
+					error_message: message,
+				},
+			),
+		);
+		await openJob();
+		const alert = await screen.findByRole("alert");
+		expect(alert.textContent).toContain(message);
+		expect(alert).toHaveClass("whitespace-pre-line");
 	});
 });
 
