@@ -959,3 +959,204 @@ async fn vm_image_plan_stream_equals_layout() {
         env.ts.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_image_plan_resume() {
+    for backend in backends() {
+        let env = VmEnv::new(&backend).await;
+        let snapshot = vm_snapshot(&env, vec![("scsi0", big_disk())]).await;
+        let job = restore_job(&env, &env.host, &snapshot, true).await;
+        let chunks = BIG_CHUNKS + 1;
+        let full = plan(&env, &job, "scsi0", 0, 0).await.unwrap().locs();
+        assert_eq!(full.len() as u64, chunks);
+        let cases = [
+            (4096 + 100, 1000),
+            (SEGMENT - 3, 10),
+            (SEGMENT - 3, 0),
+            (SEGMENT, 0),
+            (SEGMENT, 2),
+            (chunks - 1, 5),
+            (chunks, 0),
+            (chunks, 5),
+            (0, 4096),
+            (0, 4097),
+        ];
+        for (first, max) in cases {
+            let planned = plan(&env, &job, "scsi0", first, max).await.unwrap();
+            planned.assert_ends_once();
+            assert_eq!(planned.head.as_ref().unwrap().first_chunk, first);
+            let end = if max == 0 {
+                chunks
+            } else {
+                chunks.min(first + max)
+            };
+            assert_eq!(
+                planned.locs(),
+                &full[first as usize..end as usize],
+                "first {first} max {max}"
+            );
+            if first < end {
+                assert_eq!(planned.runs[0].first, first);
+            } else {
+                assert!(planned.runs.is_empty());
+            }
+        }
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_image_plan_numbers_stable() {
+    for backend in backends() {
+        let env = VmEnv::new(&backend).await;
+        let mut first = planted(9, &[0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        let mut second = planted(9, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        // the same chunks in both disks share their packs
+        for index in 0..8 {
+            second.data.insert(index, first.data[&index].clone());
+        }
+        first.data.insert(8, noise(100, CHUNK));
+        let snapshot = vm_snapshot(&env, vec![("scsi0", first), ("scsi1", second)]).await;
+        let job = restore_job(&env, &env.host, &snapshot, true).await;
+        let registry = &env.ts.state().registry;
+
+        let mut pack_of = HashMap::new();
+        let mut all = BTreeSet::new();
+        for disk in ["scsi0", "scsi1"] {
+            let table = env.chunk_refs(&snapshot, disk).await;
+            let size = 9 * CHUNK as u64 + MIB as u64;
+            let expected = expected_locs(&env, &table, size).await;
+            let locs = plan(&env, &job, disk, 0, 0).await.unwrap().locs();
+            for (got, (_, pack_id)) in locs.iter().zip(&expected) {
+                if got.id.is_empty() {
+                    continue;
+                }
+                let number = *pack_of.entry(*pack_id).or_insert(got.pack);
+                assert_eq!(number, got.pack, "one pack, one number");
+                all.insert(*pack_id);
+            }
+        }
+        assert!(all.len() >= 2, "the disks hold more than one pack");
+        assert_eq!(registry.issued_count(&job), all.len());
+        let numbers: BTreeSet<u32> = pack_of.values().copied().collect();
+        assert_eq!(numbers.len(), all.len(), "numbers are distinct");
+
+        let again = plan(&env, &job, "scsi0", 5, 0).await.unwrap();
+        for loc in again.locs().iter().filter(|loc| !loc.id.is_empty()) {
+            assert!(numbers.contains(&loc.pack));
+        }
+        assert_eq!(registry.issued_count(&job), all.len(), "a resume adds none");
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_image_plan_refuses() {
+    for backend in backends() {
+        let env = VmEnv::new(&backend).await;
+        let snapshot = vm_snapshot(&env, vec![("scsi0", small_disk())]).await;
+        let files = restore_job(&env, &env.host, &snapshot, false).await;
+        let other = env.second_host("pve2", "other-cluster").await;
+
+        let code = |result: Result<Planned, tonic::Status>| result.err().map(|s| s.code());
+        assert_eq!(
+            code(plan(&env, &files, "scsi0", 0, 0).await),
+            Some(Code::PermissionDenied),
+            "a restore of files"
+        );
+        sqlx::query("UPDATE jobs SET state = 'succeeded' WHERE id = $1")
+            .bind(&files)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        let job = restore_job(&env, &env.host, &snapshot, true).await;
+        assert_eq!(
+            code(plan_as(&env, &other, plan_request(&job, "scsi0", 0, 0)).await),
+            Some(Code::PermissionDenied),
+            "another agent"
+        );
+        assert_eq!(
+            code(plan(&env, "no-such-job", "scsi0", 0, 0).await),
+            Some(Code::PermissionDenied),
+            "no such job"
+        );
+        assert_eq!(
+            code(plan(&env, &job, "scsi7", 0, 0).await),
+            Some(Code::FailedPrecondition),
+            "a disk the snapshot lacks"
+        );
+        assert_eq!(
+            code(plan(&env, &job, "drive-scsi0", 0, 0).await),
+            Some(Code::InvalidArgument),
+            "a PVE device name"
+        );
+        assert_eq!(
+            code(plan(&env, &job, "scsi0", 5, 0).await),
+            Some(Code::InvalidArgument),
+            "past the end"
+        );
+        assert!(plan(&env, &job, "scsi0", 4, 0).await.is_ok(), "at the end");
+
+        let slot = env.ts.state().registry.claim_plan(&job).unwrap();
+        assert_eq!(
+            code(plan(&env, &job, "scsi0", 0, 0).await),
+            Some(Code::Aborted),
+            "a plan of the job runs"
+        );
+        drop(slot);
+        assert!(plan(&env, &job, "scsi0", 0, 0).await.is_ok());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_image_plan_batches_bounded() {
+    for backend in backends() {
+        let env = VmEnv::new(&backend).await;
+        let snapshot = vm_snapshot(&env, vec![("scsi0", big_disk())]).await;
+        let job = restore_job(&env, &env.host, &snapshot, true).await;
+        let planned = plan(&env, &job, "scsi0", 0, 0).await.unwrap();
+        assert!(planned.runs.len() > 16);
+        assert!(planned.sizes.iter().all(|&size| size <= BATCH_LIMIT));
+        assert!(planned.runs.iter().all(|run| run.locs.len() <= 4096));
+        assert!(planned.runs.iter().any(|run| run.locs.len() == 4096));
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_image_plan_many_packs() {
+    for backend in backends() {
+        let env = VmEnv::new(&backend).await;
+        let snapshot = vm_snapshot(&env, vec![("scsi0", small_disk())]).await;
+        let job = restore_job(&env, &env.host, &snapshot, true).await;
+        let registry = &env.ts.state().registry;
+        // a disk of 5000 packs of one chunk each is not writable: packs hold 32 MiB, so the
+        // registry takes the packs a plan of such a disk would issue before the plan runs
+        let key = Key32::new([7; 32]);
+        for i in 0..5000u64 {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(
+                registry.issue_image_pack(&job, id, key.clone()),
+                Some(i as u32)
+            );
+        }
+        assert_eq!(registry.issued_count(&job), 5000);
+
+        let planned = plan(&env, &job, "scsi0", 0, 0).await.unwrap();
+        planned.assert_ends_once();
+        let packs = distinct_packs(&planned.locs());
+        assert!(packs.iter().all(|&number| number >= 5000));
+        let issued = registry.issued_count(&job);
+        assert_eq!(issued, 5000 + packs.len());
+        plan(&env, &job, "scsi0", 1, 0).await.unwrap();
+        assert_eq!(registry.issued_count(&job), issued, "a resume adds none");
+
+        let last = *packs.iter().next_back().unwrap();
+        let access = refresh(&env, &job, vec![last, 4999]).await.unwrap();
+        assert_eq!(access.len(), 2);
+        assert!(refresh(&env, &job, vec![issued as u32]).await.is_err());
+        env.ts.stop().await;
+    }
+}
