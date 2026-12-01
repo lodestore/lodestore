@@ -479,11 +479,51 @@ fn vm_key_allowed(key: &str) -> bool {
         key.strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
-    guest_config::VM_KEEP_KEYS.contains(&key)
-        || [
-            "meta", "agent", "cpu", "startup", "vga", "smbios1", "rng0", "vmgenid", "onboot",
-        ]
-        .contains(&key)
+    // Written out apart from the filter, so a key added to it is caught here.
+    [
+        "acpi",
+        "agent",
+        "balloon",
+        "bios",
+        "boot",
+        "bootdisk",
+        "cipassword",
+        "citype",
+        "ciupgrade",
+        "ciuser",
+        "cores",
+        "cpu",
+        "cpulimit",
+        "cpuunits",
+        "description",
+        "freeze",
+        "hotplug",
+        "kvm",
+        "localtime",
+        "machine",
+        "memory",
+        "meta",
+        "name",
+        "nameserver",
+        "onboot",
+        "ostype",
+        "protection",
+        "reboot",
+        "rng0",
+        "scsihw",
+        "searchdomain",
+        "shares",
+        "smbios1",
+        "sockets",
+        "sshkeys",
+        "tablet",
+        "tags",
+        "vcpus",
+        "vga",
+        "vmgenid",
+        "watchdog",
+    ]
+    .contains(&key)
         || [
             "numa", "ipconfig", "net", "serial", "scsi", "virtio", "sata", "ide", "efidisk",
             "tpmstate",
@@ -543,6 +583,7 @@ pub fn guest_config_vm(data: &[u8]) {
     };
     let input = FilterVmInput {
         config,
+        firewall: None,
         disks: &disks,
         vmid: 112,
         target,

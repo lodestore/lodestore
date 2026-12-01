@@ -231,7 +231,8 @@ The **Disks** list shows where each disk goes and marks a disk that moves with *
 | `snippet` | `cicustom` | Reads a file of the node into the VM |
 | `hostpci` | `hostpciN` | Passes a device of the node into the VM |
 | `usb` | `usbN` | Passes a USB device of the node |
-| `device` | `ivshmem`, `audio0`, `parallelN`, `virtiofsN`, a cdrom with a path of the node | Passes a device or file of the node into the VM |
+| `device` | `ivshmem`, `audio0`, `parallelN`, `virtiofsN`, a `serialN` that is not `socket`, `rng0` with a source other than `/dev/urandom`, `/dev/random` or `/dev/hwrng`, a cdrom with a path of the node, a cloud-init drive on a `virtio` slot (the drive stays, empty) | Passes a device or file of the node into the VM |
+| `root_only` | `affinity`, `arch`, `hugepages`, `keephugepages`, `startup` | Only an administrator of the node may set this in Proxmox |
 | `iso_missing` | a cdrom with an ISO on a storage the node does not have; the drive stays, empty | The storage of this ISO isn't on the node, so the drive is empty |
 | `not_in_snapshot` | a disk line with no disk in the snapshot (`backup=0`) | The disk isn't in the snapshot, so there is nothing to restore |
 | `network` | an interface on a bridge the node does not have, or a setting Lodestore does not restore | The interface uses a bridge that this node doesn't have, or a setting Lodestore doesn't restore |
@@ -248,11 +249,11 @@ The **Disks** list shows where each disk goes and marks a disk that moves with *
 - `restore.allow_guest_in_place: true` in the node's own `agent.yaml`, set with `lodestore-agent pve install --allow-guest-in-place` on that node; the server cannot turn it on;
 - the scope `restore:guest-in-place` for an API token, or your password entered in the last 15 minutes in the web interface;
 - a snapshot that the server signed;
-- a VM that is stopped, not an HA resource, has no Proxmox VE snapshots and is not a template. The dialog shows the other VMs disabled with the reason.
+- a VM that is stopped, not an HA resource, has no Proxmox VE snapshots and is not a template. The dialog shows running and HA-managed VMs and VMs with snapshots disabled with the reason; a template can be chosen, and the server refuses it with `guest_target_template` when you confirm the replace.
 
 Choose the VM and the storage. The storage works as for a new VM, counted for the node of the VM you replace: **Original** keeps a disk on its storage when that node has it and it holds `images` and sends the others to **For disks not on NODE**, or one storage takes every disk.
 
-The VM keeps its VMID, the MAC address of each network interface and its SMBIOS uuid. Each disk of the snapshot replaces the disk in the same slot, and the cloud-init disk of the snapshot replaces whatever the VM has in that slot. The disks of the VM that the snapshot does not hold, `backup=0` disks and the `unusedN` disks, stay with the VM as unused disks; the dialog lists them before you confirm, with the line **If the restore fails, the replaced disks are lost.** You confirm with the checkbox **Replace VM VMID · NAME on NODE** and your password. A snapshot of another VM, or of a VM without a uid, needs one more confirmation.
+The VM keeps its VMID, the MAC address of each network interface and its SMBIOS uuid; an interface of the snapshot that the VM does not have keeps the MAC address of the snapshot. Each disk of the snapshot replaces the disk in the same slot, and the cloud-init disk of the snapshot replaces whatever the VM has in that slot. The disks of the VM that the snapshot does not hold, `backup=0` disks and the `unusedN` disks, stay with the VM as unused disks; the dialog lists them before you confirm, with the line **If the restore fails, the replaced disks are lost.** You confirm with the checkbox **Replace VM VMID · NAME on NODE** and your password. A snapshot of another VM, or of a VM without a uid, needs one more confirmation.
 
 Every refusal comes before `qm` starts, so a refused replace leaves the VM as it was:
 

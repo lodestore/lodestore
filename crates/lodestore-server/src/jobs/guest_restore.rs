@@ -42,7 +42,7 @@ pub const MAX_DROPPED_REPORTED: usize = 256;
 /// A replace is handed to the agent only this long after it was confirmed.
 pub const REPLACE_TTL_MS: i64 = 15 * 60 * 1000;
 /// The reasons the filter gives (`DropReason::as_str`); anything else the agent reports is `unknown`.
-pub const DROP_REASONS: [&str; 16] = [
+pub const DROP_REASONS: [&str; 17] = [
     "hookscript",
     "lxc",
     "bind_mount",
@@ -59,6 +59,7 @@ pub const DROP_REASONS: [&str; 16] = [
     "snippet",
     "iso_missing",
     "not_in_snapshot",
+    "root_only",
 ];
 pub(crate) const MAX_REPORTED_VALUE: usize = 256;
 const MAX_NETWORK_REPORTED: usize = 32;
@@ -76,7 +77,7 @@ const REPLACE_PURPOSE: &str = "replace an existing container";
 pub struct DroppedKey {
     pub key: String,
     pub value: String,
-    /// One of hookscript, lxc, bind_mount, device, privileged, features, args, network, firewall, unknown, section, hostpci, usb, snippet, iso_missing, not_in_snapshot.
+    /// One of hookscript, lxc, bind_mount, device, privileged, features, args, network, firewall, unknown, section, hostpci, usb, snippet, iso_missing, not_in_snapshot, root_only.
     pub reason: String,
 }
 
@@ -1179,6 +1180,7 @@ mod tests {
             DropReason::Snippet,
             DropReason::IsoMissing,
             DropReason::NotInSnapshot,
+            DropReason::RootOnly,
         ];
         assert_eq!(all.map(DropReason::as_str), DROP_REASONS);
     }

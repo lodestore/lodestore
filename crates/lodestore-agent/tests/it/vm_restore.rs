@@ -472,7 +472,7 @@ impl VmLab {
                 ("vmid".to_owned(), "100".to_owned()),
             ]),
             config: config.to_owned(),
-            firewall: None,
+            firewall: Some("[OPTIONS]\nenable: 1\n".to_owned()),
         };
         let pending = writer
             .backup_vm(backup, outcomes, BackupOptions::default(), &|_| {})
@@ -898,6 +898,14 @@ async fn vm_restore_new_vm_roundtrip() {
     assert_eq!(guest.new_mac_nets, ["net0"]);
     assert!(
         guest.dropped.iter().any(|d| d.key == "args"),
+        "{:?}",
+        guest.dropped
+    );
+    assert!(
+        guest
+            .dropped
+            .iter()
+            .any(|d| d.key == "qemu-server.fw" && d.reason == "firewall"),
         "{:?}",
         guest.dropped
     );

@@ -29,7 +29,8 @@ use lodestore_format::guest_config::{
 };
 use lodestore_format::restore_table::{RECORD_LEN, chunk_count, decode_record, table_bytes};
 use lodestore_format::vm::{
-    CONFIG_FILE, DISKS_FILE, MAX_VM_CONFIG_BYTES, MAX_VM_DISKS_FILE_BYTES, decode_disks,
+    CONFIG_FILE, DISKS_FILE, FIREWALL_FILE, MAX_VM_CONFIG_BYTES, MAX_VM_DISKS_FILE_BYTES,
+    decode_disks,
 };
 use lodestore_nbd::{Limits, serve_async};
 use lodestore_proto::agent::v1::{
@@ -532,10 +533,10 @@ async fn recheck_target(
     allocation(pve, &checked.node, &now, filtered, data).await
 }
 
-/// `config/qemu-server.conf` and `config/disks` of the restored snapshot, none
+/// `config/qemu-server.conf`, `config/qemu-server.fw` and `config/disks` of the restored snapshot, none
 /// of them reached through a symlink, then the filter of D-13.
 fn filter(guest: &GuestTarget, checked: &Checked, data: &Path) -> Result<VmFiltered, Refused> {
-    let (config, disks) = staged_config(data)?;
+    let (config, firewall, disks) = staged_config(data)?;
     let disks = decode_disks(&disks).map_err(|e| {
         refuse(
             "restore_config_invalid",
@@ -562,6 +563,7 @@ fn filter(guest: &GuestTarget, checked: &Checked, data: &Path) -> Result<VmFilte
     };
     let filtered = filter_vm(&FilterVmInput {
         config: &config,
+        firewall: firewall.as_deref(),
         disks: &disks,
         vmid: guest.vmid,
         target: checked.target.as_ref().map(|t| t.config.as_bytes()),
@@ -597,7 +599,9 @@ fn filter(guest: &GuestTarget, checked: &Checked, data: &Path) -> Result<VmFilte
     Ok(filtered)
 }
 
-fn staged_config(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), Refused> {
+type Staged = (Vec<u8>, Option<Vec<u8>>, Vec<u8>);
+
+fn staged_config(dir: &Path) -> Result<Staged, Refused> {
     let not_vm = |what: String| {
         refuse(
             "restore_snapshot_not_vm",
@@ -651,8 +655,18 @@ fn staged_config(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), Refused> {
         })
     };
     let config = get(CONFIG_FILE, MAX_VM_CONFIG_BYTES)?;
+    let firewall = match read(FIREWALL_FILE, MAX_VM_CONFIG_BYTES) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(refuse(
+                "restore_config_invalid",
+                &format!("cannot read /config/qemu-server.fw of the snapshot: {e}"),
+            ));
+        }
+    };
     let disks = get(DISKS_FILE, MAX_VM_DISKS_FILE_BYTES)?;
-    Ok((config, disks))
+    Ok((config, firewall, disks))
 }
 
 /// The chunk table of every disk to restore, in the restore folder. Nothing

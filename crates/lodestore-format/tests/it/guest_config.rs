@@ -5,8 +5,8 @@ use std::io::Write;
 use lodestore_format::ct::{self, CtMeta, CtMode, CtSnapshot};
 use lodestore_format::guest_config::{
     DropReason, Dropped, FilterInput, FilterVmInput, Filtered, GuestIdentity, KEEP_KEYS, MountKind,
-    NodeStorage, VM_KEEP_KEYS, VmFiltered, VmRestoreDisk, VmStorage, Volume, classify_mountpoint,
-    filter_ct, filter_vm, guest_identity, needs_identity_mismatch_flag, parse_property, same_guest,
+    NodeStorage, VmFiltered, VmRestoreDisk, VmStorage, Volume, classify_mountpoint, filter_ct,
+    filter_vm, guest_identity, needs_identity_mismatch_flag, parse_property, same_guest,
 };
 use lodestore_format::image::ReadMode;
 use lodestore_format::source::Meta;
@@ -841,6 +841,7 @@ fn vm_run(
     let set = bridges();
     filter_vm(&FilterVmInput {
         config: config.as_bytes(),
+        firewall: None,
         disks,
         vmid: 112,
         target: target.map(str::as_bytes),
@@ -1014,6 +1015,12 @@ scsi4: /dev/sdc
 scsi1: local:1/x.qcow2,backup=0
 scsi5: local:1/x.qcow2
 net1: virtio=BC:24:11:00:00:02,bridge=vmbr9
+net2: virtio=01:00:5E:00:00:01,bridge=vmbr0
+affinity: 0-3
+arch: aarch64
+hugepages: 1024
+keephugepages: 1
+startup: order=1,up=5
 foo: bar
 template: 1
 #qmdump#map:scsi0:drive-scsi0:evil:raw:
@@ -1039,6 +1046,12 @@ x: y
         ("scsi1", DropReason::NotInSnapshot),
         ("scsi5", DropReason::NotInSnapshot),
         ("net1", DropReason::Network),
+        ("net2", DropReason::Network),
+        ("affinity", DropReason::RootOnly),
+        ("arch", DropReason::RootOnly),
+        ("hugepages", DropReason::RootOnly),
+        ("keephugepages", DropReason::RootOnly),
+        ("startup", DropReason::RootOnly),
         ("foo", DropReason::Unknown),
         ("[snap1]", DropReason::Section),
     ] {
@@ -1185,6 +1198,44 @@ ide1: local-lvm:vm-105-cloudinit,media=cdrom
         vm_lines(&f, "ide0"),
         ["ide0: ceph:vm-112-cloudinit,media=cdrom"]
     );
+
+    for slot in ["sata1", "scsi2"] {
+        let f = vm_plain(
+            &format!("{slot}: local-lvm:vm-104-cloudinit,media=cdrom\n"),
+            &[],
+        );
+        assert_eq!(f.cloudinit.unwrap().0, slot);
+    }
+    let virtio = "virtio0: local-lvm:vm-104-cloudinit,media=cdrom\n";
+    let f = vm_plain(virtio, &[]);
+    assert_eq!(f.cloudinit, None);
+    assert_eq!(f.text, "virtio0: none,media=cdrom\nonboot: 0\n");
+    assert_eq!(vm_reasons(&f, "virtio0"), [DropReason::Device]);
+}
+
+#[test]
+fn vm_filter_firewall_reported() {
+    let set = bridges();
+    let f = filter_vm(&FilterVmInput {
+        config: b"cores: 2\n",
+        firewall: Some(b"[OPTIONS]\nenable: 1\n\n[RULES]\nIN ACCEPT -p tcp\n"),
+        disks: &[],
+        vmid: 112,
+        target: None,
+        bridges: Some(&set),
+        storages: None,
+        storage: ORIGINAL,
+    })
+    .unwrap();
+    assert_eq!(f.text, "cores: 2\nonboot: 0\n");
+    assert_eq!(
+        f.dropped,
+        [Dropped {
+            key: "qemu-server.fw".to_owned(),
+            value: "4 lines".to_owned(),
+            reason: DropReason::Firewall,
+        }]
+    );
 }
 
 #[test]
@@ -1224,6 +1275,7 @@ scsi0: local:104/vm-104-disk-0.qcow2,size=1G
 fn vm_filter_replace() {
     let target = "\
 net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0
+net1: e1000=01:00:5E:00:00:02,bridge=vmbr0
 smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000aa
 ";
     let config = "\
@@ -1238,6 +1290,24 @@ smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000bb,manufacturer=QQ
          smbios1: manufacturer=QQ,uuid=0a1b2c3d-0000-4000-8000-0000000000aa\nonboot: 0\n"
     );
     assert_eq!(f.new_mac_nets, ["net1"]);
+
+    // An interface the target lacks keeps the MAC of the snapshot, so it does
+    // not get a new one on every restore; a multicast one is dropped.
+    let f = vm_run(
+        "net0: virtio=BC:24:11:00:00:01,bridge=vmbr0\nnet1: e1000=BC:24:11:00:00:02,bridge=vmbr0\n\
+         net2: virtio=01:00:5E:00:00:01,bridge=vmbr0\n",
+        &[],
+        ORIGINAL,
+        None,
+        Some("net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\n"),
+    );
+    assert_eq!(
+        f.text,
+        "net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\nnet1: e1000=BC:24:11:00:00:02,bridge=vmbr0\n\
+         onboot: 0\n"
+    );
+    assert!(f.new_mac_nets.is_empty());
+    assert_eq!(vm_reasons(&f, "net2"), [DropReason::Network]);
 
     let f = vm_run(
         "smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000bb\nnet0: virtio=BC:24:11:00:00:01\n",
@@ -1603,6 +1673,7 @@ impl VmCase {
         let set = bridges();
         filter_vm(&FilterVmInput {
             config,
+            firewall: None,
             disks: &disks,
             vmid: 112,
             target: self.target.as_deref().map(str::as_bytes),
@@ -1624,16 +1695,59 @@ fn pve_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
 }
 
+/// The keys of the main section a filtered VM may have, written out apart
+/// from the filter, so a key added to it is caught here.
+const VM_ALLOWED_KEYS: &[&str] = &[
+    "acpi",
+    "agent",
+    "balloon",
+    "bios",
+    "boot",
+    "bootdisk",
+    "cipassword",
+    "citype",
+    "ciupgrade",
+    "ciuser",
+    "cores",
+    "cpu",
+    "cpulimit",
+    "cpuunits",
+    "description",
+    "freeze",
+    "hotplug",
+    "kvm",
+    "localtime",
+    "machine",
+    "memory",
+    "meta",
+    "name",
+    "nameserver",
+    "numa",
+    "onboot",
+    "ostype",
+    "protection",
+    "reboot",
+    "rng0",
+    "scsihw",
+    "searchdomain",
+    "shares",
+    "smbios1",
+    "sockets",
+    "sshkeys",
+    "tablet",
+    "tags",
+    "vcpus",
+    "vga",
+    "vmgenid",
+    "watchdog",
+];
+
 fn vm_allowed(key: &str) -> bool {
     let indexed = |prefix: &str| {
         key.strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
-    VM_KEEP_KEYS.contains(&key)
-        || [
-            "meta", "agent", "cpu", "startup", "vga", "smbios1", "rng0", "vmgenid", "onboot",
-        ]
-        .contains(&key)
+    VM_ALLOWED_KEYS.contains(&key)
         || ["numa", "ipconfig", "net", "serial"]
             .iter()
             .any(|p| indexed(p))

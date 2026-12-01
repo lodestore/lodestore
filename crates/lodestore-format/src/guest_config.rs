@@ -104,6 +104,7 @@ pub enum DropReason {
     Snippet,
     IsoMissing,
     NotInSnapshot,
+    RootOnly,
 }
 
 impl DropReason {
@@ -125,6 +126,7 @@ impl DropReason {
             DropReason::Snippet => "snippet",
             DropReason::IsoMissing => "iso_missing",
             DropReason::NotInSnapshot => "not_in_snapshot",
+            DropReason::RootOnly => "root_only",
         }
     }
 }
@@ -556,10 +558,9 @@ pub fn filter_ct(input: &FilterInput) -> Result<Filtered> {
 
     drop_section(section, rest, &mut dropped);
     if let Some(fw) = input.firewall {
-        let n = fw.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count();
         dropped.push(Dropped::new(
             "pct.fw",
-            &format!("{n} lines"),
+            &firewall_lines(fw),
             DropReason::Firewall,
         ));
     }
@@ -572,6 +573,12 @@ pub fn filter_ct(input: &FilterInput) -> Result<Filtered> {
         volumes,
         network,
     })
+}
+
+/// What a dropped firewall file is reported as.
+fn firewall_lines(fw: &[u8]) -> String {
+    let n = fw.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count();
+    format!("{n} lines")
 }
 
 /// `netN` of the target, parsed; the last of a repeated key wins.
@@ -747,8 +754,6 @@ fn filter_features(value: &str, dropped: &mut Vec<Dropped>) -> Option<String> {
 /// Keys of the main section of a VM that are printed as they are.
 pub const VM_KEEP_KEYS: &[&str] = &[
     "acpi",
-    "affinity",
-    "arch",
     "balloon",
     "bios",
     "boot",
@@ -763,8 +768,6 @@ pub const VM_KEEP_KEYS: &[&str] = &[
     "description",
     "freeze",
     "hotplug",
-    "hugepages",
-    "keephugepages",
     "kvm",
     "localtime",
     "machine",
@@ -877,6 +880,8 @@ pub enum VmStorage<'a> {
 pub struct FilterVmInput<'a> {
     /// `qemu-server.conf` of the snapshot.
     pub config: &'a [u8],
+    /// `qemu-server.fw` of the snapshot, if it holds one.
+    pub firewall: Option<&'a [u8]>,
     /// The disks of the snapshot (`/config/disks`).
     pub disks: &'a [VmDiskInfo],
     /// The VMID the restore creates or replaces.
@@ -928,16 +933,23 @@ fn valid_storage_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
+/// `pve-mac-addr`: a unicast MAC, six hex pairs separated by `:`.
 fn valid_mac(mac: &str) -> bool {
     let b = mac.as_bytes();
     b.len() == 17
         && b.chunks(3).all(|g| {
             g[..2].iter().all(u8::is_ascii_hexdigit) && g.get(2).is_none_or(|c| *c == b':')
         })
+        && u8::from_str_radix(&mac[..2], 16).is_ok_and(|first| first & 1 == 0)
 }
 
+/// A uuid in the 8-4-4-4-12 hex form.
 fn valid_uuid(uuid: &str) -> bool {
-    uuid.len() == 36 && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    let groups: Vec<&str> = uuid.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn has_space(value: &str) -> bool {
@@ -1043,7 +1055,6 @@ fn disk_keep(slot: &str, key: &str) -> bool {
 enum Prop {
     Agent,
     Cpu,
-    Startup,
     Vga,
     Smbios,
     Rng,
@@ -1073,7 +1084,6 @@ impl Prop {
                     "reported-model",
                 ],
             ),
-            Prop::Startup => (Some("order"), &["order", "up", "down"]),
             Prop::Vga => (Some("type"), &["type", "memory", "clipboard"]),
             Prop::Smbios => (
                 None,
@@ -1112,7 +1122,6 @@ fn classify_vm(key: &str) -> VmClass {
         "meta" => VmClass::Meta,
         "agent" => VmClass::Prop(Prop::Agent),
         "cpu" => VmClass::Prop(Prop::Cpu),
-        "startup" => VmClass::Prop(Prop::Startup),
         "vga" => VmClass::Prop(Prop::Vga),
         "smbios1" => VmClass::Prop(Prop::Smbios),
         "rng0" => VmClass::Prop(Prop::Rng),
@@ -1123,6 +1132,9 @@ fn classify_vm(key: &str) -> VmClass {
         "hookscript" => VmClass::Drop(DropReason::Hookscript),
         "cicustom" => VmClass::Drop(DropReason::Snippet),
         "ivshmem" | "audio0" => VmClass::Drop(DropReason::Device),
+        "affinity" | "arch" | "hugepages" | "keephugepages" | "startup" => {
+            VmClass::Drop(DropReason::RootOnly)
+        }
         _ if numbered(key, "unused") => VmClass::Silent,
         _ if numbered(key, "hostpci") => VmClass::Drop(DropReason::Hostpci),
         _ if numbered(key, "usb") => VmClass::Drop(DropReason::Usb),
@@ -1224,15 +1236,15 @@ impl VmState<'_, '_> {
             let why = format!("bridge {bridge} is not on the node: {value}");
             return self.drop(key, &why, DropReason::Network);
         }
-        // A replaced VM keeps the MACs of its own interfaces; a new one keeps
-        // those of the snapshot and Proxmox VE makes them new (`--unique`).
-        let mac = match &self.target {
-            Some(t) => t.nets.get(key).cloned().flatten().filter(|m| valid_mac(m)),
-            None => match net.mac {
-                Some(m) if valid_mac(&m) => Some(m),
-                Some(_) => return self.drop(key, value, DropReason::Network),
-                None => None,
-            },
+        // A replaced VM keeps the MACs of its own interfaces and takes that of
+        // the snapshot for one it lacks; a new one keeps those of the snapshot
+        // and Proxmox VE makes them new (`--unique`).
+        let own = self.target.as_ref().and_then(|t| t.nets.get(key).cloned());
+        let mac = match (own, net.mac) {
+            (Some(own), _) => own,
+            (None, Some(m)) if valid_mac(&m) => Some(m),
+            (None, Some(_)) => return self.drop(key, value, DropReason::Network),
+            (None, None) => None,
         };
         let mut keep = BTreeMap::new();
         for (k, v) in net.props {
@@ -1360,7 +1372,8 @@ impl VmState<'_, '_> {
         let none = format!("{key}: none,media=cdrom");
         if file == "none" {
             self.out.push(none);
-        } else if let Some(original) = cloudinit_storage(file) {
+        } else if let Some(original) = cloudinit_storage(file).filter(|_| !numbered(key, "virtio"))
+        {
             if std::mem::replace(&mut self.cloudinit_seen, true) {
                 return self.drop(key, value, DropReason::Unknown);
             }
@@ -1484,6 +1497,9 @@ pub fn filter_vm(input: &FilterVmInput) -> Result<VmFiltered> {
         ));
     }
     drop_section(section, rest, &mut st.res.dropped);
+    if let Some(fw) = input.firewall {
+        st.drop("qemu-server.fw", &firewall_lines(fw), DropReason::Firewall);
+    }
     let mut res = st.res;
     res.text = st.out.join("\n");
     res.text.push('\n');
@@ -1547,6 +1563,95 @@ pub fn needs_identity_mismatch_flag(snapshot: Option<&str>, target: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys `check_vm_modify_config_perm` of `PVE::API2::Qemu` lets a
+    /// user other than root@pam set, by group, written out by hand. `startup`
+    /// is left out: it also needs `Sys.Modify` on `/`, because it changes the
+    /// node.
+    const PVE_USER_KEYS: &[&[&str]] = &[
+        &[
+            "cores", "cpu", "cpulimit", "cpuunits", "numa", "smp", "sockets", "vcpus",
+        ],
+        &["memory", "balloon", "shares", "allow-ksm"],
+        &[
+            "acpi", "hotplug", "kvm", "machine", "scsihw", "smbios1", "tablet", "vga", "watchdog",
+            "audio0", "rng0",
+        ],
+        &[
+            "agent",
+            "autostart",
+            "bios",
+            "description",
+            "keyboard",
+            "localtime",
+            "migrate_downtime",
+            "migrate_speed",
+            "name",
+            "onboot",
+            "ostype",
+            "protection",
+            "reboot",
+            "startdate",
+            "tdf",
+            "template",
+            "tags",
+        ],
+        &["freeze"],
+        &["boot", "bootdisk", "vmstatestorage"],
+        &[
+            "cicustom",
+            "cipassword",
+            "citype",
+            "ciuser",
+            "ciupgrade",
+            "sshkeys",
+            "nameserver",
+            "searchdomain",
+        ],
+    ];
+
+    #[test]
+    fn vm_keep_keys_are_not_root_only() {
+        let user = |key: &str| PVE_USER_KEYS.iter().any(|group| group.contains(&key));
+        let printed = ["agent", "cpu", "vga", "smbios1", "rng0", "name"];
+        for key in VM_KEEP_KEYS.iter().chain(&printed) {
+            assert!(user(key), "{key} is not a key a user may set");
+            assert!(
+                !matches!(classify_vm(key), VmClass::Drop(_)),
+                "{key} is dropped"
+            );
+        }
+        for key in ["affinity", "arch", "hugepages", "keephugepages", "startup"] {
+            assert_eq!(
+                classify_vm(key),
+                VmClass::Drop(DropReason::RootOnly),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn mac_and_uuid_shapes() {
+        assert!(valid_mac("BC:24:11:00:00:01"));
+        assert!(valid_mac("02:00:00:00:00:01"));
+        for bad in [
+            "01:00:5E:00:00:01",
+            "FF:FF:FF:FF:FF:FF",
+            "BC:24:11:00:00",
+            "BC-24-11-00-00-01",
+        ] {
+            assert!(!valid_mac(bad), "{bad}");
+        }
+        assert!(valid_uuid("0a1b2c3d-0000-4000-8000-000000000001"));
+        for bad in [
+            "0a1b2c3d00004000800000000000000001--",
+            "------------------------------------",
+            "0a1b2c3d-0000-4000-8000-00000000000-1",
+            "0a1b2c3d-0000-4000-8000-00000000000g",
+        ] {
+            assert!(!valid_uuid(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn sizes_parse_and_print_like_pve() {
