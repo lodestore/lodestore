@@ -2,18 +2,22 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use lodestore_format::crypto::{BlobId, Key32};
-use lodestore_format::image::load_image;
+use lodestore_format::image::{ChunkRef, IMAGE_CHUNK_SIZE, load_image};
 use lodestore_format::index::parse_hex32;
 use lodestore_format::pack::pack_object_key;
 use lodestore_format::pb;
 use lodestore_format::reader::Reader;
+use lodestore_format::restore_table::{chunk_count, chunk_len};
 use lodestore_format::selection::Selection;
 use lodestore_format::store::{BlobError, BlobStore, Store};
 use lodestore_format::tree::{PlanStep, SelectionWalk};
+use lodestore_format::vm;
 use lodestore_proto::agent::v1::plan_item::Kind;
+use lodestore_proto::agent::v1::restore_image_plan_batch::Body;
 use lodestore_proto::agent::v1::{
-    ChunkLoc, PackAccess, PackBytes, PlanChunks, PlanEnter, PlanEntry, PlanItem, PlanLeave,
-    ReadPackRangeRequest, RefreshPackAccessRequest, RefreshPackAccessResponse, RestorePlanBatch,
+    ChunkLoc, ImageChunkRun, ImagePlanHead, PackAccess, PackBytes, PlanChunks, PlanEnter,
+    PlanEntry, PlanItem, PlanLeave, ReadPackRangeRequest, RefreshPackAccessRequest,
+    RefreshPackAccessResponse, RestoreImagePlanBatch, RestoreImagePlanRequest, RestorePlanBatch,
     RestoreTotals,
 };
 use prost::Message;
@@ -368,7 +372,16 @@ pub async fn restore_plan(
         Some((name, slot)) => tokio::spawn(planner.run_image(snapshot_id, name, slot)),
         None => tokio::spawn(planner.run(snapshot_id, selection)),
     };
-    let job_id = job_id.to_string();
+    supervise(tx, job_id.to_string(), task);
+    Ok(ReceiverStream::new(rx))
+}
+
+/// Sends the error a planner task ends with, or its panic, down the stream.
+fn supervise<T: Send + 'static>(
+    tx: mpsc::Sender<Result<T, Status>>,
+    job_id: String,
+    task: tokio::task::JoinHandle<Result<(), Status>>,
+) {
     tokio::spawn(async move {
         let status = match task.await {
             Ok(Ok(())) => return,
@@ -380,6 +393,190 @@ pub async fn restore_plan(
         };
         let _ = tx.send(Err(status)).await;
     });
+}
+
+struct ImagePlan {
+    reader: Reader<Store>,
+    tx: mpsc::Sender<Result<RestoreImagePlanBatch, Status>>,
+    registry: Registry,
+    job_id: String,
+    snapshot_id: BlobId,
+    request: RestoreImagePlanRequest,
+}
+
+impl ImagePlan {
+    async fn send(&self, body: Body, last: bool) -> Result<(), Status> {
+        let batch = RestoreImagePlanBatch {
+            body: Some(body),
+            last,
+        };
+        self.tx
+            .send(Ok(batch))
+            .await
+            .map_err(|_| Status::cancelled("the plan stream was closed"))
+    }
+
+    /// The locations of `window`, the chunks `first`, `first + 1`, ... of a disk of `size` bytes.
+    async fn locate(
+        &mut self,
+        first: u64,
+        size: u64,
+        window: &[ChunkRef],
+    ) -> Result<ImageChunkRun, Status> {
+        let ids = window
+            .iter()
+            .filter_map(|chunk| match chunk {
+                ChunkRef::Data(id) => Some(id.to_vec()),
+                ChunkRef::Zero => None,
+            })
+            .collect();
+        let probe = pb::Node {
+            content: ids,
+            ..Default::default()
+        };
+        let locations = self
+            .reader
+            .chunk_locations(&probe)
+            .await
+            .map_err(read_error)?;
+        let mut found = locations.iter();
+        let mut locs = Vec::with_capacity(window.len());
+        for (index, chunk) in (first..).zip(window) {
+            let ChunkRef::Data(id) = chunk else {
+                let ulen = chunk_len(size, index)
+                    .ok_or_else(|| internal("a chunk lies past the end of the disk"))?;
+                locs.push(ChunkLoc {
+                    ulen,
+                    ..Default::default()
+                });
+                continue;
+            };
+            let location = found
+                .next()
+                .ok_or_else(|| internal("a chunk has no location"))?;
+            let key = self
+                .reader
+                .pack_key(&location.pack_id)
+                .await
+                .map_err(read_error)?;
+            let pack = self
+                .registry
+                .issue_image_pack(&self.job_id, location.pack_id, key)
+                .ok_or_else(|| Status::resource_exhausted("too many packs in one restore"))?;
+            locs.push(ChunkLoc {
+                pack,
+                offset: location.offset,
+                enc_len: location.enc_len,
+                ulen: location.ulen,
+                id: id.to_vec(),
+            });
+        }
+        Ok(ImageChunkRun { first, locs })
+    }
+
+    async fn run(mut self, _slot: PlanSlot) -> Result<(), Status> {
+        // the layout of a 16 TiB disk holds hundreds of MB until the stream ends
+        let _permit = IMAGE_ENQUEUE.acquire().await.map_err(internal)?;
+        if self.tx.is_closed() {
+            return Err(Status::cancelled("the plan stream was closed"));
+        }
+        let disk = self.request.disk.clone();
+        let listed = self
+            .reader
+            .list_dir(&self.snapshot_id, b"/disks")
+            .await
+            .map_err(read_error)?;
+        let present = listed
+            .iter()
+            .any(|n| n.r#type == pb::NodeType::Dir as i32 && n.name == disk.as_bytes());
+        if !present {
+            return Err(Status::failed_precondition(format!(
+                "the snapshot has no disk {disk}"
+            )));
+        }
+        let image = vm::load_vm_disk(&mut self.reader, &self.snapshot_id, &disk)
+            .await
+            .map_err(read_error)?;
+        let layout = &image.layout;
+        let size = layout.size;
+        let chunks = chunk_count(size);
+        let first = self.request.first_chunk;
+        if first > chunks {
+            return Err(Status::invalid_argument("first_chunk is past the disk"));
+        }
+        let end = match self.request.max_chunks {
+            0 => chunks,
+            window => chunks.min(first.saturating_add(window)),
+        };
+        let head = ImagePlanHead {
+            disk,
+            size,
+            chunks,
+            first_chunk: first,
+        };
+        self.send(Body::Head(head), first >= end).await?;
+        let per_segment = layout.segment_size.div_ceil(IMAGE_CHUNK_SIZE);
+        let mut next = first;
+        while next < end {
+            let segment = next
+                .checked_div(per_segment)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| internal("the layout has no segment size"))?;
+            let table = layout.segment_chunks(segment).map_err(read_error)?;
+            let base = segment as u64 * per_segment;
+            let stop = usize::try_from(end - base).map_or(table.len(), |n| n.min(table.len()));
+            let mut at = usize::try_from(next - base).unwrap_or(usize::MAX);
+            if at >= stop {
+                return Err(Status::data_loss("the snapshot data is damaged or missing"));
+            }
+            while at < stop {
+                let to = (at + MAX_CHUNKS_PER_ITEM).min(stop);
+                let run = self.locate(base + at as u64, size, &table[at..to]).await?;
+                at = to;
+                next = base + at as u64;
+                self.send(Body::Run(run), next >= end).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The plan of one disk of the VM snapshot a guest restore job restores, as runs of chunk locations.
+pub async fn restore_image_plan(
+    state: &AppState,
+    agent_id: &str,
+    request: RestoreImagePlanRequest,
+) -> Result<ReceiverStream<Result<RestoreImagePlanBatch, Status>>, Status> {
+    let record = authorize(state, agent_id, &request.job_id).await?;
+    if record.guest.is_none() {
+        return Err(Status::permission_denied(
+            "this job does not restore a guest",
+        ));
+    }
+    if !vm::valid_disk_name(&request.disk) {
+        return Err(Status::invalid_argument("the disk name is not valid"));
+    }
+    let slot = state
+        .registry
+        .claim_plan(&request.job_id)
+        .ok_or_else(|| Status::aborted("a plan of this job is still running; try again"))?;
+    let snapshot_id =
+        parse_hex32(&record.snapshot_id).ok_or_else(|| internal("the stored snapshot id"))?;
+    let source = catalog::open_repository(state, &record.source_repository_id)
+        .await
+        .map_err(internal_or_unavailable)?;
+    let reader = Reader::open(source.store, source.keys, &source.config).map_err(read_error)?;
+    let (tx, rx) = mpsc::channel(STREAM_DEPTH);
+    let job_id = request.job_id.clone();
+    let plan = ImagePlan {
+        reader,
+        tx: tx.clone(),
+        registry: state.registry.clone(),
+        job_id: job_id.clone(),
+        snapshot_id,
+        request,
+    };
+    supervise(tx, job_id, tokio::spawn(plan.run(slot)));
     Ok(ReceiverStream::new(rx))
 }
 
