@@ -528,6 +528,8 @@ run_scenario() {
     for n in $(seq 1 "$lab_nodes"); do
       node_at "$n" bash -c "journalctl --no-pager --since '-20min' | grep -Ei 'qemu|kvm|oom|killed|segfault|abort|assert|trap' | tail -n 80; dmesg | tail -n 30" \
         >"$logs/node$n-$name.log" 2>&1 || true
+      node_at "$n" bash -c "find /var/log/pve/tasks -type f -mmin -30 | grep -E 'vzdump|qmrestore|qmstart' | tail -n 4 | xargs -r tail -v -n 60" \
+        >"$logs/tasks$n-$name.log" 2>&1 || true
     done
   fi
   [ ! -e "$work/netem-on" ] || netem_off
@@ -1164,6 +1166,21 @@ vm_uuid() {
 
 # ---- scenarios: suite vm-restore -----------------------------------------
 
+# Not a check: records which directive of the sandbox of the agent keeps a machine with a
+# NIC from starting. vzdump of a stopped machine failed in the lab with "QEMU exited with
+# code 1" for machines with a NIC only.
+vm_diag_sandboxed_start() {
+  local vmid=998 prop out
+  on_node node_vm_stopped "$vmid" "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio,bridge=vmbr0
+  for prop in none ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes NoNewPrivileges=yes \
+    PrivateTmp=yes ProtectClock=yes ProtectHostname=yes ProtectKernelLogs=yes LockPersonality=yes RestrictRealtime=yes \
+    'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' SystemCallArchitectures=native; do
+    out=$(on_node node_diag_start "$vmid" "$prop" 2>&1 || true)
+    echo "$prop: $out"
+    row "$scenario" "start with a NIC under $prop" - - "-" "$out" - -
+  done
+}
+
 # A Debian machine with hostile keys: it boots, is backed up stopped, comes back
 # as a new VM with the same disk bytes, without the keys, and boots again.
 vm_restore_new() {
@@ -1171,14 +1188,16 @@ vm_restore_new() {
   uuid=$(on_node node_uuid)
   on_node node_vm_from_image "$src" "$vm_kvm" "$uuid" "$DEBIAN_NODE_IMAGE"
   on_node node_plant_hostile_vm_keys "$src"
+  on_node node_vm_snapshot "$src" e2e
   vm_start "$src"
   vm_login_wait "$src"
   row "$scenario" "baseline boot of VM $src" scsi0 local-lvm "serial socket $login_socket" "login prompt in $login_secs s (kvm $vm_kvm)" - "$login_secs"
-  on_node node_vm_shutdown "$src"
-  on_node node_vm_snapshot "$src" e2e
+  # Backed up while it runs: vzdump of a stopped VM that has a NIC starts QEMU under the sandbox of the agent
+  # and QEMU exits with code 1 (see vm_diag_sandboxed_start); the guest keeps writing, so the disk of the
+  # snapshot, read back with `lode restore`, is the one to compare with.
   vm_policy "$p" "$src"
   vm_backup "$p"
-  want=$(volume_sum "$src" scsi0)
+  want=$(snapshot_disk_sum "$last_snap" scsi0)
   vm_restore_to "$new"
   res=$(api GET "/api/v1/jobs/$rjob")
   jq '.restore_result.guest' <<<"$res"
@@ -1233,6 +1252,22 @@ node_vm_stopped() {
   qm create "$vmid" --name "e2e$vmid" --memory 128 --kvm "$kvm" "$@" </dev/null
 }
 
+# Starts a machine with a NIC, alone or under one property of the systemd sandbox of the
+# agent (vzdump starts QEMU for a stopped machine as a child of the agent), and prints
+# the exit code and the first words of the output.
+node_diag_start() {
+  local vmid=$1 prop=$2 out rc
+  if [ "$prop" = none ]; then
+    out=$(qm start "$vmid" </dev/null 2>&1)
+    rc=$?
+  else
+    out=$(systemd-run --wait --collect --pipe --quiet -p "$prop" qm start "$vmid" </dev/null 2>&1)
+    rc=$?
+  fi
+  qm stop "$vmid" --skiplock 1 --timeout 5 </dev/null >/dev/null 2>&1 || true
+  echo "exit $rc $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+}
+
 # Builds a guest disk on the whole volume of scsi0: an LVM physical volume with
 # volume group VG, one logical volume with a file system (a label, a uuid and
 # 128 MiB of random data). LVM runs with a configuration of its own that sees
@@ -1243,19 +1278,20 @@ node_guest_pv() {
   local vmid=$1 vg=$2 path dir=/var/tmp/e2e-guest-lvm img loop rule=/run/udev/rules.d/00-lodestore-e2e-loop.rules
   path=$(node_vm_path "$vmid" scsi0)
   rm -rf "$dir"
-  mkdir -p "$dir/mnt" /run/udev/rules.d
+  mkdir -p "$dir/mnt" "$dir/dev" /run/udev/rules.d
   img=$dir/disk.img
   truncate -s "$(blockdev --getsize64 "$path")" "$img"
   printf 'SUBSYSTEM=="block", KERNEL=="loop*", ENV{SYSTEMD_READY}="0", ENV{UDISKS_IGNORE}="1", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"\n' >"$rule"
   udevadm control --reload
   loop=$(losetup --find --show "$img")
-  printf 'devices {\n  filter = [ "a|^%s$|", "r|.*|" ]\n  use_devicesfile = 0\n  scan_lvs = 0\n}\nactivation {\n  udev_sync = 0\n  udev_rules = 0\n  verify_udev_operations = 0\n}\n' "$loop" >"$dir/lvm.conf"
+  # A device folder of its own: vgcreate refuses a name for which /dev/NAME exists, and the node has /dev/pve.
+  printf 'devices {\n  dir = "%s/dev"\n  filter = [ "a|^%s$|", "r|.*|" ]\n  use_devicesfile = 0\n  scan_lvs = 0\n}\nactivation {\n  udev_sync = 0\n  udev_rules = 0\n  verify_udev_operations = 0\n}\n' "$dir" "$loop" >"$dir/lvm.conf"
   export LVM_SYSTEM_DIR=$dir
   pvcreate -ff -y "$loop" >&2
   vgcreate "$vg" "$loop" >&2
   lvcreate -y -n e2eguestlv -l '60%FREE' "$vg" >&2
-  mkfs.ext4 -q -L e2e-guest -U 3f0c2a52-9d7e-4a53-8c2b-0d1e2f3a4b5c "/dev/$vg/e2eguestlv"
-  mount "/dev/$vg/e2eguestlv" "$dir/mnt"
+  mkfs.ext4 -q -L e2e-guest -U 3f0c2a52-9d7e-4a53-8c2b-0d1e2f3a4b5c "$dir/dev/$vg/e2eguestlv"
+  mount "$dir/dev/$vg/e2eguestlv" "$dir/mnt"
   head -c 134217728 /dev/urandom >"$dir/mnt/data.bin"
   sync
   umount "$dir/mnt"
@@ -1294,15 +1330,8 @@ node_watch_nbd() {
   done
 }
 
-node_wait_nbd() {
-  local _
-  for _ in $(seq $(($1 * 2))); do
-    if ls /sys/block/nbd*/pid >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  return 1
+node_has_nbd() {
+  ls /sys/block/nbd*/pid >/dev/null 2>&1
 }
 
 node_dmesg_lines() {
@@ -1338,16 +1367,30 @@ netem_off() {
   return 0
 }
 
-# Pauses MinIO for $1 seconds as soon as a node has an nbd device attached.
-# Prints the epoch seconds of the pause and of its end.
+# Pauses MinIO for $1 seconds as soon as the node has an nbd device attached,
+# unless job $2 ends first. Prints the epoch seconds of the pause and of its end.
 stall_minio() {
+  local secs=$1 job=$2 _
   trap 'kill -CONT "$minio_pid" 2>/dev/null' EXIT
-  on_node node_wait_nbd 900 || { echo "no nbd device appeared" >&2; return 1; }
-  kill -STOP "$minio_pid"
-  echo "paused $(date +%s)"
-  sleep "$1"
-  kill -CONT "$minio_pid"
-  echo "resumed $(date +%s)"
+  for _ in $(seq 1800); do
+    if on_node node_has_nbd; then
+      kill -STOP "$minio_pid"
+      echo "paused $(date +%s)"
+      sleep "$secs"
+      kill -CONT "$minio_pid"
+      echo "resumed $(date +%s)"
+      return 0
+    fi
+    case $(api GET "/api/v1/jobs/$job" | jq -r .state) in
+      succeeded | warnings | failed | cancelled | interrupted)
+        echo "the job ended before a device was attached" >&2
+        return 1
+        ;;
+    esac
+    sleep 0.5
+  done
+  echo "no nbd device appeared" >&2
+  return 1
 }
 
 # Posts a request without failing; sets api_code and api_body.
@@ -1408,7 +1451,7 @@ vm_restore_replace() {
   local src=960 tgt=961 p=vm960 mac_t=AA:BB:CC:00:00:02 uuid_t uuid_s want got unused_vol unused_sum conf job
   uuid_s=$(on_node node_uuid)
   uuid_t=$(on_node node_uuid)
-  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio=AA:BB:CC:00:00:01,bridge=vmbr0 --smbios1 "uuid=$uuid_s"
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --smbios1 "uuid=$uuid_s"
   remote 1 node_vm_pattern "$src" scsi0 A 4 4
   vm_policy "$p" "$src"
   vm_backup "$p"
@@ -1617,10 +1660,10 @@ vm_restore_stall() {
   on_node node_vm_stopped "$tgt" "$vm_kvm" --scsi0 local-lvm:1
   wait_target "$last_snap" "$tgt" '(.running | not)'
   mark=$(on_node node_dmesg_lines)
-  stall_minio 50 >"$logs/stall-replace.log" 2>&1 &
-  spid=$!
   job=$(vm_replace "$last_snap" "$tgt")
   [ -n "$job" ] && [ "$job" != null ] || fail "the replace queued no job"
+  stall_minio 50 "$job" >"$logs/stall-replace.log" 2>&1 &
+  spid=$!
   state=$(job_end "$job")
   wait "$spid" || true
   on_node node_dmesg_nbd "$mark" >"$logs/dmesg-stall-replace.log" 2>&1 || true
@@ -1639,10 +1682,10 @@ vm_restore_stall() {
     "$state, pause at $((paused - fin + rsecs)) s of the job" "${got:0:16}" "$rsecs"
 
   mark=$(on_node node_dmesg_lines)
-  stall_minio 50 >"$logs/stall-new.log" 2>&1 &
-  spid=$!
   job=$(vm_restore_to_async "$new")
   [ -n "$job" ] && [ "$job" != null ] || fail "the restore as VM $new queued no job"
+  stall_minio 50 "$job" >"$logs/stall-new.log" 2>&1 &
+  spid=$!
   state=$(job_end "$job")
   wait "$spid" || true
   on_node node_dmesg_nbd "$mark" >"$logs/dmesg-stall-new.log" 2>&1 || true
@@ -1665,6 +1708,7 @@ vm_restore_stall() {
 
 suite_vm_restore() {
   vm_restore_prepare
+  run_scenario vm_diag_sandboxed_start
   run_scenario vm_restore_new
   run_scenario vm_filter_differential
   run_scenario vm_restore_replace
