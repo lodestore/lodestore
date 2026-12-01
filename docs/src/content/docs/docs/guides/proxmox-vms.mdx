@@ -30,6 +30,8 @@ The command installs the plugin, reloads the Proxmox services, waits until every
 
 After an update of the agent to the version that backs up VMs, run `lodestore-agent pve install` again on every node: the plugin protocol changed, and the storage `lodestore-verify` is new. A job fails with `protocol_mismatch` when the plugin on the node is older than the agent, and the server raises **Proxmox plugin missing** (`pve_plugin_missing`) for such a node.
 
+An agent updated from **Hosts** keeps the systemd unit it was installed with. Run `install.sh` once on each node whose agent was installed before this version: the old unit sets `ProtectKernelTunables=yes`, and vzdump of a stopped VM with a network card fails under it, because QEMU starts as a child of the agent and `pve-bridge` writes to `/proc/sys`.
+
 `--fleecing-storage STORAGE` names the storage for [fleecing](#fleecing) on this node. All flags are in the [command reference](/docs/reference/cli/#proxmox-ve-node).
 
 Only Lodestore starts backups to the `lodestore` and `lodestore-verify` storages. A backup started from the Proxmox VE web interface or by hand fails with a message that says to start it from Lodestore.

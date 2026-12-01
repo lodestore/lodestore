@@ -57,6 +57,7 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 
 ### Changed
 
+- The systemd unit of the agent no longer sets `ProtectKernelTunables=yes`, so hooks and the processes the agent starts can write to `/proc/sys`. vzdump of a stopped VM with a network card starts QEMU as a child of the agent, and `pve-bridge` writes there; with the directive the backup failed. `install.sh` writes the new unit; an agent updated from **Hosts** keeps its old unit until `install.sh` runs on the host.
 - The `lodestore_backup_*` series have a `source` label: one series per guest or database for a policy of those sources. The label is not set for files, whose series are unchanged. The last snapshot of a host in the fleet table is the newest snapshot of its files, and a host without files shows its newest snapshot of any source.
 - A run of a policy of guests is coalesced per instance: a container that already has a job of the policy queued or running is not queued again, and a run whose every container is already in progress is `cancelled` with `coalesced`. A policy of files is coalesced per host as before.
 - The agent's local socket waits 5 seconds (it was 10) for the first line of a connection, so a connection that stays silent frees its slot sooner. It also serves the `pve_*` operations of the Proxmox VE backup provider, to root only and with a job token; see [Agent local socket](https://lodestore.dev/docs/reference/local-socket/#proxmox-provider-operations).
