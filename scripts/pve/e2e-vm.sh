@@ -1379,9 +1379,11 @@ step_up() {
   api POST /api/v1/auth/step-up "$(jq -n --arg p "$admin_password" '{password: $p}')" >/dev/null
 }
 
+# replace_body SNAPSHOT VMID [STORAGE]
 replace_body() {
-  jq -n --arg s "$1" --arg h "$host1_id" --argjson v "$2" \
-    '{snapshot_id: $s, target_host_id: $h, replace_vmid: $v, confirm_other_guest: true}'
+  jq -n --arg s "$1" --arg h "$host1_id" --argjson v "$2" --arg st "${3:-}" \
+    '{snapshot_id: $s, target_host_id: $h, replace_vmid: $v, confirm_other_guest: true}
+      + (if $st == "" then {} else {storage: $st} end)'
 }
 
 # Queues a replace of VM $2 with snapshot $1 and prints the job id.
@@ -1392,12 +1394,12 @@ vm_replace() {
   jq -r .job_id <<<"$api_body"
 }
 
-# A replace the server or the agent must refuse with CODE: expect_refusal CODE SNAPSHOT VMID.
+# A replace the server or the agent must refuse with CODE: expect_refusal CODE SNAPSHOT VMID [STORAGE].
 expect_refusal() {
   local code=$1 snap=$2 vmid=$3 job state ec
   refused_job=
   step_up
-  api_try POST /api/v1/restores/guest "$(replace_body "$snap" "$vmid")"
+  api_try POST /api/v1/restores/guest "$(replace_body "$snap" "$vmid" "${4:-}")"
   if [ "${api_code:0:1}" = 2 ]; then
     job=$(jq -r .job_id <<<"$api_body")
     state=$(job_end "$job")
@@ -1839,7 +1841,7 @@ vm_restore_replace_probe() {
   row "$scenario" "replace, /dev/nbd0 held by qemu-nbd" "scsi0 scsi1" local-lvm "$probes" "$state, scsi1 sha256 ${w1:0:16} equal" "${w0:0:16}" "$rsecs"
 }
 
-# A thin pool of its own, 192 MiB, in a volume group on a loop device.
+# A thin pool of its own, 128 MiB, in a volume group on a loop device.
 node_thin_pool() {
   set -euo pipefail
   local loop
@@ -1847,7 +1849,7 @@ node_thin_pool() {
   loop=$(losetup --find --show /var/tmp/e2e-thin.img)
   pvcreate -y "$loop" >&2
   vgcreate e2ethin "$loop" >&2
-  lvcreate -y -L 192M -T e2ethin/pool >&2
+  lvcreate -y -L 128M -T e2ethin/pool >&2
   pvesm add lvmthin e2ethin --vgname e2ethin --thinpool pool --content images >&2
   pvesm status --storage e2ethin
 }
@@ -1864,13 +1866,15 @@ node_thin_pool_remove() {
 }
 
 # On lvmthin a replace needs room for the data of the snapshot whatever the
-# replaced disks hold: 128 MiB of data against the ~40 MiB left in the pool is
-# refused before qm, and the target keeps its disk.
+# replaced disks hold: 128 MiB of data against the ~110 MiB left in the pool is
+# refused before qm, and the target keeps its disk. The source stays on
+# local-lvm (vzdump fleeces a stopped machine on the storage of its disk, and
+# the pool has no room for that); the replace names the pool as its storage.
 vm_restore_replace_thin() {
   local src=998 tgt=999 p=vm998 s0 conf status msg
   status=$(on_node node_thin_pool) || { on_node node_thin_pool_remove; fail "cannot build the thin pool e2ethin"; }
   echo "$status"
-  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 e2ethin:1
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1
   remote 1 node_vm_pattern "$src" scsi0 random 0 128
   vm_policy "$p" "$src"
   vm_backup "$p"
@@ -1881,7 +1885,7 @@ vm_restore_replace_thin() {
   status=$(node pvesm status --storage e2ethin | tail -n 1)
   echo "$status"
   wait_target "$last_snap" "$tgt" '(.running | not)'
-  expect_refusal restore_storage_invalid "$last_snap" "$tgt"
+  expect_refusal restore_storage_invalid "$last_snap" "$tgt" e2ethin
   no_qm "$refused_job"
   msg=$(api GET "/api/v1/jobs/$refused_job" | jq -r .error_message)
   echo "$msg"
@@ -1893,10 +1897,10 @@ vm_restore_replace_thin() {
   on_node node_thin_pool_remove
 }
 
-# The nbd module loaded with max_part=8: the replace is refused before qm and
+# The nbd module loaded with max_part=8 (the kernel rounds it up to 15): the replace is refused before qm and
 # the target keeps its disk; then the module is loaded with max_part=0 again.
 vm_restore_nbd_max_part() {
-  local src=996 tgt=997 p=vm996 s0 mp msg status=ok
+  local src=996 tgt=997 p=vm996 s0 mp bad msg status=ok
   on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1
   remote 1 node_vm_pattern "$src" scsi0 A 4 4
   vm_policy "$p" "$src"
@@ -1905,7 +1909,8 @@ vm_restore_nbd_max_part() {
   remote 1 node_vm_pattern "$tgt" scsi0 D 0 4
   s0=$(volume_sum "$tgt" scsi0)
   mp=$(on_node node_nbd_max_part 8) || fail "cannot load nbd with max_part=8"
-  [ "$mp" = 8 ] || { on_node node_nbd_max_part 0 || true; fail "nbd has max_part=$mp, expected 8"; }
+  bad=$mp
+  [ "$bad" -gt 0 ] || { on_node node_nbd_max_part 0 || true; fail "nbd has max_part=$bad after modprobe nbd max_part=8"; }
   wait_target "$last_snap" "$tgt" '(.running | not)'
   (
     expect_refusal restore_nbd_unavailable "$last_snap" "$tgt"
@@ -1917,9 +1922,9 @@ vm_restore_nbd_max_part() {
   [ "$status" = ok ] || fail "$status"
   msg=$(cat "$work/max-part-msg")
   echo "$msg"
-  grep -q 'max_part=8' <<<"$msg" || fail "the refusal does not name max_part=8: $msg"
+  grep -q "max_part=$bad" <<<"$msg" || fail "the refusal does not name max_part=$bad: $msg"
   [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal restore_nbd_unavailable"
-  row "$scenario" "nbd loaded with max_part=8" scsi0 local-lvm "agent, no qm; module loaded again with max_part=0" restore_nbd_unavailable "${s0:0:16}" -
+  row "$scenario" "nbd loaded with max_part=8 (kernel: $bad)" scsi0 local-lvm "agent, no qm; module loaded again with max_part=0" restore_nbd_unavailable "${s0:0:16}" -
 }
 
 suite_vm_restore() {
