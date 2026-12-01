@@ -104,6 +104,7 @@ node_vm_sum() {
   [ -n "$volid" ] || { echo "VM $vmid has no disk $dev" >&2; exit 1; }
   case $volid in
     local-lvm:*) lvchange -ay -K "pve/${volid#*:}" >/dev/null 2>&1 || true ;;
+    e2ethin:*) lvchange -ay -K "e2ethin/${volid#*:}" >/dev/null 2>&1 || true ;;
   esac
   path=$(pvesm path "$volid")
   case $path in
@@ -957,6 +958,7 @@ node_vm_path() {
   [ -n "$volid" ] || { echo "VM $1 has no disk $2" >&2; return 1; }
   case $volid in
     local-lvm:*) lvchange -ay -K "pve/${volid#*:}" >/dev/null 2>&1 || true ;;
+    e2ethin:*) lvchange -ay -K "e2ethin/${volid#*:}" >/dev/null 2>&1 || true ;;
   esac
   pvesm path "$volid"
 }
@@ -1393,6 +1395,7 @@ vm_replace() {
 # A replace the server or the agent must refuse with CODE: expect_refusal CODE SNAPSHOT VMID.
 expect_refusal() {
   local code=$1 snap=$2 vmid=$3 job state ec
+  refused_job=
   step_up
   api_try POST /api/v1/restores/guest "$(replace_body "$snap" "$vmid")"
   if [ "${api_code:0:1}" = 2 ]; then
@@ -1401,6 +1404,7 @@ expect_refusal() {
     ec=$(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""')
     [ "$state" = failed ] && [ "$ec" = "$code" ] ||
       fail "the replace of VM $vmid was queued and ended $state ($ec), expected a refusal $code"
+    refused_job=$job
     echo "refused by the agent: $code"
   else
     grep -q "$code" <<<"$api_body" || fail "the replace of VM $vmid answered HTTP $api_code $api_body, expected $code"
@@ -1482,6 +1486,68 @@ vm_restore_refusals() {
   node qm delsnapshot "$tgt" s1
   [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal guest_target_has_snapshots"
   row "$scenario" "target with a snapshot" scsi0 - - guest_target_has_snapshots "${s0:0:16}" -
+
+  node qm set "$tgt" --lock backup
+  wait_target "$snap" "$tgt" '(.running | not)'
+  expect_refusal guest_target_locked "$snap" "$tgt"
+  no_qm "$refused_job"
+  node qm unlock "$tgt"
+  [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal guest_target_locked"
+  row "$scenario" "target with lock: backup" scsi0 - "${refused_job:+agent, }no qm" guest_target_locked "${s0:0:16}" -
+}
+
+# Fails when job $1 (empty: refused by the server) ran qm.
+no_qm() {
+  [ -n "$1" ] || return 0
+  api GET "/api/v1/jobs/$1/events" | jq -e '[.events[] | select(.kind == "qm_output")] | length == 0' >/dev/null ||
+    fail "job $1 ran qm before it refused"
+}
+
+# The unit of the agent on the node: the drop-in of `pve install`, what systemd
+# applies, and the mount of /proc/sys in the agent's namespace; then the same
+# with the drop-in moved away (the unit of install.sh alone), and back.
+node_agent_sandbox() {
+  set -uo pipefail
+  local f=/etc/systemd/system/lodestore-agent.service.d/pve.conf off=/root/e2e-pve.conf.off
+  sandbox_state() {
+    local pid
+    pid=$(systemctl show -p MainPID --value lodestore-agent)
+    printf '%s %s proc_sys=%s\n' "$1" "$(systemctl show -p ProtectKernelTunables lodestore-agent)" \
+      "$(awk '$5 == "/proc/sys" {split($6, o, ","); print o[1]}' "/proc/$pid/mountinfo" | head -n 1)"
+  }
+  echo "dropin=$(tr '\n' ' ' <"$f")"
+  sandbox_state with
+  mv "$f" "$off"
+  systemctl daemon-reload
+  systemctl restart lodestore-agent
+  sleep 2
+  sandbox_state without
+  mv "$off" "$f"
+  systemctl daemon-reload
+  systemctl restart lodestore-agent
+  sleep 2
+  sandbox_state restored
+}
+
+# `pve install` lifts ProtectKernelTunables for the agent on this node only,
+# through a drop-in; without it the unit of install.sh keeps /proc/sys
+# read-only. A stopped machine with a network card then backs up.
+vm_restore_sandbox() {
+  local out p=vm955
+  out=$(on_node node_agent_sandbox)
+  printf '%s\n' "$out"
+  grep -qx 'dropin=\[Service\] ProtectKernelTunables=no ' <<<"$out" || fail "the drop-in of pve install is missing or differs"
+  grep -Eqx 'with ProtectKernelTunables=no proc_sys=(rw)?' <<<"$out" ||
+    fail "the agent does not run with ProtectKernelTunables=no and a writable /proc/sys"
+  grep -qx 'without ProtectKernelTunables=yes proc_sys=ro' <<<"$out" || fail "without the drop-in the agent does not keep /proc/sys read-only"
+  grep -Eqx 'restored ProtectKernelTunables=no proc_sys=(rw)?' <<<"$out" || fail "the agent did not get the drop-in back"
+  wait_for "pve1 to be online" host_named_online pve1
+  row "$scenario" "agent unit" - - "drop-in pve.conf: ProtectKernelTunables=no, /proc/sys writable" "without it: ProtectKernelTunables=yes, /proc/sys ro" - -
+  on_node node_vm_stopped 955 "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio,bridge=vmbr0
+  remote 1 node_vm_pattern 955 scsi0 A 4 4
+  vm_policy "$p" 955
+  vm_backup "$p"
+  check_snapshot "stopped VM with net0" 955 scsi0 '*'
 }
 
 # ---- scenarios: suite vm-restore-disks ------------------------------------
@@ -1700,8 +1766,165 @@ vm_restore_stall() {
   [ -z "$left" ] || fail "the failed restore left behind: $left"
 }
 
+# ---- scenarios: suite vm-restore-disks, the checks before a replace -------
+
+# Holds /dev/nbd0 with a qemu-nbd of a scratch image and prints its pid.
+node_hold_nbd0() {
+  set -euo pipefail
+  local _
+  rm -f /var/tmp/e2e-hold.img
+  truncate -s 16M /var/tmp/e2e-hold.img
+  qemu-nbd -c /dev/nbd0 -f raw /var/tmp/e2e-hold.img
+  for _ in $(seq 20); do
+    [ -e /sys/block/nbd0/pid ] && break
+    sleep 0.5
+  done
+  cat /sys/block/nbd0/pid
+}
+
+node_release_nbd0() {
+  qemu-nbd -d /dev/nbd0 >/dev/null 2>&1 || true
+  rm -f /var/tmp/e2e-hold.img
+}
+
+# Loads the nbd module again with max_part=N and prints what it has now.
+node_nbd_max_part() {
+  set -euo pipefail
+  local _
+  for _ in $(seq 20); do
+    rmmod nbd 2>/dev/null && break
+    [ -e /sys/module/nbd ] || break
+    sleep 1
+  done
+  [ ! -e /sys/module/nbd ] || { echo "nbd cannot be unloaded: $(lsmod | grep '^nbd')" >&2; exit 1; }
+  modprobe nbd "max_part=$1"
+  cat /sys/module/nbd/parameters/max_part
+}
+
+# A replace attaches each of its disks once before qm, and passes over a
+# busy device: /dev/nbd0 is held by a qemu-nbd of the test.
+vm_restore_replace_probe() {
+  local src=994 tgt=995 p=vm994 w0 w1 job ev probes before hold state
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --scsi1 local-lvm:1
+  remote 1 node_vm_pattern "$src" scsi0 A 4 4
+  remote 1 node_vm_pattern "$src" scsi1 B 8 4
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  w0=$(volume_sum "$src" scsi0)
+  w1=$(volume_sum "$src" scsi1)
+  on_node node_vm_stopped "$tgt" "$vm_kvm" --scsi0 local-lvm:1 --scsi1 local-lvm:1
+  remote 1 node_vm_pattern "$tgt" scsi0 C 0 4
+  wait_target "$last_snap" "$tgt" '(.running | not)'
+  hold=$(on_node node_hold_nbd0) || fail "cannot hold /dev/nbd0 with qemu-nbd"
+  job=$(vm_replace "$last_snap" "$tgt") || { on_node node_release_nbd0; fail "the replace of VM $tgt was refused"; }
+  state=$(job_end "$job")
+  rsecs=$(job_secs "$job")
+  [ "$(node cat /sys/block/nbd0/pid)" = "$hold" ] || { on_node node_release_nbd0; fail "/dev/nbd0 is no longer held by the qemu-nbd of the test ($hold)"; }
+  on_node node_release_nbd0
+  [ "$state" = succeeded ] || [ "$state" = warnings ] || job_done "$job"
+  ev=$(api GET "/api/v1/jobs/$job/events")
+  jq -c '.events[] | select(.kind != "qm_output") | {seq, kind, message}' <<<"$ev" >"$logs/events-replace-probe.jsonl"
+  probes=$(jq -r '[.events[] | select(.kind == "restore_nbd_probe") | .message] | sort | join("; ")' <<<"$ev")
+  echo "probes: $probes"
+  [ "$(jq '[.events[] | select(.kind == "restore_nbd_probe")] | length' <<<"$ev")" = 2 ] ||
+    fail "the replace did not attach each of its two disks once before qm: $probes"
+  grep -Eq '^drive-scsi0: test attach on /dev/nbd[0-9]+ before qm; drive-scsi1: test attach on /dev/nbd[0-9]+ before qm$' <<<"$probes" ||
+    fail "the test attaches are not one for each disk: $probes"
+  ! grep -q '/dev/nbd0 ' <<<"$probes" || fail "a test attach used the busy /dev/nbd0: $probes"
+  before=$(jq '([.events[] | select(.kind == "qm_output") | .seq] | min) as $q
+    | [.events[] | select(.kind == "restore_nbd_probe" and ($q == null or .seq < $q))] | length' <<<"$ev")
+  [ "$before" = 2 ] || fail "a test attach came after the output of qm"
+  [ "$(volume_sum "$tgt" scsi0)" = "$w0" ] || fail "scsi0 of VM $tgt differs from the snapshot"
+  [ "$(volume_sum "$tgt" scsi1)" = "$w1" ] || fail "scsi1 of VM $tgt differs from the snapshot"
+  row "$scenario" "replace, /dev/nbd0 held by qemu-nbd" "scsi0 scsi1" local-lvm "$probes" "$state, scsi1 sha256 ${w1:0:16} equal" "${w0:0:16}" "$rsecs"
+}
+
+# A thin pool of its own, 192 MiB, in a volume group on a loop device.
+node_thin_pool() {
+  set -euo pipefail
+  local loop
+  truncate -s 512M /var/tmp/e2e-thin.img
+  loop=$(losetup --find --show /var/tmp/e2e-thin.img)
+  pvcreate -y "$loop" >&2
+  vgcreate e2ethin "$loop" >&2
+  lvcreate -y -L 192M -T e2ethin/pool >&2
+  pvesm add lvmthin e2ethin --vgname e2ethin --thinpool pool --content images >&2
+  pvesm status --storage e2ethin
+}
+
+node_thin_pool_remove() {
+  local loop
+  pvesm remove e2ethin 2>/dev/null || true
+  vgremove -fy e2ethin >/dev/null 2>&1 || true
+  for loop in $(losetup -j /var/tmp/e2e-thin.img -O NAME -n); do
+    pvremove -fy "$loop" >/dev/null 2>&1 || true
+    losetup -d "$loop"
+  done
+  rm -f /var/tmp/e2e-thin.img
+}
+
+# On lvmthin a replace needs room for the data of the snapshot whatever the
+# replaced disks hold: 128 MiB of data against the ~40 MiB left in the pool is
+# refused before qm, and the target keeps its disk.
+vm_restore_replace_thin() {
+  local src=998 tgt=999 p=vm998 s0 conf status msg
+  status=$(on_node node_thin_pool) || { on_node node_thin_pool_remove; fail "cannot build the thin pool e2ethin"; }
+  echo "$status"
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 e2ethin:1
+  remote 1 node_vm_pattern "$src" scsi0 random 0 128
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  on_node node_vm_stopped "$tgt" "$vm_kvm" --scsi0 e2ethin:1
+  remote 1 node_vm_pattern "$tgt" scsi0 E 0 16
+  s0=$(volume_sum "$tgt" scsi0)
+  conf=$(node cat "/etc/pve/qemu-server/$tgt.conf")
+  status=$(node pvesm status --storage e2ethin | tail -n 1)
+  echo "$status"
+  wait_target "$last_snap" "$tgt" '(.running | not)'
+  expect_refusal restore_storage_invalid "$last_snap" "$tgt"
+  no_qm "$refused_job"
+  msg=$(api GET "/api/v1/jobs/$refused_job" | jq -r .error_message)
+  echo "$msg"
+  grep -q 'is lvmthin' <<<"$msg" || fail "the refusal does not say the storage is thin: $msg"
+  [ "$(node cat "/etc/pve/qemu-server/$tgt.conf")" = "$conf" ] || fail "the configuration of VM $tgt changed after the refusal"
+  [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal restore_storage_invalid"
+  row "$scenario" "replace onto lvmthin, 128 MiB of data" scsi0 e2ethin "pool: $(awk '{print $4 " KiB, available " $6 " KiB"}' <<<"$status")" "agent, no qm: restore_storage_invalid" "${s0:0:16}" -
+  remote 1 node_vm_cleanup >/dev/null
+  on_node node_thin_pool_remove
+}
+
+# The nbd module loaded with max_part=8: the replace is refused before qm and
+# the target keeps its disk; then the module is loaded with max_part=0 again.
+vm_restore_nbd_max_part() {
+  local src=996 tgt=997 p=vm996 s0 mp msg status=ok
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1
+  remote 1 node_vm_pattern "$src" scsi0 A 4 4
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  on_node node_vm_stopped "$tgt" "$vm_kvm" --scsi0 local-lvm:1
+  remote 1 node_vm_pattern "$tgt" scsi0 D 0 4
+  s0=$(volume_sum "$tgt" scsi0)
+  mp=$(on_node node_nbd_max_part 8) || fail "cannot load nbd with max_part=8"
+  [ "$mp" = 8 ] || { on_node node_nbd_max_part 0 || true; fail "nbd has max_part=$mp, expected 8"; }
+  wait_target "$last_snap" "$tgt" '(.running | not)'
+  (
+    expect_refusal restore_nbd_unavailable "$last_snap" "$tgt"
+    no_qm "$refused_job"
+    [ -n "$refused_job" ] && api GET "/api/v1/jobs/$refused_job" | jq -r .error_message >"$work/max-part-msg"
+  ) || status="no refusal restore_nbd_unavailable before qm"
+  mp=$(on_node node_nbd_max_part 0) || fail "cannot load nbd with max_part=0 again"
+  [ "$mp" = 0 ] || fail "nbd has max_part=$mp after the reload, expected 0"
+  [ "$status" = ok ] || fail "$status"
+  msg=$(cat "$work/max-part-msg")
+  echo "$msg"
+  grep -q 'max_part=8' <<<"$msg" || fail "the refusal does not name max_part=8: $msg"
+  [ "$(volume_sum "$tgt" scsi0)" = "$s0" ] || fail "the disk of VM $tgt changed after the refusal restore_nbd_unavailable"
+  row "$scenario" "nbd loaded with max_part=8" scsi0 local-lvm "agent, no qm; module loaded again with max_part=0" restore_nbd_unavailable "${s0:0:16}" -
+}
+
 suite_vm_restore() {
   vm_restore_prepare
+  run_scenario vm_restore_sandbox
   run_scenario vm_restore_new
   run_scenario vm_filter_differential
   run_scenario vm_restore_replace
@@ -1716,6 +1939,9 @@ suite_vm_restore_disks() {
   run_scenario vm_restore_guest_lvm_pve
   run_scenario vm_restore_sparse_slow
   run_scenario vm_restore_stall
+  run_scenario vm_restore_replace_probe
+  run_scenario vm_restore_replace_thin
+  run_scenario vm_restore_nbd_max_part
   scenarios_finish
 }
 
