@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # shellcheck disable=SC2154,SC2034
 # Virtual machine scenarios of scripts/pve/e2e.sh, sourced by it (--suite vm,
-# vm-lifecycle, vm-storage, ceph). Every scenario backs up a machine of its own
+# vm-verify, vm-lifecycle, vm-storage, vm-restore, vm-restore-disks, ceph).
+# Every scenario backs up a machine of its own
 # and, after each snapshot, compares the sha256 of the disk image that
 # `lode restore` builds from the bucket with the sha256 of the volume at the same
 # moment: an increment must equal a full read. The machines are empty (SeaBIOS
@@ -249,7 +250,7 @@ node_ceph_setup() {
 remote() {
   local n=$1 fn=$2
   shift 2
-  { declare -f node_qio node_vm_write node_volid node_qmp_dump "$fn"; printf '%s' "$fn"; printf ' %q' "$@"; echo; } |
+  { declare -f node_qio node_vm_write node_volid node_qmp_dump node_vm_path node_vm_sum "$fn"; printf '%s' "$fn"; printf ' %q' "$@"; echo; } |
     "$lab" ssh "$n" bash -s
 }
 
@@ -303,12 +304,13 @@ host_id_of() {
 # On a cluster the storage is added once every node has the plugin, so the nodes
 # install at the same time.
 vm_install_agents() {
-  local n token pids=() status=0
+  local n token pids=() status=0 flags=()
   matrix_start
+  case $suite in vm-restore*) flags=(--allow-guest-in-place) ;; esac
   for n in $(seq 1 "$lab_nodes"); do
     token=$(api POST /api/v1/join-tokens "$(jq -n --arg r "$repo_id" \
       '{repository_id: $r, labels: [{key: "agent", value: "pve-e2e"}]}')" | jq -r .token)
-    on_node_at "$n" node_install_agent "$base" "$token" &
+    on_node_at "$n" node_install_agent "$base" "$token" "${flags[@]}" &
     pids+=("$!")
   done
   for n in "${pids[@]}"; do
@@ -528,6 +530,8 @@ run_scenario() {
         >"$logs/node$n-$name.log" 2>&1 || true
     done
   fi
+  [ ! -e "$work/netem-on" ] || netem_off
+  [ -z "$minio_pid" ] || kill -CONT "$minio_pid" 2>/dev/null || true
   for n in $(seq 1 "$lab_nodes"); do
     node_at "$n" systemctl start lodestore-agent || true
     remote "$n" node_vm_cleanup >>"$logs/cleanup.log" 2>&1 || true
@@ -931,6 +935,302 @@ suite_vm_storage() {
   run_scenario storage_dir_raw
   run_scenario storage_lvm_thin
   run_scenario storage_zfs
+  scenarios_finish
+}
+
+# ---- the restore suites: the node side -----------------------------------
+
+DEBIAN_NODE_IMAGE=/var/tmp/debian-genericcloud.qcow2
+
+# 1 when QEMU can use KVM on this node, else 0.
+node_kvm_flag() {
+  if [ -c /dev/kvm ] && grep -qwE 'vmx|svm' /proc/cpuinfo; then echo 1; else echo 0; fi
+}
+
+# The block path of a disk of a machine, the logical volume activated.
+node_vm_path() {
+  local volid
+  volid=$(qm config "$1" | sed -n "/^$2: /{s/^$2: \\([^,]*\\).*/\\1/p;q}")
+  [ -n "$volid" ] || { echo "VM $1 has no disk $2" >&2; return 1; }
+  case $volid in
+    local-lvm:*) lvchange -ay -K "pve/${volid#*:}" >/dev/null 2>&1 || true ;;
+  esac
+  pvesm path "$volid"
+}
+
+# Writes LEN MiB of a byte (one character) or of `random` at OFFSET MiB of a
+# disk of a stopped machine, behind the back of QEMU: node_vm_pattern VMID DEV BYTE OFFSET LEN.
+node_vm_pattern() {
+  set -euo pipefail
+  local path
+  path=$(node_vm_path "$1" "$2")
+  if [ "$3" = random ]; then
+    head -c "$(($5 * 1048576))" /dev/urandom
+  else
+    head -c "$(($5 * 1048576))" /dev/zero | tr '\0' "$3"
+  fi | dd of="$path" bs=1M seek="$4" conv=notrunc oflag=direct status=none
+}
+
+# COUNT random chunks of LEN MiB, one at every STEP MiB from the start:
+# node_vm_spread VMID DEV STEP LEN COUNT.
+node_vm_spread() {
+  set -euo pipefail
+  local path i
+  path=$(node_vm_path "$1" "$2")
+  for i in $(seq 0 $(($5 - 1))); do
+    head -c "$(($4 * 1048576))" /dev/urandom | dd of="$path" bs=1M seek=$((i * $3)) conv=notrunc oflag=direct status=none
+  done
+}
+
+node_uuid() {
+  cat /proc/sys/kernel/random/uuid
+}
+
+# The files the restore suites need on the node: the bridge, the storage `local`
+# with snippets, the hook and the cloud-init file, an ISO.
+node_restore_prepare() {
+  set -euo pipefail
+  ip link show vmbr0 >/dev/null 2>&1 || { ip link add vmbr0 type bridge; ip link set vmbr0 up; }
+  pvesm set local --content iso,vztmpl,backup,snippets
+  mkdir -p /var/lib/vz/snippets /var/lib/vz/template/iso
+  printf '#!/usr/bin/perl\nexit 0;\n' >/var/lib/vz/snippets/lodestore-e2e-hook.pl
+  chmod 0755 /var/lib/vz/snippets/lodestore-e2e-hook.pl
+  printf '#cloud-config\nhostname: lodestore-e2e\n' >/var/lib/vz/snippets/lodestore-e2e-user.yaml
+  head -c 1048576 /dev/urandom >/var/lib/vz/template/iso/e2e.iso
+  pveversion
+  echo "max_part=$(cat /sys/module/nbd/parameters/max_part 2>/dev/null || echo 'module not loaded')"
+}
+
+# A machine from the Debian image: serial console, no guest agent.
+node_vm_from_image() {
+  set -euo pipefail
+  local vmid=$1 kvm=$2 uuid=$3 image=$4
+  qm create "$vmid" --name "e2e$vmid" --memory 512 --cores 2 --scsihw virtio-scsi-single \
+    --scsi0 "local-lvm:0,import-from=$image" --serial0 socket --vga serial0 \
+    --boot order=scsi0 --net0 virtio,bridge=vmbr0 --agent 0 --kvm "$kvm" --smbios1 "uuid=$uuid" </dev/null
+}
+
+# Keys a restore must not carry over.
+node_plant_hostile_vm_keys() {
+  set -euo pipefail
+  qm set "$1" --args '-smbios type=11,value=lodestore-e2e' --hookscript local:snippets/lodestore-e2e-hook.pl \
+    --cicustom user=local:snippets/lodestore-e2e-user.yaml </dev/null
+}
+
+node_vm_snapshot() {
+  set -euo pipefail
+  qm snapshot "$1" "$2" </dev/null
+}
+
+node_vm_shutdown() {
+  qm shutdown "$1" --timeout 120 </dev/null || qm stop "$1" --timeout 30 </dev/null
+  [ "$(qm status "$1")" = "status: stopped" ]
+}
+
+# Reads the first serial port of a machine until the login prompt shows and
+# prints `socket=PATH` and `login`. Proxmox VE puts the socket at
+# /var/run/qemu-server/VMID.serial0; if that is no socket after 20 seconds, the
+# one *.serial0 there is used.
+node_wait_serial_login() {
+  perl -e '
+    use strict;
+    use warnings;
+    use IO::Socket::UNIX;
+    use IO::Select;
+    use Time::HiRes qw(time sleep);
+    my ($vmid, $timeout) = @ARGV;
+    my $start = time;
+    my $path = "/var/run/qemu-server/$vmid.serial0";
+    my ($sock, $buf, $nudge) = (undef, "", 0);
+    while (time - $start < $timeout) {
+      if (!$sock) {
+        if (!-S $path && time - $start > 20) {
+          my @all = glob("/var/run/qemu-server/*.serial0");
+          my ($pick) = grep { index($_, "/$vmid.") >= 0 } @all;
+          $pick = $all[0] if !$pick && @all == 1;
+          $path = $pick if $pick;
+        }
+        $sock = IO::Socket::UNIX->new(Peer => $path, Type => SOCK_STREAM);
+        if (!$sock) { sleep 1; next; }
+        $sock->autoflush(1);
+        print "socket=$path\n";
+      }
+      if (time - $nudge > 5) { print $sock "\r\n"; $nudge = time; }
+      if (IO::Select->new($sock)->can_read(1)) {
+        my $n = sysread($sock, my $chunk, 4096);
+        if (!$n) { undef $sock; next; }
+        $buf .= $chunk;
+        $buf = substr($buf, -4096) if length($buf) > 8192;
+        if ($buf =~ /login:/) { print "login\n"; exit 0; }
+      }
+    }
+    print STDERR "no login prompt in $timeout s, last output:\n", substr($buf, -400), "\n";
+    exit 1;
+  ' "$1" "$2"
+}
+
+# ---- the restore suites: the runner side ---------------------------------
+
+vm_kvm=1
+login_socket=
+login_secs=0
+rjob=
+rsecs=0
+
+job_secs() {
+  local detail started finished
+  detail=$(api GET "/api/v1/jobs/$1")
+  started=$(jq -r '.started_at // 0' <<<"$detail")
+  finished=$(jq -r '.finished_at // 0' <<<"$detail")
+  echo $(((finished - started) / 1000))
+}
+
+# Waits for the end of a job and prints its state; a failed job is not a failure here.
+job_end() {
+  local job=$1 state _
+  for _ in $(seq 450); do
+    state=$(api GET "/api/v1/jobs/$job" | jq -r .state)
+    case $state in
+      succeeded | warnings | failed | cancelled | interrupted)
+        printf '%s' "$state"
+        return 0
+        ;;
+    esac
+    sleep 2
+  done
+  fail "job $job did not end within 15 minutes"
+}
+
+# The facts of an agent that the restore API shows are refreshed when the agent
+# starts and every five minutes: restarts it and waits until the target VM VMID
+# of the snapshot shows what PRED (a jq test of the target) says.
+wait_target() {
+  local snap=$1 vmid=$2 pred=$3 _
+  node systemctl restart lodestore-agent
+  for _ in $(seq 90); do
+    if api GET "/api/v1/restore/guest-targets?snapshot_id=$snap" 2>/dev/null |
+      jq -e --argjson v "$vmid" "[.replace[] | select(.vmid == \$v)][0] | $pred" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  fail "the restore API does not show VM $vmid as expected ($pred) after 3 minutes"
+}
+
+vm_restore_prepare() {
+  local out img
+  scenario=prepare
+  vm_kvm=$(on_node node_kvm_flag)
+  out=$(on_node node_restore_prepare 2>&1) || { printf '%s\n' "$out" >&2; fail "the node could not be prepared"; }
+  printf '%s\n' "$out"
+  row prepare environment - - "KVM in the node: $vm_kvm" "$(grep -E '^pve-manager' <<<"$out" | head -n 1) $(grep '^max_part=' <<<"$out")" - -
+  if [ "$suite" = vm-restore ]; then
+    img=${PVE_WORKDIR:-$HOME/.cache/lodestore-nested-pve}/$(basename "$(sed -n 's/^DEBIAN_IMAGE_URL=//p' "$lab")")
+    [ -f "$img" ] || fail "the Debian image $img is not in the cache of the lab"
+    push "$img" "$DEBIAN_NODE_IMAGE" 0644
+  fi
+}
+
+# Waits for the login prompt on the first serial port of a machine; sets
+# login_socket and login_secs.
+vm_login_wait() {
+  local vmid=$1 t=180 out started=$SECONDS
+  [ "$vm_kvm" = 1 ] || t=600
+  out=$(remote 1 node_wait_serial_login "$vmid" "$t") || fail "VM $vmid showed no login prompt on serial0 in $t s"
+  printf '%s\n' "$out" >&2
+  login_socket=$(sed -n 's/^socket=//p' <<<"$out" | head -n 1)
+  login_secs=$((SECONDS - started))
+}
+
+# Queues a restore of $last_snap as a new VM and waits; sets rjob and rsecs.
+vm_restore_to() {
+  local vmid=$1
+  rjob=$(api POST /api/v1/restores/guest "$(jq -n --arg s "$last_snap" --arg h "$host1_id" --argjson v "$vmid" \
+    '{snapshot_id: $s, target_host_id: $h, vmid: $v}')" | jq -r .job_id)
+  [ -n "$rjob" ] && [ "$rjob" != null ] || fail "the restore as VM $vmid queued no job"
+  wait_job "$rjob"
+  rsecs=$(job_secs "$rjob")
+}
+
+# The MAC address of a net line and the SMBIOS uuid of a machine.
+vm_mac() {
+  node qm config "$1" | sed -n "s/^$2: [^=]*=\\([0-9A-Fa-f:]*\\).*/\\1/p"
+}
+
+vm_uuid() {
+  node qm config "$1" | sed -n 's/^smbios1: .*uuid=\([0-9a-f-]*\).*/\1/p'
+}
+
+# ---- scenarios: suite vm-restore -----------------------------------------
+
+# A Debian machine with hostile keys: it boots, is backed up stopped, comes back
+# as a new VM with the same disk bytes, without the keys, and boots again.
+vm_restore_new() {
+  local src=950 new=951 p=vm950 uuid want got res config conf mac_old mac_new uuid_new reasons key
+  uuid=$(on_node node_uuid)
+  on_node node_vm_from_image "$src" "$vm_kvm" "$uuid" "$DEBIAN_NODE_IMAGE"
+  on_node node_plant_hostile_vm_keys "$src"
+  vm_start "$src"
+  vm_login_wait "$src"
+  row "$scenario" "baseline boot of VM $src" scsi0 local-lvm "serial socket $login_socket" "login prompt in $login_secs s (kvm $vm_kvm)" - "$login_secs"
+  on_node node_vm_shutdown "$src"
+  on_node node_vm_snapshot "$src" e2e
+  vm_policy "$p" "$src"
+  vm_backup "$p"
+  want=$(volume_sum "$src" scsi0)
+  vm_restore_to "$new"
+  res=$(api GET "/api/v1/jobs/$rjob")
+  jq '.restore_result.guest' <<<"$res"
+  [ "$(node qm status "$new")" = "status: stopped" ] || fail "VM $new is not stopped after the restore"
+  config=$(node qm config "$new")
+  conf=$(node cat "/etc/pve/qemu-server/$new.conf")
+  printf '%s\n' "$config"
+  grep -qx 'onboot: 0' <<<"$config" || fail "VM $new has no onboot: 0"
+  for key in args hookscript cicustom; do
+    ! grep -q "^$key:" <<<"$conf" || fail "VM $new kept the key $key"
+  done
+  ! grep -Eq '^(\[|parent:|snaptime:)' <<<"$conf" || fail "VM $new kept a Proxmox snapshot section"
+  mac_old=$(vm_mac "$src" net0)
+  mac_new=$(vm_mac "$new" net0)
+  [ -n "$mac_new" ] && [ "$mac_new" != "$mac_old" ] || fail "VM $new has the MAC address '$mac_new' of VM $src ('$mac_old')"
+  uuid_new=$(vm_uuid "$new")
+  [ -n "$uuid_new" ] && [ "$uuid_new" != "$uuid" ] || fail "VM $new has the smbios1 uuid '$uuid_new' of VM $src"
+  reasons=$(jq -r '[.restore_result.guest.dropped[] | .reason] | join(",")' <<<"$res")
+  for key in args hookscript snippet section; do
+    jq -e --arg r "$key" '.restore_result.guest.dropped | any(.reason == $r)' <<<"$res" >/dev/null ||
+      fail "the job report names no dropped key for the reason $key (reasons: $reasons)"
+  done
+  got=$(volume_sum "$new" scsi0)
+  [ "$got" = "$want" ] || fail "the disk of VM $new differs from VM $src before the first start (sha256 $got, $want)"
+  row "$scenario" "restore as VM $new" scsi0 local-lvm "dropped: $reasons" "stopped, onboot 0, new MAC and uuid, sha256 equal" "${got:0:16}" "$rsecs"
+  vm_start "$new"
+  vm_login_wait "$new"
+  row "$scenario" "boot of the restored VM $new" scsi0 local-lvm "serial socket $login_socket" "login prompt in $login_secs s (kvm $vm_kvm)" "${got:0:16}" "$login_secs"
+}
+
+# The parser of Proxmox VE against the filter, on the corpus of the format tests.
+vm_filter_differential() {
+  local out
+  [ -s "$vm_corpus" ] || fail "no corpus at $vm_corpus"
+  push "$vm_corpus" /root/vm-corpus.jsonl 0600
+  push "$root/deploy/proxmox/t/check-filtered-vm-config.pl" /root/check-filtered-vm-config.pl 0755
+  out=$(node perl /root/check-filtered-vm-config.pl /root/vm-corpus.jsonl 2>&1) || {
+    printf '%s\n' "$out" | tail -n 60 >&2
+    fail "the filter of VM configurations has violations against the parser of Proxmox VE"
+  }
+  printf '%s\n' "$out" | tail -n 5
+  row "$scenario" "filter_vm against PVE::QemuServer" - - "$(wc -l <"$vm_corpus") cases" "0 violations" - -
+}
+
+suite_vm_restore() {
+  vm_restore_prepare
+  run_scenario vm_restore_new
+  run_scenario vm_filter_differential
+  scenarios_finish
+}
+
+suite_vm_restore_disks() {
+  vm_restore_prepare
   scenarios_finish
 }
 
