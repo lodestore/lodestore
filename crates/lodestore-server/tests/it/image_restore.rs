@@ -38,7 +38,8 @@ use lodestore_server::download::archive::{ArchiveFormat, write_archive};
 use lodestore_server::error::ApiError;
 use lodestore_server::grpc::restore::BATCH_LIMIT;
 use lodestore_server::jobs::restore::{
-    GuestRestoreRecord, IMAGE_ENQUEUE_LIMIT, RestoreRecord, RestoreRequest, enqueue_restore,
+    GuestRestoreKind, GuestRestoreRecord, IMAGE_ENQUEUE_LIMIT, RestoreRecord, RestoreRequest,
+    enqueue_restore,
 };
 use prost::Message;
 use serde_json::{Value, json};
@@ -715,6 +716,7 @@ async fn restore_job(env: &VmEnv, host: &Host, snapshot: &str, guest: bool) -> S
         started_by: "test".to_string(),
         image: None,
         guest: guest.then(|| GuestRestoreRecord {
+            kind: GuestRestoreKind::Vm,
             node: "pve1".to_string(),
             vmid: 100,
             storage: "local-lvm".to_string(),
