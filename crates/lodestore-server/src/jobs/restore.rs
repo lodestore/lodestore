@@ -56,8 +56,28 @@ pub struct RestoreRecord {
     pub guest: Option<GuestRestoreRecord>,
 }
 
+/// What a guest restore creates; a record without the field is a container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestRestoreKind {
+    #[default]
+    Ct,
+    Vm,
+}
+
+impl GuestRestoreKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuestRestoreKind::Ct => "ct",
+            GuestRestoreKind::Vm => "vm",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuestRestoreRecord {
+    #[serde(default)]
+    pub kind: GuestRestoreKind,
     pub node: String,
     pub vmid: u32,
     pub storage: String,

@@ -1,4 +1,5 @@
 use crate::common;
+use crate::vm_parent_table::{MemDisk, pattern, vm_backup};
 
 use std::collections::BTreeSet;
 use std::os::fd::OwnedFd;
@@ -8,6 +9,7 @@ use common::{Api, TestServer, backends};
 use lodestore_agent::{EnrollArgs, NetOptions};
 use lodestore_format::ct::{CtMeta, CtMode, IdMap};
 use lodestore_format::guest_config::{FilterInput, filter_ct};
+use lodestore_format::image::FullReason;
 use lodestore_format::index::hex32;
 use lodestore_format::repo::Repository;
 use lodestore_format::source::{Meta, SourceKey};
@@ -1168,6 +1170,671 @@ async fn guest_restore_vmid_taken() {
         let (status, _) = post(&api, &both).await;
         assert_eq!(status, 422, "[{name}] vmid and replace_vmid");
         assert_eq!(job_count(&ts).await, 0, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+const VM_CAPS: &str =
+    r#"["restore_v1","restore_roots_v1","guest_restore_vm_v1","source:proxmox-vm"]"#;
+const VM_AGENT_CAPS: [&str; 4] = [
+    "restore_v1",
+    "restore_roots_v1",
+    "guest_restore_vm_v1",
+    "source:proxmox-vm",
+];
+const VM_CONFIG: &str = "boot: order=scsi0\nmemory: 2048\nname: web\n\
+                         scsi0: local-lvm:vm-200-disk-0,size=10G\n\
+                         net0: virtio=AA:BB:CC:00:00:01,bridge=vmbr0\n";
+
+fn vm_uuid_of(vmid: u32) -> String {
+    format!("{vmid:08}-3333-4333-8333-333333333333")
+}
+
+fn vm(vmid: u32) -> ProxmoxGuest {
+    ProxmoxGuest {
+        kind: GuestKind::Vm as i32,
+        vmid,
+        name: format!("vm-{vmid}"),
+        uuid: vm_uuid_of(vmid),
+        ..Default::default()
+    }
+}
+
+/// A node with a current plugin, `local-lvm` and `local-zfs` for images, and `local` without.
+fn vm_node_facts(guests: Vec<ProxmoxGuest>) -> ProxmoxFacts {
+    let mut facts = node_facts(CLUSTER, "pve1", guests);
+    facts.plugin_current = true;
+    facts.storages.push(ProxmoxStorage {
+        id: "local-zfs".into(),
+        r#type: "zfspool".into(),
+        content: vec!["images".into(), "rootdir".into()],
+        shared: false,
+    });
+    facts
+}
+
+/// A signed VM snapshot of `vmid` with `config` and one small disk per name of `disks`.
+pub(crate) async fn write_vm(
+    ts: &TestServer,
+    repo_id: &str,
+    host: &Host,
+    (vmid, config): (u32, &str),
+    disks: &[&str],
+) -> String {
+    let store = LocalFsStore::new(ts.local_repo_root("main"));
+    let repo = Repository::open(&store, PASSWORD).await.unwrap();
+    let keys = repo.read_keys().write_keys(repo.config_hash());
+    let mut writer = Writer::connect(&store, keys).await.unwrap();
+    let mut outcomes = Vec::new();
+    for (i, name) in disks.iter().enumerate() {
+        let mut disk = MemDisk {
+            data: pattern(1 << 20, i as u8),
+            incremental: false,
+        };
+        outcomes.push(
+            writer
+                .vm_disk(
+                    name,
+                    &mut disk,
+                    None,
+                    Some(FullReason::NoParent),
+                    BackupOptions::default(),
+                    &|_| {},
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let uuid = vm_uuid_of(vmid);
+    let mut backup = vm_backup(&uuid);
+    backup.config = config.to_owned();
+    backup
+        .source_meta
+        .insert("vmid".to_owned(), vmid.to_string());
+    let options = BackupOptions {
+        hostname: Some(b"pve1".to_vec()),
+        agent_id: Some(host.id.as_bytes().to_vec()),
+        ..BackupOptions::default()
+    };
+    let outcome = writer
+        .backup_vm(backup, outcomes, options, &|_| {})
+        .await
+        .unwrap()
+        .commit(&mut writer)
+        .await
+        .unwrap();
+    let snapshot = hex32(&outcome.snapshot_id);
+    ingest_snapshot(ts.state(), repo_id, &snapshot, None)
+        .await
+        .expect("ingest");
+    sqlx::query(
+        "UPDATE snapshots SET verified_at = $1, verified_by = 'owner', \
+         source_type = 'proxmox-vm', source_ref = $2 WHERE id = $3",
+    )
+    .bind(now_ms())
+    .bind(format!("proxmox-vm/{CLUSTER}/{uuid}"))
+    .bind(&snapshot)
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+    snapshot
+}
+
+fn vm_new_body(snapshot: &str, host: &Host) -> Value {
+    json!({
+        "snapshot_id": snapshot,
+        "target_host_id": host.id,
+        "vmid": 105,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_new_queues_job() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "pve1").await;
+        set_capabilities(&ts, &host, VM_CAPS).await;
+        seed_facts(&ts, &host, vm_node_facts(vec![]), 0).await;
+        let snapshot = write_vm(&ts, &repo, &host, (200, VM_CONFIG), &["scsi0"]).await;
+
+        let (status, body) = post(&api, &vm_new_body(&snapshot, &host)).await;
+        assert_eq!(status, 201, "[{name}] {body}");
+        let job_id = body["job_id"].as_str().unwrap().to_string();
+
+        let mut agent = Fake::connect_with(&ts, &host, &VM_AGENT_CAPS).await;
+        let (assigned, spec) = agent.recv(assigned_restore).await;
+        assert_eq!(assigned, job_id, "[{name}]");
+        assert_eq!(
+            guest_target(&spec),
+            GuestTarget {
+                node: "pve1".into(),
+                vmid: 105,
+                in_place: false,
+                kind: GuestKind::Vm as i32,
+                ..Default::default()
+            },
+            "[{name}]"
+        );
+        assert!(!spec.guest_snapshot, "[{name}]");
+        let record: Value = serde_json::from_str(
+            &sqlx::query("SELECT restore_json FROM jobs WHERE id = $1")
+                .bind(&job_id)
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap()
+                .get::<String, _>("restore_json"),
+        )
+        .unwrap();
+        assert_eq!(record["items_b64"], json!(["L2NvbmZpZw"]), "[{name}]");
+        assert_eq!(record["guest"]["kind"], "vm", "[{name}]");
+
+        let job: Value = api
+            .get(&format!("/api/v1/jobs/{job_id}"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job["restore"]["guest"]["kind"], "vm", "[{name}] {job}");
+        assert_eq!(job["restore"]["guest"]["vmid"], 105, "[{name}]");
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+fn vm_same_config() -> String {
+    format!("{VM_CONFIG}meta: uid={SAME_UID}\n")
+}
+
+/// VM 300 on pve1, stopped, with a data disk the snapshot does not have.
+fn vm_target(uid: &str) -> ProxmoxGuest {
+    ProxmoxGuest {
+        name: "web".into(),
+        pve_uid: uid.into(),
+        pve_rtime: 1_700_000_000,
+        volumes: vec![
+            volume("scsi0", "local-lvm:vm-300-disk-0,size=10G"),
+            volume("scsi1", "local-lvm:vm-300-disk-1,size=5G"),
+            volume("unused0", "local-lvm:vm-300-disk-2"),
+            volume("ide2", "none,media=cdrom"),
+        ],
+        ..vm(300)
+    }
+}
+
+fn vm_replace_facts(guests: Vec<ProxmoxGuest>) -> ProxmoxFacts {
+    let mut facts = vm_node_facts(guests);
+    facts.guest_in_place_allowed = true;
+    facts
+}
+
+async fn vm_replace_setup(
+    backend: &common::Backend,
+    guest: ProxmoxGuest,
+    config: &str,
+) -> (TestServer, Api, Host, String) {
+    let ts = TestServer::start(backend).await;
+    let api = ts.api().await;
+    let repo = ts.create_local_repository("main").await;
+    let host = enroll(&ts, &api, &repo, "pve1").await;
+    set_capabilities(&ts, &host, VM_CAPS).await;
+    seed_facts(&ts, &host, vm_replace_facts(vec![guest]), 0).await;
+    let snapshot = write_vm(&ts, &repo, &host, (200, config), &["scsi0"]).await;
+    (ts, api, host, snapshot)
+}
+
+fn vm_replace_body(snapshot: &str, host: &Host) -> Value {
+    json!({
+        "snapshot_id": snapshot,
+        "target_host_id": host.id,
+        "replace_vmid": 300,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_replace() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, host, snapshot) =
+            vm_replace_setup(&backend, vm_target(SAME_UID), &vm_same_config()).await;
+        let body = vm_replace_body(&snapshot, &host);
+
+        let guest = common::bearer_client(&ts.issue_token(&["restore:guest"]).await);
+        let (status, got) = post_as(&ts, &guest, &body).await;
+        assert_eq!(status, 403, "[{name}] {got}");
+        assert_eq!(job_count(&ts).await, 0, "[{name}]");
+
+        sqlx::query("UPDATE sessions SET authenticated_at = $1")
+            .bind(now_ms() - 16 * 60_000)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let (status, got) = post(&api, &body).await;
+        assert_eq!(status, 403, "[{name}] {got}");
+        assert_eq!(got["code"], "step_up_required", "[{name}]");
+        assert_eq!(job_count(&ts).await, 0, "[{name}]");
+
+        let step = api
+            .post(
+                "/api/v1/auth/step-up",
+                &json!({ "password": common::ADMIN_PASSWORD }),
+            )
+            .await;
+        assert_eq!(step.status(), 204, "[{name}]");
+        let (status, got) = post(&api, &body).await;
+        assert_eq!(status, 201, "[{name}] {got}");
+        let target = guest_target(&queued_spec(&ts, got["job_id"].as_str().unwrap()).await);
+        assert!(target.in_place, "[{name}]");
+        assert_eq!(target.kind, GuestKind::Vm as i32, "[{name}]");
+        let expected = target.expected.expect("expected target");
+        assert_eq!(expected.vmid, 300, "[{name}]");
+        assert_eq!(expected.name, "web", "[{name}]");
+        assert_eq!(expected.pve_uid, SAME_UID, "[{name}]");
+        assert_eq!(expected.pve_rtime, 1_700_000_000, "[{name}]");
+        assert_eq!(expected.instance_uuid, vm_uuid_of(300), "[{name}]");
+        assert_eq!(expected.volumes, vm_target(SAME_UID).volumes, "[{name}]");
+        assert!(target.confirm_other_guest.is_none(), "[{name}]");
+
+        let mut closed = vm_replace_facts(vec![vm_target(SAME_UID)]);
+        closed.guest_in_place_allowed = false;
+        seed_facts(&ts, &host, closed, 0).await;
+        let (status, got) = post(&api, &body).await;
+        assert_eq!(status, 400, "[{name}] {got}");
+        assert_eq!(got["code"], "guest_in_place_disabled", "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_replace_refusals() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, host, snapshot) =
+            vm_replace_setup(&backend, vm_target(SAME_UID), &vm_same_config()).await;
+        let body = vm_replace_body(&snapshot, &host);
+        let attempt = async |guest: ProxmoxGuest, status: u16, code: &str, text: &str| {
+            seed_facts(&ts, &host, vm_replace_facts(vec![guest]), 0).await;
+            let (got_status, got) = post(&api, &body).await;
+            assert_eq!(got_status, status, "[{name}] {code}: {got}");
+            assert_eq!(got["code"], code, "[{name}] {got}");
+            assert_eq!(got["message"], text, "[{name}]");
+        };
+        attempt(
+            ProxmoxGuest {
+                running: true,
+                ..vm_target(SAME_UID)
+            },
+            409,
+            "guest_running",
+            "VM 300 · web is running. Stop it in Proxmox, then try again.",
+        )
+        .await;
+        attempt(
+            ProxmoxGuest {
+                ha_managed: true,
+                ..vm_target(SAME_UID)
+            },
+            422,
+            "guest_ha_managed",
+            "VM 300 · web is managed by HA. Remove it from HA in Proxmox, then try again.",
+        )
+        .await;
+        attempt(
+            ProxmoxGuest {
+                has_snapshots: true,
+                ..vm_target(SAME_UID)
+            },
+            409,
+            "guest_target_has_snapshots",
+            "VM 300 has Proxmox snapshots. Remove them in Proxmox, then try again.",
+        )
+        .await;
+        attempt(
+            ProxmoxGuest {
+                volumes_truncated: true,
+                ..vm_target(SAME_UID)
+            },
+            422,
+            "guest_target_unverifiable",
+            "pve1 did not list every disk of VM 300 · web, so the replace cannot be checked.",
+        )
+        .await;
+        attempt(
+            ProxmoxGuest {
+                volumes: vec![volume("scsi0", "local-lvm:base-300-disk-0,size=8G")],
+                ..vm_target(SAME_UID)
+            },
+            422,
+            "guest_target_template",
+            "VM 300 · web is a template. Linked clones may use its disks, so it cannot be replaced.",
+        )
+        .await;
+        assert_eq!(job_count(&ts).await, 0, "[{name}]");
+
+        let clone = ProxmoxGuest {
+            volumes: vec![volume(
+                "scsi0",
+                "local-lvm:base-303-disk-0/vm-300-disk-0,size=8G",
+            )],
+            ..vm_target(SAME_UID)
+        };
+        seed_facts(&ts, &host, vm_replace_facts(vec![clone]), 0).await;
+        let (status, got) = post(&api, &body).await;
+        assert_eq!(status, 201, "[{name}] a clone is not a template: {got}");
+
+        seed_facts(
+            &ts,
+            &host,
+            vm_replace_facts(vec![vm_target(SAME_UID)]),
+            16 * 60_000,
+        )
+        .await;
+        let (status, got) = post(&api, &body).await;
+        assert_eq!(status, 409, "[{name}] {got}");
+        assert_eq!(got["code"], "guest_facts_stale", "[{name}]");
+
+        seed_facts(&ts, &host, vm_replace_facts(vec![vm_target(TARGET_UID)]), 0).await;
+        let (status, got) = post(&api, &body).await;
+        assert_eq!(status, 400, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_other_guest_not_confirmed", "[{name}]");
+        let before = job_count(&ts).await;
+        let mut confirmed = body.clone();
+        confirmed["confirm_other_guest"] = json!(true);
+        let (status, got) = post(&api, &confirmed).await;
+        assert_eq!(status, 201, "[{name}] {got}");
+        assert_eq!(job_count(&ts).await, before + 1, "[{name}]");
+
+        sqlx::query("UPDATE snapshots SET verified_at = NULL WHERE id = $1")
+            .bind(&snapshot)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let mut accepted = body.clone();
+        accepted["accept_unverified"] = json!(true);
+        let (status, got) = post(&api, &accepted).await;
+        assert_eq!(status, 400, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_unverified_in_place", "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_storage() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "pve1").await;
+        set_capabilities(&ts, &host, VM_CAPS).await;
+        seed_facts(&ts, &host, vm_node_facts(vec![]), 0).await;
+        let config = format!("{VM_CONFIG}efidisk0: local:200/vm-200-disk-1.raw,size=1M\n");
+        let snapshot = write_vm(&ts, &repo, &host, (200, &config), &["scsi0", "efidisk0"]).await;
+        let with = |key: &str, value: &str| {
+            let mut body = vm_new_body(&snapshot, &host);
+            body[key] = json!(value);
+            body
+        };
+
+        let (status, got) = post(&api, &vm_new_body(&snapshot, &host)).await;
+        assert_eq!(status, 422, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_storage_invalid", "[{name}]");
+        let message = got["message"].as_str().unwrap();
+        assert!(
+            message.contains("efidisk0") && !message.contains("scsi0"),
+            "[{name}] {message}"
+        );
+        assert_eq!(job_count(&ts).await, 0, "[{name}]");
+
+        let (status, got) = post(&api, &with("fallback_storage", "local-zfs")).await;
+        assert_eq!(status, 201, "[{name}] {got}");
+        let target = guest_target(&queued_spec(&ts, got["job_id"].as_str().unwrap()).await);
+        assert_eq!(target.storage, "", "[{name}]");
+        assert_eq!(target.fallback_storage, "local-zfs", "[{name}]");
+
+        let (status, got) = post(&api, &with("fallback_storage", "local")).await;
+        assert_eq!(status, 422, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_storage_invalid", "[{name}]");
+
+        let (status, got) = post(&api, &with("storage", "local-lvm")).await;
+        assert_eq!(status, 201, "[{name}] {got}");
+        let target = guest_target(&queued_spec(&ts, got["job_id"].as_str().unwrap()).await);
+        assert_eq!(target.storage, "local-lvm", "[{name}]");
+        assert_eq!(target.fallback_storage, "", "[{name}]");
+
+        let (status, got) = post(&api, &with("storage", "local")).await;
+        assert_eq!(status, 422, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_storage_invalid", "[{name}]");
+
+        let mut both = with("storage", "local-lvm");
+        both["fallback_storage"] = json!("local-zfs");
+        let (status, got) = post(&api, &both).await;
+        assert_eq!(status, 400, "[{name}] {got}");
+        assert_eq!(got["code"], "validation", "[{name}]");
+
+        set_capabilities(&ts, &host, CAPS).await;
+        let (status, got) = post(&api, &with("storage", "local-lvm")).await;
+        assert_eq!(status, 422, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_agent_outdated", "[{name}]");
+
+        set_capabilities(&ts, &host, VM_CAPS).await;
+        let mut old = vm_node_facts(vec![]);
+        old.plugin_current = false;
+        seed_facts(&ts, &host, old, 0).await;
+        let (status, got) = post(&api, &with("storage", "local-lvm")).await;
+        assert_eq!(status, 422, "[{name}] {got}");
+        assert_eq!(got["code"], "guest_plugin_missing", "[{name}]");
+
+        let ct_snapshot = write_ct(&ts, &repo, &host, 201, CONFIG, None).await;
+        set_capabilities(&ts, &host, r#"["restore_v1","guest_restore_ct_v1"]"#).await;
+        let mut ct_body = new_body(&ct_snapshot, &host);
+        ct_body["fallback_storage"] = json!("local-zfs");
+        let (status, got) = post(&api, &ct_body).await;
+        assert_eq!(status, 400, "[{name}] {got}");
+        assert_eq!(got["code"], "validation", "[{name}]");
+        ct_body["fallback_storage"] = Value::Null;
+        ct_body["storage"] = Value::Null;
+        let (status, got) = post(&api, &ct_body).await;
+        assert_eq!(status, 400, "[{name}] {got}");
+        assert_eq!(got["code"], "validation", "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_unreliable_not_blocked() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, host, snapshot) =
+            vm_replace_setup(&backend, vm_target(SAME_UID), &vm_same_config()).await;
+        sqlx::query(
+            "INSERT INTO vm_unreliable_marks (snapshot_id, disk, verification_id, marked_at) \
+             VALUES ($1, 'scsi0', $2, $3)",
+        )
+        .bind(&snapshot)
+        .bind("f".repeat(64))
+        .bind(now_ms())
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+        let (status, got) = post(&api, &vm_new_body(&snapshot, &host)).await;
+        assert_eq!(
+            status, 201,
+            "[{name}] new VM from an unreliable snapshot: {got}"
+        );
+        let (status, got) = post(&api, &vm_replace_body(&snapshot, &host)).await;
+        assert_eq!(
+            status, 201,
+            "[{name}] replace from an unreliable snapshot: {got}"
+        );
+
+        sqlx::query("UPDATE snapshots SET verified_at = NULL WHERE id = $1")
+            .bind(&snapshot)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let (status, got) = post(&api, &vm_new_body(&snapshot, &host)).await;
+        assert_eq!(status, 400, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_unverified_not_confirmed", "[{name}]");
+        let mut accepted = vm_new_body(&snapshot, &host);
+        accepted["accept_unverified"] = json!(true);
+        let (status, got) = post(&api, &accepted).await;
+        assert_eq!(status, 201, "[{name}] {got}");
+        ts.stop().await;
+    }
+}
+
+fn kept_unused(got: &Value, key: &str) -> Option<bool> {
+    got["replace"][0]["volumes"]
+        .as_array()?
+        .iter()
+        .find(|v| v["key"] == key)
+        .map(|v| v["kept_unused"].as_bool().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_targets() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "pve1").await;
+        set_capabilities(&ts, &host, VM_CAPS).await;
+        let mut guest = vm_target(SAME_UID);
+        guest.has_snapshots = true;
+        seed_facts(&ts, &host, vm_replace_facts(vec![guest]), 0).await;
+        let snapshot = write_vm(&ts, &repo, &host, (200, &vm_same_config()), &["scsi0"]).await;
+        let url = |snapshot: &str| format!("/api/v1/restore/guest-targets?snapshot_id={snapshot}");
+
+        let (status, got) = get(&api, &url(&snapshot)).await;
+        assert_eq!(status, 200, "[{name}] {got}");
+        assert_eq!(got["nodes"][0]["agent"], true, "[{name}]");
+        assert_eq!(
+            got["storages"][&host.id],
+            json!([
+                {"id": "local-lvm", "type": "lvmthin", "shared": false},
+                {"id": "local-zfs", "type": "zfspool", "shared": false},
+            ]),
+            "[{name}] only storages with images"
+        );
+        let replace0 = &got["replace"][0];
+        assert_eq!(replace0["vmid"], 300, "[{name}]");
+        assert_eq!(replace0["has_snapshots"], true, "[{name}]");
+        assert_eq!(replace0["ha_managed"], false, "[{name}]");
+        assert_eq!(replace0["running"], false, "[{name}]");
+        assert_eq!(replace0["other_guest"], false, "[{name}]");
+        let keys: Vec<&str> = replace0["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["scsi0", "scsi1", "unused0"], "[{name}] no cdrom");
+        assert_eq!(kept_unused(&got, "scsi0"), Some(false), "[{name}]");
+        assert_eq!(kept_unused(&got, "scsi1"), Some(true), "[{name}]");
+        assert_eq!(kept_unused(&got, "unused0"), Some(true), "[{name}]");
+
+        let mut data_disk = vm_target(SAME_UID);
+        data_disk.volumes = vec![volume("ide0", "local-lvm:vm-300-disk-2,size=10G")];
+        seed_facts(&ts, &host, vm_replace_facts(vec![data_disk]), 0).await;
+        let cloudinit = |slot: &str| {
+            format!(
+                "{vm}{slot}: local-lvm:vm-200-cloudinit,media=cdrom\n",
+                vm = vm_same_config()
+            )
+        };
+        let in_ide0 = write_vm(&ts, &repo, &host, (200, &cloudinit("ide0")), &["scsi0"]).await;
+        let (_, got) = get(&api, &url(&in_ide0)).await;
+        assert_eq!(
+            kept_unused(&got, "ide0"),
+            Some(false),
+            "[{name}] the cloud-init slot of the snapshot frees a data disk: {got}"
+        );
+        let in_ide2 = write_vm(&ts, &repo, &host, (200, &cloudinit("ide2")), &["scsi0"]).await;
+        let (_, got) = get(&api, &url(&in_ide2)).await;
+        assert_eq!(kept_unused(&got, "ide0"), Some(true), "[{name}] {got}");
+
+        let mut ct_caps = vm_replace_facts(vec![target(SAME_UID), vm_target(SAME_UID)]);
+        ct_caps.plugin_current = true;
+        seed_facts(&ts, &host, ct_caps, 0).await;
+        set_capabilities(&ts, &host, CAPS).await;
+        let ct_snapshot = write_ct(&ts, &repo, &host, 200, &same_config(), None).await;
+        let (status, got) = get(&api, &url(&ct_snapshot)).await;
+        assert_eq!(status, 200, "[{name}] {got}");
+        assert_eq!(got["replace"].as_array().unwrap().len(), 1, "[{name}]");
+        assert_eq!(got["replace"][0]["vmid"], 200, "[{name}]");
+        assert_eq!(got["replace"][0]["has_snapshots"], false, "[{name}]");
+        assert!(
+            got["replace"][0]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["kept_unused"] == false),
+            "[{name}] {got}"
+        );
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_config_preview() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "pve1").await;
+        seed_facts(&ts, &host, vm_node_facts(vec![]), 0).await;
+        let config = "memory: 2048\nargs: -device x\ncicustom: user=local:snippets/u.yaml\n\
+                      hostpci0: 0000:01:00.0\nscsi0: local-lvm:vm-200-disk-0,size=10G\n\
+                      net0: virtio=AA:BB:CC:00:00:01,bridge=vmbr9\n\
+                      net1: virtio=AA:BB:CC:00:00:02,bridge=vmbr0\n";
+        let snapshot = write_vm(&ts, &repo, &host, (200, config), &["scsi0"]).await;
+        let path = format!("/api/v1/restore/snapshots/{snapshot}/vm-config");
+
+        let (status, got) = get(&api, &format!("{path}?host_id={}", host.id)).await;
+        assert_eq!(status, 200, "[{name}] {got}");
+        let reasons = |key: &str| -> Vec<String> {
+            got["dropped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["key"] == key)
+                .map(|d| d["reason"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(reasons("args"), ["args"], "[{name}] {got}");
+        assert_eq!(reasons("cicustom"), ["snippet"], "[{name}] {got}");
+        assert_eq!(reasons("hostpci0"), ["hostpci"], "[{name}] {got}");
+        assert_eq!(reasons("net0"), ["network"], "[{name}] {got}");
+        assert_eq!(got["bridges_checked"], true, "[{name}]");
+        assert_eq!(got["vmid"], 200, "[{name}]");
+        assert_eq!(got["network"][0]["key"], "net1", "[{name}] {got}");
+        assert_eq!(got["new_mac_nets"], json!(["net1"]), "[{name}] {got}");
+        assert!(got["kept_count"].as_u64().unwrap() > 0, "[{name}]");
+
+        let (_, got) = get(&api, &path).await;
+        assert_eq!(got["bridges_checked"], false, "[{name}]");
+        assert_eq!(
+            got["new_mac_nets"],
+            json!(["net0", "net1"]),
+            "[{name}] {got}"
+        );
+
+        let read_only = common::bearer_client(&ts.issue_token(&["snapshots:read"]).await);
+        let guest = common::bearer_client(&ts.issue_token(&["restore:guest"]).await);
+        for (client, want) in [(&read_only, 403), (&guest, 200)] {
+            let url = format!("{}{path}", ts.rest_url());
+            let status = client.get(url).send().await.unwrap().status();
+            assert_eq!(status, want, "[{name}]");
+        }
+        let ct = write_ct(&ts, &repo, &host, 201, CONFIG, None).await;
+        let (status, got) = get(&api, &format!("/api/v1/restore/snapshots/{ct}/vm-config")).await;
+        assert_eq!(status, 422, "[{name}] {got}");
+        assert_eq!(got["code"], "restore_snapshot_not_vm", "[{name}]");
         ts.stop().await;
     }
 }

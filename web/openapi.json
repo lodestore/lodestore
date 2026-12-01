@@ -5880,7 +5880,7 @@
         "tags": [
           "Restore"
         ],
-        "summary": "List where a container snapshot can be restored",
+        "summary": "List where a container or virtual machine snapshot can be restored",
         "operationId": "guest_targets",
         "parameters": [
           {
@@ -5894,7 +5894,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Nodes, storages and containers of the snapshot's cluster",
+            "description": "Nodes, storages and guests of the snapshot's cluster",
             "content": {
               "application/json": {
                 "schema": {
@@ -5924,7 +5924,7 @@
             }
           },
           "422": {
-            "description": "`restore_snapshot_not_ct`: the snapshot is not of a container; `guest_config_unreadable`: the container snapshot cannot be read",
+            "description": "`restore_snapshot_not_ct`: the snapshot is not of a container or a virtual machine; `guest_config_unreadable`: the snapshot cannot be read",
             "content": {
               "application/json": {
                 "schema": {
@@ -6264,6 +6264,103 @@
         ]
       }
     },
+    "/api/v1/restore/snapshots/{id}/vm-config": {
+      "get": {
+        "tags": [
+          "Restore"
+        ],
+        "summary": "Preview a virtual machine snapshot and the config keys a restore drops",
+        "description": "The configuration through the filter of the agent: the keys it drops with the reason, the network interfaces that stay and those that get a new MAC address. Values are cut to 256 bytes; the configuration itself is not returned.",
+        "operationId": "vm_config_preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host_id",
+            "in": "query",
+            "description": "The host whose node's bridges the network interfaces are checked against; without it they are not checked.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The virtual machine and its configuration through the filter of the agent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VmConfigPreview"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The token holds neither `restore:guest` nor `restore:guest-in-place`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown snapshot, or gone from storage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`restore_snapshot_not_vm`: the snapshot is not of a virtual machine; `guest_config_unreadable`: the snapshot cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "restore:guest"
+            ]
+          },
+          {
+            "bearer": [
+              "restore:guest-in-place"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/restores": {
       "post": {
         "tags": [
@@ -6366,7 +6463,7 @@
         "tags": [
           "Restore"
         ],
-        "summary": "Restore a container snapshot as a Proxmox VE container",
+        "summary": "Restore a container or virtual machine snapshot as a Proxmox VE guest",
         "operationId": "create_guest_restore",
         "requestBody": {
           "content": {
@@ -6390,7 +6487,7 @@
             }
           },
           "400": {
-            "description": "`restore_unverified_in_place`: nothing signed the snapshot, so it cannot replace a container; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `restore_other_guest_not_confirmed`: the snapshot is of another guest than the target, or one of them has no uid, and `confirm_other_guest` is not set; `guest_in_place_disabled`: the agent does not allow replacing a guest",
+            "description": "`restore_unverified_in_place`: nothing signed the snapshot, so it cannot replace a guest; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `restore_other_guest_not_confirmed`: the snapshot is of another guest than the target, or one of them has no uid, and `confirm_other_guest` is not set; `guest_in_place_disabled`: the agent does not allow replacing a guest; `validation`: a container without `storage`, `fallback_storage` for a container or together with `storage`, neither or both of `vmid` and `replace_vmid`, or a VMID out of range",
             "content": {
               "application/json": {
                 "schema": {
@@ -6400,7 +6497,7 @@
             }
           },
           "403": {
-            "description": "The token lacks `restore:guest` for a new container or `restore:guest-in-place` to replace one; or `step_up_required`: a session replaces a container and the password was not entered in the last 15 minutes",
+            "description": "The token lacks `restore:guest` for a new guest or `restore:guest-in-place` to replace one; or `step_up_required`: a session replaces a guest and the password was not entered in the last 15 minutes",
             "content": {
               "application/json": {
                 "schema": {
@@ -6410,7 +6507,7 @@
             }
           },
           "404": {
-            "description": "Unknown snapshot or host, or the container to replace is not on the node",
+            "description": "Unknown snapshot or host, or the guest to replace is not on the node",
             "content": {
               "application/json": {
                 "schema": {
@@ -6420,7 +6517,7 @@
             }
           },
           "409": {
-            "description": "`restore_vmid_taken`: a guest of the cluster has the VMID; `guest_running`: the container to replace is running; `guest_facts_stale`: the node has not listed its containers in the last 15 minutes",
+            "description": "`restore_vmid_taken`: a guest of the cluster has the VMID; `guest_running`: the guest to replace is running; `guest_target_has_snapshots`: the virtual machine to replace has Proxmox snapshots; `guest_facts_stale`: the node has not listed its guests in the last 15 minutes",
             "content": {
               "application/json": {
                 "schema": {
@@ -6430,7 +6527,7 @@
             }
           },
           "422": {
-            "description": "`restore_snapshot_not_ct`: the snapshot is not of a container; `guest_config_unreadable`: the container snapshot cannot be read; `restore_agent_outdated`: the agent cannot restore containers; `guest_plugin_missing`: the Lodestore plugin is not installed on the node; `restore_storage_invalid`: the node has no such storage for containers; `guest_ha_managed`: the container to replace is an HA resource; `guest_target_unverifiable`: the node did not list every volume of the container to replace; `validation`: neither or both of `vmid` and `replace_vmid`, or a VMID out of range",
+            "description": "`restore_snapshot_not_ct`: the snapshot is not of a container or a virtual machine; `guest_config_unreadable`: the snapshot cannot be read; `restore_agent_outdated`: the agent cannot restore this kind of guest; `guest_plugin_missing`: the Lodestore plugin is not installed on the node, or for a virtual machine not current; `restore_storage_invalid`: the node has no such storage for the guest, or, for a virtual machine restored to its original storages, a disk has no storage on the node that holds `images` and no usable `fallback_storage`; `guest_ha_managed`: the guest to replace is an HA resource; `guest_target_unverifiable`: the node did not list every volume of the guest to replace; `guest_target_template`: the virtual machine to replace is a template",
             "content": {
               "application/json": {
                 "schema": {
@@ -9730,7 +9827,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "One of hookscript, lxc, bind_mount, device, privileged, features, args, network, firewall, unknown, section."
+            "description": "One of hookscript, lxc, bind_mount, device, privileged, features, args, network, firewall, unknown, section, hostpci, usb, snippet, iso_missing, not_in_snapshot."
           },
           "value": {
             "type": "string"
@@ -11476,17 +11573,23 @@
         "type": "object",
         "required": [
           "snapshot_id",
-          "target_host_id",
-          "storage"
+          "target_host_id"
         ],
         "properties": {
           "accept_unverified": {
             "type": "boolean",
-            "description": "Must be true to restore a snapshot that nothing signed as a new container; such a snapshot cannot replace one."
+            "description": "Must be true to restore a snapshot that nothing signed as a new guest; such a snapshot cannot replace one."
           },
           "confirm_other_guest": {
             "type": "boolean",
-            "description": "Must be true to replace a container with a snapshot of another guest, or when either has no `meta uid`."
+            "description": "Must be true to replace a guest with a snapshot of another guest, or when either has no `meta uid`."
+          },
+          "fallback_storage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Virtual machine only, and only without `storage`: the storage, holding `images`, for the disks whose own storage the node lacks or cannot use for them."
           },
           "replace_vmid": {
             "type": [
@@ -11494,15 +11597,18 @@
               "null"
             ],
             "format": "int32",
-            "description": "The VMID of the container to replace on the node.",
+            "description": "The VMID of the guest to replace on the node.",
             "minimum": 0
           },
           "snapshot_id": {
             "type": "string"
           },
           "storage": {
-            "type": "string",
-            "description": "The storage of the node for the volumes of the container; it must hold `rootdir`."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The storage of the node for the volumes. A container needs it, and the storage must hold `rootdir`. A virtual machine may leave it out for «Original»: each disk stays on its own storage when the node has it and it holds `images`, and the others go to `fallback_storage`. With it, every disk goes to this storage, which must hold `images`."
           },
           "target_host_id": {
             "type": "string",
@@ -11514,7 +11620,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "The VMID of a new container. Give either `vmid` or `replace_vmid`.",
+            "description": "The VMID of a new guest. Give either `vmid` or `replace_vmid`.",
             "minimum": 0
           }
         }
@@ -11523,12 +11629,17 @@
         "type": "object",
         "description": "The guest a restore job creates or replaces.",
         "required": [
+          "kind",
           "node",
           "vmid",
           "storage",
           "replace"
         ],
         "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`ct` or `vm`."
+          },
           "node": {
             "type": "string"
           },
@@ -11640,7 +11751,7 @@
             "items": {
               "$ref": "#/components/schemas/ReplaceTarget"
             },
-            "description": "Containers on nodes that allow replacing a guest."
+            "description": "Guests of the snapshot's kind on nodes that allow replacing a guest."
           },
           "snapshot_guest": {
             "$ref": "#/components/schemas/SnapshotGuest"
@@ -11654,7 +11765,7 @@
           },
           "storages": {
             "type": "object",
-            "description": "Storages for containers (`rootdir`) by host id.",
+            "description": "Storages by host id: for containers those with `rootdir`, for virtual machines those with `images`.",
             "additionalProperties": {
               "type": "array",
               "items": {
@@ -13915,11 +14026,16 @@
           "ha_managed",
           "other_guest",
           "volumes",
-          "volumes_truncated"
+          "volumes_truncated",
+          "has_snapshots"
         ],
         "properties": {
           "ha_managed": {
             "type": "boolean"
+          },
+          "has_snapshots": {
+            "type": "boolean",
+            "description": "The guest has Proxmox snapshots; a virtual machine with them cannot be replaced."
           },
           "host_id": {
             "type": "string"
@@ -13942,7 +14058,7 @@
               "string",
               "null"
             ],
-            "description": "The `meta uid` of the container; absent when it has none."
+            "description": "The `meta uid` of the guest; absent when it has none."
           },
           "running": {
             "type": "boolean"
@@ -13960,7 +14076,7 @@
           },
           "volumes_truncated": {
             "type": "boolean",
-            "description": "The node did not list every volume; such a container cannot be replaced."
+            "description": "The node did not list every volume; such a guest cannot be replaced."
           }
         }
       },
@@ -16333,7 +16449,7 @@
         "properties": {
           "agent": {
             "type": "boolean",
-            "description": "The node has an agent that can restore containers."
+            "description": "The node has an agent that can restore this kind of guest."
           },
           "host_id": {
             "type": [
@@ -16391,16 +16507,21 @@
         "required": [
           "key",
           "value",
-          "destroyed_without_copy"
+          "destroyed_without_copy",
+          "kept_unused"
         ],
         "properties": {
           "destroyed_without_copy": {
             "type": "boolean",
-            "description": "A replace destroys this volume and the snapshot holds no copy of it."
+            "description": "A replace destroys this volume and the snapshot holds no copy of it. Container only."
+          },
+          "kept_unused": {
+            "type": "boolean",
+            "description": "Virtual machine only: the restore does not write this slot, so Proxmox VE keeps the disk as `unusedN`. A slot the snapshot fills, its cloud-init drive included, is freed. Always false for a container."
           },
           "key": {
             "type": "string",
-            "description": "`rootfs`, `mpN` or `unusedN`."
+            "description": "`rootfs`, `mpN` or `unusedN` of a container; the slot of a disk of a virtual machine."
           },
           "size_bytes": {
             "type": [
@@ -16572,6 +16693,63 @@
         "properties": {
           "token": {
             "type": "string"
+          }
+        }
+      },
+      "VmConfigPreview": {
+        "type": "object",
+        "description": "A virtual machine snapshot and its configuration through the filter the\nagent applies. A preview: the agent filters the configuration itself and\nreports what it dropped in the job.",
+        "required": [
+          "network",
+          "bridges_checked",
+          "kept_count",
+          "dropped",
+          "new_mac_nets"
+        ],
+        "properties": {
+          "bridges_checked": {
+            "type": "boolean",
+            "description": "The bridges were checked against the node of `host_id`."
+          },
+          "dropped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DroppedKey"
+            }
+          },
+          "kept_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lines of the configuration that stay.",
+            "minimum": 0
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GuestConfigLine"
+            },
+            "description": "The network interfaces that stay."
+          },
+          "new_mac_nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The `netN` that get a new MAC address."
+          },
+          "vmid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
