@@ -1166,21 +1166,6 @@ vm_uuid() {
 
 # ---- scenarios: suite vm-restore -----------------------------------------
 
-# Not a check: records which directive of the sandbox of the agent keeps a machine with a
-# NIC from starting. vzdump of a stopped machine failed in the lab with "QEMU exited with
-# code 1" for machines with a NIC only.
-vm_diag_sandboxed_start() {
-  local vmid=998 prop out
-  on_node node_vm_stopped "$vmid" "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio,bridge=vmbr0
-  for prop in none ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes NoNewPrivileges=yes \
-    PrivateTmp=yes ProtectClock=yes ProtectHostname=yes ProtectKernelLogs=yes LockPersonality=yes RestrictRealtime=yes \
-    'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' SystemCallArchitectures=native; do
-    out=$(on_node node_diag_start "$vmid" "$prop" 2>&1 || true)
-    echo "$prop: $out"
-    row "$scenario" "start with a NIC under $prop" - - "-" "$out" - -
-  done
-}
-
 # A Debian machine with hostile keys: it boots, is backed up stopped, comes back
 # as a new VM with the same disk bytes, without the keys, and boots again.
 vm_restore_new() {
@@ -1188,16 +1173,14 @@ vm_restore_new() {
   uuid=$(on_node node_uuid)
   on_node node_vm_from_image "$src" "$vm_kvm" "$uuid" "$DEBIAN_NODE_IMAGE"
   on_node node_plant_hostile_vm_keys "$src"
-  on_node node_vm_snapshot "$src" e2e
   vm_start "$src"
   vm_login_wait "$src"
   row "$scenario" "baseline boot of VM $src" scsi0 local-lvm "serial socket $login_socket" "login prompt in $login_secs s (kvm $vm_kvm)" - "$login_secs"
-  # Backed up while it runs: vzdump of a stopped VM that has a NIC starts QEMU under the sandbox of the agent
-  # and QEMU exits with code 1 (see vm_diag_sandboxed_start); the guest keeps writing, so the disk of the
-  # snapshot, read back with `lode restore`, is the one to compare with.
+  on_node node_vm_shutdown "$src"
+  on_node node_vm_snapshot "$src" e2e
   vm_policy "$p" "$src"
   vm_backup "$p"
-  want=$(snapshot_disk_sum "$last_snap" scsi0)
+  want=$(volume_sum "$src" scsi0)
   vm_restore_to "$new"
   res=$(api GET "/api/v1/jobs/$rjob")
   jq '.restore_result.guest' <<<"$res"
@@ -1251,22 +1234,6 @@ node_vm_stopped() {
   local vmid=$1 kvm=$2
   shift 2
   qm create "$vmid" --name "e2e$vmid" --memory 128 --kvm "$kvm" "$@" </dev/null
-}
-
-# Starts a machine with a NIC, alone or under one property of the systemd sandbox of the
-# agent (vzdump starts QEMU for a stopped machine as a child of the agent), and prints
-# the exit code and the first words of the output.
-node_diag_start() {
-  local vmid=$1 prop=$2 out rc
-  if [ "$prop" = none ]; then
-    out=$(qm start "$vmid" </dev/null 2>&1)
-    rc=$?
-  else
-    out=$(systemd-run --wait --collect --pipe --quiet -p "$prop" qm start "$vmid" </dev/null 2>&1)
-    rc=$?
-  fi
-  qm stop "$vmid" --skiplock 1 --timeout 5 </dev/null >/dev/null 2>&1 || true
-  echo "exit $rc $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
 }
 
 # Builds a guest disk on the whole volume of scsi0: an LVM physical volume with
@@ -1452,7 +1419,7 @@ vm_restore_replace() {
   local src=960 tgt=961 p=vm960 mac_t=AA:BB:CC:00:00:02 uuid_t uuid_s want got unused_vol unused_sum conf job
   uuid_s=$(on_node node_uuid)
   uuid_t=$(on_node node_uuid)
-  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --smbios1 "uuid=$uuid_s"
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio=AA:BB:CC:00:00:01,bridge=vmbr0 --smbios1 "uuid=$uuid_s"
   remote 1 node_vm_pattern "$src" scsi0 A 4 4
   vm_policy "$p" "$src"
   vm_backup "$p"
@@ -1709,7 +1676,6 @@ vm_restore_stall() {
 
 suite_vm_restore() {
   vm_restore_prepare
-  run_scenario vm_diag_sandboxed_start
   run_scenario vm_restore_new
   run_scenario vm_filter_differential
   run_scenario vm_restore_replace
