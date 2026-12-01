@@ -600,6 +600,7 @@ pub(crate) fn replace(uid: &str, confirm: Option<(&str, &str)>) -> GuestTarget {
             snapshot_pve_uid: s.into(),
             target_pve_uid: t.into(),
         }),
+        ..Default::default()
     }
 }
 

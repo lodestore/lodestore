@@ -39,6 +39,7 @@ mod store;
 pub(crate) mod stream;
 pub mod throttle;
 pub mod vm_backup;
+pub mod vm_restore;
 
 use store::{ACCEPTED, FINISHED, JobRecord, JobStore, RUNNING};
 
@@ -128,6 +129,7 @@ pub struct JobHub {
     stdin_max_runtime_s: AtomicU64,
     discovery: OnceLock<Discovery>,
     pve: OnceLock<ct_backup::PveJobs>,
+    vm_restore: OnceLock<vm_restore::VmRestoreEnv>,
 }
 
 /// What a job executor gets: report phases, events and the final result, and
@@ -159,6 +161,10 @@ impl JobCtx {
 
     pub fn pve(&self) -> Option<&ct_backup::PveJobs> {
         self.hub.pve.get()
+    }
+
+    pub fn vm_restore(&self) -> Option<&vm_restore::VmRestoreEnv> {
+        self.hub.vm_restore.get()
     }
 
     /// Proxy settings the session was started with, for connections a job
@@ -313,6 +319,7 @@ impl JobHub {
             stdin_max_runtime_s: AtomicU64::new(0),
             discovery: OnceLock::new(),
             pve: OnceLock::new(),
+            vm_restore: OnceLock::new(),
         }))
     }
 
@@ -333,6 +340,10 @@ impl JobHub {
     /// What container jobs need on a Proxmox VE node; set once.
     pub fn set_pve(&self, pve: ct_backup::PveJobs) {
         let _ = self.pve.set(pve);
+    }
+
+    pub fn set_vm_restore(&self, env: vm_restore::VmRestoreEnv) {
+        let _ = self.vm_restore.set(env);
     }
 
     /// The server channel jobs and update downloads share; the session loop keeps it current.
