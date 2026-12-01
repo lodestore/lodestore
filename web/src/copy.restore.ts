@@ -86,6 +86,8 @@ export const restore = {
 		container: (vmid: number | null | undefined, name?: string | null) =>
 			vmid == null ? "CT" : name ? `CT ${vmid} · ${name}` : `CT ${vmid}`,
 		volume: (key: string, size: string) => `${key} ${size}`,
+		vm: (vmid: number | null | undefined, name?: string | null) =>
+			vmid == null ? "VM" : name ? `VM ${vmid} · ${name}` : `VM ${vmid}`,
 	},
 	snapshot: {
 		openFailed: (message?: string) =>
@@ -432,6 +434,37 @@ export const restore = {
 			`No storage on ${node} can hold VM disks`,
 		confirmNew: (vmid: number | string) => `Restore as VM ${vmid}`,
 		unverifiedConfirm: "Restore this unsigned snapshot as a new VM",
+		asNew: "New VM",
+		asReplace: "Replace an existing VM",
+		replaceTarget: "VM",
+		replaceUnsigned: "An unsigned snapshot cannot replace an existing VM.",
+		targetLabel: (
+			vmid: number,
+			name: string | null | undefined,
+			node: string,
+			state: string,
+		) => `VM ${vmid}${name ? ` · ${name}` : ""} on ${node} · ${state}`,
+		hasSnapshotsState: "has Proxmox snapshots",
+		replaceWarningTitle: (vmid: number, name?: string | null) =>
+			`All disks of VM ${vmid}${name ? ` · ${name}` : ""} are replaced with the snapshot`,
+		replaceWarningBody: (vmid: number) =>
+			`VMID ${vmid} and its MAC addresses stay.`,
+		unusedKept: (disk: string, size: string | undefined) =>
+			`${disk} (not in the snapshot${size ? `, ${size}` : ""}) stays attached as an unused disk.`,
+		replaceFailureRisk: "If the restore fails, the replaced disks are lost.",
+		replaceConfirm: (
+			vmid: number,
+			name: string | null | undefined,
+			node: string,
+		) => `Replace VM ${vmid}${name ? ` · ${name}` : ""} on ${node}`,
+		replaceButton: (vmid: number) => `Replace VM ${vmid}`,
+		otherGuest: (vmid: number) =>
+			`This snapshot is of another VM than VM ${vmid}. Replacing it puts that VM's disks into VM ${vmid}.`,
+		otherGuestUnknown:
+			"This snapshot doesn't say which VM it came from. Check that it is the right one before you replace.",
+		factsStale: "The node hasn't reported its VMs recently. Retry in a minute.",
+		targetUnverifiable: (vmid: number) =>
+			`VM ${vmid} has too many disks to check. Replace it in Proxmox instead.`,
 		effectsTitle: "The new VM",
 		effects: {
 			stopped: "Stays stopped and won't start on boot",

@@ -1,5 +1,5 @@
 import { Lock, Network, Power, RefreshCw, TriangleAlert } from "lucide-react";
-import { useId, useState } from "react";
+import { useState } from "react";
 import { useContainerPreview } from "@/api/gen/endpoints";
 import type {
 	GuestRestoreBody,
@@ -10,22 +10,24 @@ import type {
 import { TextWithPaths } from "@/components/path-text";
 import { DroppedKeys, KeyRows } from "@/components/restore/dropped-keys";
 import {
+	ConfirmCheckbox,
 	GuestRestoreDialog,
 	GuestTargetsLoader,
 	NewGuestFields,
+	ReplaceTargetSelect,
+	RestoreAsChoice,
+	replaceHelp,
 	Section,
 	SubmitAlert,
 	submitMessage,
-	UnverifiedConfirm,
+	targetKey,
 	useGuestRestoreStart,
 	useVmidField,
 } from "@/components/restore/guest-restore-parts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
 	Select,
 	SelectContent,
@@ -40,7 +42,6 @@ import { formatBytes, formatDateTime } from "@/lib/format";
 import { shortId } from "@/lib/snapshot";
 
 const text = copy.restore.container;
-const keyOf = (target: ReplaceTarget) => `${target.host_id}:${target.vmid}`;
 const blocked = (target: ReplaceTarget) => target.running || target.ha_managed;
 const mountPoint = (value: string) => /(?:^|,)mp=([^,]+)/.exec(value)?.[1];
 
@@ -66,7 +67,6 @@ function Form({
 	reload: () => void;
 	onDone: () => void;
 }) {
-	const id = useId();
 	const { create, takenByServer, send } = useGuestRestoreStart(onDone);
 	const guest = targets.snapshot_guest;
 	const unverified = snapshot.verified_by == null;
@@ -94,12 +94,12 @@ function Form({
 
 	const [pickedTarget, setPickedTarget] = useState<string>();
 	const target =
-		targets.replace.find((t) => keyOf(t) === pickedTarget) ??
+		targets.replace.find((t) => targetKey(t) === pickedTarget) ??
 		(pickedTarget === undefined
 			? targets.replace.find((t) => !blocked(t) && !t.other_guest)
 			: undefined);
 	const [confirmedFor, setConfirmedFor] = useState<string>();
-	const confirmKey = target && `${keyOf(target)}@${stamp}`;
+	const confirmKey = target && `${targetKey(target)}@${stamp}`;
 	const confirmed = confirmKey !== undefined && confirmedFor === confirmKey;
 	const targetStorages = targets.storages[target?.host_id ?? ""] ?? [];
 	const rootStorage = target?.volumes
@@ -196,7 +196,7 @@ function Form({
 			<div className="-mx-6 -my-1 flex min-h-0 flex-col gap-6 overflow-y-auto px-6 py-1">
 				<div className="flex flex-col gap-4">
 					{unverified && !replacing && (
-						<UnverifiedConfirm
+						<ConfirmCheckbox
 							checked={acceptUnverified}
 							onChange={setAcceptUnverified}
 							label={text.unverifiedConfirm}
@@ -214,84 +214,35 @@ function Form({
 						</p>
 					</div>
 
-					<div className="flex flex-col gap-2">
-						<Label id={`${id}-as`}>{text.restoreAs}</Label>
-						<RadioGroup
-							aria-labelledby={`${id}-as`}
-							value={replacing ? "replace" : "new"}
-							onValueChange={(value) => {
-								setWantReplace(value === "replace");
+					<RestoreAsChoice
+						replacing={replacing}
+						onChange={(replace) => {
+							setWantReplace(replace);
+							setConfirmedFor(undefined);
+							create.reset();
+						}}
+						newLabel={text.asNew}
+						replaceLabel={text.asReplace}
+						help={
+							replaceOff || unverified
+								? replaceHelp(replaceOff, nodeName, text.replaceUnsigned)
+								: undefined
+						}
+					/>
+
+					{replacing ? (
+						<ReplaceTargetSelect
+							label={text.replaceTarget}
+							targets={targets.replace}
+							selected={target}
+							onChange={(value) => {
+								setPickedTarget(value);
 								setConfirmedFor(undefined);
 								create.reset();
 							}}
-							className="gap-4"
-						>
-							<div className="flex items-center gap-2">
-								<RadioGroupItem value="new" id={`${id}-new`} />
-								<Label htmlFor={`${id}-new`}>{text.asNew}</Label>
-							</div>
-							<div className="flex items-start gap-2">
-								<RadioGroupItem
-									value="replace"
-									id={`${id}-replace`}
-									className="mt-px"
-									disabled={replaceOff || unverified}
-									aria-describedby={
-										replaceOff || unverified ? `${id}-replace-help` : undefined
-									}
-								/>
-								<div className="flex min-w-0 flex-col gap-1">
-									<Label htmlFor={`${id}-replace`}>{text.asReplace}</Label>
-									{(replaceOff || unverified) && (
-										<p
-											id={`${id}-replace-help`}
-											className="text-sm text-muted-foreground"
-										>
-											{replaceOff ? (
-												<>
-													{text.replaceOffHead(nodeName)}{" "}
-													<code className="font-mono">
-														{text.replaceOffCommand}
-													</code>{" "}
-													{text.replaceOffTail}
-												</>
-											) : (
-												text.replaceUnsigned
-											)}
-										</p>
-									)}
-								</div>
-							</div>
-						</RadioGroup>
-					</div>
-
-					{replacing ? (
-						<div className="flex flex-col gap-2">
-							<Label htmlFor={`${id}-target`}>{text.replaceTarget}</Label>
-							<Select
-								value={target ? keyOf(target) : ""}
-								onValueChange={(value) => {
-									setPickedTarget(value);
-									setConfirmedFor(undefined);
-									create.reset();
-								}}
-							>
-								<SelectTrigger id={`${id}-target`} className="h-10 w-full">
-									<SelectValue placeholder={text.choose} />
-								</SelectTrigger>
-								<SelectContent>
-									{targets.replace.map((t) => (
-										<SelectItem
-											key={keyOf(t)}
-											value={keyOf(t)}
-											disabled={blocked(t)}
-										>
-											{targetLabel(t)}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
+							blocked={blocked}
+							labelOf={targetLabel}
+						/>
 					) : (
 						<NewGuestFields
 							nodes={nodes}
@@ -376,22 +327,17 @@ function Form({
 									)}
 								</AlertDescription>
 							</Alert>
-							<div className="flex items-start gap-2">
-								<Checkbox
-									id={`${id}-confirm`}
-									checked={confirmed}
-									onCheckedChange={(value) =>
-										setConfirmedFor(value === true ? confirmKey : undefined)
-									}
-									className="mt-px"
-								/>
-								<Label
-									htmlFor={`${id}-confirm`}
-									className="leading-snug font-normal"
-								>
-									{text.replaceConfirm(target.vmid, target.name, target.node)}
-								</Label>
-							</div>
+							<ConfirmCheckbox
+								checked={confirmed}
+								onChange={(value) =>
+									setConfirmedFor(value ? confirmKey : undefined)
+								}
+								label={text.replaceConfirm(
+									target.vmid,
+									target.name,
+									target.node,
+								)}
+							/>
 						</>
 					)}
 

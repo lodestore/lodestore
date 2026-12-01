@@ -186,6 +186,8 @@ export const jobs = {
 			`Restore of ${src} as ${dst}`,
 		containerReplace: (src: string, dst: string) =>
 			`Restore of ${src} over ${dst}`,
+		vmRestore: (src: string, dst: string) => `Restore of ${src} as ${dst}`,
+		vmReplace: (src: string, dst: string) => `Restore of ${src} over ${dst}`,
 		downloadOf: "Download of snapshot",
 		lastUpdate: (time: string) => `Last update ${time}`,
 		scanningNote:
@@ -285,6 +287,7 @@ export const jobs = {
 		sourceHost: "Source host",
 		node: "Node",
 		container: "Container",
+		vm: "VM",
 		containerValue: (label: string, storage: string) => `${label}, ${storage}`,
 		sourceOnNode: (label: string, node: string) => `${label} on ${node}`,
 		droppedTitle: (n: number) => `Config keys not restored · ${n}`,
@@ -292,6 +295,7 @@ export const jobs = {
 		droppedCut: (shown: number) => `Showing the first ${shown}.`,
 		docsLabel: "Why Lodestore drops these keys",
 		docsUrl: "https://lodestore.dev/docs/guides/proxmox-containers/",
+		vmDocsUrl: "https://lodestore.dev/docs/guides/proxmox-vms/",
 		networkKept: "Network interfaces kept",
 		containerEffects: {
 			stopped: (vmid: number) => `CT ${vmid} is stopped, start on boot is off`,
@@ -300,6 +304,12 @@ export const jobs = {
 			newMacs: (nets: string) => `New MAC addresses on ${nets}`,
 			unprivileged: (base: number | null | undefined) =>
 				base == null ? "Unprivileged" : `Unprivileged, 0 → ${base}`,
+		},
+		vmEffects: {
+			stopped: (vmid: number) => `VM ${vmid} is stopped, start on boot is off`,
+			replaced: (vmid: number) =>
+				`All disks of VM ${vmid} were replaced with the snapshot`,
+			newMacs: (nets: string) => `New MAC addresses on ${nets}`,
 		},
 		destination: "Destination",
 		copyDestination: "destination",
@@ -424,6 +434,8 @@ export const jobs = {
 			`The host could not read from storage. The temporary access link expired or was refused. Check that ${host} can reach the bucket, then restore again.`,
 		guestInPlaceDisabled: (host: string) =>
 			`Replacing containers is turned off on ${host}. Run lodestore-agent pve install --allow-guest-in-place on the node, then restore again.`,
+		vmInPlaceDisabled: (host: string) =>
+			`Replacing VMs is turned off on ${host}. Run lodestore-agent pve install --allow-guest-in-place on the node, then restore again.`,
 		guestRunning: (vmid: number) =>
 			`CT ${vmid} is running. Stop it in Proxmox, then try again.`,
 		guestHaManaged: (vmid: number) =>
