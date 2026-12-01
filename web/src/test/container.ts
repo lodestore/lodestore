@@ -108,6 +108,7 @@ const target = (
 	over: Partial<ReplaceTarget> = {},
 ): ReplaceTarget => ({
 	ha_managed: false,
+	has_snapshots: false,
 	host_id: NODE_1,
 	name,
 	node: "pve-01",
@@ -121,6 +122,7 @@ const target = (
 			value: "local-lvm:vm-200-disk-0,size=8G",
 			size_bytes: 8 * 1024 ** 3,
 			destroyed_without_copy: false,
+			kept_unused: false,
 		},
 	],
 	volumes_truncated: false,
@@ -135,18 +137,21 @@ export const withDestroyed = (vmid: number, name: string) =>
 				value: "local-lvm:vm-200-disk-0,size=8G",
 				size_bytes: 8 * 1024 ** 3,
 				destroyed_without_copy: false,
+				kept_unused: false,
 			},
 			{
 				key: "mp1",
 				value: "local-lvm:vm-200-disk-1,mp=/cache,size=2T,backup=0",
 				size_bytes: 2 * 1024 ** 4,
 				destroyed_without_copy: true,
+				kept_unused: false,
 			},
 			{
 				key: "unused0",
 				value: "local-lvm:vm-200-disk-2",
 				size_bytes: 4 * 1024 ** 3,
 				destroyed_without_copy: true,
+				kept_unused: false,
 			},
 		],
 	});
