@@ -265,6 +265,99 @@ impl Export for MemExport {
     }
 }
 
+pub trait AsyncExport {
+    fn size(&self) -> u64;
+    fn name(&self) -> &str;
+    fn read(
+        &mut self,
+        offset: u64,
+        len: u32,
+    ) -> impl Future<Output = std::result::Result<Vec<u8>, u32>>;
+}
+
+trait Source {
+    fn size(&self) -> u64;
+    fn name(&self) -> &str;
+    fn bitmaps(&self) -> Vec<&str>;
+    fn min_block(&self) -> u32;
+    async fn read(&mut self, offset: u64, len: u32) -> std::result::Result<Vec<u8>, u32>;
+    fn allocation(&mut self, offset: u64, len: u32) -> Vec<Descriptor>;
+    fn dirty(&mut self, name: &str, offset: u64, len: u32) -> Vec<Descriptor>;
+    fn refuses_allocation(&mut self, offset: u64, len: u32) -> bool;
+    fn accepts_trim(&self) -> bool;
+    fn trim(&mut self, offset: u64, len: u32) -> std::result::Result<(), u32>;
+}
+
+struct Blocking<'a, E>(&'a mut E);
+
+impl<E: Export> Source for Blocking<'_, E> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn bitmaps(&self) -> Vec<&str> {
+        self.0.bitmaps()
+    }
+    fn min_block(&self) -> u32 {
+        self.0.min_block()
+    }
+    async fn read(&mut self, offset: u64, len: u32) -> std::result::Result<Vec<u8>, u32> {
+        self.0.read(offset, len)
+    }
+    fn allocation(&mut self, offset: u64, len: u32) -> Vec<Descriptor> {
+        self.0.allocation(offset, len)
+    }
+    fn dirty(&mut self, name: &str, offset: u64, len: u32) -> Vec<Descriptor> {
+        self.0.dirty(name, offset, len)
+    }
+    fn refuses_allocation(&mut self, offset: u64, len: u32) -> bool {
+        self.0.refuses_allocation(offset, len)
+    }
+    fn accepts_trim(&self) -> bool {
+        self.0.accepts_trim()
+    }
+    fn trim(&mut self, offset: u64, len: u32) -> std::result::Result<(), u32> {
+        self.0.trim(offset, len)
+    }
+}
+
+struct Remote<'a, E>(&'a mut E);
+
+impl<E: AsyncExport> Source for Remote<'_, E> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn bitmaps(&self) -> Vec<&str> {
+        Vec::new()
+    }
+    fn min_block(&self) -> u32 {
+        1
+    }
+    async fn read(&mut self, offset: u64, len: u32) -> std::result::Result<Vec<u8>, u32> {
+        self.0.read(offset, len).await
+    }
+    fn allocation(&mut self, _offset: u64, len: u32) -> Vec<Descriptor> {
+        vec![Descriptor { len, flags: 0 }]
+    }
+    fn dirty(&mut self, _name: &str, _offset: u64, _len: u32) -> Vec<Descriptor> {
+        Vec::new()
+    }
+    fn refuses_allocation(&mut self, _offset: u64, _len: u32) -> bool {
+        false
+    }
+    fn accepts_trim(&self) -> bool {
+        false
+    }
+    fn trim(&mut self, _offset: u64, _len: u32) -> std::result::Result<(), u32> {
+        Err(EPERM)
+    }
+}
+
 enum Context {
     Allocation,
     Dirty(String),
@@ -315,7 +408,7 @@ async fn option<S, E>(
 ) -> Result<Flow>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    E: Export,
+    E: Source,
 {
     if read_u64(stream).await? != IHAVEOPT {
         return Err(Error::Protocol("bad option magic".into()));
@@ -406,7 +499,7 @@ fn error_chunk(cookie: u64, errno: u32) -> Vec<u8> {
     structured_chunk(REPLY_FLAG_DONE, REPLY_ERROR, cookie, &payload)
 }
 
-fn range_errno<E: Export>(export: &E, offset: u64, length: u32) -> Option<u32> {
+fn range_errno<E: Source>(export: &E, offset: u64, length: u32) -> Option<u32> {
     let in_range = offset
         .checked_add(u64::from(length))
         .is_some_and(|end| length != 0 && end <= export.size());
@@ -420,10 +513,26 @@ fn range_errno<E: Export>(export: &E, offset: u64, length: u32) -> Option<u32> {
     None
 }
 
-pub async fn serve<S, E>(mut stream: S, export: &mut E, limits: &Limits) -> Result<()>
+pub async fn serve<S, E>(stream: S, export: &mut E, limits: &Limits) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     E: Export,
+{
+    run(stream, &mut Blocking(export), limits).await
+}
+
+pub async fn serve_async<S, E>(stream: S, export: &mut E, limits: &Limits) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    E: AsyncExport,
+{
+    run(stream, &mut Remote(export), limits).await
+}
+
+async fn run<S, E>(mut stream: S, export: &mut E, limits: &Limits) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    E: Source,
 {
     let mut greeting = Vec::with_capacity(18);
     greeting.extend_from_slice(&NBDMAGIC.to_be_bytes());
@@ -475,7 +584,7 @@ where
         };
         let reply = match ty {
             CMD_DISC => return Ok(()),
-            CMD_READ => read_reply(export, limits, cookie, offset, length),
+            CMD_READ => read_reply(export, limits, cookie, offset, length).await,
             CMD_BLOCK_STATUS => status_reply(export, limits, &session, cookie, offset, length),
             CMD_WRITE => {
                 if u64::from(length) > u64::from(limits.max_read) {
@@ -497,7 +606,7 @@ where
     }
 }
 
-fn trim_reply<E: Export>(export: &mut E, cookie: u64, offset: u64, length: u32) -> Vec<u8> {
+fn trim_reply<E: Source>(export: &mut E, cookie: u64, offset: u64, length: u32) -> Vec<u8> {
     if let Some(errno) = range_errno(export, offset, length) {
         return error_chunk(cookie, errno);
     }
@@ -507,11 +616,11 @@ fn trim_reply<E: Export>(export: &mut E, cookie: u64, offset: u64, length: u32) 
     }
 }
 
-fn read_max<E: Export>(export: &E, limits: &Limits) -> u32 {
+fn read_max<E: Source>(export: &E, limits: &Limits) -> u32 {
     limits.max_read.max(export.min_block().max(512))
 }
 
-fn read_reply<E: Export>(
+async fn read_reply<E: Source>(
     export: &mut E,
     limits: &Limits,
     cookie: u64,
@@ -524,7 +633,7 @@ fn read_reply<E: Export>(
     if let Some(errno) = range_errno(export, offset, length) {
         return error_chunk(cookie, errno);
     }
-    match export.read(offset, length) {
+    match export.read(offset, length).await {
         Ok(data) if data.len() as u64 == u64::from(length) => {
             let mut payload = offset.to_be_bytes().to_vec();
             payload.extend_from_slice(&data);
@@ -535,7 +644,7 @@ fn read_reply<E: Export>(
     }
 }
 
-fn status_reply<E: Export>(
+fn status_reply<E: Source>(
     export: &mut E,
     limits: &Limits,
     session: &Session,

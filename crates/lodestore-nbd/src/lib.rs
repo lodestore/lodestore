@@ -9,7 +9,7 @@ pub mod wire;
 
 pub use client::{BlockSize, BlockStatus, Client, Descriptor, TrimOutcome};
 pub use limits::Limits;
-pub use server::{Export, MemExport, serve};
+pub use server::{AsyncExport, Export, MemExport, serve, serve_async};
 pub use source::NbdSource;
 pub use uri::{NbdUri, is_nbd_uri};
 
