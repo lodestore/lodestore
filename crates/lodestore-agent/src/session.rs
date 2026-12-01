@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -149,6 +149,10 @@ pub async fn run_with(
     let (paths, pve_root) = (args.paths.clone(), discovery.pve_root.clone());
     let _ = tokio::task::spawn_blocking(move || {
         crate::jobs::ct_restore::clean_stale_staging_at_start(&paths, &pve_root);
+        crate::pve::nbd::clean_stale_devices(
+            Path::new(crate::pve::nbd::RESTORE_RUN_ROOT),
+            &crate::pve::nbd::QemuNbd::default(),
+        );
     })
     .await;
     let hub = JobHub::open(&args.paths, &first.agent_id)?;

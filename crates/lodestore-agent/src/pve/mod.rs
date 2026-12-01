@@ -3,6 +3,7 @@
 //! provider and the storage plugin.
 
 pub mod install;
+pub mod nbd;
 pub mod qmp;
 pub mod socket;
 
