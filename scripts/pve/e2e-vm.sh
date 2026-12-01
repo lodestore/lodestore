@@ -99,7 +99,7 @@ node_volid() {
 # sha256 of the volume of a disk as the guest sees it.
 node_vm_sum() {
   set -euo pipefail
-  local vmid=$1 dev=$2 volid path fmt tmp pool image
+  local vmid=$1 dev=$2 len=${3:-} volid path fmt tmp pool image
   volid=$(node_volid "$vmid" "$dev")
   [ -n "$volid" ] || { echo "VM $vmid has no disk $dev" >&2; exit 1; }
   case $volid in
@@ -120,6 +120,7 @@ node_vm_sum() {
   esac
   tmp=/var/tmp/e2e-sum-$vmid-$dev.raw
   qemu-img convert -U -f "$fmt" -O raw "$path" "$tmp" >&2
+  [ -z "$len" ] || truncate -s "$len" "$tmp"
   sha256sum "$tmp" | cut -d ' ' -f 1
   rm -f "$tmp"
 }
@@ -354,7 +355,7 @@ vm_write() {
 volume_sum() {
   local n
   n=$(vm_node "$1")
-  remote "$n" node_vm_sum "$1" "$2"
+  remote "$n" node_vm_sum "$1" "$2" "${3:-}"
 }
 
 snapshot_disk_sum() {
@@ -1166,21 +1167,6 @@ vm_uuid() {
 
 # ---- scenarios: suite vm-restore -----------------------------------------
 
-# Not a check: records which directive of the sandbox of the agent keeps a machine with a
-# NIC from starting. vzdump of a stopped machine failed in the lab with "QEMU exited with
-# code 1" for machines with a NIC only.
-vm_diag_sandboxed_start() {
-  local vmid=998 prop out
-  on_node node_vm_stopped "$vmid" "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio,bridge=vmbr0
-  for prop in none ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes NoNewPrivileges=yes \
-    PrivateTmp=yes ProtectClock=yes ProtectHostname=yes ProtectKernelLogs=yes LockPersonality=yes RestrictRealtime=yes \
-    'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' SystemCallArchitectures=native; do
-    out=$(on_node node_diag_start "$vmid" "$prop" 2>&1 || true)
-    echo "$prop: $out"
-    row "$scenario" "start with a NIC under $prop" - - "-" "$out" - -
-  done
-}
-
 # A Debian machine with hostile keys: it boots, is backed up stopped, comes back
 # as a new VM with the same disk bytes, without the keys, and boots again.
 vm_restore_new() {
@@ -1188,16 +1174,14 @@ vm_restore_new() {
   uuid=$(on_node node_uuid)
   on_node node_vm_from_image "$src" "$vm_kvm" "$uuid" "$DEBIAN_NODE_IMAGE"
   on_node node_plant_hostile_vm_keys "$src"
-  on_node node_vm_snapshot "$src" e2e
   vm_start "$src"
   vm_login_wait "$src"
   row "$scenario" "baseline boot of VM $src" scsi0 local-lvm "serial socket $login_socket" "login prompt in $login_secs s (kvm $vm_kvm)" - "$login_secs"
-  # Backed up while it runs: vzdump of a stopped VM that has a NIC starts QEMU under the sandbox of the agent
-  # and QEMU exits with code 1 (see vm_diag_sandboxed_start); the guest keeps writing, so the disk of the
-  # snapshot, read back with `lode restore`, is the one to compare with.
+  on_node node_vm_shutdown "$src"
+  on_node node_vm_snapshot "$src" e2e
   vm_policy "$p" "$src"
   vm_backup "$p"
-  want=$(snapshot_disk_sum "$last_snap" scsi0)
+  want=$(volume_sum "$src" scsi0)
   vm_restore_to "$new"
   res=$(api GET "/api/v1/jobs/$rjob")
   jq '.restore_result.guest' <<<"$res"
@@ -1216,7 +1200,9 @@ vm_restore_new() {
   uuid_new=$(vm_uuid "$new")
   [ -n "$uuid_new" ] && [ "$uuid_new" != "$uuid" ] || fail "VM $new has the smbios1 uuid '$uuid_new' of VM $src"
   reasons=$(jq -r '[.restore_result.guest.dropped[] | .reason] | join(",")' <<<"$res")
-  for key in args hookscript snippet section; do
+  # No `section`: vzdump stops copying the configuration at the first snapshot section, so the
+  # snapshot has `parent:` but no section to drop; the configuration above is checked for both.
+  for key in args hookscript snippet; do
     jq -e --arg r "$key" '.restore_result.guest.dropped | any(.reason == $r)' <<<"$res" >/dev/null ||
       fail "the job report names no dropped key for the reason $key (reasons: $reasons)"
   done
@@ -1240,7 +1226,7 @@ vm_filter_differential() {
     fail "the filter of VM configurations has violations against the parser of Proxmox VE"
   }
   printf '%s\n' "$out" | tail -n 5
-  row "$scenario" "filter_vm against PVE::QemuServer" - - "$(wc -l <"$vm_corpus") cases" "0 violations" - -
+  row "$scenario" "filter_vm against PVE::QemuServer" - - "$(wc -l <"$vm_corpus") cases" "$(printf '%s\n' "$out" | tail -n 1 | sed 's/^checked [0-9]* configurations against PVE::QemuServer: //')" - -
 }
 
 # ---- the restore suites: replace, refusals, disks, guest LVM, slow and stalled bucket ----
@@ -1251,22 +1237,6 @@ node_vm_stopped() {
   local vmid=$1 kvm=$2
   shift 2
   qm create "$vmid" --name "e2e$vmid" --memory 128 --kvm "$kvm" "$@" </dev/null
-}
-
-# Starts a machine with a NIC, alone or under one property of the systemd sandbox of the
-# agent (vzdump starts QEMU for a stopped machine as a child of the agent), and prints
-# the exit code and the first words of the output.
-node_diag_start() {
-  local vmid=$1 prop=$2 out rc
-  if [ "$prop" = none ]; then
-    out=$(qm start "$vmid" </dev/null 2>&1)
-    rc=$?
-  else
-    out=$(systemd-run --wait --collect --pipe --quiet -p "$prop" qm start "$vmid" </dev/null 2>&1)
-    rc=$?
-  fi
-  qm stop "$vmid" --skiplock 1 --timeout 5 </dev/null >/dev/null 2>&1 || true
-  echo "exit $rc $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
 }
 
 # Builds a guest disk on the whole volume of scsi0: an LVM physical volume with
@@ -1452,7 +1422,7 @@ vm_restore_replace() {
   local src=960 tgt=961 p=vm960 mac_t=AA:BB:CC:00:00:02 uuid_t uuid_s want got unused_vol unused_sum conf job
   uuid_s=$(on_node node_uuid)
   uuid_t=$(on_node node_uuid)
-  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --smbios1 "uuid=$uuid_s"
+  on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:1 --net0 virtio=AA:BB:CC:00:00:01,bridge=vmbr0 --smbios1 "uuid=$uuid_s"
   remote 1 node_vm_pattern "$src" scsi0 A 4 4
   vm_policy "$p" "$src"
   vm_backup "$p"
@@ -1517,13 +1487,13 @@ vm_restore_refusals() {
 # ---- scenarios: suite vm-restore-disks ------------------------------------
 
 vm_restore_multi_disk() {
-  local src=970 new=971 p=vm970 facts res conf want_s0 want_efi want_tpm got key
+  local src=970 new=971 p=vm970 facts res conf want_s0 want_efi want_tpm got key efi_len
   on_node node_vm_stopped "$src" "$vm_kvm" --bios ovmf --efidisk0 local-lvm:1,efitype=4m,pre-enrolled-keys=0 \
     --tpmstate0 local-lvm:1,version=v2.0 --scsi0 local-lvm:1 --scsi1 local-lvm:1,backup=0 \
     --ide2 none,media=cdrom --ide0 local:iso/e2e.iso,media=cdrom --ide1 local-lvm:cloudinit \
     --ciuser e2euser --ipconfig0 ip=192.168.77.9/24
   remote 1 node_vm_pattern "$src" scsi0 A 4 4
-  remote 1 node_vm_pattern "$src" efidisk0 E 1 1
+  remote 1 node_vm_pattern "$src" efidisk0 E 0 1
   remote 1 node_vm_pattern "$src" tpmstate0 T 1 1
   remote 1 node_vm_pattern "$src" scsi1 Z 1 1
   vm_policy "$p" "$src"
@@ -1534,7 +1504,12 @@ vm_restore_multi_disk() {
   done
   ! jq -e '[.disks[].name] | index("scsi1") != null' <<<"$facts" >/dev/null || fail "the snapshot has the disk scsi1 (backup=0)"
   want_s0=$(volume_sum "$src" scsi0)
-  want_efi=$(volume_sum "$src" efidisk0)
+  # Proxmox VE gives QEMU only the size of the OVMF variables template of an EFI disk on a raw
+  # volume (540672 bytes for efitype=4m), so vzdump reads that much of the 4 MiB volume and the
+  # comparison covers the same bytes.
+  efi_len=$(jq -r '.disks[] | select(.name == "efidisk0") | .size_bytes' <<<"$facts")
+  [ "$efi_len" -gt 0 ] || fail "the snapshot gives efidisk0 no size"
+  want_efi=$(volume_sum "$src" efidisk0 "$efi_len")
   want_tpm=$(volume_sum "$src" tpmstate0)
   vm_restore_to "$new"
   res=$(api GET "/api/v1/jobs/$rjob")
@@ -1555,9 +1530,9 @@ vm_restore_multi_disk() {
   grep -q '^ipconfig0: ip=192.168.77.9/24' <<<"$conf" || fail "VM $new lost ipconfig0"
   got=$(volume_sum "$new" scsi0)
   [ "$got" = "$want_s0" ] || fail "scsi0 of VM $new differs (sha256 $got, $want_s0)"
-  [ "$(volume_sum "$new" efidisk0)" = "$want_efi" ] || fail "efidisk0 of VM $new differs from the original"
+  [ "$(volume_sum "$new" efidisk0 "$efi_len")" = "$want_efi" ] || fail "the first $efi_len bytes of efidisk0 of VM $new differ from the original"
   [ "$(volume_sum "$new" tpmstate0)" = "$want_tpm" ] || fail "tpmstate0 of VM $new differs from the original"
-  row "$scenario" "restore as VM $new" "scsi0 efidisk0 tpmstate0" local-lvm "scsi1 not_in_snapshot, cdrom, ISO, cloud-init recreated" "sha256 of three disks equal" "${got:0:16}" "$rsecs"
+  row "$scenario" "restore as VM $new" "scsi0 efidisk0 tpmstate0" local-lvm "scsi1 not_in_snapshot, cdrom, ISO, cloud-init recreated" "sha256 of three disks equal (efidisk0: the $efi_len bytes vzdump reads)" "${got:0:16}" "$rsecs"
 }
 
 # A disk with a physical volume on the whole disk: while it is attached to the
@@ -1648,8 +1623,8 @@ vm_restore_sparse_slow() {
 }
 
 # MinIO is paused for 50 s as soon as the job has a device attached. A replace
-# lives through it (its read deadline is ten minutes); a new VM ends
-# qm_restore_failed, and nothing stays behind.
+# lives through it (its read deadline is ten minutes); a new VM either ends
+# qm_restore_failed with nothing left behind or finishes with the original bytes.
 vm_restore_stall() {
   local src=990 tgt=991 new=992 p=vm990 want got job state ec mark spid paused resumed fin left
   on_node node_vm_stopped "$src" "$vm_kvm" --scsi0 local-lvm:4
@@ -1673,8 +1648,11 @@ vm_restore_stall() {
   resumed=$(sed -n 's/^resumed //p' "$logs/stall-replace.log")
   fin=$(($(api GET "/api/v1/jobs/$job" | jq -r '.finished_at // 0') / 1000))
   [ -n "$paused" ] && [ -n "$resumed" ] || fail "MinIO was not paused: $(cat "$logs/stall-replace.log")"
-  grep -iE 'connection timed out|dead connection|shutting down sockets|I/O error' "$logs/dmesg-stall-replace.log" &&
+  # Only what comes before the agent detaches the device counts: after NBD_DISCONNECT the kernel
+  # shuts the sockets and its rescan of the gone device logs I/O errors.
+  sed '/NBD_DISCONNECT/,$d' "$logs/dmesg-stall-replace.log" | grep -iE 'connection timed out|dead connection|shutting down sockets|I/O error' &&
     fail "the kernel ended the nbd connection of the replace during the pause (A5 refuted)"
+  grep -q 'NBD_DISCONNECT' "$logs/dmesg-stall-replace.log" || fail "the kernel log of the replace has no NBD_DISCONNECT of the agent"
   [ "$state" = succeeded ] || [ "$state" = warnings ] || fail "the replace did not live through a 50 s pause of the bucket: $state, $(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""') (A5 refuted)"
   [ "$fin" -ge "$resumed" ] || fail "the replace ended before MinIO resumed: the pause did not hit the copy"
   got=$(volume_sum "$tgt" scsi0)
@@ -1694,10 +1672,23 @@ vm_restore_stall() {
   ec=$(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""')
   paused=$(sed -n 's/^paused //p' "$logs/stall-new.log")
   fin=$(($(api GET "/api/v1/jobs/$job" | jq -r '.finished_at // 0') / 1000))
-  [ "$state" = failed ] && [ "$ec" = qm_restore_failed ] ||
-    fail "the restore as a new VM ended $state ($ec) in a 50 s pause of the bucket, expected failed qm_restore_failed (A5)"
+  [ -n "$paused" ] || fail "MinIO was not paused: $(cat "$logs/stall-new.log")"
+  # The agent answers a read of a new VM with EIO after 25 s. The first lab run showed the kernel
+  # failing only a readahead with it and reading the page again after the pause, so the copy can
+  # also finish; then its bytes must be the original ones.
+  case $state/$ec in
+    succeeded/ | warnings/)
+      got=$(volume_sum "$new" scsi0)
+      [ "$got" = "$want" ] || fail "VM $new differs after the pause (sha256 $got, $want)"
+      row "$scenario" "new VM, MinIO paused 50 s" scsi0 local-lvm "dmesg: $(wc -l <"$logs/dmesg-stall-new.log") nbd lines, $(grep -c 'I/O error' "$logs/dmesg-stall-new.log" || true) I/O error" \
+        "$state after the pause, sha256 equal" "${got:0:16}" "$rsecs"
+      return 0
+      ;;
+    failed/qm_restore_failed) ;;
+    *) fail "the restore as a new VM ended $state ($ec) in a 50 s pause of the bucket, expected qm_restore_failed or the original bytes (A5)" ;;
+  esac
   row "$scenario" "new VM, MinIO paused 50 s" scsi0 local-lvm "dmesg: $(wc -l <"$logs/dmesg-stall-new.log") nbd lines" \
-    "$state $ec ${paused:+$((fin - paused)) s after the pause started}" - "$rsecs"
+    "$state $ec $((fin - paused)) s after the pause started" - "$rsecs"
   node test ! -e "/etc/pve/qemu-server/$new.conf" || fail "VMID $new is not free after the failed restore"
   for _ in $(seq 30); do
     left=$(node bash -c 'ls /sys/block/nbd*/pid 2>/dev/null; ls -A /run/lodestore/restore /var/lib/lodestore/pve-staging 2>/dev/null' || true)
@@ -1709,7 +1700,6 @@ vm_restore_stall() {
 
 suite_vm_restore() {
   vm_restore_prepare
-  run_scenario vm_diag_sandboxed_start
   run_scenario vm_restore_new
   run_scenario vm_filter_differential
   run_scenario vm_restore_replace

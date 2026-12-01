@@ -23,8 +23,10 @@
 #     lodestore-unmapped- is gone;
 #  4. there is no args, hookscript, cicustom, hostpci, usb, parallel, virtiofs,
 #     ivshmem or audio0 key, a serial is a socket, onboot is 0;
-#  5. with a target each netN it has keeps its MAC and smbios1 keeps its uuid;
-#     without a target the MAC of each netN changes.
+#  5. with a target each netN it has keeps its MAC and smbios1 keeps its uuid
+#     (a target that Proxmox VE would not write, with a key twice or a value
+#     its parser refuses, is skipped); without a target the MAC of each netN
+#     changes.
 #
 # Prints each violation and exits with 1 when there is any.
 use strict;
@@ -91,6 +93,7 @@ sub parse_net {
     return $sub->($value);
 }
 
+my $odd_targets = 0;
 my $storeid = qr/^[a-z][a-z0-9_.-]*[a-z0-9]$/i;
 my @forbidden = qw(args hookscript cicustom ivshmem audio0);
 
@@ -186,8 +189,22 @@ sub check_case {
     push @bad, 'onboot is not 0' if ($restored->{onboot} // '') ne '0';
 
     # 5
-    if (defined($case->{target})) {
-        my $target = eval { parse_conf($vmid, $case->{target}) } || {};
+    # Proxmox VE writes the configuration of the VM a restore replaces, so it
+    # never holds a value its parser refuses or a key twice. A target of the
+    # generator that does is not one the filter meets, and is not compared.
+    my @target_warnings;
+    my $target = defined($case->{target})
+        ? eval { parse_conf($vmid, $case->{target}, \@target_warnings) } || {}
+        : undef;
+    my (%seen, $odd_target);
+    for my $line (split /\n/, ($case->{target} // '')) {
+        last if $line =~ /^\[/;
+        $odd_target = 1 if $line =~ /^(\w+):/ && $seen{$1}++;
+    }
+    $odd_target = 1 if @target_warnings;
+    if (defined($case->{target}) && $odd_target) {
+        $odd_targets++;
+    } elsif (defined($case->{target})) {
         for my $key (grep { /^net\d+$/ } sort keys %$restored) {
             next if !defined($target->{$key});
             my $mine = parse_net($restored->{$key});
@@ -235,5 +252,6 @@ while (my $line = <$fh>) {
 }
 close($fh);
 die "$path holds no configurations\n" if !$count;
-print "checked $count configurations against PVE::QemuServer: $violations violations\n";
+print "checked $count configurations against PVE::QemuServer: $violations violations"
+    . " ($odd_targets targets Proxmox VE would not write were not compared)\n";
 exit($violations ? 1 : 0);

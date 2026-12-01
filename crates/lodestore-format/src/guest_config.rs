@@ -812,29 +812,41 @@ const VM_NET_KEEP: &[&str] = &[
     "tag",
     "trunks",
 ];
+/// The keys of `%drivedesc_base` in `PVE::QemuServer::Drive` that are kept,
+/// for `ide`, `sata`, `scsi` and `virtio`.
 const DISK_KEEP: &[&str] = &[
     "aio",
     "cache",
     "detect_zeroes",
     "discard",
-    "efitype",
-    "iothread",
-    "ms-cert",
-    "pre-enrolled-keys",
-    "product",
-    "queues",
     "replicate",
     "rerror",
-    "ro",
     "serial",
     "shared",
     "size",
     "snapshot",
-    "ssd",
-    "vendor",
-    "version",
     "werror",
-    "wwn",
+    "bps",
+    "bps_rd",
+    "bps_wr",
+    "mbps",
+    "mbps_rd",
+    "mbps_wr",
+    "iops",
+    "iops_rd",
+    "iops_wr",
+    "mbps_max",
+    "mbps_rd_max",
+    "mbps_wr_max",
+    "iops_max",
+    "iops_rd_max",
+    "iops_wr_max",
+    "bps_max_length",
+    "bps_rd_max_length",
+    "bps_wr_max_length",
+    "iops_max_length",
+    "iops_rd_max_length",
+    "iops_wr_max_length",
 ];
 const RNG_SOURCES: &[&str] = &["/dev/urandom", "/dev/random", "/dev/hwrng"];
 /// The name of a volume that no storage plugin of Proxmox VE reads as an
@@ -932,6 +944,18 @@ fn has_space(value: &str) -> bool {
     value.chars().any(perl_space)
 }
 
+/// `dns-name` of `PVE::JSONSchema`: dot-separated labels of letters, digits
+/// and `-`, a label neither starting nor ending with `-`.
+fn dns_name(name: &str) -> bool {
+    name.split('.').all(|label| {
+        let b = label.as_bytes();
+        !b.is_empty()
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    })
+}
+
 /// The slot of a drive of a VM, canonical or not.
 fn drive_like(key: &str) -> bool {
     ["scsi", "virtio", "sata", "ide", "efidisk", "tpmstate"]
@@ -995,14 +1019,24 @@ fn place(
     }
 }
 
-/// `bps`, `iops`, `mbps` with their `_rd`, `_wr`, `_max`, `_max_length`
-/// variants, and the other keys of a drive that are kept.
-fn disk_keep(key: &str) -> bool {
-    DISK_KEEP.contains(&key)
-        || ["bps", "iops", "mbps"].iter().any(|p| {
-            key.strip_prefix(p)
-                .is_some_and(|r| r.bytes().all(|b| b == b'_' || b.is_ascii_lowercase()))
-        })
+/// The keys of a drive that are kept, by the format of its slot in
+/// `PVE::QemuServer::Drive`: Proxmox VE ignores a whole drive line with a key
+/// its slot does not take.
+fn disk_keep(slot: &str, key: &str) -> bool {
+    let own: &[&str] = if numbered(slot, "efidisk") {
+        return ["size", "efitype", "pre-enrolled-keys", "ms-cert"].contains(&key);
+    } else if numbered(slot, "tpmstate") {
+        return ["size", "version"].contains(&key);
+    } else if numbered(slot, "scsi") {
+        &[
+            "iothread", "product", "queues", "ro", "ssd", "vendor", "wwn",
+        ]
+    } else if numbered(slot, "virtio") {
+        &["iothread", "ro"]
+    } else {
+        &["ssd", "wwn"]
+    };
+    DISK_KEEP.contains(&key) || own.contains(&key)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1065,6 +1099,7 @@ enum VmClass {
     Meta,
     Prop(Prop),
     Vmgenid,
+    Name,
     Net,
     Serial,
     Drive,
@@ -1097,6 +1132,7 @@ fn classify_vm(key: &str) -> VmClass {
         _ if numbered(key, "serial") => VmClass::Serial,
         _ if drive_like(key) => VmClass::Drive,
         _ if indexed(key, "net", MAX_NETWORKS) => VmClass::Net,
+        "name" => VmClass::Name,
         _ if numbered(key, "numa") || numbered(key, "ipconfig") => VmClass::Keep,
         _ if VM_KEEP_KEYS.contains(&key) => VmClass::Keep,
         _ => VmClass::Drop(DropReason::Unknown),
@@ -1293,7 +1329,7 @@ impl VmState<'_, '_> {
         let qcow2 = key != "tpmstate0" && file.ends_with(".qcow2");
         let mut keep = BTreeMap::new();
         for (k, v) in props {
-            if disk_keep(&k) && !has_space(&v) {
+            if disk_keep(key, &k) && !has_space(&v) {
                 keep.insert(k, v);
             } else {
                 self.drop(key, &format!("{k}={v}"), DropReason::Unknown);
@@ -1415,6 +1451,13 @@ pub fn filter_vm(input: &FilterVmInput) -> Result<VmFiltered> {
             VmClass::Prop(prop) => st.prop(prop, key, value),
             VmClass::Vmgenid => {
                 if matches!(value, "0" | "1") || valid_uuid(value) {
+                    st.out.push(format!("{key}: {value}"));
+                } else {
+                    st.drop(key, value, DropReason::Unknown);
+                }
+            }
+            VmClass::Name => {
+                if dns_name(value) {
                     st.out.push(format!("{key}: {value}"));
                 } else {
                     st.drop(key, value, DropReason::Unknown);
