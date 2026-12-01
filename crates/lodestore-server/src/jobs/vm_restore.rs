@@ -4,26 +4,32 @@
 //! again before it runs `qm`.
 
 use axum::Json;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use lodestore_format::Error as FormatError;
 use lodestore_format::guest_config::{
-    FilterVmInput, NodeStorage, VmFiltered, VmStorage, filter_vm, guest_identity,
+    FilterVmInput, NodeStorage, VmFiltered, VmStorage, filter_vm, guest_identity, parse_mountpoint,
+    parse_property,
 };
 use lodestore_format::index::parse_hex32;
 use lodestore_format::source::{self, Meta};
 use lodestore_format::vm::VmSnapshot;
+use serde::Serialize;
 use std::collections::BTreeSet;
+use utoipa::ToSchema;
 
 use super::api::RestoreCreated;
 use super::guest_restore::{
-    AgentHost, GuestRestoreBody, GuestRow, Queued, confirmation, queue_guest_restore,
-    replace_target, require_free_vmid,
+    AgentHost, DroppedKey, GuestConfigLine, GuestRestoreBody, GuestRow, MAX_DROPPED_REPORTED,
+    MAX_NAME, MAX_NETWORK_VALUE, MAX_REPORTED_VALUE, MIN_VMID, PreviewQuery, Queued, TargetVolume,
+    clip, confirmation, load_guest_row, queue_guest_restore, replace_target, require_free_vmid,
 };
 use super::restore::GuestRestoreKind;
+use crate::auth::tokens::{RestoreGuestWrite, Scoped};
 use crate::browse::tree::{read_error, reader};
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorBody};
 use crate::grpc::registry::CAP_GUEST_RESTORE_VM;
-use crate::sources::{Guest, ProxmoxNode};
+use crate::sources::{self, Guest, ProxmoxNode, VolumeLine};
 use crate::state::AppState;
 
 /// A virtual machine snapshot read from the repository, with the source meta.
@@ -236,4 +242,176 @@ pub(crate) async fn create_vm_restore(
         confirm,
     };
     queue_guest_restore(state, &target.id, started_by, queued).await
+}
+
+impl OpenedVm {
+    pub fn vmid(&self) -> Option<u32> {
+        self.meta.get("vmid").and_then(|v| v.parse().ok())
+    }
+
+    pub fn name(&self) -> Option<String> {
+        self.meta.get("name").cloned()
+    }
+}
+
+/// What a restore of the snapshot writes, independent of the node's storages.
+pub(crate) struct VmPlan {
+    /// The `meta uid` Proxmox VE reads from the snapshot.
+    pub uid: Option<String>,
+    /// The slots the restore fills: the disks the filter prints and the
+    /// cloud-init drive. Proxmox VE frees each of these slots on a replace,
+    /// and `parse_backup_hints` counts the cloud-init slot among them.
+    pub slots: BTreeSet<String>,
+}
+
+pub(crate) fn vm_plan(opened: &OpenedVm) -> Result<VmPlan, ApiError> {
+    let filtered = opened.filter(
+        opened.vmid().unwrap_or(MIN_VMID),
+        None,
+        None,
+        VmStorage::All("local"),
+    )?;
+    Ok(VmPlan {
+        uid: guest_identity(filtered.text.as_bytes()).map(|id| id.uid),
+        slots: filtered
+            .disks
+            .into_iter()
+            .map(|d| d.name)
+            .chain(filtered.cloudinit.map(|(slot, _)| slot))
+            .collect(),
+    })
+}
+
+/// The disks of a target a restore of the snapshot leaves or replaces. A
+/// cdrom is not listed, but the cloud-init drive is: it is a cdrom to
+/// Proxmox VE and a disk to the restore, and its slot is freed like the rest.
+pub(crate) fn vm_target_volumes(
+    lines: &[VolumeLine],
+    slots: &BTreeSet<String>,
+) -> Vec<TargetVolume> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let props = parse_property(&line.value, Some("volume"))?;
+            let volume = props.get("volume").map_or("", String::as_str);
+            let name = volume.rsplit(['/', ':']).next().unwrap_or_default();
+            let name = name
+                .strip_suffix(".qcow2")
+                .or_else(|| name.strip_suffix(".raw"))
+                .unwrap_or(name);
+            let cloudinit = name.ends_with("-cloudinit");
+            if props.get("media").is_some_and(|m| m == "cdrom") && !cloudinit {
+                return None;
+            }
+            Some(TargetVolume {
+                key: line.key.clone(),
+                value: line.value.clone(),
+                size_bytes: parse_mountpoint(&line.key, &line.value).and_then(|m| m.size_bytes),
+                destroyed_without_copy: false,
+                kept_unused: !slots.contains(&line.key),
+            })
+        })
+        .collect()
+}
+
+/// A virtual machine snapshot and its configuration through the filter the
+/// agent applies. A preview: the agent filters the configuration itself and
+/// reports what it dropped in the job.
+#[derive(Serialize, ToSchema)]
+pub struct VmConfigPreview {
+    pub vmid: Option<u32>,
+    pub name: Option<String>,
+    /// The network interfaces that stay.
+    pub network: Vec<GuestConfigLine>,
+    /// The bridges were checked against the node of `host_id`.
+    pub bridges_checked: bool,
+    /// Lines of the configuration that stay.
+    pub kept_count: u64,
+    pub dropped: Vec<DroppedKey>,
+    /// The `netN` that get a new MAC address.
+    pub new_mac_nets: Vec<String>,
+}
+
+#[utoipa::path(
+    get,
+    tag = "Restore",
+    summary = "Preview a virtual machine snapshot and the config keys a restore drops",
+    description = "The configuration through the filter of the agent: the keys it drops with the reason, the network interfaces that stay and those that get a new MAC address. Values are cut to 256 bytes; the configuration itself is not returned.",
+    security(("session" = []), ("bearer" = ["restore:guest"]), ("bearer" = ["restore:guest-in-place"])),
+    path = "/api/v1/restore/snapshots/{id}/vm-config",
+    params(("id" = String, Path, description = "Snapshot id"), PreviewQuery),
+    responses(
+        (status = 200, description = "The virtual machine and its configuration through the filter of the agent", body = VmConfigPreview),
+        (status = 403, description = "The token holds neither `restore:guest` nor `restore:guest-in-place`", body = ErrorBody),
+        (status = 404, description = "Unknown snapshot, or gone from storage", body = ErrorBody),
+        (status = 422, description = "`restore_snapshot_not_vm`: the snapshot is not of a virtual machine; `guest_config_unreadable`: the snapshot cannot be read", body = ErrorBody),
+        (status = 502, description = "The repository storage is unavailable", body = ErrorBody),
+    )
+)]
+pub async fn vm_config_preview(
+    State(state): State<AppState>,
+    _auth: Scoped<RestoreGuestWrite>,
+    Path(id): Path<String>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Json<VmConfigPreview>, ApiError> {
+    let (row, kind) = load_guest_row(&state, &id).await?;
+    if kind != GuestRestoreKind::Vm {
+        return Err(ApiError::Unprocessable(
+            "restore_snapshot_not_vm",
+            "This snapshot is not of a Proxmox VE virtual machine.".into(),
+        ));
+    }
+    let opened = open_vm(&state, &row).await?;
+    let node = match &query.host_id {
+        Some(host_id) => sources::load(&state, host_id)
+            .await?
+            .filter(|stored| sources::is_fresh(stored.collected_at, crate::db::now_ms()))
+            .and_then(|stored| stored.discovery.proxmox),
+        None => None,
+    };
+    let bridges = node
+        .as_ref()
+        .map(|p| p.bridges.iter().cloned().collect::<BTreeSet<_>>());
+    let storages = node.as_ref().map(node_storages);
+    // Where the disks go does not change what is dropped; any storage that can take them will do.
+    let placement = storages
+        .iter()
+        .flatten()
+        .find(|s| s.images)
+        .map_or("local", |s| s.id);
+    let filtered = opened.filter(
+        opened.vmid().unwrap_or(MIN_VMID),
+        bridges.as_ref(),
+        storages.as_deref(),
+        VmStorage::All(placement),
+    )?;
+    Ok(Json(VmConfigPreview {
+        vmid: opened.vmid(),
+        name: opened.name(),
+        network: filtered
+            .network
+            .iter()
+            .map(|(key, value)| GuestConfigLine {
+                key: clip(key, MAX_NAME),
+                value: clip(value, MAX_NETWORK_VALUE),
+            })
+            .collect(),
+        bridges_checked: bridges.is_some(),
+        kept_count: filtered
+            .text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count() as u64,
+        dropped: filtered
+            .dropped
+            .iter()
+            .take(MAX_DROPPED_REPORTED)
+            .map(|d| DroppedKey {
+                key: clip(&d.key, MAX_REPORTED_VALUE),
+                value: clip(&d.value, MAX_REPORTED_VALUE),
+                reason: d.reason.as_str().to_string(),
+            })
+            .collect(),
+        new_mac_nets: filtered.new_mac_nets,
+    }))
 }

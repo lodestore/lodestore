@@ -29,10 +29,11 @@ use super::restore::{
     ExpectedTarget, GuestRestoreKind, GuestRestoreRecord, RestoreRecord, conflict_name,
     insert_restore_job,
 };
+use super::vm_restore::{open_vm, vm_plan, vm_target_volumes};
 use crate::auth::tokens::{RestoreGuestWrite, Scope, Scoped};
 use crate::browse::tree::{read_error, reader};
 use crate::error::{ApiError, ErrorBody};
-use crate::grpc::registry::CAP_GUEST_RESTORE_CT;
+use crate::grpc::registry::{CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM};
 use crate::sources::{self, ProxmoxNode, Stored};
 use crate::state::AppState;
 
@@ -59,11 +60,11 @@ pub const DROP_REASONS: [&str; 16] = [
     "iso_missing",
     "not_in_snapshot",
 ];
-const MAX_REPORTED_VALUE: usize = 256;
+pub(crate) const MAX_REPORTED_VALUE: usize = 256;
 const MAX_NETWORK_REPORTED: usize = 32;
-const MAX_NETWORK_VALUE: usize = 512;
-const MAX_NAME: usize = 64;
-const MIN_VMID: u32 = 100;
+pub(crate) const MAX_NETWORK_VALUE: usize = 512;
+pub(crate) const MAX_NAME: usize = 64;
+pub(crate) const MIN_VMID: u32 = 100;
 const MAX_VMID: u32 = 999_999_999;
 const CT_ITEMS: [&[u8]; 2] = [b"/fs", b"/config"];
 const VM_ITEMS: [&[u8]; 1] = [b"/config"];
@@ -118,7 +119,7 @@ pub struct GuestResultDto {
     pub root_host_uid: u32,
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     text[..text.floor_char_boundary(max)].to_owned()
 }
 
@@ -906,7 +907,7 @@ pub struct TargetNode {
     pub name: String,
     /// The agent is connected; for a node without an agent, the node is up in the cluster.
     pub online: bool,
-    /// The node has an agent that can restore containers.
+    /// The node has an agent that can restore this kind of guest.
     pub agent: bool,
     pub plugin_installed: bool,
     /// The agent allows replacing a guest (`restore.allow_guest_in_place`).
@@ -925,12 +926,14 @@ pub struct TargetStorage {
 
 #[derive(Serialize, ToSchema)]
 pub struct TargetVolume {
-    /// `rootfs`, `mpN` or `unusedN`.
+    /// `rootfs`, `mpN` or `unusedN` of a container; the slot of a disk of a virtual machine.
     pub key: String,
     pub value: String,
     pub size_bytes: Option<u64>,
-    /// A replace destroys this volume and the snapshot holds no copy of it.
+    /// A replace destroys this volume and the snapshot holds no copy of it. Container only.
     pub destroyed_without_copy: bool,
+    /// Virtual machine only: the restore does not write this slot, so Proxmox VE keeps the disk as `unusedN`. A slot the snapshot fills, its cloud-init drive included, is freed. Always false for a container.
+    pub kept_unused: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -941,13 +944,15 @@ pub struct ReplaceTarget {
     pub name: Option<String>,
     pub running: bool,
     pub ha_managed: bool,
-    /// The `meta uid` of the container; absent when it has none.
+    /// The `meta uid` of the guest; absent when it has none.
     pub pve_uid: Option<String>,
     /// The snapshot is of another guest, or either has no uid: a replace needs `confirm_other_guest`.
     pub other_guest: bool,
     pub volumes: Vec<TargetVolume>,
-    /// The node did not list every volume; such a container cannot be replaced.
+    /// The node did not list every volume; such a guest cannot be replaced.
     pub volumes_truncated: bool,
+    /// The guest has Proxmox snapshots; a virtual machine with them cannot be replaced.
+    pub has_snapshots: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -967,9 +972,9 @@ pub struct GuestTargets {
     /// The node the snapshot was taken on, when its host has an agent.
     pub source_node: Option<String>,
     pub nodes: Vec<TargetNode>,
-    /// Storages for containers (`rootdir`) by host id.
+    /// Storages by host id: for containers those with `rootdir`, for virtual machines those with `images`.
     pub storages: BTreeMap<String, Vec<TargetStorage>>,
-    /// Containers on nodes that allow replacing a guest.
+    /// Guests of the snapshot's kind on nodes that allow replacing a guest.
     pub replace: Vec<ReplaceTarget>,
     pub snapshot_guest: SnapshotGuest,
 }
@@ -977,7 +982,7 @@ pub struct GuestTargets {
 /// Whether `--force` destroys the volume of the target without a copy in the
 /// snapshot: every `unusedN`, every `mpN` without `backup=1`, and every volume
 /// whose mount point the snapshot does not have.
-fn destroyed_without_copy(key: &str, value: &str, snapshot_mps: &BTreeSet<&str>) -> bool {
+fn destroyed_without_copy(key: &str, value: &str, snapshot_mps: &BTreeSet<String>) -> bool {
     let parsed = parse_mountpoint(key, value);
     key.starts_with("unused")
         || (key.starts_with("mp") && parsed.as_ref().and_then(|m| m.backup) != Some(true))
@@ -988,7 +993,7 @@ fn destroyed_without_copy(key: &str, value: &str, snapshot_mps: &BTreeSet<&str>)
 
 fn target_volumes(
     lines: &[sources::VolumeLine],
-    snapshot_mps: &BTreeSet<&str>,
+    snapshot_mps: &BTreeSet<String>,
 ) -> Vec<TargetVolume> {
     lines
         .iter()
@@ -997,6 +1002,7 @@ fn target_volumes(
             value: line.value.clone(),
             size_bytes: parse_mountpoint(&line.key, &line.value).and_then(|m| m.size_bytes),
             destroyed_without_copy: destroyed_without_copy(&line.key, &line.value, snapshot_mps),
+            kept_unused: false,
         })
         .collect()
 }
@@ -1004,15 +1010,15 @@ fn target_volumes(
 #[utoipa::path(
     get,
     tag = "Restore",
-    summary = "List where a container snapshot can be restored",
+    summary = "List where a container or virtual machine snapshot can be restored",
     security(("session" = []), ("bearer" = ["restore:guest"]), ("bearer" = ["restore:guest-in-place"])),
     path = "/api/v1/restore/guest-targets",
     params(TargetsQuery),
     responses(
-        (status = 200, description = "Nodes, storages and containers of the snapshot's cluster", body = GuestTargets),
+        (status = 200, description = "Nodes, storages and guests of the snapshot's cluster", body = GuestTargets),
         (status = 403, description = "The token holds neither `restore:guest` nor `restore:guest-in-place`", body = ErrorBody),
         (status = 404, description = "Unknown snapshot, or gone from storage", body = ErrorBody),
-        (status = 422, description = "`restore_snapshot_not_ct`: the snapshot is not of a container; `guest_config_unreadable`: the container snapshot cannot be read", body = ErrorBody),
+        (status = 422, description = "`restore_snapshot_not_ct`: the snapshot is not of a container or a virtual machine; `guest_config_unreadable`: the snapshot cannot be read", body = ErrorBody),
         (status = 502, description = "The repository storage is unavailable", body = ErrorBody),
     )
 )]
@@ -1021,11 +1027,25 @@ pub async fn guest_targets(
     _auth: Scoped<RestoreGuestWrite>,
     Query(query): Query<TargetsQuery>,
 ) -> Result<Json<GuestTargets>, ApiError> {
-    let row = load_ct_row(&state, &query.snapshot_id).await?;
-    let opened = open_ct(&state, &row).await?;
-    let filtered = opened.filter(None)?;
-    let snapshot_uid = guest_identity(filtered.text.as_bytes()).map(|id| id.uid);
-    let snapshot_mps: BTreeSet<&str> = filtered.volumes.iter().map(|v| v.mp.as_str()).collect();
+    let (row, kind) = load_guest_row(&state, &query.snapshot_id).await?;
+    let (vmid, name, snapshot_uid, snapshot_slots) = match kind {
+        GuestRestoreKind::Ct => {
+            let opened = open_ct(&state, &row).await?;
+            let filtered = opened.filter(None)?;
+            let mps = filtered.volumes.iter().map(|v| v.mp.clone()).collect();
+            let uid = guest_identity(filtered.text.as_bytes()).map(|id| id.uid);
+            (opened.vmid(), opened.name(), uid, mps)
+        }
+        GuestRestoreKind::Vm => {
+            let opened = open_vm(&state, &row).await?;
+            let plan = vm_plan(&opened)?;
+            (opened.vmid(), opened.name(), plan.uid, plan.slots)
+        }
+    };
+    let (capability, content, guest_type) = match kind {
+        GuestRestoreKind::Ct => (CAP_GUEST_RESTORE_CT, "rootdir", sources::GuestType::Ct),
+        GuestRestoreKind::Vm => (CAP_GUEST_RESTORE_VM, "images", sources::GuestType::Vm),
+    };
     let cluster = row.cluster().to_string();
     let hosts = load_hosts(&state).await?;
     let proxmox = || hosts.iter().filter_map(|h| h.proxmox().map(|p| (h, p)));
@@ -1046,7 +1066,7 @@ pub async fn guest_targets(
             host_id: Some(host.id.clone()),
             name: host.node(),
             online: state.registry.is_online(&host.id),
-            agent: host.capabilities.iter().any(|c| c == CAP_GUEST_RESTORE_CT),
+            agent: host.capabilities.iter().any(|c| c == capability),
             plugin_installed: p.plugin_installed,
             in_place_allowed: p.guest_in_place_allowed,
             next_vmid: p.next_vmid,
@@ -1075,7 +1095,7 @@ pub async fn guest_targets(
             let list = p
                 .storages
                 .iter()
-                .filter(|s| s.content.iter().any(|c| c == "rootdir"))
+                .filter(|s| s.content.iter().any(|c| c == content))
                 .map(|s| TargetStorage {
                     id: s.id.clone(),
                     kind: s.kind.clone(),
@@ -1092,7 +1112,7 @@ pub async fn guest_targets(
         .flat_map(|(host, p)| {
             p.guests
                 .iter()
-                .filter(|g| g.kind == sources::GuestType::Ct)
+                .filter(|g| g.kind == guest_type)
                 .map(|g| {
                     let uid = Some(g.pve_uid.clone()).filter(|u| !u.is_empty());
                     ReplaceTarget {
@@ -1104,8 +1124,12 @@ pub async fn guest_targets(
                         ha_managed: g.ha_managed,
                         other_guest: !same_guest(snapshot_uid.as_deref(), uid.as_deref()),
                         pve_uid: uid,
-                        volumes: target_volumes(&g.volumes, &snapshot_mps),
+                        volumes: match kind {
+                            GuestRestoreKind::Ct => target_volumes(&g.volumes, &snapshot_slots),
+                            GuestRestoreKind::Vm => vm_target_volumes(&g.volumes, &snapshot_slots),
+                        },
                         volumes_truncated: g.volumes_truncated,
+                        has_snapshots: g.has_snapshots,
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1123,8 +1147,8 @@ pub async fn guest_targets(
         storages,
         replace,
         snapshot_guest: SnapshotGuest {
-            vmid: opened.vmid(),
-            name: opened.name(),
+            vmid,
+            name,
             uid: snapshot_uid,
         },
     }))
