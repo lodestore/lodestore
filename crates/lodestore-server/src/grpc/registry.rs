@@ -18,6 +18,7 @@ pub const CAP_UPDATE: &str = "update_v1";
 pub const CAP_RESTORE_ROOTS: &str = "restore_roots_v1";
 pub const CAP_SHARD_LIMIT: &str = "shard_limit_v1";
 pub const CAP_GUEST_RESTORE_CT: &str = "guest_restore_ct_v1";
+pub const CAP_GUEST_RESTORE_VM: &str = "guest_restore_vm_v1";
 pub const ONLINE_WINDOW: Duration = Duration::from_secs(45);
 pub const CONFLICT_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const CONFLICT_REPLACEMENTS: usize = 5;

@@ -38,6 +38,7 @@ pub(crate) struct ScanRoots {
     pub sys: PathBuf,
     pub perl: PathBuf,
     pub dpkg_status: PathBuf,
+    pub run: PathBuf,
 }
 
 pub(crate) struct Found {
@@ -89,6 +90,7 @@ pub(crate) struct GuestConf {
     pub pve_rtime: u64,
     pub volumes: Vec<(String, String)>,
     pub volumes_truncated: bool,
+    pub has_snapshots: bool,
 }
 
 fn failed(what: &str) -> impl FnOnce(io::Error) -> ScanFailed + '_ {
@@ -238,6 +240,28 @@ fn is_volume_key(key: &str) -> bool {
     key == "rootfs"
         || digits
             .is_some_and(|d| (1..=3).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_unused_key(key: &str) -> bool {
+    key.starts_with("unused") && is_volume_key(key)
+}
+
+/// The disk slot lines and the `unusedN` lines of the main section of a VM
+/// configuration as written, and whether one was left out for a limit.
+fn vm_volumes(text: &str) -> (Vec<(String, String)>, bool) {
+    let (mut volumes, mut truncated) = (Vec::new(), false);
+    for (key, value) in text.lines().filter_map(|line| line.split_once(':')) {
+        if !(vm::valid_disk_name(key) || is_unused_key(key)) {
+            continue;
+        }
+        let value = value.trim();
+        if volumes.len() >= MAX_GUEST_VOLUMES || value.len() > MAX_VOLUME_LINE {
+            truncated = true;
+        } else {
+            volumes.push((key.to_string(), value.to_string()));
+        }
+    }
+    (volumes, truncated)
 }
 
 fn storage_id_valid(id: &str) -> bool {
@@ -642,16 +666,29 @@ fn ct_running(roots: &ScanRoots, vmid: u32) -> bool {
     std::fs::symlink_metadata(cgroup).is_ok_and(|m| m.is_dir())
 }
 
-/// The containers with a `ct: {vmid}` section in `ha/resources.cfg`. A file
-/// that cannot be read fails the run: a container reported as not managed by
-/// HA could be replaced under the HA manager.
-fn ha_containers(roots: &ScanRoots) -> Result<HashSet<u32>, ScanFailed> {
+/// The guests with a `ct: {vmid}` or `vm: {vmid}` section in `ha/resources.cfg`.
+#[derive(Default)]
+pub(crate) struct HaGuests {
+    pub ct: HashSet<u32>,
+    pub vm: HashSet<u32>,
+}
+
+/// A file that cannot be read fails the run: a guest reported as not managed
+/// by HA could be replaced under the HA manager.
+fn ha_guests(roots: &ScanRoots) -> Result<HaGuests, ScanFailed> {
     match read_bounded(&roots.pve.join(HA_RESOURCES), MAX_PVE_FILE_BYTES) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
-            .lines()
-            .filter_map(|line| line.strip_prefix("ct:")?.trim().parse().ok())
-            .collect()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Ok(bytes) => {
+            let mut ha = HaGuests::default();
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                if let Some(id) = line.strip_prefix("ct:") {
+                    ha.ct.extend(id.trim().parse::<u32>());
+                } else if let Some(id) = line.strip_prefix("vm:") {
+                    ha.vm.extend(id.trim().parse::<u32>());
+                }
+            }
+            Ok(ha)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HaGuests::default()),
         Err(e) => Err(failed(HA_RESOURCES)(e)),
     }
 }
@@ -798,7 +835,7 @@ pub(crate) fn ct_target_facts(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(failed("the container config")(e)),
     };
-    let ha = ha_containers(roots)?;
+    let ha = ha_guests(roots)?;
     let ids = load_ids(ids_path)?;
     let uid = conf.pve_uid.clone().unwrap_or_default();
     let uuid = match instance_of(ids.get(&map_key(GuestKind::Ct, vmid)), &uid) {
@@ -807,7 +844,106 @@ pub(crate) fn ct_target_facts(
     };
     Ok(Some(CtTargetFacts {
         has_snapshots,
-        ..ct_facts(roots, vmid, &conf, &ha, uuid)
+        ..ct_facts(roots, vmid, &conf, &ha.ct, uuid)
+    }))
+}
+
+/// What the agent knows about one virtual machine, for the facts of the node
+/// and for the check right before a replace. `volumes` are the disk slot lines
+/// and the `unusedN` lines of the main section as written.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct VmTargetFacts {
+    pub vmid: u32,
+    pub name: String,
+    pub pve_uid: String,
+    pub pve_rtime: u64,
+    pub instance_uuid: String,
+    pub volumes: Vec<(String, String)>,
+    pub volumes_truncated: bool,
+    pub running: bool,
+    pub ha_managed: bool,
+    pub has_snapshots: bool,
+    /// The main section of the configuration; the scan leaves it empty.
+    pub config: String,
+}
+
+fn vm_facts(
+    roots: &ScanRoots,
+    vmid: u32,
+    conf: &GuestConf,
+    ha: &HashSet<u32>,
+    instance_uuid: String,
+) -> VmTargetFacts {
+    VmTargetFacts {
+        vmid,
+        name: clip(conf.name.clone().unwrap_or_default()),
+        pve_uid: conf.pve_uid.clone().unwrap_or_default(),
+        pve_rtime: conf.pve_rtime,
+        instance_uuid,
+        volumes: conf.volumes.clone(),
+        volumes_truncated: conf.volumes_truncated,
+        running: vm_running(&roots.run, vmid),
+        ha_managed: ha.contains(&vmid),
+        has_snapshots: conf.has_snapshots,
+        config: String::new(),
+    }
+}
+
+/// The configuration of a VM as the scan reads it: the main section parsed,
+/// the disk slot lines as its volumes.
+fn vm_conf(text: &str, has_snapshots: bool) -> GuestConf {
+    let mut conf = parse_guest_conf(text);
+    (conf.volumes, conf.volumes_truncated) = vm_volumes(text);
+    conf.has_snapshots = has_snapshots;
+    conf
+}
+
+/// The virtual machine `vmid` on this node as the scan would report it;
+/// `Ok(None)` when it has no config here. `instance_uuid` is its SMBIOS uuid
+/// (empty when that is invalid), or the saved id of a VM without one.
+#[allow(dead_code)]
+pub(crate) fn vm_target_facts(
+    roots: &ScanRoots,
+    ids_path: &Path,
+    vmid: u32,
+) -> Result<Option<VmTargetFacts>, ScanFailed> {
+    if !VMIDS.contains(&vmid) {
+        return Ok(None);
+    }
+    let members = read_bounded(&roots.pve.join(".members"), MAX_PVE_FILE_BYTES)
+        .map_err(failed(".members"))?;
+    let node = parse_members(&members)?.node;
+    let conf_path = roots
+        .pve
+        .join("nodes")
+        .join(node)
+        .join("qemu-server")
+        .join(format!("{vmid}.conf"));
+    let read = open_nofollow(&conf_path)
+        .and_then(|f| read_sections(BufReader::new(f), MAX_GUEST_CONF_BYTES));
+    let (text, has_snapshots) = match read {
+        Ok(read) => read,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed("the VM config")(e)),
+    };
+    let conf = vm_conf(&text, has_snapshots);
+    let ha = ha_guests(roots)?;
+    let uuid = if conf.smbios_uuid.is_some() {
+        smbios_uuid(&conf)
+            .filter(|u| !u.is_nil())
+            .map(|u| u.hyphenated().to_string())
+            .unwrap_or_default()
+    } else {
+        let ids = load_ids(ids_path)?;
+        ids.get(&map_key(GuestKind::Vm, vmid))
+            .map(|entry| entry.uuid().to_string())
+            .unwrap_or_default()
+    };
+    Ok(Some(VmTargetFacts {
+        config: text,
+        ..vm_facts(roots, vmid, &conf, &ha.vm, uuid)
     }))
 }
 
@@ -936,7 +1072,7 @@ fn scan_with(
         truncated = true;
     }
     let old_ids = load_ids(ids_path)?;
-    let ha = ha_containers(roots)?;
+    let ha = ha_guests(roots)?;
 
     let pools = match read_bounded(&root.join("user.cfg"), MAX_PVE_FILE_BYTES) {
         Ok(bytes) => {
@@ -978,9 +1114,16 @@ fn scan_with(
         } else {
             "lxc"
         };
-        let conf = read_conf(&node_dir.join(dir).join(format!("{vmid}.conf")));
-        spent += conf.as_ref().map_or(0, |text| text.len() as u64);
-        confs.push((kind, vmid, conf.ok().map(|text| parse_guest_conf(&text))));
+        let path = node_dir.join(dir).join(format!("{vmid}.conf"));
+        let read = if kind == GuestKind::Vm {
+            open_nofollow(&path)
+                .and_then(|f| read_sections(BufReader::new(f), MAX_GUEST_CONF_BYTES))
+                .map(|(text, snapshots)| (vm_conf(&text, snapshots), text.len() as u64))
+        } else {
+            read_conf(&path).map(|text| (parse_guest_conf(&text), text.len() as u64))
+        };
+        spent += read.as_ref().map_or(0, |(_, len)| *len);
+        confs.push((kind, vmid, read.ok().map(|(conf, _)| conf)));
     }
     let mut smbios_seen: HashMap<uuid::Uuid, usize> = HashMap::new();
     for (_, _, conf) in confs.iter().filter(|(kind, ..)| *kind == GuestKind::Vm) {
@@ -1034,7 +1177,7 @@ fn scan_with(
                             uuid
                         }
                     };
-                    guests.push(unreadable_ct(roots, vmid, &uuid, &ha));
+                    guests.push(unreadable_ct(roots, vmid, &uuid, &ha.ct));
                     continue;
                 };
                 let uid = conf.pve_uid.clone().unwrap_or_default();
@@ -1078,9 +1221,9 @@ fn scan_with(
             ..ProxmoxGuest::default()
         };
         if kind == GuestKind::Ct {
-            apply_ct(&mut guest, ct_facts(roots, vmid, &conf, &ha, uuid));
+            apply_ct(&mut guest, ct_facts(roots, vmid, &conf, &ha.ct, uuid));
         } else {
-            guest.name = clip(conf.name.clone().unwrap_or_default());
+            apply_vm(&mut guest, vm_facts(roots, vmid, &conf, &ha.vm, uuid));
         }
         guest.tags = guest_tags(conf.tags, &mut truncated);
         guests.push(guest);
@@ -1135,6 +1278,21 @@ fn apply_ct(guest: &mut ProxmoxGuest, facts: CtTargetFacts) {
         .map(|(key, value)| ConfigLine { key, value })
         .collect();
     guest.volumes_truncated = facts.volumes_truncated;
+}
+
+fn apply_vm(guest: &mut ProxmoxGuest, facts: VmTargetFacts) {
+    guest.name = facts.name;
+    guest.running = facts.running;
+    guest.pve_uid = facts.pve_uid;
+    guest.pve_rtime = facts.pve_rtime;
+    guest.ha_managed = facts.ha_managed;
+    guest.volumes = facts
+        .volumes
+        .into_iter()
+        .map(|(key, value)| ConfigLine { key, value })
+        .collect();
+    guest.volumes_truncated = facts.volumes_truncated;
+    guest.has_snapshots = facts.has_snapshots;
 }
 
 /// A container whose config cannot be read keeps its saved id; what the config
@@ -1328,6 +1486,7 @@ mod tests {
         pub sys: PathBuf,
         pub perl: PathBuf,
         pub dpkg: PathBuf,
+        pub run: PathBuf,
         pub ids: PathBuf,
     }
 
@@ -1341,6 +1500,7 @@ mod tests {
                 sys: tmp.path().join("sys"),
                 perl: tmp.path().join("perl5"),
                 dpkg: tmp.path().join("dpkg-status"),
+                run: tmp.path().join("run"),
                 _tmp: tmp,
                 root,
                 ids,
@@ -1353,6 +1513,7 @@ mod tests {
                 sys: self.sys.clone(),
                 perl: self.perl.clone(),
                 dpkg_status: self.dpkg.clone(),
+                run: self.run.clone(),
             }
         }
 
@@ -2006,6 +2167,154 @@ mod tests {
         std::fs::remove_file(pve.root.join("ha/resources.cfg")).unwrap();
         std::fs::create_dir(pve.root.join("ha/resources.cfg")).unwrap();
         assert!(pve.scan().is_err(), "an unreadable HA config fails the run");
+    }
+
+    const VM_UUID: &str = "0b6f1a2c-3d4e-4f50-8172-93a4b5c6d7e8";
+
+    fn one_vm(pve: &Pve, vmid: u32, conf: &str) {
+        pve.members("pve1", None);
+        pve.vmlist(&[(vmid, "qemu", "pve1")]);
+        pve.write(&format!("nodes/pve1/qemu-server/{vmid}.conf"), conf);
+    }
+
+    fn live_pid(pve: &Pve, vmid: u32) {
+        pve.touch(
+            &pve.run,
+            &format!("{vmid}.pid"),
+            &std::process::id().to_string(),
+        );
+    }
+
+    fn volume_lines(volumes: &[ConfigLine]) -> Vec<(&str, &str)> {
+        volumes
+            .iter()
+            .map(|l| (l.key.as_str(), l.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn vm_target_facts_reports_disks_state_and_snapshots() {
+        let pve = Pve::new();
+        let conf = format!(
+            "name: web\nscsi0: local-lvm:vm-105-disk-0,size=8G\nscsi1: local-lvm:vm-105-disk-1,backup=0,size=1G\n\
+             ide2: none,media=cdrom\n#scsi9: hidden\nunused0: local-lvm:vm-105-disk-2\n\
+             meta: creation-qemu=9.0.0,ctime=1700000000,uid={UID_A},rtime=7\n\
+             smbios1: uuid=0B6F1A2C-3D4E-4F50-8172-93A4B5C6D7E8\n\n[snap1]\nscsi1: x:old\nname: old\n"
+        );
+        one_vm(&pve, 105, &conf);
+        pve.write("ha/resources.cfg", "vm: 105\n\tstate started\n");
+        live_pid(&pve, 105);
+
+        let found = pve.found();
+        let vm = guest(&found, 105).unwrap();
+        let expected = [
+            ("scsi0", "local-lvm:vm-105-disk-0,size=8G"),
+            ("scsi1", "local-lvm:vm-105-disk-1,backup=0,size=1G"),
+            ("ide2", "none,media=cdrom"),
+            ("unused0", "local-lvm:vm-105-disk-2"),
+        ];
+        assert_eq!(volume_lines(&vm.volumes), expected);
+        assert_eq!(
+            (
+                vm.running,
+                vm.ha_managed,
+                vm.has_snapshots,
+                vm.volumes_truncated
+            ),
+            (true, true, true, false)
+        );
+        assert_eq!((vm.pve_uid.as_str(), vm.pve_rtime), (UID_A, 7));
+        assert_eq!((vm.name.as_str(), vm.uuid.as_str()), ("web", VM_UUID));
+
+        let facts = vm_target_facts(&pve.roots(), &pve.ids, 105)
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.volumes.len(), 4);
+        assert_eq!(facts.instance_uuid, VM_UUID);
+        assert_eq!(
+            (facts.running, facts.ha_managed, facts.has_snapshots),
+            (true, true, true)
+        );
+        assert_eq!((facts.pve_uid.as_str(), facts.pve_rtime), (UID_A, 7));
+        assert!(facts.config.contains("scsi0:") && !facts.config.contains("old"));
+    }
+
+    #[test]
+    fn vm_running_needs_a_live_pid() {
+        let pve = Pve::new();
+        one_vm(&pve, 105, "name: web\n");
+        let running = |pve: &Pve| guest(&pve.found(), 105).unwrap().running;
+        assert!(!running(&pve), "no pid file");
+        pve.touch(&pve.run, "105.pid", "2147483646");
+        assert!(!running(&pve), "a dead process");
+        pve.touch(&pve.run, "105.pid", "not a pid");
+        assert!(!running(&pve), "garbage");
+        live_pid(&pve, 105);
+        assert!(running(&pve));
+    }
+
+    #[test]
+    fn vm_and_ct_ha_marks_are_separate() {
+        let pve = Pve::new();
+        pve.write(
+            "ha/resources.cfg",
+            "ct: 105\n\tstate started\n\nvm: 106\n\tstate started\n\n#vm: 107\n",
+        );
+        let ha = ha_guests(&pve.roots()).unwrap();
+        let sorted = |set: &HashSet<u32>| {
+            let mut ids: Vec<u32> = set.iter().copied().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!((sorted(&ha.ct), sorted(&ha.vm)), (vec![105], vec![106]));
+
+        one_vm(&pve, 106, "name: web\n");
+        assert!(guest(&pve.found(), 106).unwrap().ha_managed);
+        one_vm(&pve, 105, "name: web\n");
+        assert!(!guest(&pve.found(), 105).unwrap().ha_managed);
+    }
+
+    #[test]
+    fn vm_volume_limits_report_truncation() {
+        let pve = Pve::new();
+        let many: String = (0..70)
+            .map(|i| format!("unused{i}: l:vm-105-disk-{i}\n"))
+            .collect();
+        one_vm(&pve, 105, &format!("name: web\n{many}"));
+        let found = pve.found();
+        let vm = guest(&found, 105).unwrap();
+        assert_eq!(vm.volumes.len(), MAX_GUEST_VOLUMES);
+        assert!(vm.volumes_truncated && !found.truncated);
+
+        let long = "x".repeat(MAX_VOLUME_LINE + 1);
+        one_vm(
+            &pve,
+            105,
+            &format!("scsi0: l:vm-105-disk-0\nscsi1: {long}\n"),
+        );
+        let found = pve.found();
+        let vm = guest(&found, 105).unwrap();
+        assert_eq!(volume_lines(&vm.volumes), [("scsi0", "l:vm-105-disk-0")]);
+        assert!(vm.volumes_truncated);
+    }
+
+    #[test]
+    fn vm_target_facts_edge_cases() {
+        let pve = Pve::new();
+        one_vm(&pve, 105, "name: web\nscsi0: l:vm-105-disk-0\n");
+        let roots = pve.roots();
+        assert!(vm_target_facts(&roots, &pve.ids, 106).unwrap().is_none());
+        assert!(vm_target_facts(&roots, &pve.ids, 5).unwrap().is_none());
+
+        let plain = vm_target_facts(&roots, &pve.ids, 105).unwrap().unwrap();
+        assert_eq!(
+            (plain.running, plain.ha_managed, plain.has_snapshots),
+            (false, false, false)
+        );
+
+        std::fs::remove_file(pve.root.join("nodes/pve1/qemu-server/105.conf")).unwrap();
+        std::fs::create_dir(pve.root.join("nodes/pve1/qemu-server/105.conf")).unwrap();
+        assert!(vm_target_facts(&roots, &pve.ids, 105).is_err());
     }
 
     #[test]

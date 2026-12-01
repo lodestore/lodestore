@@ -95,6 +95,7 @@ impl PveJobs {
             sys: self.sys_root.clone(),
             perl: self.perl_root.clone(),
             dpkg_status: PathBuf::from(DPKG_STATUS),
+            run: self.run_root.clone(),
         }
     }
 }
