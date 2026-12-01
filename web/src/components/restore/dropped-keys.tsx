@@ -14,8 +14,10 @@ const text = copy.restore.container;
 const VISIBLE = 6;
 const REASONS: Record<string, string | undefined> = text.reasons;
 
-export const droppedReason = (reason: string) =>
-	REASONS[reason] ?? text.reasons.unknown;
+export const droppedReason = (
+	reason: string,
+	reasons: Record<string, string | undefined> = REASONS,
+) => reasons[reason] ?? reasons.unknown ?? text.reasons.unknown;
 
 /** Lines `key: value` with an optional note under each; the dialog and the job show config keys the same way. */
 export function KeyRows({
@@ -50,9 +52,11 @@ export function KeyRows({
 export function DroppedKeys({
 	dropped,
 	collapsed = false,
+	reasons = REASONS,
 }: {
 	dropped: DroppedKey[];
 	collapsed?: boolean;
+	reasons?: Record<string, string | undefined>;
 }) {
 	const [open, setOpen] = useState(false);
 	if (dropped.length === 0) {
@@ -66,7 +70,7 @@ export function DroppedKeys({
 	const rows = dropped.map((d) => ({
 		key: d.key,
 		value: d.value,
-		note: droppedReason(d.reason),
+		note: droppedReason(d.reason, reasons),
 	}));
 	const shown = collapsed ? 0 : VISIBLE;
 	const hidden = rows.length - shown;

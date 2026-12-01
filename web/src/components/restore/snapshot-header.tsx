@@ -15,6 +15,7 @@ import { useContainerPreview, useVmFacts } from "@/api/gen/endpoints";
 import type { ContainerFacts, RestoreSnapshot, VmFacts } from "@/api/gen/model";
 import { ContainerRestoreDialog } from "@/components/restore/container-restore-dialog";
 import { SnapshotDateLink } from "@/components/restore/vm-disks-table";
+import { VmRestoreDialog } from "@/components/restore/vm-restore-dialog";
 import { SnapshotActionsMenu } from "@/components/snapshots/snapshot-actions-menu";
 import {
 	type SnapshotAction,
@@ -301,6 +302,17 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 							{copy.restore.container.open}
 						</Button>
 					)}
+					{isVm && (
+						<Button
+							ref={restoreButton}
+							type="button"
+							variant={snapshot.unreliable ? "outline" : "default"}
+							onClick={() => setRestoring(true)}
+						>
+							<RotateCcw aria-hidden />
+							{vmText.open}
+						</Button>
+					)}
 					<SnapshotActionsMenu snapshot={snapshot} onAction={setAction} />
 				</div>
 				{snapshot.incomplete && (
@@ -357,6 +369,17 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 			)}
 			{isContainer && (
 				<ContainerRestoreDialog
+					open={restoring}
+					onOpenChange={setRestoring}
+					snapshot={snapshot}
+					onCloseAutoFocus={(event) => {
+						event.preventDefault();
+						restoreButton.current?.focus();
+					}}
+				/>
+			)}
+			{isVm && (
+				<VmRestoreDialog
 					open={restoring}
 					onOpenChange={setRestoring}
 					snapshot={snapshot}
