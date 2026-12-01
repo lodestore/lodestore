@@ -1648,8 +1648,11 @@ vm_restore_stall() {
   resumed=$(sed -n 's/^resumed //p' "$logs/stall-replace.log")
   fin=$(($(api GET "/api/v1/jobs/$job" | jq -r '.finished_at // 0') / 1000))
   [ -n "$paused" ] && [ -n "$resumed" ] || fail "MinIO was not paused: $(cat "$logs/stall-replace.log")"
-  grep -iE 'connection timed out|dead connection|shutting down sockets|I/O error' "$logs/dmesg-stall-replace.log" &&
+  # Only what comes before the agent detaches the device counts: after NBD_DISCONNECT the kernel
+  # shuts the sockets and its rescan of the gone device logs I/O errors.
+  sed '/NBD_DISCONNECT/,$d' "$logs/dmesg-stall-replace.log" | grep -iE 'connection timed out|dead connection|shutting down sockets|I/O error' &&
     fail "the kernel ended the nbd connection of the replace during the pause (A5 refuted)"
+  grep -q 'NBD_DISCONNECT' "$logs/dmesg-stall-replace.log" || fail "the kernel log of the replace has no NBD_DISCONNECT of the agent"
   [ "$state" = succeeded ] || [ "$state" = warnings ] || fail "the replace did not live through a 50 s pause of the bucket: $state, $(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""') (A5 refuted)"
   [ "$fin" -ge "$resumed" ] || fail "the replace ended before MinIO resumed: the pause did not hit the copy"
   got=$(volume_sum "$tgt" scsi0)
