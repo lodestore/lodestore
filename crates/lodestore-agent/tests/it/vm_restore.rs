@@ -1246,3 +1246,418 @@ async fn vm_restore_replace() {
     assert!(ran.argv.is_none());
     assert!(lab.clean(), "something of the restore is left");
 }
+
+/// A replace that refused: `qm` never ran, no table was asked for and no
+/// device was touched.
+fn refused_replace(lab: &VmLab, ran: &Ran, code: &str) {
+    failed_with(ran, code);
+    assert!(ran.argv.is_none(), "qm ran after {code}");
+    assert!(ran.asked.is_empty(), "a table was asked for after {code}");
+    assert!(ran.calls.is_empty());
+    assert!(lab.nbd.calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_refusals() {
+    let lab = VmLab::new().await;
+    let snap = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+    let disks = [("scsi0", TARGET_DISK)];
+    let expected = lab.target(&disks, "");
+    let refused = |ran: &Ran, code: &str| refused_replace(&lab, ran, code);
+    let message = |ran: &Ran| ran.done.error_message.clone();
+
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    refused(&ran, "guest_in_place_disabled");
+    lab.lab.allow_replace();
+
+    let pid = lab.lab.path("run/300.pid");
+    write(&pid, &std::process::id().to_string());
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    refused(&ran, "guest_running");
+    assert_eq!(
+        message(&ran),
+        "VM 300 · old is running. Stop it in Proxmox, then try again."
+    );
+    fs::remove_file(&pid).unwrap();
+
+    let ha = lab.lab.pve.join("ha/resources.cfg");
+    write(&ha, "vm: 300\n\tstate started\n");
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    refused(&ran, "guest_ha_managed");
+    assert_eq!(
+        message(&ran),
+        "VM 300 · old is managed by HA. Remove it from HA in Proxmox, then try again."
+    );
+    fs::remove_file(&ha).unwrap();
+
+    lab.target(&disks, "\n[snap1]\nname: old\n");
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    refused(&ran, "guest_target_has_snapshots");
+
+    lab.target(&disks, "template: 1\n");
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    refused(&ran, "guest_target_template");
+    assert_eq!(
+        message(&ran),
+        "VM 300 · old is a template. Linked clones may use its disks, so it cannot be replaced."
+    );
+
+    let conf = lab
+        .lab
+        .pve
+        .join(format!("nodes/{NODE}/qemu-server/{TARGET}.conf"));
+    lab.target(&disks, "");
+    fs::remove_file(&conf).unwrap();
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    refused(&ran, "guest_not_found");
+
+    lab.target(&disks, "");
+    let changes: [(&str, ExpectedGuest); 5] = [
+        (
+            "name",
+            ExpectedGuest {
+                name: "other".into(),
+                ..expected.clone()
+            },
+        ),
+        (
+            "instance",
+            ExpectedGuest {
+                instance_uuid: GUEST.into(),
+                ..expected.clone()
+            },
+        ),
+        (
+            "meta uid",
+            ExpectedGuest {
+                pve_uid: UID_SNAPSHOT.into(),
+                ..expected.clone()
+            },
+        ),
+        (
+            "vmid",
+            ExpectedGuest {
+                vmid: 301,
+                ..expected.clone()
+            },
+        ),
+        (
+            "volumes",
+            ExpectedGuest {
+                volumes: vec![ConfigLine {
+                    key: "scsi0".into(),
+                    value: "local-lvm:vm-300-disk-9,size=9M".into(),
+                }],
+                ..expected.clone()
+            },
+        ),
+    ];
+    for (what, expected) in changes {
+        let ran = lab.run(&snap, replace_vm(expected), Knobs::default()).await;
+        refused(&ran, "guest_target_changed");
+        assert!(message(&ran).contains(what), "{what}: {}", message(&ran));
+    }
+    let unnamed = GuestTarget {
+        expected: None,
+        ..replace_vm(expected)
+    };
+    let ran = lab.run(&snap, unnamed, Knobs::default()).await;
+    refused(&ran, "guest_target_changed");
+    assert_eq!(
+        lab.pvesm_calls(),
+        0,
+        "a storage was read before the target was confirmed"
+    );
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+const CLOUDINIT_DISK: &str = "local-lvm:vm-100-cloudinit,media=cdrom";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_cloudinit_slot() {
+    let lab = VmLab::new().await;
+    lab.lab.allow_replace();
+    lab.pvesm(1024);
+    let expected = lab.target(
+        &[
+            ("scsi0", TARGET_DISK),
+            ("ide0", "local-lvm:vm-300-disk-2,size=10G"),
+        ],
+        "",
+    );
+    let in_ide0 = lab
+        .snapshot(
+            &snap_config(UID_TARGET, &format!("ide0: {CLOUDINIT_DISK}\n")),
+            &[("scsi0", disk_data())],
+        )
+        .await;
+    let in_ide2 = lab
+        .snapshot(
+            &snap_config(UID_TARGET, &format!("ide2: {CLOUDINIT_DISK}\n")),
+            &[("scsi0", disk_data())],
+        )
+        .await;
+
+    let ran = lab
+        .run(&in_ide0, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    succeeded(&ran);
+    let config = ran.config.as_deref().unwrap();
+    assert!(
+        line(config, "ide0").starts_with("ide0: local-lvm:vm-300-cloudinit"),
+        "{config}"
+    );
+
+    let ran = lab
+        .run(&in_ide2, replace_vm(expected), Knobs::default())
+        .await;
+    refused_replace(&lab, &ran, "restore_storage_invalid");
+    assert!(
+        ran.done.error_message.contains("GiB"),
+        "{}",
+        ran.done.error_message
+    );
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_storage_refusals() {
+    let lab = VmLab::new().await;
+    lab.lab.allow_replace();
+    let in_ide0 = lab
+        .snapshot(
+            &snap_config(UID_TARGET, &format!("ide0: {CLOUDINIT_DISK}\n")),
+            &[("scsi0", disk_data())],
+        )
+        .await;
+    let in_ide2 = lab
+        .snapshot(
+            &snap_config(UID_TARGET, &format!("ide2: {CLOUDINIT_DISK}\n")),
+            &[("scsi0", disk_data())],
+        )
+        .await;
+    let plain = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+
+    for volume in [
+        "ide2: local-lvm:vm-300-cloudinit,media=cdrom",
+        "ide2: local-lvm:300/vm-300-cloudinit.raw,media=cdrom",
+        "unused0: local-lvm:vm-300-cloudinit",
+    ] {
+        let (key, value) = volume.split_once(": ").unwrap();
+        let expected = lab.target(&[("scsi0", TARGET_DISK), (key, value)], "");
+        let ran = lab
+            .run(&in_ide0, replace_vm(expected.clone()), Knobs::default())
+            .await;
+        refused_replace(&lab, &ran, "restore_storage_invalid");
+        assert!(
+            ran.done.error_message.contains("vm-300-cloudinit"),
+            "{volume}: {}",
+            ran.done.error_message
+        );
+        if key == "ide2" {
+            let ran = lab
+                .run(&in_ide2, replace_vm(expected), Knobs::default())
+                .await;
+            succeeded(&ran);
+        }
+    }
+
+    let expected = lab.target(&[("scsi0", TARGET_DISK)], "");
+    lab.pvesm_inactive(true);
+    let ran = lab
+        .run(&plain, replace_vm(expected), Knobs::default())
+        .await;
+    refused_replace(&lab, &ran, "restore_storage_invalid");
+    let text = &ran.done.error_message;
+    assert!(
+        text.contains("local-lvm") && text.contains("not active"),
+        "{text}"
+    );
+    lab.pvesm_inactive(false);
+
+    lab.pvesm(1024);
+    let expected = lab.target(&[("scsi0", "local-lvm:vm-300-disk-0,size=1M")], "");
+    let ran = lab
+        .run(&plain, replace_vm(expected), Knobs::default())
+        .await;
+    refused_replace(&lab, &ran, "restore_storage_invalid");
+    let text = &ran.done.error_message;
+    assert!(
+        text.contains("local-lvm") && text.contains("GiB free"),
+        "{text}"
+    );
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_recheck_before_qm() {
+    let lab = VmLab::new().await;
+    lab.lab.allow_replace();
+    let expected = lab.target(&[("scsi0", TARGET_DISK)], "");
+    let snap = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+    let conf = lab
+        .lab
+        .pve
+        .join(format!("nodes/{NODE}/qemu-server/{TARGET}.conf"));
+    let renamed = Arc::new(move || {
+        let text = fs::read_to_string(&conf).unwrap();
+        fs::write(&conf, text.replace("name: old", "name: renamed")).unwrap();
+    });
+    let ran = lab
+        .run(
+            &snap,
+            replace_vm(expected.clone()),
+            Knobs {
+                on_table: Some(renamed),
+                ..Knobs::default()
+            },
+        )
+        .await;
+    failed_with(&ran, "guest_target_changed");
+    assert_eq!(ran.asked, ["scsi0"], "the tables were built first");
+    assert!(ran.argv.is_none(), "qm ran for a changed target");
+    assert!(ran.calls.is_empty());
+    assert!(lab.nbd.calls().is_empty());
+    assert!(lab.clean(), "something of the restore is left");
+
+    lab.target(&[("scsi0", TARGET_DISK)], "");
+    let _ = fs::remove_file(lab.lab.path("pvesm-calls"));
+    let flag = lab.lab.path("pvesm-inactive");
+    let down = Arc::new(move || write(&flag, ""));
+    let ran = lab
+        .run(
+            &snap,
+            replace_vm(expected),
+            Knobs {
+                on_table: Some(down),
+                ..Knobs::default()
+            },
+        )
+        .await;
+    failed_with(&ran, "restore_storage_invalid");
+    assert_eq!(ran.asked, ["scsi0"]);
+    assert_eq!(lab.pvesm_calls(), 2, "the storage is read again before qm");
+    assert!(ran.argv.is_none(), "qm ran on a storage that went down");
+    assert!(ran.calls.is_empty());
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_read_budget() {
+    let lab = VmLab::build(
+        true,
+        ReadDeadlines {
+            new_vm: Duration::from_secs(1),
+            replace: Duration::from_secs(5),
+        },
+    )
+    .await;
+    lab.lab.allow_replace();
+    let expected = lab.target(&[("scsi0", TARGET_DISK)], "");
+    let snap = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+    let stall = || Knobs {
+        hang: Some(Duration::from_millis(1500)),
+        ..Knobs::default()
+    };
+
+    let ran = lab.run(&snap, replace_vm(expected), stall()).await;
+    succeeded(&ran);
+    assert!(
+        lab.nbd.image("drive-scsi0") == snap.data["drive-scsi0"],
+        "the replaced disk differs from the disk of the snapshot"
+    );
+
+    let ran = lab.run(&snap, new_vm(), stall()).await;
+    failed_with(&ran, "qm_restore_failed");
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+const TARGET_STATE: &str = "Proxmox VE may already have freed the replaced disks of VM 300. Its other disks are still on their storages. Check the VM in Proxmox before you use it (qm config 300; qm rescan --vmid 300 adds the disks it no longer references as unused disks).";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_qm_fails() {
+    let lab = VmLab::new().await;
+    lab.lab.allow_replace();
+    let expected = lab.target(&[("scsi0", TARGET_DISK)], "");
+    let snap = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+    let ran = lab
+        .run(
+            &snap,
+            replace_vm(expected.clone()),
+            Knobs {
+                fail_after_volume: Some("drive-scsi0"),
+                ..Knobs::default()
+            },
+        )
+        .await;
+    failed_with(&ran, "qm_restore_failed");
+    let text = &ran.done.error_message;
+    assert!(text.contains("the copy of drive-scsi0 failed"), "{text}");
+    assert!(text.ends_with(TARGET_STATE), "{text}");
+    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0", "detach /dev/nbd0"]);
+    assert!(lab.clean(), "something of the restore is left");
+
+    let started = lab.start(
+        &snap,
+        replace_vm(expected),
+        Knobs {
+            pause_in_volume: Some(120),
+            ..Knobs::default()
+        },
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !lab
+        .calls_file()
+        .iter()
+        .any(|c| c == "volume_init drive-scsi0")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the volume did not open"
+        );
+        tokio::time::sleep(PAUSE).await;
+    }
+    lab.lab.hub.handle(ServerBody::JobCancel(JobCancel {
+        job_id: started.id.clone(),
+    }));
+    let ran = started.wait(&lab).await;
+    assert_eq!(
+        ran.done.outcome,
+        JobOutcome::Cancelled as i32,
+        "{:?}",
+        ran.done
+    );
+    assert!(
+        ran.done.error_message.ends_with(TARGET_STATE),
+        "{}",
+        ran.done.error_message
+    );
+    assert_eq!(
+        &ran.calls[ran.calls.len() - 2..],
+        ["volume_cleanup drive-scsi0", "vm_cleanup"],
+        "qm did not get to clean up"
+    );
+    assert!(lab.clean(), "something of the restore is left");
+}
