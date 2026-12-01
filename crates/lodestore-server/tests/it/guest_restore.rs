@@ -1,4 +1,5 @@
 use crate::common;
+use crate::vm_parent_table::{MemDisk, pattern, vm_backup};
 
 use std::collections::BTreeSet;
 use std::os::fd::OwnedFd;
@@ -8,6 +9,7 @@ use common::{Api, TestServer, backends};
 use lodestore_agent::{EnrollArgs, NetOptions};
 use lodestore_format::ct::{CtMeta, CtMode, IdMap};
 use lodestore_format::guest_config::{FilterInput, filter_ct};
+use lodestore_format::image::FullReason;
 use lodestore_format::index::hex32;
 use lodestore_format::repo::Repository;
 use lodestore_format::source::{Meta, SourceKey};
@@ -1168,6 +1170,176 @@ async fn guest_restore_vmid_taken() {
         let (status, _) = post(&api, &both).await;
         assert_eq!(status, 422, "[{name}] vmid and replace_vmid");
         assert_eq!(job_count(&ts).await, 0, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+const VM_CAPS: &str =
+    r#"["restore_v1","restore_roots_v1","guest_restore_vm_v1","source:proxmox-vm"]"#;
+const VM_AGENT_CAPS: [&str; 4] = [
+    "restore_v1",
+    "restore_roots_v1",
+    "guest_restore_vm_v1",
+    "source:proxmox-vm",
+];
+const VM_CONFIG: &str = "boot: order=scsi0\nmemory: 2048\nname: web\n\
+                         scsi0: local-lvm:vm-200-disk-0,size=10G\n\
+                         net0: virtio=AA:BB:CC:00:00:01,bridge=vmbr0\n";
+
+fn vm_uuid_of(vmid: u32) -> String {
+    format!("{vmid:08}-3333-4333-8333-333333333333")
+}
+
+fn vm(vmid: u32) -> ProxmoxGuest {
+    ProxmoxGuest {
+        kind: GuestKind::Vm as i32,
+        vmid,
+        name: format!("vm-{vmid}"),
+        uuid: vm_uuid_of(vmid),
+        ..Default::default()
+    }
+}
+
+/// A node with a current plugin, `local-lvm` and `local-zfs` for images, and `local` without.
+fn vm_node_facts(guests: Vec<ProxmoxGuest>) -> ProxmoxFacts {
+    let mut facts = node_facts(CLUSTER, "pve1", guests);
+    facts.plugin_current = true;
+    facts.storages.push(ProxmoxStorage {
+        id: "local-zfs".into(),
+        r#type: "zfspool".into(),
+        content: vec!["images".into(), "rootdir".into()],
+        shared: false,
+    });
+    facts
+}
+
+/// A signed VM snapshot of `vmid` with `config` and one small disk per name of `disks`.
+pub(crate) async fn write_vm(
+    ts: &TestServer,
+    repo_id: &str,
+    host: &Host,
+    (vmid, config): (u32, &str),
+    disks: &[&str],
+) -> String {
+    let store = LocalFsStore::new(ts.local_repo_root("main"));
+    let repo = Repository::open(&store, PASSWORD).await.unwrap();
+    let keys = repo.read_keys().write_keys(repo.config_hash());
+    let mut writer = Writer::connect(&store, keys).await.unwrap();
+    let mut outcomes = Vec::new();
+    for (i, name) in disks.iter().enumerate() {
+        let mut disk = MemDisk {
+            data: pattern(1 << 20, i as u8),
+            incremental: false,
+        };
+        outcomes.push(
+            writer
+                .vm_disk(
+                    name,
+                    &mut disk,
+                    None,
+                    Some(FullReason::NoParent),
+                    BackupOptions::default(),
+                    &|_| {},
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let uuid = vm_uuid_of(vmid);
+    let mut backup = vm_backup(&uuid);
+    backup.config = config.to_owned();
+    backup
+        .source_meta
+        .insert("vmid".to_owned(), vmid.to_string());
+    let options = BackupOptions {
+        hostname: Some(b"pve1".to_vec()),
+        agent_id: Some(host.id.as_bytes().to_vec()),
+        ..BackupOptions::default()
+    };
+    let outcome = writer
+        .backup_vm(backup, outcomes, options, &|_| {})
+        .await
+        .unwrap()
+        .commit(&mut writer)
+        .await
+        .unwrap();
+    let snapshot = hex32(&outcome.snapshot_id);
+    ingest_snapshot(ts.state(), repo_id, &snapshot, None)
+        .await
+        .expect("ingest");
+    sqlx::query(
+        "UPDATE snapshots SET verified_at = $1, verified_by = 'owner', \
+         source_type = 'proxmox-vm', source_ref = $2 WHERE id = $3",
+    )
+    .bind(now_ms())
+    .bind(format!("proxmox-vm/{CLUSTER}/{uuid}"))
+    .bind(&snapshot)
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+    snapshot
+}
+
+fn vm_new_body(snapshot: &str, host: &Host) -> Value {
+    json!({
+        "snapshot_id": snapshot,
+        "target_host_id": host.id,
+        "vmid": 105,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_restore_vm_new_queues_job() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "pve1").await;
+        set_capabilities(&ts, &host, VM_CAPS).await;
+        seed_facts(&ts, &host, vm_node_facts(vec![]), 0).await;
+        let snapshot = write_vm(&ts, &repo, &host, (200, VM_CONFIG), &["scsi0"]).await;
+
+        let (status, body) = post(&api, &vm_new_body(&snapshot, &host)).await;
+        assert_eq!(status, 201, "[{name}] {body}");
+        let job_id = body["job_id"].as_str().unwrap().to_string();
+
+        let mut agent = Fake::connect_with(&ts, &host, &VM_AGENT_CAPS).await;
+        let (assigned, spec) = agent.recv(assigned_restore).await;
+        assert_eq!(assigned, job_id, "[{name}]");
+        assert_eq!(
+            guest_target(&spec),
+            GuestTarget {
+                node: "pve1".into(),
+                vmid: 105,
+                in_place: false,
+                kind: GuestKind::Vm as i32,
+                ..Default::default()
+            },
+            "[{name}]"
+        );
+        assert!(!spec.guest_snapshot, "[{name}]");
+        let record: Value = serde_json::from_str(
+            &sqlx::query("SELECT restore_json FROM jobs WHERE id = $1")
+                .bind(&job_id)
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap()
+                .get::<String, _>("restore_json"),
+        )
+        .unwrap();
+        assert_eq!(record["items_b64"], json!(["L2NvbmZpZw"]), "[{name}]");
+        assert_eq!(record["guest"]["kind"], "vm", "[{name}]");
+
+        let job: Value = api
+            .get(&format!("/api/v1/jobs/{job_id}"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job["restore"]["guest"]["kind"], "vm", "[{name}] {job}");
+        assert_eq!(job["restore"]["guest"]["vmid"], 105, "[{name}]");
+        drop(agent);
         ts.stop().await;
     }
 }

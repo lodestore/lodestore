@@ -1,6 +1,7 @@
 pub mod api;
 pub mod guest_restore;
 pub mod restore;
+pub mod vm_restore;
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -1155,6 +1156,7 @@ fn restore_info(record: RestoreRecord, target_repository: &str) -> RestoreInfo {
         restore_owners: record.restore_owners,
         started_by: record.started_by,
         guest: record.guest.map(|g| guest_restore::GuestRestoreInfo {
+            kind: g.kind.as_str().to_owned(),
             node: g.node,
             vmid: g.vmid,
             storage: g.storage,
