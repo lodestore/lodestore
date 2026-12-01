@@ -390,7 +390,11 @@ async fn agent_session_reset_returns_the_reports_it_resets_against() {
     let reports = hub.session_reset();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].job_id, "job-1");
-    assert_eq!(reports, hub.reports());
+    // The job keeps running after the reset, so only its identity is stable.
+    let ids = |r: &[lodestore_proto::agent::v1::JobReport]| {
+        r.iter().map(|r| r.job_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&reports), ids(&hub.reports()));
     assert!(
         hub.outbound()
             .iter()
