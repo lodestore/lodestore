@@ -281,7 +281,7 @@ The agent restores a VM with `qm create`, and Proxmox VE copies each disk with `
 
 So, after every update of the agent, run `lodestore-agent pve install` again on each node. An agent that was installed before this version and updated from **Hosts** also needs `install.sh` once, see [Install or update the plugin](#install-or-update-the-plugin).
 
-While a disk is attached, the node sees the decrypted disk of the guest as `/dev/nbdN`, readable by root and the group `disk`. The agent keeps it out of udev scanning, `/dev/disk/by-*` links and LVM and md autoactivation for that time. What remains visible is in the [threat model](/docs/security/threat-model/#virtual-machines).
+While a disk is attached, the node sees the decrypted disk of the guest as `/dev/nbdN`, readable by root and the group `disk`. The agent keeps it out of udev scanning, `/dev/disk/by-*` links and LVM and md autoactivation for that time. What remains visible is in the [threat model](/docs/security/threat-model/#virtual-machine-restore).
 
 ### When a restore fails
 

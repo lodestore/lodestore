@@ -30,9 +30,9 @@ The command installs the plugin into `/usr/share/perl5`, reloads the Proxmox ser
 | 2 | Refused: not root, not a Proxmox VE node, or pve-manager older than 9.2.33 |
 | 3 | Not every node got ready in time; the message lists the nodes where the command still has to run |
 
-`--allow-guest-in-place` also allows replacing an existing container on this node (see [Replace a container](#replace-a-container)), and `--fleecing-storage` names the storage that backups of virtual machines use for fleecing (see [Proxmox VE virtual machines](/docs/guides/proxmox-vms/)). All flags are in the [command reference](/docs/reference/cli/#proxmox-ve-node).
+`--allow-guest-in-place` also allows replacing an existing container on this node (see [Replace a container](#replace-a-container)) and an existing virtual machine (see [Proxmox VE virtual machines](/docs/guides/proxmox-vms/#restore)), and `--fleecing-storage` names the storage that backups of virtual machines use for fleecing (see [Proxmox VE virtual machines](/docs/guides/proxmox-vms/)). All flags are in the [command reference](/docs/reference/cli/#proxmox-ve-node).
 
-Install the plugin on a new node **before** you join it with `pvecm add`. A node without the plugin drops the `lodestore` section of the shared `storage.cfg` the first time it writes that file, for the whole cluster. The server raises the alert **Proxmox plugin missing** (`pve_plugin_missing`) for such a node. Run `lodestore-agent pve install` again on a node when that alert names it, after an agent update, and when a job failed with `protocol_mismatch`. A cluster that was set up for containers before virtual machines were supported needs it once more, so that the node gets the new plugin and the storage `lodestore-verify`.
+Install the plugin on a new node **before** you join it with `pvecm add`. A node without the plugin drops the `lodestore` section of the shared `storage.cfg` the first time it writes that file, for the whole cluster. The server raises the alert **Proxmox plugin missing** (`pve_plugin_missing`) for such a node. Run `lodestore-agent pve install` again on a node when that alert names it, after every agent update, and when a job failed with `protocol_mismatch`. A cluster that was set up for containers before virtual machines were supported needs it once more, so that the node gets the new plugin and the storage `lodestore-verify`.
 
 ## Choose the containers
 
@@ -123,7 +123,7 @@ Mount points are read as Proxmox VE reads them, so a line that Proxmox VE would 
 
 **Replace an existing container** restores a snapshot over a container in place. It needs:
 
-- `restore.allow_guest_in_place: true` in the node's own `agent.yaml`, set with `lodestore-agent pve install --allow-guest-in-place` on that node; the server cannot turn it on;
+- `restore.allow_guest_in_place: true` in the node's own `agent.yaml`, set with `lodestore-agent pve install --allow-guest-in-place` on that node; the server cannot turn it on, and the same key allows [replacing a virtual machine](/docs/guides/proxmox-vms/#restore);
 - the scope `restore:guest-in-place` for an API token, or your password entered in the last 15 minutes in the web interface;
 - a stopped container that is not an HA resource;
 - a snapshot that the server signed.
