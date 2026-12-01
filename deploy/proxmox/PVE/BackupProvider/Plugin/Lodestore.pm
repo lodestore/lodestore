@@ -14,7 +14,7 @@ use JSON::PP;
 
 use base qw(PVE::BackupProvider::Plugin::Base);
 
-use constant PROTOCOL => 2;
+use constant PROTOCOL => 3;
 use constant DEFAULT_SOCKET => '/run/lodestore/agent.sock';
 use constant AGENT_CONFIG => '/etc/lodestore/agent.yaml';
 
@@ -257,8 +257,8 @@ sub backup_handle_log_file {
 
 sub restore_get_mechanism {
     my ($self, $volname) = @_;
-    restore_id($volname);
-    return ('directory', 'lxc');
+    my $answer = call('pve_restore_kind', restore_id => restore_id($volname));
+    return $answer->{kind} eq 'qemu' ? ('qemu-img', 'qemu') : ('directory', 'lxc');
 }
 
 # PVE asks for the configuration twice per restore and fails if the answers
@@ -293,19 +293,33 @@ sub restore_container_cleanup {
     return;
 }
 
+# PVE sizes each disk it restores against the device the agent attaches, so the
+# answer is the disks of the snapshot the restore was started for.
 sub restore_vm_init {
-    die "virtual machines are restored by Lodestore from a later release\n";
+    my ($self, $volname) = @_;
+    return call('pve_restore_vm_init', restore_id => restore_id($volname))->{disks};
 }
 
 sub restore_vm_cleanup {
+    my ($self, $volname) = @_;
+    call('pve_restore_vm_cleanup', restore_id => restore_id($volname));
     return;
 }
 
+# qm runs with taint checks on and hands the path to qemu-img.
 sub restore_vm_volume_init {
-    die "virtual machines are restored by Lodestore from a later release\n";
+    my ($self, $volname, $device_name, $info) = @_;
+    my $answer = call('pve_restore_vm_volume_init',
+        restore_id => restore_id($volname), device => "$device_name");
+    my $path = untaint($answer->{path}, qr{^(/dev/nbd[0-9]{1,3})\z})
+        // die "the agent returned an unusable device\n";
+    return { 'qemu-img-path' => $path };
 }
 
 sub restore_vm_volume_cleanup {
+    my ($self, $volname, $device_name, $info) = @_;
+    call('pve_restore_vm_volume_cleanup',
+        restore_id => restore_id($volname), device => "$device_name");
     return;
 }
 

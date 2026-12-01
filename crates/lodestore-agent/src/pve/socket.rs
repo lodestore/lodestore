@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lodestore_format::image::MAX_IMAGE_SIZE;
 use lodestore_format::vm::{self, MAX_VM_DISKS};
@@ -22,8 +22,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    MIN_PROVIDER_PROTOCOL, MIN_VM_PROVIDER_PROTOCOL, PROVIDER_PROTOCOL, STORAGE_ID,
-    VERIFY_STORAGE_ID,
+    MIN_PROVIDER_PROTOCOL, MIN_VM_PROVIDER_PROTOCOL, MIN_VM_RESTORE_PROVIDER_PROTOCOL,
+    PROVIDER_PROTOCOL, STORAGE_ID, VERIFY_STORAGE_ID,
 };
 use crate::socket::FIRST_LINE_TIMEOUT;
 
@@ -34,11 +34,13 @@ const TOKEN_HEX: usize = TOKEN_BYTES * 2;
 const MAX_ANCESTORS: usize = 16;
 const MAX_PATH: usize = 4096;
 const REPLY_WAIT: Duration = Duration::from_secs(10);
+/// How long the provider waits for the job to attach or release a volume.
+pub const VOLUME_WAIT: Duration = Duration::from_secs(60);
 const PROVIDER_UPDATE_HINT: &str = "run lodestore-agent pve install on this node";
 
 pub const DEFAULT_RUN_ROOT: &str = "/run/qemu-server";
 
-const OPS: [&str; 10] = [
+const OPS: [&str; 15] = [
     "pve_job_check",
     "pve_ct_open",
     "pve_ct_data",
@@ -49,6 +51,11 @@ const OPS: [&str; 10] = [
     "pve_restore_config",
     "pve_restore_open",
     "pve_restore_close",
+    "pve_restore_kind",
+    "pve_restore_vm_init",
+    "pve_restore_vm_volume_init",
+    "pve_restore_vm_volume_cleanup",
+    "pve_restore_vm_cleanup",
 ];
 
 /// The secret that ties a provider call to a job the agent started. It is
@@ -159,8 +166,32 @@ pub struct BackupSession {
     _registration: Registration,
 }
 
+/// An event of one virtual machine restore, in the order `qm` produces them.
+/// The provider waits for `reply` before it answers `qm`.
+#[derive(Debug)]
+pub enum VmRestoreEvent {
+    /// `device` is the name PVE uses. The reply is the `/dev/nbdN` path, or the
+    /// code and text of the refusal.
+    VolumeInit {
+        device: String,
+        reply: oneshot::Sender<Result<PathBuf, (String, String)>>,
+    },
+    VolumeCleanup {
+        device: String,
+        reply: oneshot::Sender<()>,
+    },
+    Cleanup {
+        reply: oneshot::Sender<()>,
+    },
+}
+
 pub struct RestoreSession {
     pub events: mpsc::Receiver<RestoreEvent>,
+    _registration: Registration,
+}
+
+pub struct VmRestoreSession {
+    pub events: mpsc::Receiver<VmRestoreEvent>,
     _registration: Registration,
 }
 
@@ -185,9 +216,26 @@ enum Kind {
     Restore {
         restore_id: String,
         config: Arc<Vec<u8>>,
+        guest: RestoreGuest,
+    },
+}
+
+#[derive(Clone)]
+enum RestoreGuest {
+    Ct {
         directory: PathBuf,
         tx: mpsc::Sender<RestoreEvent>,
     },
+    Vm(VmRestore),
+}
+
+#[derive(Clone)]
+struct VmRestore {
+    /// The disks to restore: the name PVE uses and the size in bytes.
+    disks: Arc<Vec<(String, u64)>>,
+    /// The device whose volume is open; PVE restores one disk at a time.
+    open: Arc<Mutex<Option<String>>>,
+    tx: mpsc::Sender<VmRestoreEvent>,
 }
 
 #[derive(Clone)]
@@ -206,6 +254,7 @@ struct State {
 pub struct PveSessions {
     required_uid: u32,
     first_line: Duration,
+    volume_wait: Duration,
     run_root: PathBuf,
     live: AtomicUsize,
     state: Mutex<State>,
@@ -248,6 +297,7 @@ impl PveSessions {
         PveSessions {
             required_uid,
             first_line: FIRST_LINE_TIMEOUT,
+            volume_wait: VOLUME_WAIT,
             run_root: PathBuf::from(DEFAULT_RUN_ROOT),
             live: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
@@ -257,6 +307,12 @@ impl PveSessions {
     #[must_use]
     pub fn with_first_line_timeout(mut self, wait: Duration) -> PveSessions {
         self.first_line = wait;
+        self
+    }
+
+    #[must_use]
+    pub fn with_volume_wait(mut self, wait: Duration) -> PveSessions {
+        self.volume_wait = wait;
         self
     }
 
@@ -332,12 +388,39 @@ impl PveSessions {
         let (token, registration) = self.insert(Kind::Restore {
             restore_id: restore_id.to_string(),
             config: Arc::new(config),
-            directory,
-            tx,
+            guest: RestoreGuest::Ct { directory, tx },
         });
         (
             token,
             RestoreSession {
+                events,
+                _registration: registration,
+            },
+        )
+    }
+
+    /// A restore of a virtual machine: the provider hands PVE exactly `config`
+    /// and, for each of `disks` (the name PVE uses and the size in bytes), the
+    /// device the job attaches.
+    pub fn register_vm_restore(
+        self: &Arc<Self>,
+        restore_id: &str,
+        config: Vec<u8>,
+        disks: Vec<(String, u64)>,
+    ) -> (Token, VmRestoreSession) {
+        let (tx, events) = mpsc::channel(8);
+        let (token, registration) = self.insert(Kind::Restore {
+            restore_id: restore_id.to_string(),
+            config: Arc::new(config),
+            guest: RestoreGuest::Vm(VmRestore {
+                disks: Arc::new(disks),
+                open: Arc::new(Mutex::new(None)),
+                tx,
+            }),
+        });
+        (
+            token,
+            VmRestoreSession {
                 events,
                 _registration: registration,
             },
@@ -638,15 +721,21 @@ impl Conn<'_> {
     }
 
     fn handle(&mut self, request: Request, version: u64) -> Result<Flow, Rejection> {
-        if matches!(
-            request,
-            Request::PveVmOpen { .. } | Request::PveVmData { .. } | Request::PveVmFinish { .. }
-        ) && version < u64::from(MIN_VM_PROVIDER_PROTOCOL)
-        {
+        let needed = match request {
+            Request::PveVmOpen { .. } | Request::PveVmData { .. } | Request::PveVmFinish { .. } => {
+                MIN_VM_PROVIDER_PROTOCOL
+            }
+            Request::PveRestoreVmInit { .. }
+            | Request::PveRestoreVmVolumeInit { .. }
+            | Request::PveRestoreVmVolumeCleanup { .. }
+            | Request::PveRestoreVmCleanup { .. } => MIN_VM_RESTORE_PROVIDER_PROTOCOL,
+            _ => MIN_PROVIDER_PROTOCOL,
+        };
+        if version < u64::from(needed) {
             return Err(reject(
                 "protocol_mismatch",
                 format!(
-                    "the provider speaks protocol {version}, virtual machines need {MIN_VM_PROVIDER_PROTOCOL}: {PROVIDER_UPDATE_HINT}"
+                    "the provider speaks protocol {version}, virtual machines need {needed}: {PROVIDER_UPDATE_HINT}"
                 ),
             ));
         }
@@ -686,15 +775,15 @@ impl Conn<'_> {
             } => self.finish(&token, Guest::Vm, success, error),
             Request::PveRestoreConfig { token, restore_id } => {
                 let (_, entry) = self.authorize(&token)?;
-                let (config, _, _) = restore_parts(&entry, &restore_id)?;
-                let text = std::str::from_utf8(&config)
+                let (config, _) = restore_of(&entry, &restore_id)?;
+                let text = std::str::from_utf8(config)
                     .map_err(|_| reject("bad_request", "the configuration is not UTF-8 text"))?;
                 send(&self.stream, &json!({"ok": true, "config": text}));
                 Ok(Flow::Close)
             }
             Request::PveRestoreOpen { token, restore_id } => {
                 let (_, entry) = self.authorize(&token)?;
-                let (_, directory, tx) = restore_parts(&entry, &restore_id)?;
+                let (directory, tx) = ct_parts(&entry, &restore_id)?;
                 let _ = tx.try_send(RestoreEvent::Opened);
                 send(
                     &self.stream,
@@ -704,11 +793,110 @@ impl Conn<'_> {
             }
             Request::PveRestoreClose { token, restore_id } => {
                 let (_, entry) = self.authorize(&token)?;
-                let (_, _, tx) = restore_parts(&entry, &restore_id)?;
+                let (_, tx) = ct_parts(&entry, &restore_id)?;
                 let _ = tx.try_send(RestoreEvent::Closed);
                 send(&self.stream, &json!({"ok": true}));
                 Ok(Flow::Close)
             }
+            Request::PveRestoreKind { token, restore_id } => {
+                let (_, entry) = self.authorize(&token)?;
+                let (_, guest) = restore_of(&entry, &restore_id)?;
+                let kind = match guest {
+                    RestoreGuest::Ct { .. } => "lxc",
+                    RestoreGuest::Vm(_) => "qemu",
+                };
+                send(&self.stream, &json!({"ok": true, "kind": kind}));
+                Ok(Flow::Close)
+            }
+            Request::PveRestoreVmInit { token, restore_id } => {
+                let (_, entry) = self.authorize(&token)?;
+                let vm = vm_parts(&entry, &restore_id)?;
+                let disks: serde_json::Map<String, Value> = vm
+                    .disks
+                    .iter()
+                    .map(|(name, size)| (name.clone(), json!({"size": size})))
+                    .collect();
+                send(&self.stream, &json!({"ok": true, "disks": disks}));
+                Ok(Flow::Close)
+            }
+            Request::PveRestoreVmVolumeInit {
+                token,
+                restore_id,
+                device,
+            } => self.vm_volume_init(&token, &restore_id, &device),
+            Request::PveRestoreVmVolumeCleanup {
+                token,
+                restore_id,
+                device,
+            } => {
+                let (_, entry) = self.authorize(&token)?;
+                let vm = vm_parts(&entry, &restore_id)?;
+                vm.check_device(&device)?;
+                let (reply, answer) = oneshot::channel();
+                let asked = vm.ask(VmRestoreEvent::VolumeCleanup {
+                    device: device.clone(),
+                    reply,
+                });
+                let done = asked.and_then(|()| wait_for(answer, self.sessions.volume_wait));
+                vm.release(&device);
+                done?;
+                send(&self.stream, &json!({"ok": true}));
+                Ok(Flow::Close)
+            }
+            Request::PveRestoreVmCleanup { token, restore_id } => {
+                let (_, entry) = self.authorize(&token)?;
+                let vm = vm_parts(&entry, &restore_id)?;
+                let (reply, answer) = oneshot::channel();
+                vm.ask(VmRestoreEvent::Cleanup { reply })?;
+                wait_for(answer, self.sessions.volume_wait)?;
+                *vm.open() = None;
+                send(&self.stream, &json!({"ok": true}));
+                Ok(Flow::Close)
+            }
+        }
+    }
+
+    fn vm_volume_init(
+        &mut self,
+        token: &str,
+        restore_id: &str,
+        device: &str,
+    ) -> Result<Flow, Rejection> {
+        let (_, entry) = self.authorize(token)?;
+        let vm = vm_parts(&entry, restore_id)?;
+        vm.check_device(device)?;
+        {
+            let mut open = vm.open();
+            if open.is_some() {
+                return Err(reject(
+                    "restore_volume_busy",
+                    "a volume of this restore is still open",
+                ));
+            }
+            *open = Some(device.to_string());
+        }
+        let attached = self.attach_volume(&vm, device);
+        if attached.is_err() {
+            vm.release(device);
+        }
+        let path = attached?;
+        send(&self.stream, &json!({"ok": true, "path": path}));
+        Ok(Flow::Close)
+    }
+
+    fn attach_volume(&self, vm: &VmRestore, device: &str) -> Result<String, Rejection> {
+        let (reply, answer) = oneshot::channel();
+        vm.ask(VmRestoreEvent::VolumeInit {
+            device: device.to_string(),
+            reply,
+        })?;
+        match wait_for(answer, self.sessions.volume_wait)? {
+            Ok(path) => path
+                .to_str()
+                .filter(|p| is_nbd_device(p))
+                .map(str::to_string)
+                .ok_or_else(|| reject("refused", "the job returned an unusable device")),
+            Err((code, message)) => Err(reject(job_code(&code), message)),
         }
     }
 
@@ -946,17 +1134,101 @@ fn wait<T>(answer: oneshot::Receiver<T>) -> Result<T, Rejection> {
         .map_err(|_| reject("aborted", "the backup is no longer running"))
 }
 
-type RestoreParts = (Arc<Vec<u8>>, PathBuf, mpsc::Sender<RestoreEvent>);
+/// Waits for `answer`, which another thread sends, for at most `limit`.
+fn wait_for<T>(mut answer: oneshot::Receiver<T>, limit: Duration) -> Result<T, Rejection> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match answer.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                return Err(reject("aborted", "the restore is no longer running"));
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(reject(
+                "restore_volume_timeout",
+                "the restore did not answer in time",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
-fn restore_parts(entry: &Entry, restore_id: &str) -> Result<RestoreParts, Rejection> {
+/// `/dev/nbd` and one to three digits: the only path `qm` may be given.
+fn is_nbd_device(path: &str) -> bool {
+    path.strip_prefix("/dev/nbd")
+        .is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The codes of the job that the provider's caller may see as they are.
+fn job_code(code: &str) -> &'static str {
+    match code {
+        "restore_nbd_unavailable" => "restore_nbd_unavailable",
+        _ => "refused",
+    }
+}
+
+impl VmRestore {
+    fn open(&self) -> MutexGuard<'_, Option<String>> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn release(&self, device: &str) {
+        let mut open = self.open();
+        if open.as_deref() == Some(device) {
+            *open = None;
+        }
+    }
+
+    fn check_device(&self, device: &str) -> Result<(), Rejection> {
+        if self.disks.iter().any(|(name, _)| name == device) {
+            return Ok(());
+        }
+        Err(reject(
+            "bad_request",
+            "the device is not a disk of this restore",
+        ))
+    }
+
+    fn ask(&self, event: VmRestoreEvent) -> Result<(), Rejection> {
+        self.tx
+            .try_send(event)
+            .map_err(|_| reject("aborted", "the restore is no longer running"))
+    }
+}
+
+fn restore_of<'e>(
+    entry: &'e Entry,
+    restore_id: &str,
+) -> Result<(&'e Arc<Vec<u8>>, &'e RestoreGuest), Rejection> {
     match &entry.kind {
         Kind::Restore {
             restore_id: owned,
             config,
-            directory,
-            tx,
-        } if owned == restore_id => Ok((Arc::clone(config), directory.clone(), tx.clone())),
+            guest,
+        } if owned == restore_id => Ok((config, guest)),
         _ => Err(reject("wrong_guest", "the token is not for this restore")),
+    }
+}
+
+fn ct_parts(
+    entry: &Entry,
+    restore_id: &str,
+) -> Result<(PathBuf, mpsc::Sender<RestoreEvent>), Rejection> {
+    match restore_of(entry, restore_id)?.1 {
+        RestoreGuest::Ct { directory, tx } => Ok((directory.clone(), tx.clone())),
+        RestoreGuest::Vm(_) => Err(reject("wrong_guest", "the token is not for a container")),
+    }
+}
+
+fn vm_parts(entry: &Entry, restore_id: &str) -> Result<VmRestore, Rejection> {
+    match restore_of(entry, restore_id)?.1 {
+        RestoreGuest::Vm(vm) => Ok(vm.clone()),
+        RestoreGuest::Ct { .. } => Err(reject(
+            "wrong_guest",
+            "the token is not for a virtual machine",
+        )),
     }
 }
 
@@ -1171,6 +1443,28 @@ enum Request {
         restore_id: String,
     },
     PveRestoreClose {
+        token: String,
+        restore_id: String,
+    },
+    PveRestoreKind {
+        token: String,
+        restore_id: String,
+    },
+    PveRestoreVmInit {
+        token: String,
+        restore_id: String,
+    },
+    PveRestoreVmVolumeInit {
+        token: String,
+        restore_id: String,
+        device: String,
+    },
+    PveRestoreVmVolumeCleanup {
+        token: String,
+        restore_id: String,
+        device: String,
+    },
+    PveRestoreVmCleanup {
         token: String,
         restore_id: String,
     },
