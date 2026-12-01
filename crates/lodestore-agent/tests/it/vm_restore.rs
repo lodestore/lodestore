@@ -71,8 +71,14 @@ fn disk_data() -> Vec<u8> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NbdMode {
-    /// `attach` reads the whole export into `{dir}/{export}.img`.
+    /// `attach` reads the whole export into `{dir}/{export}.img` and keeps
+    /// the connection until `detach`, as the kernel does.
     Read,
+    /// As `Read`, after this many devices that were busy: each connected,
+    /// shook hands and dropped the connection, as `qemu-nbd -c` does.
+    Busy(u32),
+    /// As `Read`, but the connection ends before the device is handed out.
+    Detached,
     Fail,
     Unavailable,
 }
@@ -84,6 +90,9 @@ struct TestNbd {
     mode: Mutex<NbdMode>,
     calls: Mutex<Vec<String>>,
     next: AtomicU32,
+    held: Mutex<Vec<Client<tokio::net::UnixStream>>>,
+    /// Runs on each attach: the node changes under the restore.
+    on_attach: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl TestNbd {
@@ -121,16 +130,28 @@ impl NbdAttach for TestNbd {
     ) -> BoxFuture<'a, Result<PathBuf, NbdError>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push(format!("attach {export}"));
+            if let Some(hook) = self.on_attach.lock().unwrap().as_ref() {
+                hook();
+            }
             let failed = |e: String| NbdError::Failed(e);
-            if self.mode() != NbdMode::Read {
+            let mode = self.mode();
+            if matches!(mode, NbdMode::Fail | NbdMode::Unavailable) {
                 return Err(failed("the test device does not attach".into()));
             }
-            let stream = tokio::net::UnixStream::connect(socket)
-                .await
-                .map_err(|e| failed(e.to_string()))?;
-            let mut client = Client::handshake(stream, export, &[], Limits::default())
-                .await
-                .map_err(|e| failed(e.to_string()))?;
+            let connect = || async {
+                let stream = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .map_err(|e| failed(e.to_string()))?;
+                Client::handshake(stream, export, &[], Limits::default())
+                    .await
+                    .map_err(|e| failed(e.to_string()))
+            };
+            if let NbdMode::Busy(n) = mode {
+                for _ in 0..n {
+                    drop(connect().await?);
+                }
+            }
+            let mut client = connect().await?;
             assert_eq!(client.size(), size);
             let mut got = Vec::new();
             while (got.len() as u64) < size {
@@ -141,10 +162,16 @@ impl NbdAttach for TestNbd {
                     .map_err(|e| failed(e.to_string()))?;
                 got.extend(piece);
             }
-            client
-                .disconnect()
-                .await
-                .map_err(|e| failed(e.to_string()))?;
+            if mode == NbdMode::Detached {
+                client
+                    .disconnect()
+                    .await
+                    .map_err(|e| failed(e.to_string()))?;
+                // The server sees the end before the device is handed out.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } else {
+                self.held.lock().unwrap().push(client);
+            }
             fs::create_dir_all(&self.dir).unwrap();
             fs::write(self.dir.join(format!("{export}.img")), got).unwrap();
             let n = self.next.fetch_add(1, Ordering::Relaxed);
@@ -162,6 +189,7 @@ impl NbdAttach for TestNbd {
                 .lock()
                 .unwrap()
                 .push(format!("detach {}", device.display()));
+            self.held.lock().unwrap().clear();
             Ok(())
         })
     }
@@ -308,6 +336,8 @@ impl VmLab {
             mode: Mutex::new(NbdMode::Read),
             calls: Mutex::new(Vec::new()),
             next: AtomicU32::new(0),
+            held: Mutex::new(Vec::new()),
+            on_attach: Mutex::new(None),
         });
         let run_root = lab.path("run-restore");
         if env {
@@ -347,8 +377,13 @@ impl VmLab {
     /// free, and `inactive` while the file `pvesm-inactive` exists. Each call
     /// is logged in `pvesm-calls`.
     fn pvesm(&self, available: u64) {
+        self.pvesm_as("lvmthin", available);
+    }
+
+    /// As `pvesm`, for a storage of type `kind`.
+    fn pvesm_as(&self, kind: &str, available: u64) {
         let body = format!(
-            "#!/bin/sh\necho \"$*\" >> '{log}'\nstate=active\n[ -e '{flag}' ] && state=inactive\necho 'Name Type Status Total Used Available %'\necho \"$3 lvmthin $state 104857600 1024 {available} 0.00%\"\n",
+            "#!/bin/sh\necho \"$*\" >> '{log}'\nstate=active\n[ -e '{flag}' ] && state=inactive\necho 'Name Type Status Total Used Available %'\necho \"$3 {kind} $state 104857600 1024 {available} 0.00%\"\n",
             log = self.lab.path("pvesm-calls").display(),
             flag = self.lab.path("pvesm-inactive").display(),
         );
@@ -1257,6 +1292,15 @@ fn refused_replace(lab: &VmLab, ran: &Ran, code: &str) {
     assert!(lab.nbd.calls().is_empty());
 }
 
+/// A replace that refused after the tables were built: `qm` never ran and
+/// no device was touched.
+fn refused_after_tables(lab: &VmLab, ran: &Ran, code: &str) {
+    failed_with(ran, code);
+    assert!(ran.argv.is_none(), "qm ran after {code}");
+    assert!(ran.calls.is_empty());
+    assert!(lab.nbd.calls().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn vm_restore_replace_refusals() {
     let lab = VmLab::new().await;
@@ -1303,6 +1347,20 @@ async fn vm_restore_replace_refusals() {
         .run(&snap, replace_vm(expected.clone()), Knobs::default())
         .await;
     refused(&ran, "guest_target_has_snapshots");
+
+    for lock in ["backup", "clone", "migrate", "suspended", "x"] {
+        lab.target(&disks, &format!("lock: {lock}\n"));
+        let ran = lab
+            .run(&snap, replace_vm(expected.clone()), Knobs::default())
+            .await;
+        refused(&ran, "guest_target_locked");
+        assert_eq!(
+            message(&ran),
+            format!(
+                "VM 300 · old is locked ({lock}) in Proxmox. Wait for the task that holds the lock to finish, then try again."
+            )
+        );
+    }
 
     lab.target(&disks, "template: 1\n");
     let ran = lab
@@ -1391,7 +1449,7 @@ const CLOUDINIT_DISK: &str = "local-lvm:vm-100-cloudinit,media=cdrom";
 async fn vm_restore_replace_cloudinit_slot() {
     let lab = VmLab::new().await;
     lab.lab.allow_replace();
-    lab.pvesm(1024);
+    lab.pvesm_as("lvm", 1024);
     let expected = lab.target(
         &[
             ("scsi0", TARGET_DISK),
@@ -1425,7 +1483,7 @@ async fn vm_restore_replace_cloudinit_slot() {
     let ran = lab
         .run(&in_ide2, replace_vm(expected), Knobs::default())
         .await;
-    refused_replace(&lab, &ran, "restore_storage_invalid");
+    refused_after_tables(&lab, &ran, "restore_storage_invalid");
     assert!(
         ran.done.error_message.contains("GiB"),
         "{}",
@@ -1464,7 +1522,7 @@ async fn vm_restore_replace_storage_refusals() {
         let ran = lab
             .run(&in_ide0, replace_vm(expected.clone()), Knobs::default())
             .await;
-        refused_replace(&lab, &ran, "restore_storage_invalid");
+        refused_after_tables(&lab, &ran, "restore_storage_invalid");
         assert!(
             ran.done.error_message.contains("vm-300-cloudinit"),
             "{volume}: {}",
@@ -1483,7 +1541,7 @@ async fn vm_restore_replace_storage_refusals() {
     let ran = lab
         .run(&plain, replace_vm(expected), Knobs::default())
         .await;
-    refused_replace(&lab, &ran, "restore_storage_invalid");
+    refused_after_tables(&lab, &ran, "restore_storage_invalid");
     let text = &ran.done.error_message;
     assert!(
         text.contains("local-lvm") && text.contains("not active"),
@@ -1496,11 +1554,111 @@ async fn vm_restore_replace_storage_refusals() {
     let ran = lab
         .run(&plain, replace_vm(expected), Knobs::default())
         .await;
-    refused_replace(&lab, &ran, "restore_storage_invalid");
+    refused_after_tables(&lab, &ran, "restore_storage_invalid");
     let text = &ran.done.error_message;
     assert!(
         text.contains("local-lvm") && text.contains("GiB free"),
         "{text}"
+    );
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+/// On a thin storage the size of a replaced disk is not room that comes
+/// back: the new disks need room for their data, whatever is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_thin_storage_needs_the_data() {
+    let lab = VmLab::new().await;
+    lab.lab.allow_replace();
+    let snap = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+    let big = "local-lvm:vm-300-disk-0,size=10G";
+    let expected = lab.target(&[("scsi0", big)], "");
+
+    for kind in ["lvmthin", "zfspool", "dir", "nfs"] {
+        lab.pvesm_as(kind, 4096);
+        let ran = lab
+            .run(&snap, replace_vm(expected.clone()), Knobs::default())
+            .await;
+        refused_after_tables(&lab, &ran, "restore_storage_invalid");
+        let text = &ran.done.error_message;
+        assert!(
+            text.contains(&format!("local-lvm is {kind}")) && text.contains("not counted"),
+            "{text}"
+        );
+    }
+
+    lab.pvesm_as("lvmthin", 6144);
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    succeeded(&ran);
+    assert!(
+        lab.nbd.image("drive-scsi0") == snap.data["drive-scsi0"],
+        "5 MiB of data fit in 6 MiB, the hole of the 9 MiB disk needs no room"
+    );
+
+    lab.pvesm_as("lvm", 4096);
+    let ran = lab.run(&snap, replace_vm(expected), Knobs::default()).await;
+    succeeded(&ran);
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+/// A replace attaches every disk before `qm`, so a device that cannot be
+/// attached leaves the target as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_replace_attaches_before_qm() {
+    let lab = VmLab::new().await;
+    lab.lab.allow_replace();
+    let expected = lab.target(&[("scsi0", TARGET_DISK)], "");
+    let snap = lab
+        .snapshot(&snap_config(UID_TARGET, ""), &[("scsi0", disk_data())])
+        .await;
+    lab.nbd.set_mode(NbdMode::Fail);
+    let ran = lab
+        .run(&snap, replace_vm(expected.clone()), Knobs::default())
+        .await;
+    failed_with(&ran, "restore_nbd_failed");
+    assert!(ran.argv.is_none(), "qm ran though no device attaches");
+    assert!(ran.calls.is_empty());
+    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0"]);
+    assert!(lab.clean(), "something of the restore is left");
+
+    lab.nbd.set_mode(NbdMode::Detached);
+    let ran = lab.run(&snap, replace_vm(expected), Knobs::default()).await;
+    failed_with(&ran, "restore_failed");
+    assert!(
+        ran.done.error_message.contains("not serving"),
+        "{}",
+        ran.done.error_message
+    );
+    assert!(ran.argv.is_none(), "qm ran though the device has no server");
+    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0", "detach /dev/nbd0"]);
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+/// `qemu-nbd -c` connects once for each device it tries; a busy one drops
+/// its connection, and the next try must still find the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_busy_devices_move_on() {
+    let lab = VmLab::new().await;
+    let snap = lab.snapshot(CONFIG, &[("scsi0", disk_data())]).await;
+    lab.nbd.set_mode(NbdMode::Busy(2));
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+    succeeded(&ran);
+    assert!(
+        lab.nbd.image("drive-scsi0") == snap.data["drive-scsi0"],
+        "the restored disk differs from the disk of the snapshot"
+    );
+    assert!(lab.clean(), "something of the restore is left");
+
+    lab.nbd.set_mode(NbdMode::Detached);
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+    failed_with(&ran, "qm_restore_failed");
+    assert!(
+        ran.done.error_message.contains("not serving"),
+        "{}",
+        ran.done.error_message
     );
     assert!(lab.clean(), "something of the restore is left");
 }
@@ -1535,23 +1693,20 @@ async fn vm_restore_recheck_before_qm() {
     assert_eq!(ran.asked, ["scsi0"], "the tables were built first");
     assert!(ran.argv.is_none(), "qm ran for a changed target");
     assert!(ran.calls.is_empty());
-    assert!(lab.nbd.calls().is_empty());
+    assert_eq!(
+        lab.nbd.calls(),
+        ["attach drive-scsi0", "detach /dev/nbd0"],
+        "the test attach comes before the last check"
+    );
     assert!(lab.clean(), "something of the restore is left");
 
     lab.target(&[("scsi0", TARGET_DISK)], "");
     let _ = fs::remove_file(lab.lab.path("pvesm-calls"));
     let flag = lab.lab.path("pvesm-inactive");
-    let down = Arc::new(move || write(&flag, ""));
-    let ran = lab
-        .run(
-            &snap,
-            replace_vm(expected),
-            Knobs {
-                on_table: Some(down),
-                ..Knobs::default()
-            },
-        )
-        .await;
+    *lab.nbd.on_attach.lock().unwrap() = Some(Arc::new(move || write(&flag, "")));
+    let ran = lab.run(&snap, replace_vm(expected), Knobs::default()).await;
+    *lab.nbd.on_attach.lock().unwrap() = None;
+    lab.pvesm_inactive(false);
     failed_with(&ran, "restore_storage_invalid");
     assert_eq!(ran.asked, ["scsi0"]);
     assert_eq!(lab.pvesm_calls(), 2, "the storage is read again before qm");
@@ -1625,7 +1780,15 @@ async fn vm_restore_replace_qm_fails() {
     let text = &ran.done.error_message;
     assert!(text.contains("the copy of drive-scsi0 failed"), "{text}");
     assert!(text.ends_with(TARGET_STATE), "{text}");
-    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0", "detach /dev/nbd0"]);
+    assert_eq!(
+        lab.nbd.calls(),
+        [
+            "attach drive-scsi0",
+            "detach /dev/nbd0",
+            "attach drive-scsi0",
+            "detach /dev/nbd1"
+        ]
+    );
     assert!(lab.clean(), "something of the restore is left");
 
     let started = lab.start(

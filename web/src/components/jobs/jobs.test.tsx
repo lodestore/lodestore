@@ -1566,6 +1566,7 @@ describe("VM restore job page", () => {
 		"guest_running",
 		"guest_target_has_snapshots",
 		"guest_target_template",
+		"guest_target_locked",
 		"guest_target_changed",
 		"restore_storage_invalid",
 		"restore_config_invalid",

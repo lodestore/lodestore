@@ -83,7 +83,6 @@ pub trait NbdAttach: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct QemuNbd {
     pub qemu_nbd: PathBuf,
-    pub modprobe: PathBuf,
     pub udevadm: PathBuf,
     pub sys_root: PathBuf,
     pub proc_root: PathBuf,
@@ -97,7 +96,6 @@ impl Default for QemuNbd {
     fn default() -> Self {
         QemuNbd {
             qemu_nbd: PathBuf::from("/usr/bin/qemu-nbd"),
-            modprobe: PathBuf::from("/usr/sbin/modprobe"),
             udevadm: PathBuf::from("/usr/bin/udevadm"),
             sys_root: PathBuf::from("/sys"),
             proc_root: PathBuf::from("/proc"),
@@ -116,12 +114,7 @@ impl NbdAttach for QemuNbd {
                 self.qemu_nbd.display()
             )));
         }
-        if !self.sys_root.join("block/nbd0").exists() && !self.modprobe.is_file() {
-            return Err(NbdError::Unavailable(
-                "the nbd kernel module is not loaded and modprobe is not available".into(),
-            ));
-        }
-        Ok(())
+        self.module_ready()
     }
 
     fn attach<'a>(
@@ -257,7 +250,7 @@ impl QemuNbd {
     }
 
     fn attach_locked(&self, uri: &str, size: u64, record: &Path) -> Result<PathBuf, NbdError> {
-        self.ensure_module()?;
+        self.module_ready()?;
         self.write_rules()?;
         let mut last_busy = None;
         for number in self.device_numbers() {
@@ -292,28 +285,30 @@ impl QemuNbd {
         self.sys_root.join("block").join(name).join("pid")
     }
 
-    fn ensure_module(&self) -> Result<(), NbdError> {
-        let first = self.sys_root.join("block/nbd0");
-        if first.exists() {
-            return Ok(());
+    /// The agent cannot load a module (`ProtectKernelModules`), so `nbd` must
+    /// be loaded already, and with `max_part=0`: with partitions the host
+    /// would see and probe the partitions of a guest disk.
+    fn module_ready(&self) -> Result<(), NbdError> {
+        if !self.sys_root.join("block/nbd0").exists() {
+            return Err(NbdError::Unavailable(
+                "the nbd kernel module is not loaded on this node; run lodestore-agent pve install on it, or modprobe nbd max_part=0 as root".into(),
+            ));
         }
-        let loaded = Command::new(&self.modprobe)
-            .args(["nbd", "max_part=0"])
-            .stdin(Stdio::null())
-            .output();
-        if let Err(e) = loaded {
-            return Err(NbdError::Unavailable(format!(
-                "cannot run {}: {e}",
-                self.modprobe.display()
-            )));
+        let param = self.sys_root.join("module/nbd/parameters/max_part");
+        match fs::read_to_string(&param).map(|t| t.trim().parse::<u32>()) {
+            Ok(Ok(0)) => Ok(()),
+            Ok(Ok(n)) => Err(NbdError::Unavailable(format!(
+                "the nbd kernel module is loaded with max_part={n}, so this node would see the partitions of a restored disk; unload it (rmmod nbd) and run lodestore-agent pve install, or modprobe nbd max_part=0 as root"
+            ))),
+            Ok(Err(e)) => Err(NbdError::Unavailable(format!(
+                "cannot read {}: {e}",
+                param.display()
+            ))),
+            Err(e) => Err(NbdError::Unavailable(format!(
+                "cannot read {}: {e}; reload the nbd kernel module with modprobe nbd max_part=0 as root",
+                param.display()
+            ))),
         }
-        if first.exists() {
-            return Ok(());
-        }
-        Err(NbdError::Unavailable(
-            "the nbd kernel module is not loaded on this node and the agent cannot load it; run lodestore-agent pve install again, or modprobe nbd max_part=0 as root"
-                .into(),
-        ))
     }
 
     fn device_numbers(&self) -> Vec<u32> {
@@ -562,9 +557,16 @@ mod tests {
     fn lab() -> Lab {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        for dir in ["bin", "sys/block", "proc", "udev"] {
+        for dir in [
+            "bin",
+            "sys/block",
+            "sys/module/nbd/parameters",
+            "proc",
+            "udev",
+        ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
+        fs::write(root.join("sys/module/nbd/parameters/max_part"), "0\n").unwrap();
         let calls = root.join("calls");
         let sys = root.join("sys");
         let lab = root.display();
@@ -588,17 +590,9 @@ case "$1" in
 esac"#
             ),
         );
-        script(
-            &root.join("bin/modprobe"),
-            &calls,
-            &format!(
-                "if [ -f '{lab}/module' ]; then mkdir -p '{sys_dir}/block/nbd0' '{sys_dir}/block/nbd1'; fi"
-            ),
-        );
         script(&root.join("bin/udevadm"), &calls, "");
         let nbd = QemuNbd {
             qemu_nbd: root.join("bin/qemu-nbd"),
-            modprobe: root.join("bin/modprobe"),
             udevadm: root.join("bin/udevadm"),
             sys_root: sys,
             proc_root: root.join("proc"),
@@ -725,33 +719,28 @@ esac"#
     }
 
     #[test]
-    fn attach_loads_module_once() {
+    fn attach_needs_the_module() {
         let lab = lab();
-        assert!(matches!(
-            lab.attach("a", "drive-scsi0", DISK),
-            Err(NbdError::Unavailable(_))
-        ));
-        let modprobe = strings(&["nbd", "max_part=0"]);
-        assert!(
-            lab.calls()
-                .iter()
-                .any(|(n, a)| n == "modprobe" && *a == modprobe)
-        );
+        let Err(NbdError::Unavailable(text)) = lab.attach("a", "drive-scsi0", DISK) else {
+            panic!("a device was attached without the module");
+        };
+        assert!(text.contains("lodestore-agent pve install"), "{text}");
+        assert!(lab.calls().is_empty(), "{:?}", lab.calls());
         assert!(!lab.rule().exists());
 
-        lab.flag("module");
+        lab.device("nbd0", None);
+        let max_part = lab.nbd.sys_root.join("module/nbd/parameters/max_part");
+        fs::write(&max_part, "16\n").unwrap();
+        let Err(NbdError::Unavailable(text)) = lab.attach("a", "drive-scsi0", DISK) else {
+            panic!("a device was attached with partition scanning on");
+        };
+        assert!(text.contains("max_part=16"), "{text}");
+        assert!(lab.calls().is_empty(), "{:?}", lab.calls());
+
+        fs::write(&max_part, "0\n").unwrap();
         assert_eq!(
             lab.attach("a", "drive-scsi0", DISK).unwrap(),
             Path::new("/dev/nbd0")
-        );
-        assert_eq!(
-            lab.attach("b", "drive-scsi0", DISK).unwrap(),
-            Path::new("/dev/nbd1")
-        );
-        let loads = lab.calls().iter().filter(|(n, _)| n == "modprobe").count();
-        assert_eq!(
-            loads, 2,
-            "once for the failed try, once for the first attach"
         );
     }
 
@@ -903,16 +892,26 @@ esac"#
     }
 
     #[test]
-    fn check_needs_qemu_nbd_and_a_module() {
+    fn check_needs_the_module_loaded_with_max_part_0() {
         let lab = lab();
-        assert_eq!(lab.nbd.check(), Ok(()));
+        let unavailable = |lab: &Lab| match lab.nbd.check() {
+            Err(NbdError::Unavailable(text)) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            unavailable(&lab).contains("lodestore-agent pve install"),
+            "a module that is not loaded is not loaded later: the agent cannot load it"
+        );
         lab.device("nbd0", None);
-        fs::remove_file(&lab.nbd.modprobe).unwrap();
-        assert_eq!(lab.nbd.check(), Ok(()), "a loaded module needs no modprobe");
-        fs::remove_dir_all(lab.nbd.sys_root.join("block/nbd0")).unwrap();
-        assert!(matches!(lab.nbd.check(), Err(NbdError::Unavailable(_))));
+        assert_eq!(lab.nbd.check(), Ok(()));
+        let max_part = lab.nbd.sys_root.join("module/nbd/parameters/max_part");
+        fs::write(&max_part, "15\n").unwrap();
+        assert!(unavailable(&lab).contains("max_part=15"));
+        fs::remove_file(&max_part).unwrap();
+        assert!(unavailable(&lab).contains("max_part"));
+        fs::write(&max_part, "0\n").unwrap();
         fs::remove_file(&lab.nbd.qemu_nbd).unwrap();
-        assert!(matches!(lab.nbd.check(), Err(NbdError::Unavailable(_))));
+        assert!(unavailable(&lab).contains("qemu-utils"));
     }
 
     #[test]
