@@ -851,7 +851,6 @@ pub(crate) fn ct_target_facts(
 /// What the agent knows about one virtual machine, for the facts of the node
 /// and for the check right before a replace. `volumes` are the disk slot lines
 /// and the `unusedN` lines of the main section as written.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct VmTargetFacts {
@@ -903,7 +902,6 @@ fn vm_conf(text: &str, has_snapshots: bool) -> GuestConf {
 /// The virtual machine `vmid` on this node as the scan would report it;
 /// `Ok(None)` when it has no config here. `instance_uuid` is its SMBIOS uuid
 /// (empty when that is invalid), or the saved id of a VM without one.
-#[allow(dead_code)]
 pub(crate) fn vm_target_facts(
     roots: &ScanRoots,
     ids_path: &Path,

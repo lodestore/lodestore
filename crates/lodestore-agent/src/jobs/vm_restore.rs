@@ -5,6 +5,11 @@
 //! filtered configuration and, for each disk, a `/dev/nbdN` the agent serves
 //! from the bucket; the agent attaches and detaches that device itself.
 //! The agent never starts the VM, sets it to start on boot or adds it to HA.
+//!
+//! A replace (`GuestTarget.in_place`) is `qm create --force` on a VM the user
+//! confirmed, only where the agent's own `restore.allow_guest_in_place` is set.
+//! Proxmox VE frees the replaced slots of the target before it copies a byte,
+//! so every refusal, the checks of the storages included, comes before `qm`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -18,8 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lodestore_format::crypto::RepoId;
+use lodestore_format::ct::config_lines;
 use lodestore_format::guest_config::{
-    FilterVmInput, NodeStorage, VmFiltered, VmStorage, filter_vm,
+    FilterVmInput, NodeStorage, VmFiltered, VmStorage, filter_vm, parse_boolean, parse_mountpoint,
 };
 use lodestore_format::restore_table::table_bytes;
 use lodestore_format::vm::{
@@ -38,14 +44,18 @@ use zeroize::Zeroizing;
 
 use super::JobCtx;
 use super::ct_backup::{Output, PveJobs, Refused, SOCKET_ENV, TERM_WAIT, VMIDS, refuse};
-use super::ct_restore::{Staging, staging_base};
+use super::ct_restore::{Guest, Staging, differences, identity_flag, staging_base, target_changed};
 use super::fetch::PackFetcher;
 use super::image_plan::{
-    IMAGE_READ_DEADLINE, ImageExport, ImagePlanSource, ImageTable, TableError, fetch_table_with,
+    IMAGE_READ_DEADLINE, ImageExport, ImagePlanSource, ImageTable, REPLACE_READ_DEADLINE,
+    TableError, fetch_table_with,
 };
 use super::restore::{PlanSource, Prepared, RestoreOptions, execute_prepared, repo_keys, stopped};
+use super::vm_backup::{command_output, parse_pvesm_status};
 use crate::config::AgentSettings;
-use crate::discovery::proxmox::{ScanRoots, bridges, node_storages, parse_members, vmid_used};
+use crate::discovery::proxmox::{
+    ScanRoots, VmTargetFacts, bridges, node_storages, parse_members, vm_target_facts, vmid_used,
+};
 use crate::discovery::{MAX_PVE_FILE_BYTES, read_bounded};
 use crate::pve::install::{PluginHealth, marker_protocol, plugin_health};
 use crate::pve::nbd::{NbdAttach, RECORD_FILE, SOCKET_FILE};
@@ -55,6 +65,26 @@ use crate::pve::{MIN_VM_RESTORE_PROVIDER_PROTOCOL, STORAGE_ID, TOKEN_ENV};
 const TABLES_DIR: &str = "tables";
 const SECTOR: u64 = 512;
 const POLL: Duration = Duration::from_millis(50);
+/// Proxmox VE allocates a cloud-init disk of this size.
+const CLOUDINIT_BYTES: u64 = 4 << 20;
+
+/// How long one read of a volume may take. A replace has Proxmox VE free the
+/// replaced disks before it copies, so it waits out a storage that stalls;
+/// a new VM loses nothing and fails soon.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadDeadlines {
+    pub new_vm: Duration,
+    pub replace: Duration,
+}
+
+impl Default for ReadDeadlines {
+    fn default() -> Self {
+        ReadDeadlines {
+            new_vm: IMAGE_READ_DEADLINE,
+            replace: REPLACE_READ_DEADLINE,
+        }
+    }
+}
 
 /// What a virtual machine restore needs besides what container jobs need.
 pub struct VmRestoreEnv {
@@ -65,6 +95,7 @@ pub struct VmRestoreEnv {
     /// The folder with one subfolder per restore job: its socket and the
     /// record of its device.
     pub run_root: PathBuf,
+    pub read_deadlines: ReadDeadlines,
 }
 
 pub async fn run<P: PlanSource, I: ImagePlanSource, F: PackFetcher>(
@@ -99,6 +130,8 @@ struct Checked {
     node: String,
     roots: ScanRoots,
     storages: Vec<ProxmoxStorage>,
+    /// The VM a replace overwrites, as the agent read it in `check`.
+    target: Option<VmTargetFacts>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -113,8 +146,8 @@ async fn restore<P: PlanSource, I: ImagePlanSource, F: PackFetcher>(
     fetch: &F,
     options: &RestoreOptions,
 ) -> Result<Box<JobFinished>, Refused> {
-    let checked = check(pve, env, spec, guest)?;
     let settings = AgentSettings::load(ctx.paths()).restore;
+    let checked = check(ctx, pve, env, spec, guest, settings.allow_guest_in_place)?;
     let base = staging_base(&settings.guest_staging_dir(ctx.paths()), &pve.pve_root)
         .map_err(|why| refuse("restore_staging_invalid", &why))?;
     let staging = Staging::create(&base).map_err(|e| {
@@ -147,9 +180,17 @@ async fn restore<P: PlanSource, I: ImagePlanSource, F: PackFetcher>(
     }
 
     let filtered = filter(guest, &checked, &staging.data)?;
+    let mismatch = match &checked.target {
+        Some(facts) => {
+            let flag = identity_flag(guest, &filtered.text, &facts.into())?;
+            allocation(pve, &checked.node, facts, &filtered).await?;
+            flag
+        }
+        None => false,
+    };
     let tables = tables(ctx, &staging, &filtered, images, options).await?;
     let report = hand_over(
-        ctx, pve, env, spec, guest, &checked, &staging, &filtered, tables, fetch,
+        ctx, pve, env, spec, guest, &checked, &staging, &filtered, mismatch, tables, fetch,
     )
     .await?;
     finished.restore.get_or_insert_with(Default::default).guest = Some(report);
@@ -157,13 +198,15 @@ async fn restore<P: PlanSource, I: ImagePlanSource, F: PackFetcher>(
 }
 
 /// The checks before anything is written: the target is on this node, the
-/// VMID is free, the plugin of this node speaks the restore protocol and a
-/// device can be attached.
+/// VMID is free (or the VM to replace may be replaced), the plugin of this
+/// node speaks the restore protocol and a device can be attached.
 fn check(
+    ctx: &JobCtx,
     pve: &PveJobs,
     env: &VmRestoreEnv,
     spec: &RestoreSpec,
     guest: &GuestTarget,
+    allow_replace: bool,
 ) -> Result<Checked, Refused> {
     if !spec.destination.is_empty() || spec.in_place {
         return Err(refuse(
@@ -171,10 +214,10 @@ fn check(
             "the restore spec is invalid: a virtual machine restore has no destination",
         ));
     }
-    if guest.in_place {
+    if guest.in_place && !allow_replace {
         return Err(refuse(
-            "restore_failed",
-            "this agent restores a virtual machine only as a new one",
+            "guest_in_place_disabled",
+            "Replacing virtual machines is turned off on this node; set restore.allow_guest_in_place: true in agent.yaml.",
         ));
     }
     let vmid = guest.vmid;
@@ -222,12 +265,25 @@ fn check(
         .join(&node)
         .join("qemu-server")
         .join(format!("{vmid}.conf"));
-    if vmid_used(&roots, vmid).map_err(scan_failed)? || conf.exists() {
+    let target = if guest.in_place {
+        let facts = vm_target_facts(&roots, &ctx.paths().source_ids(), vmid)
+            .map_err(scan_failed)?
+            .ok_or_else(|| {
+                refuse(
+                    "guest_not_found",
+                    &format!("VM {vmid} is not on node {node}."),
+                )
+            })?;
+        confirmed(guest, &facts)?;
+        Some(facts)
+    } else if vmid_used(&roots, vmid).map_err(scan_failed)? || conf.exists() {
         return Err(refuse(
             "restore_vmid_taken",
             &format!("VMID {vmid} is taken."),
         ));
-    }
+    } else {
+        None
+    };
     env.nbd
         .check()
         .map_err(|e| refuse(e.code(), &e.to_string()))?;
@@ -236,7 +292,187 @@ fn check(
         node,
         roots,
         storages,
+        target,
     })
+}
+
+/// The VM to replace is the one the user confirmed, and it may be replaced:
+/// the agent does not stop it, HA would start it right after the restore, and
+/// a snapshot or a template has disks the confirmation does not show.
+fn confirmed(guest: &GuestTarget, facts: &VmTargetFacts) -> Result<(), Refused> {
+    let vmid = facts.vmid;
+    let expected = guest
+        .expected
+        .as_ref()
+        .ok_or_else(|| target_changed(Guest::Vm, vmid, "the restore names no expected VM"))?;
+    let changed = differences(&facts.into(), expected);
+    if !changed.is_empty() {
+        return Err(target_changed(
+            Guest::Vm,
+            vmid,
+            &format!("changed: {}", changed.join(", ")),
+        ));
+    }
+    let name = &facts.name;
+    if facts.has_snapshots {
+        return Err(refuse(
+            "guest_target_has_snapshots",
+            &format!(
+                "VM {vmid} · {name} has snapshots, and replacing it would delete them. Remove its snapshots in Proxmox or restore as a new VM."
+            ),
+        ));
+    }
+    if config_lines(&facts.config).any(|(k, v)| k == "template" && parse_boolean(v) == Some(true)) {
+        return Err(refuse(
+            "guest_target_template",
+            &format!(
+                "VM {vmid} · {name} is a template. Linked clones may use its disks, so it cannot be replaced."
+            ),
+        ));
+    }
+    if facts.running {
+        return Err(refuse(
+            "guest_running",
+            &format!("VM {vmid} · {name} is running. Stop it in Proxmox, then try again."),
+        ));
+    }
+    if facts.ha_managed {
+        return Err(refuse(
+            "guest_ha_managed",
+            &format!(
+                "VM {vmid} · {name} is managed by HA. Remove it from HA in Proxmox, then try again."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn bytes_gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
+}
+
+/// The storage of a volume id `{storage}:{name}`, and the name.
+fn volume_parts(volume: &str) -> Option<(&str, &str)> {
+    volume
+        .split_once(':')
+        .filter(|(storage, _)| !storage.is_empty())
+}
+
+/// What Proxmox VE does after `qm create --force` freed the replaced slots of
+/// the target: it allocates the volumes of the snapshot. When that is bound to
+/// fail the slots are already gone, so the agent refuses before `qm`:
+/// the volume `vm-{vmid}-cloudinit` the target keeps outside a replaced slot
+/// (Proxmox VE gives the new cloud-init disk that fixed name), a storage that
+/// is not active, and a storage with less room than the new volumes need once
+/// the replaced ones are freed.
+///
+/// The replaced slots are the disks of the filter and its cloud-init slot,
+/// the set Proxmox VE frees (`$virtdev_hash`). What is not known beforehand
+/// stays a risk the confirmation names: `saferemove` that returns room late, a
+/// thin pool that fills during the copy.
+async fn allocation(
+    pve: &PveJobs,
+    node: &str,
+    facts: &VmTargetFacts,
+    filtered: &VmFiltered,
+) -> Result<(), Refused> {
+    let vmid = facts.vmid;
+    let invalid = |text: String| refuse("restore_storage_invalid", &text);
+    let replaced: BTreeSet<&str> = filtered
+        .disks
+        .iter()
+        .map(|d| d.name.as_str())
+        .chain(filtered.cloudinit.iter().map(|(slot, _)| slot.as_str()))
+        .collect();
+    let mut need: BTreeMap<&str, u64> = BTreeMap::new();
+    for d in &filtered.disks {
+        *need.entry(d.storage.as_str()).or_default() += d.size;
+    }
+    if let Some((_, text)) = &filtered.cloudinit
+        && let Some((storage, _)) = volume_parts(text)
+    {
+        *need.entry(storage).or_default() += CLOUDINIT_BYTES;
+        let fixed = format!("vm-{vmid}-cloudinit");
+        let own_folder = format!("{vmid}/");
+        for (key, value) in &facts.volumes {
+            if replaced.contains(key.as_str()) {
+                continue;
+            }
+            let Some(mount) = parse_mountpoint(key, value) else {
+                continue;
+            };
+            let Some((s, name)) = volume_parts(&mount.volume) else {
+                continue;
+            };
+            let name = name.strip_prefix(&own_folder).unwrap_or(name);
+            if s == storage && (name == fixed || name.starts_with(&format!("{fixed}."))) {
+                return Err(invalid(format!(
+                    "Storage {storage} already holds {fixed} for VM {vmid} in {key}, and Proxmox VE would name the new cloud-init disk the same. Remove that disk in Proxmox, then try again."
+                )));
+            }
+        }
+    }
+    let mut freed: BTreeMap<String, u64> = BTreeMap::new();
+    for (key, value) in &facts.volumes {
+        if !replaced.contains(key.as_str()) {
+            continue;
+        }
+        if let Some(mount) = parse_mountpoint(key, value)
+            && let Some((storage, _)) = volume_parts(&mount.volume)
+        {
+            *freed.entry(storage.to_owned()).or_default() += mount.size_bytes.unwrap_or(0);
+        }
+    }
+    for (storage, bytes) in need {
+        let status = command_output(&pve.commands.pvesm, &["status", "--storage", storage])
+            .await
+            .map_err(|why| {
+                invalid(format!(
+                    "Cannot read the state of storage {storage} on node {node}: {why}"
+                ))
+            })?;
+        let Some((_, available)) = parse_pvesm_status(&status, storage) else {
+            return Err(invalid(format!(
+                "Storage {storage} is not active on node {node}. Make it active in Proxmox, then try again."
+            )));
+        };
+        let freed = freed.get(storage).copied().unwrap_or(0);
+        let left = bytes.saturating_sub(freed);
+        if available.saturating_mul(1024) < left {
+            return Err(invalid(format!(
+                "Storage {storage} has {} free, and restoring VM {vmid} needs {} there ({} of new disks minus {} that Proxmox VE frees from the replaced ones). Free space on it or choose another storage.",
+                bytes_gib(available.saturating_mul(1024)),
+                bytes_gib(left),
+                bytes_gib(bytes),
+                bytes_gib(freed),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Right before `qm` starts: the VM to replace is still the one the user
+/// confirmed, with the configuration the filter read, still stopped and
+/// outside HA, and the storages are still able to take its new volumes.
+async fn recheck_target(
+    ctx: &JobCtx,
+    pve: &PveJobs,
+    guest: &GuestTarget,
+    checked: &Checked,
+    filtered: &VmFiltered,
+) -> Result<(), Refused> {
+    let Some(before) = &checked.target else {
+        return Ok(());
+    };
+    let vmid = guest.vmid;
+    let now = vm_target_facts(&checked.roots, &ctx.paths().source_ids(), vmid)
+        .map_err(|e| refuse("restore_failed", &e.0))?
+        .ok_or_else(|| target_changed(Guest::Vm, vmid, "it is gone"))?;
+    confirmed(guest, &now)?;
+    if now.config != before.config {
+        return Err(target_changed(Guest::Vm, vmid, "its configuration changed"));
+    }
+    allocation(pve, &checked.node, &now, filtered).await
 }
 
 /// `config/qemu-server.conf` and `config/disks` of the restored snapshot, none
@@ -271,7 +507,7 @@ fn filter(guest: &GuestTarget, checked: &Checked, data: &Path) -> Result<VmFilte
         config: &config,
         disks: &disks,
         vmid: guest.vmid,
-        target: None,
+        target: checked.target.as_ref().map(|t| t.config.as_bytes()),
         bridges: Some(&bridges),
         storages: Some(&nodes),
         storage,
@@ -452,10 +688,12 @@ async fn hand_over<F: PackFetcher>(
     checked: &Checked,
     staging: &Staging,
     filtered: &VmFiltered,
+    mismatch: bool,
     tables: BTreeMap<String, (PathBuf, u64)>,
     fetch: &F,
 ) -> Result<GuestRestoreResult, Refused> {
     let (repo_id, k_id) = repo_keys(spec).map_err(|a| refuse(a.code, &a.message))?;
+    recheck_target(ctx, pve, guest, checked, filtered).await?;
     let run_dir = RunDir::create(&env.run_root, &staging.id).map_err(|e| {
         refuse(
             "restore_staging_invalid",
@@ -470,18 +708,24 @@ async fn hand_over<F: PackFetcher>(
             .map(|(device, (_, size))| (device.clone(), *size))
             .collect(),
     );
-    let args = [
-        "create".to_string(),
-        guest.vmid.to_string(),
-        "--archive".to_string(),
-        format!("{STORAGE_ID}:backup/restore/{}", staging.id),
-        "--start".to_string(),
-        "0".to_string(),
-        "--onboot".to_string(),
-        "0".to_string(),
-        "--unique".to_string(),
-        "1".to_string(),
-    ];
+    let replace = guest.in_place;
+    let mut args: Vec<String> = [
+        "create",
+        &guest.vmid.to_string(),
+        "--archive",
+        &format!("{STORAGE_ID}:backup/restore/{}", staging.id),
+        "--start",
+        "0",
+        "--onboot",
+        "0",
+        if replace { "--force" } else { "--unique" },
+        "1",
+    ]
+    .map(String::from)
+    .to_vec();
+    if mismatch {
+        args.extend(["--allow-identity-mismatch", "1"].map(String::from));
+    }
     let mut command = Command::new(&env.qm);
     command
         .args(&args)
@@ -512,6 +756,11 @@ async fn hand_over<F: PackFetcher>(
         dir: run_dir.path.clone(),
         disks: tables.into_iter().collect(),
         open: None,
+        read_deadline: if replace {
+            env.read_deadlines.replace
+        } else {
+            env.read_deadlines.new_vm
+        },
     };
     let (status, cancelled) = drive(ctx, &mut child, pid, &mut session, &mut volumes).await;
     while let Ok(event) = session.events.try_recv() {
@@ -524,22 +773,42 @@ async fn hand_over<F: PackFetcher>(
         // The record of the device that would not detach is what the start of the agent reads.
         std::mem::forget(run_dir);
     }
+    // Proxmox VE frees the replaced disks before it copies, so a replace that
+    // does not end well says what state the target may be in.
+    let target_state = |text: String| {
+        if replace {
+            format!("{text} {}", replaced_state(guest.vmid))
+        } else {
+            text
+        }
+    };
     if cancelled {
-        return Err(Box::new(stopped(ctx, JobFinished::default())));
+        let mut done = stopped(ctx, JobFinished::default());
+        done.error_message = target_state(done.error_message);
+        return Err(Box::new(done));
     }
     match status {
         Ok(status) if status.success() => {}
         Ok(status) => {
             return Err(refuse(
                 "qm_restore_failed",
-                &format!("qm create failed ({status}): {tail}"),
+                &target_state(format!("qm create failed ({status}): {tail}")),
             ));
         }
         Err(e) => {
-            return Err(refuse("qm_restore_failed", &format!("waiting for qm: {e}")));
+            return Err(refuse(
+                "qm_restore_failed",
+                &target_state(format!("waiting for qm: {e}")),
+            ));
         }
     }
     Ok(result(guest, checked, filtered))
+}
+
+fn replaced_state(vmid: u32) -> String {
+    format!(
+        "Proxmox VE may already have freed the replaced disks of VM {vmid}. Its other disks are still on their storages. Check the VM in Proxmox before you use it (qm config {vmid}; qm rescan --vmid {vmid} adds the disks it no longer references as unused disks)."
+    )
 }
 
 fn result(guest: &GuestTarget, checked: &Checked, filtered: &VmFiltered) -> GuestRestoreResult {
@@ -548,7 +817,7 @@ fn result(guest: &GuestTarget, checked: &Checked, filtered: &VmFiltered) -> Gues
         vmid: guest.vmid,
         node: checked.node.clone(),
         storage: storages.into_iter().collect::<Vec<_>>().join(", "),
-        replaced: false,
+        replaced: guest.in_place,
         dropped: filtered
             .dropped
             .iter()
@@ -677,6 +946,7 @@ struct Volumes<'a, F: PackFetcher> {
     /// The table file and size of each disk by the name `qm` uses.
     disks: HashMap<String, (PathBuf, u64)>,
     open: Option<Open<'a>>,
+    read_deadline: Duration,
 }
 
 type Refusal = (String, String);
@@ -760,7 +1030,7 @@ impl<'a, F: PackFetcher> Volumes<'a, F> {
             .map_err(|e| refusal(format!("cannot listen on the NBD socket: {e}")))?;
         let mut export =
             ImageExport::new(table, device, self.fetch, self.repo_id, self.k_id.clone())
-                .with_read_deadline(IMAGE_READ_DEADLINE);
+                .with_read_deadline(self.read_deadline);
         let mut serve: Option<Serving<'a>> = Some(Box::pin(async move {
             let (stream, _) = listener
                 .accept()

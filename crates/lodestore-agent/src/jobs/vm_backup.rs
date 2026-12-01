@@ -311,7 +311,7 @@ const COMMAND_WAIT: Duration = Duration::from_secs(30);
 const METADATA_LIMIT: f64 = 90.0;
 
 /// Runs `program` without a shell and returns what it prints.
-async fn command_output(program: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) async fn command_output(program: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -328,7 +328,7 @@ async fn command_output(program: &Path, args: &[&str]) -> Result<String, String>
 }
 
 /// The `total` and `available` KiB `pvesm status` shows for an active storage.
-fn parse_pvesm_status(text: &str, storage: &str) -> Option<(u64, u64)> {
+pub(super) fn parse_pvesm_status(text: &str, storage: &str) -> Option<(u64, u64)> {
     text.lines().find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
         (cols.len() >= 6 && cols[0] == storage && cols[2] == "active")

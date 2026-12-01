@@ -23,7 +23,9 @@ use crate::identity::{AgentConfig, Identity, Paths, load_pair, replace_pair, wri
 use crate::jobs::JobHub;
 use crate::jobs::ct_backup::{PveCommands, PveJobs};
 use crate::jobs::parent_table::GrpcParentTables;
+use crate::jobs::vm_restore::{ReadDeadlines, VmRestoreEnv};
 use crate::pve::ROOT_UID;
+use crate::pve::nbd::{QemuNbd, RESTORE_RUN_ROOT, clean_stale_devices};
 use crate::pve::socket::{DEFAULT_RUN_ROOT, PveSessions};
 use crate::shared_channel::SharedChannel;
 use crate::update::control::{
@@ -39,7 +41,7 @@ const STABLE_STREAM: Duration = Duration::from_secs(60);
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_SKEW_SECS: i64 = 300;
 const JOBS_DRAIN: Duration = Duration::from_secs(30);
-pub const CAPABILITIES: [&str; 12] = [
+pub const CAPABILITIES: [&str; 13] = [
     "restore_v1",
     "limits_v1",
     "gc_v1",
@@ -52,8 +54,10 @@ pub const CAPABILITIES: [&str; 12] = [
     "location_v1",
     "sas_refresh_v1",
     "guest_restore_ct_v1",
+    "guest_restore_vm_v1",
 ];
 const CAP_UPDATE: &str = "update_v1";
+const QM: &str = "/usr/sbin/qm";
 
 pub struct RunArgs {
     pub paths: Paths,
@@ -149,10 +153,7 @@ pub async fn run_with(
     let (paths, pve_root) = (args.paths.clone(), discovery.pve_root.clone());
     let _ = tokio::task::spawn_blocking(move || {
         crate::jobs::ct_restore::clean_stale_staging_at_start(&paths, &pve_root);
-        crate::pve::nbd::clean_stale_devices(
-            Path::new(crate::pve::nbd::RESTORE_RUN_ROOT),
-            &crate::pve::nbd::QemuNbd::default(),
-        );
+        clean_stale_devices(Path::new(RESTORE_RUN_ROOT), &QemuNbd::default());
     })
     .await;
     let hub = JobHub::open(&args.paths, &first.agent_id)?;
@@ -169,6 +170,12 @@ pub async fn run_with(
         socket: socket_path.clone(),
         run_root: PathBuf::from(DEFAULT_RUN_ROOT),
         parent_tables: Arc::new(GrpcParentTables::new(hub.channel())),
+    });
+    hub.set_vm_restore(VmRestoreEnv {
+        qm: PathBuf::from(QM),
+        nbd: Arc::new(QemuNbd::default()),
+        run_root: PathBuf::from(RESTORE_RUN_ROOT),
+        read_deadlines: ReadDeadlines::default(),
     });
     tokio::spawn(socket::serve_with(
         Arc::clone(&hub),
