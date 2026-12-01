@@ -418,10 +418,9 @@ impl QemuNbd {
                 device.display()
             ))));
         }
-        let sectors = fs::read_to_string(self.sys_root.join("block").join(name).join("size"))
-            .ok()
-            .and_then(|text| text.trim().parse::<u64>().ok());
-        let bytes = sectors.and_then(|s| s.checked_mul(SECTOR));
+        // The kernel sets the size after `qemu-nbd -c` returns: on a node it read 0 for a moment.
+        self.wait_until(|| self.device_bytes(name) == Some(size));
+        let bytes = self.device_bytes(name);
         if bytes != Some(size) {
             return Err(undo(NbdError::Failed(format!(
                 "{} is {} bytes, the disk is {size} bytes",
@@ -430,6 +429,13 @@ impl QemuNbd {
             ))));
         }
         Ok(device)
+    }
+
+    fn device_bytes(&self, name: &str) -> Option<u64> {
+        fs::read_to_string(self.sys_root.join("block").join(name).join("size"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .and_then(|sectors| sectors.checked_mul(SECTOR))
     }
 
     fn wait_until(&self, done: impl Fn() -> bool) -> bool {
@@ -698,6 +704,24 @@ esac"#
         );
         assert!(!record.exists());
         assert!(!lab.rule().exists());
+    }
+
+    #[test]
+    fn attach_waits_for_the_size() {
+        let lab = lab();
+        lab.device("nbd0", None);
+        fs::write(lab.tmp.path().join("sectors.nbd0"), "0\n").unwrap();
+        let dir = lab.tmp.path().join("sys/block/nbd0");
+        let late = std::thread::spawn(move || {
+            while !dir.join("pid").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            fs::write(dir.join("size"), format!("{}\n", DISK / SECTOR)).unwrap();
+        });
+        let device = lab.attach("a", "drive-scsi0", DISK).unwrap();
+        late.join().unwrap();
+        assert_eq!(device, PathBuf::from("/dev/nbd0"));
     }
 
     #[test]
