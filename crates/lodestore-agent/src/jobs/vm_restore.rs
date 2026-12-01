@@ -27,7 +27,7 @@ use lodestore_format::ct::config_lines;
 use lodestore_format::guest_config::{
     FilterVmInput, NodeStorage, VmFiltered, VmStorage, filter_vm, parse_boolean, parse_mountpoint,
 };
-use lodestore_format::restore_table::table_bytes;
+use lodestore_format::restore_table::{RECORD_LEN, chunk_count, decode_record, table_bytes};
 use lodestore_format::vm::{
     CONFIG_FILE, DISKS_FILE, MAX_VM_CONFIG_BYTES, MAX_VM_DISKS_FILE_BYTES, decode_disks,
 };
@@ -37,7 +37,7 @@ use lodestore_proto::agent::v1::{
     JobOutcome, ProxmoxStorage, RestoreSpec,
 };
 use rustix::fs::{FileType, Mode, OFlags, openat};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -181,16 +181,20 @@ async fn restore<P: PlanSource, I: ImagePlanSource, F: PackFetcher>(
 
     let filtered = filter(guest, &checked, &staging.data)?;
     let mismatch = match &checked.target {
-        Some(facts) => {
-            let flag = identity_flag(guest, &filtered.text, &facts.into())?;
-            allocation(pve, &checked.node, facts, &filtered).await?;
-            flag
-        }
+        Some(facts) => identity_flag(guest, &filtered.text, &facts.into())?,
         None => false,
     };
     let tables = tables(ctx, &staging, &filtered, images, options).await?;
+    let data = match &checked.target {
+        Some(facts) => {
+            let data = data_bytes(&tables)?;
+            allocation(pve, &checked.node, facts, &filtered, &data).await?;
+            data
+        }
+        None => BTreeMap::new(),
+    };
     let report = hand_over(
-        ctx, pve, env, spec, guest, &checked, &staging, &filtered, mismatch, tables, fetch,
+        ctx, pve, env, spec, guest, &checked, &staging, &filtered, mismatch, tables, &data, fetch,
     )
     .await?;
     finished.restore.get_or_insert_with(Default::default).guest = Some(report);
@@ -330,6 +334,14 @@ fn confirmed(guest: &GuestTarget, facts: &VmTargetFacts) -> Result<(), Refused> 
             ),
         ));
     }
+    if let Some((_, lock)) = config_lines(&facts.config).find(|(k, _)| *k == "lock") {
+        return Err(refuse(
+            "guest_target_locked",
+            &format!(
+                "VM {vmid} · {name} is locked ({lock}) in Proxmox. Wait for the task that holds the lock to finish, then try again."
+            ),
+        ));
+    }
     if facts.running {
         return Err(refuse(
             "guest_running",
@@ -363,18 +375,22 @@ fn volume_parts(volume: &str) -> Option<(&str, &str)> {
 /// fail the slots are already gone, so the agent refuses before `qm`:
 /// the volume `vm-{vmid}-cloudinit` the target keeps outside a replaced slot
 /// (Proxmox VE gives the new cloud-init disk that fixed name), a storage that
-/// is not active, and a storage with less room than the new volumes need once
-/// the replaced ones are freed.
+/// is not active, and a storage with less room than the new volumes need.
 ///
-/// The replaced slots are the disks of the filter and its cloud-init slot,
-/// the set Proxmox VE frees (`$virtdev_hash`). What is not known beforehand
-/// stays a risk the confirmation names: `saferemove` that returns room late, a
-/// thin pool that fills during the copy.
+/// A thick `lvm` storage allocates the whole size of a disk and gets back the
+/// whole size of the replaced ones (the disks of the filter and its cloud-init
+/// slot, the set Proxmox VE frees, `$virtdev_hash`). Any other storage is thin
+/// or a file system: the copy writes the data of the snapshot (its chunks that
+/// are not holes), and the size of a replaced disk says nothing about the room
+/// it frees, so none is counted. What is not known beforehand stays a risk the
+/// confirmation names: `saferemove` that returns room late, a storage that
+/// fills during the copy.
 async fn allocation(
     pve: &PveJobs,
     node: &str,
     facts: &VmTargetFacts,
     filtered: &VmFiltered,
+    data: &BTreeMap<String, u64>,
 ) -> Result<(), Refused> {
     let vmid = facts.vmid;
     let invalid = |text: String| refuse("restore_storage_invalid", &text);
@@ -384,14 +400,19 @@ async fn allocation(
         .map(|d| d.name.as_str())
         .chain(filtered.cloudinit.iter().map(|(slot, _)| slot.as_str()))
         .collect();
-    let mut need: BTreeMap<&str, u64> = BTreeMap::new();
+    // The whole size and the data of the new volumes on each storage.
+    let mut need: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for d in &filtered.disks {
-        *need.entry(d.storage.as_str()).or_default() += d.size;
+        let n = need.entry(d.storage.as_str()).or_default();
+        n.0 += d.size;
+        n.1 += data.get(&d.device).copied().unwrap_or(d.size);
     }
     if let Some((_, text)) = &filtered.cloudinit
         && let Some((storage, _)) = volume_parts(text)
     {
-        *need.entry(storage).or_default() += CLOUDINIT_BYTES;
+        let n = need.entry(storage).or_default();
+        n.0 += CLOUDINIT_BYTES;
+        n.1 += CLOUDINIT_BYTES;
         let fixed = format!("vm-{vmid}-cloudinit");
         let own_folder = format!("{vmid}/");
         for (key, value) in &facts.volumes {
@@ -423,7 +444,7 @@ async fn allocation(
             *freed.entry(storage.to_owned()).or_default() += mount.size_bytes.unwrap_or(0);
         }
     }
-    for (storage, bytes) in need {
+    for (storage, (whole, written)) in need {
         let status = command_output(&pve.commands.pvesm, &["status", "--storage", storage])
             .await
             .map_err(|why| {
@@ -431,24 +452,59 @@ async fn allocation(
                     "Cannot read the state of storage {storage} on node {node}: {why}"
                 ))
             })?;
-        let Some((_, available)) = parse_pvesm_status(&status, storage) else {
+        let Some((kind, _, available)) = parse_pvesm_status(&status, storage) else {
             return Err(invalid(format!(
                 "Storage {storage} is not active on node {node}. Make it active in Proxmox, then try again."
             )));
         };
-        let freed = freed.get(storage).copied().unwrap_or(0);
-        let left = bytes.saturating_sub(freed);
-        if available.saturating_mul(1024) < left {
+        let free = available.saturating_mul(1024);
+        if kind == "lvm" {
+            let freed = freed.get(storage).copied().unwrap_or(0);
+            let left = whole.saturating_sub(freed);
+            if free < left {
+                return Err(invalid(format!(
+                    "Storage {storage} has {} free, and restoring VM {vmid} needs {} there ({} of new disks minus {} that Proxmox VE frees from the replaced ones). Free space on it or choose another storage.",
+                    bytes_gib(free),
+                    bytes_gib(left),
+                    bytes_gib(whole),
+                    bytes_gib(freed),
+                )));
+            }
+        } else if free < written {
             return Err(invalid(format!(
-                "Storage {storage} has {} free, and restoring VM {vmid} needs {} there ({} of new disks minus {} that Proxmox VE frees from the replaced ones). Free space on it or choose another storage.",
-                bytes_gib(available.saturating_mul(1024)),
-                bytes_gib(left),
-                bytes_gib(bytes),
-                bytes_gib(freed),
+                "Storage {storage} has {} free, and restoring VM {vmid} needs {} there for the data of the new disks. Storage {storage} is {kind}, where the size of a replaced disk says nothing about the room it frees, so the replaced disks are not counted. Free space on it or choose another storage.",
+                bytes_gib(free),
+                bytes_gib(written),
             )));
         }
     }
     Ok(())
+}
+
+/// The bytes of each disk that are not holes, by its device name: what the
+/// copy writes to a thin storage.
+fn data_bytes(tables: &BTreeMap<String, (PathBuf, u64)>) -> Result<BTreeMap<String, u64>, Refused> {
+    let mut out = BTreeMap::new();
+    for (device, (path, size)) in tables {
+        let unreadable = |e: &dyn std::fmt::Display| {
+            refuse(
+                "restore_failed",
+                &format!("cannot read the table of {device}: {e}"),
+            )
+        };
+        let mut file = io::BufReader::new(std::fs::File::open(path).map_err(|e| unreadable(&e))?);
+        let mut record = [0u8; RECORD_LEN];
+        let mut bytes = 0u64;
+        for _ in 0..chunk_count(*size) {
+            file.read_exact(&mut record).map_err(|e| unreadable(&e))?;
+            let entry = decode_record(&record).map_err(|e| unreadable(&e))?;
+            if entry.id.is_some() {
+                bytes += u64::from(entry.ulen);
+            }
+        }
+        out.insert(device.clone(), bytes);
+    }
+    Ok(out)
 }
 
 /// Right before `qm` starts: the VM to replace is still the one the user
@@ -460,6 +516,7 @@ async fn recheck_target(
     guest: &GuestTarget,
     checked: &Checked,
     filtered: &VmFiltered,
+    data: &BTreeMap<String, u64>,
 ) -> Result<(), Refused> {
     let Some(before) = &checked.target else {
         return Ok(());
@@ -472,7 +529,7 @@ async fn recheck_target(
     if now.config != before.config {
         return Err(target_changed(Guest::Vm, vmid, "its configuration changed"));
     }
-    allocation(pve, &checked.node, &now, filtered).await
+    allocation(pve, &checked.node, &now, filtered, data).await
 }
 
 /// `config/qemu-server.conf` and `config/disks` of the restored snapshot, none
@@ -690,16 +747,43 @@ async fn hand_over<F: PackFetcher>(
     filtered: &VmFiltered,
     mismatch: bool,
     tables: BTreeMap<String, (PathBuf, u64)>,
+    data: &BTreeMap<String, u64>,
     fetch: &F,
 ) -> Result<GuestRestoreResult, Refused> {
     let (repo_id, k_id) = repo_keys(spec).map_err(|a| refuse(a.code, &a.message))?;
-    recheck_target(ctx, pve, guest, checked, filtered).await?;
     let run_dir = RunDir::create(&env.run_root, &staging.id).map_err(|e| {
         refuse(
             "restore_staging_invalid",
             &format!("cannot create a folder in {}: {e}", env.run_root.display()),
         )
     })?;
+    let replace = guest.in_place;
+    let mut volumes = Volumes {
+        ctx,
+        env,
+        fetch,
+        repo_id,
+        k_id,
+        dir: run_dir.path.clone(),
+        disks: tables
+            .iter()
+            .map(|(device, table)| (device.clone(), table.clone()))
+            .collect(),
+        open: None,
+        read_deadline: if replace {
+            env.read_deadlines.replace
+        } else {
+            env.read_deadlines.new_vm
+        },
+    };
+    if replace && let Err(refused) = volumes.probe().await {
+        if volumes.open.is_some() {
+            // The record of the device that would not detach is what the start of the agent reads.
+            std::mem::forget(run_dir);
+        }
+        return Err(refused);
+    }
+    recheck_target(ctx, pve, guest, checked, filtered, data).await?;
     let (token, mut session) = pve.sessions.register_vm_restore(
         &staging.id,
         filtered.text.clone().into_bytes(),
@@ -708,7 +792,6 @@ async fn hand_over<F: PackFetcher>(
             .map(|(device, (_, size))| (device.clone(), *size))
             .collect(),
     );
-    let replace = guest.in_place;
     let mut args: Vec<String> = [
         "create",
         &guest.vmid.to_string(),
@@ -747,21 +830,6 @@ async fn hand_over<F: PackFetcher>(
         .ok_or_else(|| refuse("qm_restore_failed", "qm exited at once"))?;
     pve.sessions.set_spawned_pid(&token, pid);
     let mut output = Output::watch(ctx, &mut child, &token, "qm_output");
-    let mut volumes = Volumes {
-        ctx,
-        env,
-        fetch,
-        repo_id,
-        k_id,
-        dir: run_dir.path.clone(),
-        disks: tables.into_iter().collect(),
-        open: None,
-        read_deadline: if replace {
-            env.read_deadlines.replace
-        } else {
-            env.read_deadlines.new_vm
-        },
-    };
     let (status, cancelled) = drive(ctx, &mut child, pid, &mut session, &mut volumes).await;
     while let Ok(event) = session.events.try_recv() {
         volumes.refuse_or_ack(event);
@@ -1010,8 +1078,37 @@ impl<'a, F: PackFetcher> Volumes<'a, F> {
         }
     }
 
+    /// A replace attaches every disk once, one at a time, before `qm`:
+    /// Proxmox VE frees the replaced disks before it asks for a device, so a
+    /// device that cannot be attached, or is not the size of its disk, must
+    /// show before that.
+    async fn probe(&mut self) -> Result<(), Refused> {
+        let mut devices: Vec<String> = self.disks.keys().cloned().collect();
+        devices.sort();
+        for device in devices {
+            let attached = self.init(&device).await;
+            self.close().await;
+            if let Err((code, text)) = attached {
+                return Err(refuse(&code, &text));
+            }
+            if let Some(open) = &self.open {
+                return Err(refuse(
+                    "restore_nbd_failed",
+                    &format!(
+                        "{device}: cannot detach {} after the test attach",
+                        open.attached.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Serves `device` and attaches it, both at once: `qemu-nbd -c` returns
-    /// only after the handshake the server answers.
+    /// only after the handshake the server answers. Each device `qemu-nbd`
+    /// tries connects anew and a busy one drops its connection, so the server
+    /// takes one connection after another until the attach ends; the device
+    /// is handed out only with the connection of its attach still served.
     async fn init(&mut self, device: &str) -> Result<PathBuf, Refusal> {
         let refusal = |what: String| ("restore_failed".to_string(), format!("{device}: {what}"));
         self.close().await;
@@ -1021,31 +1118,49 @@ impl<'a, F: PackFetcher> Volumes<'a, F> {
         let Some((table, size)) = self.disks.get(device) else {
             return Err(refusal("it is not a disk of this restore".into()));
         };
-        let size = *size;
-        let table = ImageTable::open(table, size).map_err(|e| refusal(e.to_string()))?;
+        let (table, size) = (table.clone(), *size);
+        ImageTable::open(&table, size).map_err(|e| refusal(e.to_string()))?;
         let socket = self.dir.join(SOCKET_FILE);
         let record = self.dir.join(RECORD_FILE);
         let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)
-            .map_err(|e| refusal(format!("cannot listen on the NBD socket: {e}")))?;
-        let mut export =
-            ImageExport::new(table, device, self.fetch, self.repo_id, self.k_id.clone())
-                .with_read_deadline(self.read_deadline);
-        let mut serve: Option<Serving<'a>> = Some(Box::pin(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| format!("accept: {e}"))?;
-            serve_async(stream, &mut export, &Limits::default())
-                .await
-                .map_err(|e| e.to_string())
-        }));
+        let mut listener = Some(
+            UnixListener::bind(&socket)
+                .map_err(|e| refusal(format!("cannot listen on the NBD socket: {e}")))?,
+        );
+        let (fetch, repo_id, k_id, deadline) = (
+            self.fetch,
+            self.repo_id,
+            self.k_id.clone(),
+            self.read_deadline,
+        );
+        let name = device.to_string();
+        let serve_one = |stream: UnixStream| -> Serving<'a> {
+            let (table, name, k_id) = (table.clone(), name.clone(), k_id.clone());
+            Box::pin(async move {
+                let table = ImageTable::open(&table, size).map_err(|e| e.to_string())?;
+                let mut export = ImageExport::new(table, &name, fetch, repo_id, k_id)
+                    .with_read_deadline(deadline);
+                serve_async(stream, &mut export, &Limits::default())
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        };
         let env = self.env;
         let mut attach = env.nbd.attach(&socket, device, size, &record);
+        let mut serve: Option<Serving<'a>> = None;
         let mut served: Option<Result<(), String>> = None;
         let attached = loop {
             tokio::select! {
                 done = &mut attach => break done,
+                accepted = async { listener.as_ref().expect("guarded").accept().await },
+                    if serve.is_none() && listener.is_some() => match accepted {
+                    Ok((stream, _)) => serve = Some(serve_one(stream)),
+                    Err(e) => {
+                        // Refused connections make `qemu-nbd` fail instead of wait.
+                        listener = None;
+                        served = Some(Err(format!("accept: {e}")));
+                    }
+                },
                 done = async { serve.as_mut().expect("guarded").await }, if serve.is_some() => {
                     serve = None;
                     served = Some(done);
@@ -1053,40 +1168,42 @@ impl<'a, F: PackFetcher> Volumes<'a, F> {
             }
         };
         drop(attach);
-        let fail = |socket: &Path, text: String| {
-            let _ = std::fs::remove_file(socket);
-            text
-        };
-        match (attached, served) {
+        drop(listener);
+        match (attached, serve) {
             (Err(e), _) => {
-                drop(serve);
-                let text = fail(&socket, format!("{device}: {e}"));
-                Err((e.code().to_string(), text))
+                let _ = std::fs::remove_file(&socket);
+                Err((e.code().to_string(), format!("{device}: {e}")))
             }
-            (Ok(path), Some(Err(why))) => {
-                if let Err(e) = env.nbd.detach(&path, &record).await {
-                    self.ctx.event(
-                        JobEventLevel::Warning,
-                        "restore_detach_failed",
-                        b"",
-                        "",
-                        &format!("cannot detach {}: {e}", path.display()),
-                    );
-                }
-                Err(refusal(fail(
-                    &socket,
-                    format!("the NBD server failed: {why}"),
-                )))
-            }
-            (Ok(path), _) => {
+            (Ok(path), Some(serve)) => {
                 self.open = Some(Open {
                     device: device.to_string(),
                     attached: path.clone(),
                     record,
                     socket,
-                    serve,
+                    serve: Some(serve),
                 });
                 Ok(path)
+            }
+            (Ok(path), None) => {
+                let why = match served {
+                    Some(Err(why)) => why,
+                    Some(Ok(())) => "its connection ended".into(),
+                    None => "nothing connected to it".into(),
+                };
+                let text = format!(
+                    "{} was attached, but the NBD server is not serving it: {why}",
+                    path.display()
+                );
+                // Detached like any open volume, and kept on record if it will not go.
+                self.open = Some(Open {
+                    device: device.to_string(),
+                    attached: path,
+                    record,
+                    socket,
+                    serve: None,
+                });
+                self.close().await;
+                Err(refusal(text))
             }
         }
     }

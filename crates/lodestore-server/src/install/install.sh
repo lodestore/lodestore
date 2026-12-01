@@ -226,6 +226,7 @@ RestartSec=5
 RestartPreventExitStatus=77
 NoNewPrivileges=yes
 PrivateTmp=yes
+ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RuntimeDirectory=lodestore

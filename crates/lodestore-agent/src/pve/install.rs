@@ -34,6 +34,10 @@ const NBD_FILES: [(&str, &str); 2] = [
     ("modules-load.d/lodestore-nbd.conf", "nbd\n"),
 ];
 const MODPROBE: &str = "/usr/sbin/modprobe";
+/// The agent's unit keeps `ProtectKernelTunables=yes` everywhere else; on a
+/// Proxmox VE node a backup of a stopped VM starts QEMU as a child of the
+/// agent, and `pve-bridge` writes to `/proc/sys` when it connects a network card.
+const UNIT_DROP_IN: &str = "[Service]\nProtectKernelTunables=no\n";
 
 const SERVICES: [&str; 4] = ["pvedaemon", "pveproxy", "pvestatd", "pvescheduler"];
 const MAX_PERL_FILE: u64 = 1 << 20;
@@ -340,17 +344,16 @@ fn writable_by_others(perl: &Path) -> Option<PathBuf> {
         .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| unsafe_owner_or_mode(&m)))
 }
 
-/// Sets `{section}.{key}` in this node's `agent.yaml` and restarts the agent.
-/// Only a root shell on the node gets here; the server has no path to this
-/// file.
+/// Sets `{section}.{key}` in this node's `agent.yaml`; whether it changed,
+/// so the agent is restarted. Only a root shell on the node gets here; the
+/// server has no path to this file.
 fn set_agent_yaml(
     path: &Path,
     section: &str,
     key: &str,
     value: yaml_serde::Value,
-    commands: &dyn Commands,
     out: &mut dyn Write,
-) -> Result<(), InstallError> {
+) -> Result<bool, InstallError> {
     use yaml_serde::Value;
     let invalid = |e: &dyn fmt::Display| InstallError::Failed(format!("{}: {e}", path.display()));
     let (mut doc, mode) = match std::fs::symlink_metadata(path) {
@@ -365,7 +368,7 @@ fn set_agent_yaml(
         Err(e) => return Err(failed(path.display())(e)),
     };
     if doc[section][key] == value {
-        return Ok(());
+        return Ok(false);
     }
     let mapping = |v: &Value| matches!(v, Value::Null | Value::Mapping(_));
     if !mapping(&doc) || !mapping(&doc[section]) {
@@ -392,9 +395,7 @@ fn set_agent_yaml(
         "set {section}.{key}: {shown} in {} (comments in that file are not kept)",
         path.display()
     );
-    commands
-        .run(&["systemctl", "try-restart", SERVICE])
-        .map_err(|e| InstallError::Failed(e.to_string()))
+    Ok(true)
 }
 
 /// The comparison of Debian versions (`dpkg --compare-versions`).
@@ -624,6 +625,32 @@ fn add_storage(pve: &Path, id: &str, commands: &dyn Commands) -> Result<(), Inst
     Ok(())
 }
 
+fn unit_drop_in() -> String {
+    format!("systemd/system/{SERVICE}.d/pve.conf")
+}
+
+/// Lifts `ProtectKernelTunables` for the agent on this node only; whether the
+/// drop-in changed, so the agent is restarted.
+fn lift_kernel_tunables(
+    roots: &InstallRoots,
+    commands: &dyn Commands,
+    out: &mut dyn Write,
+) -> Result<bool, InstallError> {
+    let rel = unit_drop_in();
+    if !put_file(&roots.etc, &rel, UNIT_DROP_IN.as_bytes(), 0o644)? {
+        return Ok(false);
+    }
+    commands
+        .run(&["systemctl", "daemon-reload"])
+        .map_err(|e| InstallError::Failed(e.to_string()))?;
+    let _ = writeln!(
+        out,
+        "wrote {}: the agent on this node may write to /proc/sys, which QEMU of a backup of a stopped VM needs",
+        roots.etc.join(&rel).display()
+    );
+    Ok(true)
+}
+
 fn prepare_nbd(
     roots: &InstallRoots,
     commands: &dyn Commands,
@@ -702,25 +729,29 @@ pub fn install(
         pve_manager: version,
     };
     put_marker(&roots.pve, &members.node, &marker.to_string())?;
+    let mut restart = lift_kernel_tunables(roots, commands, out)?;
     if options.allow_guest_in_place {
-        set_agent_yaml(
+        restart |= set_agent_yaml(
             &roots.agent_yaml,
             "restore",
             "allow_guest_in_place",
             yaml_serde::Value::Bool(true),
-            commands,
             out,
         )?;
     }
     if let Some(id) = &options.fleecing_storage {
-        set_agent_yaml(
+        restart |= set_agent_yaml(
             &roots.agent_yaml,
             "pve",
             "fleecing_storage",
             yaml_serde::Value::String(id.clone()),
-            commands,
             out,
         )?;
+    }
+    if restart {
+        commands
+            .run(&["systemctl", "try-restart", SERVICE])
+            .map_err(|e| InstallError::Failed(e.to_string()))?;
     }
 
     let started = Instant::now();
@@ -924,6 +955,8 @@ mod tests {
                     "pvestatd",
                     "pvescheduler"
                 ],
+                vec!["systemctl", "daemon-reload"],
+                vec!["systemctl", "try-restart", "lodestore-agent.service"],
                 add_call("lodestore"),
                 add_call("lodestore-verify"),
             ]
@@ -1055,6 +1088,52 @@ mod tests {
             .filter(|argv| argv[1] == "try-restart")
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn pve_install_lifts_kernel_tunables_for_the_agent() {
+        let cluster = ready_cluster();
+        let commands = Recorder::default();
+        let (result, out) = cluster.run(Duration::from_secs(5), &commands);
+        result.unwrap();
+        let drop_in = cluster
+            .roots
+            .etc
+            .join("systemd/system/lodestore-agent.service.d/pve.conf");
+        assert_eq!(
+            std::fs::read_to_string(&drop_in).unwrap(),
+            "[Service]\nProtectKernelTunables=no\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&drop_in).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        assert!(out.contains("may write to /proc/sys"), "{out}");
+        let calls = commands.0.lock().unwrap().clone();
+        let reload = calls
+            .iter()
+            .position(|argv| *argv == ["systemctl", "daemon-reload"])
+            .expect("systemd reads the drop-in");
+        let restart = calls
+            .iter()
+            .position(|argv| *argv == ["systemctl", "try-restart", "lodestore-agent.service"])
+            .expect("the agent is restarted");
+        assert!(reload < restart);
+
+        let again = Recorder::default();
+        cluster.run(Duration::from_secs(5), &again).0.unwrap();
+        assert!(
+            restarts(&again).is_empty(),
+            "an unchanged drop-in is left alone"
+        );
+        assert!(
+            !again
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|argv| argv[1] == "daemon-reload")
+        );
     }
 
     #[test]
@@ -1287,6 +1366,10 @@ mod tests {
             state_dir: yaml.parent().unwrap().join("state"),
         };
 
+        cluster
+            .run(Duration::from_secs(5), &Recorder::default())
+            .0
+            .unwrap();
         let commands = Recorder::default();
         cluster.run(Duration::from_secs(5), &commands).0.unwrap();
         assert_eq!(

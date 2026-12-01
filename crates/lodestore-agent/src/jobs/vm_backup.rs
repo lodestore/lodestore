@@ -327,12 +327,12 @@ pub(super) async fn command_output(program: &Path, args: &[&str]) -> Result<Stri
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The `total` and `available` KiB `pvesm status` shows for an active storage.
-pub(super) fn parse_pvesm_status(text: &str, storage: &str) -> Option<(u64, u64)> {
+/// The type, `total` and `available` KiB `pvesm status` shows for an active storage.
+pub(super) fn parse_pvesm_status<'t>(text: &'t str, storage: &str) -> Option<(&'t str, u64, u64)> {
     text.lines().find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
         (cols.len() >= 6 && cols[0] == storage && cols[2] == "active")
-            .then(|| Some((cols[3].parse().ok()?, cols[5].parse().ok()?)))
+            .then(|| Some((cols[1], cols[3].parse().ok()?, cols[5].parse().ok()?)))
             .flatten()
     })
 }
@@ -380,7 +380,7 @@ async fn fleecing_space(pve: &PveJobs, target: &Target) -> Result<(), Refused> {
     let status = command_output(&pve.commands.pvesm, &["status", "--storage", storage])
         .await
         .map_err(unreadable)?;
-    let (total, available) = parse_pvesm_status(&status, storage).ok_or_else(|| {
+    let (_, total, available) = parse_pvesm_status(&status, storage).ok_or_else(|| {
         unreadable("the storage is not active or its status cannot be read".into())
     })?;
     let disks: u64 = target.disks.iter().map(|d| d.size).sum();

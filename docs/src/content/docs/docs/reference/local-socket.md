@@ -150,7 +150,7 @@ The first line of a connection must arrive within 5 seconds, like the header of 
 | `refused` | The agent declined the step; `message` says why |
 | `aborted` | The job is no longer running on the agent |
 | `restore_volume_busy` | Another disk of this virtual machine restore is still open |
-| `restore_nbd_unavailable` | The node has no free `/dev/nbdN`, or the module `nbd` is not loaded and the agent cannot load it |
+| `restore_nbd_unavailable` | The node has no free `/dev/nbdN`, or the module `nbd` is not loaded, or it is loaded with `max_part` other than 0; the agent cannot load it |
 | `restore_volume_timeout` | The restore job did not answer within 60 seconds |
 
 A backup that does not come from Lodestore (the Proxmox VE GUI, Datacenter → Backup, a vzdump started by hand) has no token and fails in the provider with `backups to this storage are started by Lodestore; start this backup from Lodestore`. Deleting backups is refused too: the storage plugin answers `deletion is managed by the Lodestore server`, and the agent has no operation that deletes data.
