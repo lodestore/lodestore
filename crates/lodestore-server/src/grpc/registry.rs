@@ -63,6 +63,8 @@ pub struct SecurityEvents {
 struct Issued {
     generation: u64,
     packs: HashMap<u32, (BlobId, Key32)>,
+    numbers: HashMap<BlobId, u32>,
+    images: bool,
 }
 
 #[derive(Default)]
@@ -324,9 +326,46 @@ impl Registry {
             Issued {
                 generation,
                 packs: HashMap::new(),
+                numbers: HashMap::new(),
+                images: false,
             },
         );
         generation
+    }
+
+    /// The number of `pack_id` among the packs of image plans of the job, the same at every call.
+    /// The agent plans `/config` once before its images; a later `RestorePlan` renumbers, and `open_chunk` then refuses by id.
+    /// `None` when the job has more packs than numbers.
+    pub fn issue_image_pack(&self, job_id: &str, pack_id: BlobId, key: Key32) -> Option<u32> {
+        let mut inner = self.lock();
+        if !inner.issued.get(job_id).is_some_and(|issued| issued.images) {
+            inner.next_generation += 1;
+            let generation = inner.next_generation;
+            inner.issued.insert(
+                job_id.to_string(),
+                Issued {
+                    generation,
+                    packs: HashMap::new(),
+                    numbers: HashMap::new(),
+                    images: true,
+                },
+            );
+        }
+        let issued = inner.issued.get_mut(job_id)?;
+        if let Some(number) = issued.numbers.get(&pack_id) {
+            return Some(*number);
+        }
+        let number = u32::try_from(issued.packs.len()).ok()?;
+        issued.packs.insert(number, (pack_id, key));
+        issued.numbers.insert(pack_id, number);
+        Some(number)
+    }
+
+    pub fn issued_count(&self, job_id: &str) -> usize {
+        self.lock()
+            .issued
+            .get(job_id)
+            .map_or(0, |issued| issued.packs.len())
     }
 
     pub fn issue_pack(

@@ -15,6 +15,7 @@ service Agent {
   rpc ReadPackRange(ReadPackRangeRequest) returns (stream PackBytes);
   rpc FetchAgentUpdate(FetchAgentUpdateRequest) returns (stream UpdateChunk);
   rpc ParentTable(ParentTableRequest) returns (stream ParentTableBatch);
+  rpc RestoreImagePlan(RestoreImagePlanRequest) returns (stream RestoreImagePlanBatch);
 }
 
 message Versions {
@@ -685,6 +686,36 @@ message RestorePlanBatch {
   repeated PlanItem items = 3;
   // Set on the final batch only. A stream that ends without it was cut short.
   bool last = 4;
+}
+
+// `max_chunks = 0` plans to the end of the disk.
+message RestoreImagePlanRequest {
+  string job_id = 1;
+  string disk = 2;
+  uint64 first_chunk = 3;
+  uint64 max_chunks = 4;
+}
+
+message ImagePlanHead {
+  string disk = 1;
+  uint64 size = 2;
+  uint64 chunks = 3;
+  uint64 first_chunk = 4;
+}
+
+// The locations of chunks `first`, `first + 1`, ... of the disk; a hole has an empty `id` and zero `pack`, `offset` and `enc_len`, and its `ulen` is the length of the chunk.
+message ImageChunkRun {
+  uint64 first = 1;
+  repeated ChunkLoc locs = 2;
+}
+
+message RestoreImagePlanBatch {
+  oneof body {
+    ImagePlanHead head = 1;
+    ImageChunkRun run = 2;
+  }
+  // Set on the final batch only. A stream that ends without it was cut short.
+  bool last = 3;
 }
 
 message RefreshPackAccessRequest {

@@ -9,8 +9,8 @@ use lodestore_proto::agent::v1::{
     AgentMessage, Disconnect, DisconnectReason, FetchAgentUpdateRequest, Heartbeat, HelloAck,
     PackBytes, ParentTableBatch, ParentTableRequest, ReadPackRangeRequest,
     RefreshPackAccessRequest, RefreshPackAccessResponse, RenewRequest, RenewResponse, RepoLocation,
-    RestorePlanBatch, RestorePlanRequest, S3Credentials, ServerMessage, UpdateChunk, UpdateHostKey,
-    UpdateLocation, UpdateS3Credentials,
+    RestoreImagePlanBatch, RestoreImagePlanRequest, RestorePlanBatch, RestorePlanRequest,
+    S3Credentials, ServerMessage, UpdateChunk, UpdateHostKey, UpdateLocation, UpdateS3Credentials,
 };
 use lodestore_proto::{ERROR_CERT_STALE, ERROR_REVOKED, ERROR_VERSION_UNSUPPORTED};
 use sqlx::Row;
@@ -212,6 +212,8 @@ fn clip(text: &str) -> String {
 
 type SessionStream = Pin<Box<dyn Stream<Item = Result<ServerMessage, Status>> + Send>>;
 type RestorePlanStream = Pin<Box<dyn Stream<Item = Result<RestorePlanBatch, Status>> + Send>>;
+type RestoreImagePlanStream =
+    Pin<Box<dyn Stream<Item = Result<RestoreImagePlanBatch, Status>> + Send>>;
 type ReadPackRangeStream = Pin<Box<dyn Stream<Item = Result<PackBytes, Status>> + Send>>;
 type ParentTableStream = Pin<Box<dyn Stream<Item = Result<ParentTableBatch, Status>> + Send>>;
 type FetchAgentUpdateStream = Pin<Box<dyn Stream<Item = Result<UpdateChunk, Status>> + Send>>;
@@ -298,6 +300,7 @@ async fn store_capabilities(
 impl Agent for AgentService {
     type SessionStream = SessionStream;
     type RestorePlanStream = RestorePlanStream;
+    type RestoreImagePlanStream = RestoreImagePlanStream;
     type ReadPackRangeStream = ReadPackRangeStream;
     type FetchAgentUpdateStream = FetchAgentUpdateStream;
     type ParentTableStream = ParentTableStream;
@@ -528,6 +531,16 @@ impl Agent for AgentService {
         let agent_id = check_peer(&self.state, &request).await?.agent_id;
         let job_id = request.into_inner().job_id;
         let stream = restore::restore_plan(&self.state, &agent_id, &job_id).await?;
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn restore_image_plan(
+        &self,
+        request: Request<RestoreImagePlanRequest>,
+    ) -> Result<Response<Self::RestoreImagePlanStream>, Status> {
+        let agent_id = check_peer(&self.state, &request).await?.agent_id;
+        let stream =
+            restore::restore_image_plan(&self.state, &agent_id, request.into_inner()).await?;
         Ok(Response::new(Box::pin(stream)))
     }
 
