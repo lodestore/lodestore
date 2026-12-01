@@ -961,6 +961,21 @@ fn image_worst_segment_fits_a_tree_blob() {
 }
 
 #[test]
+fn image_segment_chunks_concat_is_chunk_table() {
+    let chunks: Vec<ChunkRef> = [Some(1u8), None, Some(3), Some(4), None, None, Some(7)]
+        .into_iter()
+        .map(|n| n.map_or(ChunkRef::Zero, |n| ChunkRef::Data([n; 32])))
+        .collect();
+    let size = 6 * C + 12_345;
+    let layout = parse_layout(&segment_nodes(size, &chunks, 3).unwrap()).unwrap();
+    let joined: Vec<ChunkRef> = (0..layout.segments.len())
+        .flat_map(|i| layout.segment_chunks(i).unwrap())
+        .collect();
+    assert_eq!(joined, layout.chunk_table().unwrap());
+    assert_eq!(joined, chunks);
+}
+
+#[test]
 fn chunk_table_refuses_a_layout_it_cannot_fill() {
     let chunks: Vec<ChunkRef> = (1..=3u8).map(|i| ChunkRef::Data([i; 32])).collect();
     let nodes = segment_nodes(3 * C, &chunks, 2).unwrap();
