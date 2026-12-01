@@ -6,9 +6,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lodestore_agent::jobs::fetch::{FetchError, PackAccess, PackFetcher};
+use lodestore_agent::jobs::fetch::{FetchError, MAX_GAP, PackAccess, PackFetcher};
 use lodestore_agent::jobs::image_plan::{
-    ImageExport, ImagePlanSource, ImageTable, fetch_table_with,
+    CHUNK_CACHE_BYTES, ImageExport, ImagePlanSource, ImageTable, MAX_CACHED_PACKS, fetch_table_with,
 };
 use lodestore_agent::jobs::restore::PlanError;
 use lodestore_format::crypto::{BlobId, Entropy, RepoId};
@@ -25,11 +25,14 @@ use lodestore_format::source::{Meta, SourceKey};
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::vm::{FsFreeze, VmMeta, VmMode, load_vm_disk};
 use lodestore_format::writer::{BackupOptions, VmBackup, Writer};
-use lodestore_nbd::{Client, Limits, serve_async};
+use lodestore_nbd::wire::EIO;
+use lodestore_nbd::{AsyncExport, Client, Limits, serve_async};
 use lodestore_proto::agent::v1 as agent;
 use lodestore_proto::agent::v1::restore_image_plan_batch::Body;
 use proptest::prelude::*;
+use tokio::io::{DuplexStream, duplex};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 const C: u64 = IMAGE_CHUNK_SIZE;
@@ -227,11 +230,6 @@ impl Disk {
 
     fn chunks(&self) -> u64 {
         self.locs.len() as u64
-    }
-
-    /// What the server streams from chunk `first` on, in runs of `per_run`.
-    fn batches(&self, first: u64, per_run: usize) -> Vec<agent::RestoreImagePlanBatch> {
-        batches_of(NAME, self.size, &self.locs, first, per_run)
     }
 
     fn fetcher(&self) -> MemFetcher {
@@ -705,4 +703,336 @@ proptest! {
         prop_assert!(!tmp.path().join("table").exists());
         prop_assert_eq!(fetch.calls(), 0);
     }
+}
+
+async fn with_client<F: PackFetcher, T>(
+    export: &mut ImageExport<'_, F>,
+    f: impl AsyncFnOnce(&mut Client<DuplexStream>) -> T,
+) -> T {
+    let (c, s) = duplex(1 << 20);
+    let limits = Limits {
+        op_timeout: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let server = serve_async(s, export, &limits);
+    let client = async {
+        let mut client = Client::handshake(c, "disk", &[], limits).await.unwrap();
+        let out = f(&mut client).await;
+        client.disconnect().await.unwrap();
+        out
+    };
+    let (served, out) = tokio::join!(server, client);
+    served.unwrap();
+    out
+}
+
+fn is_eio<T>(read: Result<T, lodestore_nbd::Error>) -> bool {
+    matches!(read, Err(lodestore_nbd::Error::Remote { errno, .. }) if errno == EIO)
+}
+
+#[derive(Clone, Debug)]
+enum Piece {
+    Hole,
+    Data(u8),
+}
+
+fn sparse_image(pieces: &[Piece], tail: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        let len = if i + 1 == pieces.len() { tail } else { C };
+        match piece {
+            Piece::Hole => out.resize(out.len() + len as usize, 0),
+            Piece::Data(seed) => out.extend(noise(len, u64::from(*seed) + 1)),
+        }
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn vm_restore_image_differential(
+        pieces in prop::collection::vec(
+            prop_oneof![Just(Piece::Hole), (0u8..3).prop_map(Piece::Data)],
+            1..=12,
+        ),
+        tail in 1u64..=C,
+        reads in prop::collection::vec((any::<u64>(), any::<u32>()), 1..=8),
+    ) {
+        let data = sparse_image(&pieces, tail);
+        let disk = Disk::build(data.clone());
+        let size = disk.size;
+        prop_assert_eq!(size, data.len() as u64);
+        let enc = |i: u64| u64::from(disk.locs[i as usize].enc_len);
+        let gap = |i: u64| if enc(i) > 0 { MAX_GAP } else { 0 };
+
+        let (mut asked, mut bound, mut prev_end) = (Vec::new(), 0u64, 0u64);
+        for (a, b) in reads {
+            let offset = if b & 1 == 1 && prev_end < size { prev_end } else { a % size };
+            let len = 1 + u64::from(b >> 1) % (size - offset).min(4 * MIB);
+            let (first, last) = (offset / C, (offset + len - 1) / C);
+            bound += (first..=last).map(|i| enc(i) + gap(i)).sum::<u64>();
+            if offset == prev_end {
+                let to = (last + 8).min(disk.chunks() - 1);
+                bound += (last + 1..=to).map(|i| enc(i) + gap(i)).sum::<u64>();
+            }
+            prev_end = offset + len;
+            asked.push((offset, len as u32));
+        }
+
+        let fetch = disk.fetcher();
+        let got = run(false, async {
+            let tmp = tempfile::tempdir().unwrap();
+            let table = disk.table(tmp.path()).await;
+            let mut export = disk.export(table, &fetch);
+            with_client(&mut export, async |client| {
+                let mut got = Vec::new();
+                for &(offset, len) in &asked {
+                    got.push(client.read(offset, len).await.unwrap());
+                }
+                got
+            })
+            .await
+        });
+        for (&(offset, len), bytes) in asked.iter().zip(&got) {
+            let want = &data[offset as usize..offset as usize + len as usize];
+            prop_assert!(bytes.as_slice() == want, "read {offset}+{len} differs");
+        }
+        prop_assert!(
+            fetch.downloaded() <= bound,
+            "{} bytes downloaded, at most {bound} needed",
+            fetch.downloaded()
+        );
+    }
+}
+
+#[test]
+fn vm_restore_image_sequential_fetch_once() {
+    let mut data = noise(5 * C + MIB, 7);
+    data[2 * C as usize..3 * C as usize].fill(0);
+    let disk = Disk::build(data.clone());
+    let fetch = disk.fetcher();
+    let got = run(false, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let table = disk.table(tmp.path()).await;
+        let mut export = disk.export(table, &fetch);
+        let mut got = Vec::new();
+        while (got.len() as u64) < disk.size {
+            let len = (disk.size - got.len() as u64).min(128 << 10) as u32;
+            got.extend(export.read(got.len() as u64, len).await.unwrap());
+        }
+        got
+    });
+    assert!(got == data);
+    let stored: u64 = disk.locs.iter().map(|l| u64::from(l.enc_len)).sum();
+    assert_eq!(fetch.downloaded(), stored, "every chunk is downloaded once");
+    let mut ranges = fetch.ranges.lock().unwrap().clone();
+    ranges.sort_unstable();
+    assert!(
+        ranges
+            .windows(2)
+            .all(|w| w[0].0 != w[1].0 || w[0].1 + w[0].2 <= w[1].1),
+        "ranges overlap: {ranges:?}"
+    );
+    assert!(
+        fetch.calls() <= 6,
+        "{} requests for 6 chunks",
+        fetch.calls()
+    );
+}
+
+#[test]
+fn vm_restore_image_refresh() {
+    let disk = Disk::build(noise(2 * C, 3));
+    let (first, second) = (&disk.data[C as usize..C as usize + 100], &disk.data[..100]);
+    run(false, async {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // a link that is already about to expire is used as it comes, and
+        // asked for again when the next read needs it
+        let mut fetch = disk.fetcher();
+        fetch.expires_at_ms = 1;
+        let mut export = disk.export(disk.table(tmp.path()).await, &fetch);
+        assert_eq!(export.read(C, 100).await.unwrap(), first);
+        assert_eq!(fetch.refresh_calls(), 1);
+        assert_eq!(export.read(0, 100).await.unwrap(), second);
+        assert_eq!(fetch.refresh_calls(), 2);
+        drop(export);
+        std::fs::remove_file(tmp.path().join("table")).unwrap();
+
+        // a refused link is renewed once and the read tried again
+        let fetch = disk.fetcher();
+        fetch.knobs().forbid = 1;
+        let mut export = disk.export(disk.table(tmp.path()).await, &fetch);
+        assert_eq!(export.read(C, 100).await.unwrap(), first);
+        assert_eq!(fetch.refresh_calls(), 2);
+        assert_eq!(fetch.calls(), 2);
+        drop(export);
+        std::fs::remove_file(tmp.path().join("table")).unwrap();
+
+        // refused twice: the read fails
+        let fetch = disk.fetcher();
+        fetch.knobs().forbid = 2;
+        let mut export = disk.export(disk.table(tmp.path()).await, &fetch);
+        assert_eq!(export.read(C, 100).await, Err(EIO));
+        assert_eq!(fetch.refresh_calls(), 2);
+        assert_eq!(fetch.calls(), 2);
+    });
+}
+
+#[test]
+fn vm_restore_image_bad_chunk() {
+    // the short tail is compressible, so the zstd path is covered too; a
+    // hostile entry claims the full length for it (`open_chunk` compares the
+    // length today, the export does not rely on that alone)
+    let mut data = noise(C, 11);
+    data.extend((0..MIB).map(|i| (i % 7) as u8 + 1));
+    let disk = Disk::build(data);
+    run(false, async {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // the bytes of another chunk are not the chunk
+        let fetch = disk.fetcher();
+        let mut export = disk.export(disk.table(tmp.path()).await, &fetch);
+        with_client(&mut export, async |client| {
+            fetch.knobs().serve_from = Some(u64::from(disk.locs[0].offset));
+            assert!(is_eio(client.read(C + 100, 100).await), "no zeros for data");
+            fetch.knobs().serve_from = None;
+            assert_eq!(
+                client.read(100, 100).await.unwrap(),
+                &disk.data[100..200],
+                "another chunk reads"
+            );
+        })
+        .await;
+        std::fs::remove_file(tmp.path().join("table")).unwrap();
+
+        // the entry of the full chunk names a real, shorter chunk of the same
+        // repository: its id is right, its length is not
+        let mut short = disk.clone();
+        let tail = disk.locs[1].clone();
+        short.locs[0] = agent::ChunkLoc {
+            ulen: C as u32,
+            ..tail
+        };
+        let fetch = short.fetcher();
+        let mut export = short.export(short.table(tmp.path()).await, &fetch);
+        with_client(&mut export, async |client| {
+            for (offset, len) in [(100, 100), (MIB - 10, 10), (MIB, 100), (C - 100, 100)] {
+                assert!(
+                    is_eio(client.read(offset, len).await),
+                    "read {offset}+{len}"
+                );
+            }
+            assert_eq!(
+                client.read(C, 100).await.unwrap(),
+                &disk.data[C as usize..C as usize + 100],
+                "the export lives on"
+            );
+        })
+        .await;
+    });
+}
+
+#[test]
+fn vm_restore_image_deadline() {
+    let disk = Disk::build(noise(2 * C, 5));
+    run(true, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let fetch = disk.fetcher();
+        let deadline = Duration::from_millis(300);
+        let mut export = disk
+            .export(disk.table(tmp.path()).await, &fetch)
+            .with_read_deadline(deadline);
+        with_client(&mut export, async |client| {
+            fetch.knobs().hang = true;
+            let started = Instant::now();
+            assert!(is_eio(client.read(0, 100).await));
+            assert!(started.elapsed() >= deadline, "{:?}", started.elapsed());
+            assert!(started.elapsed() < deadline * 2, "{:?}", started.elapsed());
+            fetch.knobs().hang = false;
+            assert_eq!(
+                client.read(C, 100).await.unwrap(),
+                &disk.data[C as usize..C as usize + 100],
+                "the NBD server lives on"
+            );
+        })
+        .await;
+    });
+}
+
+#[test]
+fn vm_restore_image_transient_retry() {
+    let disk = Disk::build(noise(2 * C, 9));
+    run(true, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let want = &disk.data[C as usize..C as usize + 100];
+
+        let fetch = disk.fetcher();
+        fetch.knobs().fail = 1;
+        let mut export = disk
+            .export(disk.table(tmp.path()).await, &fetch)
+            .with_read_deadline(Duration::from_secs(5));
+        let started = Instant::now();
+        assert_eq!(export.read(C, 100).await.unwrap(), want);
+        assert_eq!(started.elapsed(), Duration::from_secs(1), "one pause");
+        assert_eq!(fetch.calls(), 2);
+        drop(export);
+        std::fs::remove_file(tmp.path().join("table")).unwrap();
+
+        let fetch = disk.fetcher();
+        fetch.knobs().fail_always = true;
+        let mut export = disk
+            .export(disk.table(tmp.path()).await, &fetch)
+            .with_read_deadline(Duration::from_secs(2));
+        let started = Instant::now();
+        assert_eq!(export.read(C, 100).await, Err(EIO));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(2), "{took:?}");
+        assert!(took <= Duration::from_secs(4), "{took:?}");
+        drop(export);
+        std::fs::remove_file(tmp.path().join("table")).unwrap();
+
+        let fetch = disk.fetcher();
+        fetch.knobs().not_found = true;
+        let mut export = disk.export(disk.table(tmp.path()).await, &fetch);
+        let started = Instant::now();
+        assert_eq!(export.read(C, 100).await, Err(EIO));
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "no pause for a missing pack"
+        );
+        assert_eq!(fetch.calls(), 1);
+    });
+}
+
+#[test]
+fn vm_restore_image_pack_lru() {
+    const PACKS: u32 = 300;
+    let one = Disk::build((0..C).map(|i| (i % 7) as u8 + 1).collect());
+    let (id, key) = one.packs[&0];
+    let mut disk = one.clone();
+    disk.size = u64::from(PACKS) * C;
+    disk.locs = (0..PACKS)
+        .map(|pack| agent::ChunkLoc {
+            pack,
+            ..one.locs[0].clone()
+        })
+        .collect();
+    disk.packs = Arc::new((0..PACKS).map(|pack| (pack, (id, key))).collect());
+    run(false, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let fetch = disk.fetcher();
+        let mut export = disk.export(disk.table(tmp.path()).await, &fetch);
+        for pack in 0..PACKS {
+            let got = export.read(u64::from(pack) * C + 7, 1).await.unwrap();
+            assert_eq!(got, &one.data[7..8]);
+            assert!(export.cached_packs() <= MAX_CACHED_PACKS);
+            assert!(export.cached_bytes() <= CHUNK_CACHE_BYTES);
+        }
+        assert_eq!(export.cached_packs(), MAX_CACHED_PACKS);
+        assert_eq!(fetch.refresh_calls(), PACKS as usize);
+    });
 }
