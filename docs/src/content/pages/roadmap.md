@@ -7,9 +7,9 @@ ready:
   - Server as a container, a static binary or a Helm chart
   - SQLite catalog by default, PostgreSQL for production
 limits:
-  - title: Proxmox VM restore as a whole VM
+  - title: Restore single files from a Proxmox VM
     status: Next
-    note: Backup of Proxmox VE virtual machines and containers comes with the next release; the disks of a VM restore with lode.
+    note: Backup and restore of Proxmox VE virtual machines and containers come with the next release; a VM restores as a whole, and the files of a container one by one.
   - title: Kubernetes operator
     status: Next
   - title: Native database backup (PostgreSQL first)
