@@ -1726,3 +1726,84 @@ proptest! {
         prop_assert_eq!(&again.text, &out.text);
     }
 }
+
+/// Writes the corpus of the differential test against
+/// `PVE::QemuServer::parse_vm_config` and `restore_update_config_line` on a
+/// nested Proxmox VE (`deploy/proxmox/t/check-filtered-vm-config.pl`): one
+/// JSON object per line with `input` (the configuration, lossy UTF-8),
+/// `disks` (`name`, `size`), `vmid`, `target` (or null), `bridges`,
+/// `storages` (`id`, `images`, `iso`; or null), `storage` (`{"all": id}` or
+/// `{"original": {"fallback": id or null}}`) and `output` (the text of the
+/// filter). 512 cases of the attack generator (fixed seed), then one case
+/// per attack line and drive volume, and the replacements. Runs only with
+/// `LODE_GUEST_CONFIG_VM_CORPUS=<path>`.
+#[test]
+#[ignore]
+fn vm_guest_config_corpus_dump() {
+    let Some(path) = std::env::var_os("LODE_GUEST_CONFIG_VM_CORPUS") else {
+        return;
+    };
+    let mut cases: Vec<VmCase> = Vec::new();
+    let mut runner = TestRunner::deterministic();
+    let strategy = vm_case();
+    for _ in 0..512 {
+        cases.push(strategy.new_tree(&mut runner).unwrap().current());
+    }
+    let node = Some(vec![
+        ("local-lvm".to_owned(), true, false),
+        ("local".to_owned(), true, true),
+    ]);
+    let one = |config: String, target: Option<&str>| VmCase {
+        config: config.into_bytes(),
+        drives: Vec::new(),
+        disks: vec!["scsi0".to_owned()],
+        nodes: node.clone(),
+        choice: Choice::Original(None),
+        target: target.map(str::to_owned),
+    };
+    let base = "scsi0: local-lvm:vm-1-disk-0,size=1G\n";
+    for line in VM_ATTACKS {
+        cases.push(one(format!("{base}{line}\n"), None));
+        cases.push(one(
+            format!("{base}{line}\n"),
+            Some("net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\nsmbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000aa\n"),
+        ));
+    }
+    for volume in DISK_VOLUMES {
+        for subkey in DISK_SUBKEYS {
+            cases.push(one(format!("scsi0: {volume},{subkey}\n"), None));
+        }
+    }
+    let mut file = std::io::BufWriter::new(fs::File::create(path).unwrap());
+    for case in cases {
+        let output = case.run(&case.config).text;
+        let storage = match &case.choice {
+            Choice::All(id) => serde_json::json!({"all": id}),
+            Choice::Original(fallback) => serde_json::json!({"original": {"fallback": fallback}}),
+        };
+        let storages = case.nodes.as_ref().map(|n| {
+            n.iter()
+                .map(
+                    |(id, images, iso)| serde_json::json!({"id": id, "images": images, "iso": iso}),
+                )
+                .collect::<Vec<_>>()
+        });
+        let disks: Vec<_> = case
+            .disks
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "size": GIB}))
+            .collect();
+        let line = serde_json::json!({
+            "input": String::from_utf8_lossy(&case.config),
+            "disks": disks,
+            "vmid": 112,
+            "target": case.target,
+            "bridges": ["vmbr0"],
+            "storages": storages,
+            "storage": storage,
+            "output": output,
+        });
+        writeln!(file, "{line}").unwrap();
+    }
+    file.flush().unwrap();
+}

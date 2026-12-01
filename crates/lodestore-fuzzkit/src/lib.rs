@@ -26,10 +26,10 @@ use lodestore_format::ct::{self, CtMeta, IdMap};
 use lodestore_format::error::Result;
 use lodestore_format::fs::idmap::{Direction, translate_acl, translate_caps};
 use lodestore_format::fs::restore::check_extents;
-use lodestore_format::guest_config::{self, FilterInput};
+use lodestore_format::guest_config::{self, FilterInput, FilterVmInput, NodeStorage, VmStorage};
 use lodestore_format::image::{
     BitmapBinding, BitmapNames, FullReason, IMAGE_CHUNK_SIZE, ImageExtent, ImageMeta, ImageSource,
-    ImageState, SEGMENT_CHUNKS, merge_head, merge_segments, parse_layout, segment_nodes,
+    ImageState, ReadMode, SEGMENT_CHUNKS, merge_head, merge_segments, parse_layout, segment_nodes,
 };
 use lodestore_format::index::{Index, SupersedesTrust, open_shard};
 use lodestore_format::keys::{
@@ -473,6 +473,151 @@ pub fn guest_config(data: &[u8]) {
     assert!(again.dropped.is_empty(), "{:?}", again.dropped);
 }
 
+fn vm_key_allowed(key: &str) -> bool {
+    let indexed = |prefix: &str| {
+        key.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    guest_config::VM_KEEP_KEYS.contains(&key)
+        || [
+            "meta", "agent", "cpu", "startup", "vga", "smbios1", "rng0", "vmgenid", "onboot",
+        ]
+        .contains(&key)
+        || [
+            "numa", "ipconfig", "net", "serial", "scsi", "virtio", "sata", "ide", "efidisk",
+            "tpmstate",
+        ]
+        .iter()
+        .any(|p| indexed(p))
+}
+
+/// A hostile `qemu-server.conf`, filtered for a restore through the backup
+/// provider. The first byte holds flags: a target configuration follows the
+/// snapshot's after a NUL (bit 0), the node has the bridge `vmbr0` (bit 1)
+/// and the storages `local-lvm` (images) and `local` (iso) (bit 2), every
+/// disk goes to `local-lvm` (bit 3), or else a disk the node cannot take
+/// goes to `local-lvm` (bit 4). The snapshot has the disks `scsi0` and
+/// `efidisk0`. A disk in the result is a name that is no volume on a valid
+/// storage with one `#qmdump#map` line, the keys are allowed ones, `onboot`
+/// is 0 once, and the filter reads its own output the same way.
+pub fn guest_config_vm(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let (config, target) = if mode & 1 == 1 {
+        let (config, tail) = rest.split_at(rest.iter().position(|b| *b == 0).unwrap_or(rest.len()));
+        (config, tail.get(1..))
+    } else {
+        (rest, None)
+    };
+    let disk = |name: &str, size: u64| vm::VmDiskInfo {
+        name: name.to_owned(),
+        size,
+        read_mode: ReadMode::Full,
+        full_reason: None,
+        bytes_read: 0,
+        bytes_new: 0,
+        verification: None,
+    };
+    let disks = [disk("scsi0", 1 << 30), disk("efidisk0", 4 << 20)];
+    let bridges = BTreeSet::from(["vmbr0".to_owned()]);
+    let storages = [
+        NodeStorage {
+            id: "local-lvm",
+            images: true,
+            iso: false,
+        },
+        NodeStorage {
+            id: "local",
+            images: false,
+            iso: true,
+        },
+    ];
+    let storage = if mode & 8 != 0 {
+        VmStorage::All("local-lvm")
+    } else {
+        VmStorage::Original {
+            fallback: (mode & 16 != 0).then_some("local-lvm"),
+        }
+    };
+    let input = FilterVmInput {
+        config,
+        disks: &disks,
+        vmid: 112,
+        target,
+        bridges: (mode & 2 == 2).then_some(&bridges),
+        storages: (mode & 4 == 4).then_some(&storages[..]),
+        storage,
+    };
+    let Ok(out) = guest_config::filter_vm(&input) else {
+        return;
+    };
+    let storage_id = |id: &str| {
+        id.len() >= 2
+            && id.starts_with(|c: char| c.is_ascii_alphabetic())
+            && id.ends_with(|c: char| c.is_ascii_alphanumeric())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let (mut stubs, mut maps, mut onboot) = (0, 0, 0);
+    for line in out.text.lines() {
+        if line.starts_with("#qmdump#map:") {
+            maps += 1;
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        assert!(!line.starts_with('['), "{line}");
+        let (key, value) = line.split_once(':').expect("every filtered line is a key");
+        let value = value.trim_start();
+        assert!(vm_key_allowed(key), "{key} is not allowed");
+        assert!(!line.contains("backup=") && !line.contains("import-from"));
+        if key == "onboot" {
+            onboot += 1;
+            assert_eq!(value, "0");
+        }
+        let drive = ["scsi", "virtio", "sata", "ide", "efidisk", "tpmstate"]
+            .iter()
+            .any(|p| key.starts_with(p));
+        if key.starts_with("net") || drive {
+            assert!(!value.chars().any(char::is_whitespace), "{line}");
+        }
+        if !drive {
+            continue;
+        }
+        let file = value.split(',').next().expect("a split has a part");
+        if value.contains(",media=cdrom") {
+            match file.split_once(':') {
+                None => assert_eq!(file, "none"),
+                Some((storage, rest)) => {
+                    assert!(storage_id(storage), "{line}");
+                    assert!(
+                        rest == "vm-112-cloudinit"
+                            || rest.strip_prefix("iso/").is_some_and(|n| !n.contains('/')),
+                        "{line}"
+                    );
+                }
+            }
+        } else {
+            let (storage, rest) = file.split_once(':').expect("a disk has a storage");
+            assert!(storage_id(storage), "{line}");
+            assert!(rest.starts_with("lodestore-unmapped-"), "{line}");
+            stubs += 1;
+        }
+    }
+    assert_eq!(onboot, 1);
+    assert_eq!(stubs, out.disks.len());
+    assert_eq!(maps, out.disks.len());
+    let again = guest_config::filter_vm(&FilterVmInput {
+        config: out.text.as_bytes(),
+        ..input
+    })
+    .expect("a filtered configuration filters again");
+    assert_eq!(again.text, out.text, "the filter is idempotent");
+}
+
 /// A hostile segment list is either refused or one the writer would have
 /// written, and the merged file node it makes is a valid sparse file.
 pub fn image_layout(data: &[u8]) {
@@ -859,6 +1004,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("vm_layout", vm_layout),
     ("vm_record", vm_record),
     ("guest_config", guest_config),
+    ("guest_config_vm", guest_config_vm),
     ("image_state", image_state),
     ("nbd_client", nbd_client),
     ("nbd_server", nbd_server),
