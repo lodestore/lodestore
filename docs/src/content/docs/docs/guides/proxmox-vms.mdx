@@ -31,7 +31,7 @@ The command installs the plugin, reloads the Proxmox services, waits until every
 
 After every update of the agent, run `lodestore-agent pve install` again on every node: the plugin and its protocol change with the agent (protocol 2 backs up VMs and adds the storage `lodestore-verify`, protocol 3 restores them), and the command loads the module `nbd` that a VM restore needs. A job fails with `protocol_mismatch` when the plugin on the node is older than the agent, and the server raises **Proxmox plugin missing** (`pve_plugin_missing`) for such a node.
 
-An agent updated from **Hosts** keeps the systemd unit it was installed with. Run `install.sh` once on each node whose agent was installed before this version: the old unit sets `ProtectKernelTunables=yes`, and vzdump of a stopped VM with a network card fails under it, because QEMU starts as a child of the agent and `pve-bridge` writes to `/proc/sys`.
+The systemd unit of the agent sets `ProtectKernelTunables=yes`, and vzdump of a stopped VM with a network card fails under it, because QEMU starts as a child of the agent and `pve-bridge` writes to `/proc/sys`. So the command lifts it on Proxmox VE nodes only: it writes `/etc/systemd/system/lodestore-agent.service.d/pve.conf`, reloads systemd and restarts the agent when that file is new or changed.
 
 `--fleecing-storage STORAGE` names the storage for [fleecing](#fleecing) on this node. All flags are in the [command reference](/docs/reference/cli/#proxmox-ve-node).
 
@@ -263,23 +263,25 @@ Every refusal comes before `qm` starts, so a refused replace leaves the VM as it
 | `guest_ha_managed` | The VM is managed by HA. Remove it from HA in Proxmox, then try again |
 | `guest_target_has_snapshots` | The VM has Proxmox snapshots, which Proxmox VE would delete. Remove them, or restore as a new VM |
 | `guest_target_template` | The VM is a template. Linked clones may use its disks, so it is not replaced |
+| `guest_target_locked` | The VM has a lock of Proxmox VE (`backup`, `clone`, `migrate`, `suspended` or another). Wait for the task that holds it to finish, then try again |
 | `guest_target_changed` | Right before `qm`, the VM is not the one you confirmed: another uid, name, disks or configuration |
-| `restore_storage_invalid` | A storage for the new disks is not active or has too little free space, counting the disks Proxmox VE frees from the replaced slots; or the VM keeps a volume `vm-{vmid}-cloudinit` outside a replaced slot, which the new cloud-init disk would collide with |
+| `restore_storage_invalid` | A storage for the new disks is not active or has too little free space; or the VM keeps a volume `vm-{vmid}-cloudinit` outside a replaced slot, which the new cloud-init disk would collide with. A thick `lvm` storage needs the full size of the new disks, less the disks Proxmox VE frees from the replaced slots. Any other storage (thin LVM, ZFS, a directory, NFS and the rest) needs the data of the new disks without their holes, and the replaced disks are not counted, because their size says nothing about the room they free |
+| `restore_nbd_unavailable`, `restore_nbd_failed` | A disk cannot be attached on the node. A replace attaches each disk once before `qm` starts, so this comes before anything is freed |
 | `restore_unverified_in_place` | Nothing signed the snapshot |
 | `restore_expired` | The agent got the job more than 15 minutes after you confirmed |
 
-The agent checks the VM and the storages after it has filtered the configuration, and again right before `qm`, after it has received the plans of all disks.
+The agent checks the VM after it has filtered the configuration, the storages once it has received the plans of all disks, and both again right before `qm`.
 
 ### On the node
 
 The agent restores a VM with `qm create`, and Proxmox VE copies each disk with `qemu-img` from a block device. The agent serves the decrypted disk from the bucket on a local socket and attaches it, read-only, as `/dev/nbdN` with `qemu-nbd` for the time of the copy, one disk at a time. The node needs:
 
 - `qemu-nbd`, which Proxmox VE installs;
-- the kernel module `nbd`. `lodestore-agent pve install` loads it with `max_part=0` and writes `/etc/modprobe.d/lodestore-nbd.conf` and `/etc/modules-load.d/lodestore-nbd.conf`, so it is loaded after a reboot too. The agent runs with `ProtectKernelModules` and cannot load the module itself, so on a node where the command did not run the restore fails with `restore_nbd_unavailable` and says to run `lodestore-agent pve install` again;
+- the kernel module `nbd`. `lodestore-agent pve install` loads it with `max_part=0` and writes `/etc/modprobe.d/lodestore-nbd.conf` and `/etc/modules-load.d/lodestore-nbd.conf`, so it is loaded after a reboot too. The agent runs with `ProtectKernelModules` and cannot load the module itself, so on a node where the command did not run the restore fails with `restore_nbd_unavailable` and says to run `lodestore-agent pve install` again. The same refusal comes when `nbd` was loaded earlier with a `max_part` other than 0, which would show the partitions of a guest disk to the node: unload it with `rmmod nbd`, then run the command;
 - the plugin at protocol 3, which `lodestore-agent pve install` of this version installs. A node with an older plugin refuses with `guest_plugin_outdated`, and the server refuses an agent that cannot restore VMs with `restore_agent_outdated`;
 - free space in the staging folder (`restore.guest_staging_dir`, as for [containers](/docs/guides/proxmox-containers/#staging-space)) for the configuration and the chunk table of each disk: 49 bytes per 4 MiB of disk, about 196 MiB for 16 TiB, plus the same reserve as for containers. With less, the restore stops before `qm` with `restore_no_space`.
 
-So, after every update of the agent, run `lodestore-agent pve install` again on each node. An agent that was installed before this version and updated from **Hosts** also needs `install.sh` once, see [Install or update the plugin](#install-or-update-the-plugin).
+So, after every update of the agent, run `lodestore-agent pve install` again on each node.
 
 While a disk is attached, the node sees the decrypted disk of the guest as `/dev/nbdN`, readable by root and the group `disk`. The agent keeps it out of udev scanning, `/dev/disk/by-*` links and LVM and md autoactivation for that time. What remains visible is in the [threat model](/docs/security/threat-model/#virtual-machine-restore).
 
