@@ -777,3 +777,277 @@ async fn vm_restore_new_vm_roundtrip() {
     );
     assert!(lab.clean(), "something of the restore is left");
 }
+
+const TWO_DISKS: &str = "boot: order=scsi0\nmemory: 2048\nname: web\nnet0: virtio=AA:BB:CC:00:00:01,bridge=vmbr0\nscsi0: local-lvm:vm-100-disk-0,size=9M\nefidisk0: local:100/vm-100-disk-1.raw,efitype=4m,size=1M\n";
+
+fn line<'a>(config: &'a str, key: &str) -> &'a str {
+    config
+        .lines()
+        .find(|l| l.starts_with(&format!("{key}:")))
+        .unwrap_or_else(|| panic!("no {key} in {config}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_two_disks_storages() {
+    let lab = VmLab::new().await;
+    let snap = lab
+        .snapshot(
+            TWO_DISKS,
+            &[
+                ("scsi0", disk_data()),
+                ("efidisk0", noise(MIB, 3)),
+                ("scsi5", noise(MIB, 4)),
+            ],
+        )
+        .await;
+    let guest = GuestTarget {
+        fallback_storage: "local-zfs".into(),
+        ..new_vm()
+    };
+    let ran = lab.run(&snap, guest, Knobs::default()).await;
+
+    succeeded(&ran);
+    let config = ran.config.as_deref().unwrap();
+    assert!(line(config, "scsi0").contains("local-lvm:"), "{config}");
+    assert!(line(config, "efidisk0").contains("local-zfs:"), "{config}");
+    for device in ["drive-scsi0", "drive-efidisk0"] {
+        assert!(
+            lab.nbd.image(device) == snap.data[device],
+            "{device} differs from the disk of the snapshot"
+        );
+    }
+    assert_eq!(
+        ran.calls,
+        [
+            "mechanism",
+            "vm_init drive-efidisk0 drive-scsi0",
+            "config",
+            "config",
+            "volume_init drive-scsi0",
+            "volume_cleanup drive-scsi0",
+            "volume_init drive-efidisk0",
+            "volume_cleanup drive-efidisk0",
+            "vm_cleanup"
+        ]
+    );
+    assert_eq!(
+        ran.asked,
+        ["scsi0", "efidisk0"],
+        "scsi5 has no row in the configuration"
+    );
+    let guest = ran
+        .done
+        .restore
+        .as_ref()
+        .and_then(|r| r.guest.as_ref())
+        .unwrap();
+    assert_eq!(guest.storage, "local-lvm, local-zfs");
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_new_refusals() {
+    let lab = VmLab::new().await;
+    let snap = lab.snapshot(CONFIG, &[("scsi0", disk_data())]).await;
+    let two = lab
+        .snapshot(
+            TWO_DISKS,
+            &[("scsi0", disk_data()), ("efidisk0", noise(MIB, 3))],
+        )
+        .await;
+    let odd = lab
+        .snapshot(CONFIG, &[("scsi0", noise(MIB + 100, 5))])
+        .await;
+    let refused = |ran: &Ran, code: &str| {
+        failed_with(ran, code);
+        assert!(ran.argv.is_none(), "qm ran after {code}");
+        assert!(ran.calls.is_empty());
+        assert!(lab.nbd.calls().is_empty());
+    };
+
+    lab.lab.vmlist(&[VMID]);
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+    refused(&ran, "restore_vmid_taken");
+    lab.lab.vmlist(&[]);
+
+    let local = GuestTarget {
+        storage: "local".into(),
+        ..new_vm()
+    };
+    let ran = lab.run(&snap, local, Knobs::default()).await;
+    refused(&ran, "restore_storage_invalid");
+
+    let ran = lab.run(&two, new_vm(), Knobs::default()).await;
+    refused(&ran, "restore_storage_invalid");
+    let text = &ran.done.error_message;
+    assert!(
+        text.contains("efidisk0") && !text.contains("scsi0"),
+        "{text}"
+    );
+
+    let ran = lab.run(&odd, new_vm(), Knobs::default()).await;
+    refused(&ran, "restore_config_invalid");
+    let text = &ran.done.error_message;
+    assert!(text.contains("scsi0") && text.contains("512"), "{text}");
+
+    let tight = SpaceReserve {
+        min_bytes: 1 << 60,
+        percent: 0,
+    };
+    let ran = lab
+        .run(
+            &snap,
+            new_vm(),
+            Knobs {
+                reserve: Some(tight),
+                ..Knobs::default()
+            },
+        )
+        .await;
+    refused(&ran, "restore_no_space");
+
+    lab.nbd.set_mode(NbdMode::Unavailable);
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+    refused(&ran, "restore_nbd_unavailable");
+    lab.nbd.set_mode(NbdMode::Read);
+
+    let ct = lab
+        .lab
+        .snapshot(
+            "arch: amd64\nhostname: ct200\nnet0: name=eth0,bridge=vmbr0,hwaddr=AA:BB:CC:00:00:01,type=veth\nrootfs: local-lvm:vm-200-disk-0,size=8G\n",
+            None,
+            |_| {},
+            &[],
+        )
+        .await;
+    let as_vm = VmSnap {
+        repo_id: ct.repo_id,
+        k_id: ct.k_id,
+        config_plan: ct.batches,
+        disks: HashMap::new(),
+        packs: Arc::new(HashMap::new()),
+        data: HashMap::new(),
+    };
+    let ran = lab.run(&as_vm, new_vm(), Knobs::default()).await;
+    refused(&ran, "restore_snapshot_not_vm");
+
+    let plugin = lab.lab.path("perl/PVE/BackupProvider/Plugin/Lodestore.pm");
+    let original = fs::read(&plugin).unwrap();
+    let mut changed = original.clone();
+    changed.extend(b"# changed\n");
+    fs::write(&plugin, changed).unwrap();
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+    refused(&ran, "guest_plugin_missing");
+    fs::write(&plugin, original).unwrap();
+
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_without_env() {
+    let lab = VmLab::build(false).await;
+    let snap = lab.snapshot(CONFIG, &[("scsi0", disk_data())]).await;
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+    failed_with(&ran, "restore_failed");
+    assert!(ran.argv.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_tables_before_qm() {
+    let lab = VmLab::new().await;
+    let snap = lab
+        .snapshot(
+            TWO_DISKS,
+            &[("scsi0", disk_data()), ("efidisk0", noise(MIB, 3))],
+        )
+        .await;
+    let guest = GuestTarget {
+        fallback_storage: "local-zfs".into(),
+        ..new_vm()
+    };
+    let ran = lab
+        .run(
+            &snap,
+            guest,
+            Knobs {
+                hostile: Some("efidisk0"),
+                ..Knobs::default()
+            },
+        )
+        .await;
+    failed_with(&ran, "restore_plan_invalid");
+    assert_eq!(ran.asked, ["scsi0", "efidisk0"]);
+    assert!(ran.argv.is_none(), "qm ran before every table was checked");
+    assert!(lab.nbd.calls().is_empty());
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_qm_fails() {
+    let lab = VmLab::new().await;
+    let snap = lab.snapshot(CONFIG, &[("scsi0", disk_data())]).await;
+    let ran = lab
+        .run(
+            &snap,
+            new_vm(),
+            Knobs {
+                fail_after_volume: Some("drive-scsi0"),
+                ..Knobs::default()
+            },
+        )
+        .await;
+    failed_with(&ran, "qm_restore_failed");
+    assert!(
+        ran.done
+            .error_message
+            .contains("the copy of drive-scsi0 failed"),
+        "{}",
+        ran.done.error_message
+    );
+    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0", "detach /dev/nbd0"]);
+    assert!(lab.clean(), "something of the restore is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_cancel() {
+    let lab = VmLab::new().await;
+    let snap = lab.snapshot(CONFIG, &[("scsi0", disk_data())]).await;
+    let started = lab.start(
+        &snap,
+        new_vm(),
+        Knobs {
+            pause_in_volume: Some(120),
+            ..Knobs::default()
+        },
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !lab
+        .calls_file()
+        .iter()
+        .any(|c| c == "volume_init drive-scsi0")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the volume did not open"
+        );
+        tokio::time::sleep(PAUSE).await;
+    }
+    lab.lab.hub.handle(ServerBody::JobCancel(JobCancel {
+        job_id: started.id.clone(),
+    }));
+    let ran = started.wait(&lab).await;
+
+    assert_eq!(
+        ran.done.outcome,
+        JobOutcome::Cancelled as i32,
+        "{:?}",
+        ran.done
+    );
+    assert_eq!(
+        &ran.calls[ran.calls.len() - 2..],
+        ["volume_cleanup drive-scsi0", "vm_cleanup"],
+        "qm did not get to clean up"
+    );
+    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0", "detach /dev/nbd0"]);
+    assert!(lab.clean(), "something of the restore is left");
+}
