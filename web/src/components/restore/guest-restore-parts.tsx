@@ -11,6 +11,7 @@ import {
 import type {
 	GuestRestoreBody,
 	GuestTargets,
+	ReplaceTarget,
 	RestoreSnapshot,
 	TargetNode,
 } from "@/api/gen/model";
@@ -26,6 +27,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
 	Select,
 	SelectContent,
@@ -52,6 +54,8 @@ export const REFUSED_CODES = new Set([
 	"guest_plugin_missing",
 	"guest_ha_managed",
 	"guest_running",
+	"guest_target_has_snapshots",
+	"guest_target_template",
 	"forbidden",
 ]);
 
@@ -101,7 +105,7 @@ export function submitMessage(
 	)(failed, error.message);
 }
 
-export function UnverifiedConfirm({
+export function ConfirmCheckbox({
 	checked,
 	onChange,
 	label,
@@ -144,6 +148,122 @@ export function SubmitAlert({
 				)}
 			</AlertDescription>
 		</Alert>
+	);
+}
+
+export const targetKey = (target: ReplaceTarget) =>
+	`${target.host_id}:${target.vmid}`;
+
+/** «New» or «Replace»; a `help` text disables the replace choice and explains why. */
+export function RestoreAsChoice({
+	replacing,
+	onChange,
+	newLabel,
+	replaceLabel,
+	help,
+}: {
+	replacing: boolean;
+	onChange: (replace: boolean) => void;
+	newLabel: string;
+	replaceLabel: string;
+	help: ReactNode;
+}) {
+	const id = useId();
+	return (
+		<div className="flex flex-col gap-2">
+			<Label id={`${id}-as`}>{text.restoreAs}</Label>
+			<RadioGroup
+				aria-labelledby={`${id}-as`}
+				value={replacing ? "replace" : "new"}
+				onValueChange={(value) => onChange(value === "replace")}
+				className="gap-4"
+			>
+				<div className="flex items-center gap-2">
+					<RadioGroupItem value="new" id={`${id}-new`} />
+					<Label htmlFor={`${id}-new`}>{newLabel}</Label>
+				</div>
+				<div className="flex items-start gap-2">
+					<RadioGroupItem
+						value="replace"
+						id={`${id}-replace`}
+						className="mt-px"
+						disabled={help != null}
+						aria-describedby={help != null ? `${id}-replace-help` : undefined}
+					/>
+					<div className="flex min-w-0 flex-col gap-1">
+						<Label htmlFor={`${id}-replace`}>{replaceLabel}</Label>
+						{help != null && (
+							<p
+								id={`${id}-replace-help`}
+								className="text-sm text-muted-foreground"
+							>
+								{help}
+							</p>
+						)}
+					</div>
+				</div>
+			</RadioGroup>
+		</div>
+	);
+}
+
+/** Why replacing is off: the agent does not allow it, or the snapshot is unsigned. */
+export function replaceHelp(
+	off: boolean,
+	nodeName: string,
+	unsigned: string | undefined,
+) {
+	if (off) {
+		return (
+			<>
+				{text.replaceOffHead(nodeName)}{" "}
+				<code className="font-mono">{text.replaceOffCommand}</code>{" "}
+				{text.replaceOffTail}
+			</>
+		);
+	}
+	return unsigned;
+}
+
+export function ReplaceTargetSelect({
+	label,
+	targets,
+	selected,
+	onChange,
+	blocked,
+	labelOf,
+}: {
+	label: string;
+	targets: ReplaceTarget[];
+	selected: ReplaceTarget | undefined;
+	onChange: (key: string) => void;
+	blocked: (target: ReplaceTarget) => boolean;
+	labelOf: (target: ReplaceTarget) => string;
+}) {
+	const id = useId();
+	return (
+		<div className="flex flex-col gap-2">
+			<Label htmlFor={id}>{label}</Label>
+			<Select
+				value={selected ? targetKey(selected) : ""}
+				onValueChange={onChange}
+			>
+				<SelectTrigger id={id} className="h-10 w-full">
+					<SelectValue placeholder={text.choose} />
+				</SelectTrigger>
+				<SelectContent>
+					{targets.map((t) => (
+						<SelectItem
+							key={targetKey(t)}
+							value={targetKey(t)}
+							disabled={blocked(t)}
+						>
+							{labelOf(t)}
+						</SelectItem>
+					))}
+				</SelectContent>
+			</Select>
+		</div>
 	);
 }
 

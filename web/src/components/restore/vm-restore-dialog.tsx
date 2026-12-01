@@ -10,6 +10,7 @@ import type {
 } from "@/api/gen/model";
 import { DroppedKeys, KeyRows } from "@/components/restore/dropped-keys";
 import {
+	ConfirmCheckbox,
 	FieldMessage,
 	GuestRestoreDialog,
 	GuestTargetsLoader,
@@ -17,7 +18,6 @@ import {
 	Section,
 	SubmitAlert,
 	submitMessage,
-	UnverifiedConfirm,
 	useGuestRestoreStart,
 	useVmidField,
 } from "@/components/restore/guest-restore-parts";
@@ -194,7 +194,7 @@ function Form({
 				<div className="flex flex-col gap-4">
 					{snapshot.unreliable && facts && <UnreliableNote facts={facts} />}
 					{unverified && (
-						<UnverifiedConfirm
+						<ConfirmCheckbox
 							checked={acceptUnverified}
 							onChange={setAcceptUnverified}
 							label={text.unverifiedConfirm}
