@@ -181,7 +181,35 @@ The record in pmxcfs and `reuse` after a live migration give an increment on the
 
 ### Stopped VM, TPM, EFI and cloud-init
 
-A stopped VM is backed up with `vm_mode = stop` and every disk `vm_stopped`. `tpmstate0` (the export `drive-tpmstate0-backup`) is read in full every time. `efidisk0` is an ordinary disk. A cloud-init disk is not passed by vzdump; PVE creates it again at restore (phase 26.1).
+A stopped VM is backed up with `vm_mode = stop` and every disk `vm_stopped`. `tpmstate0` (the export `drive-tpmstate0-backup`) is read in full every time. `efidisk0` is an ordinary disk. A cloud-init disk is not passed by vzdump; PVE creates it again at restore (see [Restore](#restore)).
+
+### Restore
+
+A whole virtual machine is restored through the same provider with the `qemu-img` mechanism. The agent starts `qm`, as it starts `pct` for a container (ADR 0008), and runs `qemu-nbd` for each disk.
+
+A new virtual machine:
+
+```
+qm create {vmid} --archive lodestore:backup/restore/{restore_id} --start 0 --onboot 0 --unique 1
+```
+
+Replacing an existing one uses `--force 1` without `--unique`, and `--allow-identity-mismatch 1` under the rule of ADR 0008 (both uids exist and differ). `qm restore` is not used because it has no `--onboot`. No storage option is passed, because `--storage` overrides the storage of every disk and would defeat the per-disk placement described below. `--live-restore` is not offered; the provider API has no support for it.
+
+The provider answers `restore_get_mechanism` with `qemu-img` and `qemu` for a snapshot of a VM (`pve_restore_kind` tells it which kind of guest the snapshot holds), `restore_vm_init` with the size of every disk from `/config/disks`, and `restore_vm_volume_init` with the path of a block device. PVE takes the source of each disk with `stat`, so a URI does not pass. The agent serves the decrypted disk on a Unix socket in a directory of mode 0700 and attaches it to a free `/dev/nbdN` with `qemu-nbd -c` (without a shell). After the attach it compares the size of the device with the size of the disk and refuses a disk the device would truncate. The agent detaches the device in `restore_vm_volume_cleanup`, when `qm` ends, when the job is cancelled and when it starts again, and only devices that its own record files name and that `qemu-nbd` still holds for its own socket. One disk is open at a time (`restore_volume_busy`), and a missing `nbd` module is `restore_nbd_unavailable`. A snapshot that is not a virtual machine is `restore_snapshot_not_vm`.
+
+**Image plan (D-20).** The plan of a disk image is a stream of its own, `RestoreImagePlan`, not the single message of the file restore. The request carries `job_id`, `disk`, `first_chunk` and `max_chunks`. The stream is a head (`disk`, `size`, `chunks`, `first_chunk`), then runs of `ChunkLoc` that follow each other, then `last` in the final batch. A hole is an empty id with zero fields. The server reads one segment of the layout at a time (`ImageLayout::segment_chunks`), so it never builds the merged node of the whole image. The agent checks the stream with the pure functions of `restore_table` and writes the table of a disk to a file of 49-byte records in the restore directory (mode 0600): the head must agree with the size in `/config/disks`, with `size <= MAX_IMAGE_SIZE` and with `chunks == ceil(size / 4 MiB)`; each run starts where the last one ended and holds at most `MAX_IMAGE_RUN` (4096) entries; a data entry has a 32-byte id, `ulen` equal to the length of its chunk, `offset >= PACK_PREFIX_LEN` and `offset + enc_len <= PACK_MAX_SIZE`. Anything else is `restore_plan_invalid`. The size of the table is `chunks × 49` bytes, 205 520 896 for a disk of 16 TiB, and is known before the stream starts, so the agent checks the free space first and refuses with `restore_no_space`. Memory does not depend on the size of the disk, and a disk of any size that Lodestore backs up (up to `MAX_IMAGE_SIZE`) is restored. References to packs go through the existing `RefreshPackAccess`; the pack numbers of a job are stable across disks and repeated requests.
+
+**Order.** Every check of the target and the table of every disk are built before `qm` starts, so an error of the snapshot, the plan or the server does not touch the target. The provider answers `restore_vm_init` only after the tables are complete.
+
+**Configuration.** The configuration the provider returns is the output of `filter_vm`, a pure function that prints from parsed fields by an allowlist (the model of `filter_ct`). The lines `#qmdump#map:{slot}:{device}:{storeid}:{format}:` are written by the filter. A disk line with no entry in `/config/disks`, and every snapshot section, is dropped (`not_in_snapshot`, `section`). `hostpciN` is dropped with the reason `hostpci` and `usbN` with `usb`. `cicustom` is dropped with the reason `snippet`, because it reads a file of the node into the VM (D-19). A cdrom with an ISO that is not on the target node is replaced by an empty drive (`iso_missing`). The cloud-init disk is created again by PVE. `vmgenid` is always generated again by PVE. The state of the TPM and the EFI variables is restored as it was, so a copy has the TPM state of the original, with its keys and sealed secrets.
+
+**Storage (D-13).** A disk stays on its original storage when that storage exists on the target node and has the content type `images`. Every other disk, and the cloud-init disk, goes to the one fallback storage the user chose (`GuestTarget.fallback_storage`). A disk that has a suitable original storage is not moved because of the others.
+
+**Replacement (D-14, D-21).** The VMID, the MAC address of every `netN` and the uuid of `smbios1` come from the configuration of the target. PVE frees only the volumes of the slots that are restored; the other volumes of the target stay as `unusedN` (`restore_cleanup_oldconf`, then `rescan`), and the confirmation names them. PVE frees the old volumes before it copies, so a failure of the copy leaves the replaced slots without disks, as `pct restore --force` does. The replaced slots include the cloud-init slot of the snapshot, because PVE frees the target volume in it too. A target under HA is refused with `guest_ha_managed`, a running one with `guest_running`, one with PVE snapshots with `guest_target_has_snapshots`. The agent alone decides a replacement, under the rules of ADR 0008 (`expected`, the check right before `qm`).
+
+**Exposure of the device.** While a disk is attached, the host sees the decrypted disk of the guest as `/dev/nbdN`, readable by root and the group `disk`. The agent installs a temporary udev rule that keeps the device out of the host's block-device scanning and LVM autoactivation, held by a reference count under the device lock so that two restores on one node do not remove it from each other. The rule does not hide the device from a tool that scans `/dev` itself; the threat model records this.
+
+**Without the server (D-22).** There is no new command. `lode restore` writes the disk files and the configuration, and the guide gives the recipe.
 
 ### File system freeze
 
@@ -227,6 +255,14 @@ These names are public and fixed by this ADR:
 | gRPC call | `ParentTable` |
 | Error code: no storage for fleecing | `vm_fleecing_storage` |
 | Error code: not enough space for fleecing | `vm_fleecing_no_space` |
+| gRPC call of a VM restore | `RestoreImagePlan` (request: `job_id`, `disk`, `first_chunk`, `max_chunks`) |
+| Agent capability | `guest_restore_vm_v1` |
+| Provider protocol that restores VMs | 3 (`PROVIDER_PROTOCOL`; backup still works from 2) |
+| Socket operations of a VM restore | `pve_restore_kind`, `pve_restore_vm_init`, `pve_restore_vm_volume_init`, `pve_restore_vm_volume_cleanup`, `pve_restore_vm_cleanup` |
+| Field of the restore target | `GuestTarget.fallback_storage` |
+| Error codes of a VM restore | `restore_plan_invalid`, `restore_no_space`, `restore_nbd_unavailable`, `restore_volume_busy`, `qm_restore_failed`, `restore_snapshot_not_vm` |
+| Reasons for dropping a configuration key | `hostpci`, `usb`, `snippet`, `iso_missing`, `not_in_snapshot` |
+| Record of a disk table | `{tag u8, pack u32 LE, offset u32 LE, enc_len u32 LE, ulen u32 LE, id [u8; 32]}`, 49 bytes; a temporary file of the agent, not part of the repository format |
 
 ## Consequences
 
@@ -237,6 +273,7 @@ These names are public and fixed by this ADR:
 - The consumer record lives in the cluster file system; restoring `/etc/pve` from an old copy is safe (it costs a full read).
 - ADR 0007 is not amended: migration continues the chain of increments, and retention, `latest` and the alerts as it defines them.
 - A PVE node without the provider API (before PVE 9) is not supported for VMs.
+- Restoring a VM needs the plugin at protocol 3 and an agent with `guest_restore_vm_v1`; an older plugin or agent refuses the restore before it touches the target. Restoring a disk is a streamed plan, so the size of the disk does not limit it, and the agent's memory does not grow with it.
 - The names in "Names" change only with a new ADR.
 
 ## Alternatives considered
