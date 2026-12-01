@@ -87,12 +87,21 @@ pub struct InstallOptions {
 /// External programs, always started with an argv vector.
 pub trait Commands {
     fn run(&self, argv: &[&str]) -> anyhow::Result<()>;
+
+    /// Runs `argv` and returns what it printed.
+    fn output(&self, argv: &[&str]) -> anyhow::Result<String> {
+        self.run(argv).map(|()| String::new())
+    }
 }
 
 pub struct System;
 
 impl Commands for System {
     fn run(&self, argv: &[&str]) -> anyhow::Result<()> {
+        self.output(argv).map(drop)
+    }
+
+    fn output(&self, argv: &[&str]) -> anyhow::Result<String> {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("empty command"))?;
@@ -109,7 +118,7 @@ impl Commands for System {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 }
 
@@ -629,25 +638,45 @@ fn unit_drop_in() -> String {
     format!("systemd/system/{SERVICE}.d/pve.conf")
 }
 
-/// Lifts `ProtectKernelTunables` for the agent on this node only; whether the
-/// drop-in changed, so the agent is restarted.
+/// Lifts `ProtectKernelTunables` for the agent on this node only; whether
+/// systemd had to read the drop-in again, so the agent is restarted. An
+/// unchanged drop-in that systemd does not apply (a `daemon-reload` of an
+/// earlier install failed) is read again too.
 fn lift_kernel_tunables(
     roots: &InstallRoots,
     commands: &dyn Commands,
     out: &mut dyn Write,
 ) -> Result<bool, InstallError> {
     let rel = unit_drop_in();
-    if !put_file(&roots.etc, &rel, UNIT_DROP_IN.as_bytes(), 0o644)? {
-        return Ok(false);
+    let path = roots.etc.join(&rel);
+    if put_file(&roots.etc, &rel, UNIT_DROP_IN.as_bytes(), 0o644)? {
+        let _ = writeln!(
+            out,
+            "wrote {}: the agent on this node may write to /proc/sys, which QEMU of a backup of a stopped VM needs",
+            path.display()
+        );
+    } else {
+        let applied = commands
+            .output(&[
+                "systemctl",
+                "show",
+                "--property=ProtectKernelTunables",
+                "--value",
+                SERVICE,
+            ])
+            .is_ok_and(|v| v.trim() == "no");
+        if applied {
+            return Ok(false);
+        }
+        let _ = writeln!(
+            out,
+            "systemd does not apply {} yet: reloading it",
+            path.display()
+        );
     }
     commands
         .run(&["systemctl", "daemon-reload"])
         .map_err(|e| InstallError::Failed(e.to_string()))?;
-    let _ = writeln!(
-        out,
-        "wrote {}: the agent on this node may write to /proc/sys, which QEMU of a backup of a stopped VM needs",
-        roots.etc.join(&rel).display()
-    );
     Ok(true)
 }
 
@@ -798,8 +827,9 @@ mod tests {
 
     use super::*;
 
+    /// Records every command; `systemctl show` prints `.1`, by default `no`.
     #[derive(Default)]
-    pub(super) struct Recorder(Mutex<Vec<Vec<String>>>);
+    pub(super) struct Recorder(Mutex<Vec<Vec<String>>>, Option<&'static str>);
 
     impl Commands for Recorder {
         fn run(&self, argv: &[&str]) -> anyhow::Result<()> {
@@ -808,6 +838,11 @@ mod tests {
                 .unwrap()
                 .push(argv.iter().map(|a| a.to_string()).collect());
             Ok(())
+        }
+
+        fn output(&self, argv: &[&str]) -> anyhow::Result<String> {
+            self.run(argv)?;
+            Ok(format!("{}\n", self.1.unwrap_or("no")))
         }
     }
 
@@ -1134,6 +1169,22 @@ mod tests {
                 .iter()
                 .any(|argv| argv[1] == "daemon-reload")
         );
+
+        // A daemon-reload that failed after the drop-in was written.
+        let stale = Recorder(Mutex::default(), Some("yes"));
+        let (result, out) = cluster.run(Duration::from_secs(5), &stale);
+        result.unwrap();
+        assert!(out.contains("reloading it"), "{out}");
+        let calls = stale.0.lock().unwrap().clone();
+        let reload = calls
+            .iter()
+            .position(|argv| *argv == ["systemctl", "daemon-reload"])
+            .expect("systemd reads the drop-in again");
+        let restart = calls
+            .iter()
+            .position(|argv| *argv == ["systemctl", "try-restart", "lodestore-agent.service"])
+            .expect("the agent is restarted");
+        assert!(reload < restart);
     }
 
     #[test]

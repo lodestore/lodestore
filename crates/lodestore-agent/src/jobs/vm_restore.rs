@@ -59,7 +59,7 @@ use crate::discovery::proxmox::{
 };
 use crate::discovery::{MAX_PVE_FILE_BYTES, read_bounded};
 use crate::pve::install::{PluginHealth, marker_protocol, plugin_health};
-use crate::pve::nbd::{NbdAttach, RECORD_FILE, SOCKET_FILE};
+use crate::pve::nbd::{NbdAttach, NbdError, RECORD_FILE, SOCKET_FILE};
 use crate::pve::socket::{VmRestoreEvent, VmRestoreSession};
 use crate::pve::{MIN_VM_RESTORE_PROVIDER_PROTOCOL, STORAGE_ID, TOKEN_ENV};
 
@@ -336,11 +336,16 @@ fn confirmed(guest: &GuestTarget, facts: &VmTargetFacts) -> Result<(), Refused> 
         ));
     }
     if let Some((_, lock)) = config_lines(&facts.config).find(|(k, _)| *k == "lock") {
+        let then = if lock.trim() == "create" {
+            format!(
+                "A restore into it did not finish: check the VM, run qm unlock {vmid}, then try again."
+            )
+        } else {
+            "Wait for the task that holds the lock to finish, then try again.".to_string()
+        };
         return Err(refuse(
             "guest_target_locked",
-            &format!(
-                "VM {vmid} · {name} is locked ({lock}) in Proxmox. Wait for the task that holds the lock to finish, then try again."
-            ),
+            &format!("VM {vmid} · {name} is locked ({lock}) in Proxmox. {then}"),
         ));
     }
     if facts.running {
@@ -378,12 +383,12 @@ fn volume_parts(volume: &str) -> Option<(&str, &str)> {
 /// (Proxmox VE gives the new cloud-init disk that fixed name), a storage that
 /// is not active, and a storage with less room than the new volumes need.
 ///
-/// A thick `lvm` storage allocates the whole size of a disk and gets back the
-/// whole size of the replaced ones (the disks of the filter and its cloud-init
-/// slot, the set Proxmox VE frees, `$virtdev_hash`). Any other storage is thin
-/// or a file system: the copy writes the data of the snapshot (its chunks that
-/// are not holes), and the size of a replaced disk says nothing about the room
-/// it frees, so none is counted. What is not known beforehand stays a risk the
+/// A thick storage (`thin_storage`) allocates the whole size of a disk and
+/// gets back the whole size of the replaced ones (the disks of the filter and
+/// its cloud-init slot, the set Proxmox VE frees, `$virtdev_hash`). On a thin
+/// one the copy writes the data of the snapshot (its chunks that are not
+/// holes), and the size of a replaced disk says nothing about the room it
+/// frees, so none is counted. What is not known beforehand stays a risk the
 /// confirmation names: `saferemove` that returns room late, a storage that
 /// fills during the copy.
 async fn allocation(
@@ -445,7 +450,15 @@ async fn allocation(
             *freed.entry(storage.to_owned()).or_default() += mount.size_bytes.unwrap_or(0);
         }
     }
+    let cfg = read_bounded(&pve.pve_root.join("storage.cfg"), MAX_PVE_FILE_BYTES)
+        .map_err(|e| invalid(format!("Cannot read storage.cfg on node {node}: {e}")))?;
+    let cfg = String::from_utf8_lossy(&cfg);
     for (storage, (whole, written)) in need {
+        let thin = thin_storage(&cfg, storage).ok_or_else(|| {
+            invalid(format!(
+                "Storage {storage} is not in storage.cfg on node {node}."
+            ))
+        })?;
         let status = command_output(&pve.commands.pvesm, &["status", "--storage", storage])
             .await
             .map_err(|why| {
@@ -459,7 +472,7 @@ async fn allocation(
             )));
         };
         let free = available.saturating_mul(1024);
-        if kind == "lvm" {
+        if !thin {
             let freed = freed.get(storage).copied().unwrap_or(0);
             let left = whole.saturating_sub(freed);
             if free < left {
@@ -480,6 +493,63 @@ async fn allocation(
         }
     }
     Ok(())
+}
+
+/// Whether a new volume on storage `id` takes only the room of its data, by
+/// its sections of `storage.cfg` (all of them must say so); `None` without
+/// one. A ZFS volume is thin only with `sparse`; a file storage only without
+/// `preallocation falloc` or `full` (the filter writes raw or qcow2, where
+/// `metadata` allocates no data). Any other type is taken as thick.
+fn thin_storage(cfg: &str, id: &str) -> Option<bool> {
+    struct Section<'a> {
+        kind: &'a str,
+        sparse: bool,
+        preallocation: Option<&'a str>,
+    }
+    fn thin(s: &Section) -> bool {
+        match s.kind {
+            "lvmthin" | "rbd" => true,
+            "zfspool" | "zfs" => s.sparse,
+            "dir" | "nfs" | "cifs" | "btrfs" | "glusterfs" => s
+                .preallocation
+                .is_none_or(|p| matches!(p, "off" | "metadata")),
+            _ => false,
+        }
+    }
+    let mut verdict = None;
+    let mut open: Option<Section> = None;
+    let mut close = |s: Option<Section>| {
+        if let Some(s) = s {
+            verdict = Some(verdict.unwrap_or(true) && thin(&s));
+        }
+    };
+    for line in cfg.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(s) = open.as_mut() {
+                let line = line.trim();
+                let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+                let value = value.trim();
+                match key {
+                    // A boolean without a value is true in a section config.
+                    "sparse" => s.sparse = value.is_empty() || parse_boolean(value) == Some(true),
+                    "preallocation" => s.preallocation = Some(value),
+                    _ => {}
+                }
+            }
+        } else if !line.trim().is_empty() && !line.starts_with('#') {
+            close(open.take());
+            open = line
+                .split_once(':')
+                .filter(|(_, name)| name.trim() == id)
+                .map(|(kind, _)| Section {
+                    kind: kind.trim(),
+                    sparse: false,
+                    preallocation: None,
+                });
+        }
+    }
+    close(open);
+    verdict
 }
 
 /// The bytes of each disk that are not holes, by its device name: what the
@@ -1184,6 +1254,25 @@ impl<'a, F: PackFetcher> Volumes<'a, F> {
         drop(attach);
         drop(listener);
         match (attached, serve) {
+            (
+                Err(NbdError::Stuck {
+                    device: path,
+                    message,
+                }),
+                _,
+            ) => {
+                let text = format!("{device}: {message}");
+                // Detached like any open volume, and kept on record if it will not go.
+                self.open = Some(Open {
+                    device: device.to_string(),
+                    attached: path,
+                    record,
+                    socket,
+                    serve: None,
+                });
+                self.close().await;
+                Err(("restore_nbd_failed".to_string(), text))
+            }
             (Err(e), _) => {
                 let _ = std::fs::remove_file(&socket);
                 Err((e.code().to_string(), format!("{device}: {e}")))
@@ -1243,6 +1332,40 @@ impl<'a, F: PackFetcher> Volumes<'a, F> {
                 );
                 self.open = Some(open);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thin_storage;
+
+    #[test]
+    fn thin_storage_by_type_and_options() {
+        let cases = [
+            ("lvmthin: s\n\tthinpool data\n", Some(true)),
+            ("rbd: s\n\tpool rbd\n", Some(true)),
+            ("zfspool: s\n\tpool rpool/data\n\tsparse 1\n", Some(true)),
+            ("zfspool: s\n\tpool rpool/data\n\tsparse\n", Some(true)),
+            ("zfs: s\n\tsparse 1\n", Some(true)),
+            ("zfspool: s\n\tpool rpool/data\n", Some(false)),
+            ("zfspool: s\n\tsparse 0\n", Some(false)),
+            ("zfs: s\n\tportal 10.0.0.1\n", Some(false)),
+            ("dir: s\n\tpath /x\n", Some(true)),
+            ("nfs: s\n\tpreallocation off\n", Some(true)),
+            ("cifs: s\n\tpreallocation metadata\n", Some(true)),
+            ("dir: s\n\tpreallocation full\n", Some(false)),
+            ("btrfs: s\n\tpreallocation falloc\n", Some(false)),
+            ("glusterfs: s\n\tpreallocation full\n", Some(false)),
+            ("lvm: s\n\tvgname pve\n", Some(false)),
+            ("iscsi: s\n\tportal 10.0.0.1\n", Some(false)),
+            ("lvmthin: other\n\tthinpool data\n", None),
+            ("", None),
+            ("lvmthin: s\n\nzfspool: s\n", Some(false)),
+        ];
+        for (cfg, thin) in cases {
+            let cfg = format!("dir: local\n\tpath /var/lib/vz\n\n{cfg}\nlvm: after\n\tsparse 1\n");
+            assert_eq!(thin_storage(&cfg, "s"), thin, "{cfg}");
         }
     }
 }
