@@ -35,8 +35,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-const C: u64 = IMAGE_CHUNK_SIZE;
-const MIB: u64 = 1 << 20;
+pub(crate) const C: u64 = IMAGE_CHUNK_SIZE;
+pub(crate) const MIB: u64 = 1 << 20;
 const GUEST: &str = "0b0e6b8e-6d4f-4c1a-9a43-3f6c4b8e2a11";
 const CONFIG: &str = "boot: order=scsi0\nmemory: 2048\nscsi0: local-lvm:vm-100-disk-0,size=10G\n";
 const NAME: &str = "scsi0";
@@ -47,7 +47,7 @@ const KDF: KdfCost = KdfCost {
     parallelism: 1,
 };
 
-fn noise(len: u64, seed: u64) -> Vec<u8> {
+pub(crate) fn noise(len: u64, seed: u64) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..len)
         .map(|_| {
@@ -68,7 +68,7 @@ fn run<T>(paused: bool, work: impl Future<Output = T>) -> T {
         .block_on(work)
 }
 
-struct Mem(Vec<u8>);
+pub(crate) struct Mem(pub(crate) Vec<u8>);
 
 impl ImageSource for Mem {
     fn size(&self) -> u64 {
@@ -269,7 +269,7 @@ impl Disk {
     }
 }
 
-fn batches_of(
+pub(crate) fn batches_of(
     disk: &str,
     size: u64,
     locs: &[agent::ChunkLoc],

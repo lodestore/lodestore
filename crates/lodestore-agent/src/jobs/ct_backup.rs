@@ -42,7 +42,7 @@ use lodestore_format::store::Store;
 pub(super) const VMIDS: std::ops::RangeInclusive<u32> = 100..=999_999_999;
 pub(super) const SOCKET_ENV: &str = "LODESTORE_AGENT_SOCKET";
 const MODE_WAIT: Duration = Duration::from_secs(10);
-const TERM_WAIT: Duration = Duration::from_secs(30);
+pub(super) const TERM_WAIT: Duration = Duration::from_secs(30);
 const OUTPUT_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 const OUTPUT_EVENTS: usize = 500;

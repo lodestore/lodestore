@@ -1,0 +1,847 @@
+//! A restore of a Proxmox VE virtual machine as a new VM (ADR 0009). The agent
+//! checks the target, restores the snapshot's `/config` into a restore folder,
+//! filters the configuration, receives the table of every disk, and only then
+//! starts `qm create --archive`. The Lodestore provider hands Proxmox VE the
+//! filtered configuration and, for each disk, a `/dev/nbdN` the agent serves
+//! from the bucket; the agent attaches and detaches that device itself.
+//! The agent never starts the VM, sets it to start on boot or adds it to HA.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::io::{self, Read};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lodestore_format::crypto::RepoId;
+use lodestore_format::guest_config::{
+    FilterVmInput, NodeStorage, VmFiltered, VmStorage, filter_vm,
+};
+use lodestore_format::restore_table::table_bytes;
+use lodestore_format::vm::{
+    CONFIG_FILE, DISKS_FILE, MAX_VM_CONFIG_BYTES, MAX_VM_DISKS_FILE_BYTES, decode_disks,
+};
+use lodestore_nbd::{Limits, serve_async};
+use lodestore_proto::agent::v1::{
+    ConfigLine, DroppedConfigKey, GuestRestoreResult, GuestTarget, JobEventLevel, JobFinished,
+    JobOutcome, ProxmoxStorage, RestoreSpec,
+};
+use rustix::fs::{FileType, Mode, OFlags, openat};
+use tokio::net::UnixListener;
+use tokio::process::{Child, Command};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+use super::JobCtx;
+use super::ct_backup::{Output, PveJobs, Refused, SOCKET_ENV, TERM_WAIT, VMIDS, refuse};
+use super::ct_restore::{Staging, staging_base};
+use super::fetch::PackFetcher;
+use super::image_plan::{
+    IMAGE_READ_DEADLINE, ImageExport, ImagePlanSource, ImageTable, TableError, fetch_table_with,
+};
+use super::restore::{PlanSource, Prepared, RestoreOptions, execute_prepared, repo_keys, stopped};
+use crate::config::AgentSettings;
+use crate::discovery::proxmox::{ScanRoots, bridges, node_storages, parse_members, vmid_used};
+use crate::discovery::{MAX_PVE_FILE_BYTES, read_bounded};
+use crate::pve::install::{PluginHealth, marker_protocol, plugin_health};
+use crate::pve::nbd::{NbdAttach, RECORD_FILE, SOCKET_FILE};
+use crate::pve::socket::{VmRestoreEvent, VmRestoreSession};
+use crate::pve::{MIN_VM_RESTORE_PROVIDER_PROTOCOL, STORAGE_ID, TOKEN_ENV};
+
+const TABLES_DIR: &str = "tables";
+const SECTOR: u64 = 512;
+const POLL: Duration = Duration::from_millis(50);
+
+/// What a virtual machine restore needs besides what container jobs need.
+pub struct VmRestoreEnv {
+    /// `qm`.
+    pub qm: PathBuf,
+    /// Connects a served disk to a `/dev/nbdN`.
+    pub nbd: Arc<dyn NbdAttach>,
+    /// The folder with one subfolder per restore job: its socket and the
+    /// record of its device.
+    pub run_root: PathBuf,
+}
+
+pub async fn run<P: PlanSource, I: ImagePlanSource, F: PackFetcher>(
+    ctx: &JobCtx,
+    spec: &RestoreSpec,
+    guest: &GuestTarget,
+    plan: &mut P,
+    images: &mut I,
+    fetch: &F,
+    options: &RestoreOptions,
+) -> JobFinished {
+    let mut finished = match (ctx.pve(), ctx.vm_restore()) {
+        (Some(pve), Some(env)) => {
+            match restore(ctx, pve, env, spec, guest, plan, images, fetch, options).await {
+                Ok(done) | Err(done) => *done,
+            }
+        }
+        _ => *refuse(
+            "restore_failed",
+            "this agent is not set up for Proxmox VE virtual machines",
+        ),
+    };
+    if !finished.error_code.is_empty() {
+        finished
+            .error_detail
+            .insert("vmid".into(), guest.vmid.to_string());
+    }
+    finished
+}
+
+struct Checked {
+    node: String,
+    roots: ScanRoots,
+    storages: Vec<ProxmoxStorage>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore<P: PlanSource, I: ImagePlanSource, F: PackFetcher>(
+    ctx: &JobCtx,
+    pve: &PveJobs,
+    env: &VmRestoreEnv,
+    spec: &RestoreSpec,
+    guest: &GuestTarget,
+    plan: &mut P,
+    images: &mut I,
+    fetch: &F,
+    options: &RestoreOptions,
+) -> Result<Box<JobFinished>, Refused> {
+    let checked = check(pve, env, spec, guest)?;
+    let settings = AgentSettings::load(ctx.paths()).restore;
+    let base = staging_base(&settings.guest_staging_dir(ctx.paths()), &pve.pve_root)
+        .map_err(|why| refuse("restore_staging_invalid", &why))?;
+    let staging = Staging::create(&base).map_err(|e| {
+        refuse(
+            "restore_staging_invalid",
+            &format!("cannot create a restore folder in {}: {e}", base.display()),
+        )
+    })?;
+    let prepared = Prepared::staging(spec, staging.data.clone(), options.space_reserve)
+        .map_err(|a| refuse(a.code, &a.message))?;
+    let mut finished = execute_prepared(ctx, &prepared, plan, fetch, options).await;
+    let ok = [JobOutcome::Succeeded, JobOutcome::Warnings]
+        .iter()
+        .any(|o| *o as i32 == finished.outcome);
+    if !ok {
+        return Err(Box::new(finished));
+    }
+    if finished.errors_total > 0 {
+        let mut refused = refuse(
+            "restore_incomplete",
+            &format!(
+                "{} entries of the snapshot could not be restored into the restore folder. VM {} was not restored.",
+                finished.errors_total, guest.vmid
+            ),
+        );
+        refused.errors_total = finished.errors_total;
+        refused.warnings_total = finished.warnings_total;
+        refused.restore = finished.restore.take();
+        return Err(refused);
+    }
+
+    let filtered = filter(guest, &checked, &staging.data)?;
+    let tables = tables(ctx, &staging, &filtered, images, options).await?;
+    let report = hand_over(
+        ctx, pve, env, spec, guest, &checked, &staging, &filtered, tables, fetch,
+    )
+    .await?;
+    finished.restore.get_or_insert_with(Default::default).guest = Some(report);
+    Ok(Box::new(finished))
+}
+
+/// The checks before anything is written: the target is on this node, the
+/// VMID is free, the plugin of this node speaks the restore protocol and a
+/// device can be attached.
+fn check(
+    pve: &PveJobs,
+    env: &VmRestoreEnv,
+    spec: &RestoreSpec,
+    guest: &GuestTarget,
+) -> Result<Checked, Refused> {
+    if !spec.destination.is_empty() || spec.in_place {
+        return Err(refuse(
+            "restore_failed",
+            "the restore spec is invalid: a virtual machine restore has no destination",
+        ));
+    }
+    if guest.in_place {
+        return Err(refuse(
+            "restore_failed",
+            "this agent restores a virtual machine only as a new one",
+        ));
+    }
+    let vmid = guest.vmid;
+    if !VMIDS.contains(&vmid) {
+        return Err(refuse(
+            "restore_failed",
+            "the restore spec is invalid: the VMID is out of range",
+        ));
+    }
+    let not_local = |text: String| refuse("guest_not_local", &text);
+    let members = read_bounded(&pve.pve_root.join(".members"), MAX_PVE_FILE_BYTES)
+        .map_err(|e| not_local(format!("this host is not a Proxmox VE node: .members: {e}")))?;
+    let node = parse_members(&members).map_err(|e| not_local(e.0))?.node;
+    if guest.node != node {
+        return Err(not_local(format!(
+            "The restore is for node {}, this is node {node}.",
+            guest.node
+        )));
+    }
+    if !plugin_health(&pve.pve_root, &pve.perl_root, &node).usable() {
+        return Err(refuse(
+            "guest_plugin_missing",
+            &format!(
+                "The Lodestore plugin on node {node} is missing or its files were changed: run lodestore-agent pve install on {node}."
+            ),
+        ));
+    }
+    let current = plugin_health(&pve.pve_root, &pve.perl_root, &node) == PluginHealth::Ok;
+    if !current
+        && marker_protocol(&pve.pve_root, &node)
+            .is_none_or(|p| p < MIN_VM_RESTORE_PROVIDER_PROTOCOL)
+    {
+        return Err(refuse(
+            "guest_plugin_outdated",
+            &format!(
+                "The Lodestore plugin on node {node} is too old to restore virtual machines: run lodestore-agent pve install on {node}."
+            ),
+        ));
+    }
+    let roots = pve.roots();
+    let scan_failed = |e: crate::discovery::ScanFailed| refuse("restore_failed", &e.0);
+    let conf = pve
+        .pve_root
+        .join("nodes")
+        .join(&node)
+        .join("qemu-server")
+        .join(format!("{vmid}.conf"));
+    if vmid_used(&roots, vmid).map_err(scan_failed)? || conf.exists() {
+        return Err(refuse(
+            "restore_vmid_taken",
+            &format!("VMID {vmid} is taken."),
+        ));
+    }
+    env.nbd
+        .check()
+        .map_err(|e| refuse(e.code(), &e.to_string()))?;
+    let storages = node_storages(&roots, &node).map_err(scan_failed)?;
+    Ok(Checked {
+        node,
+        roots,
+        storages,
+    })
+}
+
+/// `config/qemu-server.conf` and `config/disks` of the restored snapshot, none
+/// of them reached through a symlink, then the filter of D-13.
+fn filter(guest: &GuestTarget, checked: &Checked, data: &Path) -> Result<VmFiltered, Refused> {
+    let (config, disks) = staged_config(data)?;
+    let disks = decode_disks(&disks).map_err(|e| {
+        refuse(
+            "restore_config_invalid",
+            &format!("the disk list of the snapshot: {e}"),
+        )
+    })?;
+    let mut cut = false;
+    let bridges: BTreeSet<String> = bridges(&checked.roots, &mut cut).into_iter().collect();
+    let nodes: Vec<NodeStorage> = checked
+        .storages
+        .iter()
+        .map(|s| NodeStorage {
+            id: &s.id,
+            images: s.content.iter().any(|c| c == "images"),
+            iso: s.content.iter().any(|c| c == "iso"),
+        })
+        .collect();
+    let storage = if guest.storage.is_empty() {
+        VmStorage::Original {
+            fallback: Some(guest.fallback_storage.as_str()).filter(|f| !f.is_empty()),
+        }
+    } else {
+        VmStorage::All(&guest.storage)
+    };
+    let filtered = filter_vm(&FilterVmInput {
+        config: &config,
+        disks: &disks,
+        vmid: guest.vmid,
+        target: None,
+        bridges: Some(&bridges),
+        storages: Some(&nodes),
+        storage,
+    })
+    .map_err(|e| {
+        refuse(
+            "restore_config_invalid",
+            &format!("the virtual machine configuration of the snapshot: {e}"),
+        )
+    })?;
+    if !filtered.unplaced.is_empty() {
+        return Err(refuse(
+            "restore_storage_invalid",
+            &format!(
+                "No storage on node {} that holds VM disk images can take {}. Choose a storage that does.",
+                checked.node,
+                filtered.unplaced.join(", ")
+            ),
+        ));
+    }
+    if let Some(odd) = filtered.disks.iter().find(|d| d.size % SECTOR != 0) {
+        return Err(refuse(
+            "restore_config_invalid",
+            &format!(
+                "Disk {} of the snapshot is {} bytes, not a multiple of {SECTOR} bytes; Proxmox VE cannot restore it.",
+                odd.name, odd.size
+            ),
+        ));
+    }
+    Ok(filtered)
+}
+
+fn staged_config(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), Refused> {
+    let not_vm = |what: String| {
+        refuse(
+            "restore_snapshot_not_vm",
+            &format!("the snapshot is not of a virtual machine: {what}"),
+        )
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = rustix::fs::open(dir, flags | OFlags::DIRECTORY, Mode::empty()).map_err(|e| {
+        refuse(
+            "restore_failed",
+            &format!("cannot open the restore folder: {e}"),
+        )
+    })?;
+    let config_dir = openat(&root, "config", flags | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|e| not_vm(format!("/config is not a folder: {e}")))?;
+    let read = |name: &[u8], max: usize| -> io::Result<Vec<u8>> {
+        let name = std::str::from_utf8(name).map_err(io::Error::other)?;
+        // Non-blocking, so a FIFO cannot hold the open; it is refused below.
+        let fd = openat(&config_dir, name, flags | OFlags::NONBLOCK, Mode::empty())?;
+        if FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} is not a regular file"),
+            ));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::from(fd)
+            .take(max as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("{name} is larger than {max} bytes"),
+            ));
+        }
+        Ok(bytes)
+    };
+    let get = |name: &[u8], max: usize| {
+        read(name, max).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => not_vm(format!(
+                "it has no /config/{}",
+                String::from_utf8_lossy(name)
+            )),
+            _ => refuse(
+                "restore_config_invalid",
+                &format!(
+                    "cannot read /config/{} of the snapshot: {e}",
+                    String::from_utf8_lossy(name)
+                ),
+            ),
+        })
+    };
+    let config = get(CONFIG_FILE, MAX_VM_CONFIG_BYTES)?;
+    let disks = get(DISKS_FILE, MAX_VM_DISKS_FILE_BYTES)?;
+    Ok((config, disks))
+}
+
+/// The chunk table of every disk to restore, in the restore folder. Nothing
+/// is started before every one of them is checked and written.
+async fn tables<I: ImagePlanSource>(
+    ctx: &JobCtx,
+    staging: &Staging,
+    filtered: &VmFiltered,
+    images: &mut I,
+    options: &RestoreOptions,
+) -> Result<BTreeMap<String, (PathBuf, u64)>, Refused> {
+    let folder = staging.dir.join(TABLES_DIR);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|e| {
+            refuse(
+                "restore_staging_invalid",
+                &format!("cannot create {}: {e}", folder.display()),
+            )
+        })?;
+    let need = filtered
+        .disks
+        .iter()
+        .try_fold(0u64, |sum, d| sum.checked_add(table_bytes(d.size)))
+        .ok_or_else(|| {
+            refuse(
+                "restore_config_invalid",
+                "the disks of the snapshot are too large",
+            )
+        })?;
+    let dir = std::fs::File::open(&staging.dir).map_err(|e| {
+        refuse(
+            "restore_failed",
+            &format!("cannot open {}: {e}", staging.dir.display()),
+        )
+    })?;
+    match options.space_reserve.check(&dir, need) {
+        Ok(()) => {}
+        Err(lodestore_format::Error::NoSpace { free, reserve }) => {
+            return Err(refuse(
+                "restore_no_space",
+                &format!(
+                    "not enough free space on {}: {free} bytes free, {need} bytes needed for the disk tables and {reserve} bytes must stay free",
+                    staging.dir.display()
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(refuse(
+                "restore_failed",
+                &format!("cannot measure {}: {e}", staging.dir.display()),
+            ));
+        }
+    }
+    let flag = ctx.cancel_flag();
+    let mut out = BTreeMap::new();
+    for disk in &filtered.disks {
+        let path = folder.join(format!("{}.table", disk.name));
+        fetch_table_with(
+            images,
+            &disk.name,
+            disk.size,
+            &path,
+            &flag,
+            &options.plan_pauses,
+        )
+        .await
+        .map_err(|e| table_refusal(ctx, e))?;
+        out.insert(disk.device.clone(), (path, disk.size));
+    }
+    Ok(out)
+}
+
+fn table_refusal(ctx: &JobCtx, e: TableError) -> Refused {
+    if e.code == super::image_plan::CODE_CANCELLED {
+        return Box::new(stopped(ctx, JobFinished::default()));
+    }
+    refuse(e.code, &e.message)
+}
+
+/// `qm create`, and the volumes it asks for, until it exits.
+#[allow(clippy::too_many_arguments)]
+async fn hand_over<F: PackFetcher>(
+    ctx: &JobCtx,
+    pve: &PveJobs,
+    env: &VmRestoreEnv,
+    spec: &RestoreSpec,
+    guest: &GuestTarget,
+    checked: &Checked,
+    staging: &Staging,
+    filtered: &VmFiltered,
+    tables: BTreeMap<String, (PathBuf, u64)>,
+    fetch: &F,
+) -> Result<GuestRestoreResult, Refused> {
+    let (repo_id, k_id) = repo_keys(spec).map_err(|a| refuse(a.code, &a.message))?;
+    let run_dir = RunDir::create(&env.run_root, &staging.id).map_err(|e| {
+        refuse(
+            "restore_staging_invalid",
+            &format!("cannot create a folder in {}: {e}", env.run_root.display()),
+        )
+    })?;
+    let (token, mut session) = pve.sessions.register_vm_restore(
+        &staging.id,
+        filtered.text.clone().into_bytes(),
+        tables
+            .iter()
+            .map(|(device, (_, size))| (device.clone(), *size))
+            .collect(),
+    );
+    let args = [
+        "create".to_string(),
+        guest.vmid.to_string(),
+        "--archive".to_string(),
+        format!("{STORAGE_ID}:backup/restore/{}", staging.id),
+        "--start".to_string(),
+        "0".to_string(),
+        "--onboot".to_string(),
+        "0".to_string(),
+        "--unique".to_string(),
+        "1".to_string(),
+    ];
+    let mut command = Command::new(&env.qm);
+    command
+        .args(&args)
+        .env(TOKEN_ENV, token.expose())
+        .env(SOCKET_ENV, &pve.socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|e| {
+        refuse(
+            "qm_restore_failed",
+            &format!("cannot start {}: {e}", env.qm.display()),
+        )
+    })?;
+    let pid = child
+        .id()
+        .ok_or_else(|| refuse("qm_restore_failed", "qm exited at once"))?;
+    pve.sessions.set_spawned_pid(&token, pid);
+    let mut output = Output::watch(ctx, &mut child, &token, "qm_output");
+    let mut volumes = Volumes {
+        ctx,
+        env,
+        fetch,
+        repo_id,
+        k_id,
+        dir: run_dir.path.clone(),
+        disks: tables.into_iter().collect(),
+        open: None,
+    };
+    let (status, cancelled) = drive(ctx, &mut child, pid, &mut session, &mut volumes).await;
+    while let Ok(event) = session.events.try_recv() {
+        volumes.refuse_or_ack(event);
+    }
+    volumes.close().await;
+    let tail = output.finish().await;
+    drop(session);
+    if volumes.open.is_some() {
+        // The record of the device that would not detach is what the start of the agent reads.
+        std::mem::forget(run_dir);
+    }
+    if cancelled {
+        return Err(Box::new(stopped(ctx, JobFinished::default())));
+    }
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            return Err(refuse(
+                "qm_restore_failed",
+                &format!("qm create failed ({status}): {tail}"),
+            ));
+        }
+        Err(e) => {
+            return Err(refuse("qm_restore_failed", &format!("waiting for qm: {e}")));
+        }
+    }
+    Ok(result(guest, checked, filtered))
+}
+
+fn result(guest: &GuestTarget, checked: &Checked, filtered: &VmFiltered) -> GuestRestoreResult {
+    let storages: BTreeSet<&str> = filtered.disks.iter().map(|d| d.storage.as_str()).collect();
+    GuestRestoreResult {
+        vmid: guest.vmid,
+        node: checked.node.clone(),
+        storage: storages.into_iter().collect::<Vec<_>>().join(", "),
+        replaced: false,
+        dropped: filtered
+            .dropped
+            .iter()
+            .map(|d| DroppedConfigKey {
+                key: d.key.clone(),
+                value: d.value.clone(),
+                reason: d.reason.as_str().to_string(),
+            })
+            .collect(),
+        new_mac_nets: filtered.new_mac_nets.clone(),
+        unprivileged: false,
+        root_host_uid: 0,
+        name: filtered
+            .text
+            .lines()
+            .find_map(|l| l.strip_prefix("name: "))
+            .unwrap_or_default()
+            .to_string(),
+        network: filtered
+            .network
+            .iter()
+            .map(|(key, value)| ConfigLine {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect(),
+    }
+}
+
+async fn raised(flag: &AtomicBool) {
+    while !flag.load(Ordering::Relaxed) {
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+fn signal_group(pid: u32, signal: rustix::process::Signal) {
+    if let Some(group) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(group, signal);
+    }
+}
+
+/// Serves what `qm` asks for until it exits. A cancel sends `qm` SIGTERM and
+/// keeps answering the provider, so `qm` runs its own cleanup and removes the
+/// volumes it made; only a `qm` that does not leave in time gets SIGKILL.
+async fn drive<F: PackFetcher>(
+    ctx: &JobCtx,
+    child: &mut Child,
+    pid: u32,
+    session: &mut VmRestoreSession,
+    volumes: &mut Volumes<'_, F>,
+) -> (io::Result<ExitStatus>, bool) {
+    use rustix::process::Signal;
+    let flag = ctx.cancel_flag();
+    let mut cancelled_at: Option<Instant> = None;
+    let mut killed = false;
+    let status = loop {
+        let kill_at = cancelled_at.map_or_else(Instant::now, |t| t + TERM_WAIT);
+        tokio::select! {
+            status = child.wait() => break status,
+            Some(event) = session.events.recv() => {
+                volumes.answer(event, cancelled_at.is_some()).await;
+            }
+            result = volumes.served() => volumes.ended(result),
+            () = raised(&flag), if cancelled_at.is_none() => {
+                signal_group(pid, Signal::TERM);
+                cancelled_at = Some(Instant::now());
+            }
+            () = tokio::time::sleep_until(kill_at), if cancelled_at.is_some() && !killed => {
+                signal_group(pid, Signal::KILL);
+                killed = true;
+            }
+        }
+    };
+    (status, cancelled_at.is_some())
+}
+
+/// `{run_root}/{id}`, 0700, removed when the restore ends however it ends.
+struct RunDir {
+    path: PathBuf,
+}
+
+impl RunDir {
+    fn create(root: &Path, id: &str) -> io::Result<RunDir> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)?;
+        let path = root.join(id);
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(RunDir { path })
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %self.path.display(), "cannot remove the restore run folder: {e}");
+        }
+    }
+}
+
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+
+/// The volume `qm` has open: the NBD server of its disk and the device the
+/// kernel's client got.
+struct Open<'a> {
+    device: String,
+    attached: PathBuf,
+    record: PathBuf,
+    socket: PathBuf,
+    serve: Option<Serving<'a>>,
+}
+
+struct Volumes<'a, F: PackFetcher> {
+    ctx: &'a JobCtx,
+    env: &'a VmRestoreEnv,
+    fetch: &'a F,
+    repo_id: RepoId,
+    k_id: Zeroizing<[u8; 32]>,
+    dir: PathBuf,
+    /// The table file and size of each disk by the name `qm` uses.
+    disks: HashMap<String, (PathBuf, u64)>,
+    open: Option<Open<'a>>,
+}
+
+type Refusal = (String, String);
+
+impl<'a, F: PackFetcher> Volumes<'a, F> {
+    async fn answer(&mut self, event: VmRestoreEvent, terminating: bool) {
+        match event {
+            VmRestoreEvent::VolumeInit { device, reply } => {
+                let result = if terminating {
+                    Err((
+                        "restore_failed".to_string(),
+                        format!("{device}: the restore is being cancelled"),
+                    ))
+                } else {
+                    self.init(&device).await
+                };
+                let _ = reply.send(result);
+            }
+            VmRestoreEvent::VolumeCleanup { reply, .. } | VmRestoreEvent::Cleanup { reply } => {
+                self.close().await;
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    /// What is left of an event after `qm` is gone.
+    fn refuse_or_ack(&self, event: VmRestoreEvent) {
+        match event {
+            VmRestoreEvent::VolumeInit { device, reply } => {
+                let _ = reply.send(Err((
+                    "restore_failed".to_string(),
+                    format!("{device}: qm has ended"),
+                )));
+            }
+            VmRestoreEvent::VolumeCleanup { reply, .. } | VmRestoreEvent::Cleanup { reply } => {
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    /// Resolves when the NBD connection of the open volume ends.
+    async fn served(&mut self) -> Result<(), String> {
+        match self.open.as_mut().and_then(|o| o.serve.as_mut()) {
+            Some(serve) => serve.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn ended(&mut self, result: Result<(), String>) {
+        if let Some(open) = self.open.as_mut() {
+            open.serve = None;
+            if let Err(why) = result {
+                self.ctx.event(
+                    JobEventLevel::Warning,
+                    "restore_nbd_ended",
+                    b"",
+                    "",
+                    &format!("the NBD connection of {} ended: {why}", open.device),
+                );
+            }
+        }
+    }
+
+    /// Serves `device` and attaches it, both at once: `qemu-nbd -c` returns
+    /// only after the handshake the server answers.
+    async fn init(&mut self, device: &str) -> Result<PathBuf, Refusal> {
+        let refusal = |what: String| ("restore_failed".to_string(), format!("{device}: {what}"));
+        self.close().await;
+        if self.open.is_some() {
+            return Err(refusal("the previous volume is still attached".into()));
+        }
+        let Some((table, size)) = self.disks.get(device) else {
+            return Err(refusal("it is not a disk of this restore".into()));
+        };
+        let size = *size;
+        let table = ImageTable::open(table, size).map_err(|e| refusal(e.to_string()))?;
+        let socket = self.dir.join(SOCKET_FILE);
+        let record = self.dir.join(RECORD_FILE);
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket)
+            .map_err(|e| refusal(format!("cannot listen on the NBD socket: {e}")))?;
+        let mut export =
+            ImageExport::new(table, device, self.fetch, self.repo_id, self.k_id.clone())
+                .with_read_deadline(IMAGE_READ_DEADLINE);
+        let mut serve: Option<Serving<'a>> = Some(Box::pin(async move {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .map_err(|e| format!("accept: {e}"))?;
+            serve_async(stream, &mut export, &Limits::default())
+                .await
+                .map_err(|e| e.to_string())
+        }));
+        let env = self.env;
+        let mut attach = env.nbd.attach(&socket, device, size, &record);
+        let mut served: Option<Result<(), String>> = None;
+        let attached = loop {
+            tokio::select! {
+                done = &mut attach => break done,
+                done = async { serve.as_mut().expect("guarded").await }, if serve.is_some() => {
+                    serve = None;
+                    served = Some(done);
+                }
+            }
+        };
+        drop(attach);
+        let fail = |socket: &Path, text: String| {
+            let _ = std::fs::remove_file(socket);
+            text
+        };
+        match (attached, served) {
+            (Err(e), _) => {
+                drop(serve);
+                let text = fail(&socket, format!("{device}: {e}"));
+                Err((e.code().to_string(), text))
+            }
+            (Ok(path), Some(Err(why))) => {
+                if let Err(e) = env.nbd.detach(&path, &record).await {
+                    self.ctx.event(
+                        JobEventLevel::Warning,
+                        "restore_detach_failed",
+                        b"",
+                        "",
+                        &format!("cannot detach {}: {e}", path.display()),
+                    );
+                }
+                Err(refusal(fail(
+                    &socket,
+                    format!("the NBD server failed: {why}"),
+                )))
+            }
+            (Ok(path), _) => {
+                self.open = Some(Open {
+                    device: device.to_string(),
+                    attached: path.clone(),
+                    record,
+                    socket,
+                    serve,
+                });
+                Ok(path)
+            }
+        }
+    }
+
+    /// Ends the open volume: the NBD server first, then the device. A device
+    /// that cannot be detached stays on record, to be tried again.
+    async fn close(&mut self) {
+        let Some(mut open) = self.open.take() else {
+            return;
+        };
+        open.serve = None;
+        match self.env.nbd.detach(&open.attached, &open.record).await {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&open.socket);
+            }
+            Err(e) => {
+                self.ctx.event(
+                    JobEventLevel::Warning,
+                    "restore_detach_failed",
+                    b"",
+                    "",
+                    &format!("cannot detach {}: {e}", open.attached.display()),
+                );
+                self.open = Some(open);
+            }
+        }
+    }
+}

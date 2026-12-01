@@ -55,6 +55,12 @@ fn failed(what: &str, e: impl std::fmt::Display) -> NbdError {
 }
 
 pub trait NbdAttach: Send + Sync {
+    /// Whether a device can be attached on this node at all, asked before a
+    /// restore starts anything.
+    fn check(&self) -> Result<(), NbdError> {
+        Ok(())
+    }
+
     /// Connects the export `export` of the NBD server at `socket` to a free
     /// `/dev/nbdN` and returns it. `size` is the disk's size in bytes and must
     /// be the size of the device. The device is written to `record`.
@@ -103,6 +109,21 @@ impl Default for QemuNbd {
 }
 
 impl NbdAttach for QemuNbd {
+    fn check(&self) -> Result<(), NbdError> {
+        if !self.qemu_nbd.is_file() {
+            return Err(NbdError::Unavailable(format!(
+                "{} is not installed; install qemu-utils",
+                self.qemu_nbd.display()
+            )));
+        }
+        if !self.sys_root.join("block/nbd0").exists() && !self.modprobe.is_file() {
+            return Err(NbdError::Unavailable(
+                "the nbd kernel module is not loaded and modprobe is not available".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn attach<'a>(
         &'a self,
         socket: &'a Path,
@@ -855,6 +876,19 @@ esac"#
         assert!(lab.nbd.sys_root.join("block/nbd1/pid").exists());
         assert!(lab.nbd.sys_root.join("block/nbd3/pid").exists());
         assert!(!lab.rule().exists(), "no record is left, so the rule goes");
+    }
+
+    #[test]
+    fn check_needs_qemu_nbd_and_a_module() {
+        let lab = lab();
+        assert_eq!(lab.nbd.check(), Ok(()));
+        lab.device("nbd0", None);
+        fs::remove_file(&lab.nbd.modprobe).unwrap();
+        assert_eq!(lab.nbd.check(), Ok(()), "a loaded module needs no modprobe");
+        fs::remove_dir_all(lab.nbd.sys_root.join("block/nbd0")).unwrap();
+        assert!(matches!(lab.nbd.check(), Err(NbdError::Unavailable(_))));
+        fs::remove_file(&lab.nbd.qemu_nbd).unwrap();
+        assert!(matches!(lab.nbd.check(), Err(NbdError::Unavailable(_))));
     }
 
     #[test]

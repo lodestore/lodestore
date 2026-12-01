@@ -1,0 +1,726 @@
+#![cfg(target_os = "linux")]
+
+use crate::ct_restore::{Lab, MemPlan, NODE, finished, proxmox_dir, write};
+use crate::vm_restore_image::{C, MIB, Mem, batches_of, noise};
+
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lodestore_agent::jobs::fetch::{FetchError, PackAccess, PackFetcher};
+use lodestore_agent::jobs::image_plan::ImagePlanSource;
+use lodestore_agent::jobs::parent_table::BoxFuture;
+use lodestore_agent::jobs::restore::{PlanError, RestoreOptions};
+use lodestore_agent::jobs::vm_restore::{self, VmRestoreEnv};
+use lodestore_agent::pve::nbd::{NbdAttach, NbdError};
+use lodestore_format::crypto::BlobId;
+use lodestore_format::fs::restore::SpaceReserve;
+use lodestore_format::image::{ChunkRef, FullReason};
+use lodestore_format::pack::pack_object_key;
+use lodestore_format::pb::{Node, NodeType};
+use lodestore_format::reader::Reader;
+use lodestore_format::repo::Repository;
+use lodestore_format::selection::Selection;
+use lodestore_format::source::{Meta, SourceKey};
+use lodestore_format::store::{BlobStore, LocalFsStore};
+use lodestore_format::tree::{PlanStep, SelectionWalk};
+use lodestore_format::vm::{FsFreeze, VmMeta, VmMode, load_vm_disk};
+use lodestore_format::writer::{BackupOptions, VmBackup, Writer};
+use lodestore_nbd::{Client, Limits};
+use lodestore_proto::agent::v1 as pb;
+use lodestore_proto::agent::v1::plan_item::Kind;
+use lodestore_proto::agent::v1::restore_spec::Target;
+use lodestore_proto::agent::v1::server_message::Body as ServerBody;
+use lodestore_proto::agent::v1::{
+    AgentMessage, ChunkLoc, GuestKind, GuestTarget, JobCancel, JobFinished, JobOutcome, PlanEnter,
+    PlanEntry, PlanItem, PlanLeave, RestorePlanBatch, RestoreSpec, RestoreTotals,
+};
+use prost::Message;
+use serde_json::json;
+use zeroize::Zeroizing;
+
+const VMID: u32 = 112;
+const GUEST: &str = "0b0e6b8e-6d4f-4c1a-9a43-3f6c4b8e2a11";
+const PAUSE: Duration = Duration::from_millis(10);
+const WAIT: Duration = Duration::from_secs(120);
+const CONFIG: &str = "boot: order=scsi0\nmemory: 2048\nname: web\nonboot: 1\nargs: -smbios type=1,serial=x\nnet0: virtio=AA:BB:CC:00:00:01,bridge=vmbr0\nscsi0: local-lvm:vm-100-disk-0,size=9M\n";
+const STORAGES: &str = "dir: local\n\tpath /var/lib/vz\n\tcontent iso,vztmpl,backup\n\n\
+    lvmthin: local-lvm\n\tthinpool data\n\tvgname pve\n\tcontent rootdir,images\n\n\
+    zfspool: local-zfs\n\tpool rpool/data\n\tcontent rootdir,images\n";
+
+/// A disk of 9 MiB: data, a hole of one chunk, data.
+fn disk_data() -> Vec<u8> {
+    let mut data = noise(C, 1);
+    data.extend(vec![0u8; C as usize]);
+    data.extend(noise(MIB, 2));
+    data
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NbdMode {
+    /// `attach` reads the whole export into `{dir}/{export}.img`.
+    Read,
+    Fail,
+    Unavailable,
+}
+
+/// An `NbdAttach` that is the kernel's client for the test: it reads the
+/// export the job serves.
+struct TestNbd {
+    dir: PathBuf,
+    mode: Mutex<NbdMode>,
+    calls: Mutex<Vec<String>>,
+    next: AtomicU32,
+}
+
+impl TestNbd {
+    fn mode(&self) -> NbdMode {
+        *self.mode.lock().unwrap()
+    }
+
+    fn set_mode(&self, mode: NbdMode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn image(&self, device: &str) -> Vec<u8> {
+        fs::read(self.dir.join(format!("{device}.img"))).unwrap()
+    }
+}
+
+impl NbdAttach for TestNbd {
+    fn check(&self) -> Result<(), NbdError> {
+        match self.mode() {
+            NbdMode::Unavailable => Err(NbdError::Unavailable("the test has no nbd".into())),
+            _ => Ok(()),
+        }
+    }
+
+    fn attach<'a>(
+        &'a self,
+        socket: &'a Path,
+        export: &'a str,
+        size: u64,
+        _record: &'a Path,
+    ) -> BoxFuture<'a, Result<PathBuf, NbdError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(format!("attach {export}"));
+            let failed = |e: String| NbdError::Failed(e);
+            if self.mode() != NbdMode::Read {
+                return Err(failed("the test device does not attach".into()));
+            }
+            let stream = tokio::net::UnixStream::connect(socket)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            let mut client = Client::handshake(stream, export, &[], Limits::default())
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            assert_eq!(client.size(), size);
+            let mut got = Vec::new();
+            while (got.len() as u64) < size {
+                let len = (size - got.len() as u64).min(MIB) as u32;
+                let piece = client
+                    .read(got.len() as u64, len)
+                    .await
+                    .map_err(|e| failed(e.to_string()))?;
+                got.extend(piece);
+            }
+            client
+                .disconnect()
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            fs::create_dir_all(&self.dir).unwrap();
+            fs::write(self.dir.join(format!("{export}.img")), got).unwrap();
+            let n = self.next.fetch_add(1, Ordering::Relaxed);
+            Ok(PathBuf::from(format!("/dev/nbd{n}")))
+        })
+    }
+
+    fn detach<'a>(
+        &'a self,
+        device: &'a Path,
+        _record: &'a Path,
+    ) -> BoxFuture<'a, Result<(), NbdError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("detach {}", device.display()));
+            Ok(())
+        })
+    }
+}
+
+/// The packs of the repository, as the server's links would give them.
+struct RepoFetch {
+    store: LocalFsStore,
+    packs: Arc<HashMap<u32, (BlobId, [u8; 32])>>,
+}
+
+impl PackFetcher for RepoFetch {
+    async fn fetch(
+        &self,
+        access: &PackAccess,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, FetchError> {
+        let id = BlobId::try_from(access.pack_id.as_slice()).unwrap();
+        self.store
+            .get_range(&pack_object_key(&id), offset..offset + len)
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| FetchError::Failed(e.to_string()))
+    }
+
+    async fn refresh(&self, packs: &[u32]) -> Result<Vec<PackAccess>, FetchError> {
+        Ok(packs
+            .iter()
+            .filter_map(|n| {
+                let (id, key) = self.packs.get(n)?;
+                Some(PackAccess {
+                    pack: *n,
+                    pack_id: id.to_vec(),
+                    key: Zeroizing::new(*key),
+                    url: None,
+                    expires_at_ms: 0,
+                })
+            })
+            .collect())
+    }
+}
+
+/// The plans of the disks of a snapshot, as the server streams them.
+struct VmImages {
+    disks: HashMap<String, (u64, Vec<ChunkLoc>)>,
+    asked: Arc<Mutex<Vec<String>>>,
+    /// The disk whose plan lies about its size.
+    hostile: Option<String>,
+    batches: Vec<pb::RestoreImagePlanBatch>,
+    pos: usize,
+}
+
+impl ImagePlanSource for VmImages {
+    async fn open(&mut self, disk: &str, first_chunk: u64) -> Result<(), PlanError> {
+        self.asked.lock().unwrap().push(disk.to_string());
+        let (size, locs) = self
+            .disks
+            .get(disk)
+            .ok_or_else(|| PlanError::Fatal(format!("no disk {disk}")))?;
+        self.batches = batches_of(disk, *size, locs, first_chunk, 4096);
+        if self.hostile.as_deref() == Some(disk)
+            && let Some(pb::restore_image_plan_batch::Body::Head(head)) =
+                self.batches.first_mut().and_then(|b| b.body.as_mut())
+        {
+            head.size += 512;
+        }
+        self.pos = 0;
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<Option<pb::RestoreImagePlanBatch>, PlanError> {
+        self.pos += 1;
+        Ok(self.batches.get(self.pos - 1).cloned())
+    }
+}
+
+/// A VM snapshot in the agent's repository with what the server needs to
+/// serve its restore.
+struct VmSnap {
+    repo_id: [u8; 16],
+    k_id: [u8; 32],
+    config_plan: Vec<RestorePlanBatch>,
+    disks: HashMap<String, (u64, Vec<ChunkLoc>)>,
+    packs: Arc<HashMap<u32, (BlobId, [u8; 32])>>,
+    data: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Knobs {
+    fail_after_volume: Option<&'static str>,
+    pause_in_volume: Option<u64>,
+    hostile: Option<&'static str>,
+    reserve: Option<SpaceReserve>,
+}
+
+/// What one restore left behind.
+struct Ran {
+    done: JobFinished,
+    msgs: Vec<AgentMessage>,
+    argv: Option<Vec<String>>,
+    calls: Vec<String>,
+    config: Option<String>,
+    asked: Vec<String>,
+}
+
+struct VmLab {
+    lab: Lab,
+    nbd: Arc<TestNbd>,
+    run_root: PathBuf,
+    next: AtomicUsize,
+}
+
+impl VmLab {
+    async fn new() -> VmLab {
+        VmLab::build(true).await
+    }
+
+    async fn build(env: bool) -> VmLab {
+        let lab = Lab::new().await;
+        write(&lab.pve.join("storage.cfg"), STORAGES);
+        fs::create_dir_all(lab.pve.join(format!("nodes/{NODE}/qemu-server"))).unwrap();
+        let nbd = Arc::new(TestNbd {
+            dir: lab.path("images"),
+            mode: Mutex::new(NbdMode::Read),
+            calls: Mutex::new(Vec::new()),
+            next: AtomicU32::new(0),
+        });
+        let run_root = lab.path("run-restore");
+        if env {
+            lab.hub.set_vm_restore(VmRestoreEnv {
+                qm: lab.path("bin/qm"),
+                nbd: nbd.clone(),
+                run_root: run_root.clone(),
+            });
+        }
+        let vm = VmLab {
+            lab,
+            nbd,
+            run_root,
+            next: AtomicUsize::new(0),
+        };
+        vm.qm_script();
+        vm
+    }
+
+    fn qm_script(&self) {
+        let proxmox = proxmox_dir();
+        let body = format!(
+            "LODESTORE_FAKE_QM='{scenario}' exec perl -t -I '{stubs}' -I '{lib}' '{fake}' \"$@\"\n",
+            scenario = self.lab.path("qm.json").display(),
+            stubs = proxmox.join("t/stubs").display(),
+            lib = proxmox.display(),
+            fake = proxmox.join("t/fake-qm.pl").display(),
+        );
+        let qm = self.lab.path("bin/qm");
+        write(&qm, &format!("#!/bin/sh\n{body}"));
+        fs::set_permissions(&qm, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A VM snapshot of `config` with `disks`, each written by the format.
+    async fn snapshot(&self, config: &str, disks: &[(&str, Vec<u8>)]) -> VmSnap {
+        let agent = &self.lab.agent;
+        let store = LocalFsStore::new(agent.repo_root.clone());
+        let repo = Repository::open(&store, agent.password.as_bytes())
+            .await
+            .unwrap();
+        let keys = repo.read_keys().write_keys(repo.config_hash());
+        let mut writer = Writer::new(&store, keys, repo.config()).await.unwrap();
+        let mut outcomes = Vec::new();
+        for (name, data) in disks {
+            outcomes.push(
+                writer
+                    .vm_disk(
+                        name,
+                        &mut Mem(data.clone()),
+                        None,
+                        Some(FullReason::NoParent),
+                        BackupOptions::default(),
+                        &|_| {},
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let backup = VmBackup {
+            key: SourceKey::proxmox_vm("lab", GUEST).unwrap(),
+            meta: VmMeta {
+                mode: VmMode::Snapshot,
+                fs_freeze: FsFreeze::Frozen,
+                vm_uuid: Some(GUEST.to_owned()),
+                vmgenid: None,
+            },
+            source_meta: Meta::from([
+                ("name".to_owned(), "web".to_owned()),
+                ("vmid".to_owned(), "100".to_owned()),
+            ]),
+            config: config.to_owned(),
+            firewall: None,
+        };
+        let pending = writer
+            .backup_vm(backup, outcomes, BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        let id = pending.commit(&mut writer).await.unwrap().snapshot_id;
+        drop(writer);
+
+        let mut reader = Reader::open(&store, repo.read_keys().duplicate(), repo.config()).unwrap();
+        let ids = (*reader.keys().repo_id(), *reader.keys().k_id());
+        let config_plan = config_plan(&mut reader, &id).await;
+
+        let mut numbers: HashMap<BlobId, u32> = HashMap::new();
+        let mut packs: HashMap<u32, (BlobId, [u8; 32])> = HashMap::new();
+        let mut plans = HashMap::new();
+        for (name, _) in disks {
+            let layout = load_vm_disk(&mut reader, &id, name).await.unwrap().layout;
+            let mut table = Vec::new();
+            for segment in 0..layout.segments.len() {
+                table.extend(layout.segment_chunks(segment).unwrap());
+            }
+            let probe = Node {
+                content: table
+                    .iter()
+                    .filter_map(|c| match c {
+                        ChunkRef::Data(id) => Some(id.to_vec()),
+                        ChunkRef::Zero => None,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let found = reader.chunk_locations(&probe).await.unwrap();
+            let mut found = found.iter();
+            let mut locs = Vec::new();
+            for (index, chunk) in table.iter().enumerate() {
+                let ChunkRef::Data(cid) = chunk else {
+                    let len = (layout.size - index as u64 * C).min(C);
+                    locs.push(ChunkLoc {
+                        ulen: len as u32,
+                        ..Default::default()
+                    });
+                    continue;
+                };
+                let at = found.next().unwrap();
+                let next = numbers.len() as u32;
+                let pack = *numbers.entry(at.pack_id).or_insert(next);
+                if pack == next {
+                    let key = reader.pack_key(&at.pack_id).await.unwrap();
+                    packs.insert(pack, (at.pack_id, *key));
+                }
+                locs.push(ChunkLoc {
+                    pack,
+                    offset: at.offset,
+                    enc_len: at.enc_len,
+                    ulen: at.ulen,
+                    id: cid.to_vec(),
+                });
+            }
+            plans.insert((*name).to_string(), (layout.size, locs));
+        }
+        VmSnap {
+            repo_id: ids.0,
+            k_id: ids.1,
+            config_plan,
+            disks: plans,
+            packs: Arc::new(packs),
+            data: disks
+                .iter()
+                .map(|(n, d)| (format!("drive-{n}"), d.clone()))
+                .collect(),
+        }
+    }
+
+    async fn run(&self, snap: &VmSnap, guest: GuestTarget, knobs: Knobs) -> Ran {
+        self.start(snap, guest, knobs).wait(self).await
+    }
+
+    fn start(&self, snap: &VmSnap, guest: GuestTarget, knobs: Knobs) -> Started {
+        let lab = &self.lab;
+        for f in ["argv", "calls", "volumes", "config.out"] {
+            let _ = fs::remove_file(lab.path(f));
+        }
+        let _ = fs::remove_dir_all(lab.path("images"));
+        write(
+            &lab.path("qm.json"),
+            &json!({
+                "out_config": lab.path("config.out"),
+                "out_argv": lab.path("argv"),
+                "out_calls": lab.path("calls"),
+                "out_volumes": lab.path("volumes"),
+                "fail_after_volume": knobs.fail_after_volume,
+                "pause_in_volume": knobs.pause_in_volume,
+            })
+            .to_string(),
+        );
+        self.nbd.calls.lock().unwrap().clear();
+        let id = format!("vm-restore-{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let spec = RestoreSpec {
+            snapshot_id: "vm-snapshot".into(),
+            source_repo_id: snap.repo_id.to_vec(),
+            k_id: snap.k_id.to_vec(),
+            target: Some(Target::Guest(guest)),
+            ..Default::default()
+        };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut plan = MemPlan(snap.config_plan.clone(), 0);
+        let mut images = VmImages {
+            disks: snap.disks.clone(),
+            asked: Arc::clone(&asked),
+            hostile: knobs.hostile.map(str::to_string),
+            batches: Vec::new(),
+            pos: 0,
+        };
+        let fetch = RepoFetch {
+            store: LocalFsStore::new(lab.agent.repo_root.clone()),
+            packs: Arc::clone(&snap.packs),
+        };
+        let options = RestoreOptions {
+            plan_pauses: vec![PAUSE; 3],
+            space_reserve: knobs.reserve.unwrap_or(SpaceReserve {
+                min_bytes: 0,
+                percent: 0,
+            }),
+            ..Default::default()
+        };
+        lab.hub
+            .start_restore_with(id.clone(), spec, move |ctx, spec| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let Some(Target::Guest(guest)) = &spec.target else {
+                    unreachable!("the test sends a guest target");
+                };
+                let done = rt.block_on(vm_restore::run(
+                    &ctx,
+                    &spec,
+                    guest,
+                    &mut plan,
+                    &mut images,
+                    &fetch,
+                    &options,
+                ));
+                ctx.finish(done);
+            });
+        Started { id, asked }
+    }
+
+    async fn wait_for_job(&self, id: &str) -> Vec<AgentMessage> {
+        let mut all = Vec::new();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            all.extend(self.lab.hub.outbound());
+            if finished(&all).is_some_and(|f| f.job_id == id) {
+                return all;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{id} did not finish"
+            );
+            tokio::select! {
+                () = self.lab.hub.changed() => {}
+                () = tokio::time::sleep(PAUSE) => {}
+            }
+        }
+    }
+
+    fn calls_file(&self) -> Vec<String> {
+        fs::read(self.lab.path("calls"))
+            .ok()
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap_or_default()
+    }
+
+    /// Nothing of the restore is left on the node: no staging folder, no run
+    /// folder, no `qm`.
+    fn clean(&self) -> bool {
+        self.lab.staging_clean(&self.lab.staging_default())
+            && fs::read_dir(&self.run_root).map_or(true, |mut d| d.next().is_none())
+            && !qm_running(&self.lab.path("qm.json"))
+    }
+}
+
+struct Started {
+    id: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Started {
+    async fn wait(self, lab: &VmLab) -> Ran {
+        let msgs = lab.wait_for_job(&self.id).await;
+        let done = finished(&msgs).unwrap().clone();
+        let argv = fs::read(lab.lab.path("argv"))
+            .ok()
+            .map(|b| serde_json::from_slice(&b).unwrap());
+        Ran {
+            done,
+            msgs,
+            argv,
+            calls: lab.calls_file(),
+            config: fs::read_to_string(lab.lab.path("config.out")).ok(),
+            asked: self.asked.lock().unwrap().clone(),
+        }
+    }
+}
+
+/// Whether a process of the fake `qm` with this scenario is alive.
+fn qm_running(scenario: &Path) -> bool {
+    let scenario = scenario.display().to_string();
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let Ok(env) = fs::read(e.path().join("environ")) else {
+                return false;
+            };
+            String::from_utf8_lossy(&env).contains(&scenario)
+        })
+}
+
+/// The plan of `/config` of the snapshot, as the server sends it.
+async fn config_plan<S: BlobStore>(reader: &mut Reader<S>, id: &BlobId) -> Vec<RestorePlanBatch> {
+    let selection = Selection::from_paths([b"/config".to_vec()]).unwrap();
+    let mut walk = SelectionWalk::start(reader, id, &selection).await.unwrap();
+    let mut packs = Vec::new();
+    let mut index: HashMap<BlobId, u32> = HashMap::new();
+    let mut items = Vec::new();
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let entry = |node: &Node, chunks: Vec<ChunkLoc>| PlanItem {
+        kind: Some(Kind::Entry(PlanEntry {
+            node: node.encode_to_vec(),
+            chunks,
+            more: false,
+        })),
+    };
+    while let Some(step) = walk.next(reader).await.unwrap() {
+        match step {
+            PlanStep::Enter { mut node, ancestor } => {
+                node.subtrees.clear();
+                items.push(PlanItem {
+                    kind: Some(Kind::Enter(PlanEnter {
+                        node: node.encode_to_vec(),
+                        ancestor,
+                    })),
+                });
+            }
+            PlanStep::Leave => items.push(PlanItem {
+                kind: Some(Kind::Leave(PlanLeave {})),
+            }),
+            PlanStep::Entry(mut node) => {
+                let mut locs = Vec::new();
+                if node.r#type == NodeType::File as i32 {
+                    files += 1;
+                    bytes += node.size;
+                    let found = reader.chunk_locations(&node).await.unwrap();
+                    for (cid, loc) in node.content.iter().zip(&found) {
+                        let pack = match index.get(&loc.pack_id) {
+                            Some(p) => *p,
+                            None => {
+                                let pack = packs.len() as u32;
+                                let key = reader.pack_key(&loc.pack_id).await.unwrap();
+                                packs.push(pb::PackAccess {
+                                    pack,
+                                    pack_id: loc.pack_id.to_vec(),
+                                    key: key.to_vec(),
+                                    ..Default::default()
+                                });
+                                index.insert(loc.pack_id, pack);
+                                pack
+                            }
+                        };
+                        locs.push(ChunkLoc {
+                            pack,
+                            offset: loc.offset,
+                            enc_len: loc.enc_len,
+                            ulen: loc.ulen,
+                            id: cid.clone(),
+                        });
+                    }
+                }
+                node.content.clear();
+                node.subtrees.clear();
+                items.push(entry(&node, locs));
+            }
+        }
+    }
+    vec![RestorePlanBatch {
+        items,
+        packs,
+        totals: Some(RestoreTotals { files, bytes }),
+        last: true,
+    }]
+}
+
+fn new_vm() -> GuestTarget {
+    GuestTarget {
+        node: NODE.into(),
+        vmid: VMID,
+        kind: GuestKind::Vm as i32,
+        ..Default::default()
+    }
+}
+
+fn failed_with(ran: &Ran, code: &str) {
+    assert_eq!(
+        ran.done.outcome,
+        JobOutcome::Failed as i32,
+        "{:?}",
+        ran.done
+    );
+    assert_eq!(ran.done.error_code, code, "{:?}", ran.done);
+}
+
+fn argv_shape(ran: &Ran) -> Vec<String> {
+    let mut argv = ran.argv.clone().expect("qm ran");
+    let volid = argv[3].clone();
+    let id = volid
+        .strip_prefix("lodestore:backup/restore/")
+        .unwrap_or_else(|| panic!("{volid}"));
+    assert!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{id}"
+    );
+    argv[3] = String::new();
+    argv
+}
+
+fn qm_argv(vmid: u32) -> Vec<String> {
+    [
+        "create",
+        &vmid.to_string(),
+        "--archive",
+        "",
+        "--start",
+        "0",
+        "--onboot",
+        "0",
+        "--unique",
+        "1",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_new_vm_to_qm() {
+    let lab = VmLab::new().await;
+    lab.nbd.set_mode(NbdMode::Fail);
+    let snap = lab.snapshot(CONFIG, &[("scsi0", disk_data())]).await;
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+
+    failed_with(&ran, "qm_restore_failed");
+    assert!(
+        ran.done.error_message.contains("drive-scsi0"),
+        "{}",
+        ran.done.error_message
+    );
+    let argv = argv_shape(&ran);
+    assert_eq!(argv, qm_argv(VMID));
+    for flag in ["--storage", "--force", "--ha-managed"] {
+        assert!(!argv.iter().any(|a| a == flag), "{flag}");
+    }
+    assert_eq!(ran.asked, ["scsi0"]);
+    assert_eq!(
+        &ran.calls[..4],
+        ["mechanism", "vm_init drive-scsi0", "config", "config"]
+    );
+    assert_eq!(ran.calls.last().unwrap(), "vm_cleanup");
+    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0"]);
+    assert!(lab.clean(), "something of the restore is left");
+}

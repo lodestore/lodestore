@@ -601,15 +601,15 @@ async fn pct_restore(
 /// from an agent that died keeps its folder; the folder is removed when the
 /// restore ends, however it ends. The snapshot goes into `data` beside the
 /// lock, so nothing in it can replace the lock.
-struct Staging {
-    id: String,
-    dir: PathBuf,
-    data: PathBuf,
+pub(super) struct Staging {
+    pub(super) id: String,
+    pub(super) dir: PathBuf,
+    pub(super) data: PathBuf,
     _lock: OwnedFd,
 }
 
 impl Staging {
-    fn create(base: &Path) -> io::Result<Staging> {
+    pub(super) fn create(base: &Path) -> io::Result<Staging> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
