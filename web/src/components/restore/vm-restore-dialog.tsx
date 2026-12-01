@@ -200,7 +200,7 @@ function DisksSection({
 						<span className="font-mono wrap-anywhere">{row.label}</span>
 						<span className="flex flex-col items-end text-right">
 							<span>{row.dest}</span>
-							{row.moved && (
+							{row.moved && row.dest && (
 								<span className="text-muted-foreground">
 									{text.notOnNode(nodeName)}
 								</span>
@@ -538,22 +538,19 @@ function Form({
 								<AlertTitle>
 									{text.replaceWarningTitle(target.vmid, target.name)}
 								</AlertTitle>
-								<AlertDescription className="flex flex-col gap-2">
+								<AlertDescription className="flex flex-col gap-1 [&_p:not(:last-child)]:mb-0">
 									<p>{text.replaceWarningBody(target.vmid)}</p>
-									{kept.length > 0 && (
-										<ul className="flex flex-col gap-1 font-mono text-sm">
-											{kept.map((volume) => (
-												<li key={volume.key}>
-													{text.unusedKept(
-														volume.key,
-														volume.size_bytes == null
-															? undefined
-															: formatBytes(volume.size_bytes),
-													)}
-												</li>
-											))}
-										</ul>
-									)}
+									{kept.map((volume) => (
+										<p key={volume.key}>
+											<span className="font-mono">{volume.key}</span>
+											{text.unusedKept(
+												"",
+												volume.size_bytes == null
+													? undefined
+													: formatBytes(volume.size_bytes),
+											)}
+										</p>
+									))}
 									<p>{text.replaceFailureRisk}</p>
 								</AlertDescription>
 							</Alert>
