@@ -4,11 +4,13 @@ use std::io::Write;
 
 use lodestore_format::ct::{self, CtMeta, CtMode, CtSnapshot};
 use lodestore_format::guest_config::{
-    DropReason, Dropped, FilterInput, Filtered, GuestIdentity, KEEP_KEYS, MountKind, Volume,
-    classify_mountpoint, filter_ct, guest_identity, needs_identity_mismatch_flag, parse_property,
-    same_guest,
+    DropReason, Dropped, FilterInput, FilterVmInput, Filtered, GuestIdentity, KEEP_KEYS, MountKind,
+    NodeStorage, VM_KEEP_KEYS, VmFiltered, VmRestoreDisk, VmStorage, Volume, classify_mountpoint,
+    filter_ct, filter_vm, guest_identity, needs_identity_mismatch_flag, parse_property, same_guest,
 };
+use lodestore_format::image::ReadMode;
 use lodestore_format::source::Meta;
+use lodestore_format::vm::VmDiskInfo;
 use lodestore_format::writer::{BackupOptions, CtBackup};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -808,4 +810,111 @@ fn guest_config_corpus_dump() {
         writeln!(file, "{line}").unwrap();
     }
     file.flush().unwrap();
+}
+
+const GIB: u64 = 1 << 30;
+
+fn vdisk(name: &str, size: u64) -> VmDiskInfo {
+    VmDiskInfo {
+        name: name.to_owned(),
+        size,
+        read_mode: ReadMode::Full,
+        full_reason: None,
+        bytes_read: 0,
+        bytes_new: 0,
+        verification: None,
+    }
+}
+
+fn node(id: &str, images: bool, iso: bool) -> NodeStorage<'_> {
+    NodeStorage { id, images, iso }
+}
+
+/// One call of `filter_vm` with the VMID 112.
+fn vm_run(
+    config: &str,
+    disks: &[VmDiskInfo],
+    storage: VmStorage,
+    storages: Option<&[NodeStorage]>,
+    target: Option<&str>,
+) -> VmFiltered {
+    let set = bridges();
+    filter_vm(&FilterVmInput {
+        config: config.as_bytes(),
+        disks,
+        vmid: 112,
+        target: target.map(str::as_bytes),
+        bridges: Some(&set),
+        storages,
+        storage,
+    })
+    .unwrap()
+}
+
+fn vm_reasons(f: &VmFiltered, key: &str) -> Vec<DropReason> {
+    f.dropped
+        .iter()
+        .filter(|d| d.key == key)
+        .map(|d| d.reason)
+        .collect()
+}
+
+fn vm_lines<'a>(f: &'a VmFiltered, prefix: &str) -> Vec<&'a str> {
+    f.text.lines().filter(|l| l.starts_with(prefix)).collect()
+}
+
+const ORIGINAL: VmStorage = VmStorage::Original { fallback: None };
+
+#[test]
+fn vm_filter_one_disk_one_net() {
+    let config = "\
+boot: order=scsi0
+cores: 2
+memory: 2048
+name: web
+net0: virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1
+onboot: 1
+scsi0: local-lvm:vm-104-disk-0,iothread=1,size=32G
+scsihw: virtio-scsi-single
+smbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001
+args: -no-reboot
+";
+    let storages = [node("local-lvm", true, false)];
+    let f = vm_run(
+        config,
+        &[vdisk("scsi0", 32 * GIB)],
+        ORIGINAL,
+        Some(&storages),
+        None,
+    );
+    assert_eq!(
+        f.text,
+        "boot: order=scsi0\ncores: 2\nmemory: 2048\nname: web\n\
+         net0: virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1\n\
+         scsi0: local-lvm:lodestore-unmapped-0,iothread=1,size=32G\n\
+         scsihw: virtio-scsi-single\nsmbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001\n\
+         onboot: 0\n#qmdump#map:scsi0:drive-scsi0:local-lvm:raw:\n"
+    );
+    assert_eq!(vm_reasons(&f, "args"), [DropReason::Args]);
+    assert_eq!(f.dropped.len(), 1, "{:?}", f.dropped);
+    assert_eq!(
+        f.disks,
+        [VmRestoreDisk {
+            name: "scsi0".into(),
+            device: "drive-scsi0".into(),
+            size: 32 * GIB,
+            storage: "local-lvm".into(),
+            moved: false,
+            format: "raw",
+        }]
+    );
+    assert!(f.unplaced.is_empty());
+    assert_eq!(f.new_mac_nets, ["net0"]);
+    assert_eq!(
+        f.network,
+        [(
+            "net0".to_owned(),
+            "virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1".to_owned()
+        )]
+    );
 }
