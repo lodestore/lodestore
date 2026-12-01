@@ -579,6 +579,26 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
         }
         out.push(("guest_config", seed));
     }
+    let planted_vm: &[u8] = b"# web\nboot: order=scsi0;ide2\ncores: 2\nmemory: 2048\nname: web\n\
+        args: -no-reboot\nhookscript: local:snippets/x.pl\ncicustom: user=local:snippets/u.yaml\n\
+        hostpci0: 01:00.0\nusb0: host=1-1\nserial0: /dev/ttyS0\nrng0: source=/dev/sda\n\
+        net0: virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1\n\
+        smbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001\nonboot: 1\n\
+        scsi0: local-lvm:vm-104-disk-0,backup=0,vendor=A B,iothread=1,size=32G\n\
+        efidisk0: /dev/sdb,efitype=4m,size=4M\nide0: local-lvm:vm-104-cloudinit,media=cdrom\n\
+        ide2: local:iso/debian.iso,media=cdrom\nide3: /dev/sr0,media=cdrom\n\
+        #qmdump#map:scsi0:drive-scsi0:evil:raw:\n[snap]\nargs: -x\n";
+    for mode in [0u8, 1, 2, 4, 6, 7, 8, 12, 16, 20, 23, 31] {
+        let mut seed = vec![mode];
+        seed.extend_from_slice(planted_vm);
+        if mode & 1 == 1 {
+            seed.extend_from_slice(
+                b"\0net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\n\
+                smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000aa\n",
+            );
+        }
+        out.push(("guest_config_vm", seed));
+    }
 
     let vm = vectors(fixtures, "vm-vectors.json")?;
     for field in ["claimed", "encoded"] {

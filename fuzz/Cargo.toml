@@ -145,6 +145,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "guest_config_vm"
+path = "fuzz_targets/guest_config_vm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "image_state"
 path = "fuzz_targets/image_state.rs"
 test = false

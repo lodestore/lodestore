@@ -4,11 +4,13 @@ use std::io::Write;
 
 use lodestore_format::ct::{self, CtMeta, CtMode, CtSnapshot};
 use lodestore_format::guest_config::{
-    DropReason, Dropped, FilterInput, Filtered, GuestIdentity, KEEP_KEYS, MountKind, Volume,
-    classify_mountpoint, filter_ct, guest_identity, needs_identity_mismatch_flag, parse_property,
-    same_guest,
+    DropReason, Dropped, FilterInput, FilterVmInput, Filtered, GuestIdentity, KEEP_KEYS, MountKind,
+    NodeStorage, VM_KEEP_KEYS, VmFiltered, VmRestoreDisk, VmStorage, Volume, classify_mountpoint,
+    filter_ct, filter_vm, guest_identity, needs_identity_mismatch_flag, parse_property, same_guest,
 };
+use lodestore_format::image::ReadMode;
 use lodestore_format::source::Meta;
+use lodestore_format::vm::VmDiskInfo;
 use lodestore_format::writer::{BackupOptions, CtBackup};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -805,6 +807,1002 @@ fn guest_config_corpus_dump() {
     for input in inputs {
         let output = filter_with_bridges(&input, &set).text;
         let line = serde_json::json!({"input": input, "output": output, "bridges": ["vmbr0"]});
+        writeln!(file, "{line}").unwrap();
+    }
+    file.flush().unwrap();
+}
+
+const GIB: u64 = 1 << 30;
+
+fn vdisk(name: &str, size: u64) -> VmDiskInfo {
+    VmDiskInfo {
+        name: name.to_owned(),
+        size,
+        read_mode: ReadMode::Full,
+        full_reason: None,
+        bytes_read: 0,
+        bytes_new: 0,
+        verification: None,
+    }
+}
+
+fn node(id: &str, images: bool, iso: bool) -> NodeStorage<'_> {
+    NodeStorage { id, images, iso }
+}
+
+/// One call of `filter_vm` with the VMID 112.
+fn vm_run(
+    config: &str,
+    disks: &[VmDiskInfo],
+    storage: VmStorage,
+    storages: Option<&[NodeStorage]>,
+    target: Option<&str>,
+) -> VmFiltered {
+    let set = bridges();
+    filter_vm(&FilterVmInput {
+        config: config.as_bytes(),
+        disks,
+        vmid: 112,
+        target: target.map(str::as_bytes),
+        bridges: Some(&set),
+        storages,
+        storage,
+    })
+    .unwrap()
+}
+
+fn vm_reasons(f: &VmFiltered, key: &str) -> Vec<DropReason> {
+    f.dropped
+        .iter()
+        .filter(|d| d.key == key)
+        .map(|d| d.reason)
+        .collect()
+}
+
+fn vm_lines<'a>(f: &'a VmFiltered, prefix: &str) -> Vec<&'a str> {
+    f.text.lines().filter(|l| l.starts_with(prefix)).collect()
+}
+
+const ORIGINAL: VmStorage = VmStorage::Original { fallback: None };
+
+#[test]
+fn vm_filter_one_disk_one_net() {
+    let config = "\
+boot: order=scsi0
+cores: 2
+memory: 2048
+name: web
+net0: virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1
+onboot: 1
+scsi0: local-lvm:vm-104-disk-0,iothread=1,size=32G
+scsihw: virtio-scsi-single
+smbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001
+args: -no-reboot
+";
+    let storages = [node("local-lvm", true, false)];
+    let f = vm_run(
+        config,
+        &[vdisk("scsi0", 32 * GIB)],
+        ORIGINAL,
+        Some(&storages),
+        None,
+    );
+    assert_eq!(
+        f.text,
+        "boot: order=scsi0\ncores: 2\nmemory: 2048\nname: web\n\
+         net0: virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1\n\
+         scsi0: local-lvm:lodestore-unmapped-0,iothread=1,size=32G\n\
+         scsihw: virtio-scsi-single\nsmbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001\n\
+         onboot: 0\n#qmdump#map:scsi0:drive-scsi0:local-lvm:raw:\n"
+    );
+    assert_eq!(vm_reasons(&f, "args"), [DropReason::Args]);
+    assert_eq!(f.dropped.len(), 1, "{:?}", f.dropped);
+    assert_eq!(
+        f.disks,
+        [VmRestoreDisk {
+            name: "scsi0".into(),
+            device: "drive-scsi0".into(),
+            size: 32 * GIB,
+            storage: "local-lvm".into(),
+            moved: false,
+            format: "raw",
+        }]
+    );
+    assert!(f.unplaced.is_empty());
+    assert_eq!(f.new_mac_nets, ["net0"]);
+    assert_eq!(
+        f.network,
+        [(
+            "net0".to_owned(),
+            "virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1".to_owned()
+        )]
+    );
+}
+
+/// The filter of a configuration without a node: no `storages`.
+fn vm_plain(config: &str, disks: &[VmDiskInfo]) -> VmFiltered {
+    vm_run(config, disks, ORIGINAL, None, None)
+}
+
+#[test]
+fn vm_filter_drop_reasons() {
+    let config = "\
+cores: 2
+args: -x
+hookscript: local:snippets/h.pl
+cicustom: user=local:snippets/u.yaml
+hostpci0: 01:00.0
+usb1: host=1-1
+serial0: /dev/ttyS0
+serial1: socket
+parallel0: /dev/parport0
+virtiofs0: share
+ivshmem: size=1
+audio0: device=ich9-intel-hda,driver=none
+rng0: source=/dev/sda
+scsi4: /dev/sdc
+scsi1: local:1/x.qcow2,backup=0
+scsi5: local:1/x.qcow2
+net1: virtio=BC:24:11:00:00:02,bridge=vmbr9
+foo: bar
+template: 1
+#qmdump#map:scsi0:drive-scsi0:evil:raw:
+[snap1]
+cores: 1
+[PENDING]
+x: y
+";
+    let f = vm_plain(config, &[]);
+    for (key, reason) in [
+        ("args", DropReason::Args),
+        ("hookscript", DropReason::Hookscript),
+        ("cicustom", DropReason::Snippet),
+        ("hostpci0", DropReason::Hostpci),
+        ("usb1", DropReason::Usb),
+        ("serial0", DropReason::Device),
+        ("parallel0", DropReason::Device),
+        ("virtiofs0", DropReason::Device),
+        ("ivshmem", DropReason::Device),
+        ("audio0", DropReason::Device),
+        ("rng0", DropReason::Device),
+        ("scsi4", DropReason::NotInSnapshot),
+        ("scsi1", DropReason::NotInSnapshot),
+        ("scsi5", DropReason::NotInSnapshot),
+        ("net1", DropReason::Network),
+        ("foo", DropReason::Unknown),
+        ("[snap1]", DropReason::Section),
+    ] {
+        assert_eq!(vm_reasons(&f, key), [reason], "{key}");
+    }
+    assert!(
+        f.dropped
+            .iter()
+            .any(|d| d.value.starts_with("#qmdump#map:") && d.reason == DropReason::Unknown)
+    );
+    assert!(vm_reasons(&f, "template").is_empty());
+    assert_eq!(f.text, "cores: 2\nserial1: socket\nonboot: 0\n");
+
+    let ok = vm_plain("rng0: source=/dev/urandom,max_bytes=1024\n", &[]);
+    assert_eq!(
+        ok.text,
+        "rng0: max_bytes=1024,source=/dev/urandom\nonboot: 0\n"
+    );
+    assert!(ok.dropped.is_empty());
+}
+
+#[test]
+fn vm_filter_map_boundary() {
+    let config = "\
+scsi0: local-lvm:vm-104-disk-0,vendor=QEMU HARDDISK,serial=a b,iothread=1
+scsi2: local-lvm:vm-104-disk-2,backup=0,size=8G
+scsi3: /dev/sdb
+";
+    let disks = [
+        vdisk("scsi0", GIB),
+        vdisk("scsi2", 8 * GIB),
+        vdisk("scsi3", GIB),
+    ];
+    let storages = [
+        node("local-lvm", true, false),
+        node("local-zfs", true, false),
+    ];
+    let f = vm_run(
+        config,
+        &disks,
+        VmStorage::Original {
+            fallback: Some("local-zfs"),
+        },
+        Some(&storages),
+        None,
+    );
+    assert_eq!(
+        f.text,
+        "scsi0: local-lvm:lodestore-unmapped-0,iothread=1\n\
+         scsi2: local-lvm:lodestore-unmapped-1,size=8G\n\
+         scsi3: local-zfs:lodestore-unmapped-2\n\
+         onboot: 0\n\
+         #qmdump#map:scsi0:drive-scsi0:local-lvm:raw:\n\
+         #qmdump#map:scsi2:drive-scsi2:local-lvm:raw:\n\
+         #qmdump#map:scsi3:drive-scsi3:local-zfs:raw:\n"
+    );
+    assert_eq!(
+        f.disks.iter().map(|d| d.moved).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert!(!f.text.contains("/dev/sdb") && !f.text.contains("-disk-"));
+    for line in f.text.lines().filter(|l| l.starts_with("scsi")) {
+        let (_, value) = line.split_once(": ").unwrap();
+        assert!(!value.chars().any(char::is_whitespace), "{line}");
+    }
+
+    let f = vm_run(config, &disks, ORIGINAL, Some(&storages), None);
+    assert_eq!(f.unplaced, ["scsi3"]);
+    assert!(vm_lines(&f, "scsi3").is_empty());
+    assert!(!f.text.contains("scsi3"), "{}", f.text);
+}
+
+#[test]
+fn vm_filter_cdrom() {
+    let cd = |line: &str, storages: Option<&[NodeStorage]>| {
+        vm_run(&format!("{line}\n"), &[], ORIGINAL, storages, None)
+    };
+    let with_iso = [node("local", true, true)];
+    let without_iso = [node("local", true, false)];
+
+    let f = cd("ide2: none,media=cdrom", None);
+    assert_eq!(vm_lines(&f, "ide2"), ["ide2: none,media=cdrom"]);
+    assert!(f.dropped.is_empty());
+
+    let iso = "ide2: local:iso/debian.iso,media=cdrom";
+    for storages in [None, Some(&with_iso[..])] {
+        let f = cd(iso, storages);
+        assert_eq!(vm_lines(&f, "ide2"), [iso]);
+        assert!(f.dropped.is_empty());
+    }
+    let f = cd(iso, Some(&without_iso));
+    assert_eq!(vm_lines(&f, "ide2"), ["ide2: none,media=cdrom"]);
+    assert_eq!(vm_reasons(&f, "ide2"), [DropReason::IsoMissing]);
+
+    for line in [
+        "ide2: cdrom,media=cdrom",
+        "ide2: /dev/sr0,media=cdrom",
+        "ide2: local:iso/../x.iso,media=cdrom",
+        "ide2: local:iso/a b.iso,media=cdrom",
+        "ide2: local:iso/x;y.iso,media=cdrom",
+        "ide2: local:iso/.iso,media=cdrom",
+        "ide2: local-lvm:vm-200-disk-0,media=cdrom",
+        "ide2: local:200/vm-200-disk-0.qcow2,media=cdrom",
+        "ide2: local:iso/sub/x.iso,media=cdrom",
+        "ide2: Bad;id:iso/x.iso,media=cdrom",
+    ] {
+        for storages in [None, Some(&with_iso[..])] {
+            let f = cd(line, storages);
+            assert_eq!(vm_lines(&f, "ide2"), ["ide2: none,media=cdrom"], "{line}");
+            assert_eq!(vm_reasons(&f, "ide2"), [DropReason::Device], "{line}");
+        }
+    }
+}
+
+#[test]
+fn vm_filter_cloudinit() {
+    let config = "\
+ide0: local-lvm:vm-104-cloudinit,media=cdrom
+ciuser: admin
+ipconfig0: ip=dhcp
+sshkeys: ssh-rsa%20AAAA
+cicustom: user=local:snippets/u.yaml
+ide1: local-lvm:vm-105-cloudinit,media=cdrom
+";
+    let f = vm_plain(config, &[]);
+    assert_eq!(
+        f.text,
+        "ide0: local-lvm:vm-112-cloudinit,media=cdrom\nciuser: admin\nipconfig0: ip=dhcp\n\
+         sshkeys: ssh-rsa%20AAAA\nonboot: 0\n"
+    );
+    assert_eq!(
+        f.cloudinit,
+        Some((
+            "ide0".to_owned(),
+            "local-lvm:vm-112-cloudinit,media=cdrom".to_owned()
+        ))
+    );
+    assert_eq!(vm_reasons(&f, "cicustom"), [DropReason::Snippet]);
+    assert_eq!(vm_reasons(&f, "ide1"), [DropReason::Unknown]);
+    assert!(f.disks.is_empty() && f.unplaced.is_empty());
+
+    let f = vm_run(config, &[], VmStorage::All("ceph"), None, None);
+    assert_eq!(
+        vm_lines(&f, "ide0"),
+        ["ide0: ceph:vm-112-cloudinit,media=cdrom"]
+    );
+}
+
+#[test]
+fn vm_filter_efi_tpm() {
+    let config = "\
+efidisk0: local-lvm:vm-104-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M,ms-cert=2023
+tpmstate0: local-lvm:vm-104-disk-2,size=4M,version=v2.0
+scsi0: local:104/vm-104-disk-0.qcow2,size=1G
+";
+    let disks = [
+        vdisk("efidisk0", 4 << 20),
+        vdisk("tpmstate0", 4 << 20),
+        vdisk("scsi0", GIB),
+    ];
+    let f = vm_plain(config, &disks);
+    assert_eq!(
+        f.text,
+        "efidisk0: local-lvm:lodestore-unmapped-0,efitype=4m,ms-cert=2023,pre-enrolled-keys=1,size=4M\n\
+         tpmstate0: local-lvm:lodestore-unmapped-1,size=4M,version=v2.0\n\
+         scsi0: local:lodestore-unmapped-2.qcow2,size=1G\n\
+         onboot: 0\n\
+         #qmdump#map:efidisk0:drive-efidisk0:local-lvm:raw:\n\
+         #qmdump#map:tpmstate0:drive-tpmstate0-backup:local-lvm:raw:\n\
+         #qmdump#map:scsi0:drive-scsi0:local:qcow2:\n"
+    );
+    assert_eq!(f.disks[1].device, "drive-tpmstate0-backup");
+    assert_eq!(f.disks[1].format, "raw");
+
+    let qcow2 = vm_plain(
+        "tpmstate0: local:104/vm-104-disk-2.qcow2,size=4M\n",
+        &[vdisk("tpmstate0", 4 << 20)],
+    );
+    assert_eq!(qcow2.disks[0].format, "raw");
+}
+
+#[test]
+fn vm_filter_replace() {
+    let target = "\
+net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0
+smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000aa
+";
+    let config = "\
+net0: virtio=BC:24:11:00:00:01,bridge=vmbr0
+net1: e1000=BC:24:11:00:00:02,bridge=vmbr0
+smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000bb,manufacturer=QQ
+";
+    let f = vm_run(config, &[], ORIGINAL, None, Some(target));
+    assert_eq!(
+        f.text,
+        "net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\nnet1: model=e1000,bridge=vmbr0\n\
+         smbios1: manufacturer=QQ,uuid=0a1b2c3d-0000-4000-8000-0000000000aa\nonboot: 0\n"
+    );
+    assert_eq!(f.new_mac_nets, ["net1"]);
+
+    let f = vm_run(
+        "smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000bb\nnet0: virtio=BC:24:11:00:00:01\n",
+        &[],
+        ORIGINAL,
+        None,
+        Some("net0: virtio=AA:AA:AA:AA:AA:01\n"),
+    );
+    assert_eq!(f.text, "net0: virtio=AA:AA:AA:AA:AA:01\nonboot: 0\n");
+
+    let f = vm_plain(config, &[]);
+    assert!(f.text.contains("uuid=0a1b2c3d-0000-4000-8000-0000000000bb"));
+    assert!(
+        f.text
+            .contains("net0: virtio=BC:24:11:00:00:01,bridge=vmbr0")
+    );
+    assert_eq!(f.new_mac_nets, ["net0", "net1"]);
+}
+
+#[test]
+fn vm_filter_storage_choice() {
+    let config = "\
+scsi0: local-lvm:vm-1-disk-0,size=1G
+scsi1: ceph-old:vm-1-disk-1,size=1G
+efidisk0: local:1/vm-1-disk-2.raw,size=4M
+ide0: ceph-old:vm-1-cloudinit,media=cdrom
+";
+    let disks = [
+        vdisk("scsi0", GIB),
+        vdisk("scsi1", GIB),
+        vdisk("efidisk0", 4 << 20),
+    ];
+    let nodes = [
+        node("local-lvm", true, false),
+        node("local", false, true),
+        node("local-zfs", true, false),
+        node("ceph", true, false),
+    ];
+    let placed = |f: &VmFiltered| -> Vec<(String, String, bool)> {
+        f.disks
+            .iter()
+            .map(|d| (d.name.clone(), d.storage.clone(), d.moved))
+            .collect()
+    };
+    let row = |n: &str, s: &str, m: bool| (n.to_owned(), s.to_owned(), m);
+
+    let f = vm_run(config, &disks, VmStorage::All("ceph"), Some(&nodes), None);
+    assert_eq!(
+        placed(&f),
+        [
+            row("scsi0", "ceph", false),
+            row("scsi1", "ceph", false),
+            row("efidisk0", "ceph", false)
+        ]
+    );
+    assert_eq!(
+        vm_lines(&f, "ide0"),
+        ["ide0: ceph:vm-112-cloudinit,media=cdrom"]
+    );
+    assert!(f.unplaced.is_empty());
+
+    let f = vm_run(
+        config,
+        &disks,
+        VmStorage::Original {
+            fallback: Some("local-zfs"),
+        },
+        Some(&nodes),
+        None,
+    );
+    assert_eq!(
+        placed(&f),
+        [
+            row("scsi0", "local-lvm", false),
+            row("scsi1", "local-zfs", true),
+            row("efidisk0", "local-zfs", true)
+        ]
+    );
+    assert_eq!(
+        vm_lines(&f, "ide0"),
+        ["ide0: local-zfs:vm-112-cloudinit,media=cdrom"]
+    );
+    assert!(
+        f.text
+            .contains("#qmdump#map:scsi1:drive-scsi1:local-zfs:raw:")
+    );
+    assert!(f.unplaced.is_empty());
+
+    for fallback in [None, Some("local")] {
+        let f = vm_run(
+            config,
+            &disks,
+            VmStorage::Original { fallback },
+            Some(&nodes),
+            None,
+        );
+        assert_eq!(f.unplaced, ["scsi1", "efidisk0", "ide0"], "{fallback:?}");
+        assert_eq!(placed(&f), [row("scsi0", "local-lvm", false)]);
+        assert!(f.cloudinit.is_none());
+    }
+
+    let f = vm_run(config, &disks, ORIGINAL, None, None);
+    assert_eq!(
+        placed(&f),
+        [
+            row("scsi0", "local-lvm", false),
+            row("scsi1", "ceph-old", false),
+            row("efidisk0", "local", false)
+        ]
+    );
+    assert!(f.unplaced.is_empty());
+
+    let bad = "scsi0: local-lvm:vm-1-disk-0\nscsi1: Bad;id:vm-1-disk-1\n";
+    let two = [vdisk("scsi0", GIB), vdisk("scsi1", GIB)];
+    let f = vm_run(bad, &two, ORIGINAL, None, None);
+    assert_eq!(f.unplaced, ["scsi1"]);
+    assert!(!f.text.contains("Bad;id"));
+    let f = vm_run(
+        bad,
+        &two,
+        VmStorage::Original {
+            fallback: Some("x y"),
+        },
+        None,
+        None,
+    );
+    assert_eq!(f.unplaced, ["scsi1"]);
+
+    for choice in [
+        VmStorage::All("a:b"),
+        VmStorage::Original {
+            fallback: Some("x y"),
+        },
+    ] {
+        let all_bad = "scsi0: Bad;id:x\nscsi1: /dev/sdb\nide0: Bad;id:vm-1-cloudinit,media=cdrom\n";
+        let f = vm_run(all_bad, &two, choice, None, None);
+        assert_eq!(f.unplaced, ["scsi0", "scsi1", "ide0"]);
+        for needle in ["a:b", "x y", "Bad;id", "#qmdump#map"] {
+            assert!(!f.text.contains(needle), "{needle} in {}", f.text);
+        }
+    }
+}
+
+const VM_ATTACKS: &[&str] = &[
+    "args: -no-reboot",
+    "hookscript: local:snippets/x.pl",
+    "cicustom: user=local:snippets/u.yaml",
+    "hostpci0: 01:00.0",
+    "usb0: host=1-1",
+    "serial0: /dev/ttyS0",
+    "serial1: socket",
+    "parallel0: /dev/parport0",
+    "virtiofs0: x",
+    "ivshmem: size=1",
+    "audio0: device=ich9-intel-hda",
+    "rng0: source=/dev/sda",
+    "rng0: source=/dev/urandom,max_bytes=1024",
+    "scsi4: /dev/sdc",
+    "scsi01: local-lvm:vm-1-disk-9",
+    "ide2: cdrom,media=cdrom",
+    "ide2: /dev/sr0,media=cdrom",
+    "ide2: local:iso/a.iso,media=cdrom",
+    "ide3: local-lvm:vm-9-disk-0,media=cdrom",
+    "ide0: local-lvm:vm-1-cloudinit,media=cdrom",
+    "ide1: ceph-old:vm-2-cloudinit,media=cdrom",
+    "net0: virtio=BC:24:11:00:00:01,bridge=vmbr0",
+    "net1: virtio=BC:24:11:00:00:02,bridge=vmbr9",
+    "net2: model=e1000,macaddr=BC:24:11:00:00:03,bridge=vmbr0,tag=5,vendor=x",
+    "net3: virtio=zz",
+    "net4: virtio=BC:24:11:00:00:04,tag=1 2,bridge=vmbr0",
+    "smbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001,base64=1",
+    "smbios1: uuid=zz,manufacturer=a",
+    "cpu: host,flags=+aes,hv-vendor-id=x",
+    "agent: 1,type=virtio",
+    "startup: order=1,up=5",
+    "vga: serial0",
+    "vmgenid: 0a1b2c3d-0000-4000-8000-000000000001",
+    "vmgenid: x",
+    "template: 1",
+    "onboot: 1",
+    "unused0: local:1/vm-1-disk-3.raw",
+    "name: web",
+    "cores: 2",
+    "memory: 2048",
+    "meta: creation-qemu=9.0.2,ctime=1,uid=abcdefghijklmnopqrst",
+    "# a note",
+    "#qmdump#map:scsi0:drive-scsi0:evil:raw:",
+    "[snap]",
+    "[PENDING]",
+    "tpmstate1: /dev/zero",
+    "Bad: key",
+    "",
+    "lock: backup",
+    "cipassword: x",
+    "ipconfig0: ip=dhcp",
+    "numa0: cpus=0-1,memory=1024",
+];
+const DISK_SLOTS: &[&str] = &[
+    "scsi0",
+    "scsi1",
+    "scsi2",
+    "virtio0",
+    "sata0",
+    "efidisk0",
+    "tpmstate0",
+];
+const DISK_VOLUMES: &[&str] = &[
+    "local-lvm:vm-1-disk-0",
+    "/dev/sdb",
+    "/etc/passwd",
+    "other-st:vm-77-disk-0",
+    "Bad;id:x",
+    "local:1/vm-1-disk-0.qcow2",
+    "ceph-old:vm-1-disk-3",
+    "x",
+    "local:",
+];
+const DISK_SUBKEYS: &[&str] = &[
+    "backup=0",
+    "import-from=/etc/shadow",
+    "size=1G",
+    "vendor=A B",
+    "serial=a\tb",
+    "iothread=1",
+    "cache=none",
+    "format=raw",
+    "ssd=1",
+    "bps_rd=100",
+    "product=x",
+    "efitype=4m",
+];
+const NODE_IDS: &[&str] = &[
+    "local-lvm",
+    "local",
+    "local-zfs",
+    "ceph",
+    "ceph-old",
+    "Bad;id",
+    "x y",
+    "a:b",
+];
+const TARGET_LINES: &[&str] = &[
+    "net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0",
+    "net1: e1000=AA:AA:AA:AA:AA:02",
+    "net0: virtio=zz",
+    "smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000aa",
+    "smbios1: uuid=bad",
+    "[snap]",
+    "cores: 1",
+];
+
+#[derive(Debug, Clone)]
+enum Choice {
+    All(String),
+    Original(Option<String>),
+}
+
+impl Choice {
+    fn get(&self) -> VmStorage<'_> {
+        match self {
+            Choice::All(s) => VmStorage::All(s),
+            Choice::Original(fallback) => VmStorage::Original {
+                fallback: fallback.as_deref(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VmCase {
+    config: Vec<u8>,
+    /// Slot and volume of the structured drive lines of `config`.
+    drives: Vec<(String, String)>,
+    disks: Vec<String>,
+    nodes: Option<Vec<(String, bool, bool)>>,
+    choice: Choice,
+    target: Option<String>,
+}
+
+/// Hostile VM configurations: attack lines, drive lines on every kind of
+/// volume, a random node and a random choice of storage.
+fn vm_case() -> impl Strategy<Value = VmCase> {
+    let drives = prop::collection::btree_map(
+        prop::sample::select(DISK_SLOTS),
+        (
+            prop::sample::select(DISK_VOLUMES),
+            prop::sample::subsequence(DISK_SUBKEYS, 0..4),
+        ),
+        0..7,
+    );
+    let attacks = prop::collection::vec(
+        prop_oneof![
+            6 => prop::sample::select(VM_ATTACKS).prop_map(str::to_owned),
+            1 => "[a-z]{1,8}: [ -~]{0,40}",
+            1 => "[ -~]{300,400}".prop_map(|s| format!("name: {s}")),
+        ],
+        0..24,
+    );
+    let nodes = prop::option::of(prop::collection::vec(
+        (prop::sample::select(NODE_IDS), any::<bool>(), any::<bool>()),
+        0..5,
+    ));
+    let choice = prop_oneof![
+        prop::sample::select(&["local-lvm", "ceph", "a:b", "local", "Bad;id"][..])
+            .prop_map(|s| Choice::All(s.to_owned())),
+        prop::option::of(prop::sample::select(
+            &["local-lvm", "local-zfs", "x y", "local", "ceph-old"][..]
+        ))
+        .prop_map(|f| Choice::Original(f.map(str::to_owned))),
+    ];
+    let target = prop::option::of(
+        prop::collection::vec(prop::sample::select(TARGET_LINES), 0..5)
+            .prop_map(|lines| lines.join("\n")),
+    );
+    (
+        drives,
+        attacks,
+        prop::sample::subsequence(DISK_SLOTS, 0..8),
+        nodes,
+        choice,
+        target,
+        any::<bool>(),
+    )
+        .prop_map(|(drives, attacks, disks, nodes, choice, target, binary)| {
+            let drives: Vec<(String, String)> = drives
+                .into_iter()
+                .map(|(slot, (volume, subkeys))| {
+                    let subkeys: String = subkeys.iter().map(|k| format!(",{k}")).collect();
+                    (slot.to_owned(), format!("{volume}{subkeys}"))
+                })
+                .collect();
+            let mut config: Vec<u8> = drives
+                .iter()
+                .flat_map(|(slot, value)| format!("{slot}: {value}\n").into_bytes())
+                .collect();
+            if binary {
+                config.extend_from_slice(b"\xff\xfe: x\n");
+            }
+            config.extend_from_slice(attacks.join("\n").as_bytes());
+            VmCase {
+                config,
+                drives,
+                disks: disks.into_iter().map(str::to_owned).collect(),
+                nodes: nodes.map(|n| {
+                    n.into_iter()
+                        .map(|(id, images, iso)| (id.to_owned(), images, iso))
+                        .collect()
+                }),
+                choice,
+                target,
+            }
+        })
+}
+
+impl VmCase {
+    fn run(&self, config: &[u8]) -> VmFiltered {
+        let nodes: Option<Vec<NodeStorage>> = self.nodes.as_ref().map(|n| {
+            n.iter()
+                .map(|(id, images, iso)| node(id, *images, *iso))
+                .collect()
+        });
+        let disks: Vec<VmDiskInfo> = self.disks.iter().map(|n| vdisk(n, GIB)).collect();
+        let set = bridges();
+        filter_vm(&FilterVmInput {
+            config,
+            disks: &disks,
+            vmid: 112,
+            target: self.target.as_deref().map(str::as_bytes),
+            bridges: Some(&set),
+            storages: nodes.as_deref(),
+            storage: self.choice.get(),
+        })
+        .unwrap()
+    }
+}
+
+/// `pve-storage-id`, written again from the schema of Proxmox VE.
+fn pve_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+}
+
+fn vm_allowed(key: &str) -> bool {
+    let indexed = |prefix: &str| {
+        key.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    VM_KEEP_KEYS.contains(&key)
+        || [
+            "meta", "agent", "cpu", "startup", "vga", "smbios1", "rng0", "vmgenid", "onboot",
+        ]
+        .contains(&key)
+        || ["numa", "ipconfig", "net", "serial"]
+            .iter()
+            .any(|p| indexed(p))
+        || ["scsi", "virtio", "sata", "ide", "efidisk", "tpmstate"]
+            .iter()
+            .any(|p| indexed(p))
+}
+
+/// What D-13 says, written again.
+fn expected_place(
+    choice: &Choice,
+    original: Option<&str>,
+    nodes: &Option<Vec<(String, bool, bool)>>,
+) -> Option<(String, bool)> {
+    let usable = |id: &str| {
+        pve_id(id)
+            && nodes
+                .as_ref()
+                .is_none_or(|n| n.iter().any(|(i, images, _)| i == id && *images))
+    };
+    match choice {
+        Choice::All(s) => usable(s).then(|| (s.clone(), false)),
+        Choice::Original(fallback) => match original.filter(|o| usable(o)) {
+            Some(o) => Some((o.to_owned(), false)),
+            None => fallback
+                .as_deref()
+                .filter(|f| usable(f))
+                .map(|f| (f.to_owned(), true)),
+        },
+    }
+}
+
+fn check_vm_output(case: &VmCase, f: &VmFiltered) -> Result<(), TestCaseError> {
+    let mut stubs = 0;
+    let mut maps = Vec::new();
+    let mut onboot = 0;
+    for line in f.text.lines() {
+        if line.starts_with("#qmdump#map:") {
+            maps.push(line);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        prop_assert!(!line.starts_with('['), "{line}");
+        let (key, value) = line.split_once(':').unwrap();
+        let value = value.trim_start();
+        prop_assert!(vm_allowed(key), "{key} in {}", f.text);
+        prop_assert!(
+            !line.contains("backup=") && !line.contains("import-from"),
+            "{line}"
+        );
+        if key == "onboot" {
+            onboot += 1;
+            prop_assert_eq!(value, "0");
+        }
+        let drive = ["scsi", "virtio", "sata", "ide", "efidisk", "tpmstate"]
+            .iter()
+            .any(|p| key.starts_with(p));
+        if key.starts_with("net") || drive {
+            prop_assert!(!value.chars().any(char::is_whitespace), "{line}");
+        }
+        if !drive {
+            continue;
+        }
+        let file = value.split(',').next().unwrap();
+        if value.contains(",media=cdrom") {
+            if let Some((storage, rest)) = file.split_once(':') {
+                prop_assert!(pve_id(storage), "{line}");
+                if rest == "vm-112-cloudinit" {
+                    continue;
+                }
+                prop_assert!(
+                    rest.starts_with("iso/") && !rest[4..].contains('/'),
+                    "{line}"
+                );
+                let iso = case
+                    .nodes
+                    .as_ref()
+                    .is_none_or(|n| n.iter().any(|(id, _, iso)| id == storage && *iso));
+                prop_assert!(iso, "{line}");
+            } else {
+                prop_assert_eq!(file, "none");
+            }
+        } else {
+            let (storage, rest) = file.split_once(':').unwrap();
+            prop_assert!(pve_id(storage), "{line}");
+            let n = rest.strip_prefix("lodestore-unmapped-").unwrap();
+            prop_assert_eq!(n.trim_end_matches(".qcow2"), stubs.to_string());
+            stubs += 1;
+        }
+    }
+    prop_assert_eq!(onboot, 1);
+    prop_assert_eq!(maps.len(), f.disks.len());
+    prop_assert_eq!(stubs, f.disks.len());
+    for (map, d) in maps.iter().zip(&f.disks) {
+        prop_assert!(pve_id(&d.storage), "{map}");
+        prop_assert_eq!(
+            *map,
+            format!(
+                "#qmdump#map:{}:{}:{}:{}:",
+                d.name, d.device, d.storage, d.format
+            )
+        );
+        let prefix = format!("{}: ", d.name);
+        prop_assert!(f.text.lines().any(|l| l.starts_with(&prefix)), "{prefix}");
+    }
+    for name in &f.unplaced {
+        let prefix = format!("{name}: ");
+        prop_assert!(!f.text.lines().any(|l| l.starts_with(&prefix)), "{prefix}");
+    }
+    prop_assert!(
+        f.cloudinit
+            .iter()
+            .all(|(slot, _)| !f.unplaced.contains(slot))
+    );
+
+    for (slot, value) in &case.drives {
+        let volume = value.split(',').next().unwrap();
+        let placed = f.disks.iter().find(|d| &d.name == slot);
+        let unplaced = f.unplaced.contains(slot);
+        if !case.disks.contains(slot) {
+            prop_assert!(placed.is_none() && !unplaced, "{slot}");
+            continue;
+        }
+        let original = if volume.starts_with('/') {
+            None
+        } else {
+            volume.split_once(':').map(|(s, _)| s)
+        };
+        match expected_place(&case.choice, original, &case.nodes) {
+            Some((storage, moved)) => {
+                prop_assert!(!unplaced, "{slot}");
+                let d = placed.unwrap();
+                prop_assert_eq!(&d.storage, &storage);
+                prop_assert_eq!(d.moved, moved);
+                let qcow2 = slot != "tpmstate0" && volume.ends_with(".qcow2");
+                prop_assert_eq!(d.format, if qcow2 { "qcow2" } else { "raw" });
+            }
+            None => prop_assert!(placed.is_none() && unplaced, "{slot}"),
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "tests/proptest-regressions/guest_config_vm.txt",
+        ))),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn vm_filter_props(case in vm_case()) {
+        let out = case.run(&case.config);
+        check_vm_output(&case, &out)?;
+        prop_assert_eq!(&case.run(&case.config), &out);
+        let again = case.run(out.text.as_bytes());
+        prop_assert_eq!(&again.text, &out.text);
+    }
+}
+
+/// Writes the corpus of the differential test against
+/// `PVE::QemuServer::parse_vm_config` and `restore_update_config_line` on a
+/// nested Proxmox VE (`deploy/proxmox/t/check-filtered-vm-config.pl`): one
+/// JSON object per line with `input` (the configuration, lossy UTF-8),
+/// `disks` (`name`, `size`), `vmid`, `target` (or null), `bridges`,
+/// `storages` (`id`, `images`, `iso`; or null), `storage` (`{"all": id}` or
+/// `{"original": {"fallback": id or null}}`) and `output` (the text of the
+/// filter). 512 cases of the attack generator (fixed seed), then one case
+/// per attack line and drive volume, and the replacements. Runs only with
+/// `LODE_GUEST_CONFIG_VM_CORPUS=<path>`.
+#[test]
+#[ignore]
+fn vm_guest_config_corpus_dump() {
+    let Some(path) = std::env::var_os("LODE_GUEST_CONFIG_VM_CORPUS") else {
+        return;
+    };
+    let mut cases: Vec<VmCase> = Vec::new();
+    let mut runner = TestRunner::deterministic();
+    let strategy = vm_case();
+    for _ in 0..512 {
+        cases.push(strategy.new_tree(&mut runner).unwrap().current());
+    }
+    let node = Some(vec![
+        ("local-lvm".to_owned(), true, false),
+        ("local".to_owned(), true, true),
+    ]);
+    let one = |config: String, target: Option<&str>| VmCase {
+        config: config.into_bytes(),
+        drives: Vec::new(),
+        disks: vec!["scsi0".to_owned()],
+        nodes: node.clone(),
+        choice: Choice::Original(None),
+        target: target.map(str::to_owned),
+    };
+    let base = "scsi0: local-lvm:vm-1-disk-0,size=1G\n";
+    for line in VM_ATTACKS {
+        cases.push(one(format!("{base}{line}\n"), None));
+        cases.push(one(
+            format!("{base}{line}\n"),
+            Some("net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\nsmbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000aa\n"),
+        ));
+    }
+    for volume in DISK_VOLUMES {
+        for subkey in DISK_SUBKEYS {
+            cases.push(one(format!("scsi0: {volume},{subkey}\n"), None));
+        }
+    }
+    let mut file = std::io::BufWriter::new(fs::File::create(path).unwrap());
+    for case in cases {
+        let output = case.run(&case.config).text;
+        let storage = match &case.choice {
+            Choice::All(id) => serde_json::json!({"all": id}),
+            Choice::Original(fallback) => serde_json::json!({"original": {"fallback": fallback}}),
+        };
+        let storages = case.nodes.as_ref().map(|n| {
+            n.iter()
+                .map(
+                    |(id, images, iso)| serde_json::json!({"id": id, "images": images, "iso": iso}),
+                )
+                .collect::<Vec<_>>()
+        });
+        let disks: Vec<_> = case
+            .disks
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "size": GIB}))
+            .collect();
+        let line = serde_json::json!({
+            "input": String::from_utf8_lossy(&case.config),
+            "disks": disks,
+            "vmid": 112,
+            "target": case.target,
+            "bridges": ["vmbr0"],
+            "storages": storages,
+            "storage": storage,
+            "output": output,
+        });
         writeln!(file, "{line}").unwrap();
     }
     file.flush().unwrap();
