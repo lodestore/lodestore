@@ -724,3 +724,56 @@ async fn vm_restore_new_vm_to_qm() {
     assert_eq!(lab.nbd.calls(), ["attach drive-scsi0"]);
     assert!(lab.clean(), "something of the restore is left");
 }
+
+fn succeeded(ran: &Ran) {
+    let ok = [JobOutcome::Succeeded as i32, JobOutcome::Warnings as i32];
+    assert!(ok.contains(&ran.done.outcome), "{:?}", ran.msgs);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vm_restore_new_vm_roundtrip() {
+    let lab = VmLab::new().await;
+    let snap = lab.snapshot(CONFIG, &[("scsi0", disk_data())]).await;
+    let ran = lab.run(&snap, new_vm(), Knobs::default()).await;
+
+    succeeded(&ran);
+    assert_eq!(argv_shape(&ran), qm_argv(VMID));
+    assert!(
+        lab.nbd.image("drive-scsi0") == snap.data["drive-scsi0"],
+        "the restored disk differs from the disk of the snapshot"
+    );
+    assert_eq!(
+        ran.calls,
+        [
+            "mechanism",
+            "vm_init drive-scsi0",
+            "config",
+            "config",
+            "volume_init drive-scsi0",
+            "volume_cleanup drive-scsi0",
+            "vm_cleanup"
+        ]
+    );
+    assert_eq!(lab.nbd.calls(), ["attach drive-scsi0", "detach /dev/nbd0"]);
+    let config = ran.config.as_deref().unwrap();
+    assert!(config.contains("onboot: 0\n"), "{config}");
+    assert!(!config.contains("args:"), "{config}");
+    let guest = ran
+        .done
+        .restore
+        .as_ref()
+        .and_then(|r| r.guest.as_ref())
+        .unwrap();
+    assert_eq!(guest.vmid, VMID);
+    assert_eq!(guest.node, NODE);
+    assert!(!guest.replaced);
+    assert_eq!(guest.storage, "local-lvm");
+    assert_eq!(guest.name, "web");
+    assert_eq!(guest.new_mac_nets, ["net0"]);
+    assert!(
+        guest.dropped.iter().any(|d| d.key == "args"),
+        "{:?}",
+        guest.dropped
+    );
+    assert!(lab.clean(), "something of the restore is left");
+}
