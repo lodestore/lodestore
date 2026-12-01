@@ -12,7 +12,7 @@ use std::time::Duration;
 use lodestore_agent::jobs::JobHub;
 use lodestore_agent::pve::socket::{
     BackupEvent, BackupSession, MAX_PVE_LINE, MAX_PVE_SESSIONS, PveSessions, RestoreEvent, Token,
-    VmDevice, VmVolume,
+    VmDevice, VmRestoreEvent, VmRestoreSession, VmVolume,
 };
 use lodestore_agent::pve::{PROVIDER_PROTOCOL, TOKEN_ENV};
 use lodestore_agent::socket::{self, MAX_HANDLERS};
@@ -1201,4 +1201,167 @@ async fn pve_socket_vm_devices_changed() {
         vm.refused_data("lodestore", both.clone(), volumes, "bad_volume")
             .await;
     }
+}
+
+const QM_CONFIG: &str = "#qmdump#map:scsi0:drive-scsi0:local-lvm:raw:\n\
+    #qmdump#map:efidisk0:drive-efidisk0:local-lvm:raw:\nmemory: 512\nonboot: 1\n";
+
+fn vm_disks() -> Vec<(String, u64)> {
+    vec![
+        ("drive-scsi0".to_string(), 1 << 20),
+        ("drive-efidisk0".to_string(), 4 << 20),
+    ]
+}
+
+fn register_vm(run: &Running) -> (Token, VmRestoreSession) {
+    let (token, session) =
+        run.pve
+            .register_vm_restore(RESTORE_ID, QM_CONFIG.as_bytes().to_vec(), vm_disks());
+    run.pve.set_spawned_pid(&token, std::process::id());
+    (token, session)
+}
+
+fn vm_request(op: &str, token: &Token, device: Option<&str>) -> Value {
+    let mut rest = json!({"restore_id": RESTORE_ID});
+    if let Some(device) = device {
+        rest["device"] = json!(device);
+    }
+    request(op, token, rest)
+}
+
+struct QmRun {
+    child: tokio::process::Child,
+    out_config: PathBuf,
+    out_argv: PathBuf,
+    out_calls: PathBuf,
+    out_volumes: PathBuf,
+}
+
+fn spawn_qm(run: &Running, token: &Token, extra: Value) -> QmRun {
+    let tmp = run.tmp.path();
+    let out_config = tmp.join("qm.conf");
+    let out_argv = tmp.join("qm.argv");
+    let out_calls = tmp.join("qm.calls");
+    let out_volumes = tmp.join("qm.volumes");
+    let mut scenario = json!({"out_config": out_config, "out_argv": out_argv,
+        "out_calls": out_calls, "out_volumes": out_volumes});
+    scenario
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let file = tmp.join("qm.json");
+    std::fs::write(&file, scenario.to_string()).unwrap();
+    let proxmox = proxmox_dir();
+    let volid = format!("lodestore:backup/restore/{RESTORE_ID}");
+    let child = Command::new("perl")
+        .arg("-t")
+        .arg("-I")
+        .arg(proxmox.join("t/stubs"))
+        .arg("-I")
+        .arg(&proxmox)
+        .arg(proxmox.join("t/fake-qm.pl"))
+        .args(["create", "112", "--archive", &volid, "--unique", "1"])
+        .args(["--start", "0", "--onboot", "0"])
+        .env("LODESTORE_AGENT_SOCKET", &run.socket)
+        .env("LODESTORE_FAKE_QM", &file)
+        .env(TOKEN_ENV, token.expose())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("perl is needed for these tests");
+    run.pve.set_spawned_pid(token, child.id().unwrap());
+    QmRun {
+        child,
+        out_config,
+        out_argv,
+        out_calls,
+        out_volumes,
+    }
+}
+
+/// Plays the job: answers every event until the restore is cleaned up, with
+/// `path` for a volume, and returns what it saw.
+async fn serve_job(
+    session: &mut VmRestoreSession,
+    path: impl Fn(&str) -> Result<PathBuf, (String, String)>,
+) -> Vec<String> {
+    let mut seen = Vec::new();
+    while let Some(event) = session.events.recv().await {
+        match event {
+            VmRestoreEvent::VolumeInit { device, reply } => {
+                reply.send(path(&device)).unwrap();
+                seen.push(format!("init {device}"));
+            }
+            VmRestoreEvent::VolumeCleanup { device, reply } => {
+                reply.send(()).unwrap();
+                seen.push(format!("cleanup {device}"));
+            }
+            VmRestoreEvent::Cleanup { reply } => {
+                reply.send(()).unwrap();
+                seen.push("end".to_string());
+                break;
+            }
+        }
+    }
+    seen
+}
+
+fn nbd_for(device: &str) -> Result<PathBuf, (String, String)> {
+    Ok(PathBuf::from(match device {
+        "drive-scsi0" => "/dev/nbd0",
+        _ => "/dev/nbd1",
+    }))
+}
+
+fn calls_of(path: &Path) -> Vec<String> {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pve_socket_vm_restore_roundtrip() {
+    let run = start().await;
+    let (token, mut session) = register_vm(&run);
+    let qm = spawn_qm(&run, &token, json!({}));
+    let (seen, output) = tokio::join!(
+        serve_job(&mut session, nbd_for),
+        qm.child.wait_with_output()
+    );
+    let output = output.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        calls_of(&qm.out_calls),
+        [
+            "mechanism",
+            "vm_init drive-efidisk0 drive-scsi0",
+            "config",
+            "config",
+            "volume_init drive-scsi0",
+            "volume_cleanup drive-scsi0",
+            "volume_init drive-efidisk0",
+            "volume_cleanup drive-efidisk0",
+            "vm_cleanup",
+        ]
+    );
+    assert_eq!(
+        seen,
+        [
+            "init drive-scsi0",
+            "cleanup drive-scsi0",
+            "init drive-efidisk0",
+            "cleanup drive-efidisk0",
+            "end"
+        ]
+    );
+    let volumes: Value = serde_json::from_slice(&std::fs::read(&qm.out_volumes).unwrap()).unwrap();
+    assert_eq!(
+        volumes,
+        json!({"drive-scsi0": "/dev/nbd0", "drive-efidisk0": "/dev/nbd1"})
+    );
+    let config = std::fs::read_to_string(&qm.out_config).unwrap();
+    assert_eq!(config, "memory: 512\nonboot: 0\n");
+    let argv: Vec<String> = serde_json::from_slice(&std::fs::read(&qm.out_argv).unwrap()).unwrap();
+    assert_eq!(argv[..2], ["create", "112"]);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(token.expose()));
+    assert!(!stderr.contains(token.expose()));
 }
