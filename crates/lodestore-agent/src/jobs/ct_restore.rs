@@ -32,8 +32,8 @@ use super::fetch::PackFetcher;
 use super::restore::{PlanSource, Prepared, RestoreOptions, execute_prepared, stopped};
 use crate::config::{AgentSettings, DEFAULT_GUEST_STAGING_DIR};
 use crate::discovery::proxmox::{
-    CtTargetFacts, ScanRoots, bridges, ct_target_facts, node_storages, parse_members,
-    read_main_section, vmid_used,
+    CtTargetFacts, ScanRoots, VmTargetFacts, bridges, ct_target_facts, node_storages,
+    parse_members, read_main_section, vmid_used,
 };
 use crate::discovery::{MAX_PVE_FILE_BYTES, open_nofollow, read_bounded};
 use crate::pve::install::plugin_health;
@@ -191,6 +191,7 @@ fn check(
         check_live(&facts)?;
         if guest.expected.is_none() {
             return Err(target_changed(
+                Guest::Ct,
                 vmid,
                 "the restore names no expected container",
             ));
@@ -226,11 +227,80 @@ fn conf_path(pve: &PveJobs, node: &str, vmid: u32) -> PathBuf {
         .join(format!("{vmid}.conf"))
 }
 
-fn target_changed(vmid: u32, what: &str) -> Refused {
+/// The kind of guest a replace check is about; the texts of the refusals
+/// name it.
+#[derive(Clone, Copy)]
+pub(super) enum Guest {
+    Ct,
+    Vm,
+}
+
+impl Guest {
+    pub(super) fn tag(self) -> &'static str {
+        match self {
+            Guest::Ct => "CT",
+            Guest::Vm => "VM",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Guest::Ct => "container",
+            Guest::Vm => "VM",
+        }
+    }
+}
+
+/// What the agent reads of the target of a replace, the same for both kinds
+/// of guest, so that one function compares it with what the user confirmed.
+pub(super) struct Seen<'a> {
+    pub guest: Guest,
+    pub vmid: u32,
+    pub name: &'a str,
+    pub pve_uid: &'a str,
+    pub pve_rtime: u64,
+    pub instance_uuid: &'a str,
+    pub volumes: &'a [(String, String)],
+    pub volumes_truncated: bool,
+}
+
+impl<'a> From<&'a CtTargetFacts> for Seen<'a> {
+    fn from(f: &'a CtTargetFacts) -> Self {
+        Seen {
+            guest: Guest::Ct,
+            vmid: f.vmid,
+            name: &f.name,
+            pve_uid: &f.pve_uid,
+            pve_rtime: f.pve_rtime,
+            instance_uuid: &f.instance_uuid,
+            volumes: &f.volumes,
+            volumes_truncated: f.volumes_truncated,
+        }
+    }
+}
+
+impl<'a> From<&'a VmTargetFacts> for Seen<'a> {
+    fn from(f: &'a VmTargetFacts) -> Self {
+        Seen {
+            guest: Guest::Vm,
+            vmid: f.vmid,
+            name: &f.name,
+            pve_uid: &f.pve_uid,
+            pve_rtime: f.pve_rtime,
+            instance_uuid: &f.instance_uuid,
+            volumes: &f.volumes,
+            volumes_truncated: f.volumes_truncated,
+        }
+    }
+}
+
+pub(super) fn target_changed(guest: Guest, vmid: u32, what: &str) -> Refused {
     refuse(
         "guest_target_changed",
         &format!(
-            "CT {vmid} is not the container that was confirmed for the replace ({what}). Nothing was replaced; start the restore again."
+            "{} {vmid} is not the {} that was confirmed for the replace ({what}). Nothing was replaced; start the restore again.",
+            guest.tag(),
+            guest.noun()
         ),
     )
 }
@@ -267,7 +337,7 @@ fn check_live(facts: &CtTargetFacts) -> Result<(), Refused> {
 }
 
 /// The fields in which the container differs from what the user confirmed.
-fn differences(facts: &CtTargetFacts, expected: &ExpectedGuest) -> Vec<&'static str> {
+pub(super) fn differences(facts: &Seen, expected: &ExpectedGuest) -> Vec<&'static str> {
     let volumes_same = !facts.volumes_truncated
         && facts.volumes.len() == expected.volumes.len()
         && facts
@@ -325,7 +395,7 @@ async fn hand_over(
         ));
     }
     let mismatch_flag = match &target {
-        Some((facts, _)) => identity_flag(guest, &filtered, facts)?,
+        Some((facts, _)) => identity_flag(guest, &filtered.text, &facts.into())?,
         None => false,
     };
 
@@ -481,16 +551,16 @@ fn recheck_target(
     checked: &Checked,
 ) -> Result<(CtTargetFacts, Vec<u8>), Refused> {
     let vmid = guest.vmid;
-    let expected = guest
-        .expected
-        .as_ref()
-        .ok_or_else(|| target_changed(vmid, "the restore names no expected container"))?;
+    let expected = guest.expected.as_ref().ok_or_else(|| {
+        target_changed(Guest::Ct, vmid, "the restore names no expected container")
+    })?;
     let facts = ct_target_facts(&checked.roots, &ctx.paths().source_ids(), vmid)
         .map_err(|e| refuse("restore_failed", &e.0))?
-        .ok_or_else(|| target_changed(vmid, "it is gone"))?;
-    let changed = differences(&facts, expected);
+        .ok_or_else(|| target_changed(Guest::Ct, vmid, "it is gone"))?;
+    let changed = differences(&(&facts).into(), expected);
     if !changed.is_empty() {
         return Err(target_changed(
+            Guest::Ct,
             vmid,
             &format!("changed: {}", changed.join(", ")),
         ));
@@ -498,22 +568,28 @@ fn recheck_target(
     check_live(&facts)?;
     let conf = open_nofollow(&conf_path(pve, &checked.node, vmid))
         .and_then(|f| read_main_section(io::BufReader::new(f), MAX_CT_CONFIG_BYTES as u64))
-        .map_err(|e| target_changed(vmid, &format!("its configuration cannot be read: {e}")))?;
+        .map_err(|e| {
+            target_changed(
+                Guest::Ct,
+                vmid,
+                &format!("its configuration cannot be read: {e}"),
+            )
+        })?;
     Ok((facts, conf.into_bytes()))
 }
 
 /// The identity rule shared with the server (D-18): the same guest needs no
 /// confirmation; another guest, or one without a uid, needs the user's
 /// confirmation of exactly the pair of uids the agent sees now. Returns
-/// whether `pct` needs `--allow-identity-mismatch`.
-fn identity_flag(
+/// whether the restore command needs `--allow-identity-mismatch`.
+pub(super) fn identity_flag(
     guest: &GuestTarget,
-    filtered: &Filtered,
-    facts: &CtTargetFacts,
+    filtered_text: &str,
+    facts: &Seen,
 ) -> Result<bool, Refused> {
-    let snapshot = guest_identity(filtered.text.as_bytes()).map(|i| i.uid);
+    let snapshot = guest_identity(filtered_text.as_bytes()).map(|i| i.uid);
     let snapshot = snapshot.as_deref();
-    let target = Some(facts.pve_uid.as_str()).filter(|u| !u.is_empty());
+    let target = Some(facts.pve_uid).filter(|u| !u.is_empty());
     if !same_guest(snapshot, target) {
         let confirmed = guest.confirm_other_guest.as_ref().is_some_and(|c| {
             c.snapshot_pve_uid == snapshot.unwrap_or_default()
@@ -523,8 +599,11 @@ fn identity_flag(
             return Err(refuse(
                 "guest_identity_mismatch",
                 &format!(
-                    "The snapshot is of another container than CT {} · {}. Confirm replacing it with this snapshot, then try again.",
-                    facts.vmid, facts.name
+                    "The snapshot is of another {} than {} {} · {}. Confirm replacing it with this snapshot, then try again.",
+                    facts.guest.noun(),
+                    facts.guest.tag(),
+                    facts.vmid,
+                    facts.name
                 ),
             ));
         }
