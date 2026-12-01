@@ -3,6 +3,7 @@
 //! Every function here is the body of one fuzz target. None of them panics on
 //! any input; equality assertions exist only where they are written down.
 
+pub mod image_plan;
 pub mod restore_plan;
 pub mod seeds;
 pub mod stores;
@@ -980,6 +981,7 @@ pub fn sftp_listing(data: &[u8]) {
     }
 }
 
+pub use image_plan::image_plan;
 pub use restore_plan::restore_plan;
 pub use stores::{snapshot_resolves, verify_shard};
 
@@ -1011,6 +1013,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("verify_shard", verify_shard),
     ("snapshot_resolves", snapshot_resolves),
     ("restore_plan", restore_plan),
+    ("image_plan", image_plan),
     ("key_slot", key_slot),
     ("writer_keys", writer_keys),
     ("recovery_key", recovery_key),

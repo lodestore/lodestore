@@ -12,13 +12,15 @@ use lodestore_agent::jobs::image_plan::{
 };
 use lodestore_agent::jobs::restore::PlanError;
 use lodestore_format::crypto::{BlobId, Entropy, RepoId};
-use lodestore_format::image::{ChunkRef, FullReason, IMAGE_CHUNK_SIZE, ImageExtent, ImageSource};
+use lodestore_format::image::{
+    ChunkRef, FullReason, IMAGE_CHUNK_SIZE, ImageExtent, ImageSource, MAX_IMAGE_SIZE,
+};
 use lodestore_format::keys::KdfCost;
-use lodestore_format::pack::pack_object_key;
+use lodestore_format::pack::{PACK_MAX_SIZE, pack_object_key};
 use lodestore_format::pb;
 use lodestore_format::reader::Reader;
 use lodestore_format::repo::{InitOptions, PendingInit, Repository};
-use lodestore_format::restore_table::table_bytes;
+use lodestore_format::restore_table::{ChunkEntry, chunk_len, table_bytes};
 use lodestore_format::source::{Meta, SourceKey};
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::vm::{FsFreeze, VmMeta, VmMode, load_vm_disk};
@@ -26,6 +28,7 @@ use lodestore_format::writer::{BackupOptions, VmBackup, Writer};
 use lodestore_nbd::{Client, Limits, serve_async};
 use lodestore_proto::agent::v1 as agent;
 use lodestore_proto::agent::v1::restore_image_plan_batch::Body;
+use proptest::prelude::*;
 use tokio::net::{UnixListener, UnixStream};
 use zeroize::Zeroizing;
 
@@ -509,4 +512,197 @@ fn vm_restore_image_reads_back() {
         let ((), got) = tokio::join!(server, client);
         assert!(got == data, "the export differs from the disk");
     });
+}
+
+fn synth(chunks: u64, tail: u64) -> (u64, Vec<agent::ChunkLoc>) {
+    let size = (chunks - 1) * C + tail;
+    let locs = (0..chunks)
+        .map(|i| {
+            let ulen = chunk_len(size, i).unwrap();
+            if i % 3 == 1 {
+                return agent::ChunkLoc {
+                    ulen,
+                    ..Default::default()
+                };
+            }
+            agent::ChunkLoc {
+                pack: (i % 4) as u32,
+                offset: (1 << 16) + (i as u32) * 5000,
+                enc_len: 900 + i as u32,
+                ulen,
+                id: vec![i as u8 + 1; 32],
+            }
+        })
+        .collect();
+    (size, locs)
+}
+
+fn entries(table: &ImageTable) -> Vec<ChunkEntry> {
+    (0..table.chunks())
+        .map(|i| table.entry(i).unwrap())
+        .collect()
+}
+
+#[test]
+fn vm_restore_image_resume() {
+    let (size, locs) = synth(8, 7);
+    let build = move |first| batches_of(NAME, size, &locs, first, 2);
+    run(false, async {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let pauses = [TINY; 3];
+
+        let mut whole = VecPlan::new(build.clone());
+        let want = fetch_table_with(
+            &mut whole,
+            NAME,
+            size,
+            &tmp.path().join("a"),
+            &cancel,
+            &pauses,
+        )
+        .await
+        .unwrap();
+        assert_eq!(whole.opened, [0]);
+
+        let mut cut = VecPlan::new(build.clone());
+        cut.cuts = vec![Some(2), None];
+        let got = fetch_table_with(
+            &mut cut,
+            NAME,
+            size,
+            &tmp.path().join("b"),
+            &cancel,
+            &pauses,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cut.opened,
+            [0, 2],
+            "the second opening starts where the file ends"
+        );
+        assert_eq!(entries(&got), entries(&want));
+        assert_eq!(
+            std::fs::metadata(tmp.path().join("b")).unwrap().len(),
+            table_bytes(size)
+        );
+
+        let (size, locs) = synth(8, 7);
+        let mut always = VecPlan::new(move |first| batches_of(NAME, size, &locs, first, 1));
+        always.cut_always = Some(2);
+        let path = tmp.path().join("c");
+        let err = fetch_table_with(&mut always, NAME, size, &path, &cancel, &pauses)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "restore_failed", "{err}");
+        assert_eq!(always.opened, [0, 1, 2, 3], "three pauses, then the error");
+        assert!(!path.exists(), "a failed table is removed");
+    });
+}
+
+fn head_of(b: &mut [agent::RestoreImagePlanBatch]) -> &mut agent::ImagePlanHead {
+    match b.first_mut().and_then(|x| x.body.as_mut()) {
+        Some(Body::Head(h)) => h,
+        _ => unreachable!("the stream starts with its head"),
+    }
+}
+
+fn run_of(b: &mut [agent::RestoreImagePlanBatch], n: usize) -> &mut agent::ImageChunkRun {
+    match b.get_mut(n).and_then(|x| x.body.as_mut()) {
+        Some(Body::Run(r)) => r,
+        _ => unreachable!("a run"),
+    }
+}
+
+const MUTATIONS: usize = 21;
+
+/// Breaks a valid stream of one-chunk runs (chunk 0 is data, chunk 1 a hole).
+fn mutate(kind: usize, b: &mut Vec<agent::RestoreImagePlanBatch>) {
+    match kind {
+        0 => run_of(b, 2).first += 1,
+        1 => run_of(b, 2).first -= 1,
+        2 => {
+            let extra = run_of(b, 1).locs[0].clone();
+            let at = b.len() - 1;
+            run_of(b, at).locs.push(extra);
+        }
+        3 => head_of(b).chunks += 1,
+        4 => head_of(b).size = MAX_IMAGE_SIZE + 1,
+        5 => head_of(b).disk = "scsi1".into(),
+        6 => head_of(b).size += 1,
+        7 => run_of(b, 1).locs[0].ulen += 1,
+        8 => run_of(b, 1).locs[0].enc_len = PACK_MAX_SIZE as u32,
+        9 => run_of(b, 1).locs[0].offset = PACK_MAX_SIZE as u32,
+        10 => run_of(b, 1).locs[0].id.truncate(31),
+        11 => {
+            let more = b[1].clone();
+            b.push(agent::RestoreImagePlanBatch { last: true, ..more });
+        }
+        12 => {
+            if let Some(last) = b.last_mut() {
+                last.last = false;
+            }
+        }
+        13 => {
+            let head = b[0].clone();
+            b.insert(1, head);
+        }
+        14 => b.swap(0, 1),
+        15 => {
+            let head = head_of(b);
+            (head.chunks, head.size) = (u64::MAX, u64::MAX);
+        }
+        16 => b[1].body = None,
+        17 => run_of(b, 2).locs[0].pack = 3,
+        18 => run_of(b, 1).locs[0].enc_len = 0,
+        19 => run_of(b, 2).locs[0].ulen = 0,
+        _ => {
+            let at = b.len() - 1;
+            b.insert(
+                at,
+                agent::RestoreImagePlanBatch {
+                    body: Some(Body::Run(agent::ImageChunkRun::default())),
+                    last: false,
+                },
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn vm_restore_image_hostile(chunks in 3u64..=6, tail in 1u64..=C, kind in 0usize..MUTATIONS) {
+        let (size, locs) = synth(chunks, tail);
+        let mut stream = batches_of(NAME, size, &locs, 0, 1);
+        mutate(kind, &mut stream);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("table");
+        let fetch = Disk {
+            size,
+            data: Vec::new(),
+            locs: Vec::new(),
+            packs: Arc::default(),
+            files: Arc::default(),
+            repo_id: [0; 16],
+            k_id: [0; 32],
+        }
+        .fetcher();
+        let outcome = run(false, async {
+            let mut plan = VecPlan::new(move |_| stream.clone());
+            plan.watch = Some((path.clone(), size));
+            fetch_table_with(&mut plan, NAME, size, &path, &AtomicBool::new(false), &[TINY; 3]).await
+        });
+        let code = outcome.err().map(|e| e.code);
+        prop_assert!(code.is_some(), "mutation {kind} was accepted");
+        prop_assert!(
+            matches!(code, Some("restore_plan_invalid" | "restore_failed")),
+            "mutation {kind}: {code:?}"
+        );
+        prop_assert!(!tmp.path().join("table").exists());
+        prop_assert_eq!(fetch.calls(), 0);
+    }
 }

@@ -180,6 +180,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "image_plan"
+path = "fuzz_targets/image_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "key_slot"
 path = "fuzz_targets/key_slot.rs"
 test = false
