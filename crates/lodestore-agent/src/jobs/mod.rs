@@ -29,6 +29,7 @@ pub mod ct_backup;
 pub mod ct_restore;
 pub(crate) mod distrusted;
 pub mod fetch;
+pub mod image_plan;
 pub(crate) mod own_shards;
 pub mod parent_table;
 pub mod priority;

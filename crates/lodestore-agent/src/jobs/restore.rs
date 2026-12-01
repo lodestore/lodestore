@@ -43,7 +43,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Skipped special entries listed one by one in the job log; the rest is a count.
 const MAX_SPECIAL_REPORTED: usize = 16;
 pub(super) const MAX_PLAN_MESSAGE: usize = 8 << 20;
-const PLAN_PAUSES: [Duration; 3] = [
+pub(super) const PLAN_PAUSES: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -106,7 +106,7 @@ impl GrpcPlan {
     }
 }
 
-fn plan_error(status: tonic::Status) -> PlanError {
+pub(super) fn plan_error(status: tonic::Status) -> PlanError {
     match status.code() {
         Code::Unavailable
         | Code::Unknown
@@ -194,7 +194,10 @@ fn io_abort(e: &std::io::Error, text: &str) -> Abort {
 }
 
 /// Resolves to `None` as soon as the flag is raised.
-async fn unless_cancelled<T>(flag: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
+pub(super) async fn unless_cancelled<T>(
+    flag: &AtomicBool,
+    work: impl Future<Output = T>,
+) -> Option<T> {
     tokio::select! {
         out = work => Some(out),
         () = async {
