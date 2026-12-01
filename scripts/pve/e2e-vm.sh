@@ -1235,6 +1235,7 @@ vm_filter_differential() {
   push "$vm_corpus" /root/vm-corpus.jsonl 0600
   push "$root/deploy/proxmox/t/check-filtered-vm-config.pl" /root/check-filtered-vm-config.pl 0755
   out=$(node perl /root/check-filtered-vm-config.pl /root/vm-corpus.jsonl 2>&1) || {
+    printf '%s\n' "$out" >"$logs/vm-filter-violations.log"
     printf '%s\n' "$out" | tail -n 60 >&2
     fail "the filter of VM configurations has violations against the parser of Proxmox VE"
   }
@@ -1313,7 +1314,7 @@ node_watch_nbd() {
   while [ ! -e "$stop" ] && [ "$SECONDS" -lt "$end" ]; do
     {
       echo "T $(date +%s)"
-      find /dev/disk -lname '*nbd*' 2>/dev/null | sed 's/^/LINK /'
+      find /dev/disk -lname '*nbd*' ! -path '/dev/disk/by-diskseq/*' 2>/dev/null | sed 's/^/LINK /'
       for dev in /sys/block/nbd*; do
         [ -e "$dev/pid" ] || continue
         name=${dev##*/}
