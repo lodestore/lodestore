@@ -45,6 +45,11 @@ const MAX_RANGE: u64 = 32 << 20;
 const MAX_REFRESH: usize = 4096;
 const ACCESS_COST: usize = 1024;
 const STREAM_DEPTH: usize = 4;
+/// How long a batch of the plan of a VM disk, or the error a plan ends with,
+/// waits for the agent to read it. The agent reads the whole plan of a disk
+/// into its table before it serves the disk, so a stall means it is gone, and
+/// the plan holds an `IMAGE_ENQUEUE` permit until it ends.
+pub const PLAN_SEND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The size of the entry head a plan sends: the node without its chunk ids and subtrees.
 pub(crate) fn image_entry_len(node: &pb::Node) -> usize {
@@ -391,8 +396,19 @@ fn supervise<T: Send + 'static>(
                 Status::internal("the restore plan stopped unexpectedly")
             }
         };
-        let _ = tx.send(Err(status)).await;
+        let _ = tokio::time::timeout(PLAN_SEND_TIMEOUT, tx.send(Err(status))).await;
     });
+}
+
+/// Sends one batch of a VM disk plan within [`PLAN_SEND_TIMEOUT`].
+async fn send_within<T>(tx: &mpsc::Sender<Result<T, Status>>, batch: T) -> Result<(), Status> {
+    match tokio::time::timeout(PLAN_SEND_TIMEOUT, tx.send(Ok(batch))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(Status::cancelled("the plan stream was closed")),
+        Err(_) => Err(Status::deadline_exceeded(
+            "the agent did not read the plan in time",
+        )),
+    }
 }
 
 struct ImagePlan {
@@ -410,10 +426,7 @@ impl ImagePlan {
             body: Some(body),
             last,
         };
-        self.tx
-            .send(Ok(batch))
-            .await
-            .map_err(|_| Status::cancelled("the plan stream was closed"))
+        send_within(&self.tx, batch).await
     }
 
     /// The locations of `window`, the chunks `first`, `first + 1`, ... of a disk of `size` bytes.
@@ -687,6 +700,24 @@ mod tests {
         assert!(image_entry_len(&dense) < 1024);
         assert!(check_image_entry(&dense, MAX_IMAGE_ENTRY).is_ok());
         assert!(check_image_entry(&dense, image_entry_len(&dense) - 1).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_plan_ends_and_frees_its_permit() {
+        static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        let sender = tx.clone();
+        let task = tokio::spawn(async move {
+            let _permit = PERMITS.acquire().await.map_err(internal)?;
+            loop {
+                send_within(&sender, 7u32).await?;
+            }
+        });
+        supervise(tx, "job".to_owned(), task);
+        tokio::time::sleep(PLAN_SEND_TIMEOUT * 3).await;
+        assert_eq!(PERMITS.available_permits(), 1, "the permit is held");
+        assert!(matches!(rx.recv().await, Some(Ok(7))));
+        assert!(rx.recv().await.is_none(), "the stream ends");
     }
 
     #[test]
