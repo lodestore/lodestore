@@ -2725,6 +2725,7 @@ fn db_server(kind: DatabaseKind, unreachable: bool, names: &[&str]) -> DatabaseS
                 })
                 .collect()
         },
+        mariadb: false,
     }
 }
 

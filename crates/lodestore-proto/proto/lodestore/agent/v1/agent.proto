@@ -172,6 +172,8 @@ message SourceFacts {
   bool truncated = 2;
   ProxmoxFacts proxmox = 3;
   repeated DatabaseServer databases = 4;
+  // restore.allow_db_in_place of the agent; information only.
+  bool db_in_place_allowed = 5;
 }
 
 message ProxmoxFacts {
@@ -254,6 +256,8 @@ message DatabaseServer {
   // a MySQL server.
   string server_id = 5;
   repeated Database databases = 6;
+  // A MariaDB server; server_id is then a UUID the agent keeps for it.
+  bool mariadb = 7;
 }
 
 message Database {
@@ -545,10 +549,26 @@ message OtherGuestConfirmation {
 }
 
 message DatabaseTarget {
-  // The database to restore into.
+  // A new database to restore into, or for a replacement the database with this
+  // name on the source cluster.
   string database = 1;
   // Write over the live database.
   bool in_place = 2;
+  DatabaseKind kind = 3;
+  // The server to restore into, as in DatabaseServer.server_id.
+  string server_id = 4;
+  uint32 port = 5;
+  // A replacement: the oid of the database that now carries the name `database`
+  // on the source cluster, as the user confirmed it.
+  uint32 expected_oid = 6;
+  // postgres, mysql or mariadb: the engine that wrote the snapshot.
+  string source_engine = 7;
+  string dump_client_version = 8;
+  // Creation properties from the snapshot metadata: encoding, lc_collate,
+  // lc_ctype, locale_provider and locale, or charset and collation.
+  map<string, string> create = 9;
+  // The db_size of the snapshot, for the free space check.
+  uint64 source_size = 10;
 }
 
 message RestoreStats {
@@ -561,6 +581,8 @@ message RestoreStats {
   GuestRestoreResult guest = 6;
   // Device nodes, FIFOs and sockets left out of a container files restore.
   uint64 special_skipped = 7;
+  // Set by a database restore.
+  DatabaseRestoreResult database = 8;
 }
 
 message DroppedConfigKey {
@@ -580,6 +602,23 @@ message GuestRestoreResult {
   uint32 root_host_uid = 8;
   string name = 9;
   repeated ConfigLine network = 10;
+}
+
+message DatabaseRestoreResult {
+  string database = 1;
+  bool replaced = 2;
+  // The name the replaced database was renamed to.
+  string before_name = 3;
+  // The first roles created by the restore; the count is roles_created_total.
+  repeated string roles_created = 4;
+  uint32 roles_created_total = 5;
+  // The path of the restore journal on the host.
+  string journal = 6;
+  // MySQL events restored in the disabled state.
+  uint32 events_disabled = 7;
+  // PostgreSQL database properties not applied to a new database: acl, settings,
+  // comment, connlimit.
+  repeated string props_not_applied = 8;
 }
 
 message RestorePlanRequest {

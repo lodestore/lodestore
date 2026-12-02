@@ -178,6 +178,7 @@ pub(crate) async fn collect(
         truncated: db_truncated || found.as_ref().is_some_and(|f| f.truncated),
         proxmox: found.map(|f| f.proxmox),
         databases,
+        db_in_place_allowed: false,
     }))
 }
 

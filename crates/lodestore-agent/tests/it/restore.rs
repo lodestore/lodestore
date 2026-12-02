@@ -2277,6 +2277,7 @@ async fn restore_refuses_a_target_it_cannot_run() {
         Target::Database(DatabaseTarget {
             database: "app".into(),
             in_place: false,
+            ..Default::default()
         }),
     ] {
         for (by_destination, in_place) in [(true, false), (true, true), (false, false)] {
