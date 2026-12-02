@@ -522,7 +522,7 @@ fn load_ids(path: &Path) -> Result<Ids, ScanFailed> {
     }
 }
 
-fn new_uuid() -> String {
+pub(crate) fn new_uuid() -> String {
     uuid::Uuid::now_v7().hyphenated().to_string()
 }
 

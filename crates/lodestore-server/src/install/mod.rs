@@ -217,4 +217,13 @@ mod tests {
         assert!(unit.contains(&"ProtectKernelModules=yes"));
         assert!(!SCRIPT.contains("ProtectKernelTunables=no"));
     }
+
+    #[test]
+    fn the_unit_lets_a_database_replace_finish() {
+        let unit: Vec<&str> = SCRIPT.lines().collect();
+        assert!(unit.contains(&"KillMode=mixed"));
+        assert!(unit.contains(&"TimeoutStopSec=12min"));
+        assert!(!SCRIPT.contains("KillMode=control-group"));
+        assert!(!SCRIPT.contains("KillMode=process"));
+    }
 }
