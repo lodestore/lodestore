@@ -6,7 +6,7 @@ use crate::ct_restore::{MemPlan, StoreFetch};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,6 +148,9 @@ impl TempPg {
         .status()
         .unwrap();
         assert!(status.success(), "initdb failed");
+        let hba = data.join("pg_hba.conf");
+        let rules = std::fs::read_to_string(&hba).unwrap();
+        std::fs::write(&hba, format!("local all backup scram-sha-256\n{rules}")).unwrap();
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
@@ -224,16 +227,66 @@ impl TempPg {
     }
 
     pub fn jobs(&self) -> DbJobs {
+        TempPg::jobs_for(&[self], FilePolicy::system())
+    }
+
+    /// The jobs of an agent whose host runs all of `clusters`.
+    pub fn jobs_for(clusters: &[&TempPg], file_policy: FilePolicy) -> DbJobs {
+        let mut discovery = Config::system();
+        discovery.pg_socket_dirs = clusters.iter().map(|c| c.socket_dir.clone()).collect();
+        discovery.pg_user = clusters[0].account.clone();
         DbJobs {
-            discovery: Config {
-                pg_socket_dirs: vec![self.socket_dir.clone()],
-                pg_user: self.account.clone(),
-                ..Config::system()
-            },
+            discovery,
             clients: ClientRoots::system(),
-            file_policy: FilePolicy::system(),
+            file_policy,
             hooks: DbHooks::default(),
             ..DbJobs::system()
+        }
+    }
+
+    pub fn sysid(&self) -> String {
+        self.psql(
+            "postgres",
+            "SELECT system_identifier FROM pg_control_system()",
+        )
+    }
+
+    pub fn oid(&self, db: &str) -> String {
+        self.psql(
+            "postgres",
+            &format!("SELECT oid FROM pg_database WHERE datname = '{db}'"),
+        )
+    }
+
+    /// A superuser `backup` that the cluster lets in only with a password
+    /// from a file, the file, and the `agent.yaml` that names it. Returns the
+    /// policy under which the agent accepts the file.
+    pub fn password_login(&self, secrets: &Path, agent: &TestAgent, password: &str) -> FilePolicy {
+        self.psql(
+            "postgres",
+            &format!("CREATE ROLE backup LOGIN SUPERUSER PASSWORD '{password}'"),
+        );
+        std::fs::create_dir_all(secrets).unwrap();
+        std::fs::set_permissions(secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let secrets = secrets.canonicalize().unwrap();
+        let file = secrets.join("pgpass");
+        std::fs::write(&file, format!("*:*:*:backup:{password}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::create_dir_all(&agent.paths.config_dir).unwrap();
+        let yaml = agent.paths.agent_yaml();
+        std::fs::write(
+            &yaml,
+            format!(
+                "databases:\n  postgres:\n    - port: {}\n      user: backup\n      password_file: {}\n",
+                self.port,
+                file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        FilePolicy {
+            owner: rustix::process::geteuid().as_raw(),
+            trust_from: secrets,
         }
     }
 }
@@ -373,6 +426,27 @@ fn db_target(plan: &Plan, name: &str, sysid: &str) -> DatabaseTarget {
     }
 }
 
+async fn backup(hub: &Arc<JobHub>, id: &str, sysid: &str, oid: &str) -> JobFinished {
+    hub.handle(ServerBody::JobAssign(JobAssign {
+        job_id: id.into(),
+        spec: Some(JobSpec {
+            policy_name: "db".into(),
+            source: Some(SourceSelector {
+                r#type: "postgres".into(),
+                ..Default::default()
+            }),
+            instance: Some(SourceInstance {
+                key: format!("postgres/{sysid}/{oid}"),
+                vmid: 0,
+            }),
+            max_runtime_s: 600,
+            ..Default::default()
+        }),
+        restore: None,
+    }));
+    wait(hub, id).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL server binaries"]
 async fn db_pg_backup_restore_roundtrip() {
@@ -505,4 +579,123 @@ async fn db_pg_backup_restore_roundtrip() {
     );
     assert_eq!(pg.psql("keepme", "SELECT count(*) FROM t"), "2");
     assert_eq!(std::fs::read_dir(&records).map_or(0, Iterator::count), 0);
+}
+
+fn table_md5(pg: &TempPg, db: &str, table: &str) -> String {
+    pg.psql(
+        db,
+        &format!("SELECT md5(string_agg(t::text, ',' ORDER BY t::text)) FROM {table} t"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_new_database_keeps_owner_and_closed_public() {
+    let (source, target) = (TempPg::start(), TempPg::start());
+    source.psql(
+        "postgres",
+        "CREATE ROLE app_owner LOGIN PASSWORD 'owner-secret'; CREATE ROLE app_user LOGIN",
+    );
+    source.psql("postgres", "CREATE DATABASE shop OWNER app_owner");
+    source.psql(
+        "shop",
+        "SET ROLE app_owner; \
+         CREATE TABLE items (id int PRIMARY KEY, name text); \
+         CREATE TABLE notes (id serial PRIMARY KEY, body text); \
+         INSERT INTO items SELECT g, 'item ' || g FROM generate_series(1, 500) g; \
+         INSERT INTO notes (body) VALUES ('привет'), ('')",
+    );
+    source.psql(
+        "postgres",
+        "REVOKE CONNECT, TEMP ON DATABASE shop FROM PUBLIC; \
+         GRANT CONNECT ON DATABASE shop TO app_user",
+    );
+    source.psql("postgres", "ALTER DATABASE shop SET work_mem = '64MB'");
+    source.psql("postgres", "COMMENT ON DATABASE shop IS 'x'");
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let policy = source.password_login(&dir.path().join("secrets"), &agent, "canary-9f2c");
+    let hub = JobHub::open_with_tick(&agent.paths, &agent.agent_id, PAUSE).unwrap();
+    hub.set_db(TempPg::jobs_for(&[&source, &target], policy));
+
+    let done = backup(&hub, "backup-1", &source.sysid(), &source.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let listed = snapshots(&agent).await;
+    let entry = &listed[0];
+    let (_, meta) = check_manifest(&entry.snapshot).unwrap();
+    assert_eq!(meta.owner.as_deref(), Some("app_owner"));
+    assert_eq!(meta.public_privs.as_deref(), Some("none"));
+    assert_eq!(
+        meta.db_extra
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .collect::<Vec<_>>(),
+        ["Acl", "Settings", "Comment"]
+    );
+
+    let plan = plan_of(&agent, &entry.id, &entry.snapshot).await;
+    let done = restore_into(
+        &agent,
+        &hub,
+        "restore-1",
+        &plan,
+        db_target(&plan, "shop_copy", &target.sysid()),
+    )
+    .await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let result = done.restore.unwrap().database.unwrap();
+    assert_eq!(result.props_not_applied, ["acl", "settings", "comment"]);
+    assert!(result.roles_created.iter().any(|r| r == "app_owner"));
+    assert!(result.roles_created.iter().any(|r| r == "app_user"));
+    assert_eq!(
+        usize::try_from(result.roles_created_total).unwrap(),
+        result.roles_created.len()
+    );
+
+    // The roles of the source exist as roles nobody can log in with.
+    assert_eq!(
+        target.psql(
+            "postgres",
+            "SELECT rolcanlogin, rolpassword IS NULL, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls \
+             FROM pg_authid WHERE rolname = 'app_owner'"
+        ),
+        "f|t|f|f|f|f|f"
+    );
+    assert_eq!(
+        target.psql(
+            "postgres",
+            "SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname IN ('app_owner', 'app_user')"
+        ),
+        "0"
+    );
+    assert_eq!(
+        target.psql(
+            "postgres",
+            "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop_copy'"
+        ),
+        "app_owner"
+    );
+    assert_eq!(
+        target.psql(
+            "postgres",
+            "SELECT count(*) FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a \
+             WHERE d.datname = 'shop_copy' AND a.grantee = 0"
+        ),
+        "0",
+        "PUBLIC holds a right on the new database"
+    );
+    assert_eq!(
+        target.psql(
+            "shop_copy",
+            "SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname = 'public'"
+        ),
+        "app_owner"
+    );
+    for table in ["items", "notes"] {
+        assert_eq!(
+            table_md5(&source, "shop", table),
+            table_md5(&target, "shop_copy", table)
+        );
+    }
 }

@@ -4,8 +4,12 @@
 
 use std::time::Duration;
 
-use lodestore_proto::agent::v1::{DatabaseRestoreResult, DatabaseTarget, JobFinished};
+use lodestore_proto::agent::v1::{
+    DatabaseRestoreResult, DatabaseTarget, JobEventLevel, JobFinished,
+};
 
+use super::props::{apply_new_props, close_new_database, extra_name};
+use super::roles::{ensure_roles, parse_globals_roles, role_exists};
 use super::{
     Cluster, PgLogin, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_cluster,
     major_of, query, text_of,
@@ -135,10 +139,56 @@ pub(crate) async fn restore_new(
         ));
     }
 
-    // Created and read back by one script: the oid is what makes the
-    // cleanup of a failed restore safe.
+    let globals = std::str::from_utf8(&files.side).map_err(|_| {
+        refuse(
+            "restore_failed",
+            "The globals of the snapshot are not text in UTF-8.",
+        )
+    })?;
+    let (roles_created, roles_total) =
+        ensure_roles(&login, &clients, &parse_globals_roles(globals)?).await?;
+    if roles_total > 0 {
+        ctx.event(
+            JobEventLevel::Info,
+            "db_roles_created",
+            b"",
+            "",
+            &format!(
+                "Created {roles_total} roles that the snapshot names and this server lacks, without login, password or attributes: {}.",
+                roles_created.join(", ")
+            ),
+        );
+    }
+    let owner_exists = match &files.meta.owner {
+        Some(owner) => role_exists(&login, &clients, owner).await?,
+        None => false,
+    };
+    if !owner_exists {
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_owner_missing",
+            b"",
+            "",
+            &format!(
+                "The owner of the source database is not known on this server; {name} stays with the account of the agent."
+            ),
+        );
+    }
+    let closing =
+        close_new_database(&name).map_err(|e| refuse("restore_failed", &e.to_string()))?;
+    let opening = apply_new_props(&name, &files.meta, owner_exists)
+        .map_err(|e| refuse("restore_failed", &e.to_string()))?;
+    let not_applied: Vec<String> = files
+        .meta
+        .db_extra
+        .iter()
+        .map(|e| extra_name(*e).to_string())
+        .collect();
+
+    // Created, closed to PUBLIC and read back by one script: the oid is what
+    // makes the cleanup of a failed restore safe.
     let script = format!(
-        "{create};\nSELECT oid FROM pg_catalog.pg_database WHERE datname = {};\n",
+        "{create};\n{closing}SELECT oid FROM pg_catalog.pg_database WHERE datname = {};\n",
         pg_text(&name)
     );
     let created = query(&login, &clients, "postgres", &script, CREATE_TIMEOUT)
@@ -190,7 +240,22 @@ pub(crate) async fn restore_new(
     }
 
     let cancel = ctx.cancel_flag();
-    let ended = stream_into_client(ctx, &login, &clients, &name, files).await;
+    if !not_applied.is_empty() {
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_props_not_applied",
+            b"",
+            "",
+            &format!(
+                "These properties of the source database are not applied to {name}: {}. They are applied only when a database is replaced under its own name.",
+                not_applied.join(", ")
+            ),
+        );
+    }
+    let ended = match open_new(&login, &clients, &opening).await {
+        Ok(()) => stream_into_client(ctx, &login, &clients, &name, files).await,
+        Err(why) => Err(why),
+    };
     let failure = match ended {
         Ok(()) => {
             if let Err(e) = records.remove(ctx.job_id()) {
@@ -199,6 +264,9 @@ pub(crate) async fn restore_new(
             return Ok(DatabaseRestoreResult {
                 database: name,
                 replaced: false,
+                roles_created,
+                roles_created_total: roles_total,
+                props_not_applied: not_applied,
                 ..Default::default()
             });
         }
@@ -225,6 +293,22 @@ pub(crate) async fn restore_new(
         "db_restore_failed",
         &format!("The restore into {name} failed: {failure} {removal}"),
     ))
+}
+
+/// The owner and the PUBLIC rights of the source, on the closed database.
+async fn open_new(login: &PgLogin, clients: &PgClients, sql: &str) -> Result<(), String> {
+    if sql.is_empty() {
+        return Ok(());
+    }
+    query(login, clients, "postgres", sql, CREATE_TIMEOUT)
+        .await
+        .map(drop)
+        .map_err(|e| {
+            format!(
+                "the owner and rights of the database could not be set: {}",
+                e.text()
+            )
+        })
 }
 
 /// Runs `pg_restore` and feeds it the dump; `Ok` only if the whole dump was

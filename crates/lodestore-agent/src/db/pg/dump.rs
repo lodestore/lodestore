@@ -8,6 +8,7 @@ use lodestore_format::db::{DbEngine, DbMeta, GlobalsMode, MAX_DB_SMALL_FILE};
 use lodestore_format::source::SourceKey;
 use lodestore_format::writer::Deadline;
 
+use super::props::read_source_props;
 use super::{
     Cluster, PgLogin, QUERY_TIMEOUT, client_refused, client_spec, find_cluster, pg_key, query,
     text_of,
@@ -152,6 +153,8 @@ fn read_globals(
     Ok(bytes)
 }
 
+const MAX_OWNER_BYTES: usize = 63;
+
 fn dump_failed(text: &str) -> Refused {
     refuse("db_dump_failed", text)
 }
@@ -199,7 +202,30 @@ pub(crate) async fn prepare(
                 "The database of this instance is not on the cluster any more.",
             )
         })?;
-    let (create, warnings) = create_props(&facts);
+    let (create, mut warnings) = create_props(&facts);
+    let props = read_source_props(&login, &clients, oid)
+        .await
+        .map_err(|e| e.refused("cannot read the properties of the database"))?
+        .ok_or_else(|| {
+            refuse(
+                "source_not_found",
+                "The database of this instance is not on the cluster any more.",
+            )
+        })?;
+    let owner = if (1..=MAX_OWNER_BYTES).contains(&props.owner.len())
+        && !props.owner.chars().any(char::is_control)
+    {
+        Some(props.owner)
+    } else {
+        warnings.push((
+            "db_owner_not_recorded".to_string(),
+            format!(
+                "The owner of {} is not recorded in the snapshot because its name does not fit the layout; a restore leaves the new database to the account of the agent.",
+                facts.name
+            ),
+        ));
+        None
+    };
     let meta = DbMeta {
         engine: DbEngine::Postgres,
         database: facts.name.clone(),
@@ -212,9 +238,9 @@ pub(crate) async fn prepare(
         globals: Some(GlobalsMode::Full),
         binlog: None,
         nontx: None,
-        owner: None,
-        public_privs: None,
-        db_extra: Vec::new(),
+        owner,
+        public_privs: Some(props.public_privs),
+        db_extra: props.db_extra,
     };
 
     let stop = StopFlag::watch(ctx.cancel_flag(), deadline);

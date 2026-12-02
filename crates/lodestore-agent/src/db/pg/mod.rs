@@ -17,10 +17,12 @@ use super::quote::{self, NameError};
 use super::{DbJobs, Refused, refuse};
 use crate::Paths;
 use crate::config::AgentSettings;
-use crate::discovery::{self, AUTH_RETRY_AFTER, ProbeMemo, scan_databases};
+use crate::discovery::{self, AUTH_RETRY_AFTER, Config, ProbeMemo, scan_databases};
 
 pub(crate) mod dump;
+pub(crate) mod props;
 pub(crate) mod restore;
+pub(crate) mod roles;
 
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const CREDENTIALS_LINK: &str = "https://lodestore.dev/docs/guides/postgresql/#credentials";
@@ -138,7 +140,10 @@ pub(crate) async fn find_cluster(
     server_id: &str,
 ) -> Result<Cluster, FindError> {
     let settings = AgentSettings::load(paths);
-    let config = db.discovery.clone();
+    let config = Config {
+        file_policy: db.file_policy.clone(),
+        ..db.discovery.clone().with_credentials(&settings.databases)
+    };
     let (servers, _) = scan_databases(&config, &ProbeMemo::new(AUTH_RETRY_AFTER)).await;
     let postgres: Vec<_> = servers
         .iter()
