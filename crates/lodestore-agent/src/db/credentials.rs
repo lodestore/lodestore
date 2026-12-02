@@ -373,4 +373,107 @@ mod tests {
         assert!(!logs.text().contains(CANARY));
         assert!(logs.text().contains("the client failed"));
     }
+
+    fn reason(path: &Path, policy: &FilePolicy) -> String {
+        match check_file(path, policy) {
+            Err(CredentialsError::Unsafe { reason, .. }) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn check_file_accepts_strict_files() {
+        let (_tmp, root) = tempdir();
+        let policy = policy(&root);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        chmod(&root.join("a"), 0o755);
+        chmod(&root.join("a/b"), 0o700);
+        for mode in [0o600, 0o400] {
+            let path = file(&root.join("a/b"), "secret", "x", mode);
+            check_file(&path, &policy).unwrap();
+        }
+    }
+
+    #[test]
+    fn check_file_rejects_bad_files() {
+        let (_tmp, root) = tempdir();
+        let policy = policy(&root);
+
+        let real = file(&root, "real", "x", 0o600);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(reason(&link, &policy).contains("symlink"));
+
+        let dir = root.join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        chmod(&dir, 0o600);
+        assert!(reason(&dir, &policy).contains("not a regular file"));
+
+        let fifo = root.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        chmod(&fifo, 0o600);
+        assert!(reason(&fifo, &policy).contains("not a regular file"));
+
+        for mode in [0o644, 0o700, 0o4600, 0o2600, 0o1600, 0o660] {
+            let path = file(&root, "wide", "x", mode);
+            assert!(reason(&path, &policy).contains("mode"), "{mode:o}");
+        }
+
+        let stranger = FilePolicy {
+            owner: policy.owner + 1,
+            ..policy.clone()
+        };
+        assert!(reason(&real, &stranger).contains("owned by"));
+
+        let missing = root.join("missing");
+        assert!(reason(&missing, &policy).contains("cannot be resolved"));
+        assert!(reason(Path::new("relative"), &policy).contains("cannot be resolved"));
+        assert!(reason(Path::new("/"), &policy).contains("not under"));
+    }
+
+    #[test]
+    fn check_file_rejects_writable_ancestor() {
+        let (_tmp, root) = tempdir();
+        let policy = policy(&root);
+        let inner = root.join("a/b");
+        std::fs::create_dir_all(&inner).unwrap();
+        let path = file(&inner, "secret", "x", 0o600);
+        check_file(&path, &policy).unwrap();
+
+        for mode in [0o777, 0o775, 0o757, 0o1777] {
+            chmod(&root.join("a"), mode);
+            let reason = reason(&path, &policy);
+            assert!(
+                reason.contains(&root.join("a").display().to_string())
+                    && reason.contains("writable by group or others"),
+                "{mode:o}: {reason}"
+            );
+        }
+        chmod(&root.join("a"), 0o755);
+        chmod(&root.join("a/b"), 0o770);
+        assert!(reason(&path, &policy).contains(&inner.display().to_string()));
+        chmod(&root.join("a/b"), 0o700);
+        check_file(&path, &policy).unwrap();
+
+        chmod(&root, 0o770);
+        assert!(reason(&path, &policy).contains("writable by group or others"));
+        chmod(&root, 0o700);
+
+        let dotdot = root.join("a/../a/b/secret");
+        assert!(reason(&dotdot, &policy).contains("symlink or .. component"));
+        let linked = root.join("via");
+        std::os::unix::fs::symlink(root.join("a"), &linked).unwrap();
+        assert!(reason(&linked.join("b/secret"), &policy).contains("symlink or .. component"));
+    }
 }
