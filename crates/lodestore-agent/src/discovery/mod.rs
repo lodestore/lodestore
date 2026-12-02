@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Paths;
 use crate::config::AgentSettings;
 use crate::pve::socket::DEFAULT_RUN_ROOT;
-pub(crate) use database::ProbeMemo;
+pub(crate) use database::{AUTH_RETRY_AFTER, ProbeMemo, account, scan_databases};
 
 pub const DISCOVERY_EVERY: Duration = Duration::from_secs(5 * 60);
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);

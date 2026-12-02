@@ -4,12 +4,105 @@
 
 #![allow(dead_code)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use lodestore_proto::agent::v1::JobFinished;
+
+use crate::discovery;
+use crate::jobs::failed;
+
 pub(crate) mod clients;
 pub(crate) mod credentials;
 pub(crate) mod mysql;
 pub(crate) mod pg;
 pub(crate) mod process;
 pub(crate) mod quote;
+pub(crate) mod recovery;
+
+pub use clients::ClientRoots;
+pub use credentials::FilePolicy;
+
+pub(crate) const REPLACE_STEP_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REPLACE_CRITICAL_BUDGET: Duration = Duration::from_secs(10 * 60);
+pub(crate) const CRITICAL_DRAIN: Duration =
+    Duration::from_secs(REPLACE_CRITICAL_BUDGET.as_secs() + 60);
+
+/// A job that ends before or instead of a snapshot or a restored database.
+pub(crate) type Refused = Box<JobFinished>;
+
+pub(crate) fn refuse(code: &str, text: &str) -> Refused {
+    Box::new(failed(code, text))
+}
+
+/// Switches only tests set: a job stops right after a step as if the agent
+/// had been killed, and the server, the disk and the clock are replaced.
+#[derive(Debug, Clone, Default)]
+pub struct DbHooks {
+    pub stop_after: Option<&'static str>,
+    pub free_bytes: Option<u64>,
+    pub sql_between_renames: Option<String>,
+    pub sql_after_swap: Option<String>,
+    pub step_timeout: Option<Duration>,
+    pub delay_after: Option<(&'static str, Duration)>,
+    pub swap_attempts: Option<u32>,
+}
+
+/// What database jobs need of the host: where servers and clients are and
+/// who may own a credentials file. Production uses [`DbJobs::system`].
+#[derive(Debug, Clone)]
+pub struct DbJobs {
+    pub discovery: discovery::Config,
+    pub clients: ClientRoots,
+    pub file_policy: FilePolicy,
+    pub hooks: DbHooks,
+    pub critical: Arc<AtomicUsize>,
+    pub stopping: Arc<AtomicBool>,
+}
+
+impl DbJobs {
+    pub fn system() -> DbJobs {
+        DbJobs {
+            discovery: discovery::Config::system(),
+            clients: ClientRoots::system(),
+            file_policy: FilePolicy::system(),
+            hooks: DbHooks::default(),
+            critical: Arc::default(),
+            stopping: Arc::default(),
+        }
+    }
+
+    /// Steps past the point of no return of a replacement hold this; a
+    /// stopping agent waits for the guards before it ends its clients.
+    pub(crate) fn enter_critical(&self) -> Result<CriticalGuard, Refused> {
+        self.critical.fetch_add(1, Ordering::SeqCst);
+        let guard = CriticalGuard(Arc::clone(&self.critical));
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(refuse(
+                "agent_stopped",
+                "The agent is stopping, so the replacement was not started.",
+            ));
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn critical_active(&self) -> bool {
+        self.critical.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn set_stopping(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct CriticalGuard(Arc<AtomicUsize>);
+
+impl Drop for CriticalGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod testing {
@@ -47,6 +140,53 @@ pub(crate) mod testing {
 
     pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         file(dir, name, &format!("#!/bin/sh\n{body}\n"), 0o755)
+    }
+
+    /// A local repository with writer keys and the files of an enrolled
+    /// agent, in `dir`.
+    pub(crate) async fn local_agent(dir: &Path) -> crate::Paths {
+        use lodestore_format::crypto::Entropy;
+        use lodestore_format::keys::KdfCost;
+        use lodestore_format::repo::{InitOptions, PendingInit};
+        use lodestore_format::store::LocalFsStore;
+
+        let repo_root = dir.join("repo");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let store = LocalFsStore::new(repo_root.clone());
+        let mut entropy = Entropy::os();
+        let pending = PendingInit::generate(
+            &mut entropy,
+            InitOptions {
+                kdf: KdfCost {
+                    memory_kib: 64,
+                    iterations: 1,
+                    parallelism: 1,
+                },
+                ..InitOptions::default()
+            },
+        )
+        .unwrap();
+        let config_hash = lodestore_format::config::config_hash(pending.config_bytes());
+        let writer_keys = pending.read_keys().write_keys(config_hash).to_file_text();
+        pending
+            .commit(&store, b"test-password", &mut entropy)
+            .await
+            .unwrap();
+        let paths = crate::Paths {
+            config_dir: dir.join("etc"),
+            state_dir: dir.join("var"),
+        };
+        crate::identity::write_private_file(&paths.writer_keys(), writer_keys.as_bytes()).unwrap();
+        crate::identity::write_json_file(
+            &paths.repository_json(),
+            &serde_json::json!({
+                "repository_id": "test",
+                "backend": "local",
+                "options": std::collections::BTreeMap::from([("path", repo_root.display().to_string())]),
+            }),
+        )
+        .unwrap();
+        paths
     }
 
     #[derive(Clone, Default)]
