@@ -569,6 +569,11 @@ message DatabaseTarget {
   map<string, string> create = 9;
   // The db_size of the snapshot, for the free space check.
   uint64 source_size = 10;
+  // The snapshot manifest the agent checks itself: a Snapshot message of the
+  // repository format with at least `paths` and `source` set. The agent takes
+  // the engine, the source server, the database name and the dump client from
+  // it, not from the other fields of this message.
+  bytes manifest = 11;
 }
 
 message RestoreStats {
