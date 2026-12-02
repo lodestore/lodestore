@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use lodestore_format::Error;
+use lodestore_format::config::{CHUNK_MAX_SIZE, CHUNK_MIN_SIZE};
 use lodestore_format::db::{
     self, BinlogState, DbEngine, DbExtra, DbMeta, GlobalsMode, MAX_DB_SMALL_FILE, NonTx, NonTxMode,
 };
@@ -290,7 +291,8 @@ async fn db_backup_failed_stream_writes_no_snapshot() {
 async fn db_backup_too_many_chunks() {
     let tmp = tempfile::tempdir().unwrap();
     let store = init_repo(&tmp.path().join("repo")).await;
-    let data = random_bytes(3 << 20, 3);
+    // More than two max-size chunks always needs a third; two min-size chunks never do.
+    let data = random_bytes(2 * CHUNK_MAX_SIZE as usize + (1 << 20), 3);
     let mut w = writer(&store).await;
     let err = w
         .backup_db_with_limit(
@@ -308,7 +310,7 @@ async fn db_backup_too_many_chunks() {
     let pending = w
         .backup_db_with_limit(
             pg_backup(Vec::new()),
-            &mut Cursor::new(&data[..1 << 20]),
+            &mut Cursor::new(&data[..2 * CHUNK_MIN_SIZE as usize]),
             BackupOptions::default(),
             &|_| {},
             2,
