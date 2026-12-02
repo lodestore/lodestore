@@ -1,4 +1,5 @@
 pub mod api;
+pub mod db_restore;
 pub mod guest_restore;
 pub mod restore;
 pub mod vm_restore;
@@ -265,6 +266,8 @@ pub struct RestoreInfo {
     pub started_by: String,
     /// The guest the restore creates or replaces; absent for a restore of files.
     pub guest: Option<guest_restore::GuestRestoreInfo>,
+    /// The database the restore creates or replaces; absent for a restore of files or a guest.
+    pub database: Option<db_restore::DbRestoreInfo>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Default)]
@@ -277,6 +280,8 @@ pub struct RestoreResultDto {
     pub bytes: u64,
     /// What the agent reports about the guest it restored.
     pub guest: Option<guest_restore::GuestResultDto>,
+    /// What the agent reports about the database it restored.
+    pub database: Option<db_restore::DbResultDto>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1157,7 +1162,11 @@ pub async fn load_download(state: &AppState, id: &str) -> Result<Option<JobDetai
 }
 
 fn restore_info(record: RestoreRecord, target_repository: &str) -> RestoreInfo {
+    let database = record
+        .database
+        .map(|d| db_restore::DbRestoreInfo::of(d, &record.source_hostname));
     RestoreInfo {
+        database,
         source_host_key: record
             .source_host_id
             .clone()

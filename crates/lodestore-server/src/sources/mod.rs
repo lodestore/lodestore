@@ -189,6 +189,8 @@ impl DbEngine {
 pub struct DbServer {
     pub kind: DbType,
     pub engine: DbEngine,
+    /// The system identifier (PostgreSQL) or server uuid (MySQL, MariaDB); empty for a server that was not reachable.
+    pub server_id: String,
     pub port: u16,
     pub version: Option<String>,
     pub unreachable: bool,
@@ -201,6 +203,8 @@ pub struct DbServer {
 struct StoredDbServer {
     kind: DbType,
     engine: Option<DbEngine>,
+    #[serde(default)]
+    server_id: String,
     port: u16,
     version: Option<String>,
     unreachable: bool,
@@ -215,6 +219,7 @@ impl From<StoredDbServer> for DbServer {
                 DbType::Postgres => DbEngine::Postgres,
                 DbType::Mysql => DbEngine::Mysql,
             }),
+            server_id: stored.server_id,
             port: stored.port,
             version: stored.version,
             unreachable: stored.unreachable,
@@ -629,6 +634,11 @@ fn db_server(
     Some(DbServer {
         kind,
         engine,
+        server_id: if server.unreachable {
+            String::new()
+        } else {
+            server.server_id.clone()
+        },
         port,
         version: clipped(&server.version, MAX_VERSION_BYTES),
         unreachable: server.unreachable,

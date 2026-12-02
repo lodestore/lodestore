@@ -569,6 +569,9 @@ async fn apply_finished(
             if let Some(guest) = &r.guest {
                 stats["guest"] = serde_json::json!(crate::jobs::guest_restore::guest_result(guest));
             }
+            if let Some(database) = &r.database {
+                stats["database"] = serde_json::json!(crate::jobs::db_restore::db_result(database));
+            }
             stats.to_string()
         })
     } else {

@@ -17,7 +17,7 @@ fn facts_path(snapshot: &str) -> String {
 }
 
 /// A database snapshot as the catalog knows it after its job linked it.
-async fn db_snapshot(
+pub(crate) async fn db_snapshot(
     ts: &TestServer,
     repo: &str,
     host: &Host,

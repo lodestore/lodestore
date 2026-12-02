@@ -189,7 +189,7 @@ pub(crate) fn facts_of(meta: &DbMeta, files: &DbFiles<'_>) -> DbSnapshotFacts {
     }
 }
 
-fn unreadable(error: &FormatError) -> ApiError {
+pub(crate) fn unreadable(error: &FormatError) -> ApiError {
     ApiError::Unprocessable(
         "db_snapshot_unreadable",
         format!("The database snapshot cannot be read: {error}."),

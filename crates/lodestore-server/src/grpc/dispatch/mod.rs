@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::RepositoryUnavailable;
 use crate::db::now_ms;
 use crate::grpc::registry::{
-    CAP_GC, CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM, CAP_LIMITS, CAP_RESTORE,
+    CAP_DB_RESTORE, CAP_GC, CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM, CAP_LIMITS, CAP_RESTORE,
 };
 use crate::jobs::guest_restore::REPLACE_TTL_MS;
 use crate::jobs::restore::{GuestRestoreKind, RestoreRecord};
@@ -238,11 +238,24 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 .await?;
                 continue;
             }
+            if record.as_ref().is_some_and(|r| r.database.is_some())
+                && !state.registry.supports(&host_id, CAP_DB_RESTORE)
+            {
+                fail_job(
+                    state,
+                    &job_id,
+                    "restore_agent_outdated",
+                    "Update the agent on this host to restore databases to it.",
+                )
+                .await?;
+                continue;
+            }
             let queued_at: i64 = row.try_get("queued_at")?;
-            if record
-                .as_ref()
-                .and_then(|r| r.guest.as_ref())
-                .is_some_and(|g| g.replace)
+            let replaces = |r: &RestoreRecord| {
+                r.guest.as_ref().is_some_and(|g| g.replace)
+                    || r.database.as_ref().is_some_and(|d| d.replace)
+            };
+            if record.as_ref().is_some_and(replaces)
                 && now_ms().saturating_sub(queued_at) > REPLACE_TTL_MS
             {
                 fail_job(
