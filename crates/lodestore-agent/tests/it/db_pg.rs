@@ -3137,3 +3137,275 @@ async fn db_pg_restore_open_database_survives_repair_without_state() {
         "{record}"
     );
 }
+
+/// The name of the temporary database of a replacement of `db`, if one exists.
+fn temp_database(pg: &TempPg, db: &str) -> Option<String> {
+    let found = pg.psql(
+        "postgres",
+        &format!(
+            "SELECT coalesce(string_agg(datname, ','), '') FROM pg_database WHERE datname LIKE '{db}\\_restoring\\_%'"
+        ),
+    );
+    (!found.is_empty()).then_some(found)
+}
+
+/// `{db}_restoring_YYYY_MM_DD`, an optional `_2` to `_9`, and four hex digits.
+fn is_unguessable_temp(name: &str, db: &str) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("{db}_restoring_")) else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('_').collect();
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str| {
+        s.len() == 4
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    match parts.as_slice() {
+        [y, m, d, h] => digits(y, 4) && digits(m, 2) && digits(d, 2) && hex(h),
+        [y, m, d, n, h] => {
+            digits(y, 4)
+                && digits(m, 2)
+                && digits(d, 2)
+                && n.len() == 1
+                && ('2'..='9').contains(&n.chars().next().unwrap_or('0'))
+                && hex(h)
+        }
+        _ => false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_temp_closed_and_unguessable() {
+    let rig = Rig::start_with(false, limited_shop).await;
+    let hub = rig.hub(DbHooks {
+        delay_after: Some(("restoring", Duration::from_secs(8))),
+        ..Default::default()
+    });
+    start_restore(&rig.agent, &hub, "replace-1", &rig.plan, rig.target());
+    until("the temporary database was not created", || {
+        temp_database(&rig.pg, "shop").is_some()
+    })
+    .await;
+    let temp = temp_database(&rig.pg, "shop").unwrap();
+    assert!(is_unguessable_temp(&temp, "shop"), "{temp}");
+    assert_eq!(db_conn_limit(&rig.pg, &temp), "0");
+    assert_eq!(public_rights(&rig.pg, &temp), "none");
+    assert!(
+        rig.pg.try_psql_limited(&temp, "SELECT 1").is_err(),
+        "a role without SUPERUSER got into the temporary database"
+    );
+
+    let done = wait(&hub, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert_eq!(db_conn_limit(&rig.pg, "shop"), "-1");
+    assert!(rig.allows_connections("shop"));
+    assert!(temp_database(&rig.pg, "shop").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_leaves_a_database_the_dba_closed() {
+    let rig = Rig::start(false).await;
+    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+
+    // The DBA closes `shop` while the snapshot is restored: the job gives up
+    // and does not open what it did not close.
+    let hub = rig.hub(DbHooks {
+        delay_after: Some(("restoring", Duration::from_secs(6))),
+        ..Default::default()
+    });
+    start_restore(&rig.agent, &hub, "replace-1", &rig.plan, rig.target());
+    until("the temporary database was not created", || {
+        temp_database(&rig.pg, "shop").is_some()
+    })
+    .await;
+    rig.pg.psql(
+        "postgres",
+        "ALTER DATABASE shop WITH ALLOW_CONNECTIONS false",
+    );
+    let done = wait(&hub, "replace-1").await;
+    assert_eq!(done.error_code, "db_restore_pending", "{done:?}");
+    assert!(!rig.allows_connections("shop"), "{done:?}");
+    assert!(
+        !done.error_message.contains("accepts connections"),
+        "{done:?}"
+    );
+    assert_eq!(databases(&rig.pg), "postgres,shop,template0,template1");
+    assert_eq!(rig.pg.oid("shop"), oid);
+
+    // The agent stops while it restores, the DBA closes `shop`, the repair
+    // removes the temporary database and leaves `shop` as the DBA left it.
+    rig.pg.psql(
+        "postgres",
+        "ALTER DATABASE shop WITH ALLOW_CONNECTIONS true",
+    );
+    let hub = rig.hub(DbHooks {
+        stop_after: Some("restoring"),
+        ..Default::default()
+    });
+    let done = rig.replace(&hub, "replace-2").await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    rig.pg.psql(
+        "postgres",
+        "ALTER DATABASE shop WITH ALLOW_CONNECTIONS false",
+    );
+    rig.repair().await;
+    assert!(!rig.allows_connections("shop"));
+    assert_eq!(databases(&rig.pg), "postgres,shop,template0,template1");
+    assert_eq!(table_md5(&rig.pg, "shop", "items"), md5);
+    let record = record_of(&rig.agent, "replace-2");
+    assert_eq!(
+        outcome_code(&record),
+        Some("db_replace_interrupted"),
+        "{record}"
+    );
+    assert!(
+        !record["outcome"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("accepts connections"),
+        "{record}"
+    );
+}
+
+impl TempPg {
+    /// A second cluster that is a copy of this one: the same
+    /// `system_identifier`, a directory, a socket and a port of its own.
+    fn clone_cluster(&mut self) -> TempPg {
+        self.stop();
+        let dir = tempfile::Builder::new()
+            .prefix("lspg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        let (data, socket_dir) = (root.join("data"), root.join("sock"));
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some((uid, gid)) = self.ids {
+            for path in [&root, &socket_dir] {
+                std::os::unix::fs::chown(path, Some(uid), Some(gid)).unwrap();
+            }
+        }
+        let status = Command::new("cp")
+            .arg("-a")
+            .arg(&self.data)
+            .arg(&data)
+            .status()
+            .unwrap();
+        assert!(status.success(), "cp of the data directory failed");
+        self.restart();
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let child = spawn_postgres(&self.bin, &data, &socket_dir, port, self.ids);
+        let pg = TempPg {
+            _dir: dir,
+            socket_dir,
+            port,
+            account: self.account.clone(),
+            bin: self.bin.clone(),
+            data,
+            child: Some(child),
+            ids: self.ids,
+        };
+        pg.wait_ready();
+        pg
+    }
+}
+
+/// The PostgreSQL servers the listing of the agent shows: port and identifier.
+async fn listed_servers(jobs: &DbJobs, agent: &TestAgent) -> Vec<(u32, String)> {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let found = lodestore_agent::discovery::Discovery::spawn(
+        jobs.discovery.clone(),
+        agent.paths.clone(),
+        stop.clone(),
+    );
+    let mut facts = None;
+    until("discovery found nothing", || {
+        facts = found.current();
+        facts.is_some()
+    })
+    .await;
+    stop.cancel();
+    facts
+        .unwrap()
+        .databases
+        .iter()
+        .map(|server| (server.port, server.server_id.clone()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_cluster_by_identifier_and_port() {
+    let mut first = TempPg::start();
+    shop(&first);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let sysid = first.sysid();
+    let done = backup(
+        &hub_for(&agent, first.jobs()),
+        "backup-1",
+        &sysid,
+        &first.oid("shop"),
+    )
+    .await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+
+    let second = first.clone_cluster();
+    assert_eq!(second.sysid(), sysid);
+    let jobs = TempPg::jobs_for(&[&first, &second], FilePolicy::system());
+    let listed = listed_servers(&jobs, &agent).await;
+    assert_eq!(
+        listed,
+        [(u32::from(first.port), sysid.clone())],
+        "the listing shows one server of this identifier"
+    );
+
+    let on_second = |name: &str| DatabaseTarget {
+        port: u32::from(second.port),
+        ..db_target(&plan, name, &sysid)
+    };
+    let hub = hub_for(&agent, jobs.clone());
+    let done = restore_into(&agent, &hub, "restore-1", &plan, on_second("shop_second")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert!(databases(&second).contains("shop_second"));
+    assert!(!databases(&first).contains("shop_second"));
+
+    // The agent stops while it restores into the second cluster: the record
+    // names that cluster, and the repair works there only.
+    let crashing = hub_for(
+        &agent,
+        DbJobs {
+            hooks: DbHooks {
+                stop_after: Some("restoring"),
+                ..Default::default()
+            },
+            ..jobs.clone()
+        },
+    );
+    let done = restore_into(&agent, &crashing, "crash-1", &plan, on_second("shop_half")).await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    assert!(databases(&second).contains("shop_half"));
+    let record = record_of(&agent, "crash-1");
+    assert_eq!(
+        record["data_dir"],
+        second.data.to_str().unwrap(),
+        "{record}"
+    );
+    first.psql("postgres", "CREATE DATABASE shop_half");
+    lodestore_agent::db::repair_at_start(&agent.paths, &jobs, Duration::from_secs(60)).await;
+    assert!(!databases(&second).contains("shop_half"));
+    assert!(databases(&first).contains("shop_half"));
+    let record = record_of(&agent, "crash-1");
+    assert_eq!(
+        outcome_code(&record),
+        Some("db_restore_interrupted"),
+        "{record}"
+    );
+}

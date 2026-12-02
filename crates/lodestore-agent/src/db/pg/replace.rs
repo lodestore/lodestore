@@ -661,6 +661,7 @@ pub(crate) async fn replace(
         started: None,
     };
     run.hook("restoring")?;
+    run.delay("restoring").await;
 
     ctx.event(
         JobEventLevel::Info,
