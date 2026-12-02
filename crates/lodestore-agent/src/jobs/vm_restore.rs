@@ -1176,9 +1176,14 @@ impl<'a, F: PackFetcher> Volumes<'a, F> {
         for device in devices {
             let attached = self.init(&device).await;
             self.close().await;
-            if let Err((code, text)) = attached {
-                return Err(refuse(&code, &text));
-            }
+            let path = attached.map_err(|(code, text)| refuse(&code, &text))?;
+            self.ctx.event(
+                JobEventLevel::Info,
+                "restore_nbd_probe",
+                b"",
+                "",
+                &format!("{device}: test attach on {} before qm", path.display()),
+            );
             if let Some(open) = &self.open {
                 return Err(refuse(
                     "restore_nbd_failed",

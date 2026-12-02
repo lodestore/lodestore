@@ -1923,6 +1923,18 @@ async fn vm_restore_replace_qm_fails() {
             "detach /dev/nbd1"
         ]
     );
+    let probes: Vec<String> = ran
+        .msgs
+        .iter()
+        .filter_map(|m| match &m.body {
+            Some(pb::agent_message::Body::JobEvents(e)) => Some(e.events.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|e| e.kind == "restore_nbd_probe")
+        .map(|e| e.message.clone())
+        .collect();
+    assert_eq!(probes, ["drive-scsi0: test attach on /dev/nbd0 before qm"]);
     assert!(lab.clean(), "something of the restore is left");
 
     let started = lab.start(

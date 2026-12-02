@@ -194,7 +194,7 @@ fn checksum_blocking(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::install_command;
+    use super::{SCRIPT, install_command};
 
     #[test]
     fn command_requires_https_unless_the_server_is_plain_http() {
@@ -206,5 +206,15 @@ mod tests {
             install_command("http://lode:8080", "T"),
             "curl -fsSL http://lode:8080/install.sh | sh -s -- --insecure --join T"
         );
+    }
+
+    /// Outside a Proxmox VE node the agent cannot write /proc/sys; only the
+    /// drop-in of `lodestore-agent pve install` lifts that.
+    #[test]
+    fn the_unit_protects_kernel_tunables() {
+        let unit: Vec<&str> = SCRIPT.lines().collect();
+        assert!(unit.contains(&"ProtectKernelTunables=yes"));
+        assert!(unit.contains(&"ProtectKernelModules=yes"));
+        assert!(!SCRIPT.contains("ProtectKernelTunables=no"));
     }
 }

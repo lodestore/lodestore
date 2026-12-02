@@ -10,9 +10,11 @@
 # `vm-lifecycle` (RAM snapshots,
 # hibernation, disk move, writes during a backup, a shared disk),
 # `vm-storage` (one machine per storage type), `vm-restore` and `vm-restore-disks`
-# (restore of a machine on one node: a Debian guest that boots, a replace, the
-# refusals, then the disk types, a guest LVM on the whole disk and a stalled
-# bucket) and `ceph` (one attempt).
+# (restore of a machine on one node: the sandbox of the agent unit, a Debian
+# guest that boots, a replace, the
+# refusals, then the disk types, a guest LVM on the whole disk, a stalled
+# bucket and the checks before a replace: a busy device, a thin pool without
+# room, nbd with partitions) and `ceph` (one attempt).
 #
 # Builds the server, the agent and lode, boots the lab with nested-pve.sh while
 # they build, runs MinIO and the server on this machine and the agent on the
