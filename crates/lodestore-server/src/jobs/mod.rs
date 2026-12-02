@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use lodestore_format::locks::DEFAULT_MAX_RUNTIME;
-use lodestore_policy::source::{DatabaseSource, ProxmoxGuests, Source, normalized};
+use lodestore_policy::source::{
+    DatabaseSource, NonTransactional, ProxmoxGuests, Source, normalized,
+};
 use lodestore_policy::{BackupPolicy, Hook, IoniceClass, Limits, parse_duration, parse_rate};
 use lodestore_proto::agent::v1::{
     ConflictPolicy, Hook as ProtoHook, IoniceClass as ProtoIonice, JobSpec, Limits as ProtoLimits,
@@ -479,6 +481,10 @@ pub fn selector_of(source: &Source) -> SourceSelector {
         Source::Postgres(d) | Source::Mysql(d) => {
             selector.databases = d.databases.clone();
             selector.exclude_databases = d.exclude_databases.clone();
+            selector.non_transactional = d
+                .non_transactional
+                .map(|n| n.as_str().to_string())
+                .unwrap_or_default();
         }
     }
     selector
@@ -498,15 +504,25 @@ pub(crate) fn source_of(spec: &JobSpec) -> Result<Option<Source>, UnknownSource>
         tags: selector.tags.clone(),
         verify_every: Some(selector.verify_every).filter(|n| *n > 0),
     };
-    let databases = || DatabaseSource {
+    let databases = |non_transactional| DatabaseSource {
         databases: selector.databases.clone(),
         exclude_databases: selector.exclude_databases.clone(),
+        non_transactional,
     };
     match selector.r#type.as_str() {
         "proxmox-vm" => Ok(Some(Source::ProxmoxVm(guests()))),
         "proxmox-ct" => Ok(Some(Source::ProxmoxCt(guests()))),
-        "postgres" => Ok(Some(Source::Postgres(databases()))),
-        "mysql" => Ok(Some(Source::Mysql(databases()))),
+        "postgres" => Ok(Some(Source::Postgres(databases(None)))),
+        "mysql" => {
+            let non_transactional = match selector.non_transactional.as_str() {
+                "" => None,
+                "warn" => Some(NonTransactional::Warn),
+                "lock" => Some(NonTransactional::Lock),
+                "fail" => Some(NonTransactional::Fail),
+                _ => return Err(UnknownSource),
+            };
+            Ok(Some(Source::Mysql(databases(non_transactional))))
+        }
         _ => Err(UnknownSource),
     }
 }
@@ -1296,6 +1312,9 @@ mod tests {
             "  source:\n    type: proxmox-ct\n    pool: prod\n",
             "  source:\n    type: postgres\n    databases: [app]\n",
             "  source:\n    type: mysql\n    excludeDatabases: [scratch]\n",
+            "  source:\n    type: mysql\n    databases: [app]\n    nonTransactional: warn\n",
+            "  source:\n    type: mysql\n    databases: [app]\n    nonTransactional: lock\n",
+            "  source:\n    type: mysql\n    databases: [app]\n    nonTransactional: fail\n",
         ] {
             let policy = policy(spec);
             let sent = job_spec(&policy);
@@ -1321,5 +1340,24 @@ mod tests {
             ..Default::default()
         };
         assert!(source_of(&unknown).is_err());
+        let odd = JobSpec {
+            source: Some(SourceSelector {
+                r#type: "mysql".to_string(),
+                non_transactional: "ignore".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(source_of(&odd).is_err());
+    }
+
+    #[test]
+    fn non_transactional_reaches_the_selector() {
+        let mut policy = policy("  source:\n    type: mysql\n    databases: [app]\n");
+        assert_eq!(job_spec(&policy).source.unwrap().non_transactional, "");
+        policy = self::policy(
+            "  source:\n    type: mysql\n    databases: [app]\n    nonTransactional: lock\n",
+        );
+        assert_eq!(job_spec(&policy).source.unwrap().non_transactional, "lock");
     }
 }

@@ -9715,6 +9715,16 @@
             "items": {
               "type": "string"
             }
+          },
+          "nonTransactional": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NonTransactional"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -13392,6 +13402,15 @@
             }
           }
         }
+      },
+      "NonTransactional": {
+        "type": "string",
+        "description": "What a MySQL backup does with tables that cannot be dumped in one consistent transaction.",
+        "enum": [
+          "warn",
+          "lock",
+          "fail"
+        ]
       },
       "OfferedHostKeyDto": {
         "type": "object",

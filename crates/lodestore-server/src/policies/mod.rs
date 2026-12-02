@@ -56,7 +56,10 @@ pub fn changes_retained_content(old: &BackupPolicy, new: &BackupPolicy) -> bool 
         || old.one_file_system != new.one_file_system
         || old.exclude_caches != new.exclude_caches
         || old.repository != new.repository
-        || source::normalized(&old.source) != source::normalized(&new.source)
+        || !source::same_instances(
+            source::normalized(&old.source),
+            source::normalized(&new.source),
+        )
 }
 
 fn zone(policy: &BackupPolicy) -> &str {
@@ -1329,6 +1332,10 @@ mod tests {
             Just(Some(Source::Postgres(databases(&["a"])))),
             Just(Some(Source::Postgres(databases(&["b"])))),
             Just(Some(Source::Mysql(databases(&["a"])))),
+            Just(Some(Source::Mysql(DatabaseSource {
+                non_transactional: Some(lodestore_policy::NonTransactional::Lock),
+                ..databases(&["a"])
+            }))),
         ]
     }
 
@@ -1380,10 +1387,10 @@ mod tests {
             old.spec.source = sources.0;
             new.spec.source = sources.1;
             if !changes_retained_content(&old, &new) {
-                prop_assert_eq!(
+                prop_assert!(lodestore_policy::source::same_instances(
                     lodestore_policy::source::normalized(&old.spec.source),
                     lodestore_policy::source::normalized(&new.spec.source)
-                );
+                ));
                 prop_assert_eq!(selected(&old, &tree), selected(&new, &tree));
                 prop_assert_eq!(old.spec.one_file_system, new.spec.one_file_system);
                 prop_assert_eq!(old.spec.exclude_caches, new.spec.exclude_caches);

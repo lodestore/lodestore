@@ -322,6 +322,8 @@ message SourceSelector {
   repeated string exclude_databases = 6;
   // Backups of a virtual machine between two verification reads; 0 is the default.
   uint32 verify_every = 7;
+  // MySQL tables that cannot be dumped in one transaction: empty is warn, otherwise lock or fail.
+  string non_transactional = 8;
 }
 
 enum IoniceClass {

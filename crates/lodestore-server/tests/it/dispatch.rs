@@ -2752,6 +2752,7 @@ fn dispatch_agent_and_server_agree_on_missing_sources() {
     let dbs = |databases: &[&str], exclude: &[&str]| DatabaseSource {
         databases: databases.iter().map(|d| d.to_string()).collect(),
         exclude_databases: exclude.iter().map(|d| d.to_string()).collect(),
+        non_transactional: None,
     };
     let vm = |g| Source::ProxmoxVm(g);
     let ct = |g| Source::ProxmoxCt(g);
