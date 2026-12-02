@@ -17,7 +17,7 @@ use super::{
 use crate::Paths;
 use crate::db::clients::PgClients;
 use crate::db::quote::{pg_ident, pg_literal, pg_text};
-use crate::db::recovery::{Outcome, Record, Records, Repair, unrepaired};
+use crate::db::recovery::{Outcome, Record, Records, Repair, complete, unrepaired};
 use crate::db::{DbJobs, Refused, refuse};
 use crate::db::{
     clients::pg_clients,
@@ -38,7 +38,9 @@ fn safe_property(value: &str) -> bool {
 }
 
 /// `CREATE DATABASE` from `template0` with the properties of the snapshot;
-/// only values of the allowed characters ever reach the statement.
+/// only values of the allowed characters ever reach the statement. The
+/// database is born with `CONNECTION LIMIT 0`, which keeps every role but a
+/// superuser out from the first moment, whatever PUBLIC may connect to.
 pub(super) fn create_sql(name: &str, files: &PlanFiles<'_>, major: u32) -> Result<String, Refused> {
     let ident = pg_ident(name).map_err(|e| refuse("restore_failed", &e.to_string()))?;
     let create = &files.meta.create;
@@ -89,6 +91,7 @@ pub(super) fn create_sql(name: &str, files: &PlanFiles<'_>, major: u32) -> Resul
             ));
         }
     }
+    sql.push_str(" CONNECTION LIMIT 0");
     Ok(sql)
 }
 
@@ -272,9 +275,11 @@ pub(crate) async fn restore_new(
             ),
         );
     }
+    let owner = files.meta.owner.clone().filter(|_| owner_exists);
+    let public_privs = files.meta.public_privs.clone();
     let closing =
         close_new_database(&name).map_err(|e| refuse("restore_failed", &e.to_string()))?;
-    let opening = apply_new_props(&name, &files.meta, owner_exists)
+    let opening = apply_new_props(&name, owner.as_deref(), public_privs.as_deref())
         .map_err(|e| refuse("restore_failed", &e.to_string()))?;
     let not_applied: Vec<String> = files
         .meta
@@ -283,8 +288,10 @@ pub(crate) async fn restore_new(
         .map(|e| extra_name(*e).to_string())
         .collect();
 
-    // Created, closed to PUBLIC and read back by one script: the oid is what
-    // makes the cleanup of a failed restore safe.
+    // Created without room for any connection, closed to PUBLIC and read back
+    // by one script: the oid is what makes the cleanup of a failed restore
+    // safe. The database stays with the account of the agent, and closed,
+    // until the dump is in.
     let script = format!(
         "{create};\n{closing}SELECT oid FROM pg_catalog.pg_database WHERE datname = {};\n",
         pg_text(&name)
@@ -320,6 +327,8 @@ pub(crate) async fn restore_new(
     record.port = login.port;
     record.created = Some(name.clone());
     record.created_oid = Some(oid);
+    record.owner = owner;
+    record.public_privs = public_privs;
     if let Err(e) = records.write(&mut record) {
         let removed = drop_own(&login, &clients, &name, oid).await;
         return Err(refuse(
@@ -350,33 +359,26 @@ pub(crate) async fn restore_new(
             ),
         );
     }
-    let ended = match open_new(&login, &clients, &opening).await {
-        Ok(()) => stream_into_client(ctx, &login, &clients, &name, files).await,
-        Err(why) => Err(why),
-    };
-    let failure = match ended {
+    let failure = match stream_into_client(ctx, &login, &clients, &name, files).await {
         Ok(()) => {
-            for step in ["loaded", "opened", "restored"] {
-                if let Some((at, pause)) = db.hooks.delay_after
-                    && at == step
-                {
-                    tokio::time::sleep(pause).await;
-                }
-                if db.hooks.stop_after == Some(step) {
-                    return Err(refuse("agent_stopped", "Stopped by a test hook."));
-                }
+            return Restored {
+                ctx,
+                login: &login,
+                clients: &clients,
+                records,
+                record,
+                opening,
+                result: DatabaseRestoreResult {
+                    database: name,
+                    replaced: false,
+                    roles_created,
+                    roles_created_total: roles_total,
+                    props_not_applied: not_applied,
+                    ..Default::default()
+                },
             }
-            if let Err(e) = records.remove(ctx.job_id()) {
-                tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
-            }
-            return Ok(DatabaseRestoreResult {
-                database: name,
-                replaced: false,
-                roles_created,
-                roles_created_total: roles_total,
-                props_not_applied: not_applied,
-                ..Default::default()
-            });
+            .finish()
+            .await;
         }
         Err(failure) => failure,
     };
@@ -403,11 +405,9 @@ pub(crate) async fn restore_new(
     ))
 }
 
-/// The owner and the PUBLIC rights of the source, on the closed database.
+/// The opening of a restored database: owner, rights of PUBLIC and the end
+/// of `CONNECTION LIMIT 0`, as one script that can be run again.
 async fn open_new(login: &PgLogin, clients: &PgClients, sql: &str) -> Result<(), String> {
-    if sql.is_empty() {
-        return Ok(());
-    }
     query(login, clients, "postgres", sql, CREATE_TIMEOUT)
         .await
         .map(drop)
@@ -417,6 +417,138 @@ async fn open_new(login: &PgLogin, clients: &PgClients, sql: &str) -> Result<(),
                 e.text()
             )
         })
+}
+
+/// What the record of a restore says after `pg_restore` ended well.
+enum Tracking {
+    /// `step = loaded` is on disk.
+    Loaded,
+    /// The record could not be updated and was removed.
+    Gone,
+    /// The record could neither be updated nor removed; it still says
+    /// `restoring`. The text is why.
+    Stale(String),
+}
+
+/// A restore into a new database after `pg_restore` exited with 0: the dump
+/// is in, and from the first step on the repair never drops the database.
+struct Restored<'a> {
+    ctx: &'a JobCtx,
+    login: &'a PgLogin,
+    clients: &'a PgClients,
+    records: Records,
+    record: Record,
+    opening: String,
+    result: DatabaseRestoreResult,
+}
+
+impl Restored<'_> {
+    fn stopped(&self, step: &str) -> Result<(), Refused> {
+        if self.ctx.db().hooks.stop_after == Some(step) {
+            return Err(refuse("agent_stopped", "Stopped by a test hook."));
+        }
+        Ok(())
+    }
+
+    async fn pause(&self, step: &str) {
+        if let Some((at, pause)) = self.ctx.db().hooks.delay_after
+            && at == step
+        {
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    fn mark(&mut self, step: &str) -> std::io::Result<()> {
+        self.record.step = step.to_string();
+        self.records.write(&mut self.record)
+    }
+
+    fn forget(&self) -> std::io::Result<()> {
+        self.records.remove(self.ctx.job_id())
+    }
+
+    fn unmarked(&self, why: &str) {
+        let name = &self.result.database;
+        self.ctx.event(
+            JobEventLevel::Warning,
+            "db_restore_unmarked",
+            b"",
+            "",
+            &format!(
+                "The restore of {name} is complete, but the agent could not mark it on this host ({why}); delete {} by hand. While this agent runs it does not touch {name}.",
+                self.records.path_of(self.ctx.job_id()).display()
+            ),
+        );
+    }
+
+    /// The failure of a restore whose database stays closed.
+    fn not_opened(&self, tracking: &Tracking, why: &str) -> Refused {
+        let name = &self.result.database;
+        let path = self.records.path_of(self.ctx.job_id());
+        let manual = self.opening.lines().collect::<Vec<_>>().join(" ");
+        let tail = match tracking {
+            Tracking::Loaded => format!(
+                "and the agent opens it as soon as it can, every minute and before each database job. Record: {}.",
+                path.display()
+            ),
+            Tracking::Gone => {
+                format!("and the agent keeps no record of it, so open it by hand with: {manual}")
+            }
+            Tracking::Stale(why) => {
+                self.unmarked(why);
+                format!(
+                    "and the record {} still says the restore is running, so the agent may remove {name} when it starts again; open it by hand with: {manual} and delete the record.",
+                    path.display()
+                )
+            }
+        };
+        refuse(
+            "db_restore_failed",
+            &format!(
+                "{name} is restored but could not be opened ({why}); it stays closed (CONNECTION LIMIT 0, no rights for PUBLIC) {tail}"
+            ),
+        )
+    }
+
+    async fn finish(mut self) -> Result<DatabaseRestoreResult, Refused> {
+        let name = self.result.database.clone();
+        let mut tracking = Tracking::Loaded;
+        if let Err(e) = self.mark("loaded") {
+            tracking = match self.forget() {
+                Ok(()) => Tracking::Gone,
+                Err(_) => Tracking::Stale(e.to_string()),
+            };
+        }
+        self.pause("loaded").await;
+        self.stopped("loaded")?;
+
+        if let Err(why) = open_new(self.login, self.clients, &self.opening).await {
+            return Err(self.not_opened(&tracking, &why));
+        }
+        self.stopped("opened")?;
+
+        match tracking {
+            Tracking::Loaded => {
+                self.record.outcome = Some(complete(&name));
+                match self.mark("done") {
+                    Ok(()) => {
+                        self.stopped("restored")?;
+                        if let Err(e) = self.forget() {
+                            tracing::warn!(job_id = self.ctx.job_id(), error = %e, "cannot remove the restore record");
+                        }
+                    }
+                    Err(e) => {
+                        if self.forget().is_err() {
+                            self.unmarked(&e.to_string());
+                        }
+                    }
+                }
+            }
+            Tracking::Gone => {}
+            Tracking::Stale(why) => self.unmarked(&why),
+        }
+        Ok(self.result)
+    }
 }
 
 /// Runs `pg_restore` and feeds it the dump; `Ok` only if the whole dump was
@@ -469,15 +601,21 @@ fn interrupted(message: String) -> Repair {
     })
 }
 
-/// Removes the database an interrupted restore into a new database left, if
-/// it is still the database that restore created: the oid of the record has
-/// to match. The server is found as a job finds it, with the credentials of
-/// `agent.yaml` read now; a server that cannot be reached, or that refuses
-/// the agent, leaves the record for the next try.
+/// What an interrupted restore into a new database left, by the step its
+/// record reached. A restore that ended well (`done`) is only reported; one
+/// that loaded the dump (`loaded`) is opened again; only a restore that is
+/// still loading (`restoring`) loses its database, and only if it is still the
+/// database that restore created: the oid of the record has to match. The
+/// server is found as a job finds it, with the credentials of `agent.yaml`
+/// read now; a server that cannot be reached, or that refuses the agent,
+/// leaves the record for the next try.
 pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> Repair {
     let (Some(name), Some(oid)) = (record.created.as_deref(), record.created_oid) else {
         return Repair::Done(unrepaired(record));
     };
+    if record.step == "done" {
+        return Repair::Done(record.outcome.clone().unwrap_or_else(|| complete(name)));
+    }
     let cluster = match find_cluster(paths, db, &record.server).await {
         Ok(cluster) => cluster,
         Err(FindError::NotFound) => {
@@ -501,6 +639,30 @@ pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> R
         Err(e) => return Repair::Pending(e.text()),
     };
     let current = found.first().and_then(|f| text_of(f)).map(str::to_string);
+    if record.step == "loaded" {
+        return match current {
+            Some(current) if current == name => {
+                let opening = match apply_new_props(
+                    name,
+                    record.owner.as_deref(),
+                    record.public_privs.as_deref(),
+                ) {
+                    Ok(opening) => opening,
+                    Err(_) => return Repair::Done(unrepaired(record)),
+                };
+                match open_new(&login, &clients, &opening).await {
+                    Ok(()) => Repair::Done(complete(name)),
+                    Err(why) => Repair::Pending(why),
+                }
+            }
+            Some(current) => interrupted(format!(
+                "The agent stopped after {name} was restored. The database is now named {current}; the agent left it alone, and it is still closed. Open it by hand."
+            )),
+            None => interrupted(format!(
+                "The agent stopped after {name} was restored. The database is gone already; a database now named {name}, if there is one, is not the one the restore made and was not touched."
+            )),
+        };
+    }
     match current {
         Some(current) if current == name => match drop_own(&login, &clients, name, oid).await {
             Ok(()) => interrupted(format!(

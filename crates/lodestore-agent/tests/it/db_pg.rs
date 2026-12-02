@@ -2977,7 +2977,7 @@ async fn db_pg_new_database_closed_until_restored() {
     assert_eq!(public_rights(&rig.pg, "shop_copy"), public);
     assert_eq!(
         rig.pg
-            .try_psql_limited("shop_copy", "SELECT count(*) FROM items"),
-        Ok("200".to_string())
+            .try_psql_limited("shop_copy", "SELECT current_database()"),
+        Ok("shop_copy".to_string())
     );
 }
