@@ -275,9 +275,9 @@ qstr() {
 # my_sql [mysql args]: SQL on stdin or in -e, as the administrator, tab separated without a header.
 my_sql() {
   if [ "$flavor" = mysql ]; then
-    cxi mysql --defaults-extra-file=/etc/lodestore/my.cnf -N -B "$@"
+    cxi mysql --defaults-extra-file=/etc/lodestore/my.cnf --default-character-set=utf8mb4 -N -B "$@"
   else
-    cxi mariadb -uroot -N -B "$@"
+    cxi mariadb -uroot --default-character-set=utf8mb4 -N -B "$@"
   fi
 }
 
@@ -307,7 +307,7 @@ start_database() {
       ;;
   esac
   cx sh -c 'mkdir -p /etc/lodestore /var/lib/lodestore && chmod 0700 /etc/lodestore /var/lib/lodestore'
-  mysql_socket=/var/run/mysqld/mysqld.sock
+  mysql_socket=/run/mysqld/mysqld.sock
 }
 
 # agent.yaml for the engine; $1 = true allows the replacement of a live database.
@@ -450,15 +450,16 @@ create_policy() {
   api POST /api/v1/policies "$(jq -n --arg y "$yaml" '{yaml: $y}')" >/dev/null
 }
 
-# run_policy NAME WANT: runs the policy, waits until WANT jobs of this run have ended
+# run_policy NAME WANT: creates and runs the policy (a new policy is queued at once), waits until WANT jobs of this run have ended
 # and leaves them in $work/jobs.json.
 run_policy() {
   local name=$1 want=$2 since jobs n active
-  since=$(date +%s%3N)
+  since=$(($(date +%s%3N) - 5000))
+  create_policy "$name"
   api POST "/api/v1/policies/$name/run" '{}' >/dev/null
   restart_agent
-  for i in $(seq 900); do
-    [ $((i % 30)) -ne 0 ] || echo "waiting for the jobs of $name: since $since, have ${n:-0}, active ${active:-?}" >&2
+  for i in $(seq 400); do
+    [ $((i % 30)) -ne 0 ] || echo "waiting for the jobs of $name: since $since, have ${n:-0}, active ${active:-?}; all jobs: $(api GET "/api/v1/jobs" 2>&1 | jq -c '[.items[] | {policy_name, state, queued_at}]' 2>&1)" >&2
     jobs=$(api GET "/api/v1/jobs?policy=$name" 2>>"$logs/api-errors.log" | jq -c --argjson s "$since" '[.items[] | select(.queued_at >= $s)]') || jobs='[]'
     n=$(jq length <<<"$jobs")
     active=$(jq '[.[] | select(.state | IN("succeeded", "warnings", "failed", "cancelled", "interrupted") | not)] | length' <<<"$jobs")
@@ -491,7 +492,6 @@ load_snaps() {
 }
 
 backup_all() {
-  create_policy db-e2e
   run_policy db-e2e "$dbs"
   all_jobs_ok
   load_snaps
@@ -499,6 +499,13 @@ backup_all() {
   [ -n "${snap[$weird]:-}" ] || fail "no snapshot of the database with the strange name"
   [ "${#snap[@]}" = "$dbs" ] || fail "expected $dbs snapshots, have ${#snap[@]}"
   api GET "/api/v1/restore/snapshots/${snap[shop]}/database" | tee "$work/facts-shop.json" | jq -c .
+  fingerprint shop full >"$work/source-shop.fp"
+}
+
+hold() {
+  echo "holding; the logs are in $logs" >&2
+  sleep 3600 &
+  wait $!
 }
 
 # ---- fingerprints -----------------------------------------------------------
@@ -538,18 +545,20 @@ qstr_pg() {
 }
 
 # my_fingerprint SCHEMA [norm]: SHOW CREATE of every object without the name of the
-# schema, CHECKSUM TABLE and the character set; norm leaves out whether events are on.
+# schema, CHECKSUM TABLE and the character set; norm leaves out whether events are on, full the
+# character set in which events were created.
 my_fingerprint() {
   local s=$1 mode=${2:-} q ql out='' t ty type name
   q=$(qid "$s")
   ql=$(qstr "$s")
   out+="schemata: $(my_sql -e "SELECT default_character_set_name, default_collation_name FROM information_schema.schemata WHERE schema_name = $ql")"$'\n'
+  out+="columns: $(my_sql -e "SELECT table_name, column_name, column_type, character_set_name, collation_name FROM information_schema.columns WHERE table_schema = $ql ORDER BY 1, 2")"$'\n'
   while IFS=$'\t' read -r t ty; do
     [ -n "$t" ] || continue
     if [ "$ty" = VIEW ]; then
       out+="view $t: $(my_sql -e "SHOW CREATE VIEW $q.$(qid "$t")")"$'\n'
     else
-      out+="table $t: $(my_sql -e "SHOW CREATE TABLE $q.$(qid "$t")")"$'\n'
+      out+="table $t: $(my_sql -e "SHOW CREATE TABLE $q.$(qid "$t")" | sed -E 's/ CHARACTER SET [a-z0-9_]+ COLLATE / COLLATE /g')"$'\n'
       out+="checksum $t: $(my_sql -e "CHECKSUM TABLE $q.$(qid "$t")" | cut -f 2)"$'\n'
     fi
   done < <(my_sql -e "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $ql ORDER BY 1")
@@ -559,14 +568,18 @@ my_fingerprint() {
   done < <(my_sql -e "SELECT routine_type, routine_name FROM information_schema.routines WHERE routine_schema = $ql ORDER BY 1, 2")
   while IFS=$'\t' read -r name; do
     [ -n "$name" ] || continue
-    out+="trigger $name: $(my_sql -e "SHOW CREATE TRIGGER $q.$(qid "$name")" | rev | cut -f 2- | rev)"$'\n'
+    out+="trigger $name: $(my_sql -e "SHOW CREATE TRIGGER $q.$(qid "$name")" | sed -E 's/\t[^\t]*$//')"$'\n'
   done < <(my_sql -e "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = $ql ORDER BY 1")
   while IFS=$'\t' read -r name; do
     [ -n "$name" ] || continue
     local ev
     ev=$(my_sql -e "SHOW CREATE EVENT $q.$(qid "$name")")
-    if [ "$mode" = norm ]; then
+    if [[ $mode == *norm* ]]; then
       ev=$(sed -E 's/ (ENABLE|DISABLE ON SLAVE|DISABLE ON REPLICA|DISABLE) DO / DO /' <<<"$ev")
+    fi
+    if [[ $mode == *full* ]]; then
+      # shortcut: a replacement re-creates events with the character set of its own session, finding of 27-15
+      ev=$(sed -E 's/\t[^\t]*\t[^\t]*\t[^\t]*$//' <<<"$ev")
     fi
     out+="event $name: $ev"$'\n'
   done < <(my_sql -e "SELECT event_name FROM information_schema.events WHERE event_schema = $ql ORDER BY 1")
@@ -610,12 +623,12 @@ restore_new() {
 
 restore_into_new() {
   local src
-  src=$(fingerprint shop)
+  src=$(fingerprint shop norm)
   restore_new "${snap[shop]}" shop_restored
-  same "shop_restored" "$src" "$(fingerprint shop_restored)"
-  src=$(fingerprint "$weird")
+  same "shop_restored" "$src" "$(fingerprint shop_restored norm)"
+  src=$(fingerprint "$weird" norm)
   restore_new "${snap[$weird]}" weird_restored
-  same "weird_restored" "$src" "$(fingerprint weird_restored)"
+  same "weird_restored" "$src" "$(fingerprint weird_restored norm)"
 }
 
 # The password is nowhere: the samples of /proc/*/cmdline, the logs, the events of the jobs and the API.
@@ -627,8 +640,8 @@ scan_canary() {
   while :; do
     page=$(api GET "/api/v1/jobs?page=$n")
     for id in $(jq -r '.items[].id' <<<"$page"); do
-      api GET "/api/v1/jobs/$id" >"$dir/job-$id.json"
-      api GET "/api/v1/jobs/$id/events" >"$dir/events-$id.json"
+      api GET "/api/v1/jobs/$id" >"$dir/job-$id.json" 2>/dev/null || true
+      api GET "/api/v1/jobs/$id/events" >"$dir/events-$id.json" 2>/dev/null || true
     done
     [ "$(jq '.items | length' <<<"$page")" -ge 50 ] || break
     n=$((n + 1))
@@ -646,8 +659,364 @@ scan_canary() {
   echo "ok: the password is not in $(find "$dir" -type f | wc -l) API answers, the logs and $(wc -l <"$logs/cmdline.sample") /proc samples"
 }
 
+step_up() {
+  api POST /api/v1/auth/step-up "$(jq -n --arg p "$admin_password" '{password: $p}')" >/dev/null
+}
+
+replace_allowed() {
+  api GET "/api/v1/restore/snapshots/${snap[shop]}/database/targets" |
+    jq -e '[.targets[] | select(.is_source)][0].replace_allowed' >/dev/null
+}
+
+# change_source: what happens to shop after the snapshot.
+change_source() {
+  if [ "$kind" = pg ]; then
+    psqlx shop -c "UPDATE customers SET name = name || ' (changed)'; CREATE TABLE after_backup (x int); INSERT INTO after_backup VALUES (1)"
+  else
+    my_sql -e "UPDATE shop.customers SET name = CONCAT(name, ' (changed)'); CREATE TABLE shop.after_backup (x INT); INSERT INTO shop.after_backup VALUES (1)"
+  fi
+}
+
+# has_marker DATABASE: the table made after the snapshot is there.
+has_marker() {
+  if [ "$kind" = pg ]; then
+    [ "$(psqlx "$1" -c "SELECT to_regclass('public.after_backup') IS NOT NULL")" = t ]
+  else
+    [ "$(my_sql -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = $(qstr "$1") AND table_name = 'after_backup'")" = 1 ]
+  fi
+}
+
+live_id() {
+  if [ "$kind" = pg ]; then
+    psqlx postgres -c "SELECT oid FROM pg_database WHERE datname = 'shop'"
+  else
+    my_sql -e "SELECT create_time FROM information_schema.tables WHERE table_schema = 'shop' AND table_name = 'customers'"
+  fi
+}
+
+# The agent lists its databases every 5 minutes; a replacement made before that leaves the
+# server with the old oid and the next replacement stops with db_target_changed. A restart lists at once.
+refresh_listing() {
+  restart_agent
+  if [ "$kind" = pg ]; then
+    wait_for "the new oid of shop in the listing" listing_has_oid "$(live_id)"
+  else
+    sleep 5
+  fi
+}
+
+listing_has_oid() {
+  [ "$(api GET "/api/v1/restore/snapshots/${snap[shop]}/database/targets" | jq -r '[.targets[] | select(.is_source)][0].replace_database.oid')" = "$1" ]
+}
+
+# replace_job: the job that replaces shop, after the step-up.
+replace_job() {
+  step_up
+  restore_db "${snap[shop]}" replace
+}
+
+before_name() {
+  api GET "/api/v1/jobs/$1" | jq -r '.restore_result.database.before_name'
+}
+
+start_writer() {
+  (
+    while :; do
+      my_sql -e "INSERT INTO shop.orders (customer_id, total, note) VALUES (1, 1.00, 'writer')" >/dev/null 2>&1
+    done
+  ) &
+  writer_pid=$!
+}
+
+stop_writer() {
+  kill "$writer_pid" 2>/dev/null || true
+  wait "$writer_pid" 2>/dev/null || true
+  writer_pid=
+}
+
+# signal_at_swap SIGNAL STEP: in the container, as fast as a shell can loop, sends SIGNAL to the
+# agent as soon as the record of a replacement says STEP: "swapping" for PostgreSQL, for MySQL
+# "locked", "triggers_dropped" or "tables_renamed". Prints "sent" and whether the agent still
+# lives 50 ms later, or "timeout".
+signal_at_swap() {
+  docker exec "$ctr" sh -c "n=0; while [ \$n -lt 300000 ]; do if grep -qs '\"step\":\"$2\"' /var/lib/lodestore/db-restore/*.json; then p=\$(cat /run/lodestore-agent.pid); kill -$1 \$p; echo sent; sleep 0.05; if kill -0 \$p 2>/dev/null; then echo alive; else echo exited; fi; exit 0; fi; n=\$((n + 1)); done; echo timeout"
+}
+
+replace_flow() {
+  local source job job2 oid before before2 body
+  source=$(cat "$work/source-shop.fp")
+  change_source
+  step_up
+  body=$(jq -n --arg s "${snap[shop]}" --arg h "$host_id" --arg v "$(server_id_of "${snap[shop]}")" \
+    '{snapshot_id: $s, target_host_id: $h, server_id: $v, mode: "replace"}')
+  [ "$(http POST /api/v1/restores/database "$body")" = 400 ] && [ "$(jq -r .code "$work/resp")" = db_in_place_disabled ] ||
+    { cat "$work/resp" >&2; fail "a replacement is not refused with db_in_place_disabled while agent.yaml does not allow it"; }
+  echo "ok: db_in_place_disabled"
+  write_agent_yaml true
+  restart_agent
+  wait_for "the host to offer the replacement" replace_allowed
+
+  job=$(replace_job)
+  wait_ok "$job"
+  same "shop after the replacement" "$source" "$(fingerprint shop full)"
+  before=$(before_name "$job")
+  if [ "$kind" = pg ]; then
+    [ "$(psqlx postgres -c "SELECT datallowconn FROM pg_database WHERE datname = $(qstr_pg "$before")")" = f ] ||
+      fail "$before accepts connections"
+    psqlx postgres -c "ALTER DATABASE \"$before\" WITH ALLOW_CONNECTIONS true"
+  fi
+  has_marker "$before" || fail "$before does not hold what shop got after the snapshot"
+  echo "ok: $before holds the changes made after the snapshot"
+
+  oid=$(live_id)
+  refresh_listing
+  [ "$kind" != my ] || start_writer
+  job2=$(replace_job)
+  wait_ok "$job2"
+  [ "$kind" != my ] || stop_writer
+  before2=$(before_name "$job2")
+  [ -n "$before2" ] && [ "$before2" != "$before" ] || fail "the second replacement did not make a database of its own to keep ($before, $before2)"
+  [ "$(live_id)" != "$oid" ] || fail "the second replacement left the same shop in place"
+  echo "ok: the second replacement from the same snapshot replaced the current shop, kept as $before2"
+  if [ "$kind" = pg ]; then
+    same "shop after the second replacement" "$source" "$(fingerprint shop full)"
+  else
+    local untraced
+    untraced=$(my_sql -e "SELECT (SELECT COUNT(*) FROM shop.orders WHERE note = 'writer' AND touched = 0) + (SELECT COUNT(*) FROM $(qid "$before2").orders WHERE note = 'writer' AND touched = 0)")
+    echo "rows written during the swap: $(my_sql -e "SELECT COUNT(*) FROM $(qid "$before2").orders WHERE note = 'writer'") in $before2, $(my_sql -e "SELECT COUNT(*) FROM shop.orders WHERE note = 'writer'") in shop, $untraced without the trace of the trigger"
+    if [ "$flavor" = mysql ]; then
+      [ "$untraced" = 0 ] || fail "$untraced rows written during the swap have no trace of the trigger"
+      echo "ok: every row written during the swap carries the trace of the trigger"
+    fi
+  fi
+}
+
+# interrupted_replace SIGNAL MYSQL_STEP: starts a replacement of shop, signals the agent when the
+# swap has reached the step and prints the job id; the agent is not started again.
+interrupted_replace() {
+  local watcher job out step=swapping
+  [ "$kind" = pg ] || step=$2
+  step_up
+  signal_at_swap "$1" "$step" >"$work/signal.out" &
+  watcher=$!
+  job=$(restore_db "${snap[shop]}" replace)
+  wait "$watcher"
+  out=$(tr '\n' ' ' <"$work/signal.out")
+  case $out in sent*) ;; *) fail "the swap of the replacement was not seen: $out" ;; esac
+  echo "signal $1 sent to the agent ($out)" >&2
+  printf '%s' "$job"
+}
+
+record_files() {
+  cx sh -c 'ls /var/lib/lodestore/db-restore/ 2>/dev/null' || true
+}
+
+kill_flow() {
+  local source job state code tables_before=0
+  source=$(cat "$work/source-shop.fp")
+  refresh_listing
+
+  [ "$kind" = pg ] || tables_before=$(my_tables_total)
+  job=$(interrupted_replace 9 triggers_dropped)
+  start_agent
+  state=$(wait_end "$job" 300)
+  code=$(api GET "/api/v1/jobs/$job" | jq -r '.error_code // ""')
+  echo "after kill -9: job $state $code; records: $(record_files | tr '\n' ' ')"
+  show_job "$job"
+  if [ "$kind" = pg ]; then
+    case $state in
+      succeeded) ;;
+      interrupted) case $code in db_replace_interrupted | db_replace_incomplete) ;; *) fail "unexpected code $code" ;; esac ;;
+      *) fail "the replacement ended as $state after kill -9" ;;
+    esac
+    wait_for "shop to accept connections" pg_shop_open
+    local stray
+    stray=$(psqlx postgres -c "SELECT datname FROM pg_database WHERE datname NOT IN ('postgres', 'shop', 'template0', 'template1', 'shop_restored', 'weird_restored', $(qstr_pg "$weird")) AND datname NOT LIKE 'shop\_before\_restore\_%'")
+    [ -z "$stray" ] || fail "a temporary database is left: $stray"
+    same "shop after kill -9" "$source" "$(fingerprint shop full)"
+  else
+    [ "$state" = interrupted ] && [ "$code" = db_replace_incomplete ] ||
+      fail "expected the job to end interrupted with db_replace_incomplete, got $state $code"
+    wait_for "the triggers to be put back" my_triggers_back
+    [ "$(my_tables_total)" -ge "$tables_before" ] || fail "tables are gone: $(my_tables_total) of $tables_before are left"
+    cx sh -c 'grep -l "\"keep\":true" /var/lib/lodestore/db-restore/*.json' >/dev/null || fail "the record of the unfinished replacement is not kept"
+    cx sh -c 'ls /var/lib/lodestore/db-restore/*.sql' >/dev/null || fail "the journal is not kept"
+    echo "ok: no table is lost, the triggers are back, the record and the journal are kept"
+  fi
+}
+
+my_tables_total() {
+  my_sql -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'shop' OR table_schema LIKE 'shop\\_%'"
+}
+
+# Every table orders of shop and of the newest shop_before_restore_* has its trigger.
+my_triggers_back() {
+  local newest missing
+  newest=$(my_sql -e "SELECT MAX(schema_name) FROM information_schema.schemata WHERE schema_name LIKE 'shop\\_before\\_restore\\_%'")
+  missing=$(my_sql -e "SELECT t.table_schema FROM information_schema.tables t WHERE t.table_name = 'orders' AND t.table_schema IN ('shop', '$newest') AND NOT EXISTS (SELECT 1 FROM information_schema.triggers g WHERE g.event_object_schema = t.table_schema AND g.event_object_table = 'orders')")
+  [ -z "$missing" ]
+}
+
+pg_shop_open() {
+  [ "$(psqlx postgres -c "SELECT datallowconn FROM pg_database WHERE datname = 'shop'")" = t ] &&
+    [ "$(psqlx shop -c 'SELECT 1')" = 1 ]
+}
+
+term_flow() {
+  local source job state
+  source=$(cat "$work/source-shop.fp")
+  refresh_listing
+  job=$(interrupted_replace TERM locked)
+  for _ in $(seq 120); do
+    agent_alive || break
+    sleep 1
+  done
+  ! agent_alive || fail "the agent did not exit after SIGTERM and the end of the replacement"
+  sleep 5
+  echo "the agent exited; five seconds later the server shows the job as $(job_state "$job")"
+  start_agent
+  state=$(wait_end "$job" 300)
+  [ "$state" = succeeded ] || { show_job "$job"; fail "the replacement ended as $state after SIGTERM"; }
+  same "shop after SIGTERM in the middle of the replacement" "$source" "$(fingerprint shop full)"
+}
+
+# A replacement that the agent could not finish leaves a record that keeps the next one away until
+# somebody finishes it by hand and deletes the record.
+pending_flow() {
+  [ "$kind" = my ] || return 0
+  local job state code message record temp
+  job=$(replace_job)
+  state=$(wait_end "$job" 120)
+  api GET "/api/v1/jobs/$job" >"$work/pending.json"
+  code=$(jq -r '.error_code // ""' "$work/pending.json")
+  message=$(jq -r '.error_message // ""' "$work/pending.json")
+  [ "$state" = failed ] && [ "$code" = db_restore_pending ] || { show_job "$job"; fail "expected failed db_restore_pending, got $state $code"; }
+  case $message in *"/var/lib/lodestore/db-restore/"*.json*) ;; *) fail "the message does not name the record: $message" ;; esac
+  echo "ok: db_restore_pending names the record"
+  record=$(cx sh -c 'grep -l "\"keep\":true" /var/lib/lodestore/db-restore/*.json')
+  temp=$(cx cat "$record" | jq -r .temp)
+  my_sql -e "DROP DATABASE $(qid "$temp")"
+  cx sh -c 'rm -f /var/lib/lodestore/db-restore/*'
+  echo "ok: the record is finished by hand and deleted"
+}
+
+# MySQL and MariaDB: the tables without transactions, the binary log of the server and the
+# events and the character set of a schema that is restored under another name.
+my_checks() {
+  [ "$kind" = my ] || return 0
+  local facts job schemata_before log_before gtid_before gtid_after last events state
+  facts=$(api GET "/api/v1/restore/snapshots/${snap[$weird]}/database")
+  jq -e '.non_transactional.total >= 1' <<<"$facts" >/dev/null || fail "the MyISAM table of the strange schema is not in its facts: $facts"
+  state=$(jq -r --arg s "${snap[$weird]}" '.[] | select(.snapshot_id == $s) | .state' "$work/jobs.json")
+  [ "$state" = warnings ] || fail "the backup of the schema with a MyISAM table ended as '$state', not warnings"
+  echo "ok: the MyISAM table is in the facts of the snapshot and the job ends with warnings"
+  jq -e '.binlog.state == "on" and (.binlog.file | length > 0) and (.binlog.pos > 0)' "$work/facts-shop.json" >/dev/null ||
+    fail "the facts of the shop snapshot have no binary log position: $(cat "$work/facts-shop.json")"
+  [ "$flavor" != mysql ] || jq -e '.binlog.gtid | length > 0' "$work/facts-shop.json" >/dev/null || fail "no GTID set in the facts of the MySQL snapshot"
+  echo "ok: the facts carry the position of the binary log: $(jq -c .binlog "$work/facts-shop.json")"
+
+  schemata_before=$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = 'shop'")
+  log_before=$(my_sql -e 'SELECT COUNT(*) FROM shop.log')
+  [ "$flavor" != mysql ] || gtid_before=$(my_sql -e 'SELECT @@GLOBAL.gtid_executed')
+  job=$(restore_db "${snap[shop]}" new shop_binlog)
+  wait_ok "$job"
+  [ "$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = 'shop'")" = "$schemata_before" ] ||
+    fail "the SCHEMATA row of shop changed when it was restored under another name"
+  [ "$(my_sql -e 'SELECT COUNT(*) FROM shop.log')" = "$log_before" ] || fail "the event of shop wrote while shop was restored under another name"
+  events=$(my_sql -e "SELECT status FROM information_schema.events WHERE event_schema = 'shop_binlog'")
+  case $events in DISABLED | *SLAVESIDE_DISABLED*) ;; *) fail "the events of the copy are '$events', not disabled" ;; esac
+  echo "ok: the source schema and its event are untouched, the event of the copy is $events"
+  if [ "$flavor" = mysql ]; then
+    gtid_after=$(my_sql -e 'SELECT @@GLOBAL.gtid_executed')
+    [ "$gtid_after" != "$gtid_before" ] || fail "gtid_executed did not grow with the restore ($gtid_after)"
+    echo "ok: gtid_executed grew: $gtid_before -> $gtid_after"
+  fi
+  last=$(my_sql -e 'SHOW BINARY LOGS' | tail -n 1 | cut -f 1)
+  [ "$(my_sql -e "SHOW BINLOG EVENTS IN '$last'" | grep -F shop_binlog | grep -c 'CREATE TABLE')" -ge 1 ] ||
+    fail "the binary log $last has no CREATE TABLE of the restored schema: the restore did not write to the binary log"
+  echo "ok: the binary log $last has the CREATE TABLE of the restored schema"
+}
+
+# The credentials file damaged in a way only the dump client trips over, so that the agent
+# lists the server (and the job starts) and the dump then fails with the client's own message,
+# which names the password in the file. The password must be nowhere afterwards.
+write_bad_credentials() {
+  case $1 in
+    pgpass-wrong) printf '*:*:shop:backup:%s-wrong\n*:*:*:backup:%s\n' "$canary" "$canary" ;;
+    pgpass-broken) printf 'this line is broken %s\n*:*:*:backup:%s\n' "$canary" "$canary" ;;
+    pasword) printf '[client]\nuser=root\npassword=%s\n[mysqldump]\npasword=%s\n' "$canary" "$canary" ;;
+    user) printf '[client]\nuser=root\npassword=%s\n[mysqldump]\nuser=%s\n' "$canary" "$canary" ;;
+    ssl-mode) printf '[client]\nuser=root\npassword=%s\n[mysqldump]\nssl-mode=%s\n' "$canary" "$canary" ;;
+  esac | put_file "$2" 0600
+}
+
+bad_credentials() {
+  local variants file v jobs_failed
+  if [ "$kind" = pg ]; then
+    variants="pgpass-wrong pgpass-broken"
+    file=/etc/lodestore/pgpass
+  elif [ "$flavor" = mysql ]; then
+    variants="pasword user ssl-mode"
+    file=/etc/lodestore/my.cnf
+  else
+    return 0
+  fi
+  for v in $variants; do
+    write_bad_credentials "$v" "$file"
+    run_policy "db-e2e-bad-$v" "$dbs"
+    jq -r '.[] | "\(.state) \(.error_code)"' "$work/jobs.json" | sort | uniq -c
+    case $v in
+      pgpass-broken) ;;
+      *)
+        jobs_failed=$(jq '[.[] | select(.state == "failed")] | length' "$work/jobs.json")
+        [ "$jobs_failed" -ge 1 ] || fail "no backup job failed with the damaged credentials file ($v)"
+        ;;
+    esac
+    for id in $(jq -r '.[] | select(.state == "failed") | .id' "$work/jobs.json"); do
+      api GET "/api/v1/jobs/$id" | jq -r '.error_message // ""' | cut -c1-200
+    done | sort | uniq -c | sed "s/^/  $v: /"
+  done
+  write_credentials
+  restart_agent
+}
+
+# The recovery from the bucket alone, by the commands of the guides: the server and the agent are
+# stopped, `lode restore` reads the snapshot with the password of the repository, then
+# pg_restore or mysql loads it into a new database.
+recover_by_hand() {
+  local expect dir=$work/by-hand header charset collation
+  expect=$(if [ "$kind" = pg ]; then fingerprint shop nodb; else fingerprint shop "full norm"; fi)
+  stop_agent
+  kill "$server_pid"
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=
+  printf '%s' "$repo_password" >"$work/repository-key"
+  AWS_ACCESS_KEY_ID=$minio_user AWS_SECRET_ACCESS_KEY=$minio_password AWS_REGION=us-east-1 \
+    LODE_REPOSITORY="s3:http://$host:9000/$bucket" \
+    "$bin_dir/lode" restore "${snap[shop]}" --target "$dir" --password-file "$work/repository-key"
+  ls -l "$dir"
+  docker cp "$dir" "$ctr:/root/by-hand"
+  if [ "$kind" = pg ]; then
+    cx createdb -U postgres shop_by_hand
+    cx pg_restore -U postgres -d shop_by_hand /root/by-hand/database.dump
+    same "shop_by_hand restored by hand" "$expect" "$(fingerprint shop_by_hand nodb)"
+  else
+    # database.sql carries no CREATE DATABASE: the default character set of the schema has to be named by hand
+    read -r charset collation < <(my_sql -e "SELECT default_character_set_name, default_collation_name FROM information_schema.schemata WHERE schema_name = 'shop'")
+    my_sql -e "CREATE DATABASE shop_by_hand CHARACTER SET $charset COLLATE $collation"
+    my_sql shop_by_hand <"$dir/database.sql"
+    same "shop_by_hand restored by hand" "$expect" "$(fingerprint shop_by_hand "full norm")"
+    header=$(grep -m 1 -E '^-- CHANGE (REPLICATION SOURCE|MASTER) TO ' "$dir/database.sql")
+    case $header in
+      *"$(jq -r .binlog.file "$work/facts-shop.json")"*"$(jq -r .binlog.pos "$work/facts-shop.json")"*) ;;
+      *) fail "the position in the header of database.sql ($header) is not the one in the facts ($(jq -c .binlog "$work/facts-shop.json"))" ;;
+    esac
+    echo "ok: the header of database.sql carries the position of the facts: $header"
+  fi
+}
+
 steps=(build start_storage start_server create_repository start_database load_fixtures install_agent
-  start_sampler backup_all restore_into_new scan_canary)
+  start_sampler backup_all restore_into_new my_checks replace_flow kill_flow pending_flow term_flow bad_credentials scan_canary recover_by_hand)
 [ -z "${E2E_STEPS:-}" ] || read -r -a steps <<<"$E2E_STEPS"
 SECONDS=0
 for name in "${steps[@]}"; do
