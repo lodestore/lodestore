@@ -6,7 +6,7 @@
 //! a minute and before every database job. A record without an outcome is
 //! never removed by anything but a repair that finished.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -24,6 +24,7 @@ use super::quote::pg_ident;
 use super::{DbJobs, Refused, mysql, pg, refuse};
 use crate::Paths;
 use crate::identity::{ensure_dir, sync_dir, write_atomic};
+use crate::jobs::store::{FINISHED, JobStore};
 use crate::jobs::{JobHub, now_ms, valid_id};
 
 pub(crate) const MAX_RECORDS: usize = 64;
@@ -606,6 +607,18 @@ pub(crate) async fn pass_with(
             open += 1;
             continue;
         }
+        if record.is_pg() && record.mode == "new" && job_state == JobState::Succeeded {
+            // The agent saw the job succeed, so the database is complete,
+            // whatever the record on disk still says: it is never repaired.
+            record.outcome = Some(complete(
+                record.created.as_deref().unwrap_or(&record.database),
+            ));
+            record.step = "done".to_string();
+            if let Err(e) = records.write(&mut record) {
+                tracing::warn!(job_id = %record.job_id, error = %e, "cannot store the state of a database restore record");
+            }
+            continue;
+        }
         let left = until.saturating_duration_since(Instant::now());
         let repaired = if left.is_zero() {
             None
@@ -652,8 +665,35 @@ pub(crate) async fn repair_pending(
     pass_with(paths, budget, skip_job, state, &branch).await
 }
 
+/// The jobs the job store of the agent holds as ended in a success; the hub
+/// that tells the same is not open yet when the agent starts.
+fn succeeded_jobs(paths: &Paths) -> HashSet<String> {
+    let Ok(store) = JobStore::open(paths.jobs_dir()) else {
+        return HashSet::new();
+    };
+    store
+        .load_all()
+        .into_iter()
+        .filter(|job| {
+            job.state == FINISHED
+                && job
+                    .finished()
+                    .is_some_and(|f| f.outcome == JobOutcome::Succeeded as i32)
+        })
+        .map(|job| job.job_id)
+        .collect()
+}
+
 pub(crate) async fn repair_at_start(paths: &Paths, db: &DbJobs, budget: Duration) {
-    let open = repair_pending(paths, db, budget, None, &|_| JobState::Unknown).await;
+    let succeeded = succeeded_jobs(paths);
+    let state = |id: &str| {
+        if succeeded.contains(id) {
+            JobState::Succeeded
+        } else {
+            JobState::Unknown
+        }
+    };
+    let open = repair_pending(paths, db, budget, None, &state).await;
     if open > 0 {
         tracing::warn!(
             open,

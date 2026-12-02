@@ -40,7 +40,7 @@ pub mod parent_table;
 pub mod priority;
 pub mod restore;
 pub mod runner;
-mod store;
+pub(crate) mod store;
 pub(crate) mod stream;
 pub mod throttle;
 pub mod vm_backup;
@@ -387,8 +387,11 @@ impl JobHub {
 
     pub(crate) fn job_state(&self, id: &str) -> JobState {
         match self.lock().jobs.get(id) {
-            Some(e) if e.finished.is_none() => JobState::Live,
-            Some(_) => JobState::Finished,
+            Some(e) => match &e.finished {
+                None => JobState::Live,
+                Some(f) if f.outcome == JobOutcome::Succeeded as i32 => JobState::Succeeded,
+                Some(_) => JobState::Finished,
+            },
             None => JobState::Gone,
         }
     }
