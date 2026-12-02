@@ -356,6 +356,16 @@ pub(crate) async fn restore_new(
     };
     let failure = match ended {
         Ok(()) => {
+            for step in ["loaded", "opened", "restored"] {
+                if let Some((at, pause)) = db.hooks.delay_after
+                    && at == step
+                {
+                    tokio::time::sleep(pause).await;
+                }
+                if db.hooks.stop_after == Some(step) {
+                    return Err(refuse("agent_stopped", "Stopped by a test hook."));
+                }
+            }
             if let Err(e) = records.remove(ctx.job_id()) {
                 tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
             }

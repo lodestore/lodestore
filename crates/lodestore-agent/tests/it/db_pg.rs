@@ -2018,8 +2018,13 @@ impl Rig {
     /// With `password`, the agent logs in only by the password file named in
     /// `agent.yaml`.
     async fn start(password: bool) -> Rig {
+        Rig::start_with(password, shop).await
+    }
+
+    /// `prepare` makes the database `shop` the snapshot is taken of.
+    async fn start_with(password: bool, prepare: fn(&TempPg)) -> Rig {
         let pg = TempPg::start();
-        shop(&pg);
+        prepare(&pg);
         let dir = tempfile::tempdir().unwrap();
         let agent = local_agent(&dir.path().join("agent")).await;
         let (jobs, pgpass) = if password {
@@ -2798,4 +2803,181 @@ async fn db_pg_replace_blocked_while_record_open() {
     );
     assert_eq!(databases(&rig.pg), leftovers);
     assert_eq!(rig.pg.oid("shop"), oid);
+}
+
+/// `shop` owned by the login role `limited`, the one role the cluster lets in
+/// by password without being a superuser.
+fn limited_shop(pg: &TempPg) {
+    pg.psql(
+        "postgres",
+        "CREATE ROLE limited LOGIN PASSWORD 'pw-limited'",
+    );
+    pg.psql("postgres", "CREATE DATABASE shop OWNER limited");
+    pg.psql(
+        "shop",
+        "CREATE TABLE items (id int PRIMARY KEY, name text); \
+         INSERT INTO items SELECT g, 'item ' || g FROM generate_series(1, 200) g",
+    );
+}
+
+impl TempPg {
+    /// `psql` as the password role `limited`.
+    fn try_psql_limited(&self, db: &str, sql: &str) -> Result<String, String> {
+        let mut cmd = Command::new(self.bin.join("psql"));
+        cmd.args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-w", "-h"])
+            .arg(&self.socket_dir)
+            .args([
+                "-p",
+                &self.port.to_string(),
+                "-U",
+                "limited",
+                "-d",
+                db,
+                "-c",
+                sql,
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("PGPASSWORD", "pw-limited");
+        if let Some((uid, gid)) = self.ids {
+            cmd.uid(uid).gid(gid);
+        }
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+}
+
+fn db_conn_limit(pg: &TempPg, db: &str) -> String {
+    pg.psql(
+        "postgres",
+        &format!("SELECT datconnlimit FROM pg_database WHERE datname = '{db}'"),
+    )
+}
+
+fn public_rights(pg: &TempPg, db: &str) -> String {
+    pg.psql(
+        "postgres",
+        &format!(
+            "SELECT coalesce(string_agg(a.privilege_type, ',' ORDER BY a.privilege_type), 'none') \
+             FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a \
+             WHERE d.datname = '{db}' AND a.grantee = 0"
+        ),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_done_survives_repair() {
+    let rig = Rig::start_with(false, limited_shop).await;
+    let source = pg_fingerprint(&rig.pg, "shop");
+    for (n, hook) in ["loaded", "opened", "restored"].into_iter().enumerate() {
+        let (id, name) = (format!("crash-{n}"), format!("shop_copy_{hook}"));
+        let hub = rig.hub(DbHooks {
+            stop_after: Some(hook),
+            ..Default::default()
+        });
+        let target = db_target(&rig.plan, &name, &rig.sysid);
+        let done = restore_into(&rig.agent, &hub, &id, &rig.plan, target).await;
+        assert_eq!(done.error_code, "agent_stopped", "{hook}: {done:?}");
+        crash_as_running(&rig.agent, &id);
+        let mut session = rig.pg.psql_background(&name, "SELECT pg_sleep(600)");
+        until("the session is not connected", || {
+            rig.pg.psql(
+                "postgres",
+                &format!("SELECT count(*) FROM pg_stat_activity WHERE datname = '{name}' AND query LIKE '%pg_sleep(600)%'"),
+            ) == "1"
+        })
+        .await;
+
+        rig.repair().await;
+        assert!(databases(&rig.pg).contains(&name), "{hook}: {name} is gone");
+        assert_eq!(pg_fingerprint(&rig.pg, &name), source, "{hook}");
+        assert_eq!(db_conn_limit(&rig.pg, &name), "-1", "{hook}");
+        assert!(
+            session.try_wait().unwrap().is_none(),
+            "{hook}: the repair ended a session"
+        );
+
+        let reopened = hub_for(&rig.agent, rig.jobs.clone());
+        let report = reopened
+            .reports()
+            .into_iter()
+            .find(|r| r.job_id == id)
+            .and_then(|r| r.finished)
+            .unwrap();
+        assert_eq!(
+            report.outcome,
+            JobOutcome::Succeeded as i32,
+            "{hook}: {report:?}"
+        );
+
+        rig.repair().await;
+        assert!(databases(&rig.pg).contains(&name), "{hook}");
+        assert_eq!(pg_fingerprint(&rig.pg, &name), source, "{hook}");
+        assert!(session.try_wait().unwrap().is_none(), "{hook}");
+        let _ = session.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_new_database_closed_until_restored() {
+    let rig = Rig::start_with(false, limited_shop).await;
+    let public = public_rights(&rig.pg, "shop");
+    let hub = rig.hub(DbHooks {
+        delay_after: Some(("loaded", Duration::from_secs(8))),
+        ..Default::default()
+    });
+    let target = db_target(&rig.plan, "shop_copy", &rig.sysid);
+    start_restore(&rig.agent, &hub, "restore-1", &rig.plan, target);
+    until("the dump was not loaded", || {
+        rig.pg
+            .try_psql(
+                "shop_copy",
+                "SELECT to_regclass('public.items') IS NOT NULL",
+            )
+            .is_ok_and(|t| t == "t")
+    })
+    .await;
+
+    assert_eq!(db_conn_limit(&rig.pg, "shop_copy"), "0");
+    assert_eq!(
+        rig.pg.psql(
+            "postgres",
+            "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop_copy'"
+        ),
+        rig.pg.account
+    );
+    assert_eq!(public_rights(&rig.pg, "shop_copy"), "none");
+    assert!(
+        rig.pg.try_psql_limited("shop_copy", "SELECT 1").is_err(),
+        "the owner of the source got into the new database"
+    );
+    assert!(
+        rig.pg
+            .try_psql_limited("postgres", "ALTER DATABASE shop_copy CONNECTION LIMIT -1")
+            .is_err(),
+        "a role without SUPERUSER lifted the limit"
+    );
+
+    let done = wait(&hub, "restore-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert_eq!(db_conn_limit(&rig.pg, "shop_copy"), "-1");
+    assert_eq!(
+        rig.pg.psql(
+            "postgres",
+            "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop_copy'"
+        ),
+        "limited"
+    );
+    assert_eq!(public_rights(&rig.pg, "shop_copy"), public);
+    assert_eq!(
+        rig.pg
+            .try_psql_limited("shop_copy", "SELECT count(*) FROM items"),
+        Ok("200".to_string())
+    );
 }
