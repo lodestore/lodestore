@@ -7,6 +7,7 @@ pub mod chunker;
 pub mod config;
 pub mod crypto;
 pub mod ct;
+pub mod db;
 pub mod error;
 pub mod fs;
 pub mod gc;
