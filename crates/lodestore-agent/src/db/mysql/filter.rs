@@ -387,6 +387,100 @@ mod tests {
         assert_eq!(out, line.as_bytes());
     }
 
+    fn refused(input: &str) -> bool {
+        let mut filter = RestoreFilter::new(Vec::new(), "shop", "shop_copy").unwrap();
+        filter
+            .write_all(input.as_bytes())
+            .and_then(|()| filter.finish().map(|_| ()))
+            .is_err()
+    }
+
+    const PROC: &str = "CREATE DEFINER=`root`@`localhost` PROCEDURE `p`()";
+
+    #[test]
+    fn a_delimiter_inside_a_literal_or_comment_is_not_a_command() {
+        for body in [
+            "'a\nDELIMITER ;\nb'",
+            "\"a\nDELIMITER ;\nb\"",
+            "`a\nDELIMITER ;\nb`",
+            "/* a\nDELIMITER ;\n b */ 1",
+            "1 -- DELIMITER ;\n",
+            "1 # DELIMITER ;\n",
+        ] {
+            let input = format!(
+                "DELIMITER ;;\n{PROC}\nBEGIN SELECT {body}; END ;;\n{SWITCH} ;;\n{PROC}\nBEGIN SELECT 2; END ;;\n{SWITCH} ;;\nDELIMITER ;\n-- Dump completed\n"
+            );
+            let (out, _) = filtered(&input);
+            assert!(!out.contains("`shop` "), "{body:?}: {out}");
+            assert_eq!(
+                out.matches("ALTER DATABASE `shop_copy`").count(),
+                2,
+                "{body:?}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_backslash_escapes_follows_the_sql_mode_of_the_dump() {
+        let head = "DELIMITER ;;\n/*!50003 SET @saved_sql_mode = @@sql_mode */ ;;\n/*!50003 SET sql_mode = 'ONLY_FULL_GROUP_BY,NO_BACKSLASH_ESCAPES' */ ;;\n";
+        let input = format!(
+            "{head}{PROC} BEGIN SELECT 'a\\'; END ;; {SWITCH} ;;\n/*!50003 SET sql_mode = @saved_sql_mode */ ;;\n{PROC} BEGIN SELECT 'a\\' ;; {SWITCH} ;;\n'; END ;;\nDELIMITER ;\n"
+        );
+        let (out, _) = filtered(&input);
+        assert_eq!(
+            out.matches("ALTER DATABASE `shop_copy`").count(),
+            1,
+            "{out}"
+        );
+        assert!(out.contains(&format!("'a\\' ;; {SWITCH} ;;\n'")), "{out}");
+
+        assert!(refused(&format!(
+            "DELIMITER ;;\n/*!50003 SET sql_mode = CONCAT('NO_', 'BACKSLASH_ESCAPES') */ ;;\n"
+        )));
+        assert!(refused(&format!(
+            "DELIMITER ;;\n/*!50003 SET @@session.sql_mode = 'NO_BACKSLASH_ESCAPES' */ ;;\n"
+        )));
+    }
+
+    #[test]
+    fn statement_starts_outside_the_list_are_refused() {
+        for input in [
+            "USE `shop`;\n",
+            "DELIMITER ;;\nUSE `shop` ;;\n",
+            "ALTER DATABASE `shop` CHARACTER SET utf8mb4;\n",
+            "DROP DATABASE shop;\n",
+            "SELECT 1;\n",
+            "SET @@GLOBAL.read_only = 1;\n",
+            "delimiter ;;\n",
+            "CREATE TABLE `t` (\n  a int,\ndelimiter ;;\n);\n",
+            "CREATE TABLE `t` (a int)\\g\n",
+            "DELIMITER ;;\nSET @a = 1 ;; DROP DATABASE shop ;;\n",
+            "DELIMITER ;;\nSET @a = 1 ;;\nDROP DATABASE shop ;;\n",
+            "DROP TABLE IF EXISTS `shop`.`t`;\n",
+        ] {
+            assert!(refused(input), "{input}");
+        }
+        for input in [
+            "DROP TABLE IF EXISTS `t`;\nCREATE TABLE `t` (\n  `a` int\n);\nLOCK TABLES `t` WRITE;\n/*!40000 ALTER TABLE `t` DISABLE KEYS */;\nINSERT INTO `t` VALUES (1),\n(2);\nUNLOCK TABLES;\n",
+            "/*!50003 SET @saved_cs_client = @@character_set_client */ ;\nSET @a = 1;\n-- Dump completed\n",
+        ] {
+            assert!(!refused(input), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_delimiter_inside_an_executable_comment_is_refused() {
+        assert!(refused(
+            "DELIMITER ;;\n/*!50003 SET @a = 1 ;; DROP DATABASE shop;; */ ;;\nDELIMITER ;\n"
+        ));
+        assert!(refused(
+            "DELIMITER ;;\n/*!50003 SET @a = 1 ;;\nDROP DATABASE shop;; */ ;;\n"
+        ));
+        assert!(!refused(
+            "DELIMITER ;;\n/*!50003 SET @a = 1 */ ;;\nDELIMITER ;\n"
+        ));
+    }
+
     fn fixture() -> String {
         format!(
             "{MYSQL_HEAD}{}\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\nDELIMITER ;\n-- Dump completed\n",
