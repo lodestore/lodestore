@@ -17,7 +17,9 @@ use super::{
 use crate::Paths;
 use crate::db::clients::PgClients;
 use crate::db::quote::{pg_ident, pg_literal, pg_text};
-use crate::db::recovery::{Outcome, Record, Records, Repair, complete, unrepaired};
+use crate::db::recovery::{
+    Outcome, RESTORE_COMPLETE, Record, Records, Repair, complete, unrepaired,
+};
 use crate::db::{DbJobs, Refused, refuse};
 use crate::db::{
     clients::pg_clients,
@@ -164,8 +166,12 @@ async fn exists(login: &PgLogin, clients: &PgClients, name: &str) -> Result<bool
 }
 
 /// Removes the database `name` if, and only if, it still has the oid it was
-/// created with; the check and the drop are one statement of the server.
-/// `Ok` means no database with that oid is left.
+/// created with and is closed: `CONNECTION LIMIT 0`, the way every database
+/// this agent creates is born, or `-2`, which an interrupted `DROP DATABASE`
+/// leaves. A database that takes connections is never removed, whatever the
+/// caller believes about it. The check and the drop are one statement of the
+/// server. `Ok` means no database with that oid is left; a database that
+/// opened in the meantime is an `Err`.
 pub(super) async fn drop_own(
     login: &PgLogin,
     clients: &PgClients,
@@ -174,7 +180,8 @@ pub(super) async fn drop_own(
 ) -> Result<(), String> {
     let sql = format!(
         "SELECT pg_catalog.format('DROP DATABASE %I WITH (FORCE)', datname) \
-         FROM pg_catalog.pg_database WHERE datname = {} AND oid = {oid} \\gexec\n\
+         FROM pg_catalog.pg_database WHERE datname = {} AND oid = {oid} \
+         AND datconnlimit IN (0, -2) \\gexec\n\
          SELECT pg_catalog.count(*) FROM pg_catalog.pg_database WHERE oid = {oid};\n",
         pg_text(name)
     );
@@ -651,12 +658,18 @@ pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> R
         Err(e) => return Repair::Pending(e.to_string()),
     };
     let login = cluster.login;
-    let sql = format!("SELECT datname FROM pg_catalog.pg_database WHERE oid = {oid};\n");
+    let sql =
+        format!("SELECT datname, datconnlimit FROM pg_catalog.pg_database WHERE oid = {oid};\n");
     let found = match query(&login, &clients, "postgres", &sql, QUERY_TIMEOUT).await {
         Ok(found) => found,
         Err(e) => return Repair::Pending(e.text()),
     };
     let current = found.first().and_then(|f| text_of(f)).map(str::to_string);
+    let open = found
+        .get(1)
+        .and_then(|f| text_of(f))
+        .and_then(|t| t.parse::<i32>().ok())
+        .is_some_and(|limit| !matches!(limit, 0 | -2));
     if record.step == "loaded" {
         return match current {
             Some(current) if current == name => {
@@ -682,6 +695,15 @@ pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> R
         };
     }
     match current {
+        // Only the agent opens a database it restored, and only after the
+        // dump is in; one that takes connections is not the unfinished one.
+        Some(current) if current == name && open => Repair::Done(Outcome {
+            code: RESTORE_COMPLETE.into(),
+            message: format!(
+                "{name} accepts connections: the agent opens a restored database only after pg_restore has finished, so it left {name} as it is."
+            ),
+            replaced: false,
+        }),
         Some(current) if current == name => match drop_own(&login, &clients, name, oid).await {
             Ok(()) => interrupted(format!(
                 "The agent stopped while restoring into {name}. The unfinished database {name} was removed."
