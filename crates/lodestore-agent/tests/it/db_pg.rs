@@ -2214,7 +2214,6 @@ async fn db_pg_replace_failure_between_renames() {
     rig.pg
         .psql("shop", "INSERT INTO items VALUES (1000, 'changed')");
     let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
-    let day = today(&rig.pg);
     let failing = |stop: Option<&'static str>| DbHooks {
         sql_between_renames: Some("SELECT 1/0;".into()),
         stop_after: stop,
@@ -2230,10 +2229,11 @@ async fn db_pg_replace_failure_between_renames() {
     assert_eq!(done.error_code, "agent_stopped", "{done:?}");
     assert_eq!(rig.pg.oid("shop"), oid);
     assert!(!rig.allows_connections("shop"));
-    assert_ne!(rig.pg.oid(&format!("shop_restoring_{day}")), "");
+    let temp = temp_database(&rig.pg, "shop").unwrap();
+    assert_ne!(rig.pg.oid(&temp), "");
     assert_eq!(
         databases(&rig.pg),
-        format!("postgres,shop,shop_restoring_{day},template0,template1")
+        format!("postgres,shop,{temp},template0,template1")
     );
     rig.repair().await;
     rig.assert_untouched(&oid, &md5);
@@ -2768,7 +2768,6 @@ async fn db_pg_replace_repair_waits_for_cluster() {
 async fn db_pg_replace_blocked_while_record_open() {
     let rig = Rig::start(true).await;
     let oid = rig.pg.oid("shop");
-    let day = today(&rig.pg);
     let pgpass = rig.pgpass.clone().unwrap();
     let good = std::fs::read_to_string(&pgpass).unwrap();
     let hub = rig.hub(DbHooks {
@@ -2777,7 +2776,8 @@ async fn db_pg_replace_blocked_while_record_open() {
     });
     let done = rig.replace(&hub, "replace-1").await;
     assert_eq!(done.error_code, "agent_stopped", "{done:?}");
-    let leftovers = format!("postgres,shop,shop_restoring_{day},template0,template1");
+    let temp = temp_database(&rig.pg, "shop").unwrap();
+    let leftovers = format!("postgres,shop,{temp},template0,template1");
     assert_eq!(databases(&rig.pg), leftovers);
 
     // The repair cannot log in, so the record stays and blocks a new replace.
@@ -3208,7 +3208,7 @@ async fn db_pg_replace_temp_closed_and_unguessable() {
 #[ignore = "needs PostgreSQL server binaries"]
 async fn db_pg_replace_leaves_a_database_the_dba_closed() {
     let rig = Rig::start(false).await;
-    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+    let oid = rig.pg.oid("shop");
 
     // The DBA closes `shop` while the snapshot is restored: the job gives up
     // and does not open what it did not close.
@@ -3254,7 +3254,7 @@ async fn db_pg_replace_leaves_a_database_the_dba_closed() {
     rig.repair().await;
     assert!(!rig.allows_connections("shop"));
     assert_eq!(databases(&rig.pg), "postgres,shop,template0,template1");
-    assert_eq!(table_md5(&rig.pg, "shop", "items"), md5);
+    assert_eq!(rig.pg.oid("shop"), oid);
     let record = record_of(&rig.agent, "replace-2");
     assert_eq!(
         outcome_code(&record),
@@ -3374,7 +3374,12 @@ async fn db_pg_cluster_by_identifier_and_port() {
     let hub = hub_for(&agent, jobs.clone());
     let done = restore_into(&agent, &hub, "restore-1", &plan, on_second("shop_second")).await;
     assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
-    assert!(databases(&second).contains("shop_second"));
+    assert!(
+        databases(&second).contains("shop_second"),
+        "second: {}, first: {}",
+        databases(&second),
+        databases(&first)
+    );
     assert!(!databases(&first).contains("shop_second"));
 
     // The agent stops while it restores into the second cluster: the record

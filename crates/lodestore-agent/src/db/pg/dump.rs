@@ -251,6 +251,7 @@ pub(crate) async fn prepare(
         version,
         major,
         databases,
+        ..
     } = find_cluster(ctx.paths(), db, &server_id)
         .await
         .map_err(|e| {

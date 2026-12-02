@@ -28,7 +28,7 @@ use crate::db::credentials::FilePolicy;
 use crate::pve::socket::DEFAULT_RUN_ROOT;
 pub(crate) use database::{
     AUTH_RETRY_AFTER, MYSQL_ACCESS_DENIED, ProbeMemo, account, mysql_error_code, scan_databases,
-    unescape,
+    scan_databases_all, unescape,
 };
 
 pub const DISCOVERY_EVERY: Duration = Duration::from_secs(5 * 60);

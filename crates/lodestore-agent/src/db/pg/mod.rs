@@ -4,20 +4,22 @@
 
 use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lodestore_format::source::SourceKey;
-use lodestore_proto::agent::v1::{Database, DatabaseKind};
+use lodestore_proto::agent::v1::{Database, DatabaseKind, DatabaseServer};
 
-use super::clients::{ClientError, PgClients};
+use super::clients::{ClientError, PgClients, pg_clients};
 use super::credentials::{PgAuth, pg_auth};
 use super::process::{Spec, run_buffered};
 use super::quote::{self, NameError};
 use super::{DbJobs, Refused, refuse};
 use crate::Paths;
 use crate::config::AgentSettings;
-use crate::discovery::{self, AUTH_RETRY_AFTER, Config, ProbeMemo, scan_databases};
+use crate::discovery::{
+    self, AUTH_RETRY_AFTER, Config, ProbeMemo, scan_databases, scan_databases_all,
+};
 
 pub(crate) mod dump;
 pub(crate) mod props;
@@ -33,6 +35,10 @@ pub(crate) struct PgLogin {
     pub socket_dir: PathBuf,
     pub port: u16,
     pub auth: PgAuth,
+    /// The operating system account the server runs as, from `agent.yaml`:
+    /// libpq refuses a socket that another user holds before it sends a
+    /// password or reads a dump. Never a name taken from a file or a reply.
+    pub os_user: String,
 }
 
 impl PgLogin {
@@ -46,6 +52,7 @@ impl PgLogin {
             ("PGAPPNAME", "lodestore-agent".into()),
             ("PGCLIENTENCODING", "UTF8".into()),
             ("PGCONNECT_TIMEOUT", "10".into()),
+            ("PGREQUIREPEER", OsString::from(&self.os_user)),
         ]
     }
 
@@ -93,6 +100,8 @@ pub(crate) struct Cluster {
     pub version: String,
     pub major: u32,
     pub databases: Vec<Database>,
+    /// `SHOW data_directory`, if the agent may read it.
+    pub data_dir: Option<PathBuf>,
 }
 
 pub(crate) enum FindError {
@@ -140,9 +149,58 @@ fn socket_dir(dirs: &[PathBuf], port: u16, owner: Option<u32>) -> Option<PathBuf
         .cloned()
 }
 
-/// The one way to a cluster, for jobs and for repairs: the cluster is the one
-/// of this host whose `system_identifier` is `server_id`, asked now, and the
-/// credentials of `agent.yaml` are read again for every call.
+/// The server list of this host before servers of one identifier are cut
+/// down to the first, with the settings it was made from.
+async fn scan(paths: &Paths, db: &DbJobs) -> (Config, AgentSettings, Vec<DatabaseServer>, bool) {
+    let settings = AgentSettings::load(paths);
+    let config = Config {
+        file_policy: db.file_policy.clone(),
+        ..db.discovery.clone().with_credentials(&settings.databases)
+    };
+    let (servers, _) = scan_databases_all(&config, &ProbeMemo::new(AUTH_RETRY_AFTER)).await;
+    let denied = servers
+        .iter()
+        .any(|s| s.kind == DatabaseKind::Postgres as i32 && s.unreachable);
+    (config, settings, servers, denied)
+}
+
+/// How to log in to one server of the list.
+fn open_cluster(
+    config: &Config,
+    settings: &AgentSettings,
+    db: &DbJobs,
+    server: &DatabaseServer,
+) -> Result<Cluster, FindError> {
+    let port = u16::try_from(server.port).map_err(|_| FindError::NotFound)?;
+    let account = discovery::account(&config.pg_user);
+    let socket_dir = socket_dir(&config.pg_socket_dirs, port, account.map(|(uid, _)| uid))
+        .ok_or(FindError::NotFound)?;
+    let auth = pg_auth(
+        &settings.databases,
+        port,
+        account,
+        &config.pg_user,
+        &db.file_policy,
+    )
+    .map_err(|e| FindError::Refused(refuse(e.code(), &e.to_string())))?;
+    let major = major_of(&server.version).ok_or(FindError::NotFound)?;
+    Ok(Cluster {
+        login: PgLogin {
+            socket_dir,
+            port,
+            auth,
+            os_user: config.pg_user.clone(),
+        },
+        version: server.version.clone(),
+        major,
+        databases: server.databases.clone(),
+        data_dir: None,
+    })
+}
+
+/// The one way to a cluster for a dump: the cluster is the first of this host
+/// whose `system_identifier` is `server_id`, asked now, and the credentials of
+/// `agent.yaml` are read again for every call.
 pub(crate) async fn find_cluster(
     paths: &Paths,
     db: &DbJobs,
@@ -168,29 +226,95 @@ pub(crate) async fn find_cluster(
             FindError::NotFound
         });
     };
-    let port = u16::try_from(server.port).map_err(|_| FindError::NotFound)?;
-    let account = discovery::account(&config.pg_user);
-    let socket_dir = socket_dir(&config.pg_socket_dirs, port, account.map(|(uid, _)| uid))
-        .ok_or(FindError::NotFound)?;
-    let auth = pg_auth(
-        &settings.databases,
-        port,
-        account,
-        &config.pg_user,
-        &db.file_policy,
+    open_cluster(&config, &settings, db, server)
+}
+
+/// `SHOW data_directory`; `None` if the server does not say or the agent may
+/// not ask.
+pub(crate) async fn data_dir_of(login: &PgLogin, clients: &PgClients) -> Option<PathBuf> {
+    let fields = query(
+        login,
+        clients,
+        "postgres",
+        "SHOW data_directory;\n",
+        QUERY_TIMEOUT,
     )
-    .map_err(|e| FindError::Refused(refuse(e.code(), &e.to_string())))?;
-    let major = major_of(&server.version).ok_or(FindError::NotFound)?;
-    Ok(Cluster {
-        login: PgLogin {
-            socket_dir,
-            port,
-            auth,
-        },
-        version: server.version.clone(),
-        major,
-        databases: server.databases.clone(),
-    })
+    .await
+    .ok()?;
+    text_of(fields.first()?).map(PathBuf::from)
+}
+
+/// Which of the clusters that report one identifier a record or a job means:
+/// the one with the data directory of the record, the port being only a hint
+/// between two with that directory; without a directory the one on the port,
+/// or the only one there is. `None` if none can be told.
+pub(crate) fn pick_cluster(
+    candidates: &[(u16, Option<&Path>)],
+    port: u16,
+    data_dir: Option<&Path>,
+) -> Option<usize> {
+    match data_dir {
+        Some(dir) => {
+            let same = || {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, (_, d))| *d == Some(dir))
+            };
+            same()
+                .find(|(_, (p, _))| *p == port)
+                .or_else(|| same().next())
+                .map(|(i, _)| i)
+        }
+        None => candidates
+            .iter()
+            .position(|(p, _)| *p == port)
+            .or_else(|| (candidates.len() == 1).then_some(0)),
+    }
+}
+
+/// The cluster of this host with `server_id`, told from a clone that reports
+/// the same identifier by the data directory of the record (`data_dir`) and
+/// then by the port. The listing of the agent shows only the first of such
+/// clusters, so this looks at all of them. `port` 0 is "any".
+pub(crate) async fn find_cluster_on(
+    paths: &Paths,
+    db: &DbJobs,
+    server_id: &str,
+    port: u16,
+    data_dir: Option<&Path>,
+) -> Result<Cluster, FindError> {
+    let (config, settings, servers, denied) = scan(paths, db).await;
+    let mut found: Vec<Cluster> = Vec::new();
+    let mut first_error = None;
+    for server in servers
+        .iter()
+        .filter(|s| s.kind == DatabaseKind::Postgres as i32 && !s.unreachable)
+        .filter(|s| s.server_id == server_id)
+    {
+        match open_cluster(&config, &settings, db, server) {
+            Ok(cluster) => found.push(cluster),
+            Err(e) => first_error = first_error.or(Some(e)),
+        }
+    }
+    if found.is_empty() {
+        return Err(match first_error {
+            Some(e) => e,
+            None if denied => FindError::Denied,
+            None => FindError::NotFound,
+        });
+    }
+    for cluster in &mut found {
+        if let Ok(clients) = pg_clients(&db.clients, cluster.major, cluster.major).await {
+            cluster.data_dir = data_dir_of(&cluster.login, &clients).await;
+        }
+    }
+    let candidates: Vec<(u16, Option<&Path>)> = found
+        .iter()
+        .map(|c| (c.login.port, c.data_dir.as_deref()))
+        .collect();
+    let at = pick_cluster(&candidates, port, data_dir).ok_or(FindError::NotFound)?;
+    Ok(found.swap_remove(at))
 }
 
 pub(crate) fn client_refused(e: &ClientError) -> Refused {
@@ -313,7 +437,7 @@ pub(crate) fn client_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::space_ok;
+    use super::*;
 
     #[test]
     fn space_needs_the_dump_a_tenth_more_and_a_gibibyte() {
@@ -324,5 +448,61 @@ mod tests {
         assert!(!space_ok(11 * gib / 10 + gib - 1, gib));
         assert!(!space_ok(u64::MAX, u64::MAX));
         assert!(space_ok(u64::MAX, u64::MAX / 2));
+    }
+
+    #[test]
+    fn requirepeer_names_the_account_of_the_cluster() {
+        let peer = PgLogin {
+            socket_dir: PathBuf::from("/run/postgresql"),
+            port: 5432,
+            auth: PgAuth::Peer {
+                account: (26, 26),
+                user: "postgres".into(),
+            },
+            os_user: "postgres".into(),
+        };
+        let by_password = PgLogin {
+            auth: PgAuth::PasswordFile {
+                path: PathBuf::from("/etc/lodestore/pgpass"),
+                user: "backup".into(),
+            },
+            ..peer.clone()
+        };
+        for login in [&peer, &by_password] {
+            let env = login.env();
+            let wanted: Vec<_> = env.iter().filter(|(k, _)| *k == "PGREQUIREPEER").collect();
+            assert_eq!(wanted.len(), 1);
+            assert_eq!(wanted[0].1, "postgres");
+        }
+        assert!(
+            !by_password
+                .psql_args("app")
+                .unwrap()
+                .iter()
+                .any(|a| a.to_string_lossy().contains("requirepeer"))
+        );
+    }
+
+    #[test]
+    fn the_cluster_is_picked_by_identifier_and_data_directory() {
+        let (a, b) = (Path::new("/var/lib/pg/a"), Path::new("/var/lib/pg/b"));
+        let two = [(5432, Some(a)), (5433, Some(b))];
+        assert_eq!(pick_cluster(&two, 5432, Some(b)), Some(1));
+        assert_eq!(pick_cluster(&two, 5433, Some(a)), Some(0));
+        assert_eq!(
+            pick_cluster(&two, 5432, Some(Path::new("/elsewhere"))),
+            None
+        );
+        assert_eq!(pick_cluster(&two, 5433, None), Some(1));
+        assert_eq!(pick_cluster(&two, 5999, None), None);
+        assert_eq!(pick_cluster(&two, 0, None), None);
+        let one = [(5432, Some(a))];
+        assert_eq!(pick_cluster(&one, 5999, None), Some(0));
+        assert_eq!(pick_cluster(&one, 5999, Some(b)), None);
+        let unknown = [(5432, None)];
+        assert_eq!(pick_cluster(&unknown, 5432, Some(a)), None);
+        assert_eq!(pick_cluster(&[], 5432, None), None);
+        let twin = [(5432, Some(a)), (5433, Some(a))];
+        assert_eq!(pick_cluster(&twin, 5433, Some(a)), Some(1));
     }
 }

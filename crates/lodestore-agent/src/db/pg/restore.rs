@@ -12,7 +12,7 @@ use super::props::{apply_new_props, close_new_database, extra_name};
 use super::roles::{ensure_roles, parse_globals_roles, role_exists};
 use super::{
     Cluster, FindError, PgLogin, QUERY_TIMEOUT, QueryError, client_refused, client_spec,
-    find_cluster, major_of, query, space_ok, text_of,
+    data_dir_of, find_cluster_on, major_of, query, space_ok, text_of,
 };
 use crate::Paths;
 use crate::db::clients::PgClients;
@@ -101,16 +101,7 @@ pub(super) fn create_sql(name: &str, files: &PlanFiles<'_>, major: u32) -> Resul
 /// `statvfs`; `None` if the server does not say where the directory is or the
 /// agent cannot look at it.
 async fn free_space(login: &PgLogin, clients: &PgClients) -> Option<u64> {
-    let fields = query(
-        login,
-        clients,
-        "postgres",
-        "SHOW data_directory;\n",
-        QUERY_TIMEOUT,
-    )
-    .await
-    .ok()?;
-    let dir = std::path::PathBuf::from(text_of(fields.first()?)?);
+    let dir = data_dir_of(login, clients).await?;
     tokio::task::spawn_blocking(move || {
         let stat = rustix::fs::statvfs(&dir).ok()?;
         stat.f_bavail.checked_mul(stat.f_frsize)
@@ -224,7 +215,7 @@ pub(super) async fn create_roles(
     Ok((created, total))
 }
 
-fn already_there(text: &str) -> bool {
+pub(super) fn already_there(text: &str) -> bool {
     text.contains("already exists")
 }
 
@@ -235,20 +226,25 @@ pub(crate) async fn restore_new(
 ) -> Result<DatabaseRestoreResult, Refused> {
     let db = ctx.db();
     let name = target.database.clone();
-    let Cluster { login, major, .. } = find_cluster(ctx.paths(), db, &target.server_id)
+    let port = u16::try_from(target.port).map_err(|_| {
+        refuse(
+            "db_server_not_found",
+            "The port the restore names is not a port.",
+        )
+    })?;
+    let Cluster {
+        login,
+        major,
+        data_dir,
+        ..
+    } = find_cluster_on(ctx.paths(), db, &target.server_id, port, None)
         .await
         .map_err(|e| {
             e.refused((
                 "db_server_not_found",
-                "No PostgreSQL cluster of this host has the identifier the restore names.",
+                "No PostgreSQL cluster of this host has the identifier and listens on the port the restore names.",
             ))
         })?;
-    if target.port != 0 && target.port != u32::from(login.port) {
-        return Err(refuse(
-            "db_server_not_found",
-            "The PostgreSQL cluster with this identifier listens on another port than the restore names.",
-        ));
-    }
     let dump_major = major_of(&files.meta.client_version).unwrap_or(major);
     let clients = pg_clients(&db.clients, major, dump_major)
         .await
@@ -332,6 +328,7 @@ pub(crate) async fn restore_new(
     let records = Records::new(ctx.paths());
     let mut record = Record::new(ctx.job_id(), "postgres", "new", &target.server_id, &name);
     record.port = login.port;
+    record.data_dir = data_dir;
     record.created = Some(name.clone());
     record.created_oid = Some(oid);
     record.owner = owner;
@@ -641,11 +638,19 @@ pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> R
     if record.step == "done" {
         return Repair::Done(record.outcome.clone().unwrap_or_else(|| complete(name)));
     }
-    let cluster = match find_cluster(paths, db, &record.server).await {
+    let cluster = match find_cluster_on(
+        paths,
+        db,
+        &record.server,
+        record.port,
+        record.data_dir.as_deref(),
+    )
+    .await
+    {
         Ok(cluster) => cluster,
         Err(FindError::NotFound) => {
             return Repair::Pending(
-                "no PostgreSQL cluster of this host has the identifier of the record".into(),
+                "no PostgreSQL cluster of this host has the identifier and data directory of the record".into(),
             );
         }
         Err(FindError::Denied) => {

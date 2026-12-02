@@ -223,6 +223,7 @@ mod tests {
             socket_dir: root.join("sock"),
             port: 5432,
             auth,
+            os_user: "postgres".into(),
         };
         let (psql, record) = recorder(&root, &bin, "psql");
         let ran = run_buffered(
@@ -355,6 +356,7 @@ mod tests {
                 path: broken,
                 user: "postgres".into(),
             },
+            os_user: "postgres".into(),
         };
         let ran = run_buffered(
             &spec(psql, login.psql_args("app").unwrap(), login.env()),
