@@ -122,6 +122,11 @@ async fn backup(ctx: &JobCtx, spec: &JobSpec, deadline: Deadline) -> Result<JobF
             let prepared = pg::dump::prepare(ctx, &key, deadline).await?;
             let (writer, pending, warnings) =
                 write_pending(ctx, spec, deadline, prepared.dump).await?;
+            if let Some((step, pause)) = ctx.db().hooks.delay_after
+                && step == "dumped"
+            {
+                tokio::time::sleep(pause).await;
+            }
             prepared.check.run().await?;
             Ok(commit_dump(ctx, writer, pending, warnings).await)
         }

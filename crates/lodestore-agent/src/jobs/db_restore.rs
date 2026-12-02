@@ -120,7 +120,6 @@ pub(crate) struct PlanFiles<'a> {
     #[allow(dead_code)]
     pub key: SourceKey,
     pub meta: DbMeta,
-    #[allow(dead_code)]
     pub side: Vec<u8>,
     pub dump: DumpStream<'a>,
 }
