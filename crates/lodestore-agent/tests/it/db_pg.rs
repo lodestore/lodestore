@@ -4,6 +4,9 @@ use crate::common::{TestAgent, local_agent, snapshots};
 use crate::ct_restore::{MemPlan, StoreFetch};
 
 use std::collections::HashMap;
+
+use proptest::arbitrary::any;
+use proptest::strategy::{Strategy, ValueTree};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -284,7 +287,7 @@ impl TempPg {
                 "-U",
                 &self.account,
                 "-d",
-                db,
+                &format!("dbname='{}'", db.replace('\\', "\\\\").replace('\'', "\\'")),
                 "-c",
                 sql,
             ])
@@ -334,7 +337,10 @@ impl TempPg {
     pub fn oid(&self, db: &str) -> String {
         self.psql(
             "postgres",
-            &format!("SELECT oid FROM pg_database WHERE datname = '{db}'"),
+            &format!(
+                "SELECT oid FROM pg_database WHERE datname = convert_from(decode('{}', 'hex'), 'UTF8')",
+                hex(db.as_bytes())
+            ),
         )
     }
 
@@ -1236,10 +1242,10 @@ fn create_props_of(pg: &TempPg, db: &str) -> String {
         "daticulocale"
     };
     pg.psql(
-        "postgres",
+        db,
         &format!(
             "SELECT pg_encoding_to_char(encoding), datcollate, datctype, datlocprovider, coalesce({locale}, '') \
-             FROM pg_database WHERE datname = '{db}'"
+             FROM pg_database WHERE datname = current_database()"
         ),
     )
 }
@@ -1563,5 +1569,334 @@ async fn db_pg_password_file_canary() {
     let told = format!("{done:?} {messages:?} {cmdlines} {log}");
     for canary in canaries.into_iter().chain([wrong]) {
         assert!(!told.contains(canary), "{canary} was told");
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+impl TempPg {
+    /// `pg_dump --schema-only` of `db`, without what differs between two
+    /// dumps of the same schema: comments, `SET`s and blank lines.
+    fn schema_dump(&self, db: &str) -> String {
+        let mut cmd = Command::new(self.bin.join("pg_dump"));
+        cmd.args(["--schema-only", "-h"])
+            .arg(&self.socket_dir)
+            .args(["-p", &self.port.to_string(), "-U", &self.account])
+            .arg("-d")
+            .arg(format!(
+                "dbname='{}'",
+                db.replace('\\', "\\\\").replace('\'', "\\'")
+            ))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin");
+        if let Some((uid, gid)) = self.ids {
+            cmd.uid(uid).gid(gid);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "pg_dump {db}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                !(l.is_empty()
+                    || l.starts_with("--")
+                    || l.starts_with("\\restrict")
+                    || l.starts_with("\\unrestrict")
+                    || l.starts_with("SET ")
+                    || l.starts_with("SELECT pg_catalog.set_config"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Everything about a database that a restore into a new database must
+/// reproduce, as named sections so a difference says where it is.
+fn pg_fingerprint(pg: &TempPg, db: &str) -> Vec<(&'static str, String)> {
+    let tables = pg.psql(
+        db,
+        "SELECT coalesce(string_agg(quote_ident(tablename), ',' ORDER BY tablename), '') \
+         FROM pg_tables WHERE schemaname = 'public'",
+    );
+    let mut data = String::new();
+    for table in tables.split(',').filter(|t| !t.is_empty()) {
+        let md5 = pg.psql(
+            db,
+            &format!(
+                "SELECT coalesce(md5(string_agg(x::text, ',' ORDER BY x::text)), '') FROM {table} x"
+            ),
+        );
+        data.push_str(&format!("{table}={md5}\n"));
+    }
+    vec![
+        ("schema", pg.schema_dump(db)),
+        ("tables", data),
+        (
+            "sequences",
+            pg.psql(
+                db,
+                "SELECT coalesce(string_agg(schemaname || '.' || sequencename || '=' || \
+                 coalesce(last_value::text, 'null'), ',' ORDER BY schemaname, sequencename), '') \
+                 FROM pg_sequences",
+            ),
+        ),
+        (
+            "large objects",
+            pg.psql(
+                db,
+                "SELECT coalesce(string_agg(oid || ':' || md5(lo_get(oid)) || ':' || \
+                 pg_get_userbyid(lomowner), ',' ORDER BY oid), '') FROM pg_largeobject_metadata",
+            ),
+        ),
+        (
+            "owner and PUBLIC",
+            pg.psql(
+                db,
+                "SELECT pg_get_userbyid(datdba) || '/' || coalesce((SELECT string_agg(privilege_type, ',' \
+                 ORDER BY privilege_type) FROM aclexplode(coalesce(datacl, acldefault('d', datdba))) a \
+                 WHERE a.grantee = 0), 'none') FROM pg_database WHERE datname = current_database()",
+            ),
+        ),
+        ("creation", create_props_of(pg, db)),
+    ]
+}
+
+/// Backs up `source`, restores it as `copy` and compares the two with the
+/// fingerprint; what the restore says it did not carry over is left out of
+/// the comparison by name, and here nothing is.
+async fn check_equal(
+    pg: &TempPg,
+    agent: &TestAgent,
+    hub: &Arc<JobHub>,
+    tag: &str,
+    source: &str,
+    copy: &str,
+) {
+    let sysid = pg.sysid();
+    let done = backup(hub, &format!("backup-{tag}"), &sysid, &pg.oid(source)).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(agent, source).await;
+    let target = db_target(&plan, copy, &sysid);
+    let done = restore_into(agent, hub, &format!("restore-{tag}"), &plan, target).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let result = done.restore.unwrap().database.unwrap();
+    assert!(
+        result.props_not_applied.is_empty(),
+        "{:?}",
+        result.props_not_applied
+    );
+    let (from, to) = (pg_fingerprint(pg, source), pg_fingerprint(pg, copy));
+    for ((section, a), (_, b)) in from.iter().zip(&to) {
+        assert_eq!(a, b, "{section} of {source} and {copy} differ");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Cell {
+    null: bool,
+    n: i32,
+    s: String,
+    b: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct GenTable {
+    kinds: Vec<u8>,
+    rows: Vec<Vec<Cell>>,
+    indexed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GenDb {
+    tables: Vec<GenTable>,
+    sequence: i64,
+    objects: Vec<Vec<u8>>,
+    comment: String,
+}
+
+const KINDS: [&str; 5] = ["int", "text", "bytea", "jsonb", "timestamptz"];
+
+fn sql_value(kind: u8, cell: &Cell) -> String {
+    if cell.null {
+        return "NULL".into();
+    }
+    let text = format!(
+        "convert_from(decode('{}', 'hex'), 'UTF8')",
+        hex(cell.s.as_bytes())
+    );
+    match kind {
+        0 => cell.n.to_string(),
+        1 => text,
+        2 => format!("decode('{}', 'hex')", hex(&cell.b)),
+        3 => format!("jsonb_build_object('k', {}, 's', {text})", cell.n),
+        _ => format!("to_timestamp({})", cell.n.unsigned_abs()),
+    }
+}
+
+impl GenDb {
+    fn statements(&self) -> String {
+        let mut sql = String::new();
+        for (i, table) in self.tables.iter().enumerate() {
+            let columns: Vec<String> = table
+                .kinds
+                .iter()
+                .enumerate()
+                .map(|(c, k)| format!("c{c} {}", KINDS[usize::from(*k)]))
+                .collect();
+            sql.push_str(&format!(
+                "CREATE TABLE t{i} (id serial PRIMARY KEY, {});\n",
+                columns.join(", ")
+            ));
+            if table.indexed {
+                sql.push_str(&format!("CREATE INDEX t{i}_idx ON t{i} (c0);\n"));
+            }
+            let names: Vec<String> = (0..table.kinds.len()).map(|c| format!("c{c}")).collect();
+            let rows: Vec<String> = table
+                .rows
+                .iter()
+                .map(|row| {
+                    let values: Vec<String> = table
+                        .kinds
+                        .iter()
+                        .zip(row)
+                        .map(|(k, cell)| sql_value(*k, cell))
+                        .collect();
+                    format!("({})", values.join(", "))
+                })
+                .collect();
+            if !rows.is_empty() {
+                sql.push_str(&format!(
+                    "INSERT INTO t{i} ({}) VALUES {};\n",
+                    names.join(", "),
+                    rows.join(", ")
+                ));
+            }
+        }
+        sql.push_str("CREATE VIEW v0 AS SELECT * FROM t0;\n");
+        sql.push_str(&format!(
+            "CREATE SEQUENCE s0; SELECT setval('s0', {});\n",
+            self.sequence
+        ));
+        sql.push_str(&format!("COMMENT ON TABLE t0 IS '{}';\n", self.comment));
+        for object in &self.objects {
+            sql.push_str(&format!(
+                "SELECT lo_from_bytea(0, decode('{}', 'hex'));\n",
+                hex(object)
+            ));
+        }
+        if !self.objects.is_empty() {
+            sql.push_str(
+                "DO $$ BEGIN EXECUTE format('ALTER LARGE OBJECT %s OWNER TO lo_owner', \
+                 (SELECT min(oid) FROM pg_largeobject_metadata)); END $$;\n",
+            );
+        }
+        sql
+    }
+}
+
+fn gen_db() -> impl Strategy<Value = GenDb> {
+    let cell = (
+        any::<bool>(),
+        any::<i32>(),
+        "\\PC{0,12}",
+        proptest::collection::vec(any::<u8>(), 0..24),
+    )
+        .prop_map(|(null, n, s, b)| Cell { null, n, s, b });
+    let table = (
+        proptest::collection::vec(0u8..5, 1..4),
+        proptest::collection::vec(proptest::collection::vec(cell, 3), 0..15),
+        any::<bool>(),
+    )
+        .prop_map(|(kinds, rows, indexed)| GenTable {
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().take(kinds.len()).collect())
+                .collect(),
+            kinds,
+            indexed,
+        });
+    (
+        proptest::collection::vec(table, 1..6),
+        1i64..1_000_000,
+        proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..64), 0..4),
+        "[a-z ]{1,10}",
+    )
+        .prop_map(|(tables, sequence, objects, comment)| GenDb {
+            tables,
+            sequence,
+            objects,
+            comment,
+        })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_new_equals_source() {
+    let pg = TempPg::start();
+    pg.psql("postgres", "CREATE ROLE lo_owner");
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(&agent, pg.jobs());
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 4,
+        ..Default::default()
+    });
+    for case in 0..4 {
+        let generated = gen_db().new_tree(&mut runner).unwrap().current();
+        let source = format!("gen{case}");
+        pg.psql("postgres", &format!("CREATE DATABASE {source}"));
+        pg.psql(&source, &generated.statements());
+        let tag = format!("gen{case}");
+        let copy = format!("gen{case}_copy");
+        eprintln!("the generated database is {generated:#?}");
+        check_equal(&pg, &agent, &hub, &tag, &source, &copy).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_new_equals_source_hostile_names() {
+    let pg = TempPg::start();
+    let icu = pg
+        .try_psql(
+            "postgres",
+            "CREATE DATABASE icu_db TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu \
+             ICU_LOCALE 'en-US' LC_COLLATE 'C' LC_CTYPE 'C'",
+        )
+        .is_ok();
+    let long = ("a".repeat(63), "b".repeat(63));
+    let mut names = vec![
+        (
+            "we\"ird 'db' =x".to_string(),
+            "copy \"of\" 'it' =y".to_string(),
+        ),
+        ("база_данных".to_string(), "копия_базы".to_string()),
+        long,
+    ];
+    names.extend(icu.then(|| ("icu_db".to_string(), "icu_copy".to_string())));
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(&agent, pg.jobs());
+    let sample = "CREATE TABLE items (id serial PRIMARY KEY, name text, data bytea); \
+         INSERT INTO items (name, data) SELECT 'item ' || g, decode(md5(g::text), 'hex') \
+         FROM generate_series(1, 50) g; \
+         CREATE SEQUENCE s0; SELECT setval('s0', 41); \
+         SELECT lo_from_bytea(0, decode('00ff10', 'hex'))";
+    for (n, (source, copy)) in names.iter().enumerate() {
+        if source != "icu_db" {
+            pg.psql("postgres", &format!("CREATE DATABASE {}", ident(source)));
+        }
+        pg.psql(source, sample);
+        check_equal(&pg, &agent, &hub, &format!("h{n}"), source, copy).await;
     }
 }
