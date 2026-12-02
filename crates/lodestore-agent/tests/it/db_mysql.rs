@@ -231,6 +231,7 @@ struct Env {
     dir: tempfile::TempDir,
     agent: TestAgent,
     hub: Arc<JobHub>,
+    jobs: DbJobs,
     uuid: String,
     log: PathBuf,
 }
@@ -300,7 +301,7 @@ impl Env {
             private(&agent.paths.agent_yaml(), &yaml);
         }
         let hub = JobHub::open_with_tick(&agent.paths, &agent.agent_id, PAUSE).unwrap();
-        hub.set_db(DbJobs {
+        let jobs = DbJobs {
             discovery: Config {
                 mysql_sockets: vec![maria.socket.clone()],
                 mysql_user: maria.account.clone(),
@@ -316,12 +317,14 @@ impl Env {
             },
             hooks: DbHooks::default(),
             ..DbJobs::system()
-        });
+        };
+        hub.set_db(jobs.clone());
         let mut env = Env {
             maria,
             dir,
             agent,
             hub,
+            jobs,
             uuid: String::new(),
             log,
         };
@@ -1203,6 +1206,611 @@ async fn db_mysql_replace_moves_everything() {
     );
 }
 
+fn cut(plan: &Plan) -> Plan {
+    let mut cut = Plan {
+        globals: plan.globals.clone(),
+        repo_id: plan.repo_id,
+        k_id: plan.k_id,
+        batches: plan.batches.clone(),
+        manifest: plan.manifest.clone(),
+    };
+    for item in cut.batches.iter_mut().flat_map(|b| &mut b.items) {
+        if let Some(Kind::Entry(entry)) = &mut item.kind
+            && Node::decode(entry.node.as_slice()).unwrap().name == b"database.sql"
+        {
+            entry.chunks.pop();
+        }
+    }
+    cut
+}
+
+struct Setup {
+    env: Env,
+    plan: Plan,
+    /// The schema when the snapshot was taken.
+    source: Fingerprint,
+    /// The live schema right before the replacement.
+    live: Fingerprint,
+}
+
+async fn setup(opts: Opts<'_>) -> Setup {
+    let env = Env::start(opts).await;
+    env.maria.script(REPLACE_SCHEMA);
+    let source = my_fingerprint(&env.maria, "shop");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    env.maria.script(CHANGE_SCHEMA);
+    let live = my_fingerprint(&env.maria, "shop");
+    Setup {
+        env,
+        plan,
+        source,
+        live,
+    }
+}
+
+impl Env {
+    /// A second hub of the same agent with the hooks changed, as a restarted
+    /// agent would be.
+    fn hub_with(&self, change: impl FnOnce(&mut DbHooks)) -> Arc<JobHub> {
+        let mut jobs = self.jobs.clone();
+        change(&mut jobs.hooks);
+        let hub = JobHub::open_with_tick(&self.agent.paths, &self.agent.agent_id, PAUSE).unwrap();
+        hub.set_db(jobs);
+        hub
+    }
+
+    async fn replace_with(&self, hub: &Arc<JobHub>, plan: &Plan, id: &str) -> JobFinished {
+        restore_into(
+            &self.agent,
+            hub,
+            id,
+            plan,
+            self.replace_target(plan, "shop"),
+        )
+        .await
+    }
+
+    fn record(&self, job: &str) -> serde_json::Value {
+        let path = self.records().join(format!("{job}.json"));
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    async fn repair(&self) {
+        lodestore_agent::db::repair_at_start(
+            &self.agent.paths,
+            &self.jobs,
+            Duration::from_secs(60),
+        )
+        .await;
+    }
+
+    /// `schema.table.trigger` of every trigger of the server outside the system schemas.
+    fn triggers(&self) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .maria
+            .rows(
+                "SELECT CONCAT(TRIGGER_SCHEMA, '.', EVENT_OBJECT_TABLE, '.', TRIGGER_NAME) \
+                 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA NOT IN ('mysql', 'sys')",
+            )
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// The schemas that hold the table `table`.
+    fn holders(&self, table: &str) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .maria
+            .rows(&format!(
+                "SELECT TABLE_SCHEMA FROM information_schema.TABLES WHERE TABLE_NAME = {} \
+                 AND TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ('mysql', 'sys')",
+                lit(table)
+            ))
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// The name of the kept record's temporary schema and of the one for the old schema.
+    fn derived(&self, job: &str) -> (String, String) {
+        let record = self.record(job);
+        (
+            record["temp"].as_str().unwrap().to_string(),
+            record["before"].as_str().unwrap().to_string(),
+        )
+    }
+
+    /// Every view, routine, event and trigger of the server by kind and name.
+    fn definitions(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        for (kind, sql) in [
+            (
+                "view",
+                "SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema')",
+            ),
+            (
+                "routine",
+                "SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA NOT IN ('mysql', 'sys')",
+            ),
+            (
+                "event",
+                "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA NOT IN ('mysql', 'sys')",
+            ),
+            (
+                "trigger",
+                "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA NOT IN ('mysql', 'sys')",
+            ),
+        ] {
+            all.extend(
+                self.maria
+                    .rows(sql)
+                    .into_iter()
+                    .map(|r| format!("{kind}:{}", r[0])),
+            );
+        }
+        all.sort();
+        all.dedup();
+        all
+    }
+}
+
+const EVERY_DEFINITION: [&str; 6] = [
+    "event:tick",
+    "routine:add_customer",
+    "routine:twice",
+    "trigger:orders_ai",
+    "view:big_orders",
+    "view:big_sum",
+];
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_restore_fails_live_untouched() {
+    let s = setup(Opts::default()).await;
+    let failed = s.env.replace(&cut(&s.plan), "replace-1").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    assert!(failed.error_message.contains("not touched"), "{failed:?}");
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.live, "shop");
+    assert_eq!(s.env.schemas(), ["shop"]);
+    assert_eq!(
+        std::fs::read_dir(s.env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_incomplete_keeps_journal() {
+    let s = setup(Opts::default()).await;
+    let hub = s
+        .env
+        .hub_with(|h| h.sql_after_swap = Some("SELECT * FROM no_such_table_anywhere".into()));
+    let done = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(done.error_code, "db_replace_incomplete", "{done:?}");
+    let result = done.restore.clone().unwrap().database.unwrap();
+    let journal = PathBuf::from(&result.journal);
+    assert!(journal.starts_with(s.env.records()), "{result:?}");
+    assert_eq!(mode_of(&journal), 0o600);
+    assert_eq!(mode_of(&journal.with_extension("objects")), 0o600);
+    assert_eq!(mode_of(&s.env.records()), 0o700);
+    let text = std::fs::read_to_string(&journal).unwrap();
+    for needle in [
+        "orders_ai",
+        "big_orders",
+        "big_sum",
+        "add_customer",
+        "twice",
+        "tick",
+        "RENAME TABLE",
+        "SET SESSION sql_mode",
+        "character_set_client",
+        "USE `shop`",
+        &format!("USE `{}`", result.before_name),
+    ] {
+        assert!(text.contains(needle), "{needle} is not in the journal");
+    }
+    assert!(done.error_message.contains("put back"), "{done:?}");
+    assert!(done.error_message.contains(&result.journal), "{done:?}");
+
+    let record = s.env.record("replace-1");
+    assert_eq!(record["keep"], true);
+    assert_eq!(record["step"], "tables_moved");
+    assert_eq!(record["outcome"]["code"], "db_replace_incomplete");
+    let (temp, before) = s.env.derived("replace-1");
+    assert_eq!(before, result.before_name);
+    for table in ["customers", "orders", "audit"] {
+        assert_eq!(s.env.holders(table), ["shop", before.as_str()], "{table}");
+    }
+    assert_eq!(s.env.holders("extra"), [before.as_str()]);
+    let mut both = vec![
+        format!("{before}.orders.orders_ai"),
+        "shop.orders.orders_ai".to_string(),
+    ];
+    both.sort();
+    assert_eq!(s.env.triggers(), both);
+    assert_eq!(
+        s.env.definitions(),
+        EVERY_DEFINITION,
+        "no definition was lost, {temp} still holds the restored views"
+    );
+}
+
+/// Nothing is lost whatever the step: every table of the live schema and of
+/// the snapshot is in a schema of the server, and every table that has a
+/// trigger in the snapshot and the live schema has it.
+fn assert_nothing_lost(env: &Env, copies: usize, what: &str) {
+    let mut want = EVERY_DEFINITION.to_vec();
+    if copies == 1 {
+        // The snapshot has not been read into a schema yet; the live schema had dropped this one.
+        want.retain(|d| *d != "view:big_sum");
+    }
+    for table in ["customers", "orders", "audit"] {
+        assert_eq!(env.holders(table).len(), copies, "{what}: {table}");
+    }
+    assert_eq!(env.holders("extra").len(), 1, "{what}: extra");
+    let triggers = env.triggers();
+    assert_eq!(triggers.len(), copies, "{what}: {triggers:?}");
+    for holder in env.holders("orders") {
+        assert!(
+            triggers.contains(&format!("{holder}.orders.orders_ai")),
+            "{what}: {holder}.orders has no trigger: {triggers:?}"
+        );
+    }
+    assert_eq!(env.definitions(), want, "{what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_crash_at_every_step() {
+    for (step, copies) in [
+        ("restoring", 1),
+        ("moving", 2),
+        ("tables_moved", 2),
+        ("objects_moved", 2),
+    ] {
+        let s = setup(Opts::default()).await;
+        let hub = s.env.hub_with(|h| h.stop_after = Some(step));
+        let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+        assert_eq!(stopped.error_code, "agent_stopped", "{step}: {stopped:?}");
+        let record = s.env.record("replace-1");
+        assert_eq!(record["step"], step);
+        assert_eq!(record["keep"], true);
+        assert!(record["outcome"].is_null(), "{step}: {record}");
+
+        s.env.repair().await;
+        let record = s.env.record("replace-1");
+        assert_eq!(record["keep"], true, "{step}");
+        let code = record["outcome"]["code"].as_str().unwrap();
+        let message = record["outcome"]["message"].as_str().unwrap();
+        if step == "restoring" {
+            assert_eq!(code, "db_restore_interrupted", "{message}");
+            let (temp, _) = s.env.derived("replace-1");
+            assert!(message.contains(&temp), "{message}");
+            assert!(record["journal"].is_null());
+        } else {
+            assert_eq!(code, "db_replace_incomplete", "{message}");
+            let journal = PathBuf::from(record["journal"].as_str().unwrap());
+            assert_eq!(mode_of(&journal), 0o600, "{step}");
+            assert!(journal.with_extension("objects").exists(), "{step}");
+            assert!(message.contains(journal.to_str().unwrap()), "{message}");
+        }
+        if step == "restoring" || step == "moving" {
+            same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.live, step);
+        }
+        assert_nothing_lost(&s.env, copies, step);
+        assert!(
+            s.env.records().join("replace-1.json").exists(),
+            "{step}: the record stays"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_killed_inside_step8() {
+    let trigger_lines = |f: &Fingerprint| -> Vec<String> {
+        f.body
+            .iter()
+            .filter(|l| l.starts_with("trigger "))
+            .cloned()
+            .collect()
+    };
+    for marker in ["triggers_dropped", "tables_renamed"] {
+        let s = setup(Opts::default()).await;
+        let hub = s.env.hub_with(|h| h.stop_after = Some(marker));
+        let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+        assert_eq!(stopped.error_code, "agent_stopped", "{marker}: {stopped:?}");
+        assert_eq!(s.env.record("replace-1")["step"], marker);
+        assert!(
+            s.env.triggers().is_empty(),
+            "{marker}: the session was killed between the drop and the create"
+        );
+        let (temp, before) = s.env.derived("replace-1");
+
+        s.env.repair().await;
+        let record = s.env.record("replace-1");
+        assert_eq!(
+            record["outcome"]["code"], "db_replace_incomplete",
+            "{marker}"
+        );
+        let message = record["outcome"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("put back 2 trigger(s)"),
+            "{marker}: {message}"
+        );
+        let after = s.env.triggers();
+        let (live_at, restored_at) = if marker == "triggers_dropped" {
+            ("shop", temp.as_str())
+        } else {
+            (before.as_str(), "shop")
+        };
+        let mut want = vec![
+            format!("{live_at}.orders.orders_ai"),
+            format!("{restored_at}.orders.orders_ai"),
+        ];
+        want.sort();
+        assert_eq!(after, want, "{marker}");
+        // The mode of the session and the collation of the schema come back as they were.
+        let live_now = my_fingerprint(&s.env.maria, live_at);
+        assert_eq!(trigger_lines(&live_now), trigger_lines(&s.live), "{marker}");
+        let restored_now = my_fingerprint(&s.env.maria, restored_at);
+        assert_eq!(
+            trigger_lines(&restored_now),
+            trigger_lines(&s.source),
+            "{marker}"
+        );
+        if marker == "triggers_dropped" {
+            same_schema(&live_now, &s.live, "shop after the repair");
+        }
+
+        // A write to the table leaves the trace of its trigger again.
+        let audit = |schema: &str| {
+            s.env.maria.sql(&format!(
+                "SELECT COUNT(*) FROM {}.audit WHERE note LIKE 'order %'",
+                q(schema)
+            ))
+        };
+        let (a, b) = (audit(restored_at), audit(live_at));
+        s.env.maria.sql(&format!(
+            "INSERT INTO {}.orders (customer, total) VALUES (1, 5)",
+            q(restored_at)
+        ));
+        assert_ne!(audit(restored_at), a, "{marker}");
+        assert_eq!(audit(live_at), b, "{marker}");
+
+        // A second repair of the same record changes nothing.
+        let path = s.env.records().join("replace-1.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["outcome"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        s.env.repair().await;
+        assert_eq!(s.env.triggers(), want, "{marker}");
+        let again = s.env.record("replace-1");
+        assert!(
+            again["outcome"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("put back 0 trigger(s)"),
+            "{marker}: {again}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_repair_kills_orphan_session() {
+    let s = setup(Opts::default()).await;
+    let hub = s.env.hub_with(|h| h.stop_after = Some("moving"));
+    let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(stopped.error_code, "agent_stopped", "{stopped:?}");
+
+    // A client that outlived the agent: it holds the lock of the replacement
+    // and has dropped a trigger of the live schema.
+    let lock = "lodestore-replace-replace-1";
+    let mut orphan = s
+        .env
+        .maria
+        .client()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = orphan.stdin.take().unwrap();
+    {
+        use std::io::Write;
+        writeln!(
+            stdin,
+            "SELECT GET_LOCK('{lock}', 0); DROP TRIGGER shop.orders_ai; SELECT SLEEP(300);"
+        )
+        .unwrap();
+    }
+    let held = || {
+        s.env
+            .maria
+            .sql(&format!("SELECT IS_USED_LOCK('{lock}') IS NOT NULL"))
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while held() != "1" || s.env.triggers().len() > 1 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the orphan did not start"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    s.env.repair().await;
+    assert_eq!(held(), "0", "the repair ended the session");
+    let status = orphan.wait().unwrap();
+    assert!(!status.success(), "the connection of the orphan was killed");
+    let record = s.env.record("replace-1");
+    assert_eq!(record["outcome"]["code"], "db_replace_incomplete");
+    assert!(
+        record["outcome"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("put back 1 trigger(s)"),
+        "{record}"
+    );
+    assert_nothing_lost(&s.env, 2, "after the orphan");
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.live, "shop");
+    drop(stdin);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_blocked_by_kept_record() {
+    let s = setup(Opts::default()).await;
+    let hub = s
+        .env
+        .hub_with(|h| h.sql_after_swap = Some("SELECT * FROM no_such_table_anywhere".into()));
+    let first = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(first.error_code, "db_replace_incomplete", "{first:?}");
+    let path = s.env.records().join("replace-1.json");
+    let schemas = s.env.schemas();
+
+    let again = s.env.replace(&s.plan, "replace-2").await;
+    assert_eq!(again.error_code, "db_restore_pending", "{again:?}");
+    assert!(
+        again.error_message.contains(path.to_str().unwrap()),
+        "{again:?}"
+    );
+    let new = s.env.restore(&s.plan, "shop_copy", "restore-3").await;
+    assert_eq!(new.error_code, "db_restore_pending", "{new:?}");
+    assert_eq!(s.env.schemas(), schemas, "no schema of the second try");
+
+    // The record goes by hand after the journal was followed; then it works.
+    std::fs::remove_file(&path).unwrap();
+    let done = s.env.replace(&s.plan, "replace-4").await;
+    succeeded(&done);
+    let result = done.restore.unwrap().database.unwrap();
+    assert!(result.before_name.ends_with("_2"), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_ignores_job_deadline() {
+    let s = setup(Opts::default()).await;
+    let hub = s
+        .env
+        .hub_with(|h| h.delay_after = Some(("db_replace_started", Duration::from_secs(4))));
+    let path = s.env.records().join("replace-1.json");
+    let cancel = async {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !std::fs::read(&path)
+            .is_ok_and(|b| String::from_utf8_lossy(&b).contains("\"step\":\"moving\""))
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "the job did not reach the point"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        hub.handle(ServerBody::JobCancel(
+            lodestore_proto::agent::v1::JobCancel {
+                job_id: "replace-1".into(),
+            },
+        ));
+    };
+    let (done, ()) = tokio::join!(s.env.replace_with(&hub, &s.plan, "replace-1"), cancel);
+    succeeded(&done);
+    assert!(done.restore.unwrap().database.unwrap().replaced);
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.source, "shop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_names() {
+    let long = "a".repeat(50);
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(&format!(
+        "CREATE DATABASE {long}; CREATE TABLE {long}.t (id int); INSERT INTO {long}.t VALUES (1);"
+    ));
+    let (done, _) = env.backup(&long, "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let done = restore_into(&env.agent, &env.hub, "replace-1", &plan, {
+        let mut target = env.replace_target(&plan, &long);
+        target.database = long.clone();
+        target
+    })
+    .await;
+    assert_eq!(done.error_code, "db_name_too_long", "{done:?}");
+    assert_eq!(env.schemas(), [long.as_str()]);
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+
+    env.maria.script(REPLACE_SCHEMA);
+    let (done, _) = env.backup("shop", "backup-2").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let first = env.replace(&plan, "replace-2").await;
+    succeeded(&first);
+    let second = env.replace(&plan, "replace-3").await;
+    succeeded(&second);
+    let first = first.restore.unwrap().database.unwrap().before_name;
+    let second = second.restore.unwrap().database.unwrap().before_name;
+    assert_eq!(second, format!("{first}_2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_in_place_disabled() {
+    let s = setup(Opts {
+        in_place: false,
+        ..Opts::default()
+    })
+    .await;
+    let done = s.env.replace(&s.plan, "replace-1").await;
+    assert_eq!(done.error_code, "db_in_place_disabled", "{done:?}");
+    assert_eq!(s.env.schemas(), ["shop"]);
+    assert_eq!(
+        std::fs::read_dir(s.env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_target_changed() {
+    let s = setup(Opts::default()).await;
+    s.env.maria.sql("DROP DATABASE shop");
+    let done = s.env.replace(&s.plan, "replace-1").await;
+    assert_eq!(done.error_code, "db_target_changed", "{done:?}");
+    assert!(s.env.schemas().is_empty(), "{:?}", s.env.schemas());
+    assert_eq!(
+        std::fs::read_dir(s.env.records()).map_or(0, Iterator::count),
+        0
+    );
+
+    s.env.maria.script(REPLACE_SCHEMA);
+    let other = restore_into(
+        &s.env.agent,
+        &s.env.hub,
+        "replace-2",
+        &s.plan,
+        s.env.replace_target(&s.plan, "other"),
+    )
+    .await;
+    assert_eq!(other.error_code, "db_target_changed", "{other:?}");
+    assert_eq!(s.env.schemas(), ["shop"]);
+}
+
 /// The run that decides the branch of MariaDB: `RENAME TABLE` is refused under
 /// `LOCK TABLES`, so on MariaDB the swap runs in one session without the lock
 /// and the dialog says to stop writers first. MySQL 8.0.13+ allows it; that
@@ -1249,5 +1857,20 @@ async fn db_mysql_mariadb_rejects_rename_under_lock() {
         maria.sql("SELECT GROUP_CONCAT(CONCAT(TABLE_SCHEMA, '.', TABLE_NAME) ORDER BY 1) FROM information_schema.TABLES WHERE TABLE_SCHEMA IN ('a', 'b', 'c')"),
         "a.log,a.t,b.u",
         "nothing was renamed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_no_space() {
+    let s = setup(Opts::default()).await;
+    let hub = s.env.hub_with(|h| h.free_bytes = Some(1 << 20));
+    let done = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(done.error_code, "db_no_space", "{done:?}");
+    assert_eq!(s.env.schemas(), ["shop"]);
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.live, "shop");
+    assert_eq!(
+        std::fs::read_dir(s.env.records()).map_or(0, Iterator::count),
+        0
     );
 }
