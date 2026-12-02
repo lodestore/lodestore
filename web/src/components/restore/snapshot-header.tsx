@@ -17,6 +17,7 @@ import {
 } from "@/api/gen/endpoints";
 import type { ContainerFacts, RestoreSnapshot, VmFacts } from "@/api/gen/model";
 import { ContainerRestoreDialog } from "@/components/restore/container-restore-dialog";
+import { DbRestoreDialog } from "@/components/restore/db-restore-dialog";
 import {
 	dbFacts,
 	type FactProps,
@@ -330,6 +331,16 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 							{vmText.open}
 						</Button>
 					)}
+					{isDb && (
+						<Button
+							ref={restoreButton}
+							type="button"
+							onClick={() => setRestoring(true)}
+						>
+							<RotateCcw aria-hidden />
+							{copy.restore.db.open}
+						</Button>
+					)}
 					<SnapshotActionsMenu snapshot={snapshot} onAction={setAction} />
 				</div>
 				{snapshot.incomplete && (
@@ -401,6 +412,18 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 					open={restoring}
 					onOpenChange={setRestoring}
 					snapshot={snapshot}
+					onCloseAutoFocus={(event) => {
+						event.preventDefault();
+						restoreButton.current?.focus();
+					}}
+				/>
+			)}
+			{isDb && (
+				<DbRestoreDialog
+					open={restoring}
+					onOpenChange={setRestoring}
+					snapshot={snapshot}
+					facts={db}
 					onCloseAutoFocus={(event) => {
 						event.preventDefault();
 						restoreButton.current?.focus();

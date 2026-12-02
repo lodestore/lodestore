@@ -1,5 +1,10 @@
 import { HttpResponse, http } from "msw";
-import type { DbSnapshotFacts, RestoreSnapshot } from "@/api/gen/model";
+import type {
+	DbRestoreTargets,
+	DbSnapshotFacts,
+	DbTargetServer,
+	RestoreSnapshot,
+} from "@/api/gen/model";
 import { apiError } from "@/test/app";
 import { CT_HOST, restoreHost } from "@/test/container";
 import { server } from "@/test/server";
@@ -101,6 +106,39 @@ export const mariadbFacts = (
 		},
 		...over,
 	});
+
+export const dbTarget = (
+	over: Partial<DbTargetServer> = {},
+): DbTargetServer => ({
+	compatible: true,
+	databases: ["orders", "billing"],
+	engine: "postgres",
+	host_id: DB_HOST,
+	hostname: "db-01",
+	is_source: true,
+	port: 5432,
+	replace_allowed: true,
+	replace_database: { name: "orders", oid: 16384 },
+	replaced_since: false,
+	server_id: "srv-1",
+	version: "16.4",
+	...over,
+});
+
+export const dbTargets = (
+	targets: DbTargetServer[] = [dbTarget()],
+	over: Partial<DbRestoreTargets> = {},
+): DbRestoreTargets => ({
+	engine: "postgres",
+	source: {
+		database: "orders",
+		host_id: DB_HOST,
+		hostname: "db-01",
+		server_id: "srv-1",
+	},
+	targets,
+	...over,
+});
 
 export type DbMock = { facts: string[] };
 
