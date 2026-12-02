@@ -2,6 +2,12 @@ import { isolate } from "@/lib/names";
 import { fileCount, itemCount } from "@/lib/plural";
 import { sentence } from "@/lib/sentence";
 
+/** A line made of plain text with a few words set in mono or bold. */
+export type Seg = string | { mono: string } | { strong: string };
+
+const guideUrl = (engine: string, anchor: string) =>
+	`https://lodestore.dev/docs/guides/${engine === "postgres" ? "postgresql" : "mysql"}/#${anchor}`;
+
 export const restore = {
 	title: "Restore",
 	lead: "Find a file across every host, or pick a host and browse its snapshots.",
@@ -153,6 +159,102 @@ export const restore = {
 				more: (k: number) => `and ${k} more`,
 			},
 		},
+	},
+	db: {
+		open: "Restore database",
+		title: (db?: string) =>
+			db ? `Restore database ${db}` : "Restore database",
+		asNew: "New database",
+		asReplace: (db: string) => `Replace ${db}`,
+		server: "Server",
+		serverTitle: (host: string, port: number) => `${host} · port ${port}`,
+		whereFrom: "where the snapshot is from",
+		olderThanDump: "older than the dump's server",
+		unreachable: "The agent can't sign in to this server",
+		agentTooOld: (host: string) => `The agent on ${host} is too old`,
+		manyTargets: "Choose a server",
+		unavailableLine: (line: string, reason: string) =>
+			line ? `${line} — ${reason}` : reason,
+		noTarget: "No server can take this dump.",
+		noTargetLink: "Restore by hand",
+		noTargetUrl: (engine: string) => guideUrl(engine, "recovery-by-hand"),
+		loadFailed: "Couldn't load servers",
+		name: "Name",
+		nameTaken: (name: string, host: string) =>
+			`${name} already exists on ${host}`,
+		nameEmpty: "Enter a name for the new database.",
+		nameTooLong: (max: number, unit: "bytes" | "characters") =>
+			`Use at most ${max} ${unit}.`,
+		stepsTitle: "What happens",
+		restore: "Restore",
+		replaceConfirm: (db: string, host: string) => `Replace ${db} on ${host}`,
+		replaceButton: (db: string) => `Replace ${db}`,
+		replaceOffHead: (host: string) =>
+			`The agent on ${host} doesn't allow it. Set`,
+		replaceOffCommand: "restore.allow_db_in_place: true",
+		replaceOffIn: "in",
+		replaceOffFile: "/etc/lodestore/agent.yaml.",
+		replaceOffHow: "How",
+		replaceOffUrl: (engine: string) =>
+			guideUrl(
+				engine,
+				engine === "postgres"
+					? "replace-a-live-database"
+					: "replace-a-live-schema",
+			),
+		replaceMissing: (db: string) =>
+			`${db} no longer exists on this server. Restore into a new database.`,
+		replaceUnsigned: "An unsigned snapshot cannot replace a database.",
+		replaceNoServer:
+			"The server this snapshot is from is not available. Restore into a new database.",
+		unverifiedConfirm: "Restore this unsigned snapshot as a new database",
+		replacedSince: (db: string) =>
+			`${db} was replaced after this snapshot. Replace changes the current ${db}.`,
+		steps: {
+			create: (name: string, host: string): Seg[] => [
+				"Creates ",
+				{ mono: name },
+				` on ${host}`,
+			],
+			rolesGeneric:
+				"Creates the roles the dump needs that are missing, without login. Existing roles are not changed",
+			grantsKept: [
+				"Users and grants are not changed. They are in ",
+				{ mono: "grants.sql" },
+			] as Seg[],
+			stream: (size: string, db: string) =>
+				`Streams the ${size} dump into it. ${db} and other databases are not touched`,
+			foreignSql: (src: string, host: string) =>
+				`Runs SQL from a dump made on ${src} as a database superuser on ${host}`,
+			tempNoSize: (what: "database" | "schema", host: string) =>
+				`Restores the snapshot into a temporary ${what} on ${host}. Needs free space for the whole dump`,
+			stopOnFail: (db: string) =>
+				`If anything fails, stops here. ${db} is not touched`,
+			renameLive: (db: string, name: string): Seg[] => [
+				{ strong: `Closes sessions to ${db}` },
+				" and renames it to ",
+				{ mono: name },
+				". It stays closed to connections",
+			],
+			renameTemp: (db: string) =>
+				`Renames the temporary database to ${db}. Nothing is deleted`,
+			moveTables: (db: string, name: string): Seg[] => [
+				{ strong: `Moves the tables of ${db}` },
+				" to ",
+				{ mono: name },
+				` and the restored tables into ${db}`,
+			],
+			nothingDeleted: "Nothing is deleted",
+		},
+		notAtomic: {
+			title: "The move is not one transaction",
+			body: "For a few seconds clients can see some tables from the snapshot and some from before. Stop writers first.",
+			objects: (name: string) =>
+				`Views, triggers, routines and events move one by one after the tables. Events in ${name} are turned off.`,
+		},
+		retry: "Retry",
+		failed: "start the restore",
+		dismiss: "Cancel",
 	},
 	browser: {
 		pathLabel: "Path in snapshot",

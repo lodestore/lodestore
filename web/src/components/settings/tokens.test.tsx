@@ -237,7 +237,7 @@ describe("API tokens: create", () => {
 		).toBeVisible();
 		expect(
 			within(rowOf("restore:db-in-place")).getByText(
-				"Overwrites live databases",
+				"Replaces live databases, keeping the old one",
 			),
 		).toBeVisible();
 		expect(

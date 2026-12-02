@@ -48,7 +48,7 @@ export const tokens = {
 		runsCommandsAsRoot: "Runs commands as root on hosts",
 		rootOnNode: "Root on the Proxmox node",
 		writesOverGuest: "Overwrites running guests",
-		writesOverDatabase: "Overwrites live databases",
+		writesOverDatabase: "Replaces live databases, keeping the old one",
 		options: "Options",
 		optionsValue: (period: string) => `· expires in ${period}`,
 		expires: "Expires",

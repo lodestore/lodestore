@@ -161,14 +161,18 @@ export function RestoreAsChoice({
 	newLabel,
 	replaceLabel,
 	help,
+	note,
 }: {
 	replacing: boolean;
 	onChange: (replace: boolean) => void;
 	newLabel: string;
 	replaceLabel: string;
 	help: ReactNode;
+	/** A hint under the replace choice that leaves it enabled. */
+	note?: ReactNode;
 }) {
 	const id = useId();
+	const hint = help ?? note;
 	return (
 		<div className="flex flex-col gap-2">
 			<Label id={`${id}-as`}>{text.restoreAs}</Label>
@@ -188,16 +192,16 @@ export function RestoreAsChoice({
 						id={`${id}-replace`}
 						className="mt-px"
 						disabled={help != null}
-						aria-describedby={help != null ? `${id}-replace-help` : undefined}
+						aria-describedby={hint != null ? `${id}-replace-help` : undefined}
 					/>
 					<div className="flex min-w-0 flex-col gap-1">
 						<Label htmlFor={`${id}-replace`}>{replaceLabel}</Label>
-						{help != null && (
+						{hint != null && (
 							<p
 								id={`${id}-replace-help`}
 								className="text-sm text-muted-foreground"
 							>
-								{help}
+								{hint}
 							</p>
 						)}
 					</div>
@@ -392,16 +396,17 @@ export function GuestRestoreDialog({
 	onOpenChange,
 	title,
 	onCloseAutoFocus,
+	mutationKey = getCreateGuestRestoreMutationKey(),
 	children,
 }: {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	title: ReactNode;
 	onCloseAutoFocus: (event: Event) => void;
+	mutationKey?: readonly unknown[];
 	children: ReactNode;
 }) {
-	const busy =
-		useIsMutating({ mutationKey: getCreateGuestRestoreMutationKey() }) > 0;
+	const busy = useIsMutating({ mutationKey }) > 0;
 	return (
 		<Dialog
 			open={open}

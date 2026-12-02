@@ -161,6 +161,8 @@ export const jobs = {
 		succeeded: (size: string, files: string) => `${size} · ${files} files`,
 		warnings: (size: string, warnings: string) => `${size} · ${warnings}`,
 		progressLabel: "Backup progress",
+		dbCreated: (name: string) => `Created ${name}`,
+		dbReplaced: (db: string) => `Replaced ${db}`,
 	},
 	queueReason: {
 		offline: "Waiting for the host to connect",
@@ -188,6 +190,11 @@ export const jobs = {
 			`Restore of ${src} over ${dst}`,
 		vmRestore: (src: string, dst: string) => `Restore of ${src} as ${dst}`,
 		vmReplace: (src: string, dst: string) => `Restore of ${src} over ${dst}`,
+		dbRestore: (db: string, name: string, host: string) =>
+			`Restore of ${db} as ${name} on ${host}`,
+		dbRestoreFrom: (db: string, src: string, name: string, host: string) =>
+			`Restore of ${db} from ${src} as ${name} on ${host}`,
+		dbReplace: (db: string, host: string) => `Replace of ${db} on ${host}`,
 		downloadOf: "Download of snapshot",
 		lastUpdate: (time: string) => `Last update ${time}`,
 		scanningNote:
@@ -297,6 +304,34 @@ export const jobs = {
 		docsUrl: "https://lodestore.dev/docs/guides/proxmox-containers/",
 		vmDocsUrl: "https://lodestore.dev/docs/guides/proxmox-vms/",
 		networkKept: "Network interfaces kept",
+		database: "Database",
+		dbServer: "Server",
+		dbServerValue: (engine: string, port: number) => `${engine} · port ${port}`,
+		dbEffects: {
+			created: (name: string, host: string) => `Created ${name} on ${host}`,
+			replaced: (db: string, host: string) => `Replaced ${db} on ${host}`,
+			renamed: (db: string, before: string) => `Renamed ${db} to ${before}`,
+			roles: (total: number, names: string[]) =>
+				`Created ${total} ${total === 1 ? "role" : "roles"} without login${
+					names.length > 0
+						? `: ${names.join(", ")}${total > names.length ? ` and ${total - names.length} more` : ""}`
+						: ""
+				}`,
+			eventsOff: (n: number, name: string) =>
+				`Turned off ${n} ${n === 1 ? "event" : "events"} in ${name}`,
+			notApplied: (name: string, props: string[]) =>
+				`Not applied to ${name}: ${props.join(", ")}`,
+			props: {
+				acl: "database grants",
+				settings: "settings",
+				comment: "comment",
+				connlimit: "connection limit",
+			} as Record<string, string | undefined>,
+		},
+		dbDocsUrl: (engine: string, anchor: string) =>
+			`https://lodestore.dev/docs/guides/${engine === "postgres" ? "postgresql" : "mysql"}/#${anchor}`,
+		dbCredentialsLink: "How the agent signs in to the database server",
+		dbRecoveryLink: "Recovery by hand",
 		containerEffects: {
 			stopped: (vmid: number) => `CT ${vmid} is stopped, start on boot is off`,
 			replaced: (vmid: number) =>
@@ -456,11 +491,52 @@ export const jobs = {
 			`The Lodestore plugin is missing or was changed on ${node}. Run lodestore-agent pve install there.`,
 		guestNotLocal: (host: string) =>
 			`The container is not on ${host}, so nothing was backed up. Check where it runs in Proxmox, then run again.`,
-		sourceUnknown: (host: string) =>
-			`The backup did not start. The agent on ${host} has not listed its containers since the job was queued. Check that the agent is running, then run again.`,
+		sourceUnknown: (host: string, noun = "sources") =>
+			`The backup did not start. The agent on ${host} has not listed its ${noun} since the job was queued. Check that the agent is running, then run again.`,
 		ctModeMismatch:
 			"The container was backed up in a mode Lodestore did not expect, so no snapshot was written. Check the log, then run again.",
-		coalesced: "Every selected container already has a job in progress.",
+		coalesced: "Every selected source already has a job in progress.",
+		db_access_denied: (host: string) =>
+			`The agent on ${host} could not sign in to the database server. Nothing was restored. Check the credentials the agent uses for this server, then restore again.`,
+		db_exists: (name: string, host: string) =>
+			`${name} already exists on ${host}. Nothing was restored. Restore again with another name.`,
+		db_client_too_old: (host: string) =>
+			`The dump tools on ${host} are older than the server the dump came from. Nothing was restored. Update the database client tools on ${host}, or restore on another server.`,
+		db_in_place_disabled: (host: string) =>
+			`Replacing databases is turned off on ${host}. Set restore.allow_db_in_place: true in /etc/lodestore/agent.yaml on that host, or restore into a new database.`,
+		db_no_space: (host: string) =>
+			`There is not enough free space on ${host} for the restore. Nothing was replaced. Free some space, then restore again.`,
+		db_restore_interrupted: (name: string) =>
+			`The agent stopped while restoring into ${name}. ${name} is not complete. Drop it if it is still on the server, then restore again.`,
+		db_replace_interrupted: (db: string) =>
+			`The agent stopped before it changed ${db}. ${db} is not touched. Start the replace again.`,
+		db_replace_incomplete: (
+			db: string,
+			step: string,
+			journal: string,
+			record: string,
+		) =>
+			[
+				`The replace of ${db} did not finish${step ? ` (step: ${step})` : ""}.`,
+				journal && `Journal: ${journal}.`,
+				record && `Record: ${record}.`,
+			]
+				.filter(Boolean)
+				.join(" "),
+		db_replace_incomplete_pending_pg: (db: string) =>
+			`The agent stopped while replacing ${db}. ${db} may not accept connections (datallowconn = false) until the agent opens it again. The agent retries every minute and before each database job. To roll back by hand, run:`,
+		db_replace_incomplete_mysql: (
+			db: string,
+			journal: string,
+			triggers: number | undefined,
+		) =>
+			`The agent stopped while replacing ${db}. ${
+				triggers === undefined
+					? "The agent puts the triggers back by itself. "
+					: `Put back ${triggers} ${triggers === 1 ? "trigger" : "triggers"}. `
+			}Finish views, routines and events by the journal ${journal}, then delete the record.`,
+		db_restore_pending: (record: string) =>
+			`An earlier restore on this server is not finished: ${record}. Finish or roll back the earlier restore first.`,
 		restoreInterrupted:
 			"The agent stopped while this restore ran. Files already written stay on the host. Start the restore again to finish.",
 		restoreNotStarted: (host: string) =>
