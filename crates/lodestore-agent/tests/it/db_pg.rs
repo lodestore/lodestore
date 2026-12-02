@@ -3087,3 +3087,53 @@ async fn db_pg_restore_unmarked_success_survives_repair() {
         Some("db_restore_complete")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_open_database_survives_repair_without_state() {
+    let rig = Rig::start(false).await;
+    let source = pg_fingerprint(&rig.pg, "shop");
+
+    // The state directory of the agent kept nothing: the record still says the
+    // restore is running and the job store knows no job. The database is open.
+    let hub = rig.hub(DbHooks {
+        records_fail: true,
+        ..Default::default()
+    });
+    let target = db_target(&rig.plan, "shop_copy", &rig.sysid);
+    let done = restore_into(&rig.agent, &hub, "restore-1", &rig.plan, target).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert_eq!(record_of(&rig.agent, "restore-1")["step"], "restoring");
+    assert_eq!(db_conn_limit(&rig.pg, "shop_copy"), "-1");
+    std::fs::remove_dir_all(rig.agent.paths.jobs_dir()).unwrap();
+    rig.repair().await;
+    assert!(databases(&rig.pg).contains("shop_copy"));
+    assert_eq!(pg_fingerprint(&rig.pg, "shop_copy"), source);
+    assert_eq!(db_conn_limit(&rig.pg, "shop_copy"), "-1");
+    assert_eq!(
+        outcome_code(&record_of(&rig.agent, "restore-1")),
+        Some("db_restore_complete")
+    );
+
+    // A database a `DROP DATABASE` left half dropped (`datconnlimit = -2`) is
+    // still the agent's to remove.
+    let hub = rig.hub(DbHooks {
+        stop_after: Some("restoring"),
+        ..Default::default()
+    });
+    let target = db_target(&rig.plan, "shop_half", &rig.sysid);
+    let done = restore_into(&rig.agent, &hub, "restore-2", &rig.plan, target).await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    rig.pg.psql(
+        "postgres",
+        "UPDATE pg_catalog.pg_database SET datconnlimit = -2 WHERE datname = 'shop_half'",
+    );
+    rig.repair().await;
+    assert!(!databases(&rig.pg).contains("shop_half"));
+    let record = record_of(&rig.agent, "restore-2");
+    assert_eq!(
+        outcome_code(&record),
+        Some("db_restore_interrupted"),
+        "{record}"
+    );
+}
