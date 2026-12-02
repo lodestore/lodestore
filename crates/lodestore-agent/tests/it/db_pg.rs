@@ -44,7 +44,7 @@ fn finished(msgs: &[AgentMessage], id: &str) -> Option<JobFinished> {
     })
 }
 
-async fn wait(hub: &JobHub, id: &str) -> JobFinished {
+pub(crate) async fn wait(hub: &JobHub, id: &str) -> JobFinished {
     let mut all = Vec::new();
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
@@ -247,15 +247,15 @@ impl Drop for TempPg {
     }
 }
 
-struct Plan {
-    repo_id: [u8; 16],
-    k_id: [u8; 32],
-    batches: Vec<RestorePlanBatch>,
-    manifest: Vec<u8>,
+pub(crate) struct Plan {
+    pub(crate) repo_id: [u8; 16],
+    pub(crate) k_id: [u8; 32],
+    pub(crate) batches: Vec<RestorePlanBatch>,
+    pub(crate) manifest: Vec<u8>,
 }
 
 /// What the server sends for the two files of a database snapshot.
-async fn plan_of(agent: &TestAgent, id: &BlobId, snapshot: &Snapshot) -> Plan {
+pub(crate) async fn plan_of(agent: &TestAgent, id: &BlobId, snapshot: &Snapshot) -> Plan {
     let store = LocalFsStore::new(agent.repo_root.clone());
     let repo = Repository::open(&store, agent.password.as_bytes())
         .await
@@ -331,7 +331,7 @@ async fn plan_of(agent: &TestAgent, id: &BlobId, snapshot: &Snapshot) -> Plan {
     }
 }
 
-async fn restore_into(
+pub(crate) async fn restore_into(
     agent: &TestAgent,
     hub: &Arc<JobHub>,
     id: &str,

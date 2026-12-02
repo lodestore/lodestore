@@ -57,7 +57,7 @@ const MAX_LOCK_BYTES: u64 = 4 << 10;
 const MAX_PG_VERSION_BYTES: u64 = 32;
 const PG_SOCKET: &str = ".s.PGSQL.";
 const MYSQL_NO_SERVER_UUID: u32 = 1193;
-const MYSQL_ACCESS_DENIED: [u32; 4] = [1045, 1698, 3118, 3955];
+pub(crate) const MYSQL_ACCESS_DENIED: [u32; 4] = [1045, 1698, 3118, 3955];
 const PG_OPTIONS: (&str, &str) = ("PGOPTIONS", "-c search_path=pg_catalog");
 const PG_PEER_ENV: [(&str, &str); 2] = [("PGPASSFILE", "/dev/null"), ("PGCLIENTENCODING", "UTF8")];
 const MARIADB_CLIENT: &str = "/usr/bin/mariadb";
@@ -851,7 +851,7 @@ fn pg_login_refused(stderr: &[u8]) -> bool {
 
 /// The code of a client error line such as `ERROR 1193 (HY000) at line 1:
 /// ...`; the client prints it in this form whatever the server's language.
-fn mysql_error_code(stderr: &[u8]) -> Option<u32> {
+pub(crate) fn mysql_error_code(stderr: &[u8]) -> Option<u32> {
     let line = stderr
         .split(|&b| b == b'\n')
         .find_map(|line| line.strip_prefix(b"ERROR "))?;
@@ -955,7 +955,7 @@ pub(crate) fn numeric_version(text: &str) -> Option<String> {
     ((2..=4).contains(&parts.len()) && parts.iter().all(numeric)).then(|| head.to_owned())
 }
 
-fn unescape(field: &[u8]) -> Vec<u8> {
+pub(crate) fn unescape(field: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(field.len());
     let mut bytes = field.iter().copied();
     while let Some(b) = bytes.next() {
@@ -1332,7 +1332,6 @@ exit 0
             "--user=root",
             "--skip-force",
             "--skip-reconnect",
-            "--skip-one-database",
             "--local-infile=0",
             "--default-character-set=utf8mb4",
             "--batch",

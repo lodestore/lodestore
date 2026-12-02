@@ -26,7 +26,10 @@ use crate::Paths;
 use crate::config::{AgentSettings, DatabaseSettings};
 use crate::db::credentials::FilePolicy;
 use crate::pve::socket::DEFAULT_RUN_ROOT;
-pub(crate) use database::{AUTH_RETRY_AFTER, ProbeMemo, account, scan_databases};
+pub(crate) use database::{
+    AUTH_RETRY_AFTER, MYSQL_ACCESS_DENIED, ProbeMemo, account, mysql_error_code, scan_databases,
+    unescape,
+};
 
 pub const DISCOVERY_EVERY: Duration = Duration::from_secs(5 * 60);
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -67,9 +70,9 @@ pub struct Config {
     pub mysql: PathBuf,
     pub command_timeout: Duration,
     pub db_deadline: Duration,
-    pub(crate) credentials: DatabaseSettings,
-    pub(crate) file_policy: FilePolicy,
-    pub(crate) mariadb_ids: Option<PathBuf>,
+    pub credentials: DatabaseSettings,
+    pub file_policy: FilePolicy,
+    pub mariadb_ids: Option<PathBuf>,
 }
 
 impl Config {
