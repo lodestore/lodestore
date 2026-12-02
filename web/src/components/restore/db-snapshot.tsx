@@ -55,7 +55,7 @@ export function dbFacts(facts: DbSnapshotFacts): FactProps[] {
 			label: text.serverLabel,
 			value: text.server(
 				text.engines[facts.engine] ?? facts.engine,
-				facts.server_version,
+				facts.server_version.replace(/ \(.*$/, ""),
 				facts.port,
 			),
 		});
@@ -167,7 +167,7 @@ export function DbFilesTable({ snapshotId }: { snapshotId: string }) {
 					<TableBody>
 						{facts.files.map((file) => (
 							<TableRow key={file.name}>
-								<TableCell className="align-top whitespace-normal">
+								<TableCell className="min-w-44 align-top whitespace-normal">
 									<span className="flex items-start gap-2 font-mono">
 										<FileText
 											aria-hidden

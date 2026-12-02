@@ -75,7 +75,9 @@ const ymd = (ms: number) => {
 const targetKey = (t: DbTargetServer) => `${t.host_id}:${t.port}`;
 const engineName = (t: DbTargetServer) => dbText.engines[t.engine] ?? t.engine;
 const engineLine = (t: DbTargetServer) =>
-	t.version ? dbText.server(engineName(t), t.version) : "";
+	t.version
+		? dbText.server(engineName(t), t.version.replace(/ \(.*$/, ""))
+		: "";
 
 function reasonText(reason: string | null | undefined, host: string) {
 	if (reason === "unreachable") return text.unreachable;

@@ -55,12 +55,12 @@ import { cn } from "@/lib/utils";
 
 function Fact({ label, value, icon: Icon, warn, mono, note }: FactProps) {
 	return (
-		<div className="flex flex-col">
+		<div className="flex min-w-0 max-w-full flex-col">
 			<dt className="text-sm font-semibold text-muted-foreground">{label}</dt>
 			<dd
 				className={cn(
-					"flex items-center gap-1 tabular-nums",
-					mono && "font-mono wrap-anywhere",
+					"flex min-w-0 items-center gap-1 tabular-nums wrap-anywhere",
+					mono && "font-mono",
 				)}
 			>
 				{Icon && (
