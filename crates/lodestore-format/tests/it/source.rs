@@ -323,6 +323,22 @@ fn source_labels() {
         label(&my, &meta(&[("server_version", "8.4.2")])).as_deref(),
         Some("shop · MySQL 8")
     );
+    assert_eq!(
+        label(
+            &my,
+            &meta(&[("engine", "mysql"), ("server_version", "8.4.2")])
+        )
+        .as_deref(),
+        Some("shop · MySQL 8")
+    );
+    assert_eq!(
+        label(
+            &my,
+            &meta(&[("engine", "mariadb"), ("server_version", "11.4.2")])
+        )
+        .as_deref(),
+        Some("shop · MariaDB 11")
+    );
     assert_eq!(label(&my, &Meta::new()).as_deref(), Some("shop"));
     assert_eq!(label(&SourceKey::files(), &meta(&[("vmid", "1")])), None);
     assert_eq!(

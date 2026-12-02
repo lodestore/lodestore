@@ -370,7 +370,14 @@ pub fn label(key: &SourceKey, meta: &Meta) -> Option<String> {
         SourceType::ProxmoxVm => guest("VM"),
         SourceType::ProxmoxCt => guest("CT"),
         SourceType::Postgres => Some(database(get("database")?.to_owned(), "PostgreSQL")),
-        SourceType::Mysql => Some(database(key.segment(2)?, "MySQL")),
+        SourceType::Mysql => {
+            let product = if get("engine") == Some("mariadb") {
+                "MariaDB"
+            } else {
+                "MySQL"
+            };
+            Some(database(key.segment(2)?, product))
+        }
         SourceType::Image => key.segment(1),
         SourceType::Files | SourceType::PostgresWal => None,
     }
