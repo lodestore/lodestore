@@ -42,6 +42,8 @@ mod checks_api;
 mod checks_gate;
 mod checks_schedule;
 mod connectivity;
+mod db_facts;
+mod db_jobs;
 mod demo_mode;
 mod deploy_files;
 mod disaster;

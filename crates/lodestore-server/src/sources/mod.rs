@@ -165,9 +165,30 @@ pub struct Db {
     pub key: String,
 }
 
+/// The product behind a source type: `mysql` covers MySQL and MariaDB servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbEngine {
+    Postgres,
+    Mysql,
+    Mariadb,
+}
+
+impl DbEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DbEngine::Postgres => "postgres",
+            DbEngine::Mysql => "mysql",
+            DbEngine::Mariadb => "mariadb",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredDbServer")]
 pub struct DbServer {
     pub kind: DbType,
+    pub engine: DbEngine,
     pub port: u16,
     pub version: Option<String>,
     pub unreachable: bool,
@@ -175,11 +196,41 @@ pub struct DbServer {
     pub databases: Option<Vec<Db>>,
 }
 
+/// A server stored before `engine` existed has the engine its type implies.
+#[derive(Deserialize)]
+struct StoredDbServer {
+    kind: DbType,
+    engine: Option<DbEngine>,
+    port: u16,
+    version: Option<String>,
+    unreachable: bool,
+    databases: Option<Vec<Db>>,
+}
+
+impl From<StoredDbServer> for DbServer {
+    fn from(stored: StoredDbServer) -> Self {
+        DbServer {
+            kind: stored.kind,
+            engine: stored.engine.unwrap_or(match stored.kind {
+                DbType::Postgres => DbEngine::Postgres,
+                DbType::Mysql => DbEngine::Mysql,
+            }),
+            port: stored.port,
+            version: stored.version,
+            unreachable: stored.unreachable,
+            databases: stored.databases,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Discovery {
     pub truncated: bool,
     pub proxmox: Option<ProxmoxNode>,
     pub servers: Vec<DbServer>,
+    /// What the agent says its `restore.allow_db_in_place` is; shown, never a grant.
+    #[serde(default)]
+    pub db_in_place_allowed: bool,
 }
 
 pub struct Stored {
@@ -211,6 +262,7 @@ impl Discovery {
                 truncated: true,
                 proxmox: None,
                 servers: Vec::new(),
+                db_in_place_allowed: false,
             };
         }
         let mut truncated = facts.truncated;
@@ -243,6 +295,7 @@ impl Discovery {
             truncated,
             proxmox,
             servers,
+            db_in_place_allowed: facts.db_in_place_allowed,
         }
     }
 
@@ -522,10 +575,11 @@ fn db_server(
     databases_left: &mut usize,
     truncated: &mut bool,
 ) -> Option<DbServer> {
-    let kind = match DatabaseKind::try_from(server.kind).ok()? {
-        DatabaseKind::Postgres => DbType::Postgres,
-        DatabaseKind::Mysql => DbType::Mysql,
-        DatabaseKind::Unspecified => return None,
+    let (kind, engine) = match DatabaseKind::try_from(server.kind).ok()? {
+        DatabaseKind::Postgres if !server.mariadb => (DbType::Postgres, DbEngine::Postgres),
+        DatabaseKind::Mysql if server.mariadb => (DbType::Mysql, DbEngine::Mariadb),
+        DatabaseKind::Mysql => (DbType::Mysql, DbEngine::Mysql),
+        DatabaseKind::Postgres | DatabaseKind::Unspecified => return None,
     };
     let port = u16::try_from(server.port).ok()?;
     if !server.unreachable {
@@ -574,6 +628,7 @@ fn db_server(
     });
     Some(DbServer {
         kind,
+        engine,
         port,
         version: clipped(&server.version, MAX_VERSION_BYTES),
         unreachable: server.unreachable,

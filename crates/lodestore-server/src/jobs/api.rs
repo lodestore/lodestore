@@ -958,6 +958,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(super::guest_restore::container_preview))
         .routes(routes!(super::vm_restore::vm_config_preview))
         .routes(routes!(crate::catalog::vm_api::vm_facts))
+        .routes(routes!(crate::catalog::db_api::db_facts))
         .routes(routes!(super::guest_restore::guest_targets))
         .routes(routes!(list_jobs))
         .routes(routes!(get_job))

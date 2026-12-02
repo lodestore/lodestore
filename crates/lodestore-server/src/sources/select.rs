@@ -99,7 +99,7 @@ mod tests {
     use lodestore_policy::source::{DatabaseSource, ProxmoxGuests};
 
     use super::*;
-    use crate::sources::{DbServer, ProxmoxNode, ScopeKind};
+    use crate::sources::{DbEngine, DbServer, ProxmoxNode, ScopeKind};
 
     const NOW: i64 = 10_000_000;
 
@@ -148,6 +148,10 @@ mod tests {
     fn server(kind: DbType, names: &[&str]) -> DbServer {
         DbServer {
             kind,
+            engine: match kind {
+                DbType::Postgres => DbEngine::Postgres,
+                DbType::Mysql => DbEngine::Mysql,
+            },
             port: 5432,
             version: None,
             unreachable: false,
@@ -172,6 +176,7 @@ mod tests {
                 ..Default::default()
             }),
             servers: Vec::new(),
+            ..Default::default()
         }
     }
 

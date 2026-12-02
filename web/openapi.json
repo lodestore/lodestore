@@ -6191,6 +6191,79 @@
         ]
       }
     },
+    "/api/v1/restore/snapshots/{id}/database": {
+      "get": {
+        "tags": [
+          "Restore"
+        ],
+        "summary": "What a database snapshot holds",
+        "description": "The engine, database, server version and port, the dump tool and its version, the files of the snapshot with their size, the binary log position of a MySQL or MariaDB dump and the tables without transactions. The agent claims all of this when it makes the snapshot; it is shown, and no right depends on it.",
+        "operationId": "db_facts",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The database snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DbSnapshotFacts"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown snapshot, or gone from storage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`restore_snapshot_not_db`: the snapshot is not of a database; `db_snapshot_unreadable`: the snapshot does not have the layout of a database snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "snapshots:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/restore/snapshots/{id}/vm": {
       "get": {
         "tags": [
@@ -9728,6 +9801,213 @@
           }
         },
         "additionalProperties": false
+      },
+      "DbBinlog": {
+        "type": "object",
+        "description": "The binary log position the dump is consistent with.",
+        "required": [
+          "state",
+          "gtid_in_dump"
+        ],
+        "properties": {
+          "file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gtid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gtid_in_dump": {
+            "type": "boolean",
+            "description": "The GTID position is also written in the dump."
+          },
+          "pos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`on`, `off` or `unavailable`."
+          }
+        }
+      },
+      "DbClient": {
+        "type": "object",
+        "description": "The tool that made the dump.",
+        "required": [
+          "tool"
+        ],
+        "properties": {
+          "tool": {
+            "type": "string",
+            "description": "`pg_dump`, `mysqldump` or `mariadb-dump`."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DbFile": {
+        "type": "object",
+        "description": "A file of the snapshot.",
+        "required": [
+          "name",
+          "role",
+          "size"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "description": "`dump`, `globals` or `grants`."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "DbNonTransactional": {
+        "type": "object",
+        "description": "The tables of the schema in an engine without transactions, and what the policy did about them.",
+        "required": [
+          "mode",
+          "total",
+          "tables"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "`warn`, `lock` or `fail`."
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DbTable"
+            },
+            "description": "The first of them, at most ten."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int32",
+            "description": "All such tables of the schema.",
+            "minimum": 0
+          }
+        }
+      },
+      "DbSnapshotFacts": {
+        "type": "object",
+        "required": [
+          "engine",
+          "database",
+          "dump_size",
+          "files",
+          "layout"
+        ],
+        "properties": {
+          "binlog": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DbBinlog",
+                "description": "MySQL and MariaDB only."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DbClient"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "database": {
+            "type": "string"
+          },
+          "dump_size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The size of the dump file, in bytes.",
+            "minimum": 0
+          },
+          "engine": {
+            "type": "string",
+            "description": "`postgres`, `mysql` or `mariadb`."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DbFile"
+            }
+          },
+          "layout": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The version of the layout of the snapshot.",
+            "minimum": 0
+          },
+          "non_transactional": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DbNonTransactional",
+                "description": "MySQL and MariaDB only."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "server_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DbTable": {
+        "type": "object",
+        "required": [
+          "name",
+          "engine"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "The storage engine of the table, like `MyISAM`; empty when the agent did not name it."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
       },
       "DeletedSnapshot": {
         "type": "object",
