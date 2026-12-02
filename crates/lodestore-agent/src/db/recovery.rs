@@ -324,7 +324,10 @@ pub(crate) enum Repair {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobState {
     Live,
+    /// Ended, and not as a success.
     Finished,
+    /// Ended as a success: the agent saw it, and told the server.
+    Succeeded,
     Gone,
     /// Before the job store is open.
     Unknown,
@@ -1068,5 +1071,77 @@ mod tests {
         let loaded = finished_for(&record("job-b", "new", "loaded"), 0);
         assert_eq!(loaded.outcome, JobOutcome::Interrupted as i32);
         assert!(loaded.error_message.contains("opens it"), "{loaded:?}");
+    }
+
+    #[tokio::test]
+    async fn a_succeeded_job_is_never_repaired() {
+        let (_dir, paths) = paths();
+        let records = Records::new(&paths);
+        records
+            .write(&mut record("job-a", "new", "restoring"))
+            .unwrap();
+        let never = |_: Record| -> BoxFuture<Repair> { panic!("a succeeded job is repaired") };
+        let open = pass_with(
+            &paths,
+            Duration::from_secs(5),
+            None,
+            &|_| JobState::Succeeded,
+            &never,
+        )
+        .await;
+        assert_eq!(open, 0);
+        let after = records.load("job-a").unwrap();
+        assert_eq!(after.step, "done");
+        assert_eq!(after.outcome.unwrap().code, RESTORE_COMPLETE);
+
+        for (n, state) in [JobState::Finished, JobState::Gone, JobState::Unknown]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("job-{n}");
+            records.write(&mut record(&id, "new", "restoring")).unwrap();
+            let calls = AtomicUsize::new(0);
+            let branch = |_: Record| -> BoxFuture<Repair> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { done() })
+            };
+            pass_with(
+                &paths,
+                Duration::from_secs(5),
+                None,
+                &|i| if i == id { state } else { JobState::Live },
+                &branch,
+            )
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{state:?}");
+        }
+
+        records
+            .write(&mut record("job-r", "replace", "closed"))
+            .unwrap();
+        let calls = AtomicUsize::new(0);
+        let branch = |_: Record| -> BoxFuture<Repair> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { done() })
+        };
+        pass_with(
+            &paths,
+            Duration::from_secs(5),
+            None,
+            &|i| {
+                if i == "job-r" {
+                    JobState::Succeeded
+                } else {
+                    JobState::Live
+                }
+            },
+            &branch,
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only a new database is spared"
+        );
     }
 }

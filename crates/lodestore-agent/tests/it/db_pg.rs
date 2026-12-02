@@ -2981,3 +2981,109 @@ async fn db_pg_new_database_closed_until_restored() {
         Ok("shop_copy".to_string())
     );
 }
+
+fn events_of(agent: &TestAgent, job: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(agent.paths.jobs_dir().join(format!("{job}.events")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn unmarked_event(agent: &TestAgent, job: &str) -> String {
+    events_of(agent, job)
+        .into_iter()
+        .find(|e| e["kind"] == "db_restore_unmarked")
+        .unwrap_or_else(|| panic!("no db_restore_unmarked event of {job}"))["message"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_unmarked_open_failure_is_not_success() {
+    let rig = Rig::start(false).await;
+    let hub = rig.hub(DbHooks {
+        records_fail: true,
+        open_fails: true,
+        ..Default::default()
+    });
+    let target = db_target(&rig.plan, "shop_copy", &rig.sysid);
+    let done = restore_into(&rig.agent, &hub, "restore-1", &rig.plan, target).await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(
+        unmarked_event(&rig.agent, "restore-1").contains("db-restore/restore-1.json"),
+        "the event does not name the record"
+    );
+    assert!(
+        done.error_message.contains("db-restore/restore-1.json"),
+        "{done:?}"
+    );
+    assert_eq!(record_of(&rig.agent, "restore-1")["step"], "restoring");
+
+    // The record may remove the closed copy; no job told the user it worked.
+    rig.repair().await;
+    let reopened = hub_for(&rig.agent, rig.jobs.clone());
+    let report = reopened
+        .reports()
+        .into_iter()
+        .find(|r| r.job_id == "restore-1")
+        .and_then(|r| r.finished)
+        .unwrap();
+    assert_eq!(report.outcome, JobOutcome::Failed as i32, "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_unmarked_success_survives_repair() {
+    let rig = Rig::start(false).await;
+    let source = pg_fingerprint(&rig.pg, "shop");
+    let hooks = DbHooks {
+        records_fail: true,
+        ..Default::default()
+    };
+
+    // The agent runs on: the repair loop knows the job from the hub.
+    let hub = rig.hub(hooks.clone());
+    let target = db_target(&rig.plan, "shop_copy", &rig.sysid);
+    let done = restore_into(&rig.agent, &hub, "restore-1", &rig.plan, target).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert!(
+        unmarked_event(&rig.agent, "restore-1").contains("db-restore/restore-1.json"),
+        "the event does not name the record"
+    );
+    assert_eq!(record_of(&rig.agent, "restore-1")["step"], "restoring");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let looping = tokio::spawn(lodestore_agent::db::repair_loop(
+        rig.agent.paths.clone(),
+        Arc::clone(&hub),
+        stop.clone(),
+        Duration::from_millis(100),
+    ));
+    until("the repair did not look at the record", || {
+        !record_of(&rig.agent, "restore-1")["outcome"].is_null()
+    })
+    .await;
+    stop.cancel();
+    looping.await.unwrap();
+    assert!(databases(&rig.pg).contains("shop_copy"));
+    assert_eq!(pg_fingerprint(&rig.pg, "shop_copy"), source);
+    assert_eq!(
+        outcome_code(&record_of(&rig.agent, "restore-1")),
+        Some("db_restore_complete")
+    );
+
+    // The agent was restarted: only the job store of the agent knows.
+    let target = db_target(&rig.plan, "shop_again", &rig.sysid);
+    let done = restore_into(&rig.agent, &rig.hub(hooks), "restore-2", &rig.plan, target).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    rig.repair().await;
+    assert!(databases(&rig.pg).contains("shop_again"));
+    assert_eq!(pg_fingerprint(&rig.pg, "shop_again"), source);
+    assert_eq!(
+        outcome_code(&record_of(&rig.agent, "restore-2")),
+        Some("db_restore_complete")
+    );
+}

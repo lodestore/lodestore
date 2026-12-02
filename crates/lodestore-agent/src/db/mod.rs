@@ -62,6 +62,12 @@ pub struct DbHooks {
     pub step_timeout: Option<Duration>,
     pub delay_after: Option<(&'static str, Duration)>,
     pub swap_attempts: Option<u32>,
+    /// The record of a restore into a new database cannot be written or
+    /// removed after `pg_restore` ended well, as if the state directory of
+    /// the agent had failed.
+    pub records_fail: bool,
+    /// The opening of a restored database fails and the database stays closed.
+    pub open_fails: bool,
 }
 
 /// What database jobs need of the host: where servers and clients are and

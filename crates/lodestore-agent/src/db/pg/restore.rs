@@ -458,13 +458,31 @@ impl Restored<'_> {
         }
     }
 
+    fn state_dir_fails(&self) -> std::io::Result<()> {
+        if self.ctx.db().hooks.records_fail {
+            return Err(std::io::Error::other(
+                "a test hook made the state directory fail",
+            ));
+        }
+        Ok(())
+    }
+
     fn mark(&mut self, step: &str) -> std::io::Result<()> {
+        self.state_dir_fails()?;
         self.record.step = step.to_string();
         self.records.write(&mut self.record)
     }
 
     fn forget(&self) -> std::io::Result<()> {
+        self.state_dir_fails()?;
         self.records.remove(self.ctx.job_id())
+    }
+
+    async fn open(&self) -> Result<(), String> {
+        if self.ctx.db().hooks.open_fails {
+            return Err("a test hook refused the opening".to_string());
+        }
+        open_new(self.login, self.clients, &self.opening).await
     }
 
     fn unmarked(&self, why: &str) {
@@ -522,7 +540,7 @@ impl Restored<'_> {
         self.pause("loaded").await;
         self.stopped("loaded")?;
 
-        if let Err(why) = open_new(self.login, self.clients, &self.opening).await {
+        if let Err(why) = self.open().await {
             return Err(self.not_opened(&tracking, &why));
         }
         self.stopped("opened")?;
