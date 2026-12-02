@@ -1,12 +1,16 @@
 import { Link } from "@tanstack/react-router";
 import {
+	CalendarOff,
 	Copy,
+	Database,
+	Info,
 	Lock,
 	Network,
 	Power,
 	RefreshCw,
 	ShieldAlert,
 	TriangleAlert,
+	UserPlus,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
@@ -269,6 +273,22 @@ export function GuestSubline({ job }: { job: JobDetail }) {
 	return text(source ?? label(null), label(guest?.vmid));
 }
 
+/** «Restore of orders as orders_copy on db-01», or the replace form; the source host is named when it is another host. */
+export function DbSubline({ job }: { job: JobDetail }) {
+	const d = copy.jobs.detail;
+	const info = job.restore?.database;
+	if (!info) return null;
+	if (info.replace) return d.dbReplace(info.source_database, job.hostname);
+	return info.cross_host
+		? d.dbRestoreFrom(
+				info.source_database,
+				info.source_hostname,
+				info.database,
+				job.hostname,
+			)
+		: d.dbRestore(info.source_database, info.database, job.hostname);
+}
+
 function restoreFacts(
 	job: JobDetail,
 	labels: ReturnType<typeof useGuestLabels>,
@@ -276,10 +296,31 @@ function restoreFacts(
 	const c = copy.jobs.cards;
 	const restore = job.restore;
 	const guest = restore?.guest;
+	const database = restore?.database;
 	const source = restore?.source_host_key ?? job.host_id;
 	const snapshot = restore && (
 		<SnapshotLink key="snapshot" host={source} id={restore.snapshot_id} />
 	);
+	if (restore && database) {
+		return [
+			[c.host, <HostLink key="host" id={job.host_id} name={job.hostname} />],
+			[c.snapshot, snapshot],
+			[
+				c.sourceHost,
+				<HostLink key="source" id={source} name={restore.source_hostname} />,
+			],
+			[c.database, database.database],
+			[
+				c.dbServer,
+				c.dbServerValue(
+					copy.restore.snapshots.db.engines[database.engine] ?? database.engine,
+					database.port,
+				),
+			],
+			[c.startedBy, restore.started_by],
+			[c.duration, tookText(job)],
+		];
+	}
 	if (restore && guest) {
 		return [
 			[c.node, <HostLink key="host" id={job.host_id} name={guest.node} />],
@@ -478,12 +519,115 @@ const VM_AGENT_CODES = new Set([
 	"restore_snapshot_not_vm",
 ]);
 
+/** The text of a database restore the agent refused or could not finish, or null for a code it does not know. */
+function dbFailureText(
+	job: Pick<
+		JobDetail,
+		"hostname" | "restore" | "restore_result" | "error_code"
+	> & { error_detail?: JobDetail["error_detail"] },
+) {
+	const info = job.restore?.database;
+	if (!info) return null;
+	const host = job.hostname;
+	const e = copy.jobs.errors;
+	const detail = job.error_detail ?? {};
+	const db = info.source_database;
+	switch (job.error_code) {
+		case "db_access_denied":
+			return e.db_access_denied(host);
+		case "db_exists":
+			return e.db_exists(info.database, host);
+		case "db_client_too_old":
+			return e.db_client_too_old(host);
+		case "db_in_place_disabled":
+			return e.db_in_place_disabled(host);
+		case "db_no_space":
+			return e.db_no_space(host);
+		case "db_restore_interrupted":
+			return e.db_restore_interrupted(
+				job.restore_result?.database?.database || info.database,
+			);
+		case "db_replace_interrupted":
+			return e.db_replace_interrupted(db);
+		case "db_restore_pending":
+			return e.db_restore_pending(detail.record ?? "");
+		case "db_replace_incomplete": {
+			const journal = detail.journal ?? job.restore_result?.database?.journal;
+			if (detail.pending === "true") {
+				if (info.engine === "postgres") {
+					return e.db_replace_incomplete_pending_pg(db);
+				}
+				const triggers =
+					detail.triggers === undefined ? undefined : Number(detail.triggers);
+				return e.db_replace_incomplete_mysql(
+					db,
+					journal ?? "",
+					Number.isNaN(triggers) ? undefined : triggers,
+				);
+			}
+			return e.db_replace_incomplete(
+				db,
+				detail.step ?? "",
+				journal ?? "",
+				detail.record ?? "",
+			);
+		}
+	}
+	return null;
+}
+
+/** What follows the failure text of a database restore: the manual rollback command and the guide to read. */
+function DbFailureExtra({ job }: { job: JobDetail }) {
+	const info = job.restore?.database;
+	if (!info) return null;
+	const c = copy.jobs.cards;
+	const detail = job.error_detail ?? {};
+	const code = job.error_code;
+	const rollback =
+		code === "db_replace_incomplete" &&
+		detail.pending === "true" &&
+		info.engine === "postgres"
+			? detail.rollback
+			: undefined;
+	const guide =
+		code === "db_access_denied"
+			? ([c.dbCredentialsLink, "credentials"] as const)
+			: code === "db_restore_pending" || code === "db_replace_incomplete"
+				? ([c.dbRecoveryLink, "recovery-by-hand"] as const)
+				: undefined;
+	if (!rollback && !guide) return null;
+	return (
+		<span className="mt-2 flex flex-col items-start gap-2">
+			{rollback && (
+				<code className="rounded-md bg-muted px-2 py-1 font-mono text-foreground wrap-anywhere">
+					{rollback}
+				</code>
+			)}
+			{guide && (
+				<a
+					href={c.dbDocsUrl(info.engine, guide[1])}
+					target="_blank"
+					rel="noreferrer"
+					className="rounded-sm text-primary-strong"
+				>
+					{guide[0]}
+				</a>
+			)}
+		</span>
+	);
+}
+
 export function restoreFailureText(
-	job: Pick<JobDetail, "hostname" | "restore" | "error_code" | "error_message">,
+	job: Pick<
+		JobDetail,
+		"hostname" | "restore" | "restore_result" | "error_code" | "error_message"
+	> & { error_detail?: JobDetail["error_detail"] },
 ) {
 	const host = job.hostname;
 	const path = job.restore?.destination ?? "";
 	const e = copy.jobs.errors;
+	const database = dbFailureText(job);
+	if (database !== null) return database;
 	const guest = job.restore?.guest;
 	if (guest) {
 		const vmid = guest.vmid;
@@ -577,7 +721,7 @@ export function backupFailureCopy(
 		case "guest_not_local":
 			return e.guestNotLocal(host);
 		case "source_unknown":
-			return e.sourceUnknown(host);
+			return e.sourceUnknown(host, sourceTypeNoun(detail.source_type ?? ""));
 		case "ct_mode_mismatch":
 			return e.ctModeMismatch;
 		case "gc_agent_outdated":
@@ -637,6 +781,9 @@ function outcomeText(job: JobDetail) {
 		case "failed":
 			return failureText(job);
 		case "interrupted":
+			if (kind === "restore" && job.restore?.database) {
+				return dbFailureText(job) ?? e.restoreInterrupted;
+			}
 			return kind === "download"
 				? e.downloadInterrupted
 				: kind === "restore"
@@ -755,9 +902,72 @@ function ContainerDroppedCard({ job }: { job: JobDetail }) {
 	);
 }
 
+function DbResultCard({ job }: { job: JobDetail }) {
+	const c = copy.jobs.cards;
+	const e = c.dbEffects;
+	const info = job.restore?.database;
+	const result = job.restore_result?.database;
+	const done = job.state === "succeeded" || job.state === "warnings";
+	const name = result?.database || info?.database || "";
+	const roles = result?.roles_created ?? [];
+	const total = result?.roles_created_total ?? roles.length;
+	const events = result?.events_disabled ?? 0;
+	const props = (result?.props_not_applied ?? []).map((p) => e.props[p] ?? p);
+	const eventsIn = result?.before_name || name;
+	const effects: { Icon: typeof Database; label: string }[] = [
+		...(done
+			? [
+					{
+						Icon: Database,
+						label: info?.replace
+							? e.replaced(name, job.hostname)
+							: e.created(name, job.hostname),
+					},
+				]
+			: []),
+		...(result?.before_name
+			? [{ Icon: Database, label: e.renamed(name, result.before_name) }]
+			: []),
+		...(total > 0 ? [{ Icon: UserPlus, label: e.roles(total, roles) }] : []),
+		...(events > 0
+			? [{ Icon: CalendarOff, label: e.eventsOff(events, eventsIn) }]
+			: []),
+		...(props.length > 0
+			? [{ Icon: Info, label: e.notApplied(name, props) }]
+			: []),
+	];
+	if (effects.length === 0) return null;
+	return (
+		<Card>
+			<CardHeader>
+				<CardTitle>
+					<h2>{c.result}</h2>
+				</CardTitle>
+			</CardHeader>
+			<CardContent>
+				<ul className="flex flex-col divide-y">
+					{effects.map(({ Icon, label }) => (
+						<li
+							key={label}
+							className="flex items-center gap-2 py-2 text-sm wrap-anywhere"
+						>
+							<Icon
+								aria-hidden
+								className="size-4 shrink-0 text-muted-foreground"
+							/>
+							{label}
+						</li>
+					))}
+				</ul>
+			</CardContent>
+		</Card>
+	);
+}
+
 function RestoreResultCard({ job }: { job: JobDetail }) {
 	const c = copy.jobs.cards;
 	if (job.restore?.guest) return <ContainerResultCard job={job} />;
+	if (job.restore?.database) return <DbResultCard job={job} />;
 	const result = job.restore_result;
 	const count = (n?: number) => (result ? formatCount(n ?? 0) : null);
 	return (
@@ -885,6 +1095,7 @@ export function JobCards({ job }: { job: JobDetail }) {
 				>
 					<AlertDescription className="text-current">
 						<TextWithPaths text={text} />
+						{job.kind === "restore" && <DbFailureExtra job={job} />}
 					</AlertDescription>
 				</Alert>
 			)}

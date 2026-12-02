@@ -210,6 +210,17 @@ function OtherJobResult({ job }: { job: JobRow }) {
 					</span>
 				);
 			}
+			const database = job.restore?.database;
+			if (database) {
+				const r = copy.jobs.result;
+				return (
+					<span className="text-sm wrap-anywhere">
+						{database.replace
+							? r.dbReplaced(database.source_database)
+							: r.dbCreated(database.database)}
+					</span>
+				);
+			}
 			const size = formatBytes(result?.bytes ?? 0);
 			return (
 				<span className="text-sm">
