@@ -1,4 +1,3 @@
-import type { LucideIcon } from "lucide-react";
 import {
 	Box,
 	Copy,
@@ -9,11 +8,20 @@ import {
 	Snowflake,
 	TriangleAlert,
 } from "lucide-react";
-import { type ComponentProps, Fragment, memo, useRef, useState } from "react";
+import { Fragment, memo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { useContainerPreview, useVmFacts } from "@/api/gen/endpoints";
+import {
+	useContainerPreview,
+	useDbFacts,
+	useVmFacts,
+} from "@/api/gen/endpoints";
 import type { ContainerFacts, RestoreSnapshot, VmFacts } from "@/api/gen/model";
 import { ContainerRestoreDialog } from "@/components/restore/container-restore-dialog";
+import {
+	dbFacts,
+	type FactProps,
+	NonTxAlert,
+} from "@/components/restore/db-snapshot";
 import { SnapshotDateLink } from "@/components/restore/vm-disks-table";
 import { VmRestoreDialog } from "@/components/restore/vm-restore-dialog";
 import { SnapshotActionsMenu } from "@/components/snapshots/snapshot-actions-menu";
@@ -44,21 +52,16 @@ import {
 import { shortId, snapshotFiles, snapshotSource } from "@/lib/snapshot";
 import { cn } from "@/lib/utils";
 
-function Fact({
-	label,
-	value,
-	icon: Icon,
-	warn,
-}: {
-	label: string;
-	value: string;
-	icon?: LucideIcon;
-	warn?: boolean;
-}) {
+function Fact({ label, value, icon: Icon, warn, mono, note }: FactProps) {
 	return (
 		<div className="flex flex-col">
 			<dt className="text-sm font-semibold text-muted-foreground">{label}</dt>
-			<dd className="flex items-center gap-1 tabular-nums">
+			<dd
+				className={cn(
+					"flex items-center gap-1 tabular-nums",
+					mono && "font-mono wrap-anywhere",
+				)}
+			>
 				{Icon && (
 					<Icon
 						aria-hidden
@@ -70,6 +73,9 @@ function Fact({
 				)}
 				{value}
 			</dd>
+			{note && (
+				<dd className="text-sm text-muted-foreground wrap-anywhere">{note}</dd>
+			)}
 		</div>
 	);
 }
@@ -77,7 +83,7 @@ function Fact({
 const vmText = copy.restore.vm;
 
 function vmFacts(facts: VmFacts) {
-	const rows: ComponentProps<typeof Fact>[] = [
+	const rows: FactProps[] = [
 		{
 			label: vmText.source,
 			value: vmText.title(facts.vmid, facts.name),
@@ -212,6 +218,11 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 	const vm = useVmFacts(snapshot?.id ?? "", {
 		query: { enabled: isVm },
 	}).data;
+	const isDb =
+		snapshot?.source_type === "postgres" || snapshot?.source_type === "mysql";
+	const db = useDbFacts(snapshot?.id ?? "", {
+		query: { enabled: isDb },
+	}).data;
 	if (snapshot === undefined) {
 		return (
 			<div
@@ -274,17 +285,23 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 								))
 							) : isVm && vm ? (
 								vmFacts(vm).map((fact) => <Fact key={fact.label} {...fact} />)
+							) : isDb && db ? (
+								dbFacts(db).map((fact) => <Fact key={fact.label} {...fact} />)
+							) : isDb ? (
+								<Skeleton aria-hidden className="h-10 w-64" />
 							) : (
 								<Fact
 									label={copy.restore.header.source}
 									value={snapshotSource(snapshot)}
 								/>
 							)}
-							<Fact
-								label={copy.restore.header.size}
-								value={formatBytes(snapshot.stats.bytes_total)}
-							/>
-							{!isContainer && !isVm && (
+							{!isDb && (
+								<Fact
+									label={copy.restore.header.size}
+									value={formatBytes(snapshot.stats.bytes_total)}
+								/>
+							)}
+							{!isContainer && !isVm && !isDb && (
 								<Fact
 									label={copy.restore.header.files}
 									value={formatCount(snapshotFiles(snapshot))}
@@ -330,6 +347,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 					</AlertDescription>
 				</Alert>
 			)}
+			{isDb && db && <NonTxAlert facts={db} />}
 			{isVm && vm && snapshot.unreliable && (
 				<UnreliableAlert facts={vm} host={snapshot.host_key} />
 			)}

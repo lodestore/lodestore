@@ -96,6 +96,64 @@ export const restore = {
 		goneBody: "It was removed from the repository. Choose another snapshot.",
 		back: "Back to snapshots",
 	},
+	snapshots: {
+		db: {
+			source: "Source",
+			serverLabel: "Server",
+			server: (engine: string, version?: string | null, port?: number | null) =>
+				[
+					[engine, version].filter(Boolean).join(" "),
+					port == null ? null : `port ${port}`,
+				]
+					.filter(Boolean)
+					.join(" \u00b7 "),
+			engines: {
+				postgres: "PostgreSQL",
+				mysql: "MySQL",
+				mariadb: "MariaDB",
+			} as Record<string, string | undefined>,
+			dumpedWithLabel: "Dumped with",
+			dumpedWith: (tool: string, version?: string | null) =>
+				version ? `${tool} ${version}` : tool,
+			binlog: "Binlog position",
+			binlogOff: "Binlog off",
+			positionUnavailable: "Position unavailable",
+			gtid: "GTID set in the dump header",
+			dump: "Dump",
+			filesTitle: "Files",
+			file: "File",
+			what: "What it is",
+			size: "Size",
+			files: {
+				dumpPg: "The database, in pg_dump custom format",
+				dumpMysql: "The database, as SQL from mysqldump",
+				globals: "Roles and tablespaces of the cluster, for recovery by hand",
+				grants: (db: string) =>
+					`Users with access to ${db}, for recovery by hand. Not applied on restore`,
+			},
+			loadFailed: "Couldn't read the files of this snapshot",
+			manualHint: {
+				before: "To restore without the server, download the files with",
+				command: "lode restore",
+				middle: "and run",
+			},
+			manualTool: (engine: string) =>
+				engine === "postgres" ? "pg_restore" : "mysql",
+			manualLink: "Recovery by hand",
+			manualUrl: (engine: string) =>
+				`https://lodestore.dev/docs/guides/${engine === "postgres" ? "postgresql" : "mysql"}/#recovery-by-hand`,
+			nonTx: {
+				title: (n: number) =>
+					n === 1
+						? "1 table doesn't support transactions"
+						: `${n} tables don't support transactions`,
+				body: "may be from a slightly different moment than the rest of the dump. To lock them during the dump, set",
+				field: "nonTransactional: lock",
+				bodyEnd: "in the policy.",
+				more: (k: number) => `and ${k} more`,
+			},
+		},
+	},
 	browser: {
 		pathLabel: "Path in snapshot",
 		root: "Snapshot root",
