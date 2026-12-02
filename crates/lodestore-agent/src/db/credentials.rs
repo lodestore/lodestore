@@ -21,13 +21,13 @@ pub(crate) enum MyAuth {
 
 /// Who may own the file and where the chain of trusted directories starts.
 #[derive(Debug, Clone)]
-pub(crate) struct FilePolicy {
+pub struct FilePolicy {
     pub owner: u32,
     pub trust_from: PathBuf,
 }
 
 impl FilePolicy {
-    pub(crate) fn system() -> FilePolicy {
+    pub fn system() -> FilePolicy {
         FilePolicy {
             owner: 0,
             trust_from: PathBuf::from("/"),

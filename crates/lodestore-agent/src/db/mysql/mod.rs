@@ -4,7 +4,15 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use lodestore_format::writer::Deadline;
+use lodestore_proto::agent::v1::{DatabaseRestoreResult, DatabaseTarget, JobFinished, JobSpec};
+
 use super::credentials::MyAuth;
+use super::recovery::{Record, Repair, unrepaired};
+use super::{DbJobs, Refused, refuse};
+use crate::Paths;
+use crate::jobs::db_restore::PlanFiles;
+use crate::jobs::{JobCtx, failed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MyTool {
@@ -67,6 +75,31 @@ impl MyLogin {
         args.extend(overrides.iter().map(OsString::from));
         args
     }
+}
+
+/// Not ready: this agent does not declare `source:mysql` until it is.
+pub(crate) async fn backup(_ctx: &JobCtx, _spec: &JobSpec, _deadline: Deadline) -> JobFinished {
+    failed(
+        "source_agent_outdated",
+        "This agent version does not back up mysql sources yet. Update the agent.",
+    )
+}
+
+pub(crate) async fn restore(
+    _ctx: &JobCtx,
+    _target: &DatabaseTarget,
+    _files: PlanFiles<'_>,
+) -> Result<DatabaseRestoreResult, Refused> {
+    Err(refuse(
+        "restore_failed",
+        "This agent version does not restore MySQL or MariaDB databases yet. Update the agent.",
+    ))
+}
+
+/// Reports what a record left behind; the repair of a replacement is not
+/// part of this build.
+pub(crate) async fn repair(_paths: &Paths, _db: &DbJobs, record: &Record) -> Repair {
+    Repair::Done(unrepaired(record))
 }
 
 #[cfg(test)]

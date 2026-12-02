@@ -708,7 +708,8 @@ async fn restore_runner_busy_rules() {
     seen.extend(wait_for(&hub, "b2").await);
     drop(client);
     hub.shutdown();
-    hub.wait_idle(Duration::from_secs(20)).await;
+    hub.wait_idle(Duration::from_secs(20), Duration::from_secs(20))
+        .await;
 }
 
 struct NoFetch;
@@ -2321,7 +2322,13 @@ async fn restore_refuses_a_target_it_cannot_run() {
             // A guest target goes to the container restore, which this hub is not set up for.
             let expected = match target {
                 Target::Guest(_) => "not set up for Proxmox VE containers",
-                Target::Database(_) => "unsupported restore target",
+                Target::Database(_) => {
+                    if by_destination || in_place {
+                        "takes neither a destination"
+                    } else {
+                        "manifest"
+                    }
+                }
             };
             assert!(
                 f.error_message.contains(expected),

@@ -13,13 +13,13 @@ const PG_TOOLS: [&str; 4] = ["pg_dump", "pg_dumpall", "pg_restore", "psql"];
 const MARIADB_CLIENTS: &str = "MariaDB";
 
 #[derive(Debug, Clone)]
-pub(crate) struct ClientRoots {
+pub struct ClientRoots {
     pub root: PathBuf,
     pub owner: u32,
 }
 
 impl ClientRoots {
-    pub(crate) fn system() -> ClientRoots {
+    pub fn system() -> ClientRoots {
         ClientRoots {
             root: PathBuf::from("/"),
             owner: 0,

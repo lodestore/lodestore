@@ -378,7 +378,9 @@ async fn socket_runs_alongside_file_job() {
     run.hub.handle(ServerBody::JobCancel(JobCancel {
         job_id: "job-1".into(),
     }));
-    run.hub.wait_idle(Duration::from_secs(120)).await;
+    run.hub
+        .wait_idle(Duration::from_secs(120), Duration::from_secs(120))
+        .await;
     let entries = snapshots(&run.agent).await;
     assert_eq!(entries.len(), 1);
     assert!(

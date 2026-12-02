@@ -314,7 +314,7 @@ async fn agent_job_shutdown_is_interrupted() {
 
     hub.handle(assign("job-1", spec(&[&src])));
     hub.shutdown();
-    hub.wait_idle(WAIT).await;
+    hub.wait_idle(WAIT, WAIT).await;
     let msgs = collect_until_finished(&hub).await;
 
     assert_eq!(

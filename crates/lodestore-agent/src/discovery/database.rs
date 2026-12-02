@@ -448,7 +448,7 @@ fn read_untrusted(path: &Path, limit: u64, owner: u32) -> Option<Vec<u8>> {
 }
 
 /// The uid and primary gid of a local account.
-fn account(name: &str) -> Option<(u32, u32)> {
+pub(crate) fn account(name: &str) -> Option<(u32, u32)> {
     let name = CString::new(name).ok()?;
     let mut buf = vec![0u8; 4096];
     loop {

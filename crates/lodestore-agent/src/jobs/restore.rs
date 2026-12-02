@@ -36,7 +36,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::fetch::{FetchError, Fetchers, PackAccess, PackFetcher, Span, coalesce};
 use super::image_plan::GrpcImagePlan;
-use super::{JobCtx, ProgressCell, ct_restore, failed, now_ms, vm_restore};
+use super::{JobCtx, ProgressCell, ct_restore, db_restore, failed, now_ms, vm_restore};
 use crate::config::AgentSettings;
 use crate::shared_channel::SharedChannel;
 
@@ -166,14 +166,14 @@ pub(super) struct Abort {
     pub(super) message: String,
 }
 
-fn abort(code: &'static str, message: impl Into<String>) -> Abort {
+pub(super) fn abort(code: &'static str, message: impl Into<String>) -> Abort {
     Abort {
         code,
         message: message.into(),
     }
 }
 
-enum Stop {
+pub(super) enum Stop {
     Abort(Abort),
     Cancelled,
     Restart(String),
@@ -454,11 +454,10 @@ fn unapplied_kind(what: &str) -> &'static str {
 struct Attempt<'a, F> {
     ctx: &'a JobCtx,
     prepared: &'a Prepared,
-    fetch: &'a F,
     cancel: Arc<AtomicBool>,
     cell: Arc<ProgressCell>,
     restorer: Restorer,
-    packs: HashMap<u32, PackAccess>,
+    reader: ChunkReader<'a, F>,
     pending: Option<(Node, Vec<ChunkLoc>)>,
     depth: usize,
     skip_depth: usize,
@@ -512,11 +511,16 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
         Ok(Attempt {
             ctx,
             prepared,
-            fetch,
+            reader: ChunkReader::new(
+                fetch,
+                ctx.cancel_flag(),
+                Arc::clone(&cell),
+                prepared.repo_id,
+                &prepared.k_id,
+            ),
             cancel: ctx.cancel_flag(),
             cell,
             restorer,
-            packs: HashMap::new(),
             pending: None,
             depth: 0,
             skip_depth: 0,
@@ -596,7 +600,7 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
     async fn batch(&mut self, batch: RestorePlanBatch) -> Result<(), Stop> {
         for access in batch.packs {
             let access = PackAccess::from_proto(access).map_err(|m| abort("restore_failed", m))?;
-            self.packs.insert(access.pack, access);
+            self.reader.insert(access);
         }
         for item in batch.items {
             self.check_cancel()?;
@@ -788,7 +792,7 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
         for span in coalesce(locs) {
             self.check_cancel()?;
             let data = self.read_span(&span).await?;
-            let key = self.packs[&span.pack].key.clone();
+            let key = self.reader.key(span.pack);
             for loc in &locs[span.chunks.clone()] {
                 let from = (u64::from(loc.offset) - span.start) as usize;
                 let frame = &data[from..from + loc.enc_len as usize];
@@ -820,9 +824,71 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
         }
     }
 
+    async fn read_span(&mut self, span: &Span) -> Result<Vec<u8>, Stop> {
+        self.reader.read_span(span).await
+    }
+
+    fn finished(&mut self, outcome: JobOutcome) -> JobFinished {
+        let stats = self.restorer.take_stats();
+        JobFinished {
+            outcome: outcome as i32,
+            restore: Some(proto::RestoreStats {
+                created: stats.created,
+                overwritten: stats.overwritten,
+                skipped: stats.skipped,
+                files: stats.created + stats.overwritten,
+                bytes: stats.bytes,
+                special_skipped: stats.special_skipped,
+                ..Default::default()
+            }),
+            errors_total: self.errors,
+            warnings_total: self.warnings,
+            ..Default::default()
+        }
+    }
+}
+
+/// The packs of a job and the way to read frames from them: expiring links
+/// are refreshed, cancel ends a read, every chunk is opened against the
+/// repository and its id.
+pub(super) struct ChunkReader<'a, F> {
+    fetch: &'a F,
+    cancel: Arc<AtomicBool>,
+    cell: Arc<ProgressCell>,
+    packs: HashMap<u32, PackAccess>,
+    repo_id: RepoId,
+    k_id: &'a [u8; 32],
+}
+
+impl<'a, F: PackFetcher> ChunkReader<'a, F> {
+    pub(super) fn new(
+        fetch: &'a F,
+        cancel: Arc<AtomicBool>,
+        cell: Arc<ProgressCell>,
+        repo_id: RepoId,
+        k_id: &'a [u8; 32],
+    ) -> Self {
+        ChunkReader {
+            fetch,
+            cancel,
+            cell,
+            packs: HashMap::new(),
+            repo_id,
+            k_id,
+        }
+    }
+
+    pub(super) fn insert(&mut self, access: PackAccess) {
+        self.packs.insert(access.pack, access);
+    }
+
+    pub(super) fn key(&self, pack: u32) -> lodestore_format::crypto::Key32 {
+        self.packs[&pack].key.clone()
+    }
+
     // ponytail: ranges are read one after another; prefetching the next span
     // while the current one is written would hide latency on slow links.
-    async fn read_span(&mut self, span: &Span) -> Result<Vec<u8>, Stop> {
+    pub(super) async fn read_span(&mut self, span: &Span) -> Result<Vec<u8>, Stop> {
         let mut refreshed = false;
         loop {
             let Some(access) = self.packs.get(&span.pack) else {
@@ -880,23 +946,42 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
         Ok(())
     }
 
-    fn finished(&mut self, outcome: JobOutcome) -> JobFinished {
-        let stats = self.restorer.take_stats();
-        JobFinished {
-            outcome: outcome as i32,
-            restore: Some(proto::RestoreStats {
-                created: stats.created,
-                overwritten: stats.overwritten,
-                skipped: stats.skipped,
-                files: stats.created + stats.overwritten,
-                bytes: stats.bytes,
-                special_skipped: stats.special_skipped,
-                ..Default::default()
-            }),
-            errors_total: self.errors,
-            warnings_total: self.warnings,
-            ..Default::default()
+    /// The plain chunks of one span of `locs`; a frame that fails its check
+    /// ends the read, as there is no entry to skip.
+    pub(super) async fn plain_span(
+        &mut self,
+        span: &Span,
+        locs: &[ChunkLoc],
+    ) -> Result<Vec<Vec<u8>>, Stop> {
+        let data = self.read_span(span).await?;
+        let key = self.key(span.pack);
+        let mut plains = Vec::with_capacity(span.chunks.len());
+        for loc in &locs[span.chunks.clone()] {
+            let from = usize::try_from(u64::from(loc.offset) - span.start).unwrap_or(usize::MAX);
+            let frame = from
+                .checked_add(loc.enc_len as usize)
+                .and_then(|to| data.get(from..to))
+                .ok_or_else(|| abort("restore_failed", "a chunk lies outside its pack range"))?;
+            let id = BlobId::try_from(loc.id.as_slice())
+                .map_err(|_| abort("restore_failed", "the plan has a malformed chunk"))?;
+            let plain = open_chunk(
+                &key,
+                &self.repo_id,
+                BLOB_TYPE_DATA,
+                &id,
+                frame,
+                loc.ulen,
+                self.k_id,
+            )
+            .map_err(|_| {
+                abort(
+                    "restore_integrity",
+                    format!("a chunk of pack {} failed its check", span.pack),
+                )
+            })?;
+            plains.push(plain);
         }
+        Ok(plains)
     }
 }
 
@@ -921,7 +1006,7 @@ fn decode(raw: &[u8]) -> Result<Node, Stop> {
         .map_err(|_| abort("restore_failed", "the plan has an unreadable entry").into())
 }
 
-pub(super) fn stopped(ctx: &JobCtx, mut finished: JobFinished) -> JobFinished {
+pub(crate) fn stopped(ctx: &JobCtx, mut finished: JobFinished) -> JobFinished {
     let (outcome, code, text) = if ctx.cancelled() {
         (
             JobOutcome::Cancelled,
@@ -949,6 +1034,9 @@ pub async fn execute_with<P: PlanSource, F: PackFetcher>(
     fetch: &F,
     options: &RestoreOptions,
 ) -> JobFinished {
+    if let Some(Target::Database(database)) = &spec.target {
+        return db_restore::run(ctx, spec, database, plan, fetch, options).await;
+    }
     if let Some(Target::Guest(guest)) = &spec.target {
         return ct_restore::run(ctx, spec, guest, plan, fetch, options).await;
     }
@@ -1115,6 +1203,9 @@ pub fn run_restore_job(ctx: JobCtx, mut spec: RestoreSpec) {
                     let mut images = GrpcImagePlan::new(channel, ctx.job_id());
                     vm_restore::run(&ctx, &spec, guest, &mut plan, &mut images, &fetch, &options)
                         .await
+                }
+                Some(Target::Database(database)) => {
+                    db_restore::run(&ctx, &spec, database, &mut plan, &fetch, &options).await
                 }
                 _ => execute_with(&ctx, &spec, &mut plan, &fetch, &options).await,
             }

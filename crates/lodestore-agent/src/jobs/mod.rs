@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
+use lodestore_proto::agent::v1::restore_spec;
 use lodestore_proto::agent::v1::server_message::Body as ServerBody;
 use lodestore_proto::agent::v1::{
     AgentMessage, JobAccepted, JobCreated, JobEvent, JobEventLevel, JobEvents, JobFinished,
@@ -20,6 +21,8 @@ use lodestore_proto::agent::v1::{
 };
 use tokio::sync::Notify;
 
+use crate::db::DbJobs;
+use crate::db::recovery::{self, JobState, Records};
 use crate::discovery::Discovery;
 use crate::shared_channel::SharedChannel;
 use crate::socket::StdinHeader;
@@ -27,6 +30,8 @@ use crate::{AgentError, NetOptions, Paths};
 
 pub mod ct_backup;
 pub mod ct_restore;
+pub(crate) mod db_backup;
+pub(crate) mod db_restore;
 pub(crate) mod distrusted;
 pub mod fetch;
 pub mod image_plan;
@@ -94,6 +99,8 @@ pub struct ProgressCell {
 
 #[derive(Debug, Default)]
 struct JobShared {
+    /// A PostgreSQL or MySQL backup or a database restore.
+    db: AtomicBool,
     cancel: Arc<AtomicBool>,
     user_cancel: AtomicBool,
     progress: Arc<ProgressCell>,
@@ -130,6 +137,7 @@ pub struct JobHub {
     discovery: OnceLock<Discovery>,
     pve: OnceLock<ct_backup::PveJobs>,
     vm_restore: OnceLock<vm_restore::VmRestoreEnv>,
+    db: OnceLock<DbJobs>,
 }
 
 /// What a job executor gets: report phases, events and the final result, and
@@ -165,6 +173,15 @@ impl JobCtx {
 
     pub fn vm_restore(&self) -> Option<&vm_restore::VmRestoreEnv> {
         self.hub.vm_restore.get()
+    }
+
+    /// Where database servers and clients are; the system's unless set.
+    pub fn db(&self) -> &DbJobs {
+        self.hub.db()
+    }
+
+    pub(crate) fn job_state(&self, id: &str) -> JobState {
+        self.hub.job_state(id)
     }
 
     /// Proxy settings the session was started with, for connections a job
@@ -229,7 +246,7 @@ impl JobCtx {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -260,6 +277,7 @@ impl JobHub {
         tick: Duration,
     ) -> Result<Arc<JobHub>, AgentError> {
         let store = JobStore::open(paths.jobs_dir())?;
+        let records = Records::new(paths);
         let mut jobs = HashMap::new();
         for mut record in store.load_all() {
             if !valid_id(&record.job_id) {
@@ -272,20 +290,31 @@ impl JobHub {
                 .max(record.last_event_seq);
             let mut finished = record.finished().filter(|_| record.state == FINISHED);
             if finished.is_none() {
-                let interrupted = JobFinished {
-                    job_id: record.job_id.clone(),
-                    outcome: JobOutcome::Interrupted as i32,
-                    error_code: "agent_restarted".into(),
-                    error_message: "the agent stopped while the job was running".into(),
-                    finished_at_ms: now_ms(),
-                    last_event_seq: seq,
-                    ..Default::default()
+                let found = records.load(&record.job_id);
+                let mut interrupted = match &found {
+                    Some(found) => recovery::finished_for(found, seq),
+                    None => JobFinished {
+                        outcome: JobOutcome::Interrupted as i32,
+                        error_code: "agent_restarted".into(),
+                        error_message: "the agent stopped while the job was running".into(),
+                        finished_at_ms: now_ms(),
+                        last_event_seq: seq,
+                        ..Default::default()
+                    },
                 };
+                interrupted.job_id = record.job_id.clone();
                 record.state = FINISHED.into();
                 record.last_event_seq = seq;
                 record.set_finished(&interrupted);
                 if let Err(e) = store.save(&record) {
                     tracing::warn!(job_id = %record.job_id, error = %e, "cannot store the interrupted job");
+                }
+                // Only a repair that ended lets the record go; without an
+                // outcome it stays for the repair loop.
+                if let Some(found) = found.filter(|f| f.outcome.is_some() && !f.keep)
+                    && let Err(e) = records.remove(&found.job_id)
+                {
+                    tracing::warn!(job_id = %found.job_id, error = %e, "cannot remove a database restore record");
                 }
                 finished = Some(interrupted);
             }
@@ -320,6 +349,7 @@ impl JobHub {
             discovery: OnceLock::new(),
             pve: OnceLock::new(),
             vm_restore: OnceLock::new(),
+            db: OnceLock::new(),
         }))
     }
 
@@ -344,6 +374,31 @@ impl JobHub {
 
     pub fn set_vm_restore(&self, env: vm_restore::VmRestoreEnv) {
         let _ = self.vm_restore.set(env);
+    }
+
+    /// Where database jobs find servers and clients; set once.
+    pub fn set_db(&self, db: DbJobs) {
+        let _ = self.db.set(db);
+    }
+
+    pub(crate) fn db(&self) -> &DbJobs {
+        self.db.get_or_init(DbJobs::system)
+    }
+
+    pub(crate) fn job_state(&self, id: &str) -> JobState {
+        match self.lock().jobs.get(id) {
+            Some(e) if e.finished.is_none() => JobState::Live,
+            Some(_) => JobState::Finished,
+            None => JobState::Gone,
+        }
+    }
+
+    /// A PostgreSQL or MySQL backup or a database restore is running.
+    pub(crate) fn db_job_running(&self) -> bool {
+        self.lock()
+            .jobs
+            .values()
+            .any(|e| e.finished.is_none() && e.shared.db.load(Ordering::Relaxed))
     }
 
     /// The server channel jobs and update downloads share; the session loop keeps it current.
@@ -454,6 +509,7 @@ impl JobHub {
 
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+        self.db().set_stopping();
         for e in self.lock().jobs.values() {
             if e.finished.is_none() {
                 e.shared.cancel.store(true, Ordering::Relaxed);
@@ -466,9 +522,18 @@ impl JobHub {
         self.lock().jobs.values().any(|e| e.finished.is_none())
     }
 
-    pub async fn wait_idle(&self, timeout: Duration) {
-        let deadline = tokio::time::Instant::now() + timeout;
-        while self.busy() && tokio::time::Instant::now() < deadline {
+    /// Waits for the jobs to end for `drain`; while a replacement of a
+    /// database holds its critical section, for up to `critical_drain`.
+    pub async fn wait_idle(&self, drain: Duration, critical_drain: Duration) {
+        let now = tokio::time::Instant::now();
+        let (deadline, critical_deadline) = (now + drain, now + critical_drain);
+        loop {
+            let at = tokio::time::Instant::now();
+            let waiting = self.busy() && at < deadline;
+            let critical = self.db().critical_active() && at < critical_deadline;
+            if !waiting && !critical {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -578,6 +643,11 @@ impl JobHub {
 
     fn assign(self: &Arc<Self>, job_id: String, spec: JobSpec) {
         if let Some(ctx) = self.accept(&job_id, KIND_FILE, Some(&spec)) {
+            let db = spec
+                .source
+                .as_ref()
+                .is_some_and(|s| matches!(s.r#type.as_str(), "postgres" | "mysql"));
+            ctx.shared.db.store(db, Ordering::Relaxed);
             self.spawn_task(ctx, "backup", move |ctx| runner::run_file_job(ctx, spec));
         }
     }
@@ -590,6 +660,8 @@ impl JobHub {
         R: FnOnce(JobCtx, RestoreSpec) + Send + 'static,
     {
         if let Some(ctx) = self.accept(&job_id, KIND_RESTORE, None) {
+            let db = matches!(spec.target, Some(restore_spec::Target::Database(_)));
+            ctx.shared.db.store(db, Ordering::Relaxed);
             self.spawn_task(ctx, "restore", move |ctx| run(ctx, spec));
         }
     }
@@ -887,6 +959,16 @@ impl JobHub {
     }
 }
 
+/// A context for a database job of a unit test, on a hub in `paths`.
+#[cfg(test)]
+pub(crate) fn test_ctx(paths: &Paths, db: DbJobs, job_id: &str) -> (Arc<JobHub>, JobCtx) {
+    let hub = JobHub::open_with_tick(paths, "agent-test", Duration::from_millis(10)).unwrap();
+    hub.set_db(db);
+    let ctx = hub.accept(job_id, KIND_RESTORE, None).unwrap();
+    ctx.shared.db.store(true, Ordering::Relaxed);
+    (hub, ctx)
+}
+
 pub(crate) fn failed(code: &str, text: &str) -> JobFinished {
     JobFinished {
         outcome: JobOutcome::Failed as i32,
@@ -982,7 +1064,264 @@ fn progress_of(
 
 #[cfg(test)]
 mod tests {
-    use super::eta_speed;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::db::recovery::{BoxFuture, Outcome, Record, Repair, repair_loop_with};
+    use crate::db::testing::tempdir;
+
+    fn paths_in(dir: &std::path::Path) -> Paths {
+        Paths {
+            config_dir: dir.join("etc"),
+            state_dir: dir.join("var"),
+        }
+    }
+
+    /// A job the agent started before it stopped.
+    fn running_job(paths: &Paths, id: &str) {
+        let store = JobStore::open(paths.jobs_dir()).unwrap();
+        let record = JobRecord {
+            job_id: id.into(),
+            kind: KIND_RESTORE.into(),
+            state: RUNNING.into(),
+            finished: None,
+            created: None,
+            last_event_seq: 0,
+        };
+        store.save(&record).unwrap();
+    }
+
+    fn report_of(hub: &JobHub, id: &str) -> JobFinished {
+        hub.reports()
+            .into_iter()
+            .find(|r| r.job_id == id)
+            .and_then(|r| r.finished)
+            .unwrap()
+    }
+
+    fn pg_record(id: &str, step: &str) -> Record {
+        let mut record = Record::new(id, "postgres", "replace", "7301234567890123456", "shop");
+        record.step = step.into();
+        record.temp = Some("shop_restoring_2026_12_02".into());
+        record
+    }
+
+    #[test]
+    fn job_hub_reports_record_after_restart() {
+        let (_tmp, dir) = tempdir();
+        let paths = paths_in(&dir);
+        running_job(&paths, "job-a");
+        running_job(&paths, "job-b");
+        let journal = dir.join("var/db-restore/job-a.sql");
+        let mut record = Record::new("job-a", "mysql", "replace", "uuid", "shop");
+        record.step = "moving".into();
+        record.journal = Some(journal.clone());
+        record.before = Some("shop_before_restore_2026_12_02".into());
+        record.outcome = Some(Outcome {
+            code: "db_replace_incomplete".into(),
+            message: "Triggers were put back.".into(),
+            replaced: false,
+        });
+        Records::new(&paths).write(&mut record).unwrap();
+
+        let hub = JobHub::open(&paths, "agent-test").unwrap();
+        let a = report_of(&hub, "job-a");
+        assert_eq!(a.error_code, "db_replace_incomplete");
+        assert_eq!(a.error_message, "Triggers were put back.");
+        assert_eq!(a.error_detail["record"], record.path.display().to_string());
+        let result = a.restore.unwrap().database.unwrap();
+        assert_eq!(result.journal, journal.display().to_string());
+        assert_eq!(result.before_name, "shop_before_restore_2026_12_02");
+        assert!(
+            Records::new(&paths).load("job-a").is_none(),
+            "a record with an outcome is removed once reported"
+        );
+
+        let b = report_of(&hub, "job-b");
+        assert_eq!(b.error_code, "agent_restarted");
+        assert!(b.restore.is_none());
+    }
+
+    #[test]
+    fn record_without_outcome_survives_open() {
+        let (_tmp, dir) = tempdir();
+        let paths = paths_in(&dir);
+        running_job(&paths, "job-a");
+        let mut record = pg_record("job-a", "closed");
+        record.last_error = Some("connection refused".into());
+        Records::new(&paths).write(&mut record).unwrap();
+
+        let hub = JobHub::open(&paths, "agent-test").unwrap();
+        let a = report_of(&hub, "job-a");
+        assert_eq!(a.error_code, "db_replace_incomplete");
+        assert_eq!(a.error_detail["pending"], "true");
+        assert_eq!(a.error_detail["last_error"], "connection refused");
+        assert_eq!(
+            a.error_detail["rollback"],
+            "ALTER DATABASE \"shop\" WITH ALLOW_CONNECTIONS true;"
+        );
+        assert!(a.error_message.contains("datallowconn = false"));
+        assert!(record.path.exists(), "the record stays for the repair");
+        drop(hub);
+
+        let again = JobHub::open(&paths, "agent-test").unwrap();
+        assert_eq!(
+            report_of(&again, "job-a").error_code,
+            "db_replace_incomplete",
+            "the job is finished now and is not reported anew"
+        );
+        assert!(record.path.exists());
+    }
+
+    fn after(
+        calls: &Arc<AtomicUsize>,
+        results: Vec<Option<Repair>>,
+    ) -> impl Fn(Record) -> BoxFuture<Repair> + Send + Sync + use<> {
+        let calls = Arc::clone(calls);
+        let results = Mutex::new(VecDeque::from(results));
+        move |_| -> BoxFuture<Repair> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let next = results.lock().unwrap().pop_front().flatten();
+            Box::pin(async move {
+                next.unwrap_or(Repair::Done(Outcome {
+                    code: "agent_restarted".into(),
+                    message: "repaired".into(),
+                    replaced: true,
+                }))
+            })
+        }
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repair_loop_finishes_later() {
+        let (_tmp, dir) = tempdir();
+        let paths = paths_in(&dir);
+        let hub = JobHub::open(&paths, "agent-test").unwrap();
+        let records = Records::new(&paths);
+        records.write(&mut pg_record("old-1", "closed")).unwrap();
+        let mut kept = pg_record("old-2", "closed");
+        kept.keep = true;
+        records.write(&mut kept).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pending = || Some(Repair::Pending("connection refused".into()));
+        let branch = after(&calls, vec![pending(), pending(), None, None]);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let looping = tokio::spawn(repair_loop_with(
+            paths.clone(),
+            Arc::clone(&hub),
+            stop.clone(),
+            Duration::from_millis(50),
+            branch,
+        ));
+        until("the repair finished", || {
+            records.load("old-1").is_none()
+                && records.load("old-2").is_some_and(|r| r.outcome.is_some())
+        })
+        .await;
+        assert!(
+            calls.load(Ordering::SeqCst) >= 4,
+            "two refusals, then both finished"
+        );
+        assert!(
+            records.load("old-2").unwrap().keep,
+            "a kept record stays with its outcome"
+        );
+        stop.cancel();
+        looping.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repair_loop_waits_for_database_jobs_only() {
+        let (_tmp, dir) = tempdir();
+        let paths = paths_in(&dir);
+        let hub = JobHub::open(&paths, "agent-test").unwrap();
+        let records = Records::new(&paths);
+        records.write(&mut pg_record("old-1", "closed")).unwrap();
+
+        let db_ctx = hub.accept("run-db", KIND_RESTORE, None).unwrap();
+        db_ctx.shared.db.store(true, Ordering::Relaxed);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let looping = tokio::spawn(repair_loop_with(
+            paths.clone(),
+            Arc::clone(&hub),
+            stop.clone(),
+            Duration::from_millis(50),
+            after(&calls, Vec::new()),
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a database job is running");
+        assert!(records.load("old-1").is_some());
+        db_ctx.finish(failed("test", "over"));
+
+        // A file job does not hold the repair back, but its own record is left alone.
+        let file_ctx = hub.accept("run-file", KIND_FILE, None).unwrap();
+        records.write(&mut pg_record("run-file", "closed")).unwrap();
+        until("the repair ran beside a file job", || {
+            records.load("old-1").is_none()
+        })
+        .await;
+        assert!(
+            records
+                .load("run-file")
+                .is_some_and(|r| r.outcome.is_none()),
+            "the record of a job that still runs is not repaired"
+        );
+        file_ctx.finish(failed("test", "over"));
+        stop.cancel();
+        looping.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_waits_for_critical_section() {
+        let (_tmp, dir) = tempdir();
+        let hub = JobHub::open(&paths_in(&dir), "agent-test").unwrap();
+        let started = Instant::now();
+        hub.wait_idle(Duration::from_millis(50), Duration::from_secs(2))
+            .await;
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let guard = hub.db().enter_critical().ok().unwrap();
+        hub.shutdown();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(guard);
+        });
+        let started = Instant::now();
+        hub.wait_idle(Duration::from_millis(50), Duration::from_secs(2))
+            .await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(280),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        holder.join().unwrap();
+        assert!(!hub.db().critical_active());
+
+        // A guard nobody drops ends the wait at the critical limit.
+        let _held = hub.db().enter_critical().err();
+        let stuck = JobHub::open(&paths_in(&dir), "agent-test-2").unwrap();
+        let _forever = stuck.db().enter_critical().ok().unwrap();
+        let started = Instant::now();
+        stuck
+            .wait_idle(Duration::from_millis(50), Duration::from_millis(400))
+            .await;
+        assert!(started.elapsed() >= Duration::from_millis(380));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Once the agent is stopping, no step crosses the point of no return.
+        let refused = hub.db().enter_critical().err().unwrap();
+        assert_eq!(refused.error_code, "agent_stopped");
+    }
 
     #[test]
     fn eta_speed_never_exceeds_the_limit() {
