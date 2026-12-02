@@ -6264,6 +6264,89 @@
         ]
       }
     },
+    "/api/v1/restore/snapshots/{id}/database/targets": {
+      "get": {
+        "tags": [
+          "Restore"
+        ],
+        "summary": "List where a database snapshot can be restored",
+        "description": "The database servers of the hosts, with whether each can take the snapshot and why not, the server the snapshot was taken from, whether the database can be replaced there and which database a replace would write over, and the names of the databases of each server. All of it is what the agents last reported; the agent checks again when the job runs.",
+        "operationId": "db_restore_targets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The database servers the snapshot can be restored on",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DbRestoreTargets"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The token lacks `snapshots:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown snapshot, or gone from storage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`restore_snapshot_not_db`: the snapshot is not of a database; `db_snapshot_unreadable`: the snapshot does not have the layout of a database snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "snapshots:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/restore/snapshots/{id}/vm": {
       "get": {
         "tags": [
@@ -6526,6 +6609,114 @@
           {
             "bearer": [
               "restore:in-place"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/restores/database": {
+      "post": {
+        "tags": [
+          "Restore"
+        ],
+        "summary": "Restore a database snapshot into a new database or over the live one",
+        "description": "`mode: new` restores into a database that does not exist yet and needs `restore:db`. `mode: replace` replaces the live database that carries the name of the snapshot on the server the snapshot was taken from, and needs `restore:db-in-place` and, for a session, the password entered in the last 15 minutes. The SQL of the dump runs on the target host with the rights of the agent's database login, whichever host took the snapshot.",
+        "operationId": "create_db_restore",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DbRestoreBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The restore job is queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`validation`: `name` is missing for `new`, given for `replace`, or not a valid database name; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot replace a database; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `db_in_place_disabled`: the host does not allow replacing a database",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The token lacks `restore:db` for a new database or `restore:db-in-place` to replace one; or `step_up_required`: a session replaces a database and the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown snapshot, host or server; `db_not_found`: the database of the snapshot is not on the server now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`db_exists`: the server has a database with this name; `db_facts_stale`: the host has not listed its databases in the last 15 minutes; `db_server_unreachable`: the agent could not reach the server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`restore_snapshot_not_db`: the snapshot is not of a database; `db_snapshot_unreadable`: the snapshot cannot be read; `restore_agent_outdated`: the agent cannot restore databases; `db_target_incompatible`: the server is of another engine, or older than the one that took the dump; `db_replace_other_server`: a replace targets another server than the snapshot was taken from; `db_name_too_long`: the names derived from the database do not fit the engine",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": []
+          },
+          {
+            "bearer": [
+              "restore:db"
+            ]
+          },
+          {
+            "bearer": [
+              "restore:db-in-place"
             ]
           }
         ]
@@ -9910,6 +10101,190 @@
           }
         }
       },
+      "DbReplaceTarget": {
+        "type": "object",
+        "description": "The database a replace would write over: the one that carries the name of the snapshot now.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "oid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "PostgreSQL only.",
+            "minimum": 0
+          }
+        }
+      },
+      "DbRestoreBody": {
+        "type": "object",
+        "required": [
+          "snapshot_id",
+          "target_host_id",
+          "server_id",
+          "mode"
+        ],
+        "properties": {
+          "accept_unverified": {
+            "type": "boolean",
+            "description": "Must be true to restore a snapshot that nothing signed into a new database; such a snapshot cannot replace one."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/DbRestoreMode"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name of the new database; required for `new`, not allowed for `replace`."
+          },
+          "server_id": {
+            "type": "string",
+            "description": "The server on that host, as `server_id` of the targets of the snapshot."
+          },
+          "snapshot_id": {
+            "type": "string"
+          },
+          "target_host_id": {
+            "type": "string",
+            "description": "The host of the database server to restore on."
+          }
+        }
+      },
+      "DbRestoreInfo": {
+        "type": "object",
+        "required": [
+          "engine",
+          "server_id",
+          "port",
+          "source_database",
+          "database",
+          "replace",
+          "source_hostname",
+          "cross_host"
+        ],
+        "properties": {
+          "cross_host": {
+            "type": "boolean",
+            "description": "The snapshot comes from another host than the one that restores it."
+          },
+          "database": {
+            "type": "string",
+            "description": "The database the restore creates or replaces."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`postgres`, `mysql` or `mariadb`."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "replace": {
+            "type": "boolean"
+          },
+          "server_id": {
+            "type": "string"
+          },
+          "source_database": {
+            "type": "string",
+            "description": "The database the snapshot holds."
+          },
+          "source_hostname": {
+            "type": "string"
+          }
+        }
+      },
+      "DbRestoreMode": {
+        "type": "string",
+        "enum": [
+          "new",
+          "replace"
+        ]
+      },
+      "DbRestoreTargets": {
+        "type": "object",
+        "required": [
+          "engine",
+          "source",
+          "targets"
+        ],
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "`postgres`, `mysql` or `mariadb`."
+          },
+          "source": {
+            "$ref": "#/components/schemas/DbSourceRef"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DbTargetServer"
+            }
+          }
+        }
+      },
+      "DbResultDto": {
+        "type": "object",
+        "description": "What the agent reports about the database it restored. It is the agent's claim, clipped:\nstrings of at most 256 bytes, at most 64 roles and 64 properties.",
+        "properties": {
+          "before_name": {
+            "type": "string",
+            "description": "The name the replaced database was renamed to.",
+            "default": ""
+          },
+          "database": {
+            "type": "string",
+            "default": ""
+          },
+          "events_disabled": {
+            "type": "integer",
+            "format": "int32",
+            "description": "MySQL and MariaDB events restored in the disabled state.",
+            "default": 0,
+            "minimum": 0
+          },
+          "journal": {
+            "type": "string",
+            "description": "The path of the restore journal on the host.",
+            "default": ""
+          },
+          "props_not_applied": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Properties of the database not applied to a new database: acl, settings, comment, connlimit.",
+            "default": []
+          },
+          "replaced": {
+            "type": "boolean",
+            "default": false
+          },
+          "roles_created": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "roles_created_total": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0,
+            "minimum": 0
+          }
+        }
+      },
       "DbSnapshotFacts": {
         "type": "object",
         "required": [
@@ -9993,6 +10368,32 @@
           }
         }
       },
+      "DbSourceRef": {
+        "type": "object",
+        "required": [
+          "hostname",
+          "server_id",
+          "database"
+        ],
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "The database the snapshot holds."
+          },
+          "host_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "server_id": {
+            "type": "string"
+          }
+        }
+      },
       "DbTable": {
         "type": "object",
         "required": [
@@ -10006,6 +10407,94 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "DbTargetServer": {
+        "type": "object",
+        "required": [
+          "host_id",
+          "hostname",
+          "server_id",
+          "port",
+          "engine",
+          "compatible",
+          "is_source",
+          "replace_allowed",
+          "replaced_since",
+          "databases"
+        ],
+        "properties": {
+          "compatible": {
+            "type": "boolean"
+          },
+          "databases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The databases of the server, for the check that a new name is free."
+          },
+          "engine": {
+            "type": "string",
+            "description": "`postgres`, `mysql` or `mariadb`."
+          },
+          "host_id": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "is_source": {
+            "type": "boolean",
+            "description": "The server the snapshot was taken from, on the same host."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One of `older_than_dump`, `unreachable`, `agent_outdated`."
+          },
+          "replace_allowed": {
+            "type": "boolean"
+          },
+          "replace_database": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DbReplaceTarget",
+                "description": "Set on the source server when it has a database with the name of the snapshot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replace_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One of `not_source`, `agent_outdated`, `unreachable`, `older_than_dump`, `disabled`, `missing`."
+          },
+          "replaced_since": {
+            "type": "boolean",
+            "description": "PostgreSQL only: the database that carries the name now is not the one the snapshot was taken from, so the database was replaced after the snapshot."
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Empty for a server that could not be reached."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -14777,6 +15266,17 @@
           "conflict": {
             "$ref": "#/components/schemas/ConflictPolicyDto"
           },
+          "database": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DbRestoreInfo",
+                "description": "The database the restore creates or replaces; absent for a restore of files or a guest."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "destination": {
             "type": "string"
           },
@@ -14835,6 +15335,18 @@
             "format": "int64",
             "default": 0,
             "minimum": 0
+          },
+          "database": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DbResultDto",
+                "description": "What the agent reports about the database it restored."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "files": {
             "type": "integer",

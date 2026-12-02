@@ -955,6 +955,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_restore))
         .routes(routes!(super::guest_restore::create_guest_restore))
+        .routes(routes!(super::db_restore::create_db_restore))
+        .routes(routes!(super::db_restore::db_restore_targets))
         .routes(routes!(super::guest_restore::container_preview))
         .routes(routes!(super::vm_restore::vm_config_preview))
         .routes(routes!(crate::catalog::vm_api::vm_facts))

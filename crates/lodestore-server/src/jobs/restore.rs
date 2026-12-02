@@ -54,6 +54,9 @@ pub struct RestoreRecord {
     /// The guest to create or replace; absent for a restore of files.
     #[serde(default)]
     pub guest: Option<GuestRestoreRecord>,
+    /// The database to restore; absent for a restore of files or a guest.
+    #[serde(default)]
+    pub database: Option<super::db_restore::DbRestoreRecord>,
 }
 
 /// What a guest restore creates; a record without the field is a container.
@@ -386,6 +389,7 @@ pub async fn enqueue_restore_checked(
         started_by: started_by.to_string(),
         image,
         guest: None,
+        database: None,
     };
     let spec = RestoreSpec {
         snapshot_id: req.snapshot_id,

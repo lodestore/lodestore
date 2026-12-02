@@ -591,6 +591,7 @@ pub(crate) async fn queue_guest_restore(
         started_by,
         image: None,
         guest: Some(guest),
+        database: None,
     };
     let job_id = insert_restore_job(state, host_id, &spec, &record).await?;
     Ok((StatusCode::CREATED, Json(RestoreCreated { job_id })))

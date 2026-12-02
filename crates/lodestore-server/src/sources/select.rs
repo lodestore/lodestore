@@ -152,6 +152,7 @@ mod tests {
                 DbType::Postgres => DbEngine::Postgres,
                 DbType::Mysql => DbEngine::Mysql,
             },
+            server_id: String::new(),
             port: 5432,
             version: None,
             unreachable: false,

@@ -44,6 +44,7 @@ mod checks_schedule;
 mod connectivity;
 mod db_facts;
 mod db_jobs;
+mod db_restore;
 mod demo_mode;
 mod deploy_files;
 mod disaster;
