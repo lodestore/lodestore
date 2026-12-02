@@ -1,0 +1,958 @@
+#![cfg(target_os = "linux")]
+
+use crate::common::{TestAgent, local_agent, snapshots};
+use crate::db_pg::{Plan, plan_of, restore_into};
+
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use lodestore_agent::db::{ClientRoots, DbHooks, DbJobs, FilePolicy};
+use lodestore_agent::discovery::Config;
+use lodestore_agent::jobs::JobHub;
+use lodestore_format::crypto::BlobId;
+use lodestore_format::db::{BinlogState, DbEngine, DbMeta, NonTxMode, check_manifest, check_top};
+use lodestore_format::pb::Node;
+use lodestore_format::reader::Reader;
+use lodestore_format::repo::Repository;
+use lodestore_format::store::LocalFsStore;
+use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
+use lodestore_proto::agent::v1::plan_item::Kind;
+use lodestore_proto::agent::v1::server_message::Body as ServerBody;
+use lodestore_proto::agent::v1::{
+    AgentMessage, DatabaseKind, DatabaseTarget, JobAssign, JobFinished, JobOutcome, JobSpec,
+    SourceInstance, SourceSelector,
+};
+use prost::Message;
+
+const WAIT: Duration = Duration::from_secs(180);
+const PAUSE: Duration = Duration::from_millis(20);
+const CANARY: &str = "CANARY-pw-4711";
+
+fn euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// A MariaDB server of its own in a temporary directory, reached only over
+/// a socket as the account that started it.
+pub(crate) struct TempMaria {
+    _dir: tempfile::TempDir,
+    pub socket: PathBuf,
+    pub account: String,
+    child: Child,
+}
+
+impl TempMaria {
+    pub fn start(extra: &[&str]) -> TempMaria {
+        let dir = tempfile::Builder::new()
+            .prefix("lsmy")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (account, ids) = if rustix::process::geteuid().is_root() {
+            ("nobody".to_string(), Some((65534, 65534)))
+        } else {
+            let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+                .unwrap()
+                .trim()
+                .to_string();
+            (user, None)
+        };
+        if let Some((uid, gid)) = ids {
+            std::os::unix::fs::chown(&root, Some(uid), Some(gid)).unwrap();
+        }
+        let (data, socket) = (root.join("data"), root.join("s.sock"));
+        let run = |program: &str, args: Vec<String>| {
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .env_clear()
+                .env("LC_ALL", "C")
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+            if let Some((uid, gid)) = ids {
+                cmd.uid(uid).gid(gid);
+            }
+            cmd
+        };
+        let status = run(
+            "mariadb-install-db",
+            vec![
+                "--no-defaults".into(),
+                format!("--datadir={}", data.display()),
+                "--auth-root-authentication-method=normal".into(),
+                "--skip-test-db".into(),
+            ],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("mariadb-install-db: apt-get install mariadb-server");
+        assert!(status.success(), "mariadb-install-db failed");
+        let mut args = vec![
+            "--no-defaults".to_string(),
+            format!("--datadir={}", data.display()),
+            format!("--socket={}", socket.display()),
+            format!("--pid-file={}", root.join("pid").display()),
+            format!("--log-error={}", root.join("error.log").display()),
+            format!("--tmpdir={}", root.display()),
+            "--skip-networking".into(),
+            "--performance-schema=OFF".into(),
+            "--innodb-buffer-pool-size=64M".into(),
+        ];
+        args.extend(
+            extra
+                .iter()
+                .map(|a| a.replace("{dir}", &root.display().to_string())),
+        );
+        let child = run("mariadbd", args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("mariadbd: apt-get install mariadb-server");
+        let maria = TempMaria {
+            _dir: dir,
+            socket,
+            account,
+            child,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        while maria.try_sql("SELECT 1").is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MariaDB did not start: {}",
+                std::fs::read_to_string(root.join("error.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        maria
+    }
+
+    fn client(&self) -> Command {
+        let mut cmd = Command::new("mariadb");
+        cmd.args([
+            "--no-defaults",
+            "--user=root",
+            "--batch",
+            "--skip-column-names",
+        ])
+        .arg(format!("--socket={}", self.socket.display()))
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+        if rustix::process::geteuid().is_root() {
+            cmd.uid(65534).gid(65534);
+        }
+        cmd
+    }
+
+    fn try_sql(&self, sql: &str) -> Result<String, String> {
+        let out = self
+            .client()
+            .args(["-e", sql])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    pub fn sql(&self, sql: &str) -> String {
+        self.try_sql(sql)
+            .unwrap_or_else(|e| panic!("mariadb {sql}: {e}"))
+    }
+
+    /// A script on stdin, so that `DELIMITER` works and no value reaches an argv.
+    pub fn script(&self, sql: &str) {
+        use std::io::Write;
+        let mut child = self
+            .client()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sql.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+impl Drop for TempMaria {
+    fn drop(&mut self) {
+        if let Some(pid) = rustix::process::Pid::from_raw(self.child.id() as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+struct Opts<'a> {
+    server: &'a [&'a str],
+    /// The content of the option file of the agent; none: the agent logs in as root.
+    option_file: Option<String>,
+    /// The body of the `mariadb-dump` the agent starts; none: the real one.
+    dump: Option<&'a str>,
+}
+
+impl Default for Opts<'_> {
+    fn default() -> Self {
+        Opts {
+            server: &[],
+            option_file: Some(format!("[client]\nuser=backup\npassword={CANARY}\n")),
+            dump: None,
+        }
+    }
+}
+
+struct Env {
+    maria: TempMaria,
+    dir: tempfile::TempDir,
+    agent: TestAgent,
+    hub: Arc<JobHub>,
+    uuid: String,
+    log: PathBuf,
+}
+
+fn private(path: &Path, content: &str) {
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn wrapper(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+impl Env {
+    async fn start(opts: Opts<'_>) -> Env {
+        let maria = TempMaria::start(opts.server);
+        maria.script(&format!(
+            "CREATE USER backup@localhost IDENTIFIED BY '{CANARY}'; \
+             GRANT ALL ON *.* TO backup@localhost WITH GRANT OPTION;"
+        ));
+        let dir = tempfile::Builder::new()
+            .prefix("lsagent")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let agent = local_agent(&dir.path().join("agent")).await;
+        let log = dir.path().join("clients.log");
+        let bin = dir.path().join("clients/usr/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for dir in [
+            dir.path().join("clients"),
+            dir.path().join("clients/usr"),
+            bin.clone(),
+        ] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        wrapper(
+            &bin.join("mariadb"),
+            &format!(
+                "echo \"mariadb $*\" >> {}\nexec /usr/bin/mariadb \"$@\"",
+                log.display()
+            ),
+        );
+        let dump = opts.dump.unwrap_or("exec /usr/bin/mariadb-dump \"$@\"");
+        wrapper(
+            &bin.join("mariadb-dump"),
+            &format!(
+                "echo \"mariadb-dump $*\" >> {}\ncase \"$1\" in --version) exec /usr/bin/mariadb-dump \"$@\";; esac\n{dump}",
+                log.display()
+            ),
+        );
+        if let Some(content) = &opts.option_file {
+            let file = dir.path().join("my.cnf");
+            private(&file, content);
+            std::fs::create_dir_all(&agent.paths.config_dir).unwrap();
+            private(
+                &agent.paths.agent_yaml(),
+                &format!(
+                    "databases:\n  mysql:\n    - {{socket: {}, options_file: {}}}\n",
+                    maria.socket.display(),
+                    file.display()
+                ),
+            );
+        }
+        let hub = JobHub::open_with_tick(&agent.paths, &agent.agent_id, PAUSE).unwrap();
+        hub.set_db(DbJobs {
+            discovery: Config {
+                mysql_sockets: vec![maria.socket.clone()],
+                mysql_user: maria.account.clone(),
+                ..Config::proxmox_only(PathBuf::from("/nonexistent"))
+            },
+            clients: ClientRoots {
+                root: dir.path().join("clients"),
+                owner: euid(),
+            },
+            file_policy: FilePolicy {
+                owner: euid(),
+                trust_from: dir.path().to_path_buf(),
+            },
+            hooks: DbHooks::default(),
+            ..DbJobs::system()
+        });
+        let mut env = Env {
+            maria,
+            dir,
+            agent,
+            hub,
+            uuid: String::new(),
+            log,
+        };
+        env.uuid = env.discover().await;
+        env
+    }
+
+    /// The agent makes up the identifier of a MariaDB server the first time
+    /// it looks at it; a job for a key that does not exist makes it look.
+    async fn discover(&self) -> String {
+        let done = self
+            .backup_key(
+                "mysql/00000000-0000-4000-8000-000000000001/none",
+                "prime",
+                "",
+            )
+            .await
+            .0;
+        assert_eq!(done.error_code, "source_not_found", "{done:?}");
+        let text = std::fs::read_to_string(self.agent.paths.mariadb_ids()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        json["servers"][0]["uuid"].as_str().unwrap().to_string()
+    }
+
+    async fn backup_key(
+        &self,
+        key: &str,
+        id: &str,
+        non_transactional: &str,
+    ) -> (JobFinished, Vec<AgentMessage>) {
+        self.hub.handle(ServerBody::JobAssign(JobAssign {
+            job_id: id.into(),
+            spec: Some(JobSpec {
+                policy_name: "db".into(),
+                source: Some(SourceSelector {
+                    r#type: "mysql".into(),
+                    non_transactional: non_transactional.into(),
+                    ..Default::default()
+                }),
+                instance: Some(SourceInstance {
+                    key: key.into(),
+                    vmid: 0,
+                }),
+                max_runtime_s: 600,
+                ..Default::default()
+            }),
+            restore: None,
+        }));
+        wait_all(&self.hub, id).await
+    }
+
+    async fn backup(&self, schema: &str, id: &str) -> (JobFinished, Vec<AgentMessage>) {
+        self.backup_key(&format!("mysql/{}/{schema}", self.uuid), id, "")
+            .await
+    }
+
+    fn clients_log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    async fn latest(&self) -> (BlobId, Plan, DbMeta) {
+        let listed = snapshots(&self.agent).await;
+        let entry = listed.last().expect("a snapshot");
+        let (_, meta) = check_manifest(&entry.snapshot).unwrap();
+        (
+            entry.id,
+            plan_of(&self.agent, &entry.id, &entry.snapshot).await,
+            meta,
+        )
+    }
+
+    async fn file(&self, id: &BlobId, name: &str) -> String {
+        let store = LocalFsStore::new(self.agent.repo_root.clone());
+        let repo = Repository::open(&store, self.agent.password.as_bytes())
+            .await
+            .unwrap();
+        let mut reader = Reader::open(&store, repo.read_keys().duplicate(), repo.config()).unwrap();
+        let mut out = Vec::new();
+        reader
+            .dump_file(id, format!("/{name}").as_bytes(), &mut out)
+            .await
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    async fn restore(&self, plan: &Plan, name: &str, id: &str) -> JobFinished {
+        restore_into(&self.agent, &self.hub, id, plan, self.target(plan, name)).await
+    }
+
+    fn target(&self, plan: &Plan, name: &str) -> DatabaseTarget {
+        DatabaseTarget {
+            database: name.into(),
+            kind: DatabaseKind::Mysql as i32,
+            server_id: self.uuid.clone(),
+            source_engine: "mariadb".into(),
+            manifest: plan.manifest.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn checksum(&self, schema: &str, table: &str) -> String {
+        let row = self
+            .maria
+            .sql(&format!("CHECKSUM TABLE `{schema}`.`{table}`"));
+        row.split('\t').nth(1).unwrap().to_string()
+    }
+}
+
+async fn wait_all(hub: &JobHub, id: &str) -> (JobFinished, Vec<AgentMessage>) {
+    let mut all = Vec::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        all.extend(hub.outbound());
+        let done = all.iter().find_map(|m| match &m.body {
+            Some(AgentBody::JobFinished(f)) if f.job_id == id => Some(f.clone()),
+            _ => None,
+        });
+        if let Some(done) = done {
+            return (done, all);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{id} did not finish"
+        );
+        tokio::select! {
+            () = hub.changed() => {}
+            () = tokio::time::sleep(PAUSE) => {}
+        }
+    }
+}
+
+fn text_of(messages: &[AgentMessage]) -> String {
+    messages.iter().map(|m| format!("{m:?}\n")).collect()
+}
+
+fn succeeded(done: &JobFinished) {
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+}
+
+/// Whether `needle` shows up in the command line of any process while `stop` is not set.
+fn watch_cmdlines(needle: &'static str, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let mut seen = false;
+        while !stop.load(Ordering::Relaxed) {
+            for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+                    seen |= cmdline
+                        .windows(needle.len())
+                        .any(|w| w == needle.as_bytes());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        seen
+    })
+}
+
+fn top_names(plan: &Plan) -> Vec<Node> {
+    plan.batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match &i.kind {
+            Some(Kind::Entry(e)) => Some(Node::decode(e.node.as_slice()).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+const SHOP: &str = "CREATE DATABASE shop; USE shop; \
+    CREATE TABLE items (id int PRIMARY KEY, name text, data blob) ENGINE=InnoDB; \
+    CREATE TABLE notes (id int AUTO_INCREMENT PRIMARY KEY, body text) ENGINE=InnoDB; \
+    INSERT INTO items SELECT seq, CONCAT('item ', seq, ' ünï©ødé ✓'), UNHEX(MD5(seq)) \
+      FROM seq_1_to_5000; \
+    INSERT INTO notes (body) VALUES ('привет'), ('日本語'), (''); \
+    CREATE VIEW item_names AS SELECT id, name FROM items WHERE id % 2 = 0;";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_backup_restore_roundtrip() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SHOP);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = watch_cmdlines(CANARY, Arc::clone(&stop));
+    let (done, messages) = env.backup("shop", "backup-1").await;
+    stop.store(true, Ordering::Relaxed);
+    assert!(
+        !watcher.join().unwrap(),
+        "the password of the option file was in a command line"
+    );
+    succeeded(&done);
+    assert!(!text_of(&messages).contains(CANARY));
+    assert!(!env.clients_log().contains(CANARY));
+
+    let (id, plan, meta) = env.latest().await;
+    assert_eq!(meta.engine, DbEngine::Mariadb);
+    assert_eq!(meta.database, "shop");
+    assert_eq!(meta.client_tool, "mariadb-dump");
+    assert_eq!(meta.binlog, Some(BinlogState::Off));
+    assert_eq!(meta.nontx, None);
+    assert!(meta.db_size > 0);
+    assert_eq!(meta.create["charset"], "utf8mb4");
+    let nodes = top_names(&plan);
+    let top = check_top(DbEngine::Mariadb, &nodes).unwrap();
+    assert_eq!(top.dump.name, b"database.sql");
+    assert_eq!(top.side.name, b"grants.sql");
+    let dump = env.file(&id, "database.sql").await;
+    assert_eq!(dump.lines().last(), Some("-- Dump completed"));
+
+    let done = env.restore(&plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    let result = done.restore.unwrap().database.unwrap();
+    assert_eq!(result.database, "shop_copy");
+    assert!(!result.replaced);
+    for table in ["items", "notes"] {
+        let (a, b) = (
+            env.checksum("shop", table),
+            env.checksum("shop_copy", table),
+        );
+        assert_eq!(a, b, "table {table} differs");
+    }
+    let view = |db: &str| {
+        env.maria
+            .sql(&format!("SELECT COUNT(*), SUM(id) FROM `{db}`.item_names"))
+    };
+    assert_eq!(view("shop"), view("shop_copy"));
+    assert_eq!(
+        env.maria.sql("SELECT COUNT(*) FROM shop_copy.items"),
+        "5000"
+    );
+    assert_eq!(
+        env.maria
+            .sql("SELECT body FROM shop_copy.notes WHERE id = 2"),
+        "日本語"
+    );
+    let records = env.agent.paths.state_dir.join("db-restore");
+    assert_eq!(std::fs::read_dir(&records).map_or(0, Iterator::count), 0);
+
+    let refused = env.restore(&plan, "shop_copy", "restore-2").await;
+    assert_eq!(refused.outcome, JobOutcome::Failed as i32);
+    assert_eq!(refused.error_code, "db_exists", "{refused:?}");
+
+    // A cut dump fails the restore and only the schema this job made is removed.
+    env.maria.sql("CREATE DATABASE keepme");
+    let mut cut = Plan {
+        batches: plan.batches.clone(),
+        manifest: plan.manifest.clone(),
+        ..plan
+    };
+    for item in cut.batches.iter_mut().flat_map(|b| &mut b.items) {
+        if let Some(Kind::Entry(entry)) = &mut item.kind
+            && Node::decode(entry.node.as_slice()).unwrap().name == b"database.sql"
+        {
+            entry.chunks.pop();
+        }
+    }
+    let failed = env.restore(&cut, "shop_cut", "restore-3").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    let names = env.maria.sql("SHOW DATABASES");
+    assert!(!names.contains("shop_cut"), "{names}");
+    assert!(
+        names.contains("keepme") && names.contains("shop_copy"),
+        "{names}"
+    );
+    assert_eq!(std::fs::read_dir(&records).map_or(0, Iterator::count), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_sandbox_line_passes() {
+    let maria = TempMaria::start(&[]);
+    maria.script(SHOP);
+    let dump = Command::new("mariadb-dump")
+        .args([
+            "--no-defaults",
+            "--user=root",
+            "--single-transaction",
+            "--routines",
+            "--events",
+        ])
+        .arg(format!("--socket={}", maria.socket.display()))
+        .args(["--skip-dump-date", "--", "shop"])
+        .output()
+        .unwrap();
+    assert!(dump.status.success());
+    let first = String::from_utf8_lossy(&dump.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    eprintln!("first line of the dump: {first}");
+    maria.sql("CREATE DATABASE sandboxed");
+    let mut client = maria
+        .client_with(["--binary-mode", "--database=sandboxed"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        client
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&dump.stdout)
+            .unwrap();
+    }
+    let out = client.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(maria.sql("SELECT COUNT(*) FROM sandboxed.items"), "5000");
+}
+
+impl TempMaria {
+    fn client_with<const N: usize>(&self, extra: [&str; N]) -> Command {
+        let mut cmd = self.client();
+        cmd.args(extra);
+        cmd
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_nontx_warn() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SHOP);
+    env.maria
+        .sql("CREATE TABLE shop.legacy (id int) ENGINE=Aria");
+    let (done, messages) = env.backup("shop", "backup-1").await;
+    assert_eq!(done.outcome, JobOutcome::Warnings as i32, "{done:?}");
+    assert!(text_of(&messages).contains("db_nontx_tables"));
+    let (_, _, meta) = env.latest().await;
+    let nontx = meta.nontx.unwrap();
+    assert_eq!(nontx.mode, NonTxMode::Warn);
+    assert_eq!(
+        (nontx.total, nontx.tables),
+        (1, vec!["legacy(Aria)".to_string()])
+    );
+    assert!(env.clients_log().contains("--single-transaction"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_nontx_fail() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SHOP);
+    env.maria
+        .sql("CREATE TABLE shop.legacy (id int) ENGINE=MyISAM");
+    let (done, _) = env
+        .backup_key(&format!("mysql/{}/shop", env.uuid), "backup-1", "fail")
+        .await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_nontx_tables");
+    assert!(done.error_message.contains("legacy(MyISAM)"), "{done:?}");
+    assert!(snapshots(&env.agent).await.is_empty());
+    assert!(!env.clients_log().contains("mariadb-dump --defaults"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_nontx_lock() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(SHOP);
+    env.maria
+        .sql("CREATE TABLE shop.legacy (id int) ENGINE=Aria");
+    let (done, _) = env
+        .backup_key(&format!("mysql/{}/shop", env.uuid), "backup-1", "lock")
+        .await;
+    succeeded(&done);
+    let log = env.clients_log();
+    let dump_line = log
+        .lines()
+        .find(|l| l.starts_with("mariadb-dump --defaults"))
+        .unwrap();
+    assert!(dump_line.contains("--lock-tables"), "{dump_line}");
+    assert!(!dump_line.contains("--single-transaction"), "{dump_line}");
+    assert!(!dump_line.contains("--master-data"), "{dump_line}");
+    let (_, _, meta) = env.latest().await;
+    assert_eq!(meta.binlog, Some(BinlogState::Unavailable));
+    assert_eq!(meta.nontx.unwrap().mode, NonTxMode::Lock);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_binlog_on() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(SHOP);
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (id, _, meta) = env.latest().await;
+    let dump = env.file(&id, "database.sql").await;
+    let line = dump
+        .lines()
+        .find(|l| l.starts_with("-- CHANGE MASTER TO MASTER_LOG_FILE="))
+        .expect("the position in the header of the dump");
+    let Some(BinlogState::On { file, pos, .. }) = meta.binlog else {
+        panic!("binlog: {:?}", meta.binlog);
+    };
+    assert!(
+        line.contains(&format!("MASTER_LOG_FILE='{file}', MASTER_LOG_POS={pos};")),
+        "{line}"
+    );
+    assert!(env.clients_log().contains("--master-data=2"));
+
+    // A login without RELOAD cannot take the position: unavailable, no flag.
+    env.maria.script(&format!(
+        "CREATE USER limited@localhost IDENTIFIED BY '{CANARY}'; \
+         GRANT SELECT, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES, SHOW CREATE ROUTINE ON *.* TO limited@localhost;"
+    ));
+    private(
+        &env.dir.path().join("my.cnf"),
+        &format!("[client]\nuser=limited\npassword={CANARY}\n"),
+    );
+    let before = env.clients_log().lines().count();
+    let (done, _) = env.backup("shop", "backup-2").await;
+    succeeded(&done);
+    let (_, _, meta) = env.latest().await;
+    assert_eq!(meta.binlog, Some(BinlogState::Unavailable));
+    let log = env.clients_log();
+    let new: Vec<&str> = log.lines().skip(before).collect();
+    let dump_line = new
+        .iter()
+        .find(|l| l.starts_with("mariadb-dump --defaults"))
+        .unwrap();
+    assert!(!dump_line.contains("--master-data"), "{dump_line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_binlog_off() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SHOP);
+    let (done, messages) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    assert_eq!(done.warnings_total, 0);
+    assert!(!text_of(&messages).contains("binlog"));
+    let (_, _, meta) = env.latest().await;
+    assert_eq!(meta.binlog, Some(BinlogState::Off));
+    assert!(!env.clients_log().contains("--master-data"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_grants_file() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SHOP);
+    env.maria.script(
+        "CREATE DATABASE other; CREATE TABLE other.t (id int);\
+         CREATE USER app@'%' IDENTIFIED BY 'x1'; GRANT SELECT, INSERT ON shop.* TO app@'%';\
+         CREATE USER rpt@localhost IDENTIFIED BY 'x2'; GRANT SELECT ON shop.notes TO rpt@localhost;\
+         CREATE USER other@'%' IDENTIFIED BY 'x3'; GRANT SELECT ON other.* TO other@'%';",
+    );
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (id, plan, _) = env.latest().await;
+    let grants = env.file(&id, "grants.sql").await;
+    assert!(grants.contains("CREATE USER `app`@`%`"), "{grants}");
+    assert!(grants.contains("CREATE USER `rpt`@`localhost`"), "{grants}");
+    assert!(
+        grants.contains("GRANT SELECT, INSERT ON `shop`.* TO `app`@`%`"),
+        "{grants}"
+    );
+    assert!(
+        grants.contains("GRANT SELECT ON `shop`.`notes` TO `rpt`@`localhost`"),
+        "{grants}"
+    );
+    assert!(!grants.contains("other"), "{grants}");
+
+    env.maria.sql("DROP USER app@'%', rpt@localhost");
+    let done = env.restore(&plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    assert_eq!(
+        env.maria
+            .sql("SELECT COUNT(*) FROM mysql.global_priv WHERE User IN ('app', 'rpt')"),
+        "0"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_truncated_dump_rejected() {
+    let env = Env::start(Opts {
+        dump: Some("/usr/bin/mariadb-dump \"$@\" | head -n -3\nexit 0"),
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(SHOP);
+    let (done, _) = env.backup("shop", "backup-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_dump_failed", "{done:?}");
+    assert!(snapshots(&env.agent).await.is_empty());
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_option_file_echo_never_leaves() {
+    let buf = LogBuf::default();
+    let writer = buf.clone();
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
+    );
+    // The client of the probes reads [client] and [mariadb] and is content; the
+    // dump client also reads its own group, where the canary is.
+    let cases = [
+        ("pasword", "[mariadb-dump]\npasword=CANARY-echo-1\n"),
+        ("user", "[mariadb-dump]\nuser=CANARY-echo-2\n"),
+        ("host", "[mariadb-dump]\nhost=CANARY-echo-3\n"),
+        ("ssl-mode", "[mariadb-dump]\nssl-mode=CANARY-echo-4\n"),
+    ];
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SHOP);
+    let option_file = env.dir.path().join("my.cnf");
+    for (i, (name, group)) in cases.iter().enumerate() {
+        private(
+            &option_file,
+            &format!("[client]\nuser=backup\npassword={CANARY}\n{group}"),
+        );
+        let (done, messages) = env.backup("shop", &format!("backup-{i}")).await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{name}: {done:?}");
+        assert_eq!(done.error_code, "db_dump_failed", "{name}: {done:?}");
+        eprintln!("{name}: error_message = {}", done.error_message);
+        let shown = format!("{}\n{}", text_of(&messages), done.error_message);
+        for secret in [CANARY, "CANARY-echo"] {
+            assert!(!shown.contains(secret), "{name}: {shown}");
+        }
+        assert!(snapshots(&env.agent).await.is_empty());
+    }
+    let logs =
+        String::from_utf8_lossy(&buf.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+    for secret in [CANARY, "CANARY-echo"] {
+        assert!(!logs.contains(secret), "{logs}");
+    }
+}
+
+const LATIN1_OBJECTS: &str = "CREATE DATABASE shop; USE shop; \
+    CREATE TABLE log (t datetime(6)); \
+    CREATE TABLE items (id int PRIMARY KEY) ENGINE=InnoDB; INSERT INTO items VALUES (1), (2); \
+    ALTER DATABASE shop CHARACTER SET latin1; \
+    CREATE PROCEDURE p() SELECT 1; \
+    CREATE EVENT e ON SCHEDULE EVERY 1 SECOND DO INSERT INTO shop.log VALUES (NOW(6)); \
+    ALTER DATABASE shop CHARACTER SET utf8mb4;";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_new_schema_leaves_live_untouched() {
+    let env = Env::start(Opts {
+        server: &["--event-scheduler=ON", "--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(LATIN1_OBJECTS);
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (id, plan, _) = env.latest().await;
+    let dump = env.file(&id, "database.sql").await;
+    assert!(
+        dump.contains("DELIMITER ;;\nALTER DATABASE `shop` CHARACTER SET latin1"),
+        "the switch of the collation is not inside the block of events"
+    );
+
+    env.maria.sql("DROP EVENT shop.e");
+    let before = env.maria.sql("SELECT COUNT(*) FROM shop.log");
+    let schemata = |db: &str| {
+        env.maria.sql(&format!(
+            "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{db}'"
+        ))
+    };
+    let live = schemata("shop");
+    env.maria.sql(
+        "SET GLOBAL log_output = 'TABLE'; SET GLOBAL general_log = 1; TRUNCATE mysql.general_log",
+    );
+    let position = env.maria.sql("SELECT @@gtid_binlog_pos");
+
+    let done = env.restore(&plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    assert_eq!(done.restore.unwrap().database.unwrap().events_disabled, 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    assert_eq!(env.maria.sql("SELECT COUNT(*) FROM shop.log"), before);
+    assert_eq!(schemata("shop"), live);
+    let touched = env.maria.sql(
+        "SELECT COUNT(*) FROM mysql.general_log WHERE CONVERT(argument USING utf8mb4) \
+         LIKE CONCAT('%ALTER DATABASE ', CHAR(96), 'shop', CHAR(96), '%')",
+    );
+    assert_eq!(touched, "0");
+    assert_eq!(
+        env.maria
+            .sql("SELECT STATUS FROM information_schema.EVENTS WHERE EVENT_SCHEMA = 'shop_copy'"),
+        "DISABLED"
+    );
+    for (view, column, key) in [
+        ("ROUTINES", "ROUTINE_SCHEMA", "p"),
+        ("EVENTS", "EVENT_SCHEMA", "e"),
+    ] {
+        let collation = |db: &str| {
+            env.maria.sql(&format!(
+                "SELECT DATABASE_COLLATION FROM information_schema.{view} WHERE {column} = '{db}'"
+            ))
+        };
+        if view == "ROUTINES" {
+            assert_eq!(collation("shop_copy"), collation("shop"), "{key}");
+        }
+        assert_eq!(collation("shop_copy"), "latin1_swedish_ci", "{key}");
+    }
+    assert_eq!(schemata("shop_copy"), live);
+
+    // The restore went through the binary log.
+    assert_ne!(env.maria.sql("SELECT @@gtid_binlog_pos"), position);
+}

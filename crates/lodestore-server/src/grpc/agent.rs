@@ -26,7 +26,7 @@ use crate::sources::{self, Discovery};
 use crate::state::AppState;
 
 const SEEN_WRITE_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_CAPABILITIES: usize = 16;
+const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_LEN: usize = 32;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PREV_CERT_GRACE_MS: i64 = 24 * 60 * 60 * 1000;

@@ -1,0 +1,296 @@
+//! A restore into a new MySQL or MariaDB schema: `CREATE DATABASE` without
+//! `IF NOT EXISTS`, the dump streamed through the filter into the client, and
+//! on any failure the removal of the one schema this job created.
+
+use std::time::Duration;
+
+use lodestore_format::db::DbEngine;
+use lodestore_proto::agent::v1::{
+    DatabaseRestoreResult, DatabaseTarget, JobEventLevel, JobFinished,
+};
+
+use super::filter::{FilterReport, RestoreFilter};
+use super::{MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query};
+use crate::db::clients::{MyClients, mysql_clients};
+use crate::db::process::{ChildWriter, RunError};
+use crate::db::quote::{mysql_ident, mysql_text};
+use crate::db::recovery::{Record, Records};
+use crate::db::{Refused, refuse};
+use crate::jobs::JobCtx;
+use crate::jobs::db_restore::PlanFiles;
+use crate::jobs::restore::stopped;
+
+const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+const DROP_TIMEOUT: Duration = Duration::from_secs(300);
+const ER_DB_CREATE_EXISTS: u32 = 1007;
+
+fn safe_property(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `CREATE DATABASE` with the character set and collation of the snapshot;
+/// only values of the allowed characters ever reach the statement.
+fn create_sql(name: &str, files: &PlanFiles<'_>) -> Result<String, Refused> {
+    let ident = mysql_ident(name).map_err(|e| refuse("restore_failed", &e.to_string()))?;
+    let mut sql = format!("CREATE DATABASE {ident}");
+    for (key, words) in [("charset", "CHARACTER SET"), ("collation", "COLLATE")] {
+        let Some(value) = files.meta.create.get(key) else {
+            continue;
+        };
+        if !safe_property(value) {
+            return Err(refuse(
+                "restore_failed",
+                &format!("The {key} of the snapshot has characters a schema property cannot have."),
+            ));
+        }
+        sql.push_str(&format!(" {words} {value}"));
+    }
+    sql.push_str(";\n");
+    Ok(sql)
+}
+
+fn query_failed(e: QueryError, what: &str) -> Refused {
+    match e {
+        QueryError::Denied => e.refused(what),
+        QueryError::Failed { text, .. } => refuse("db_restore_failed", &format!("{what}: {text}")),
+    }
+}
+
+/// Removes the schema this job created; `Ok` means it is gone.
+async fn drop_own(server: &MyServer, clients: &MyClients, name: &str) -> Result<(), String> {
+    let ident = mysql_ident(name).map_err(|e| e.to_string())?;
+    let sql = format!("DROP DATABASE IF EXISTS {ident};\n");
+    query(server, clients, &sql, DROP_TIMEOUT)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.text())
+}
+
+pub(crate) async fn restore_new(
+    ctx: &JobCtx,
+    target: &DatabaseTarget,
+    files: PlanFiles<'_>,
+) -> Result<DatabaseRestoreResult, Refused> {
+    let db = ctx.db();
+    let name = target.database.clone();
+    let create = create_sql(&name, &files)?;
+    let server = find_server(ctx.paths(), db, &target.server_id)
+        .await
+        .map_err(|e| {
+            e.refused((
+                "db_server_not_found",
+                "No MySQL or MariaDB server of this host has the identifier the restore names.",
+            ))
+        })?;
+    let wrote_mariadb = files.meta.engine == DbEngine::Mariadb;
+    if wrote_mariadb != server.mariadb {
+        return Err(refuse(
+            "db_engine_mismatch",
+            &format!(
+                "The snapshot was written by {} and the server of this host is {}; a dump is restored only into a server of the same product.",
+                if wrote_mariadb { "MariaDB" } else { "MySQL" },
+                if server.mariadb { "MariaDB" } else { "MySQL" },
+            ),
+        ));
+    }
+    let clients = mysql_clients(&db.clients, server.mariadb, &server.version)
+        .await
+        .map_err(|e| client_refused(&e))?;
+
+    let taken_sql = format!(
+        "SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY {};\n",
+        mysql_text(&name)
+    );
+    let taken = !query(&server, &clients, &taken_sql, QUERY_TIMEOUT)
+        .await
+        .map_err(|e| query_failed(e, "cannot look for the schema"))?
+        .is_empty();
+    let exists = || {
+        refuse(
+            "db_exists",
+            &format!("A schema named {name} already exists on this server; choose another name."),
+        )
+    };
+    if taken {
+        return Err(exists());
+    }
+    query(&server, &clients, &create, CREATE_TIMEOUT)
+        .await
+        .map_err(|e| {
+            if e.code() == Some(ER_DB_CREATE_EXISTS) {
+                exists()
+            } else {
+                query_failed(e, &format!("The schema {name} could not be created"))
+            }
+        })?;
+
+    let records = Records::new(ctx.paths());
+    let mut record = Record::new(
+        ctx.job_id(),
+        server.engine(),
+        "new",
+        &target.server_id,
+        &name,
+    );
+    record.socket = Some(server.login.socket.clone());
+    record.created = Some(name.clone());
+    if let Err(e) = records.write(&mut record) {
+        let removed = drop_own(&server, &clients, &name).await;
+        return Err(refuse(
+            "db_restore_failed",
+            &format!(
+                "The agent cannot record the restore on this host ({e}), so it did not start it.{}",
+                match removed {
+                    Ok(()) => String::new(),
+                    Err(why) => format!(" The empty schema {name} could not be removed: {why}"),
+                }
+            ),
+        ));
+    }
+    if db.hooks.stop_after == Some("restoring") {
+        return Err(refuse("agent_stopped", "Stopped by a test hook."));
+    }
+
+    let cancel = ctx.cancel_flag();
+    let source = files.meta.database.clone();
+    let ended = stream_into_client(ctx, &server, &clients, &source, &name, files).await;
+    let failure = match ended {
+        Ok(report) => {
+            if let Err(e) = records.remove(ctx.job_id()) {
+                tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
+            }
+            let disabled = report.enabled_events.len();
+            if disabled > 0 {
+                ctx.event(
+                    JobEventLevel::Info,
+                    "db_events_disabled",
+                    b"",
+                    "",
+                    &format!(
+                        "{disabled} event(s) of the restored schema {name} were created disabled, so the restore does not run them beside the live schema. Enable them with ALTER EVENT ... ENABLE when {name} takes over."
+                    ),
+                );
+            }
+            return Ok(DatabaseRestoreResult {
+                database: name,
+                replaced: false,
+                events_disabled: u32::try_from(disabled).unwrap_or(u32::MAX),
+                ..Default::default()
+            });
+        }
+        Err(failure) => failure,
+    };
+
+    let removal = match drop_own(&server, &clients, &name).await {
+        Ok(()) => {
+            if let Err(e) = records.remove(ctx.job_id()) {
+                tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
+            }
+            format!("The unfinished schema {name} was removed.")
+        }
+        Err(why) => format!(
+            "The unfinished schema {name} could not be removed ({why}); the agent keeps a record of it."
+        ),
+    };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut finished = stopped(ctx, JobFinished::default());
+        finished.error_message = format!("{} {removal}", finished.error_message);
+        return Err(Box::new(finished));
+    }
+    Err(refuse(
+        "db_restore_failed",
+        &format!("The restore into {name} failed: {failure} {removal}"),
+    ))
+}
+
+/// Runs the client and feeds it the dump through the filter; `Ok` only if the
+/// whole dump was written and ended with the line the dump client prints
+/// last, and the client exited with code 0.
+async fn stream_into_client(
+    ctx: &JobCtx,
+    server: &MyServer,
+    clients: &MyClients,
+    source: &str,
+    name: &str,
+    files: PlanFiles<'_>,
+) -> Result<FilterReport, String> {
+    let database = format!("--database={name}");
+    let spec = client_spec(
+        server,
+        clients,
+        &[
+            "--binary-mode",
+            "--default-character-set=utf8mb4",
+            &database,
+        ],
+    );
+    let cancel = ctx.cancel_flag();
+    let mut writer = ChildWriter::spawn(&spec, cancel.clone(), None)
+        .map_err(|e| format!("{} cannot be started: {e}", clients.client.display()))?;
+    let mut filter = RestoreFilter::new(&mut writer, source, name).map_err(|e| e.to_string())?;
+    let copied = files.dump.copy_into(&mut filter, &cancel).await;
+    let filtered = filter.finish();
+    verdict(copied, filtered, writer.finish())
+}
+
+fn verdict(
+    copied: Result<u64, Refused>,
+    filtered: std::io::Result<FilterReport>,
+    ended: Result<(), RunError>,
+) -> Result<FilterReport, String> {
+    match (copied, filtered, ended) {
+        (Ok(_), Ok(report), Ok(())) if report.completed => Ok(report),
+        (Ok(_), Ok(_), Ok(())) => Err(
+            "The dump does not end with the line \"-- Dump completed\", so it may be cut short."
+                .to_string(),
+        ),
+        (Err(copy), _, Err(client)) => Err(format!("{}: {client}", copy.error_message)),
+        (Err(copy), _, Ok(())) => Err(copy.error_message),
+        (Ok(_), Err(filter), _) => Err(filter.to_string()),
+        (Ok(_), Ok(_), Err(client)) => Err(client.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(completed: bool) -> FilterReport {
+        FilterReport {
+            enabled_events: Vec::new(),
+            completed,
+        }
+    }
+
+    #[test]
+    fn a_restore_goes_well_only_if_the_dump_arrived_whole_and_the_client_said_zero() {
+        assert!(verdict(Ok(4), Ok(report(true)), Ok(())).is_ok());
+        let why = verdict(Ok(4), Ok(report(false)), Ok(())).unwrap_err();
+        assert!(why.contains("Dump completed"), "{why}");
+        let cut = Err(refuse("db_restore_failed", "The dump has 2 bytes, not 4."));
+        let why = verdict(cut, Ok(report(false)), Ok(())).unwrap_err();
+        assert!(why.contains("2 bytes"), "{why}");
+        let why = verdict(
+            Ok(4),
+            Ok(report(true)),
+            Err(RunError::Exited {
+                code: Some(1),
+                stderr: "boom".into(),
+            }),
+        )
+        .unwrap_err();
+        assert!(why.contains("boom"), "{why}");
+    }
+
+    #[test]
+    fn property_values_are_names_of_a_character_set() {
+        assert!(safe_property("utf8mb4_0900_ai_ci"));
+        assert!(!safe_property(""));
+        assert!(!safe_property("a b"));
+        assert!(!safe_property("a;drop"));
+        assert!(!safe_property(&"x".repeat(65)));
+    }
+}

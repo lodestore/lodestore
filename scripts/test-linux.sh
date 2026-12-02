@@ -15,9 +15,12 @@
 #   orb create ubuntu lodestore-test
 #   orb config set machine.lodestore-test.cpu 4
 #   orb config set machine.lodestore-test.memory_mib 4096
-#   orb run -m lodestore-test bash -c 'sudo apt-get install -y build-essential curl acl pkg-config lld qemu-utils &&
+#   orb run -m lodestore-test bash -c 'sudo apt-get install -y build-essential curl acl pkg-config lld qemu-utils postgresql mariadb-server &&
 #     curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 &&
 #     curl -LsSf https://get.nexte.st/latest/linux-arm | tar zxf - -C ~/.cargo/bin'
+# The database tests start servers of their own and are #[ignore]d; run them with
+#   PKG=lodestore-agent scripts/test-linux.sh --run-ignored only -E 'test(/^db_/)'
+# after `sudo systemctl disable --now postgresql mariadb` so that the system services stay out of the way.
 # The machine's ~/.cargo/config.toml links with lld, which cuts the relink of a test binary
 # roughly in half:
 #   [target.aarch64-unknown-linux-gnu]

@@ -5,6 +5,7 @@ mod common;
 mod adv_guest_config;
 mod ct_backup;
 mod ct_restore;
+mod db_mysql;
 mod db_pg;
 mod deadline;
 mod distrusted;

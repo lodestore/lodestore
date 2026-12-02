@@ -461,6 +461,7 @@ impl ChildReader {
         Ok(ChildReader { run, stdout })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stderr_excerpt(&self) -> String {
         self.run.excerpt()
     }
@@ -501,6 +502,7 @@ impl ChildWriter {
         Ok(ChildWriter { run, stdin })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stderr_excerpt(&self) -> String {
         self.run.excerpt()
     }
