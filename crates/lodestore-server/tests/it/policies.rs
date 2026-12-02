@@ -1081,3 +1081,104 @@ async fn policies_report_source_availability() {
         ts.stop().await;
     }
 }
+
+fn mysql_retained(extra: &str, databases: &str) -> String {
+    source_yaml(
+        "db",
+        "main",
+        &format!(
+            "  retention:\n    keepLast: 3\n  source:\n    type: mysql\n    databases: [{databases}]\n{extra}"
+        ),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policies_non_transactional_change_is_not_gated() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let http = Http::login(&ts).await;
+        ts.create_local_repository("main").await;
+        let (status, created) = http
+            .post(
+                "/api/v1/policies",
+                &json!({ "yaml": mysql_retained("", "app") }),
+            )
+            .await;
+        assert_eq!(status, 201, "[{}] {created}", backend.name());
+
+        let token =
+            common::bearer_client(&ts.issue_token(&["policies:read", "policies:write"]).await);
+        let put = |yaml: String, revision: i64| {
+            let request = token
+                .put(format!("{}/api/v1/policies/db", ts.rest_url()))
+                .json(&json!({ "yaml": yaml, "base_revision": revision }));
+            async move {
+                let response = request.send().await.unwrap();
+                let status = response.status().as_u16();
+                (
+                    status,
+                    response.json::<Value>().await.unwrap_or(Value::Null),
+                )
+            }
+        };
+        let locked = "    nonTransactional: lock\n";
+        let (status, body) = put(mysql_retained(locked, "app"), 1).await;
+        assert_eq!(status, 200, "[{}] {body}", backend.name());
+        let (status, body) = put(mysql_retained(locked, "other"), 2).await;
+        assert_eq!(status, 403, "[{}] {body}", backend.name());
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policies_non_transactional_reaches_the_job() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let http = Http::login(&ts).await;
+        let main = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &http, &main, "db-01", prod()).await;
+        let yaml = source_yaml(
+            "db",
+            "main",
+            "  source:\n    type: mysql\n    databases: [app]\n    nonTransactional: fail\n",
+        );
+        let (status, created) = http
+            .post("/api/v1/policies", &json!({ "yaml": yaml }))
+            .await;
+        assert_eq!(status, 201, "[{}] {created}", backend.name());
+        let (_, detail) = http.get("/api/v1/policies/db").await;
+        assert!(
+            detail["yaml"]
+                .as_str()
+                .unwrap()
+                .contains("nonTransactional: fail"),
+            "{detail}"
+        );
+
+        let facts = SourceFacts {
+            age_ms: 1000,
+            databases: vec![DatabaseServer {
+                kind: DatabaseKind::Mysql as i32,
+                server_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                port: 3306,
+                databases: vec![Database {
+                    name: "app".to_string(),
+                    oid: 0,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        report_sources(&ts, &host, &facts, &["source:mysql"]).await;
+        let (status, run) = http.post_empty("/api/v1/policies/db/run").await;
+        assert_eq!(status, 200, "[{}] {run}", backend.name());
+        let job = run["jobs"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{run}"));
+        assert_eq!(
+            job_spec(&ts, job).await.source.unwrap().non_transactional,
+            "fail"
+        );
+        ts.stop().await;
+    }
+}

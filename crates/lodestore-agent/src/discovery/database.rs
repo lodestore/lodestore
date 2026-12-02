@@ -670,6 +670,7 @@ async fn scan_mysql(
             .into_iter()
             .map(|name| Database { name, oid: 0 })
             .collect(),
+        mariadb: false,
     };
     (Some(server), reply.truncated)
 }
@@ -1177,6 +1178,7 @@ exit 0
                 unreachable: false,
                 server_id: SYSID.into(),
                 databases: vec![db("app", 16384), db("bil\tling", 16385)],
+                mariadb: false,
             }]
         );
         let calls = host.calls("psql");
@@ -1293,6 +1295,7 @@ exit 0
                 unreachable: false,
                 server_id: UUID.into(),
                 databases: ["shop", "app", "we\tird"].map(|name| db(name, 0)).to_vec(),
+                mariadb: false,
             }]
         );
         let calls = host.calls("mysql");
