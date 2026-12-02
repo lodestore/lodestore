@@ -22,7 +22,6 @@ pub(crate) mod recovery;
 pub use clients::ClientRoots;
 pub use credentials::FilePolicy;
 
-#[allow(dead_code)]
 pub(crate) const REPLACE_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REPLACE_CRITICAL_BUDGET: Duration = Duration::from_secs(10 * 60);
 pub(crate) const CRITICAL_DRAIN: Duration =
@@ -32,6 +31,17 @@ pub(crate) const CRITICAL_DRAIN: Duration =
 /// unfinished: one repair pass over their records.
 pub async fn repair_at_start(paths: &crate::Paths, db: &DbJobs, budget: Duration) {
     recovery::repair_at_start(paths, db, budget).await;
+}
+
+/// The repair that runs every `every` while the agent lives, for integration
+/// tests that drive it themselves.
+pub async fn repair_loop(
+    paths: crate::Paths,
+    hub: Arc<crate::jobs::JobHub>,
+    shutdown: tokio_util::sync::CancellationToken,
+    every: Duration,
+) {
+    recovery::repair_loop(paths, hub, shutdown, every).await;
 }
 
 /// A job that ends before or instead of a snapshot or a restored database.
@@ -80,7 +90,6 @@ impl DbJobs {
 
     /// Steps past the point of no return of a replacement hold this; a
     /// stopping agent waits for the guards before it ends its clients.
-    #[allow(dead_code)]
     pub(crate) fn enter_critical(&self) -> Result<CriticalGuard, Refused> {
         self.critical.fetch_add(1, Ordering::SeqCst);
         let guard = CriticalGuard(Arc::clone(&self.critical));
@@ -102,7 +111,6 @@ impl DbJobs {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct CriticalGuard(Arc<AtomicUsize>);
 
 impl Drop for CriticalGuard {
