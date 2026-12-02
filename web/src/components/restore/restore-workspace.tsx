@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/api/fetcher";
 import { useGetSnapshot, useListRestoreHosts } from "@/api/gen/endpoints";
 import { Illustration } from "@/components/brand/illustration";
+import { DbFilesTable } from "@/components/restore/db-snapshot";
 import { FileBrowser } from "@/components/restore/file-browser";
 import { FindFile } from "@/components/restore/find/find-file";
 import { HostPicker } from "@/components/restore/host-picker";
@@ -223,6 +224,8 @@ function ByHostTab() {
 			timeline.data?.items.find((item) => item.id === snapshotId) ??
 			detail.data;
 		const isVm = current?.source_type === "proxmox-vm";
+		const isDb =
+			current?.source_type === "postgres" || current?.source_type === "mysql";
 		const detailStack = (
 			<div className="flex min-w-0 flex-col gap-6">
 				{currentHost?.agent === false && !empty && (
@@ -241,7 +244,10 @@ function ByHostTab() {
 						host={hostKey}
 					/>
 				)}
-				{showBrowser && !isVm && (
+				{showBrowser && isDb && (
+					<DbFilesTable key={snapshotId} snapshotId={snapshotId} />
+				)}
+				{showBrowser && !isVm && !isDb && (
 					<FileBrowser
 						key={snapshotId}
 						snapshot={snapshotId}

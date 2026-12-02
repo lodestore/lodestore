@@ -4,6 +4,7 @@ import { useListHosts } from "@/api/gen/endpoints";
 import type {
 	BackupPolicy,
 	Hook,
+	NonTransactional,
 	RepositorySummary,
 	Retention,
 	ScheduleInfo,
@@ -134,6 +135,7 @@ export type SourceDraft = {
 		pick: string[];
 		except: string[];
 	};
+	nonTransactional?: NonTransactional | null;
 	mixed: Source | null;
 };
 
@@ -163,13 +165,19 @@ export function sourceFromDraft(draft: SourceDraft): Source | undefined {
 		return tags.length > 0 ? { type, tags: [...tags].sort() } : undefined;
 	}
 	const { mode, pick, except } = draft.databases;
+	const extra =
+		type === "mysql" && draft.nonTransactional
+			? { nonTransactional: draft.nonTransactional }
+			: {};
 	if (mode === "pick") {
-		return pick.length > 0 ? { type, databases: [...pick].sort() } : undefined;
+		return pick.length > 0
+			? { type, databases: [...pick].sort(), ...extra }
+			: undefined;
 	}
 	if (mode === "except" && except.length > 0) {
-		return { type, excludeDatabases: [...except].sort() };
+		return { type, excludeDatabases: [...except].sort(), ...extra };
 	}
-	return { type };
+	return { type, ...extra };
 }
 
 export function sourceToDraft(source?: Source | null): SourceDraft {
@@ -199,6 +207,8 @@ export function sourceToDraft(source?: Source | null): SourceDraft {
 			pick,
 			except,
 		},
+		nonTransactional:
+			source.type === "mysql" ? source.nonTransactional : undefined,
 		mixed: pick.length > 0 && except.length > 0 ? source : null,
 	};
 }
@@ -1048,7 +1058,11 @@ export function PolicyForm({
 
 				<SourceTypeCards
 					value={draft.source.type}
-					onChange={(type) => set({ source: { ...draft.source, type } })}
+					onChange={(type) =>
+						set({
+							source: { ...draft.source, type, nonTransactional: undefined },
+						})
+					}
 					availability={availability}
 					state={sourceState}
 				/>
