@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -17,6 +17,7 @@ pub struct RestoreSettings {
     pub allowed_restore_roots: Option<Vec<PathBuf>>,
     pub allow_in_place: bool,
     pub allow_guest_in_place: bool,
+    pub allow_db_in_place: bool,
     pub guest_staging_dir: Option<PathBuf>,
 }
 
@@ -37,10 +38,7 @@ impl RestoreSettings {
         };
         list.iter()
             .filter(|root| {
-                let ok = root.is_absolute()
-                    && root.as_os_str().as_encoded_bytes()[1..]
-                        .split(|b| *b == b'/')
-                        .all(|part| !part.is_empty() && part != b"." && part != b"..");
+                let ok = is_clean_absolute(root);
                 if !ok {
                     tracing::warn!(
                         "ignoring restore root {}: it must be an absolute path without \"..\", \".\" or a trailing \"/\"",
@@ -52,6 +50,114 @@ impl RestoreSettings {
             .cloned()
             .collect()
     }
+}
+
+fn is_clean_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path.as_os_str().as_encoded_bytes()[1..]
+            .split(|b| *b == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b"..")
+}
+
+pub const MAX_DB_CREDENTIALS: usize = 16;
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PgCredentials {
+    pub port: u16,
+    #[serde(default = "default_pg_user")]
+    pub user: String,
+    pub password_file: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MysqlCredentials {
+    pub socket: PathBuf,
+    pub options_file: PathBuf,
+}
+
+fn default_pg_user() -> String {
+    "postgres".to_string()
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DatabaseSettings {
+    pub postgres: Vec<PgCredentials>,
+    pub mysql: Vec<MysqlCredentials>,
+}
+
+impl DatabaseSettings {
+    pub fn pg(&self, port: u16) -> Option<&PgCredentials> {
+        self.postgres.iter().find(|c| c.port == port)
+    }
+
+    pub fn my(&self, socket: &Path) -> Option<&MysqlCredentials> {
+        self.mysql.iter().find(|c| c.socket == socket)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.postgres.len() > MAX_DB_CREDENTIALS || self.mysql.len() > MAX_DB_CREDENTIALS {
+            return Err(format!(
+                "databases: at most {MAX_DB_CREDENTIALS} entries per list"
+            ));
+        }
+        let bad_path = |key: &str, path: &Path| {
+            format!(
+                "databases.{key} {} must be an absolute path without \"..\", \".\" or a trailing \"/\"",
+                path.display()
+            )
+        };
+        for (i, c) in self.postgres.iter().enumerate() {
+            if c.port == 0 {
+                return Err("databases.postgres: port must be 1-65535".into());
+            }
+            if !valid_pg_user(&c.user) {
+                return Err(format!(
+                    "databases.postgres: the user of port {} must match [A-Za-z0-9_.-]{{1,63}}",
+                    c.port
+                ));
+            }
+            if !is_clean_absolute(&c.password_file) {
+                return Err(bad_path("postgres.password_file", &c.password_file));
+            }
+            if self.postgres[..i].iter().any(|o| o.port == c.port) {
+                return Err(format!(
+                    "databases.postgres: port {} is listed twice",
+                    c.port
+                ));
+            }
+        }
+        for (i, c) in self.mysql.iter().enumerate() {
+            if !is_clean_absolute(&c.socket) {
+                return Err(bad_path("mysql.socket", &c.socket));
+            }
+            if !is_clean_absolute(&c.options_file) {
+                return Err(bad_path("mysql.options_file", &c.options_file));
+            }
+            if self.mysql[..i].iter().any(|o| o.socket == c.socket) {
+                return Err(format!(
+                    "databases.mysql: socket {} is listed twice",
+                    c.socket.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_pg_user(user: &str) -> bool {
+    (1..=63).contains(&user.len())
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn databases<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DatabaseSettings, D::Error> {
+    let settings = DatabaseSettings::deserialize(d)?;
+    settings.validate().map_err(serde::de::Error::custom)?;
+    Ok(settings)
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -86,6 +192,8 @@ pub struct AgentSettings {
     pub hooks: HookSettings,
     pub restore: RestoreSettings,
     pub pve: PveSettings,
+    #[serde(deserialize_with = "databases")]
+    pub databases: DatabaseSettings,
     pub socket: Option<PathBuf>,
 }
 
@@ -160,6 +268,54 @@ mod tests {
         let long = format!("a{}", "b".repeat(64));
         let (_tmp, _paths, settings) = load(&format!("pve:\n  fleecing_storage: {long}\n"));
         assert_eq!(settings.pve.fleecing_storage, None);
+    }
+
+    #[test]
+    fn databases_and_allow_db_in_place() {
+        let (_tmp, _paths, settings) = load("");
+        assert!(!settings.restore.allow_db_in_place);
+        assert_eq!(settings.databases, DatabaseSettings::default());
+
+        let (_tmp, _paths, settings) = load(
+            "restore:\n  allow_db_in_place: true\ndatabases:\n  postgres:\n    - {port: 5432, password_file: /etc/lodestore/pg.pass}\n    - {port: 5433, user: backup, password_file: /etc/lodestore/pg2.pass}\n  mysql:\n    - {socket: /run/mysqld/mysqld.sock, options_file: /etc/lodestore/my.cnf}\n",
+        );
+        assert!(settings.restore.allow_db_in_place);
+        assert_eq!(settings.databases.postgres.len(), 2);
+        assert_eq!(settings.databases.pg(5432).unwrap().user, "postgres");
+        assert_eq!(settings.databases.pg(5433).unwrap().user, "backup");
+        assert!(settings.databases.pg(5434).is_none());
+        assert!(
+            settings
+                .databases
+                .my(Path::new("/run/mysqld/mysqld.sock"))
+                .is_some()
+        );
+
+        let many = |n: usize| {
+            let rows: String = (0..n)
+                .map(|i| format!("    - {{port: {}, password_file: /etc/p{i}}}\n", 1000 + i))
+                .collect();
+            format!("databases:\n  postgres:\n{rows}")
+        };
+        let (_tmp, _paths, settings) = load(&many(16));
+        assert_eq!(settings.databases.postgres.len(), 16);
+        let (_tmp, _paths, settings) = load(&many(17));
+        assert_eq!(settings, AgentSettings::default());
+
+        for bad in [
+            "databases:\n  postgres:\n    - {port: 5432, password_file: rel/pass}\n",
+            "databases:\n  postgres:\n    - {port: 5432, password_file: /a/../pass}\n",
+            "databases:\n  postgres:\n    - {port: 0, password_file: /a}\n",
+            "databases:\n  postgres:\n    - {port: 70000, password_file: /a}\n",
+            "databases:\n  postgres:\n    - {port: 1, user: 'a b', password_file: /a}\n",
+            "databases:\n  postgres:\n    - {port: 1, password_file: /a}\n    - {port: 1, password_file: /b}\n",
+            "databases:\n  postgres:\n    - {port: 1, password_file: /a, extra: 1}\n",
+            "databases:\n  mysql:\n    - {socket: /s, options_file: o}\n",
+            "databases:\n  mysql:\n    - {socket: /s, options_file: /a}\n    - {socket: /s, options_file: /b}\n",
+        ] {
+            let (_tmp, _paths, settings) = load(bad);
+            assert_eq!(settings, AgentSettings::default(), "{bad}");
+        }
     }
 
     #[test]
