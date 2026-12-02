@@ -98,6 +98,7 @@ fn spawn_postgres(
         .arg(socket_dir)
         .args(["-p", &port.to_string()])
         .args(["-c", "listen_addresses=", "-c", "fsync=off"])
+        .args(["-c", "max_prepared_transactions=5"])
         .env_clear()
         .env("LC_ALL", "C")
         .env("PATH", "/usr/bin:/bin")
@@ -495,6 +496,18 @@ pub(crate) async fn restore_into(
     plan: &Plan,
     target: DatabaseTarget,
 ) -> JobFinished {
+    start_restore(agent, hub, id, plan, target);
+    wait(hub, id).await
+}
+
+/// Starts the restore and returns at once.
+fn start_restore(
+    agent: &TestAgent,
+    hub: &Arc<JobHub>,
+    id: &str,
+    plan: &Plan,
+    target: DatabaseTarget,
+) {
     let spec = RestoreSpec {
         snapshot_id: "db-snapshot".into(),
         source_repo_id: plan.repo_id.to_vec(),
@@ -516,7 +529,6 @@ pub(crate) async fn restore_into(
             &options,
         );
     });
-    wait(hub, id).await
 }
 
 fn db_target(plan: &Plan, name: &str, sysid: &str) -> DatabaseTarget {
@@ -1899,4 +1911,891 @@ async fn db_pg_new_equals_source_hostile_names() {
         pg.psql(source, sample);
         check_equal(&pg, &agent, &hub, &format!("h{n}"), source, copy).await;
     }
+}
+
+/// Lets the agent replace databases: `restore.allow_db_in_place` in
+/// `agent.yaml`, next to whatever the file already says.
+fn allow_in_place(agent: &TestAgent) {
+    std::fs::create_dir_all(&agent.paths.config_dir).unwrap();
+    let yaml = agent.paths.agent_yaml();
+    let mut text = std::fs::read_to_string(&yaml).unwrap_or_default();
+    text.push_str("restore:\n  allow_db_in_place: true\n");
+    std::fs::write(&yaml, text).unwrap();
+    std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn replace_target(plan: &Plan, name: &str, sysid: &str, oid: &str) -> DatabaseTarget {
+    DatabaseTarget {
+        in_place: true,
+        expected_oid: oid.parse().unwrap(),
+        ..db_target(plan, name, sysid)
+    }
+}
+
+fn today(pg: &TempPg) -> String {
+    pg.psql(
+        "postgres",
+        "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY_MM_DD')",
+    )
+}
+
+/// The database-level properties a replacement has to carry over, as one
+/// line: owner, access list, connection limit, comment, settings and
+/// whether it takes connections.
+fn db_props(pg: &TempPg, db: &str) -> String {
+    pg.psql(
+        "postgres",
+        &format!(
+            "SELECT pg_get_userbyid(d.datdba) || '|' || \
+             coalesce((SELECT string_agg(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END \
+               || ':' || a.privilege_type || ':' || a.is_grantable::text, ',' \
+               ORDER BY CASE WHEN a.grantee = 0 THEN '' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type) \
+               FROM aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a), '') || '|' || \
+             d.datconnlimit || '|' || coalesce(shobj_description(d.oid, 'pg_database'), '') || '|' || \
+             coalesce((SELECT string_agg(CASE WHEN s.setrole = 0 THEN 'ALL' ELSE pg_get_userbyid(s.setrole) END \
+               || '=' || array_to_string(s.setconfig, ';'), ',' ORDER BY s.setrole) \
+               FROM pg_db_role_setting s WHERE s.setdatabase = d.oid), '') || '|' || d.datallowconn \
+             FROM pg_database d WHERE d.datname = convert_from(decode('{}', 'hex'), 'UTF8')",
+            hex(db.as_bytes())
+        ),
+    )
+}
+
+/// `shop` with an owner, a closed PUBLIC, a grant with grant option, a
+/// connection limit, a comment and settings: everything a replacement has to
+/// give the new database.
+fn tuned_shop(pg: &TempPg) {
+    pg.psql("postgres", "CREATE ROLE app_owner; CREATE ROLE app_user");
+    shop(pg);
+    pg.psql(
+        "postgres",
+        "ALTER DATABASE shop OWNER TO app_owner; \
+         REVOKE CONNECT ON DATABASE shop FROM PUBLIC; \
+         GRANT CONNECT ON DATABASE shop TO app_user WITH GRANT OPTION; \
+         ALTER DATABASE shop CONNECTION LIMIT 7; \
+         COMMENT ON DATABASE shop IS 'the shop''s database'; \
+         ALTER DATABASE shop SET search_path = app, public; \
+         ALTER ROLE app_user IN DATABASE shop SET work_mem = '64MB'",
+    );
+}
+
+/// The databases the agent would offer for a backup on this cluster.
+async fn visible_databases(pg: &TempPg, agent: &TestAgent) -> Vec<String> {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let found = lodestore_agent::discovery::Discovery::spawn(
+        pg.jobs().discovery,
+        agent.paths.clone(),
+        stop.clone(),
+    );
+    let mut facts = None;
+    until("discovery found nothing", || {
+        facts = found.current();
+        facts.is_some()
+    })
+    .await;
+    stop.cancel();
+    facts
+        .unwrap()
+        .databases
+        .iter()
+        .flat_map(|server| server.databases.iter().map(|d| d.name.clone()))
+        .collect()
+}
+
+/// A cluster with `shop` backed up once, an agent that may replace
+/// databases, and the plan of that snapshot.
+struct Rig {
+    pg: TempPg,
+    _dir: tempfile::TempDir,
+    agent: TestAgent,
+    jobs: DbJobs,
+    sysid: String,
+    plan: Plan,
+    pgpass: Option<PathBuf>,
+}
+
+impl Rig {
+    /// With `password`, the agent logs in only by the password file named in
+    /// `agent.yaml`.
+    async fn start(password: bool) -> Rig {
+        let pg = TempPg::start();
+        shop(&pg);
+        let dir = tempfile::tempdir().unwrap();
+        let agent = local_agent(&dir.path().join("agent")).await;
+        let (jobs, pgpass) = if password {
+            let (policy, file) = pg.password_login(
+                &dir.path().join("secrets"),
+                &agent,
+                ("backup", "SUPERUSER"),
+                "Replace-Pw-77",
+            );
+            (TempPg::jobs_for(&[&pg], policy), Some(file))
+        } else {
+            (pg.jobs(), None)
+        };
+        allow_in_place(&agent);
+        let sysid = pg.sysid();
+        let hub = hub_for(&agent, jobs.clone());
+        let done = backup(&hub, "backup-1", &sysid, &pg.oid("shop")).await;
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+        let plan = plan_named(&agent, "shop").await;
+        Rig {
+            pg,
+            _dir: dir,
+            agent,
+            jobs,
+            sysid,
+            plan,
+            pgpass,
+        }
+    }
+
+    fn hub(&self, hooks: DbHooks) -> Arc<JobHub> {
+        hub_for(
+            &self.agent,
+            DbJobs {
+                hooks,
+                ..self.jobs.clone()
+            },
+        )
+    }
+
+    fn target(&self) -> DatabaseTarget {
+        replace_target(&self.plan, "shop", &self.sysid, &self.pg.oid("shop"))
+    }
+
+    async fn replace(&self, hub: &Arc<JobHub>, id: &str) -> JobFinished {
+        restore_into(&self.agent, hub, id, &self.plan, self.target()).await
+    }
+
+    async fn repair(&self) {
+        lodestore_agent::db::repair_at_start(
+            &self.agent.paths,
+            &self.jobs,
+            Duration::from_secs(60),
+        )
+        .await;
+    }
+
+    fn allows_connections(&self, db: &str) -> bool {
+        self.pg.psql(
+            "postgres",
+            &format!(
+                "SELECT datallowconn FROM pg_database WHERE datname = convert_from(decode('{}', 'hex'), 'UTF8')",
+                hex(db.as_bytes())
+            ),
+        ) == "t"
+    }
+
+    /// `shop` is as it was: the same database, open, with its data, and no
+    /// other database came or went.
+    fn assert_untouched(&self, oid: &str, md5: &str) {
+        assert_eq!(self.pg.oid("shop"), oid);
+        assert!(self.allows_connections("shop"));
+        assert_eq!(table_md5(&self.pg, "shop", "items"), md5);
+        assert_eq!(databases(&self.pg), "postgres,shop,template0,template1");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_swaps_names() {
+    let pg = TempPg::start();
+    tuned_shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    allow_in_place(&agent);
+    let hub = hub_for(&agent, pg.jobs());
+    let (sysid, live_oid) = (pg.sysid(), pg.oid("shop"));
+    let done = backup(&hub, "backup-1", &sysid, &live_oid).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+    pg.psql(
+        "shop",
+        "INSERT INTO items VALUES (1000, 'after the snapshot')",
+    );
+    let props = db_props(&pg, "shop");
+    assert!(
+        props.contains("app_owner") && props.contains("64MB"),
+        "{props}"
+    );
+
+    let mut session = pg.psql_background("shop", "SELECT pg_sleep(600)");
+    until("the session is not connected", || {
+        pg.psql(
+            "postgres",
+            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(600)%' \
+             AND pid <> pg_backend_pid()",
+        ) == "1"
+    })
+    .await;
+
+    let target = replace_target(&plan, "shop", &sysid, &live_oid);
+    let done = restore_into(&agent, &hub, "replace-1", &plan, target).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let result = done.restore.unwrap().database.unwrap();
+    let before = format!("shop_before_restore_{}", today(&pg));
+    assert!(result.replaced);
+    assert_eq!(result.database, "shop");
+    assert_eq!(result.before_name, before);
+
+    until("the session to the old shop is still there", || {
+        session.try_wait().unwrap().is_some()
+    })
+    .await;
+    assert_ne!(pg.oid("shop"), live_oid);
+    assert_eq!(pg.psql("shop", "SELECT count(*) FROM items"), "200");
+    assert_eq!(db_props(&pg, "shop"), props);
+
+    assert_eq!(pg.oid(&before), live_oid);
+    assert_eq!(
+        pg.psql(
+            "postgres",
+            &format!("SELECT datallowconn FROM pg_database WHERE datname = '{before}'")
+        ),
+        "f"
+    );
+    assert_eq!(
+        databases(&pg),
+        format!("postgres,shop,{before},template0,template1")
+    );
+    let offered = visible_databases(&pg, &agent).await;
+    assert!(offered.contains(&"shop".to_string()), "{offered:?}");
+    assert!(!offered.contains(&before), "{offered:?}");
+    pg.psql(
+        "postgres",
+        &format!("ALTER DATABASE {before} WITH ALLOW_CONNECTIONS true"),
+    );
+    assert_eq!(pg.psql(&before, "SELECT count(*) FROM items"), "201");
+    assert_eq!(open_records(&agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_restore_fails_live_untouched() {
+    let rig = Rig::start(false).await;
+    rig.pg
+        .psql("shop", "INSERT INTO items VALUES (1000, 'changed')");
+    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+    let mut cut = Plan {
+        globals: rig.plan.globals.clone(),
+        batches: rig.plan.batches.clone(),
+        manifest: rig.plan.manifest.clone(),
+        ..rig.plan
+    };
+    for item in cut.batches.iter_mut().flat_map(|b| &mut b.items) {
+        if let Some(Kind::Entry(entry)) = &mut item.kind
+            && Node::decode(entry.node.as_slice()).unwrap().name == b"database.dump"
+        {
+            entry.chunks.pop();
+        }
+    }
+    let hub = rig.hub(DbHooks::default());
+    let done = restore_into(&rig.agent, &hub, "replace-1", &cut, rig.target()).await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(
+        done.error_message.contains("shop is not touched"),
+        "{done:?}"
+    );
+    rig.assert_untouched(&oid, &md5);
+    assert_eq!(open_records(&rig.agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_failure_between_renames() {
+    let rig = Rig::start(false).await;
+    rig.pg
+        .psql("shop", "INSERT INTO items VALUES (1000, 'changed')");
+    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+    let day = today(&rig.pg);
+    let failing = |stop: Option<&'static str>| DbHooks {
+        sql_between_renames: Some("SELECT 1/0;".into()),
+        stop_after: stop,
+        ..Default::default()
+    };
+
+    // The session fails after the first rename and the agent stops before it
+    // cleans up: the server rolled the transaction back, so both names are
+    // as they were.
+    let done = rig
+        .replace(&rig.hub(failing(Some("swap_ran"))), "replace-1")
+        .await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    assert_eq!(rig.pg.oid("shop"), oid);
+    assert!(!rig.allows_connections("shop"));
+    assert_ne!(rig.pg.oid(&format!("shop_restoring_{day}")), "");
+    assert_eq!(
+        databases(&rig.pg),
+        format!("postgres,shop,shop_restoring_{day},template0,template1")
+    );
+    rig.repair().await;
+    rig.assert_untouched(&oid, &md5);
+    assert_eq!(
+        outcome_code(&record_of(&rig.agent, "replace-1")),
+        Some("db_replace_interrupted")
+    );
+
+    // The same failure with the agent alive: it puts everything back itself.
+    let done = rig.replace(&rig.hub(failing(None)), "replace-2").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(
+        done.error_message.contains("shop is not touched"),
+        "{done:?}"
+    );
+    rig.assert_untouched(&oid, &md5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_busy() {
+    let rig = Rig::start(false).await;
+    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+    // A prepared transaction belongs to no session, so ending sessions does
+    // not release the database for the rename.
+    rig.pg.psql(
+        "shop",
+        "BEGIN; INSERT INTO items VALUES (5000, 'held'); PREPARE TRANSACTION 'held'",
+    );
+    let hub = rig.hub(DbHooks {
+        swap_attempts: Some(2),
+        ..Default::default()
+    });
+    let done = rig.replace(&hub, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_target_busy", "{done:?}");
+    rig.pg.psql("shop", "ROLLBACK PREPARED 'held'");
+    rig.assert_untouched(&oid, &md5);
+    assert_eq!(open_records(&rig.agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_target_changed() {
+    let rig = Rig::start(false).await;
+    rig.pg.psql("postgres", "CREATE DATABASE other");
+    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+    let all = "other,postgres,shop,template0,template1";
+    let hub = rig.hub(DbHooks::default());
+    let sorted = || databases(&rig.pg);
+
+    // Another database than the one that was confirmed.
+    let target = replace_target(&rig.plan, "shop", &rig.sysid, &rig.pg.oid("other"));
+    let done = restore_into(&rig.agent, &hub, "replace-1", &rig.plan, target).await;
+    assert_eq!(done.error_code, "db_target_changed", "{done:?}");
+    // A snapshot of another database than the one named.
+    let target = replace_target(&rig.plan, "other", &rig.sysid, &rig.pg.oid("other"));
+    let done = restore_into(&rig.agent, &hub, "replace-2", &rig.plan, target).await;
+    assert_eq!(done.error_code, "db_target_changed", "{done:?}");
+    // No oid at all.
+    let target = replace_target(&rig.plan, "shop", &rig.sysid, "0");
+    let done = restore_into(&rig.agent, &hub, "replace-3", &rig.plan, target).await;
+    assert_eq!(done.error_code, "db_target_changed", "{done:?}");
+    assert_eq!(sorted(), all);
+    assert_eq!(open_records(&rig.agent), 0);
+    assert_eq!(rig.pg.oid("shop"), oid);
+
+    // The name moves to another database between the check and the swap: the
+    // transaction notices, nothing is renamed, and the database that was
+    // closed is opened again wherever it is named now.
+    let hub = rig.hub(DbHooks {
+        delay_after: Some(("closed", Duration::from_secs(5))),
+        ..Default::default()
+    });
+    start_restore(&rig.agent, &hub, "replace-4", &rig.plan, rig.target());
+    until("the live database was not closed", || {
+        rig.pg.psql(
+            "postgres",
+            "SELECT count(*) FROM pg_database WHERE datname = 'shop' AND NOT datallowconn",
+        ) == "1"
+    })
+    .await;
+    rig.pg
+        .psql("postgres", "ALTER DATABASE shop RENAME TO shop_moved");
+    rig.pg.psql("postgres", "CREATE DATABASE shop");
+    let impostor = rig.pg.oid("shop");
+    let done = wait(&hub, "replace-4").await;
+    assert_eq!(done.error_code, "db_target_changed", "{done:?}");
+    assert_eq!(rig.pg.oid("shop_moved"), oid);
+    assert!(rig.allows_connections("shop_moved"));
+    assert_eq!(rig.pg.oid("shop"), impostor);
+    assert!(rig.allows_connections("shop"));
+    assert_eq!(table_md5(&rig.pg, "shop_moved", "items"), md5);
+    assert_eq!(
+        sorted(),
+        "other,postgres,shop,shop_moved,template0,template1"
+    );
+    assert_eq!(open_records(&rig.agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_crash_at_every_step() {
+    let rig = Rig::start(false).await;
+    rig.pg
+        .psql("shop", "INSERT INTO items VALUES (1000, 'changed')");
+    let md5 = table_md5(&rig.pg, "shop", "items");
+    for (n, step) in [
+        "restoring",
+        "closing",
+        "closed",
+        "swapping",
+        "swap_ran",
+        "committed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let oid = rig.pg.oid("shop");
+        let mut hooks = DbHooks {
+            stop_after: Some(step),
+            ..Default::default()
+        };
+        if step == "swap_ran" {
+            // The session sleeps inside the transaction and the agent gives
+            // up on it, as if the agent had died with the session open.
+            hooks.sql_between_renames = Some("SELECT pg_sleep(60);".into());
+            hooks.step_timeout = Some(Duration::from_secs(2));
+        }
+        let id = format!("crash-{n}");
+        let done = rig.replace(&rig.hub(hooks), &id).await;
+        assert_eq!(done.error_code, "agent_stopped", "{step}: {done:?}");
+        let closed = matches!(step, "closed" | "swapping" | "swap_ran");
+        if step != "committed" {
+            assert_eq!(rig.allows_connections("shop"), !closed, "{step}");
+            assert_eq!(rig.pg.oid("shop"), oid, "{step}");
+        }
+        let record = record_of(&rig.agent, &id);
+        assert!(record["outcome"].is_null(), "{step}: {record}");
+
+        rig.repair().await;
+        let record = record_of(&rig.agent, &id);
+        if step == "committed" {
+            assert_eq!(outcome_code(&record), Some("agent_restarted"), "{record}");
+            assert_eq!(record["outcome"]["replaced"], true, "{record}");
+            assert_ne!(rig.pg.oid("shop"), oid);
+            assert_eq!(rig.pg.psql("shop", "SELECT count(*) FROM items"), "200");
+            assert!(rig.allows_connections("shop"));
+        } else {
+            assert_eq!(
+                outcome_code(&record),
+                Some("db_replace_interrupted"),
+                "{step}: {record}"
+            );
+            rig.assert_untouched(&oid, &md5);
+        }
+        // Whatever the step, the swap session of the dead job is gone.
+        assert_eq!(
+            rig.pg.psql(
+                "postgres",
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'lodestore-swap-%'"
+            ),
+            "0",
+            "{step}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_ignores_a_cancel_after_the_point_of_no_return() {
+    let rig = Rig::start(false).await;
+    let oid = rig.pg.oid("shop");
+    let hub = rig.hub(DbHooks {
+        delay_after: Some(("closed", Duration::from_secs(3))),
+        ..Default::default()
+    });
+    start_restore(&rig.agent, &hub, "replace-1", &rig.plan, rig.target());
+    until("the live database was not closed", || {
+        !rig.allows_connections("shop")
+    })
+    .await;
+    hub.handle(ServerBody::JobCancel(JobCancel {
+        job_id: "replace-1".into(),
+    }));
+    let done = wait(&hub, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert_ne!(rig.pg.oid("shop"), oid);
+    assert!(rig.allows_connections("shop"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_default_acl() {
+    let rig = Rig::start(false).await;
+    assert_eq!(
+        rig.pg.psql(
+            "postgres",
+            "SELECT datacl IS NULL FROM pg_database WHERE datname = 'shop'"
+        ),
+        "t"
+    );
+    rig.pg.psql("postgres", "CREATE ROLE plain");
+    let props = db_props(&rig.pg, "shop");
+    let oid = rig.pg.oid("shop");
+    let done = rig.replace(&rig.hub(DbHooks::default()), "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert_ne!(rig.pg.oid("shop"), oid);
+    for privilege in ["CONNECT", "TEMPORARY"] {
+        for role in ["public", "plain"] {
+            assert_eq!(
+                rig.pg.psql(
+                    "postgres",
+                    &format!("SELECT has_database_privilege('{role}', 'shop', '{privilege}')")
+                ),
+                "t",
+                "{role} {privilege}"
+            );
+        }
+    }
+    assert_eq!(
+        rig.pg.psql(
+            "postgres",
+            "SELECT has_database_privilege('plain', 'shop', 'CREATE')"
+        ),
+        "f"
+    );
+    assert_eq!(db_props(&rig.pg, "shop"), props);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_timeout_after_commit() {
+    let rig = Rig::start(false).await;
+    rig.pg
+        .psql("shop", "INSERT INTO items VALUES (1000, 'changed')");
+    let oid = rig.pg.oid("shop");
+    let day = today(&rig.pg);
+    let hub = rig.hub(DbHooks {
+        sql_after_swap: Some("SELECT pg_sleep(30);".into()),
+        step_timeout: Some(Duration::from_secs(4)),
+        ..Default::default()
+    });
+    let done = rig.replace(&hub, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert!(done.restore.unwrap().database.unwrap().replaced);
+    let before = format!("shop_before_restore_{day}");
+    assert_ne!(rig.pg.oid("shop"), oid);
+    assert_eq!(rig.pg.psql("shop", "SELECT count(*) FROM items"), "200");
+    assert_eq!(rig.pg.oid(&before), oid);
+    assert_eq!(
+        databases(&rig.pg),
+        format!("postgres,shop,{before},template0,template1")
+    );
+    assert_eq!(open_records(&rig.agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_repair_terminates_orphan_swap() {
+    let rig = Rig::start(false).await;
+    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+    let hub = rig.hub(DbHooks {
+        stop_after: Some("swapping"),
+        ..Default::default()
+    });
+    let done = rig.replace(&hub, "replace-1").await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    // The swap session the dead agent left: inside its transaction it renamed
+    // `shop` and it sleeps.
+    let mut orphan = rig.pg.psql_background(
+        "postgres",
+        "SET application_name = 'lodestore-swap-replace-1'; \
+         ALTER DATABASE shop RENAME TO shop_orphan; SELECT pg_sleep(600)",
+    );
+    until("the orphan session is not there", || {
+        rig.pg.psql(
+            "postgres",
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lodestore-swap-replace-1'",
+        ) == "1"
+    })
+    .await;
+    rig.repair().await;
+    assert_eq!(
+        outcome_code(&record_of(&rig.agent, "replace-1")),
+        Some("db_replace_interrupted")
+    );
+    rig.assert_untouched(&oid, &md5);
+    let _ = orphan.kill();
+    let _ = orphan.wait();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_after_replace() {
+    let rig = Rig::start(false).await;
+    let day = today(&rig.pg);
+    let hub = rig.hub(DbHooks::default());
+    let a = rig.pg.oid("shop");
+    rig.pg
+        .psql("shop", "INSERT INTO items VALUES (1000, 'changed')");
+
+    let done = rig.replace(&hub, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let b = rig.pg.oid("shop");
+    assert_ne!(a, b);
+    rig.pg
+        .psql("shop", "INSERT INTO items VALUES (2000, 'changed again')");
+    let first = format!("shop_before_restore_{day}");
+    assert_eq!(rig.pg.oid(&first), a);
+
+    // The second replace is of the database that is named `shop` now.
+    let done = rig.replace(&hub, "replace-2").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let result = done.restore.unwrap().database.unwrap();
+    let second = format!("shop_before_restore_{day}_2");
+    assert_eq!(result.before_name, second);
+    let c = rig.pg.oid("shop");
+    assert!(c != a && c != b);
+    assert_eq!(rig.pg.oid(&second), b);
+    assert_eq!(rig.pg.oid(&first), a);
+    assert!(!rig.allows_connections(&first) && !rig.allows_connections(&second));
+    assert_eq!(rig.pg.psql("shop", "SELECT count(*) FROM items"), "200");
+
+    // A job that still names the first database finds another one there.
+    let stale = replace_target(&rig.plan, "shop", &rig.sysid, &a);
+    let done = restore_into(&rig.agent, &hub, "replace-3", &rig.plan, stale).await;
+    assert_eq!(done.error_code, "db_target_changed", "{done:?}");
+    assert_eq!(rig.pg.oid("shop"), c);
+    assert_eq!(rig.pg.oid(&first), a);
+    assert_eq!(
+        databases(&rig.pg),
+        format!("postgres,shop,{first},{second},template0,template1")
+    );
+    assert_eq!(open_records(&rig.agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_equals_source() {
+    let pg = TempPg::start();
+    pg.psql("postgres", "CREATE ROLE lo_owner");
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    allow_in_place(&agent);
+    let hub = hub_for(&agent, pg.jobs());
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 4,
+        ..Default::default()
+    });
+    for case in 0..4 {
+        let generated = gen_db().new_tree(&mut runner).unwrap().current();
+        let db = format!("rgen{case}");
+        pg.psql("postgres", &format!("CREATE DATABASE {db}"));
+        pg.psql(&db, &generated.statements());
+        pg.psql(
+            "postgres",
+            &format!(
+                "COMMENT ON DATABASE {db} IS 'generated'; ALTER DATABASE {db} CONNECTION LIMIT 9"
+            ),
+        );
+        eprintln!("the generated database is {generated:#?}");
+        let sysid = pg.sysid();
+        let done = backup(&hub, &format!("backup-{case}"), &sysid, &pg.oid(&db)).await;
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+        // The source, as it was when the snapshot was taken.
+        let source = pg_fingerprint(&pg, &db);
+
+        pg.psql(
+            &db,
+            "INSERT INTO t0 DEFAULT VALUES; CREATE TABLE late (x int); INSERT INTO late VALUES (1), (2); \
+             SELECT nextval('s0'); SELECT lo_from_bytea(0, decode('ff00', 'hex'))",
+        );
+        let live = db_props(&pg, &db);
+        let plan = plan_named(&agent, &db).await;
+        let target = replace_target(&plan, &db, &sysid, &pg.oid(&db));
+        let done = restore_into(&agent, &hub, &format!("replace-{case}"), &plan, target).await;
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+
+        for ((section, a), (_, b)) in source.iter().zip(&pg_fingerprint(&pg, &db)) {
+            assert_eq!(a, b, "{section} of {db} differs from its snapshot");
+        }
+        assert_eq!(db_props(&pg, &db), live, "properties of {db}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_names() {
+    let pg = TempPg::start();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    allow_in_place(&agent);
+    let hub = hub_for(&agent, pg.jobs());
+    let sysid = pg.sysid();
+    let day = today(&pg);
+    // `_before_restore_YYYY_MM_DD` takes 26 of the 63 bytes of a name.
+    // 37 bytes fit once; a second replace the same day adds `_2` and does not.
+    let too_long = "n".repeat(38);
+    let names = [
+        "we\"ird 'db' =x".to_string(),
+        "база_данных".to_string(),
+        "m".repeat(35),
+        "n".repeat(37),
+        too_long.clone(),
+    ];
+    for (n, name) in names.iter().enumerate() {
+        pg.psql("postgres", &format!("CREATE DATABASE {}", ident(name)));
+        pg.psql(
+            name,
+            "CREATE TABLE items (id int PRIMARY KEY, name text); \
+             INSERT INTO items SELECT g, 'item ' || g FROM generate_series(1, 50) g",
+        );
+        let done = backup(&hub, &format!("backup-{n}"), &sysid, &pg.oid(name)).await;
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+        let (plan, md5) = (
+            plan_named(&agent, name).await,
+            table_md5(&pg, name, "items"),
+        );
+        pg.psql(name, "INSERT INTO items VALUES (1000, 'changed')");
+        let live = pg.oid(name);
+        let target = replace_target(&plan, name, &sysid, &live);
+        let done = restore_into(&agent, &hub, &format!("replace-{n}"), &plan, target).await;
+        if *name == too_long {
+            assert_eq!(done.error_code, "db_name_too_long", "{done:?}");
+            assert_eq!(pg.oid(name), live);
+            continue;
+        }
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+        let before = format!("{name}_before_restore_{day}");
+        assert_eq!(done.restore.unwrap().database.unwrap().before_name, before);
+        assert_ne!(pg.oid(name), live);
+        assert_eq!(pg.oid(&before), live);
+        assert_eq!(table_md5(&pg, name, "items"), md5);
+
+        // The same day again: the next free derived names.
+        let target = replace_target(&plan, name, &sysid, &pg.oid(name));
+        let done = restore_into(&agent, &hub, &format!("again-{n}"), &plan, target).await;
+        let second = format!("{before}_2");
+        if second.len() > 63 {
+            assert_eq!(done.error_code, "db_name_too_long", "{done:?}");
+            assert_eq!(pg.oid(&before), live);
+            assert_eq!(
+                pg.psql(
+                    "postgres",
+                    &format!("SELECT count(*) FROM pg_database WHERE datname LIKE '{name}%'")
+                ),
+                "2",
+                "only the database and its first before-copy exist"
+            );
+            continue;
+        }
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+        assert_eq!(done.restore.unwrap().database.unwrap().before_name, second);
+        assert_eq!(pg.oid(&before), live);
+    }
+    assert_eq!(open_records(&agent), 0);
+}
+
+fn crash_as_running(agent: &TestAgent, job: &str) {
+    let path = agent.paths.jobs_dir().join(format!("{job}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["state"] = "running".into();
+    record.as_object_mut().unwrap().remove("finished");
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_repair_waits_for_cluster() {
+    let mut rig = Rig::start(true).await;
+    let (oid, md5) = (rig.pg.oid("shop"), table_md5(&rig.pg, "shop", "items"));
+    let hub = rig.hub(DbHooks {
+        stop_after: Some("closed"),
+        ..Default::default()
+    });
+    let done = rig.replace(&hub, "replace-1").await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    crash_as_running(&rig.agent, "replace-1");
+    assert!(!rig.allows_connections("shop"));
+
+    rig.pg.stop();
+    rig.repair().await;
+    let record = record_of(&rig.agent, "replace-1");
+    assert!(record["outcome"].is_null(), "{record}");
+    assert!(record["attempts"].as_u64().unwrap() >= 1, "{record}");
+
+    // The restarted agent tells the server what is left and what to do.
+    let reopened = hub_for(&rig.agent, rig.jobs.clone());
+    let report = reopened
+        .reports()
+        .into_iter()
+        .find(|r| r.job_id == "replace-1")
+        .and_then(|r| r.finished)
+        .unwrap();
+    assert_eq!(report.error_code, "db_replace_incomplete", "{report:?}");
+    assert!(
+        report.error_message.contains("datallowconn = false"),
+        "{report:?}"
+    );
+    assert_eq!(report.error_detail["pending"], "true");
+    assert!(
+        report.error_detail["rollback"].contains("ALLOW_CONNECTIONS true"),
+        "{report:?}"
+    );
+    assert!(report.error_detail["record"].ends_with("db-restore/replace-1.json"));
+
+    // The cluster comes back later; the loop of the running agent reopens the
+    // database without a restart.
+    rig.pg.restart();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let looping = tokio::spawn(lodestore_agent::db::repair_loop(
+        rig.agent.paths.clone(),
+        Arc::clone(&reopened),
+        stop.clone(),
+        Duration::from_millis(100),
+    ));
+    until("the database was not reopened", || {
+        rig.allows_connections("shop")
+    })
+    .await;
+    stop.cancel();
+    looping.await.unwrap();
+    rig.assert_untouched(&oid, &md5);
+    assert_eq!(open_records(&rig.agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_replace_blocked_while_record_open() {
+    let rig = Rig::start(true).await;
+    let oid = rig.pg.oid("shop");
+    let day = today(&rig.pg);
+    let pgpass = rig.pgpass.clone().unwrap();
+    let good = std::fs::read_to_string(&pgpass).unwrap();
+    let hub = rig.hub(DbHooks {
+        stop_after: Some("closed"),
+        ..Default::default()
+    });
+    let done = rig.replace(&hub, "replace-1").await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    let leftovers = format!("postgres,shop,shop_restoring_{day},template0,template1");
+    assert_eq!(databases(&rig.pg), leftovers);
+
+    // The repair cannot log in, so the record stays and blocks a new replace.
+    std::fs::write(&pgpass, good.replace("Replace-Pw-77", "wrong")).unwrap();
+    let done = rig.replace(&rig.hub(DbHooks::default()), "replace-2").await;
+    assert_eq!(done.error_code, "db_restore_pending", "{done:?}");
+    assert!(
+        done.error_message.contains("db-restore/replace-1.json"),
+        "{done:?}"
+    );
+    assert_eq!(databases(&rig.pg), leftovers);
+    assert!(!rig.allows_connections("shop"));
+    assert_eq!(rig.pg.oid("shop"), oid);
+
+    // The record is gone but the database is still closed.
+    std::fs::write(&pgpass, &good).unwrap();
+    std::fs::remove_file(rig.agent.paths.state_dir.join("db-restore/replace-1.json")).unwrap();
+    let done = rig.replace(&rig.hub(DbHooks::default()), "replace-3").await;
+    assert_eq!(done.error_code, "db_restore_pending", "{done:?}");
+    assert!(
+        done.error_message.contains("does not accept connections"),
+        "{done:?}"
+    );
+    assert_eq!(databases(&rig.pg), leftovers);
+    assert_eq!(rig.pg.oid("shop"), oid);
 }
