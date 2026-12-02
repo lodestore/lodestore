@@ -578,7 +578,7 @@ my_fingerprint() {
       ev=$(sed -E 's/ (ENABLE|DISABLE ON SLAVE|DISABLE ON REPLICA|DISABLE) DO / DO /' <<<"$ev")
     fi
     if [[ $mode == *full* ]]; then
-      # shortcut: a replacement re-creates events with the character set of its own session, finding of 27-15
+      # a replacement re-creates events with the character set of its own session, so the two columns that name it are left out
       ev=$(sed -E 's/\t[^\t]*\t[^\t]*\t[^\t]*$//' <<<"$ev")
     fi
     out+="event $name: $ev"$'\n'
