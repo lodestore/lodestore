@@ -7,8 +7,8 @@ use common::{Api, TestServer, backends, bearer_client, wait_until};
 use lodestore_agent::{EnrollArgs, NetOptions};
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
 use lodestore_proto::agent::v1::{
-    Database, DatabaseKind, DatabaseServer, GuestKind, Heartbeat, ProxmoxFacts, ProxmoxGuest,
-    ProxmoxStorage, SourceFacts,
+    ConfigLine, Database, DatabaseKind, DatabaseServer, GuestKind, Heartbeat, ProxmoxFacts,
+    ProxmoxGuest, ProxmoxStorage, SourceFacts,
 };
 use lodestore_server::db::now_ms;
 use lodestore_server::sources::{self, Discovery};
@@ -842,6 +842,92 @@ async fn storages_are_clipped() {
         assert_eq!(storages[0].id, "wide");
         assert_eq!(storages[0].content.len(), 7);
         assert!(storages.iter().all(|s| s.id != "9bad"));
+
+        ts.stop().await;
+    }
+}
+
+fn vm_line(key: &str, value: &str) -> ConfigLine {
+    ConfigLine {
+        key: key.to_string(),
+        value: value.to_string(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_vm_guest_facts_are_stored() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let pool = &ts.state().db.pool;
+        let host = enroll(&ts, &api, &repo, "host-a").await;
+        let mut vm = guest(GuestKind::Vm, 105, "web-01", UUID_A);
+        vm.has_snapshots = true;
+        vm.volumes = vec![
+            vm_line("scsi0", "local-lvm:vm-105-disk-0,size=8G"),
+            vm_line("scsi1", "local-lvm:vm-105-disk-1,backup=0,size=1G"),
+            vm_line("ide2", "none,media=cdrom"),
+            vm_line("unused0", "local-lvm:vm-105-disk-2"),
+        ];
+        let mut last: Option<Discovery> = None;
+        sources::record(ts.state(), &host.id, &node(vec![vm]), &mut last, now_ms())
+            .await
+            .unwrap();
+
+        let kept: Discovery =
+            serde_json::from_str(&stored_json(pool, &host.id).await.unwrap()).unwrap();
+        let vm = &kept.proxmox.unwrap().guests[0];
+        let keys: Vec<&str> = vm.volumes.iter().map(|v| v.key.as_str()).collect();
+        assert_eq!(keys, ["scsi0", "scsi1", "ide2", "unused0"]);
+        assert_eq!(
+            vm.volumes[1].value,
+            "local-lvm:vm-105-disk-1,backup=0,size=1G"
+        );
+        assert!(vm.has_snapshots && !vm.volumes_truncated);
+
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_volume_keys_follow_the_guest_kind() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let pool = &ts.state().db.pool;
+        let host = enroll(&ts, &api, &repo, "host-a").await;
+        let lines = || {
+            ["scsi0", "rootfs", "mp0", "unused1", "efidisk0", "scsi99"]
+                .map(|key| vm_line(key, "l:vol"))
+                .to_vec()
+        };
+        let mut vm = guest(GuestKind::Vm, 105, "web", UUID_A);
+        vm.volumes = lines();
+        let mut ct = guest(GuestKind::Ct, 200, "dns", UUID_B);
+        ct.volumes = lines();
+        let mut last: Option<Discovery> = None;
+        sources::record(
+            ts.state(),
+            &host.id,
+            &node(vec![vm, ct]),
+            &mut last,
+            now_ms(),
+        )
+        .await
+        .unwrap();
+
+        let kept: Discovery =
+            serde_json::from_str(&stored_json(pool, &host.id).await.unwrap()).unwrap();
+        let guests = kept.proxmox.unwrap().guests;
+        let keys = |vmid| -> Vec<String> {
+            let guest = guests.iter().find(|g| g.vmid == vmid).unwrap();
+            assert!(guest.volumes_truncated);
+            guest.volumes.iter().map(|v| v.key.clone()).collect()
+        };
+        assert_eq!(keys(105), ["scsi0", "unused1", "efidisk0"]);
+        assert_eq!(keys(200), ["rootfs", "mp0", "unused1"]);
 
         ts.stop().await;
     }

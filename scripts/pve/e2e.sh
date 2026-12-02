@@ -2,14 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # End-to-end test of Proxmox VE backups on a nested lab.
 #
-#   scripts/pve/e2e.sh [--suite ct|vm|vm-verify|vm-lifecycle|vm-storage|ceph]
+#   scripts/pve/e2e.sh [--suite ct|vm|vm-verify|vm-lifecycle|vm-storage|vm-restore|vm-restore-disks|ceph]
 #
 # The suite `ct` (the default) is described below. The virtual machine suites
 # live in e2e-vm.sh: `vm` (two nodes: the chain, stop, resize, live migration,
 # two policies), `vm-verify` (the verification read and a write behind QEMU),
 # `vm-lifecycle` (RAM snapshots,
 # hibernation, disk move, writes during a backup, a shared disk),
-# `vm-storage` (one machine per storage type) and `ceph` (one attempt).
+# `vm-storage` (one machine per storage type), `vm-restore` and `vm-restore-disks`
+# (restore of a machine on one node: the sandbox of the agent unit, a Debian
+# guest that boots, a replace, the
+# refusals, then the disk types, a guest LVM on the whole disk, a stalled
+# bucket and the checks before a replace: a busy device, a thin pool without
+# room, nbd with partitions) and `ceph` (one attempt).
 #
 # Builds the server, the agent and lode, boots the lab with nested-pve.sh while
 # they build, runs MinIO and the server on this machine and the agent on the
@@ -38,6 +43,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 lab=$root/scripts/pve/nested-pve.sh
 bin=$root/target/release
 corpus=$root/target/guest-config-corpus.jsonl
+vm_corpus=$root/target/guest-config-vm-corpus.jsonl
 logs=${E2E_LOG_DIR:-$root/target/pve-e2e}
 work=$(mktemp -d)
 bucket=pve-e2e
@@ -64,13 +70,13 @@ suite=ct
 while [ $# -gt 0 ]; do
   case $1 in
     --suite) suite=${2:-}; shift 2 ;;
-    *) echo "usage: $0 [--suite ct|vm|vm-verify|vm-lifecycle|vm-storage|ceph]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--suite ct|vm|vm-verify|vm-lifecycle|vm-storage|vm-restore|vm-restore-disks|ceph]" >&2; exit 2 ;;
   esac
 done
 lab_nodes=1
 lab_args=()
 case $suite in
-  ct | vm-verify | vm-lifecycle) ;;
+  ct | vm-verify | vm-lifecycle | vm-restore | vm-restore-disks) ;;
   vm) lab_nodes=2 ;;
   vm-storage) lab_args=(--extra-disk 8G) ;;
   ceph) lab_args=(--extra-disk 8G --no-zfs) ;;
@@ -88,6 +94,8 @@ cleanup() {
     [ "$lab_nodes" -lt 2 ] || "$lab" ssh 2 journalctl -u lodestore-agent --no-pager -n 120 >"$logs/agent2.log" 2>&1
     cp "${PVE_WORKDIR:-$HOME/.cache/lodestore-nested-pve}/node1/serial.log" "$logs/" 2>/dev/null
   fi
+  [ -z "$minio_pid" ] || kill -CONT "$minio_pid" 2>/dev/null
+  [ ! -e "$work/netem-on" ] || netem_off
   [ -z "$lab_pid" ] || kill "$lab_pid" 2>/dev/null
   [ -z "$server_pid" ] || kill "$server_pid" 2>/dev/null
   [ -z "$minio_pid" ] || kill "$minio_pid" 2>/dev/null
@@ -172,6 +180,12 @@ build() {
       --run-ignored only -E 'test(guest_config_corpus_dump)'
     [ -s "$corpus" ] || fail "guest_config_corpus_dump wrote no corpus to $corpus"
   fi
+  if [ "$suite" = vm-restore ]; then
+    rm -f "$vm_corpus"
+    LODE_GUEST_CONFIG_VM_CORPUS=$vm_corpus cargo nextest run --cargo-profile release -p lodestore-format \
+      --run-ignored only -E 'test(vm_guest_config_corpus_dump)'
+    [ -s "$vm_corpus" ] || fail "vm_guest_config_corpus_dump wrote no corpus to $vm_corpus"
+  fi
   local status=0
   wait "$lab_pid" || status=$?
   lab_pid=
@@ -250,7 +264,7 @@ host_online() {
 node_install_agent() {
   set -euo pipefail
   curl -fsSL "$1/install.sh" | sh -s -- --insecure --join "$2"
-  lodestore-agent pve install --wait-seconds 300
+  lodestore-agent pve install --wait-seconds 300 "${@:3}"
   pvesm status | grep -q '^lodestore '
   test -f "/etc/pve/lodestore/plugin/$(hostname -s)"
 }

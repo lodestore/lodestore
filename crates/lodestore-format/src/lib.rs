@@ -19,6 +19,7 @@ pub mod pack;
 pub mod provenance;
 pub mod reader;
 pub mod repo;
+pub mod restore_table;
 pub mod selection;
 pub mod snapshot;
 pub mod source;

@@ -930,34 +930,52 @@ fn check_segment(node: &pb::Node) -> Result<()> {
 }
 
 impl ImageLayout {
+    /// The chunks of segment `index` in order, at most [`SEGMENT_CHUNKS`]; a
+    /// segment whose ids do not match its extents is an error.
+    pub fn segment_chunks(&self, index: usize) -> Result<Vec<ChunkRef>> {
+        let segment = self
+            .segments
+            .get(index)
+            .ok_or_else(|| bad("the image has no such segment"))?;
+        let total = segment.size.div_ceil(IMAGE_CHUNK_SIZE);
+        if total > SEGMENT_CHUNKS {
+            return Err(bad("a segment has more chunks than a segment may have"));
+        }
+        let total = usize::try_from(total).map_err(|_| bad("the segment has too many chunks"))?;
+        let mut chunks = vec![ChunkRef::Zero; total];
+        let mut ids = segment.content.iter();
+        for e in &segment.sparse_extents {
+            let first = e.offset / IMAGE_CHUNK_SIZE;
+            for k in 0..e.length.div_ceil(IMAGE_CHUNK_SIZE) {
+                let id = ids
+                    .next()
+                    .ok_or_else(|| bad("a segment has fewer chunk ids than chunks"))?;
+                let id = BlobId::try_from(id.as_slice())
+                    .map_err(|_| bad("a chunk id is not 32 bytes"))?;
+                let slot = usize::try_from(first.saturating_add(k))
+                    .ok()
+                    .and_then(|at| chunks.get_mut(at))
+                    .ok_or_else(|| bad("a chunk lies outside the image"))?;
+                *slot = ChunkRef::Data(id);
+            }
+        }
+        if ids.next().is_some() {
+            return Err(bad("a segment has more chunk ids than chunks"));
+        }
+        Ok(chunks)
+    }
+
     /// One entry per chunk of the image; a layout whose ids do not match its
     /// extents is an error, never a table with zero chunks in their place.
     pub fn chunk_table(&self) -> Result<Vec<ChunkRef>> {
         let total = usize::try_from(self.size.div_ceil(IMAGE_CHUNK_SIZE))
             .map_err(|_| bad("the image has too many chunks"))?;
-        let mut table = vec![ChunkRef::Zero; total];
-        let per_segment = self.segment_size / IMAGE_CHUNK_SIZE;
-        for (index, segment) in self.segments.iter().enumerate() {
-            let base = (index as u64).saturating_mul(per_segment);
-            let mut ids = segment.content.iter();
-            for e in &segment.sparse_extents {
-                let first = base.saturating_add(e.offset / IMAGE_CHUNK_SIZE);
-                for k in 0..e.length.div_ceil(IMAGE_CHUNK_SIZE) {
-                    let id = ids
-                        .next()
-                        .ok_or_else(|| bad("a segment has fewer chunk ids than chunks"))?;
-                    let id = BlobId::try_from(id.as_slice())
-                        .map_err(|_| bad("a chunk id is not 32 bytes"))?;
-                    let slot = usize::try_from(first.saturating_add(k))
-                        .ok()
-                        .and_then(|at| table.get_mut(at))
-                        .ok_or_else(|| bad("a chunk lies outside the image"))?;
-                    *slot = ChunkRef::Data(id);
-                }
-            }
-            if ids.next().is_some() {
-                return Err(bad("a segment has more chunk ids than chunks"));
-            }
+        let mut table = Vec::with_capacity(total);
+        for index in 0..self.segments.len() {
+            table.extend(self.segment_chunks(index)?);
+        }
+        if table.len() != total {
+            return Err(bad("the segments do not add up to the size of the image"));
         }
         Ok(table)
     }

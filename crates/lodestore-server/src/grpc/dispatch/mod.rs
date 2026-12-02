@@ -17,9 +17,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::RepositoryUnavailable;
 use crate::db::now_ms;
-use crate::grpc::registry::{CAP_GC, CAP_GUEST_RESTORE_CT, CAP_LIMITS, CAP_RESTORE};
+use crate::grpc::registry::{
+    CAP_GC, CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM, CAP_LIMITS, CAP_RESTORE,
+};
 use crate::jobs::guest_restore::REPLACE_TTL_MS;
-use crate::jobs::restore::RestoreRecord;
+use crate::jobs::restore::{GuestRestoreKind, RestoreRecord};
 use crate::jobs::source_of;
 use crate::maintenance::attest::load_distrusted;
 use crate::maintenance::gc::db as gc_db;
@@ -216,15 +218,22 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
             let record = row
                 .try_get::<Option<String>, _>("restore_json")?
                 .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
-            // A guest restore goes only to an agent that declares `guest_restore_ct_v1`.
-            if record.as_ref().is_some_and(|r| r.guest.is_some())
-                && !state.registry.supports(&host_id, CAP_GUEST_RESTORE_CT)
+            // A guest restore goes only to an agent that declares the capability of its kind.
+            let guest_cap = record
+                .as_ref()
+                .and_then(|r| r.guest.as_ref())
+                .map(|g| match g.kind {
+                    GuestRestoreKind::Ct => (CAP_GUEST_RESTORE_CT, "containers"),
+                    GuestRestoreKind::Vm => (CAP_GUEST_RESTORE_VM, "virtual machines"),
+                });
+            if let Some((cap, what)) = guest_cap
+                && !state.registry.supports(&host_id, cap)
             {
                 fail_job(
                     state,
                     &job_id,
                     "restore_agent_outdated",
-                    "Update the agent on this host to restore containers to it.",
+                    &format!("Update the agent on this host to restore {what} to it."),
                 )
                 .await?;
                 continue;

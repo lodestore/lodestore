@@ -160,13 +160,14 @@ impl Lab {
             sessions: Arc::clone(&sessions),
             commands: PveCommands {
                 pct: tmp.path().join("bin/pct"),
+                pvesm: tmp.path().join("bin/pvesm"),
                 ..PveCommands::default()
             },
             pve_root: pve.clone(),
             perl_root: perl,
             sys_root: sys.clone(),
             socket: socket_path.clone(),
-            run_root: PathBuf::from("/run/qemu-server"),
+            run_root: tmp.path().join("run"),
             parent_tables: std::sync::Arc::new(lodestore_agent::jobs::parent_table::NoParentTables),
         });
         let shutdown = CancellationToken::new();
@@ -600,6 +601,7 @@ pub(crate) fn replace(uid: &str, confirm: Option<(&str, &str)>) -> GuestTarget {
             snapshot_pve_uid: s.into(),
             target_pve_uid: t.into(),
         }),
+        ..Default::default()
     }
 }
 

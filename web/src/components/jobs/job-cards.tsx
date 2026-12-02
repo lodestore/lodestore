@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
-import { useContainerPreview } from "@/api/gen/endpoints";
+import { useContainerPreview, useVmFacts } from "@/api/gen/endpoints";
 import type { JobDetail } from "@/api/gen/model";
 import { PathText, TextWithPaths } from "@/components/path-text";
 import { DroppedKeys, KeyRows } from "@/components/restore/dropped-keys";
@@ -232,25 +232,46 @@ const tookText = (job: JobDetail) =>
 		? formatDuration(job.finished_at - job.started_at)
 		: null;
 
-/** The "CT 200 · dns" the snapshot came from (null while unknown) and the "CT 105 · dns" it became. */
-export function useContainerLabels(job: JobDetail) {
+/** The "CT 200 · dns" or "VM 104 · web" the snapshot came from (null while unknown) and what it became. */
+export function useGuestLabels(job: JobDetail) {
 	const guest = job.restore?.guest;
-	const facts = useContainerPreview(job.restore?.snapshot_id ?? "", undefined, {
-		query: { enabled: !!guest, retry: false },
+	const id = job.restore?.snapshot_id ?? "";
+	const vm = guest?.kind === "vm";
+	const container = useContainerPreview(id, undefined, {
+		query: { enabled: !!guest && !vm, retry: false },
 	}).data;
+	const vmFacts = useVmFacts(id, {
+		query: { enabled: !!guest && vm, retry: false },
+	}).data;
+	const facts = vm ? vmFacts : container;
 	const name =
 		job.restore_result?.guest?.name || (guest?.replace ? null : facts?.name);
+	const label = vm ? copy.restore.header.vm : copy.restore.header.container;
 	return {
-		source: facts
-			? copy.restore.header.container(facts.vmid, facts.name)
-			: null,
-		target: copy.restore.header.container(guest?.vmid, name),
+		vm,
+		source: facts ? label(facts.vmid, facts.name) : null,
+		target: label(guest?.vmid, name),
 	};
+}
+
+export function GuestSubline({ job }: { job: JobDetail }) {
+	const { vm, source } = useGuestLabels(job);
+	const guest = job.restore?.guest;
+	const d = copy.jobs.detail;
+	const text = vm
+		? guest?.replace
+			? d.vmReplace
+			: d.vmRestore
+		: guest?.replace
+			? d.containerReplace
+			: d.containerRestore;
+	const label = vm ? copy.restore.header.vm : copy.restore.header.container;
+	return text(source ?? label(null), label(guest?.vmid));
 }
 
 function restoreFacts(
 	job: JobDetail,
-	labels: ReturnType<typeof useContainerLabels>,
+	labels: ReturnType<typeof useGuestLabels>,
 ): Fact[] {
 	const c = copy.jobs.cards;
 	const restore = job.restore;
@@ -267,7 +288,13 @@ function restoreFacts(
 				c.source,
 				labels.source && c.sourceOnNode(labels.source, restore.source_hostname),
 			],
-			[c.container, c.containerValue(labels.target, guest.storage)],
+			[
+				labels.vm ? c.vm : c.container,
+				c.containerValue(
+					labels.target,
+					(labels.vm && job.restore_result?.guest?.storage) || guest.storage,
+				),
+			],
 			[c.startedBy, restore.started_by],
 			[c.duration, tookText(job)],
 		];
@@ -305,7 +332,7 @@ function restoreFacts(
 }
 
 function RestoreJobCard({ job }: { job: JobDetail }) {
-	const labels = useContainerLabels(job);
+	const labels = useGuestLabels(job);
 	return (
 		<Facts title={copy.jobs.cards.job} facts={restoreFacts(job, labels)} />
 	);
@@ -434,6 +461,23 @@ function ResultCard({ job }: { job: JobDetail }) {
 	);
 }
 
+/** Codes the agent explains itself for a VM; its text is shown as it is, line breaks included. */
+const VM_AGENT_CODES = new Set([
+	"guest_ha_managed",
+	"guest_running",
+	"guest_target_has_snapshots",
+	"guest_target_template",
+	"guest_target_locked",
+	"guest_target_changed",
+	"restore_storage_invalid",
+	"restore_config_invalid",
+	"restore_nbd_unavailable",
+	"restore_no_space",
+	"qm_restore_failed",
+	"restore_plan_invalid",
+	"restore_snapshot_not_vm",
+]);
+
 export function restoreFailureText(
 	job: Pick<JobDetail, "hostname" | "restore" | "error_code" | "error_message">,
 ) {
@@ -444,6 +488,12 @@ export function restoreFailureText(
 	if (guest) {
 		const vmid = guest.vmid;
 		const own = job.error_message?.trim() ?? "";
+		if (guest.kind === "vm") {
+			if (own && VM_AGENT_CODES.has(job.error_code ?? "")) return own;
+			if (job.error_code === "guest_in_place_disabled") {
+				return e.vmInPlaceDisabled(guest.node);
+			}
+		}
 		switch (job.error_code) {
 			case "guest_running":
 				return own || e.guestRunning(vmid);
@@ -610,9 +660,10 @@ function outcomeText(job: JobDetail) {
 
 function ContainerResultCard({ job }: { job: JobDetail }) {
 	const c = copy.jobs.cards;
-	const e = c.containerEffects;
-	const guest = job.restore_result?.guest;
 	const info = job.restore?.guest;
+	const vm = info?.kind === "vm";
+	const e = vm ? c.vmEffects : c.containerEffects;
+	const guest = job.restore_result?.guest;
 	const vmid = guest?.vmid ?? info?.vmid ?? 0;
 	const nets = guest?.new_mac_nets ?? [];
 	const effects = [
@@ -624,8 +675,13 @@ function ContainerResultCard({ job }: { job: JobDetail }) {
 		...(nets.length > 0
 			? [{ Icon: RefreshCw, label: e.newMacs(nets.join(", ")) }]
 			: []),
-		...(guest?.unprivileged
-			? [{ Icon: Lock, label: e.unprivileged(guest.root_host_uid) }]
+		...(guest?.unprivileged && !vm
+			? [
+					{
+						Icon: Lock,
+						label: c.containerEffects.unprivileged(guest.root_host_uid),
+					},
+				]
 			: []),
 	];
 	const network = guest?.network ?? [];
@@ -665,6 +721,7 @@ function ContainerDroppedCard({ job }: { job: JobDetail }) {
 	const dropped = guest?.dropped ?? [];
 	if (dropped.length === 0) return null;
 	const total = guest?.dropped_total ?? dropped.length;
+	const vm = job.restore?.guest?.kind === "vm";
 	return (
 		<Card className="xl:col-span-2">
 			<CardHeader>
@@ -673,7 +730,10 @@ function ContainerDroppedCard({ job }: { job: JobDetail }) {
 				</CardTitle>
 			</CardHeader>
 			<CardContent className="flex flex-col gap-4">
-				<DroppedKeys dropped={dropped} />
+				<DroppedKeys
+					dropped={dropped}
+					reasons={vm ? copy.restore.vm.reasons : undefined}
+				/>
 				{total > dropped.length && (
 					<p className="text-sm text-muted-foreground">
 						{c.droppedCut(dropped.length)}
@@ -682,7 +742,7 @@ function ContainerDroppedCard({ job }: { job: JobDetail }) {
 				<p className="text-sm text-muted-foreground">
 					{c.droppedHint}{" "}
 					<a
-						href={c.docsUrl}
+						href={vm ? c.vmDocsUrl : c.docsUrl}
 						target="_blank"
 						rel="noreferrer"
 						className="rounded-sm text-primary-strong"
@@ -821,7 +881,7 @@ export function JobCards({ job }: { job: JobDetail }) {
 				<Alert
 					variant={job.state === "failed" ? "destructive" : "default"}
 					role={job.state === "failed" ? "alert" : "note"}
-					className="self-start wrap-anywhere"
+					className="self-start wrap-anywhere whitespace-pre-line"
 				>
 					<AlertDescription className="text-current">
 						<TextWithPaths text={text} />

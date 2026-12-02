@@ -39,6 +39,7 @@ mod put_named_size;
 mod reader_shared;
 mod restore_hostile;
 mod restore_plan;
+mod restore_table;
 mod roundtrip;
 mod s3;
 mod s3_write_only;

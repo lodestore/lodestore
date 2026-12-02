@@ -34,8 +34,8 @@ A route that takes a token needs one scope. Routes not listed below work with a 
 | `restore:download` | `POST /api/v1/downloads`, `GET /api/v1/downloads/{id}/archive` |
 | `restore:host` | `POST /api/v1/restores` into a new folder (`in_place: false`) |
 | `restore:in-place` | `POST /api/v1/restores` with `in_place: true`, with `restore_owners: true` in either mode, and a whole disk image restored with `overwrite_changed` (see below) |
-| `restore:guest` | `POST /api/v1/restores/guest` with `vmid`: a container snapshot as a new container (see [Container restore](#container-restore)); also the preview and `GET /api/v1/restore/guest-targets`, which `restore:guest-in-place` reads too |
-| `restore:guest-in-place` | `POST /api/v1/restores/guest` with `replace_vmid`: replace an existing container |
+| `restore:guest` | `POST /api/v1/restores/guest` with `vmid`: a container or virtual machine snapshot as a new guest (see [Container restore](#container-restore) and [Virtual machine restore](#virtual-machine-restore)); also the previews (`.../container`, `.../vm-config`) and `GET /api/v1/restore/guest-targets`, which `restore:guest-in-place` reads too |
+| `restore:guest-in-place` | `POST /api/v1/restores/guest` with `replace_vmid`: replace an existing container or virtual machine |
 | `restore:db`, `restore:db-in-place` | No route yet. Reserved for the restore of a database, into a new database and over a live one |
 
 The four guest and database scopes are independent of `restore:host` and `restore:in-place`, which do not include them, and of each other.
@@ -62,7 +62,7 @@ A restore or download started with a token records `token:<name>` as who started
 A signed-in session may do the following only if the password was entered in the last 15 minutes:
 
 - create an API token (`POST /api/v1/tokens`) or a join token (`POST /api/v1/join-tokens`);
-- start a restore that writes in place, with `restore_owners: true`, or onto an agent that does not report `restore_roots_v1`, or replace a container (`POST /api/v1/restores/guest` with `replace_vmid`);
+- start a restore that writes in place, with `restore_owners: true`, or onto an agent that does not report `restore_roots_v1`, or replace a container or virtual machine (`POST /api/v1/restores/guest` with `replace_vmid`);
 - change what a token would need `hooks:write` for: create or update a policy (or apply policies) so that it sets or changes hooks, or so that a policy with hooks gets a different repository, a wider selector or, through new labels on a host (`PUT /api/v1/hosts/{id}/labels`), a host it did not reach;
 - change what a token would need `snapshots:delete` for: set or change retention, or give a policy with retention a cron that runs more often, change what, when (the time zone) or where a policy with retention backs up, or delete a policy with retention (`DELETE /api/v1/policies/{name}`, apply with `prune`), delete a snapshot (`DELETE /api/v1/snapshots/{id}`), mark a snapshot suspicious or clear the mark, start a cleanup (`POST /api/v1/repositories/{id}/gc/run`), close the backup markers that hold it back (`.../gc/unlock`), exclude a quarantined snapshot (`.../gc/quarantine/{snapshot_id}/exclude`) and save the cleanup settings (`PUT .../gc/settings`);
 - start an agent update (`POST /api/v1/agent-updates`) or continue a paused one (`POST /api/v1/agent-updates/{id}/resume`).
@@ -131,6 +131,31 @@ The errors of the POST:
 | 422 | `guest_target_unverifiable` | The node did not list every volume of the container to replace |
 
 A replace job is handed to the agent only within 15 minutes of the POST; after that it fails with `restore_expired`, and the replace has to be confirmed again. The job (`GET /api/v1/jobs/{id}`) has `restore.guest` (`node`, `vmid`, `storage`, `replace`) and, when it ends, `restore_result.guest`: the container the agent created or replaced, `dropped` (at most 256, values cut to 256 bytes, `dropped_total` the count the agent reported), `network`, `new_mac_nets`, `unprivileged` and `root_host_uid`. This report is the agent's.
+
+## Virtual machine restore
+
+A snapshot of a Proxmox VE virtual machine (`source_type` `proxmox-vm`) restores as a whole VM through the same endpoints, as a new VM or over a stopped one, on a node whose agent reports `guest_restore_vm_v1` and whose plugin is current (protocol 3). What the configuration keeps and drops, and why, is in [Virtual machine restore](/docs/security/threat-model/#virtual-machine-restore); the guide is [Proxmox VE virtual machines](/docs/guides/proxmox-vms/#restore).
+
+- `GET /api/v1/restore/snapshots/{id}/vm-config?host_id=` (`restore:guest` or `restore:guest-in-place`; `snapshots:read` alone answers `403`) returns `vmid`, `name`, the network interfaces that stay, `bridges_checked`, `kept_count`, `dropped` (each `{key, value, reason}`, values cut to 256 bytes) and `new_mac_nets`, from the same filter the agent applies. The reasons are those of containers plus `hostpci`, `usb`, `snippet`, `iso_missing`, `not_in_snapshot` and `root_only`. The configuration itself is not returned. A snapshot that is not of a virtual machine, a container or a `files` snapshot among them, answers `422` `restore_snapshot_not_vm`, one that cannot be read `422` `guest_config_unreadable`.
+- `GET /api/v1/restore/guest-targets?snapshot_id=` answers for a virtual machine snapshot as for a container, with the storages that hold `images` and the VMs that can be replaced. Each VM in `replace` has `has_snapshots` (such a VM cannot be replaced) and its disks in `volumes`; `kept_unused` is true for a disk in a slot the restore does not write, which Proxmox VE keeps as `unusedN`. A slot the snapshot fills, its cloud-init drive included, is freed.
+- `POST /api/v1/restores/guest` takes the body of a container restore, with `storage` optional: without it each disk stays on its own storage when the node has that storage and it holds `images` (**Original**), and the other disks go to `fallback_storage`; with it every disk goes to `storage`. `fallback_storage` together with `storage` is `400` `validation`. `replace_vmid` needs `restore:guest-in-place` as for a container.
+
+The POST answers with the codes of the table above, and for a virtual machine also:
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `validation` | `fallback_storage` together with `storage`, or `fallback_storage` for a container |
+| 409 | `guest_running` | The VM to replace is running |
+| 409 | `guest_target_has_snapshots` | The VM to replace has Proxmox VE snapshots |
+| 422 | `guest_config_unreadable` | The virtual machine snapshot cannot be read |
+| 422 | `restore_agent_outdated` | The agent does not report `guest_restore_vm_v1` |
+| 422 | `guest_plugin_missing` | The node has no Lodestore plugin, or not the current one |
+| 422 | `restore_storage_invalid` | The node has no such storage for disk images, or a disk has no storage to go to (the message names it) |
+| 422 | `guest_ha_managed` | The VM to replace is an HA resource |
+| 422 | `guest_target_unverifiable` | The node did not list every disk of the VM to replace |
+| 422 | `guest_target_template` | The VM to replace is a template |
+
+The job has `restore.guest` with `kind` `vm`, and `restore_result.guest` lists the VM the agent created or replaced, `storage` (the storages of its disks, comma-separated), `replaced`, `dropped`, `network` and `new_mac_nets`. The agent checks everything again before `qm` starts and can still fail the job with `guest_in_place_disabled`, `guest_running`, `guest_ha_managed`, `guest_target_has_snapshots`, `guest_target_template`, `guest_target_locked`, `guest_target_changed`, `guest_not_found`, `restore_vmid_taken`, `restore_storage_invalid` (also a storage that is not active, too little free space for a replace (the data of the new disks on a thin storage, their full size less the replaced disks on a thick one, by `storage.cfg`), a `storage.cfg` that cannot be read or lacks the storage, or a volume `vm-{vmid}-cloudinit` that the VM keeps outside a replaced slot), `restore_config_invalid`, `restore_plan_invalid`, `restore_no_space`, `restore_nbd_unavailable`, `guest_plugin_missing`, `guest_plugin_outdated` or `restore_snapshot_not_vm`; once `qm` runs, a failure is `qm_restore_failed`, and for a replace its message says what Proxmox VE may have freed and what to check. The server keeps the keys of the packs it issued to a restore in memory only, so a restart of the server while a replace copies fails the copy after Proxmox VE has freed the replaced disks; the snapshot stays in the bucket and the restore can be repeated.
 
 ## Find a file
 

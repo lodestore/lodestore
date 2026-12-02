@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Paths;
 use crate::config::AgentSettings;
+use crate::pve::socket::DEFAULT_RUN_ROOT;
 pub(crate) use database::ProbeMemo;
 
 pub const DISCOVERY_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -158,6 +159,7 @@ pub(crate) async fn collect(
         sys: config.sys_root.clone(),
         perl: config.perl_root.clone(),
         dpkg_status: config.dpkg_status.clone(),
+        run: PathBuf::from(DEFAULT_RUN_ROOT),
     };
     let (ids, paths) = (paths.source_ids(), paths.clone());
     let proxmox = async {

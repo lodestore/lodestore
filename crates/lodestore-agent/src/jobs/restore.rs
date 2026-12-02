@@ -35,7 +35,8 @@ use tonic::{Code, Streaming};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::fetch::{FetchError, Fetchers, PackAccess, PackFetcher, Span, coalesce};
-use super::{JobCtx, ProgressCell, ct_restore, failed, now_ms};
+use super::image_plan::GrpcImagePlan;
+use super::{JobCtx, ProgressCell, ct_restore, failed, now_ms, vm_restore};
 use crate::config::AgentSettings;
 use crate::shared_channel::SharedChannel;
 
@@ -43,7 +44,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Skipped special entries listed one by one in the job log; the rest is a count.
 const MAX_SPECIAL_REPORTED: usize = 16;
 pub(super) const MAX_PLAN_MESSAGE: usize = 8 << 20;
-const PLAN_PAUSES: [Duration; 3] = [
+pub(super) const PLAN_PAUSES: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -106,7 +107,7 @@ impl GrpcPlan {
     }
 }
 
-fn plan_error(status: tonic::Status) -> PlanError {
+pub(super) fn plan_error(status: tonic::Status) -> PlanError {
     match status.code() {
         Code::Unavailable
         | Code::Unknown
@@ -194,7 +195,10 @@ fn io_abort(e: &std::io::Error, text: &str) -> Abort {
 }
 
 /// Resolves to `None` as soon as the flag is raised.
-async fn unless_cancelled<T>(flag: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
+pub(super) async fn unless_cancelled<T>(
+    flag: &AtomicBool,
+    work: impl Future<Output = T>,
+) -> Option<T> {
     tokio::select! {
         out = work => Some(out),
         () = async {
@@ -233,7 +237,7 @@ fn invalid(what: &str) -> Abort {
     )
 }
 
-fn repo_keys(spec: &RestoreSpec) -> Result<(RepoId, Zeroizing<[u8; 32]>), Abort> {
+pub(super) fn repo_keys(spec: &RestoreSpec) -> Result<(RepoId, Zeroizing<[u8; 32]>), Abort> {
     let repo_id =
         RepoId::try_from(spec.source_repo_id.as_slice()).map_err(|_| invalid("repository id"))?;
     let k_id = <[u8; 32]>::try_from(spec.k_id.as_slice())
@@ -1105,8 +1109,15 @@ pub fn run_restore_job(ctx: JobCtx, mut spec: RestoreSpec) {
                 Ok(f) => f,
                 Err(e) => return failed("restore_failed", &e.to_string()),
             };
-            let mut plan = GrpcPlan::new(channel, ctx.job_id());
-            execute_with(&ctx, &spec, &mut plan, &fetch, &options).await
+            let mut plan = GrpcPlan::new(Arc::clone(&channel), ctx.job_id());
+            match &spec.target {
+                Some(Target::Guest(guest)) if guest.kind == proto::GuestKind::Vm as i32 => {
+                    let mut images = GrpcImagePlan::new(channel, ctx.job_id());
+                    vm_restore::run(&ctx, &spec, guest, &mut plan, &mut images, &fetch, &options)
+                        .await
+                }
+                _ => execute_with(&ctx, &spec, &mut plan, &fetch, &options).await,
+            }
         }),
         Err(e) => failed("restore_failed", &format!("cannot start the restore: {e}")),
     };

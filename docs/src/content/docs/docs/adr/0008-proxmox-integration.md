@@ -205,11 +205,28 @@ The decisions for virtual machines are in [ADR 0009](/docs/adr/0009-proxmox-vms/
 - A bitmap of the provider and the bitmap of a PBS storage coexist and track the same writes independently; neither backup resets the other.
 - A full read of a thin, almost empty 1 GiB disk through `nbdcopy` took about one second; the speed on real data was not measured.
 
+### Virtual machine restore (phase 26.1)
+
+Observed in the runs of the suites `vm-restore` and `vm-restore-disks` up to 2026-12-01, on one nested node with pve-manager 9.3.1, qemu-server 9.2.24 and kernel 7.0.14-31-pve. The decisions are in [ADR 0009](/docs/adr/0009-proxmox-vms/).
+
+- The nested node has KVM. A Debian 13 cloud image boots to `login:` in 65 to 140 s, and the console is the socket `/var/run/qemu-server/{vmid}.serial0`, for the original and for the restored machine alike.
+- vzdump stops copying the configuration at the first snapshot section: the backup holds `parent:` but no section. It adds its own `#qmdump#map` lines, which the filter reports as dropped with the reason `unknown`.
+- A replace keeps a disk of the target that is not in the snapshot as `unused0`, pointing at the old volume with its sha256 unchanged, and keeps the VMID, the MAC of `net0` and the `smbios1` uuid of the target. A running target, a target under HA and a target with snapshots are refused, and its disk does not change.
+- On raw storage vzdump reads 540672 bytes of a 4 MiB EFI vars disk (`efitype=4m`), the size of the OVMF template; the rest of the volume is not backed up, as with native vzdump. The first backup of a stopped machine with an empty `tpmstate0` formats the TPM volume (`swtpm_setup` in the vzdump task).
+- A backup of a stopped machine with a network device starts QEMU as a child of the agent, and `pve-bridge` writes to `/proc/sys`; under `ProtectKernelTunables=yes` it fails with "pve-bridge failed with status 7680".
+- With `max_part=0` an attached guest disk has no partitions. Apart from `by-diskseq`, no `/dev/disk/by-*` link points at `nbd*`; udev shows `UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG=1` and no `ID_FS_TYPE`, and no logical volume of the guest is activated. `vgs` on the node did not show the guest's volume group in any sample, also when it is named `pve` like the node's own; the node's `pve` keeps its uuid and its logical volumes, plus the new one, and LVM logs nothing. After `NBD_DISCONNECT` the kernel rescans the gone device and logs I/O errors and "unable to read partition table"; the device is already detached.
+- With 300 ms added to every request to MinIO, a 4 GiB sparse disk restores in about 30 s with equal sha256.
+- MinIO paused for 50 s while a device is attached: the kernel logs `Possible stuck request` after 30 s and does not time out the connection. A replace finishes a few seconds after the pause with the sha256 of the source. For a new machine the agent answers the waiting reads with an I/O error after 25 s; the kernel treats it as a failed readahead (`flags 0x80700`), reads the page again after the pause, and `qmrestore` succeeds; in both runs that reached this step the disk equals the source.
+
+Not observed: the filter keeps the values of the drive keys it allows as they are, and a value that Proxmox VE refuses makes it drop the whole drive line; the differential test generates only valid values, so this path is not tried on the lab.
+
 ## End-to-end tests
 
 The nested lab is built from the Debian 13 cloud image (pinned by sha256) and the Proxmox VE apt repositories, two nodes in about six minutes on a hosted runner with `/dev/kvm`. There is no prebuilt image: after the spike the system disk of a node was 11.7 GiB (6.2 GB compressed), and installing from apt is cheaper than pulling it.
 
 A container end-to-end run (lab, agent, backup, restore, the recovery from the bucket alone, the differential test of the configuration filter) is estimated at 15 to 20 minutes, but every run downloads about 1.5 GB from Debian and Proxmox mirrors, and one spike run failed on a reset connection to a Debian mirror. The workflow `pve-e2e.yml` therefore runs on a schedule, on pull requests with the label `pve-e2e`, and by hand, not on every pull request; its jobs stay within 30 minutes.
+
+The restore of virtual machines has two suites of its own, each one job on one node: `vm-restore` (a Debian machine restored as a new VMID and booted, a replace, the refusals and the differential test of the VM configuration filter against `parse_vm_config` and `restore_update_config_line`) and `vm-restore-disks` (EFI, TPM, `backup=0`, cdrom and cloud-init disks, a guest LVM volume group, a slow bucket, a bucket paused for 50 s, and the checks before a replace: a busy `/dev/nbd0`, a thin pool without room and `nbd` with partitions). `vm-restore` also checks the drop-in that lifts `ProtectKernelTunables` on the node and a target with a `lock`. Measured on the hosted runner, the start of the lab included: `ct` 15 to 17 minutes, `vm-restore` 15 to 23, `vm-restore-disks` 15 to 19.
 
 ## Consequences
 

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ct::{self, MAX_CT_CONFIG_BYTES};
 use crate::error::{Error, Result};
+use crate::vm::{MAX_VM_CONFIG_BYTES, VmDiskInfo, pve_device, valid_disk_name};
 
 /// Reported values are clipped to this many bytes.
 pub const MAX_DROPPED_VALUE: usize = 256;
@@ -98,6 +99,12 @@ pub enum DropReason {
     Firewall,
     Unknown,
     Section,
+    Hostpci,
+    Usb,
+    Snippet,
+    IsoMissing,
+    NotInSnapshot,
+    RootOnly,
 }
 
 impl DropReason {
@@ -114,6 +121,12 @@ impl DropReason {
             DropReason::Firewall => "firewall",
             DropReason::Unknown => "unknown",
             DropReason::Section => "section",
+            DropReason::Hostpci => "hostpci",
+            DropReason::Usb => "usb",
+            DropReason::Snippet => "snippet",
+            DropReason::IsoMissing => "iso_missing",
+            DropReason::NotInSnapshot => "not_in_snapshot",
+            DropReason::RootOnly => "root_only",
         }
     }
 }
@@ -400,28 +413,22 @@ enum Line<'a> {
     },
 }
 
-/// Filters the configuration of a container snapshot for `pct restore`.
-/// `guest_identity` of the result is the identity Proxmox VE reads during
-/// the restore.
-pub fn filter_ct(input: &FilterInput) -> Result<Filtered> {
-    for (name, bytes) in [
-        ("pct.conf", Some(input.config)),
-        ("pct.fw", input.firewall),
-        ("the target configuration", input.target),
-    ] {
-        if bytes.is_some_and(|b| b.len() > MAX_CT_CONFIG_BYTES) {
-            return Err(Error::InvalidInput(format!(
-                "{name} is larger than {MAX_CT_CONFIG_BYTES} bytes"
-            )));
-        }
-    }
-    let target = input.target.map(target_networks).unwrap_or_default();
-    let mut dropped = Vec::new();
+/// The main section of a configuration: its lines, the index of the last
+/// line of each repeated key, the header of the first section after it and
+/// the number of non-empty lines behind that header.
+struct Main<'a> {
+    lines: Vec<Line<'a>>,
+    last: BTreeMap<&'a str, usize>,
+    section: Option<&'a [u8]>,
+    rest: usize,
+}
+
+fn read_main<'a>(config: &'a [u8], dropped: &mut Vec<Dropped>) -> Main<'a> {
     let mut section = None;
     let mut lines = Vec::new();
     // Proxmox VE keeps the last of a repeated key.
     let mut last = BTreeMap::new();
-    let mut raw = input.config.split(|b| *b == b'\n');
+    let mut raw = config.split(|b| *b == b'\n');
     for bytes in raw.by_ref() {
         if bytes.first() == Some(&b'[') {
             section = Some(bytes);
@@ -452,6 +459,48 @@ pub fn filter_ct(input: &FilterInput) -> Result<Filtered> {
             dropped.push(Dropped::new("", line, DropReason::Unknown));
         }
     }
+    let rest = raw.filter(|l| !l.is_empty()).count();
+    Main {
+        lines,
+        last,
+        section,
+        rest,
+    }
+}
+
+fn drop_section(section: Option<&[u8]>, rest: usize, dropped: &mut Vec<Dropped>) {
+    if let Some(header) = section {
+        dropped.push(Dropped::new(
+            String::from_utf8_lossy(header).trim_matches(perl_space),
+            &format!("{} lines", rest + 1),
+            DropReason::Section,
+        ));
+    }
+}
+
+/// Filters the configuration of a container snapshot for `pct restore`.
+/// `guest_identity` of the result is the identity Proxmox VE reads during
+/// the restore.
+pub fn filter_ct(input: &FilterInput) -> Result<Filtered> {
+    for (name, bytes) in [
+        ("pct.conf", Some(input.config)),
+        ("pct.fw", input.firewall),
+        ("the target configuration", input.target),
+    ] {
+        if bytes.is_some_and(|b| b.len() > MAX_CT_CONFIG_BYTES) {
+            return Err(Error::InvalidInput(format!(
+                "{name} is larger than {MAX_CT_CONFIG_BYTES} bytes"
+            )));
+        }
+    }
+    let target = input.target.map(target_networks).unwrap_or_default();
+    let mut dropped = Vec::new();
+    let Main {
+        lines,
+        last,
+        section,
+        rest,
+    } = read_main(input.config, &mut dropped);
 
     let mut out = Vec::new();
     let mut volumes = Vec::new();
@@ -507,19 +556,11 @@ pub fn filter_ct(input: &FilterInput) -> Result<Filtered> {
     out.push("unprivileged: 1".to_owned());
     out.push("onboot: 0".to_owned());
 
-    if let Some(header) = section {
-        let rest = raw.filter(|l| !l.is_empty()).count();
-        dropped.push(Dropped::new(
-            String::from_utf8_lossy(header).trim_matches(perl_space),
-            &format!("{} lines", rest + 1),
-            DropReason::Section,
-        ));
-    }
+    drop_section(section, rest, &mut dropped);
     if let Some(fw) = input.firewall {
-        let n = fw.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count();
         dropped.push(Dropped::new(
             "pct.fw",
-            &format!("{n} lines"),
+            &firewall_lines(fw),
             DropReason::Firewall,
         ));
     }
@@ -532,6 +573,12 @@ pub fn filter_ct(input: &FilterInput) -> Result<Filtered> {
         volumes,
         network,
     })
+}
+
+/// What a dropped firewall file is reported as.
+fn firewall_lines(fw: &[u8]) -> String {
+    let n = fw.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count();
+    format!("{n} lines")
 }
 
 /// `netN` of the target, parsed; the last of a repeated key wins.
@@ -704,6 +751,807 @@ fn filter_features(value: &str, dropped: &mut Vec<Dropped>) -> Option<String> {
     nesting.then(|| "nesting=1".to_owned())
 }
 
+/// Keys of the main section of a VM that are printed as they are.
+pub const VM_KEEP_KEYS: &[&str] = &[
+    "acpi",
+    "balloon",
+    "bios",
+    "boot",
+    "bootdisk",
+    "cipassword",
+    "citype",
+    "ciupgrade",
+    "ciuser",
+    "cores",
+    "cpulimit",
+    "cpuunits",
+    "description",
+    "freeze",
+    "hotplug",
+    "kvm",
+    "localtime",
+    "machine",
+    "memory",
+    "name",
+    "nameserver",
+    "numa",
+    "ostype",
+    "protection",
+    "reboot",
+    "scsihw",
+    "searchdomain",
+    "shares",
+    "sockets",
+    "sshkeys",
+    "tablet",
+    "vcpus",
+    "watchdog",
+];
+
+const NET_MODELS: &[&str] = &[
+    "e1000",
+    "e1000-82540em",
+    "e1000-82544gc",
+    "e1000-82545em",
+    "e1000e",
+    "i82551",
+    "i82557b",
+    "i82559er",
+    "ne2k_isa",
+    "ne2k_pci",
+    "pcnet",
+    "rtl8139",
+    "virtio",
+    "vmxnet3",
+];
+const VM_NET_KEEP: &[&str] = &[
+    "bridge",
+    "firewall",
+    "link_down",
+    "mtu",
+    "queues",
+    "rate",
+    "tag",
+    "trunks",
+];
+/// The keys of `%drivedesc_base` in `PVE::QemuServer::Drive` that are kept,
+/// for `ide`, `sata`, `scsi` and `virtio`.
+const DISK_KEEP: &[&str] = &[
+    "aio",
+    "cache",
+    "detect_zeroes",
+    "discard",
+    "replicate",
+    "rerror",
+    "serial",
+    "shared",
+    "size",
+    "snapshot",
+    "werror",
+    "bps",
+    "bps_rd",
+    "bps_wr",
+    "mbps",
+    "mbps_rd",
+    "mbps_wr",
+    "iops",
+    "iops_rd",
+    "iops_wr",
+    "mbps_max",
+    "mbps_rd_max",
+    "mbps_wr_max",
+    "iops_max",
+    "iops_rd_max",
+    "iops_wr_max",
+    "bps_max_length",
+    "bps_rd_max_length",
+    "bps_wr_max_length",
+    "iops_max_length",
+    "iops_rd_max_length",
+    "iops_wr_max_length",
+];
+const RNG_SOURCES: &[&str] = &["/dev/urandom", "/dev/random"];
+/// A hardware source of `rng0`, which only root may set in Proxmox VE.
+const RNG_HARDWARE: &str = "/dev/hwrng";
+/// The name of a volume that no storage plugin of Proxmox VE reads as an
+/// image: no `vm-` or `base-` prefix, no `{vmid}/` directory.
+const STUB: &str = "lodestore-unmapped-";
+
+/// A storage of the target node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeStorage<'a> {
+    pub id: &'a str,
+    /// The storage holds disk images.
+    pub images: bool,
+    /// The storage holds ISO images.
+    pub iso: bool,
+}
+
+/// Where the disks of a VM are restored (D-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmStorage<'a> {
+    /// Each disk stays on its own storage when the node has it with
+    /// `images`, else it goes to `fallback`.
+    Original { fallback: Option<&'a str> },
+    /// Every disk goes to this storage.
+    All(&'a str),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FilterVmInput<'a> {
+    /// `qemu-server.conf` of the snapshot.
+    pub config: &'a [u8],
+    /// `qemu-server.fw` of the snapshot, if it holds one.
+    pub firewall: Option<&'a [u8]>,
+    /// The disks of the snapshot (`/config/disks`).
+    pub disks: &'a [VmDiskInfo],
+    /// The VMID the restore creates or replaces.
+    pub vmid: u32,
+    /// The configuration of the VM a restore replaces.
+    pub target: Option<&'a [u8]>,
+    /// The bridges of the target node; `None` skips the check.
+    pub bridges: Option<&'a BTreeSet<String>>,
+    /// The storages of the target node; `None` (a preview without a node)
+    /// skips the checks of `images` and `iso`.
+    pub storages: Option<&'a [NodeStorage<'a>]>,
+    pub storage: VmStorage<'a>,
+    /// Keys the MACs a replace makes for the `netN` the target lacks; random
+    /// in the agent, so the filter stays a function of its input.
+    pub mac_seed: [u8; 32],
+}
+
+/// A disk the filter keeps and prints with a `#qmdump#map` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmRestoreDisk {
+    pub name: String,
+    pub device: String,
+    pub size: u64,
+    pub storage: String,
+    /// The own storage of the disk did not do and `fallback` is used.
+    pub moved: bool,
+    pub format: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmFiltered {
+    pub text: String,
+    pub dropped: Vec<Dropped>,
+    pub disks: Vec<VmRestoreDisk>,
+    /// Slot and value of the cloud-init disk kept.
+    pub cloudinit: Option<(String, String)>,
+    /// Key and printed value of every `netN` kept.
+    pub network: Vec<(String, String)>,
+    /// The `netN` whose MAC Proxmox VE generates.
+    pub new_mac_nets: Vec<String>,
+    /// Disks (cloud-init included) that no storage can take: not printed.
+    pub unplaced: Vec<String>,
+}
+
+/// `pve-storage-id`: `^[a-z][a-z0-9_.-]*[a-z0-9]$`, case-insensitive.
+fn valid_storage_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+/// `pve-mac-addr`: a unicast MAC, six hex pairs separated by `:`.
+fn valid_mac(mac: &str) -> bool {
+    let b = mac.as_bytes();
+    b.len() == 17
+        && b.chunks(3).all(|g| {
+            g[..2].iter().all(u8::is_ascii_hexdigit) && g.get(2).is_none_or(|c| *c == b':')
+        })
+        && u8::from_str_radix(&mac[..2], 16).is_ok_and(|first| first & 1 == 0)
+}
+
+/// A uuid in the 8-4-4-4-12 hex form.
+fn valid_uuid(uuid: &str) -> bool {
+    let groups: Vec<&str> = uuid.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn has_space(value: &str) -> bool {
+    value.chars().any(perl_space)
+}
+
+/// `dns-name` of `PVE::JSONSchema`: dot-separated labels of letters, digits
+/// and `-`, a label neither starting nor ending with `-`.
+fn dns_name(name: &str) -> bool {
+    name.split('.').all(|label| {
+        let b = label.as_bytes();
+        !b.is_empty()
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    })
+}
+
+/// The slot of a drive of a VM, canonical or not.
+fn drive_like(key: &str) -> bool {
+    ["scsi", "virtio", "sata", "ide", "efidisk", "tpmstate"]
+        .iter()
+        .any(|p| numbered(key, p))
+}
+
+/// The storage a volume id names; `None` for a path.
+fn volume_storage(file: &str) -> Option<&str> {
+    if file.starts_with('/') {
+        return None;
+    }
+    file.split_once(':').map(|(storage, _)| storage)
+}
+
+/// The storage of `{storage}:[{vmid}/]vm-{n}-cloudinit[.qcow2|.raw]`.
+fn cloudinit_storage(file: &str) -> Option<&str> {
+    let (storage, rest) = file.split_once(':')?;
+    let name = match rest.split_once('/') {
+        Some((dir, name)) if !dir.is_empty() && dir.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return None,
+        None => rest,
+    };
+    let name = name
+        .strip_suffix(".qcow2")
+        .or_else(|| name.strip_suffix(".raw"))
+        .unwrap_or(name);
+    let n = name.strip_prefix("vm-")?.strip_suffix("-cloudinit")?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(storage)
+}
+
+/// The storage of `{storage}:iso/{name}` with `name` matching
+/// `^[A-Za-z0-9._+-]{1,255}\.iso$`.
+fn iso_storage(file: &str) -> Option<&str> {
+    let (storage, rest) = file.split_once(':')?;
+    let stem = rest.strip_prefix("iso/")?.strip_suffix(".iso")?;
+    (valid_storage_id(storage)
+        && (1..=255).contains(&stem.len())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')))
+    .then_some(storage)
+}
+
+/// D-13: the storage a disk goes to and whether it was moved; `None` when
+/// no storage can take it.
+fn place(
+    choice: &VmStorage,
+    original: Option<&str>,
+    nodes: Option<&[NodeStorage]>,
+) -> Option<(String, bool)> {
+    let usable = |id: &str| {
+        valid_storage_id(id) && nodes.is_none_or(|n| n.iter().any(|s| s.id == id && s.images))
+    };
+    match choice {
+        VmStorage::All(s) => usable(s).then(|| ((*s).to_owned(), false)),
+        VmStorage::Original { fallback } => match original.filter(|o| usable(o)) {
+            Some(o) => Some((o.to_owned(), false)),
+            None => fallback.filter(|f| usable(f)).map(|f| (f.to_owned(), true)),
+        },
+    }
+}
+
+/// The keys of a drive that are kept, by the format of its slot in
+/// `PVE::QemuServer::Drive`: Proxmox VE ignores a whole drive line with a key
+/// its slot does not take.
+fn disk_keep(slot: &str, key: &str) -> bool {
+    let own: &[&str] = if numbered(slot, "efidisk") {
+        return ["size", "efitype", "pre-enrolled-keys", "ms-cert"].contains(&key);
+    } else if numbered(slot, "tpmstate") {
+        return ["size", "version"].contains(&key);
+    } else if numbered(slot, "scsi") {
+        &[
+            "iothread", "product", "queues", "ro", "ssd", "vendor", "wwn",
+        ]
+    } else if numbered(slot, "virtio") {
+        &["iothread", "ro"]
+    } else {
+        &["ssd", "wwn"]
+    };
+    DISK_KEEP.contains(&key) || own.contains(&key)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prop {
+    Agent,
+    Cpu,
+    Vga,
+    Smbios,
+    Rng,
+}
+
+impl Prop {
+    fn spec(self) -> (Option<&'static str>, &'static [&'static str]) {
+        match self {
+            Prop::Agent => (
+                Some("enabled"),
+                &[
+                    "enabled",
+                    "freeze-fs-on-backup",
+                    "freeze-fs",
+                    "fstrim_cloned_disks",
+                    "type",
+                ],
+            ),
+            Prop::Cpu => (
+                Some("cputype"),
+                &[
+                    "cputype",
+                    "flags",
+                    "hidden",
+                    "hv-vendor-id",
+                    "phys-bits",
+                    "reported-model",
+                ],
+            ),
+            Prop::Vga => (Some("type"), &["type", "memory", "clipboard"]),
+            Prop::Smbios => (
+                None,
+                &[
+                    "uuid",
+                    "base64",
+                    "family",
+                    "manufacturer",
+                    "product",
+                    "serial",
+                    "sku",
+                    "version",
+                ],
+            ),
+            Prop::Rng => (None, &["source", "max_bytes", "period"]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmClass {
+    Keep,
+    Meta,
+    Prop(Prop),
+    Vmgenid,
+    Name,
+    Net,
+    Serial,
+    Drive,
+    Silent,
+    Drop(DropReason),
+}
+
+fn classify_vm(key: &str) -> VmClass {
+    match key {
+        "meta" => VmClass::Meta,
+        "agent" => VmClass::Prop(Prop::Agent),
+        "cpu" => VmClass::Prop(Prop::Cpu),
+        "vga" => VmClass::Prop(Prop::Vga),
+        "smbios1" => VmClass::Prop(Prop::Smbios),
+        "rng0" => VmClass::Prop(Prop::Rng),
+        "vmgenid" => VmClass::Vmgenid,
+        "onboot" | "lock" | "parent" | "snaptime" | "digest" | "pending" | "vmstate"
+        | "vmstatestorage" | "runningmachine" | "runningcpu" | "template" => VmClass::Silent,
+        "args" => VmClass::Drop(DropReason::Args),
+        "hookscript" => VmClass::Drop(DropReason::Hookscript),
+        "cicustom" => VmClass::Drop(DropReason::Snippet),
+        "ivshmem" | "audio0" => VmClass::Drop(DropReason::Device),
+        // `tags` may hold privileged tags (`datacenter.cfg`), which need
+        // `Sys.Modify`; the filter cannot tell them apart, so none is kept.
+        "affinity" | "arch" | "hugepages" | "keephugepages" | "startup" | "tags" => {
+            VmClass::Drop(DropReason::RootOnly)
+        }
+        _ if numbered(key, "unused") => VmClass::Silent,
+        _ if numbered(key, "hostpci") => VmClass::Drop(DropReason::Hostpci),
+        _ if numbered(key, "usb") => VmClass::Drop(DropReason::Usb),
+        _ if numbered(key, "parallel") || numbered(key, "virtiofs") => {
+            VmClass::Drop(DropReason::Device)
+        }
+        _ if numbered(key, "serial") => VmClass::Serial,
+        _ if drive_like(key) => VmClass::Drive,
+        _ if indexed(key, "net", MAX_NETWORKS) => VmClass::Net,
+        "name" => VmClass::Name,
+        _ if numbered(key, "numa") || numbered(key, "ipconfig") => VmClass::Keep,
+        _ if VM_KEEP_KEYS.contains(&key) => VmClass::Keep,
+        _ => VmClass::Drop(DropReason::Unknown),
+    }
+}
+
+/// What the filter takes from the VM a restore replaces.
+#[derive(Default)]
+struct VmTarget {
+    /// The MAC of each `netN`, `None` when it has none.
+    nets: BTreeMap<String, Option<String>>,
+    uuid: Option<String>,
+}
+
+fn vm_target(config: &[u8]) -> VmTarget {
+    let text = String::from_utf8_lossy(config);
+    let mut target = VmTarget::default();
+    for (key, value) in ct::config_lines(&text) {
+        if indexed(key, "net", MAX_NETWORKS) {
+            let mac = parse_net(value)
+                .and_then(|n| n.mac)
+                .filter(|m| valid_mac(m));
+            target.nets.insert(key.to_owned(), mac);
+        } else if key == "smbios1" {
+            target.uuid = parse_property(value, None)
+                .and_then(|mut p| p.remove("uuid"))
+                .filter(|u| valid_uuid(u));
+        }
+    }
+    target
+}
+
+struct VmNet {
+    model: String,
+    mac: Option<String>,
+    props: BTreeMap<String, String>,
+}
+
+/// A `netN` of a VM: the model with its MAC (`virtio=AA:..`), or `model=`
+/// and `macaddr=`.
+fn parse_net(value: &str) -> Option<VmNet> {
+    let mut props = parse_property(value, None)?;
+    let explicit = props.remove("model");
+    let mut keyed = NET_MODELS
+        .iter()
+        .filter_map(|m| props.remove(*m).map(|mac| ((*m).to_owned(), mac)));
+    let (model, mut mac) = match (explicit, keyed.next(), keyed.next()) {
+        (Some(model), None, None) => (model, None),
+        (None, Some((model, mac)), None) => (model, Some(mac)),
+        _ => return None,
+    };
+    drop(keyed);
+    if let Some(addr) = props.remove("macaddr") {
+        if mac.is_some() {
+            return None;
+        }
+        mac = Some(addr);
+    }
+    NET_MODELS
+        .contains(&model.as_str())
+        .then_some(VmNet { model, mac, props })
+}
+
+struct VmState<'a, 'b> {
+    input: &'b FilterVmInput<'a>,
+    target: Option<VmTarget>,
+    by_name: BTreeMap<&'b str, &'b VmDiskInfo>,
+    out: Vec<String>,
+    res: VmFiltered,
+    cloudinit_seen: bool,
+    /// The MACs `fresh_mac` made.
+    fresh_macs: Vec<String>,
+}
+
+impl VmState<'_, '_> {
+    fn drop(&mut self, key: &str, value: &str, reason: DropReason) {
+        self.res.dropped.push(Dropped::new(key, value, reason));
+    }
+
+    fn net(&mut self, key: &str, value: &str) {
+        let Some(net) = parse_net(value) else {
+            return self.drop(key, value, DropReason::Network);
+        };
+        let bridge = net.props.get("bridge");
+        if bridge.is_some_and(|b| !valid_name(b)) {
+            return self.drop(key, value, DropReason::Network);
+        }
+        if let (Some(bridge), Some(set)) = (bridge, self.input.bridges)
+            && !set.contains(bridge)
+        {
+            let why = format!("bridge {bridge} is not on the node: {value}");
+            return self.drop(key, &why, DropReason::Network);
+        }
+        // A replaced VM keeps the MACs of its own interfaces and gets a new
+        // one for an interface it lacks (`--force` keeps what it is given, so
+        // the snapshot's would be a second card with that MAC); a new VM keeps
+        // those of the snapshot and Proxmox VE makes them new (`--unique`).
+        let own = self
+            .target
+            .as_ref()
+            .map(|t| t.nets.get(key).cloned().flatten());
+        let (mac, new) = match (own, net.mac) {
+            (Some(Some(own)), _) => (Some(own), false),
+            (Some(None), _) => (Some(self.fresh_mac(key)), true),
+            (None, Some(m)) if valid_mac(&m) => (Some(m), true),
+            (None, Some(_)) => return self.drop(key, value, DropReason::Network),
+            (None, None) => (None, true),
+        };
+        let mut keep = BTreeMap::new();
+        for (k, v) in net.props {
+            if VM_NET_KEEP.contains(&k.as_str()) && !has_space(&v) {
+                keep.insert(k, v);
+            } else {
+                self.drop(key, &format!("{k}={v}"), DropReason::Network);
+            }
+        }
+        if new {
+            self.res.new_mac_nets.push(key.to_owned());
+        }
+        let head = match &mac {
+            Some(m) => format!("{}={m}", net.model),
+            None => format!("model={}", net.model),
+        };
+        let text = print_property(Some(&head), &[], &keep);
+        self.out.push(format!("{key}: {text}"));
+        self.res.network.push((key.to_owned(), text));
+    }
+
+    /// A locally administered unicast MAC for `key`, keyed by `mac_seed`,
+    /// that no interface of the target and no MAC made before has.
+    fn fresh_mac(&mut self, key: &str) -> String {
+        let mut attempt = 0u32;
+        loop {
+            let mut hasher = blake3::Hasher::new_keyed(&self.input.mac_seed);
+            hasher.update(key.as_bytes());
+            hasher.update(&attempt.to_le_bytes());
+            let [a, b, c, d, e, f, ..] = *hasher.finalize().as_bytes();
+            let mac = format!(
+                "{:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}",
+                (a & 0xfe) | 0x02
+            );
+            let taken = self
+                .target
+                .iter()
+                .flat_map(|t| t.nets.values().flatten())
+                .chain(&self.fresh_macs)
+                .any(|m| m.eq_ignore_ascii_case(&mac));
+            if !taken {
+                self.fresh_macs.push(mac.clone());
+                return mac;
+            }
+            attempt = attempt.wrapping_add(1);
+        }
+    }
+
+    fn prop(&mut self, prop: Prop, key: &str, value: &str) {
+        let (default, allow) = prop.spec();
+        let Some(props) = parse_property(value, default) else {
+            return self.drop(key, value, DropReason::Unknown);
+        };
+        let mut keep = BTreeMap::new();
+        for (k, v) in props {
+            if allow.contains(&k.as_str()) {
+                keep.insert(k, v);
+            } else {
+                self.drop(key, &format!("{k}={v}"), DropReason::Unknown);
+            }
+        }
+        match prop {
+            Prop::Rng
+                if keep
+                    .get("source")
+                    .is_some_and(|s| !RNG_SOURCES.contains(&s.as_str())) =>
+            {
+                let reason = if keep.get("source").is_some_and(|s| s == RNG_HARDWARE) {
+                    DropReason::RootOnly
+                } else {
+                    DropReason::Device
+                };
+                return self.drop(key, value, reason);
+            }
+            Prop::Smbios => match &self.target {
+                Some(t) => match &t.uuid {
+                    Some(uuid) => {
+                        keep.insert("uuid".to_owned(), uuid.clone());
+                    }
+                    None => {
+                        keep.remove("uuid");
+                    }
+                },
+                None => {
+                    if keep.get("uuid").is_some_and(|u| !valid_uuid(u)) {
+                        keep.remove("uuid");
+                    }
+                }
+            },
+            _ => {}
+        }
+        if !keep.is_empty() {
+            self.out
+                .push(format!("{key}: {}", print_property(None, &[], &keep)));
+        }
+    }
+
+    fn drive(&mut self, key: &str, value: &str) {
+        let Some(mut props) = parse_property(value, Some("file")).filter(|_| valid_disk_name(key))
+        else {
+            return self.drop(key, value, DropReason::Unknown);
+        };
+        let Some(file) = props.remove("file") else {
+            return self.drop(key, value, DropReason::Unknown);
+        };
+        if props.get("media").is_some_and(|m| m == "cdrom") {
+            if matches!(key, "efidisk0" | "tpmstate0") {
+                return self.drop(key, value, DropReason::Unknown);
+            }
+            return self.cdrom(key, value, &file);
+        }
+        let Some(info) = self.by_name.get(key).copied() else {
+            return self.drop(key, value, DropReason::NotInSnapshot);
+        };
+        let Some((storage, moved)) = place(
+            &self.input.storage,
+            volume_storage(&file),
+            self.input.storages,
+        ) else {
+            self.res.unplaced.push(key.to_owned());
+            return;
+        };
+        let Some(device) = pve_device(key) else {
+            return;
+        };
+        let qcow2 = key != "tpmstate0" && file.ends_with(".qcow2");
+        let mut keep = BTreeMap::new();
+        for (k, v) in props {
+            if disk_keep(key, &k) && !has_space(&v) {
+                keep.insert(k, v);
+            } else {
+                self.drop(key, &format!("{k}={v}"), DropReason::Unknown);
+            }
+        }
+        // The format rides in the name so that the filter reads its own
+        // output the same way.
+        let stub = format!(
+            "{storage}:{STUB}{}{}",
+            self.res.disks.len(),
+            if qcow2 { ".qcow2" } else { "" }
+        );
+        self.out.push(format!(
+            "{key}: {}",
+            print_property(Some(&stub), &[], &keep)
+        ));
+        self.res.disks.push(VmRestoreDisk {
+            name: key.to_owned(),
+            device,
+            size: info.size,
+            storage,
+            moved,
+            format: if qcow2 { "qcow2" } else { "raw" },
+        });
+    }
+
+    fn cdrom(&mut self, key: &str, value: &str, file: &str) {
+        let none = format!("{key}: none,media=cdrom");
+        if file == "none" {
+            self.out.push(none);
+        } else if let Some(original) = cloudinit_storage(file).filter(|_| !numbered(key, "virtio"))
+        {
+            if std::mem::replace(&mut self.cloudinit_seen, true) {
+                return self.drop(key, value, DropReason::Unknown);
+            }
+            match place(&self.input.storage, Some(original), self.input.storages) {
+                Some((storage, _)) => {
+                    let text = format!("{storage}:vm-{}-cloudinit,media=cdrom", self.input.vmid);
+                    self.out.push(format!("{key}: {text}"));
+                    self.res.cloudinit = Some((key.to_owned(), text));
+                }
+                None => self.res.unplaced.push(key.to_owned()),
+            }
+        } else if let Some(storage) = iso_storage(file) {
+            if self
+                .input
+                .storages
+                .is_some_and(|n| !n.iter().any(|s| s.id == storage && s.iso))
+            {
+                self.drop(key, value, DropReason::IsoMissing);
+                self.out.push(none);
+            } else {
+                self.out.push(format!("{key}: {file},media=cdrom"));
+            }
+        } else {
+            self.drop(key, value, DropReason::Device);
+            self.out.push(none);
+        }
+    }
+}
+
+/// Filters the configuration of a VM snapshot for `qm restore` through the
+/// backup provider. Proxmox VE applies it as root@pam, so this is the
+/// boundary: a disk is a name that no storage reads as a volume, plus a
+/// `#qmdump#map` line that makes Proxmox VE allocate the volume itself.
+pub fn filter_vm(input: &FilterVmInput) -> Result<VmFiltered> {
+    for (name, bytes) in [
+        ("qemu-server.conf", Some(input.config)),
+        ("the target configuration", input.target),
+    ] {
+        if bytes.is_some_and(|b| b.len() > MAX_VM_CONFIG_BYTES) {
+            return Err(Error::InvalidInput(format!(
+                "{name} is larger than {MAX_VM_CONFIG_BYTES} bytes"
+            )));
+        }
+    }
+    let mut dropped = Vec::new();
+    let Main {
+        lines,
+        last,
+        section,
+        rest,
+    } = read_main(input.config, &mut dropped);
+    let mut st = VmState {
+        input,
+        target: input.target.map(vm_target),
+        by_name: input.disks.iter().map(|d| (d.name.as_str(), d)).collect(),
+        out: Vec::new(),
+        res: VmFiltered {
+            text: String::new(),
+            dropped,
+            disks: Vec::new(),
+            cloudinit: None,
+            network: Vec::new(),
+            new_mac_nets: Vec::new(),
+            unplaced: Vec::new(),
+        },
+        cloudinit_seen: false,
+        fresh_macs: Vec::new(),
+    };
+    for (i, line) in lines.iter().enumerate() {
+        let (line, key, value) = match line {
+            Line::Comment(text) => {
+                if text.starts_with("#qmdump#") {
+                    st.drop("", text, DropReason::Unknown);
+                } else {
+                    st.out.push((*text).to_owned());
+                }
+                continue;
+            }
+            Line::Pair { line, key, value } => (*line, *key, *value),
+        };
+        let class = classify_vm(key);
+        if !matches!(class, VmClass::Silent | VmClass::Drop(_)) && last.get(key) != Some(&i) {
+            st.drop(key, value, DropReason::Unknown);
+            continue;
+        }
+        match class {
+            VmClass::Keep => st.out.push(format!("{key}: {value}")),
+            VmClass::Meta => st.out.push(line.to_owned()),
+            VmClass::Prop(prop) => st.prop(prop, key, value),
+            VmClass::Vmgenid => {
+                if matches!(value, "0" | "1") || valid_uuid(value) {
+                    st.out.push(format!("{key}: {value}"));
+                } else {
+                    st.drop(key, value, DropReason::Unknown);
+                }
+            }
+            VmClass::Name => {
+                if dns_name(value) {
+                    st.out.push(format!("{key}: {value}"));
+                } else {
+                    st.drop(key, value, DropReason::Unknown);
+                }
+            }
+            VmClass::Net => st.net(key, value),
+            VmClass::Serial => {
+                if value == "socket" {
+                    st.out.push(format!("{key}: socket"));
+                } else {
+                    st.drop(key, value, DropReason::Device);
+                }
+            }
+            VmClass::Drive => st.drive(key, value),
+            VmClass::Silent => {}
+            VmClass::Drop(reason) => st.drop(key, value, reason),
+        }
+    }
+    st.out.push("onboot: 0".to_owned());
+    for d in &st.res.disks {
+        st.out.push(format!(
+            "#qmdump#map:{}:{}:{}:{}:",
+            d.name, d.device, d.storage, d.format
+        ));
+    }
+    drop_section(section, rest, &mut st.res.dropped);
+    if let Some(fw) = input.firewall {
+        st.drop("qemu-server.fw", &firewall_lines(fw), DropReason::Firewall);
+    }
+    let mut res = st.res;
+    res.text = st.out.join("\n");
+    res.text.push('\n');
+    Ok(res)
+}
+
 /// The identity of a guest, as `PVE::GuestIdentity::parse_identity_from_raw_config`
 /// reads it: the last `meta:` line of the main section, its members `uid`
 /// and `rtime`; a repeated member is invalid, and so is the identity without
@@ -761,6 +1609,121 @@ pub fn needs_identity_mismatch_flag(snapshot: Option<&str>, target: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys `check_vm_modify_config_perm` of `PVE::API2::Qemu` lets a
+    /// user other than root@pam set, by group, written out by hand. `startup`
+    /// is left out: it also needs `Sys.Modify` on `/`, because it changes the
+    /// node.
+    const PVE_USER_KEYS: &[&[&str]] = &[
+        &[
+            "cores", "cpu", "cpulimit", "cpuunits", "numa", "smp", "sockets", "vcpus",
+        ],
+        &["memory", "balloon", "shares", "allow-ksm"],
+        &[
+            "acpi", "hotplug", "kvm", "machine", "scsihw", "smbios1", "tablet", "vga", "watchdog",
+            "audio0", "rng0",
+        ],
+        &[
+            "agent",
+            "autostart",
+            "bios",
+            "description",
+            "keyboard",
+            "localtime",
+            "migrate_downtime",
+            "migrate_speed",
+            "name",
+            "onboot",
+            "ostype",
+            "protection",
+            "reboot",
+            "startdate",
+            "tdf",
+            "template",
+            "tags",
+        ],
+        &["freeze"],
+        &["boot", "bootdisk", "vmstatestorage"],
+        &[
+            "cicustom",
+            "cipassword",
+            "citype",
+            "ciuser",
+            "ciupgrade",
+            "sshkeys",
+            "nameserver",
+            "searchdomain",
+        ],
+    ];
+
+    /// Kept though no option group of `PVE::API2::Qemu` has them, with why.
+    const KEPT_OUTSIDE_GROUPS: &[(&str, &str)] = &[
+        (
+            "meta",
+            "Proxmox VE writes it itself (creation time and version) and reads the identity from it",
+        ),
+        (
+            "vmgenid",
+            "Proxmox VE generates it; only 0, 1 or a uuid is kept, never a path or option",
+        ),
+    ];
+
+    #[test]
+    fn vm_keep_keys_are_not_root_only() {
+        let user = |key: &str| PVE_USER_KEYS.iter().any(|group| group.contains(&key));
+        let printed = ["agent", "cpu", "vga", "smbios1", "rng0", "name"];
+        for key in VM_KEEP_KEYS.iter().chain(&printed) {
+            assert!(user(key), "{key} is not a key a user may set");
+            assert!(
+                !matches!(classify_vm(key), VmClass::Drop(_)),
+                "{key} is dropped"
+            );
+        }
+        for (key, why) in KEPT_OUTSIDE_GROUPS {
+            assert!(!why.is_empty() && !user(key), "{key} is in a group now");
+            assert!(
+                !matches!(classify_vm(key), VmClass::Drop(_) | VmClass::Keep),
+                "{key} is dropped or printed as it is"
+            );
+        }
+        for key in [
+            "affinity",
+            "arch",
+            "hugepages",
+            "keephugepages",
+            "startup",
+            "tags",
+        ] {
+            assert_eq!(
+                classify_vm(key),
+                VmClass::Drop(DropReason::RootOnly),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn mac_and_uuid_shapes() {
+        assert!(valid_mac("BC:24:11:00:00:01"));
+        assert!(valid_mac("02:00:00:00:00:01"));
+        for bad in [
+            "01:00:5E:00:00:01",
+            "FF:FF:FF:FF:FF:FF",
+            "BC:24:11:00:00",
+            "BC-24-11-00-00-01",
+        ] {
+            assert!(!valid_mac(bad), "{bad}");
+        }
+        assert!(valid_uuid("0a1b2c3d-0000-4000-8000-000000000001"));
+        for bad in [
+            "0a1b2c3d00004000800000000000000001--",
+            "------------------------------------",
+            "0a1b2c3d-0000-4000-8000-00000000000-1",
+            "0a1b2c3d-0000-4000-8000-00000000000g",
+        ] {
+            assert!(!valid_uuid(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn sizes_parse_and_print_like_pve() {

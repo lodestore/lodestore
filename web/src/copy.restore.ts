@@ -86,6 +86,8 @@ export const restore = {
 		container: (vmid: number | null | undefined, name?: string | null) =>
 			vmid == null ? "CT" : name ? `CT ${vmid} · ${name}` : `CT ${vmid}`,
 		volume: (key: string, size: string) => `${key} ${size}`,
+		vm: (vmid: number | null | undefined, name?: string | null) =>
+			vmid == null ? "VM" : name ? `VM ${vmid} · ${name}` : `VM ${vmid}`,
 	},
 	snapshot: {
 		openFailed: (message?: string) =>
@@ -307,7 +309,7 @@ export const restore = {
 		replaceWarningTitle: (vmid: number, name?: string | null) =>
 			`All volumes of CT ${vmid}${name ? ` · ${name}` : ""} are replaced with the snapshot`,
 		replaceWarningBody: (vmid: number, n: number) =>
-			`VMID ${vmid} and its MAC addresses stay. Config comes from the snapshot${n > 0 ? ` without the ${n} ${n === 1 ? "key" : "keys"} listed below` : ""}.`,
+			`VMID ${vmid} and the MAC addresses of its interfaces stay; an interface it lacks gets a new one. Config comes from the snapshot${n > 0 ? ` without the ${n} ${n === 1 ? "key" : "keys"} listed below` : ""}.`,
 		replaceDestroyed: "Deleted with no copy in this snapshot:",
 		replaceDestroyedRow: (
 			key: string,
@@ -417,6 +419,84 @@ export const restore = {
 				"Another backup of this VM ran while this one was starting",
 			disk_shared:
 				"Disk is shared or passed through; it is always read in full",
+		} as Record<string, string | undefined>,
+		open: "Restore VM",
+		dialogTitle: (vmid: number | null | undefined, name?: string | null) =>
+			vmid == null
+				? "Restore VM"
+				: `Restore VM ${vmid}${name ? ` · ${name}` : ""}`,
+		storageOriginal: "Original",
+		storageFallback: (node: string) => `For disks not on ${node}`,
+		notOnNode: (node: string) => `Not on ${node}`,
+		disksLabel: "Disks",
+		diskRow: (name: string, size: string) => `${name} ${size}`,
+		noImagesStorage: (node: string) =>
+			`No storage on ${node} can hold VM disks`,
+		confirmNew: (vmid: number | string) => `Restore as VM ${vmid}`,
+		unverifiedConfirm: "Restore this unsigned snapshot as a new VM",
+		asNew: "New VM",
+		asReplace: "Replace an existing VM",
+		replaceTarget: "VM",
+		replaceUnsigned: "An unsigned snapshot cannot replace an existing VM.",
+		targetLabel: (
+			vmid: number,
+			name: string | null | undefined,
+			node: string,
+			state: string,
+		) => `VM ${vmid}${name ? ` · ${name}` : ""} on ${node} · ${state}`,
+		hasSnapshotsState: "has Proxmox snapshots",
+		replaceWarningTitle: (vmid: number, name?: string | null) =>
+			`All disks of VM ${vmid}${name ? ` · ${name}` : ""} are replaced with the snapshot`,
+		replaceWarningBody: (vmid: number) =>
+			`VMID ${vmid} and the MAC addresses of its interfaces stay; an interface it lacks gets a new one.`,
+		unusedKept: (disk: string, size: string | undefined) =>
+			`${disk} (not in the snapshot${size ? `, ${size}` : ""}) stays attached as an unused disk.`,
+		replaceFailureRisk: "If the restore fails, the replaced disks are lost.",
+		replaceConfirm: (
+			vmid: number,
+			name: string | null | undefined,
+			node: string,
+		) => `Replace VM ${vmid}${name ? ` · ${name}` : ""} on ${node}`,
+		replaceButton: (vmid: number) => `Replace VM ${vmid}`,
+		otherGuest: (vmid: number) =>
+			`This snapshot is of another VM than VM ${vmid}. Replacing it puts that VM's disks into VM ${vmid}.`,
+		otherGuestUnknown:
+			"This snapshot doesn't say which VM it came from. Check that it is the right one before you replace.",
+		factsStale: "The node hasn't reported its VMs recently. Retry in a minute.",
+		targetUnverifiable: (vmid: number) =>
+			`VM ${vmid} has too many disks to check. Replace it in Proxmox instead.`,
+		effectsTitle: "The new VM",
+		effects: {
+			stopped: "Stays stopped and won't start on boot",
+			newMacs: "Gets new MAC addresses",
+		},
+		unreliableRestore: {
+			title: "This snapshot is marked Unreliable",
+			body: (disk: string) => `${disk} may be missing writes.`,
+			safe: (dates: string, n: number) =>
+				`${dates} ${n === 1 ? "is a safe copy" : "are safe copies"}.`,
+		},
+		reasons: {
+			hookscript: "Runs a script as root on the node",
+			lxc: "A container setting that a VM doesn't use",
+			bind_mount: "A container setting that a VM doesn't use",
+			device: "Passes a device or file of the node into the VM",
+			privileged: "A container setting that a VM doesn't use",
+			features: "A container setting that a VM doesn't use",
+			args: "Raw QEMU arguments run as root on the node",
+			network:
+				"The interface uses a bridge that this node doesn't have, or a setting Lodestore doesn't restore",
+			firewall: "Firewall rules aren't restored. Add them in Proxmox",
+			unknown: "Lodestore doesn't know this setting",
+			section: "Snapshot sections and pending changes aren't restored",
+			hostpci: "Passes a device of the node into the VM",
+			usb: "Passes a USB device of the node",
+			snippet: "Reads a file of the node into the VM",
+			iso_missing:
+				"The storage of this ISO isn't on the node, so the drive is empty",
+			not_in_snapshot:
+				"The disk isn't in the snapshot, so there is nothing to restore",
+			root_only: "Only an administrator of the node may set this in Proxmox",
 		} as Record<string, string | undefined>,
 		unreliable: {
 			title: (disk: string) => `${disk} may be missing writes in this snapshot`,

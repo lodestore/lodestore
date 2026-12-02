@@ -15,6 +15,7 @@ service Agent {
   rpc ReadPackRange(ReadPackRangeRequest) returns (stream PackBytes);
   rpc FetchAgentUpdate(FetchAgentUpdateRequest) returns (stream UpdateChunk);
   rpc ParentTable(ParentTableRequest) returns (stream ParentTableBatch);
+  rpc RestoreImagePlan(RestoreImagePlanRequest) returns (stream RestoreImagePlanBatch);
 }
 
 message Versions {
@@ -230,9 +231,12 @@ message ProxmoxGuest {
   string pve_uid = 9;
   uint64 pve_rtime = 10;
   bool ha_managed = 11;
-  // The rootfs, mpN and unusedN lines of the config, as written.
+  // A container: the rootfs, mpN and unusedN lines of the config, as written.
+  // A virtual machine: the disk slot lines and the unusedN lines.
   repeated ConfigLine volumes = 12;
   bool volumes_truncated = 13;
+  // The configuration has a snapshot section.
+  bool has_snapshots = 14;
 }
 
 enum DatabaseKind {
@@ -517,6 +521,10 @@ message GuestTarget {
   ExpectedGuest expected = 5;
   // Set when the user confirmed replacing the guest with a snapshot of another guest; valid only for exactly these two uids.
   OtherGuestConfirmation confirm_other_guest = 6;
+  // GUEST_KIND_UNSPECIFIED (0) means a container: servers older than VM restore do not set this field.
+  GuestKind kind = 7;
+  // A virtual machine restored to its original storages (storage empty): where the disks go whose original storage is not on the node or cannot hold disk images. Empty: none set.
+  string fallback_storage = 8;
 }
 
 message ExpectedGuest {
@@ -678,6 +686,36 @@ message RestorePlanBatch {
   repeated PlanItem items = 3;
   // Set on the final batch only. A stream that ends without it was cut short.
   bool last = 4;
+}
+
+// `max_chunks = 0` plans to the end of the disk.
+message RestoreImagePlanRequest {
+  string job_id = 1;
+  string disk = 2;
+  uint64 first_chunk = 3;
+  uint64 max_chunks = 4;
+}
+
+message ImagePlanHead {
+  string disk = 1;
+  uint64 size = 2;
+  uint64 chunks = 3;
+  uint64 first_chunk = 4;
+}
+
+// The locations of chunks `first`, `first + 1`, ... of the disk; a hole has an empty `id` and zero `pack`, `offset` and `enc_len`, and its `ulen` is the length of the chunk.
+message ImageChunkRun {
+  uint64 first = 1;
+  repeated ChunkLoc locs = 2;
+}
+
+message RestoreImagePlanBatch {
+  oneof body {
+    ImagePlanHead head = 1;
+    ImageChunkRun run = 2;
+  }
+  // Set on the final batch only. A stream that ends without it was cut short.
+  bool last = 3;
 }
 
 message RefreshPackAccessRequest {

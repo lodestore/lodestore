@@ -22,9 +22,10 @@ use lodestore_format::vm::{
 };
 use lodestore_nbd::{Client, serve};
 use lodestore_proto::agent::v1::plan_item::Kind;
+use lodestore_proto::agent::v1::restore_image_plan_batch::Body as ImageBody;
 use lodestore_proto::agent::v1::{
-    ChunkLoc, PackAccess, PlanChunks, PlanEnter, PlanEntry, PlanItem, PlanLeave, RestorePlanBatch,
-    RestoreTotals,
+    ChunkLoc, ImageChunkRun, ImagePlanHead, PackAccess, PlanChunks, PlanEnter, PlanEntry, PlanItem,
+    PlanLeave, RestoreImagePlanBatch, RestorePlanBatch, RestoreTotals,
 };
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
@@ -173,6 +174,69 @@ fn plan_input(flags: u8, batches: &[RestorePlanBatch]) -> Vec<u8> {
         out.extend_from_slice(&body);
     }
     out
+}
+
+fn image_batch(body: ImageBody, last: bool) -> RestoreImagePlanBatch {
+    RestoreImagePlanBatch {
+        body: Some(body),
+        last,
+    }
+}
+
+fn image_loc(offset: u32, ulen: u32) -> ChunkLoc {
+    ChunkLoc {
+        pack: 0,
+        offset,
+        enc_len: 64,
+        ulen,
+        id: vec![9; 32],
+    }
+}
+
+fn image_hole(ulen: u32) -> ChunkLoc {
+    ChunkLoc {
+        ulen,
+        ..Default::default()
+    }
+}
+
+fn image_plan_seeds() -> Vec<Vec<u8>> {
+    const FULL: u32 = 4 << 20;
+    let head = |size: u64, chunks: u64| ImagePlanHead {
+        disk: "scsi0".to_owned(),
+        size,
+        chunks,
+        first_chunk: 0,
+    };
+    let run = |first: u64, locs: Vec<ChunkLoc>| ImageChunkRun { first, locs };
+    let input = |batches: &[RestoreImagePlanBatch]| {
+        let mut out = vec![0u8];
+        for batch in batches {
+            let body = batch.encode_to_vec();
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(&body);
+        }
+        out
+    };
+    let size = 3 * u64::from(FULL) + 5;
+    let two_runs = [
+        image_batch(ImageBody::Head(head(size, 4)), false),
+        image_batch(
+            ImageBody::Run(run(0, vec![image_loc(2048, FULL), image_hole(FULL)])),
+            false,
+        ),
+        image_batch(
+            ImageBody::Run(run(2, vec![image_loc(4096, FULL), image_loc(6144, 5)])),
+            true,
+        ),
+    ];
+    let gap = [
+        image_batch(ImageBody::Head(head(size, 4)), false),
+        image_batch(ImageBody::Run(run(0, vec![image_loc(2048, FULL)])), false),
+        image_batch(ImageBody::Run(run(2, vec![image_hole(FULL)])), true),
+    ];
+    let empty = [image_batch(ImageBody::Head(head(0, 0)), true)];
+    vec![input(&two_runs), input(&gap), input(&empty)]
 }
 
 fn restore_plan_seeds() -> Vec<Vec<u8>> {
@@ -579,6 +643,26 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
         }
         out.push(("guest_config", seed));
     }
+    let planted_vm: &[u8] = b"# web\nboot: order=scsi0;ide2\ncores: 2\nmemory: 2048\nname: web\n\
+        args: -no-reboot\nhookscript: local:snippets/x.pl\ncicustom: user=local:snippets/u.yaml\n\
+        hostpci0: 01:00.0\nusb0: host=1-1\nserial0: /dev/ttyS0\nrng0: source=/dev/sda\n\
+        net0: virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1\n\
+        smbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001\nonboot: 1\n\
+        scsi0: local-lvm:vm-104-disk-0,backup=0,vendor=A B,iothread=1,size=32G\n\
+        efidisk0: /dev/sdb,efitype=4m,size=4M\nide0: local-lvm:vm-104-cloudinit,media=cdrom\n\
+        ide2: local:iso/debian.iso,media=cdrom\nide3: /dev/sr0,media=cdrom\n\
+        #qmdump#map:scsi0:drive-scsi0:evil:raw:\n[snap]\nargs: -x\n";
+    for mode in [0u8, 1, 2, 4, 6, 7, 8, 12, 16, 20, 23, 31] {
+        let mut seed = vec![mode];
+        seed.extend_from_slice(planted_vm);
+        if mode & 1 == 1 {
+            seed.extend_from_slice(
+                b"\0net0: virtio=AA:AA:AA:AA:AA:01,bridge=vmbr0\n\
+                smbios1: uuid=0a1b2c3d-0000-4000-8000-0000000000aa\n",
+            );
+        }
+        out.push(("guest_config_vm", seed));
+    }
 
     let vm = vectors(fixtures, "vm-vectors.json")?;
     for field in ["claimed", "encoded"] {
@@ -697,6 +781,11 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
         restore_plan_seeds()
             .into_iter()
             .map(|seed| ("restore_plan", seed)),
+    );
+    out.extend(
+        image_plan_seeds()
+            .into_iter()
+            .map(|seed| ("image_plan", seed)),
     );
     Ok(out)
 }

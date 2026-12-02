@@ -1,43 +1,33 @@
-import { useIsMutating, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
-import {
-	CircleAlert,
-	Lock,
-	Network,
-	Power,
-	RefreshCw,
-	TriangleAlert,
-} from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
-import {
-	getCreateGuestRestoreMutationKey,
-	getListJobsQueryKey,
-	useContainerPreview,
-	useCreateGuestRestore,
-	useGuestTargets,
-} from "@/api/gen/endpoints";
+import { Lock, Network, Power, RefreshCw, TriangleAlert } from "lucide-react";
+import { useState } from "react";
+import { useContainerPreview } from "@/api/gen/endpoints";
 import type {
 	GuestRestoreBody,
 	GuestTargets,
 	ReplaceTarget,
 	RestoreSnapshot,
-	TargetNode,
 } from "@/api/gen/model";
 import { TextWithPaths } from "@/components/path-text";
 import { DroppedKeys, KeyRows } from "@/components/restore/dropped-keys";
+import {
+	ConfirmCheckbox,
+	GuestRestoreDialog,
+	GuestTargetsLoader,
+	NewGuestFields,
+	ReplaceTargetSelect,
+	RestoreAsChoice,
+	replaceHelp,
+	Section,
+	SubmitAlert,
+	submitMessage,
+	targetKey,
+	useGuestRestoreStart,
+	useVmidField,
+} from "@/components/restore/guest-restore-parts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import {
-	Dialog,
-	DialogContent,
-	DialogFooter,
-	DialogHeader,
-	DialogTitle,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { DialogFooter } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
 	Select,
 	SelectContent,
@@ -52,49 +42,8 @@ import { formatBytes, formatDateTime } from "@/lib/format";
 import { shortId } from "@/lib/snapshot";
 
 const text = copy.restore.container;
-const MIN_VMID = 100;
-const MAX_VMID = 999_999_999;
-
-const REFUSED_CODES = new Set([
-	"restore_agent_outdated",
-	"restore_expired",
-	"restore_storage_invalid",
-	"restore_other_guest_not_confirmed",
-	"restore_unverified_in_place",
-	"restore_unverified_not_confirmed",
-	"guest_in_place_disabled",
-	"guest_plugin_missing",
-	"guest_ha_managed",
-	"guest_running",
-	"forbidden",
-]);
-
-const keyOf = (target: ReplaceTarget) => `${target.host_id}:${target.vmid}`;
 const blocked = (target: ReplaceTarget) => target.running || target.ha_managed;
 const mountPoint = (value: string) => /(?:^|,)mp=([^,]+)/.exec(value)?.[1];
-
-function FieldMessage({ id, children }: { id: string; children: ReactNode }) {
-	return (
-		<p id={id} className="flex items-start gap-1 text-sm text-destructive">
-			<CircleAlert aria-hidden className="mt-1 size-4 shrink-0" />
-			{children}
-		</p>
-	);
-}
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
-	return (
-		<div className="flex flex-col gap-1">
-			{title && <h3 className="text-sm font-semibold">{title}</h3>}
-			{children}
-		</div>
-	);
-}
-
-function nodeLabel(node: TargetNode) {
-	if (!node.plugin_installed) return `${node.name} · ${text.pluginMissing}`;
-	return node.online ? node.name : `${node.name} · ${text.offline}`;
-}
 
 function targetLabel(target: ReplaceTarget) {
 	const state = target.ha_managed
@@ -118,10 +67,7 @@ function Form({
 	reload: () => void;
 	onDone: () => void;
 }) {
-	const id = useId();
-	const navigate = useNavigate();
-	const queryClient = useQueryClient();
-	const create = useCreateGuestRestore();
+	const { create, takenByServer, send } = useGuestRestoreStart(onDone);
 	const guest = targets.snapshot_guest;
 	const unverified = snapshot.verified_by == null;
 	const [acceptUnverified, setAcceptUnverified] = useState(false);
@@ -140,14 +86,7 @@ function Form({
 	const [pickedStorage, setPickedStorage] = useState<string>();
 	const storage =
 		storages.find((s) => s.id === pickedStorage)?.id ?? storages[0]?.id;
-	const [edited, setVmid] = useState<string>();
-	const vmidText =
-		edited ?? (node?.next_vmid != null ? String(node.next_vmid) : "");
-	const vmid = /^\d+$/.test(vmidText) ? Number(vmidText) : undefined;
-	const vmidInvalid =
-		vmidText !== "" &&
-		(vmid === undefined || vmid < MIN_VMID || vmid > MAX_VMID);
-	const [takenByServer, setTaken] = useState<number[]>([]);
+	const { vmidText, vmid, invalid: vmidInvalid, setVmid } = useVmidField(node);
 	const taken =
 		vmid !== undefined &&
 		(targets.replace.some((target) => target.vmid === vmid) ||
@@ -155,12 +94,12 @@ function Form({
 
 	const [pickedTarget, setPickedTarget] = useState<string>();
 	const target =
-		targets.replace.find((t) => keyOf(t) === pickedTarget) ??
+		targets.replace.find((t) => targetKey(t) === pickedTarget) ??
 		(pickedTarget === undefined
 			? targets.replace.find((t) => !blocked(t) && !t.other_guest)
 			: undefined);
 	const [confirmedFor, setConfirmedFor] = useState<string>();
-	const confirmKey = target && `${keyOf(target)}@${stamp}`;
+	const confirmKey = target && `${targetKey(target)}@${stamp}`;
 	const confirmed = confirmKey !== undefined && confirmedFor === confirmKey;
 	const targetStorages = targets.storages[target?.host_id ?? ""] ?? [];
 	const rootStorage = target?.volumes
@@ -218,23 +157,7 @@ function Form({
 		} else {
 			return;
 		}
-		create.mutate(
-			{ data },
-			{
-				onSuccess: ({ job_id }) => {
-					void queryClient.invalidateQueries({
-						queryKey: getListJobsQueryKey(),
-					});
-					onDone();
-					void navigate({ to: "/jobs/$id", params: { id: job_id } });
-				},
-				onError: (error) => {
-					if (error.code === "restore_vmid_taken" && vmid !== undefined) {
-						setTaken((list) => [...list, vmid]);
-					}
-				},
-			},
-		);
+		send(data, vmid);
 	}
 
 	function retry() {
@@ -253,9 +176,7 @@ function Form({
 					? text.factsStale
 					: error.code === "guest_target_unverifiable"
 						? text.targetUnverifiable(target?.vmid ?? 0)
-						: (REFUSED_CODES.has(error.code)
-								? copy.errors.refused
-								: copy.errors.submit)(text.failed, error.message);
+						: submitMessage(error, text.failed);
 	const retryable =
 		error?.code === "guest_facts_stale" ||
 		error?.code === "guest_target_unverifiable";
@@ -275,20 +196,11 @@ function Form({
 			<div className="-mx-6 -my-1 flex min-h-0 flex-col gap-6 overflow-y-auto px-6 py-1">
 				<div className="flex flex-col gap-4">
 					{unverified && !replacing && (
-						<div className="flex items-start gap-2">
-							<Checkbox
-								id={`${id}-unverified`}
-								checked={acceptUnverified}
-								onCheckedChange={(value) => setAcceptUnverified(value === true)}
-								className="mt-px"
-							/>
-							<Label
-								htmlFor={`${id}-unverified`}
-								className="leading-snug font-normal"
-							>
-								{text.unverifiedConfirm}
-							</Label>
-						</div>
+						<ConfirmCheckbox
+							checked={acceptUnverified}
+							onChange={setAcceptUnverified}
+							label={text.unverifiedConfirm}
+						/>
 					)}
 					<div className="flex flex-col gap-2">
 						<Label>{text.from}</Label>
@@ -302,166 +214,76 @@ function Form({
 						</p>
 					</div>
 
-					<div className="flex flex-col gap-2">
-						<Label id={`${id}-as`}>{text.restoreAs}</Label>
-						<RadioGroup
-							aria-labelledby={`${id}-as`}
-							value={replacing ? "replace" : "new"}
-							onValueChange={(value) => {
-								setWantReplace(value === "replace");
+					<RestoreAsChoice
+						replacing={replacing}
+						onChange={(replace) => {
+							setWantReplace(replace);
+							setConfirmedFor(undefined);
+							create.reset();
+						}}
+						newLabel={text.asNew}
+						replaceLabel={text.asReplace}
+						help={
+							replaceOff || unverified
+								? replaceHelp(replaceOff, nodeName, text.replaceUnsigned)
+								: undefined
+						}
+					/>
+
+					{replacing ? (
+						<ReplaceTargetSelect
+							label={text.replaceTarget}
+							targets={targets.replace}
+							selected={target}
+							onChange={(value) => {
+								setPickedTarget(value);
 								setConfirmedFor(undefined);
 								create.reset();
 							}}
-							className="gap-4"
-						>
-							<div className="flex items-center gap-2">
-								<RadioGroupItem value="new" id={`${id}-new`} />
-								<Label htmlFor={`${id}-new`}>{text.asNew}</Label>
-							</div>
-							<div className="flex items-start gap-2">
-								<RadioGroupItem
-									value="replace"
-									id={`${id}-replace`}
-									className="mt-px"
-									disabled={replaceOff || unverified}
-									aria-describedby={
-										replaceOff || unverified ? `${id}-replace-help` : undefined
-									}
-								/>
-								<div className="flex min-w-0 flex-col gap-1">
-									<Label htmlFor={`${id}-replace`}>{text.asReplace}</Label>
-									{(replaceOff || unverified) && (
-										<p
-											id={`${id}-replace-help`}
-											className="text-sm text-muted-foreground"
-										>
-											{replaceOff ? (
-												<>
-													{text.replaceOffHead(nodeName)}{" "}
-													<code className="font-mono">
-														{text.replaceOffCommand}
-													</code>{" "}
-													{text.replaceOffTail}
-												</>
-											) : (
-												text.replaceUnsigned
-											)}
-										</p>
-									)}
-								</div>
-							</div>
-						</RadioGroup>
-					</div>
-
-					{replacing ? (
-						<div className="flex flex-col gap-2">
-							<Label htmlFor={`${id}-target`}>{text.replaceTarget}</Label>
-							<Select
-								value={target ? keyOf(target) : ""}
-								onValueChange={(value) => {
-									setPickedTarget(value);
-									setConfirmedFor(undefined);
-									create.reset();
-								}}
-							>
-								<SelectTrigger id={`${id}-target`} className="h-10 w-full">
-									<SelectValue placeholder={text.choose} />
-								</SelectTrigger>
-								<SelectContent>
-									{targets.replace.map((t) => (
-										<SelectItem
-											key={keyOf(t)}
-											value={keyOf(t)}
-											disabled={blocked(t)}
-										>
-											{targetLabel(t)}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
+							blocked={blocked}
+							labelOf={targetLabel}
+						/>
 					) : (
-						<div className="flex flex-col gap-2">
-							<div className="grid grid-cols-1 gap-4 min-[680px]:grid-cols-[1fr_1fr_120px]">
-								<div className="flex min-w-0 flex-col gap-2">
-									<Label htmlFor={`${id}-node`}>{text.node}</Label>
-									<Select
-										value={node?.host_id ?? ""}
-										onValueChange={(value) => {
-											setPickedNode(value);
-											setPickedStorage(undefined);
-											create.reset();
-										}}
-									>
-										<SelectTrigger id={`${id}-node`} className="h-10 w-full">
-											<SelectValue />
-										</SelectTrigger>
-										<SelectContent>
-											{nodes.map((n) => (
-												<SelectItem
-													key={n.host_id}
-													value={n.host_id ?? ""}
-													disabled={!n.plugin_installed}
-												>
-													{nodeLabel(n)}
-												</SelectItem>
-											))}
-										</SelectContent>
-									</Select>
-								</div>
-								<div className="flex min-w-0 flex-col gap-2">
-									<Label htmlFor={`${id}-storage`}>{text.storage}</Label>
-									<Select
-										value={storage ?? ""}
-										onValueChange={setPickedStorage}
-										disabled={storages.length === 0}
-									>
-										<SelectTrigger id={`${id}-storage`} className="h-10 w-full">
-											<SelectValue placeholder={text.noStorage} />
-										</SelectTrigger>
-										<SelectContent>
-											{storages.map((s) => (
-												<SelectItem key={s.id} value={s.id}>
-													{s.id}
-												</SelectItem>
-											))}
-										</SelectContent>
-									</Select>
-								</div>
-								<div className="flex flex-col gap-2">
-									<Label htmlFor={`${id}-vmid`}>{text.vmid}</Label>
-									<Input
-										id={`${id}-vmid`}
-										inputMode="numeric"
-										className="h-10 font-mono"
-										value={vmidText}
-										aria-invalid={taken || vmidInvalid}
-										aria-describedby={
-											taken || vmidInvalid ? `${id}-vmid-error` : undefined
-										}
-										onChange={(event) => {
-											setVmid(event.target.value.trim());
-											create.reset();
-										}}
-									/>
-								</div>
-							</div>
-							{taken && vmid !== undefined && (
-								<FieldMessage id={`${id}-vmid-error`}>
-									{text.vmidTaken(vmid)}
-								</FieldMessage>
+						<NewGuestFields
+							nodes={nodes}
+							node={node}
+							onNodeChange={(value) => {
+								setPickedNode(value);
+								setPickedStorage(undefined);
+								create.reset();
+							}}
+							storage={(storageId) => (
+								<Select
+									value={storage ?? ""}
+									onValueChange={setPickedStorage}
+									disabled={storages.length === 0}
+								>
+									<SelectTrigger id={storageId} className="h-10 w-full">
+										<SelectValue placeholder={text.noStorage} />
+									</SelectTrigger>
+									<SelectContent>
+										{storages.map((s) => (
+											<SelectItem key={s.id} value={s.id}>
+												{s.id}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
 							)}
-							{vmidInvalid && !taken && (
-								<FieldMessage id={`${id}-vmid-error`}>
-									{text.vmidInvalid}
-								</FieldMessage>
-							)}
-							{node?.next_vmid != null && (
-								<p className="text-sm text-muted-foreground">
-									{text.nextFree(node.next_vmid, targets.cluster, guest.name)}
-								</p>
-							)}
-						</div>
+							vmidText={vmidText}
+							onVmidChange={(value) => {
+								setVmid(value);
+								create.reset();
+							}}
+							vmid={vmid}
+							taken={taken}
+							invalid={vmidInvalid}
+							nextFree={
+								node?.next_vmid != null
+									? text.nextFree(node.next_vmid, targets.cluster, guest.name)
+									: undefined
+							}
+						/>
 					)}
 
 					{replacing && target && (
@@ -505,22 +327,17 @@ function Form({
 									)}
 								</AlertDescription>
 							</Alert>
-							<div className="flex items-start gap-2">
-								<Checkbox
-									id={`${id}-confirm`}
-									checked={confirmed}
-									onCheckedChange={(value) =>
-										setConfirmedFor(value === true ? confirmKey : undefined)
-									}
-									className="mt-px"
-								/>
-								<Label
-									htmlFor={`${id}-confirm`}
-									className="leading-snug font-normal"
-								>
-									{text.replaceConfirm(target.vmid, target.name, target.node)}
-								</Label>
-							</div>
+							<ConfirmCheckbox
+								checked={confirmed}
+								onChange={(value) =>
+									setConfirmedFor(value ? confirmKey : undefined)
+								}
+								label={text.replaceConfirm(
+									target.vmid,
+									target.name,
+									target.node,
+								)}
+							/>
 						</>
 					)}
 
@@ -580,21 +397,10 @@ function Form({
 				</div>
 
 				{submitAlert && (
-					<Alert variant="destructive" role="alert">
-						<AlertDescription className="flex flex-col items-start gap-2">
-							<span>{submitAlert}</span>
-							{retryable && (
-								<Button
-									type="button"
-									variant="outline"
-									size="sm"
-									onClick={retry}
-								>
-									{text.retry}
-								</Button>
-							)}
-						</AlertDescription>
-					</Alert>
+					<SubmitAlert
+						message={submitAlert}
+						onRetry={retryable ? retry : undefined}
+					/>
 				)}
 			</div>
 
@@ -622,68 +428,6 @@ function Form({
 	);
 }
 
-function Loader({
-	snapshot,
-	onDone,
-}: {
-	snapshot: RestoreSnapshot;
-	onDone: () => void;
-}) {
-	const targets = useGuestTargets({ snapshot_id: snapshot.id });
-	if (targets.isError) {
-		return (
-			<div className="flex flex-col gap-6">
-				<Alert variant="destructive" role="alert">
-					<AlertDescription className="flex flex-col items-start gap-2">
-						<span>{text.nodesFailed}</span>
-						<Button
-							type="button"
-							variant="outline"
-							size="sm"
-							onClick={() => void targets.refetch()}
-						>
-							{text.retry}
-						</Button>
-					</AlertDescription>
-				</Alert>
-				<DialogFooter>
-					<Button type="button" variant="outline" onClick={onDone}>
-						{text.dismiss}
-					</Button>
-				</DialogFooter>
-			</div>
-		);
-	}
-	if (targets.data === undefined) {
-		return (
-			<div className="flex flex-col gap-6">
-				<div aria-hidden className="flex flex-col gap-4">
-					<Skeleton className="h-10 w-full" />
-					<Skeleton className="h-10 w-full" />
-					<Skeleton className="h-24 w-full" />
-				</div>
-				<DialogFooter>
-					<Button type="button" variant="outline" onClick={onDone}>
-						{text.dismiss}
-					</Button>
-					<Button type="submit" disabled>
-						{text.confirmNew("")}
-					</Button>
-				</DialogFooter>
-			</div>
-		);
-	}
-	return (
-		<Form
-			snapshot={snapshot}
-			targets={targets.data}
-			stamp={targets.dataUpdatedAt}
-			reload={() => void targets.refetch()}
-			onDone={onDone}
-		/>
-	);
-}
-
 function ContainerTitle({
 	snapshot,
 }: {
@@ -707,27 +451,31 @@ export function ContainerRestoreDialog({
 	snapshot: RestoreSnapshot | undefined;
 	onCloseAutoFocus: (event: Event) => void;
 }) {
-	const busy =
-		useIsMutating({ mutationKey: getCreateGuestRestoreMutationKey() }) > 0;
+	const onDone = () => onOpenChange(false);
 	return (
-		<Dialog
+		<GuestRestoreDialog
 			open={open}
-			onOpenChange={(next) => (next || !busy) && onOpenChange(next)}
+			onOpenChange={onOpenChange}
+			title={<ContainerTitle snapshot={snapshot} />}
+			onCloseAutoFocus={onCloseAutoFocus}
 		>
-			<DialogContent
-				onCloseAutoFocus={onCloseAutoFocus}
-				aria-describedby={undefined}
-				className="flex max-h-[calc(100dvh-2rem)] flex-col sm:max-w-140"
-			>
-				<DialogHeader>
-					<DialogTitle className="text-2xl">
-						<ContainerTitle snapshot={snapshot} />
-					</DialogTitle>
-				</DialogHeader>
-				{snapshot && (
-					<Loader snapshot={snapshot} onDone={() => onOpenChange(false)} />
-				)}
-			</DialogContent>
-		</Dialog>
+			{snapshot && (
+				<GuestTargetsLoader
+					snapshot={snapshot}
+					onDone={onDone}
+					confirmLabel={text.confirmNew("")}
+				>
+					{(targets, stamp, reload) => (
+						<Form
+							snapshot={snapshot}
+							targets={targets}
+							stamp={stamp}
+							reload={reload}
+							onDone={onDone}
+						/>
+					)}
+				</GuestTargetsLoader>
+			)}
+		</GuestRestoreDialog>
 	);
 }
