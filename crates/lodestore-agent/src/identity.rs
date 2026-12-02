@@ -79,6 +79,12 @@ impl Paths {
     pub fn source_ids(&self) -> PathBuf {
         self.state_dir.join("source-ids.json")
     }
+    pub fn mariadb_ids(&self) -> PathBuf {
+        self.state_dir.join("mariadb-ids.json")
+    }
+    pub fn db_restore_dir(&self) -> PathBuf {
+        self.state_dir.join("db-restore")
+    }
 }
 
 pub fn ensure_dir(dir: &Path) -> std::io::Result<()> {
