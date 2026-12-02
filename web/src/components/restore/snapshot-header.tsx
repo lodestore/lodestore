@@ -67,7 +67,7 @@ function Fact({ label, value, icon: Icon, warn, mono, note }: FactProps) {
 					<Icon
 						aria-hidden
 						className={cn(
-							"size-4",
+							"size-4 shrink-0",
 							warn ? "text-warning" : "text-muted-foreground",
 						)}
 					/>
