@@ -22,7 +22,6 @@ pub(crate) mod recovery;
 pub use clients::ClientRoots;
 pub use credentials::FilePolicy;
 
-#[allow(dead_code)]
 pub(crate) const REPLACE_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REPLACE_CRITICAL_BUDGET: Duration = Duration::from_secs(10 * 60);
 pub(crate) const CRITICAL_DRAIN: Duration =
@@ -80,7 +79,6 @@ impl DbJobs {
 
     /// Steps past the point of no return of a replacement hold this; a
     /// stopping agent waits for the guards before it ends its clients.
-    #[allow(dead_code)]
     pub(crate) fn enter_critical(&self) -> Result<CriticalGuard, Refused> {
         self.critical.fetch_add(1, Ordering::SeqCst);
         let guard = CriticalGuard(Arc::clone(&self.critical));
@@ -102,7 +100,6 @@ impl DbJobs {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct CriticalGuard(Arc<AtomicUsize>);
 
 impl Drop for CriticalGuard {

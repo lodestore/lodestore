@@ -529,6 +529,170 @@ impl Write for ChildWriter {
     }
 }
 
+/// One client run in pieces: a piece of the script goes to its stdin, and the
+/// run waits for the line the piece ends with before the next piece goes.
+/// Nothing here listens to a job's cancel or deadline; every wait has a
+/// timeout of its own, and a session that is dropped is killed with its group.
+pub(crate) struct Session {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    stderr: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    policy: ExcerptPolicy,
+    tool: String,
+    guard: KillGroupOnDrop,
+}
+
+const MAX_SESSION_LINE: usize = 64 << 10;
+
+impl Session {
+    pub(crate) fn start(spec: &Spec) -> Result<Session, RunError> {
+        let mut cmd = Command::from(spec.command());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(RunError::Spawn)?;
+        let guard = KillGroupOnDrop(
+            child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(Pid::from_raw),
+        );
+        let (stdin, stdout, stderr) = (
+            child.stdin.take(),
+            child.stdout.take().ok_or_else(|| {
+                RunError::Io(io::Error::other("the client has no standard output"))
+            })?,
+            child.stderr.take(),
+        );
+        Ok(Session {
+            child,
+            stdin,
+            stdout: tokio::io::BufReader::new(stdout),
+            stderr: stderr.map(|pipe| tokio::spawn(keep_stderr_tail(pipe))),
+            policy: spec.excerpt_policy(),
+            tool: spec.tool(),
+            guard,
+        })
+    }
+
+    /// Sends `script` and returns the lines the client printed before the
+    /// line `marker`. A client that ends first is reported by how it ended.
+    pub(crate) async fn step(
+        &mut self,
+        script: &[u8],
+        marker: &str,
+        timeout: Duration,
+    ) -> Result<Vec<String>, RunError> {
+        let sent = tokio::time::timeout(timeout, self.send_and_read(script, marker)).await;
+        match sent {
+            Ok(Ok(Some(lines))) => Ok(lines),
+            Ok(Ok(None)) => Err(self.ended().await),
+            Ok(Err(error)) => {
+                self.kill().await;
+                Err(error)
+            }
+            Err(_) => {
+                self.kill().await;
+                Err(RunError::Timeout)
+            }
+        }
+    }
+
+    /// `None`: the client ended before it printed the marker.
+    async fn send_and_read(
+        &mut self,
+        script: &[u8],
+        marker: &str,
+    ) -> Result<Option<Vec<String>>, RunError> {
+        if let Some(stdin) = self.stdin.as_mut() {
+            match stdin.write_all(script).await {
+                Ok(()) => stdin.flush().await.map_err(RunError::Io)?,
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(None),
+                Err(e) => return Err(RunError::Io(e)),
+            }
+        }
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = tokio::io::AsyncBufReadExt::read_until(&mut self.stdout, b'\n', &mut line)
+                .await
+                .map_err(RunError::Io)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if line.len() > MAX_SESSION_LINE || lines.len() > 1024 {
+                return Err(RunError::TooLarge);
+            }
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end_matches(['\n', '\r']);
+            if text == marker {
+                return Ok(Some(lines));
+            }
+            lines.push(text.to_string());
+        }
+    }
+
+    async fn ended(&mut self) -> RunError {
+        drop(self.stdin.take());
+        let status = self.child.wait().await;
+        self.guard.0 = None;
+        let stderr = match self.stderr.take() {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        match status {
+            Ok(status) => RunError::Exited {
+                code: status.code(),
+                stderr: stderr_excerpt(&stderr, self.policy, &self.tool),
+            },
+            Err(e) => RunError::Io(e),
+        }
+    }
+
+    /// Closes the script and waits for the client to end with code 0.
+    pub(crate) async fn finish(mut self, timeout: Duration) -> Result<(), RunError> {
+        drop(self.stdin.take());
+        match tokio::time::timeout(timeout, self.child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                self.guard.0 = None;
+                Ok(())
+            }
+            Ok(_) => Err(self.ended().await),
+            Err(_) => {
+                self.kill().await;
+                Err(RunError::Timeout)
+            }
+        }
+    }
+
+    /// Ends the client and everything it started, as a killed agent would.
+    pub(crate) async fn kill(&mut self) {
+        if let Some(pgid) = self.guard.0.take() {
+            let _ = kill_process_group(pgid, Signal::KILL);
+        }
+        let _ = self.child.wait().await;
+    }
+}
+
+async fn keep_stderr_tail(mut pipe: tokio::process::ChildStderr) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = pipe.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        tail.extend_from_slice(&chunk[..n]);
+        if tail.len() > MAX_COMMAND_STDERR {
+            let over = tail.len() - MAX_COMMAND_STDERR;
+            tail.drain(..over);
+        }
+    }
+    tail
+}
+
 /// The one place where client stderr becomes text for a log or an error. The
 /// last lines, at most `MAX_EXCERPT_BYTES`, escaped. `Scrubbed` hides what
 /// option parsing echoes and every `name=value`; `ErrorCodesOnly` prints
@@ -961,5 +1125,49 @@ mod tests {
             prop_assume!(!OPTION_ERROR_MARKERS.iter().any(|m| lower.contains(m)));
             prop_assert_eq!(stderr_excerpt(line.as_bytes(), ExcerptPolicy::Scrubbed, "psql"), line);
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_waits_for_each_marker_and_ends_with_the_client() {
+        let (_tmp, root) = tempdir();
+        let program = script(&root, "client", "while read l; do echo \"$l\"; done");
+        let mut session = Session::start(&spec(program, &[])).unwrap();
+        let lines = session
+            .step(b"one\ntwo\nmark-1\n", "mark-1", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(lines, ["one", "two"]);
+        let lines = session
+            .step(b"three\nmark-2\n", "mark-2", Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(lines, ["three"]);
+        session.finish(Duration::from_secs(10)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_reports_a_client_that_ends_early_and_one_that_hangs() {
+        let (_tmp, root) = tempdir();
+        let program = script(
+            &root,
+            "quits",
+            "echo 'ERROR 1192 (HY000) at line 1: x' >&2\nexit 3",
+        );
+        let mut session = Session::start(&spec(program, &[])).unwrap();
+        let error = session
+            .step(b"x\n", "never", Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, RunError::Exited { code: Some(3), stderr } if stderr.contains("1192")),
+            "{error:?}"
+        );
+        let program = script(&root, "hangs", "sleep 30");
+        let mut session = Session::start(&spec(program, &[])).unwrap();
+        let error = session
+            .step(b"x\n", "never", Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Timeout), "{error:?}");
     }
 }

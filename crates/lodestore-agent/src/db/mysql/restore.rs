@@ -20,11 +20,11 @@ use crate::jobs::JobCtx;
 use crate::jobs::db_restore::PlanFiles;
 use crate::jobs::restore::stopped;
 
-const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 const DROP_TIMEOUT: Duration = Duration::from_secs(300);
 const ER_DB_CREATE_EXISTS: u32 = 1007;
 
-fn safe_property(value: &str) -> bool {
+pub(super) fn safe_property(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value
             .bytes()
@@ -33,7 +33,7 @@ fn safe_property(value: &str) -> bool {
 
 /// `CREATE DATABASE` with the character set and collation of the snapshot;
 /// only values of the allowed characters ever reach the statement.
-fn create_sql(name: &str, files: &PlanFiles<'_>) -> Result<String, Refused> {
+pub(super) fn create_sql(name: &str, files: &PlanFiles<'_>) -> Result<String, Refused> {
     let ident = mysql_ident(name).map_err(|e| refuse("restore_failed", &e.to_string()))?;
     let mut sql = format!("CREATE DATABASE {ident}");
     for (key, words) in [("charset", "CHARACTER SET"), ("collation", "COLLATE")] {
@@ -52,7 +52,7 @@ fn create_sql(name: &str, files: &PlanFiles<'_>) -> Result<String, Refused> {
     Ok(sql)
 }
 
-fn query_failed(e: QueryError, what: &str) -> Refused {
+pub(super) fn query_failed(e: QueryError, what: &str) -> Refused {
     match e {
         QueryError::Denied => e.refused(what),
         QueryError::Failed { text, .. } => refuse("db_restore_failed", &format!("{what}: {text}")),
@@ -60,7 +60,11 @@ fn query_failed(e: QueryError, what: &str) -> Refused {
 }
 
 /// Removes the schema this job created; `Ok` means it is gone.
-async fn drop_own(server: &MyServer, clients: &MyClients, name: &str) -> Result<(), String> {
+pub(super) async fn drop_own(
+    server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+) -> Result<(), String> {
     let ident = mysql_ident(name).map_err(|e| e.to_string())?;
     let sql = format!("DROP DATABASE IF EXISTS {ident};\n");
     query(server, clients, &sql, DROP_TIMEOUT)
@@ -69,14 +73,14 @@ async fn drop_own(server: &MyServer, clients: &MyClients, name: &str) -> Result<
         .map_err(|e| e.text())
 }
 
-pub(crate) async fn restore_new(
+/// The server of the job and the client that fits it, after the checks that
+/// every restore into a MySQL or MariaDB server makes first.
+pub(super) async fn preflight(
     ctx: &JobCtx,
     target: &DatabaseTarget,
-    files: PlanFiles<'_>,
-) -> Result<DatabaseRestoreResult, Refused> {
+    files: &PlanFiles<'_>,
+) -> Result<(MyServer, MyClients), Refused> {
     let db = ctx.db();
-    let name = target.database.clone();
-    let create = create_sql(&name, &files)?;
     let server = find_server(ctx.paths(), db, &target.server_id)
         .await
         .map_err(|e| {
@@ -99,6 +103,18 @@ pub(crate) async fn restore_new(
     let clients = mysql_clients(&db.clients, server.mariadb, &server.version)
         .await
         .map_err(|e| client_refused(&e))?;
+    Ok((server, clients))
+}
+
+pub(crate) async fn restore_new(
+    ctx: &JobCtx,
+    target: &DatabaseTarget,
+    files: PlanFiles<'_>,
+) -> Result<DatabaseRestoreResult, Refused> {
+    let db = ctx.db();
+    let name = target.database.clone();
+    let create = create_sql(&name, &files)?;
+    let (server, clients) = preflight(ctx, target, &files).await?;
 
     let taken_sql = format!(
         "SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY {};\n",
@@ -209,7 +225,7 @@ pub(crate) async fn restore_new(
 /// Runs the client and feeds it the dump through the filter; `Ok` only if the
 /// whole dump was written and ended with the line the dump client prints
 /// last, and the client exited with code 0.
-async fn stream_into_client(
+pub(super) async fn stream_into_client(
     ctx: &JobCtx,
     server: &MyServer,
     clients: &MyClients,

@@ -186,7 +186,6 @@ impl Records {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn update(
         &self,
         job_id: &str,
@@ -301,7 +300,6 @@ pub(crate) enum Repair {
     Done(Outcome),
     /// The server cannot be reached, refused the login or did not answer;
     /// the text is already scrubbed.
-    #[allow(dead_code)]
     Pending(String),
 }
 
