@@ -1,42 +1,167 @@
 //! What a restore changes in a dump on its way to the client: nothing may
 //! leave the binary log, nothing may touch the schema the dump came from,
-//! and no event of the restored schema may run. Line by line, so a dump of
-//! any size passes with a few KiB in memory.
+//! and no event of the restored schema may run.
+//!
+//! The filter reads the stream the way the client that will run it does: the
+//! same quotes, escapes, comments and delimiter, byte by byte, so a boundary
+//! the client sees is a boundary the filter sees. Only statements that start
+//! in one of the forms the dump clients print are let through; the text of
+//! an object (an event, a routine, a trigger) is opaque to the filter and
+//! cannot end a statement early. Memory stays at a few KiB whatever the size
+//! of the dump.
 
 use std::io::{self, Write};
 
 use super::dump::Tail;
 use crate::db::quote::{NameError, mysql_ident};
 
-/// The most of a line that is looked at; the rest of a longer line is
-/// passed on as it is.
+/// The most of a statement that is looked at before it is let through or
+/// refused; the rest of a longer statement is lexed and passed on.
 const LOOK: usize = 4096;
+/// The bytes after the one being read that the lexer needs to see.
+const AHEAD: usize = 64;
+const MAX_REFS: usize = 16;
+const SANDBOX: &[u8] = b"/*M!999999\\- enable the sandbox mode */";
 const SQL_LOG_BIN: &[u8] = b"SET @@SESSION.SQL_LOG_BIN= 0;";
 const EVENT_PREFIX: &[u8] = b"/*!50106 CREATE*/ ";
 const DEFINER_PREFIX: &[u8] = b"/*!50117 DEFINER=";
+const DELIMITER_BYTES: &[u8] = b";|$@%^&~!?:,=<>+.";
+const MODE_ANSI: [&str; 7] = [
+    "ansi_quotes",
+    "ansi",
+    "db2",
+    "maxdb",
+    "mssql",
+    "oracle",
+    "postgresql",
+];
+const SET_TARGETS: [&str; 11] = [
+    "names",
+    "time_zone",
+    "sql_mode",
+    "character_set_client",
+    "character_set_results",
+    "collation_connection",
+    "autocommit",
+    "foreign_key_checks",
+    "unique_checks",
+    "sql_notes",
+    "note_verbosity",
+];
+const NAMED: [&[u8]; 14] = [
+    b"DROP TABLE IF EXISTS ",
+    b"DROP SEQUENCE IF EXISTS ",
+    b"DROP VIEW IF EXISTS ",
+    b"DROP FUNCTION IF EXISTS ",
+    b"DROP PROCEDURE IF EXISTS ",
+    b"DROP EVENT IF EXISTS ",
+    b"DROP TRIGGER IF EXISTS ",
+    b"CREATE TABLE ",
+    b"CREATE SEQUENCE ",
+    b"CREATE VIEW ",
+    b"LOCK TABLES ",
+    b"INSERT INTO ",
+    b"ALTER TABLE ",
+    b"DO SETVAL(",
+];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The client that runs the dump. They differ in what starts an executable
+/// comment: `/*M!` is one for MariaDB and a plain comment for MySQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Client {
+    Mysql,
+    Mariadb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct FilterReport {
     /// The events that would have run on the restored schema.
     pub enabled_events: Vec<String>,
     /// The dump ended with the line the dump client prints last.
     pub completed: bool,
+    /// Objects whose text names the source schema before a dot, the first
+    /// `MAX_REFS` of them.
+    pub source_refs: Vec<String>,
+    /// How many objects name it.
+    pub source_ref_total: usize,
+}
+
+/// What `sql_mode` does to the lexing of the client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Mode {
+    no_backslash_escapes: bool,
+    ansi_quotes: bool,
+}
+
+/// The state of the client's parser between two bytes.
+struct Lex {
+    delimiter: Vec<u8>,
+    /// Inside a literal or a quoted name: the quote character.
+    quote: u8,
+    /// Inside `/* ... */`.
+    block: bool,
+    /// Inside `/*! ... */` (or `/*M! ... */` for MariaDB), which is code.
+    exec: bool,
+    /// After `-- ` or `#`, up to the end of the line.
+    line_comment: bool,
+    /// No statement text yet: whitespace and comments only since the last
+    /// delimiter.
+    empty: bool,
+    mode: Mode,
+    saved: Option<Mode>,
+    old: Option<Mode>,
+}
+
+enum Judged {
+    Keep,
+    Replace(Vec<u8>),
+    Drop,
 }
 
 pub(crate) struct RestoreFilter<W: Write> {
     inner: W,
     source: String,
     target: String,
-    delimiter: Vec<u8>,
-    line: Vec<u8>,
-    rest_of_long_line: bool,
+    client: Client,
+    lex: Lex,
+    /// Bytes received and not yet read: the end of the input stays here
+    /// until `AHEAD` bytes follow it.
+    ahead: Vec<u8>,
+    out: Vec<u8>,
+    /// The start of the statement being read, up to `LOOK` bytes, held until
+    /// its form is judged.
+    head: Vec<u8>,
+    holding: bool,
+    first: bool,
     header: bool,
     tail: Tail,
     enabled_events: Vec<String>,
+    /// The run of name characters just read in code, and the backtick-quoted
+    /// name being read: to see the source schema before a dot.
+    word: Vec<u8>,
+    quoted: Vec<u8>,
+    ref_seen: bool,
+    object: Option<String>,
+    refs: Vec<String>,
+    ref_total: usize,
+    #[cfg(test)]
+    cur: Vec<u8>,
+    #[cfg(test)]
+    splits: Vec<Vec<u8>>,
+    #[cfg(test)]
+    max_head: usize,
 }
 
 fn fail(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text.to_string())
+}
+
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 /// The length of the backtick-quoted name at the start of `text` and the
@@ -59,34 +184,200 @@ fn quoted_name(text: &[u8]) -> Option<(usize, String)> {
     None
 }
 
+/// A backtick-quoted name at the start of `text` that no schema qualifies.
+fn plain_name(text: &[u8]) -> bool {
+    quoted_name(text).is_some_and(|(len, _)| text.get(len) != Some(&b'.'))
+}
+
 fn word_len(text: &[u8]) -> usize {
     text.iter()
         .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
         .count()
 }
 
+fn starts_with_ci(text: &[u8], word: &[u8]) -> bool {
+    text.len() >= word.len() && text[..word.len()].eq_ignore_ascii_case(word)
+}
+
+/// The length of `/*!NNNNN ` or `/*M!NNNNNN ` at the start of `text`.
+fn exec_open(text: &[u8]) -> Option<usize> {
+    let (rest, lead) = match text.strip_prefix(b"/*!") {
+        Some(rest) => (rest, 3),
+        None => (text.strip_prefix(b"/*M!")?, 4),
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    ((5..=6).contains(&digits) && rest.get(digits) == Some(&b' ')).then_some(lead + digits + 1)
+}
+
+/// `CREATE DEFINER=`u`@`h` ` and the length of it.
+fn definer(text: &[u8]) -> Option<usize> {
+    let rest = text.strip_prefix(b"CREATE DEFINER=")?;
+    let (first, _) = quoted_name(rest)?;
+    let rest = rest[first..].strip_prefix(b"@")?;
+    let (second, _) = quoted_name(rest)?;
+    rest[second..].strip_prefix(b" ")?;
+    Some(b"CREATE DEFINER=".len() + first + 1 + second + 1)
+}
+
+fn routine_kind(text: &[u8]) -> bool {
+    [
+        &b"PROCEDURE "[..],
+        b"FUNCTION ",
+        b"AGGREGATE FUNCTION ",
+        b"TRIGGER ",
+    ]
+    .iter()
+    .any(|kind| text.starts_with(kind))
+}
+
+/// What follows `CREATE*/ `: an optional `/*!NNNNN DEFINER=`u`@`h`*/ ` and
+/// the executable comment that opens the object.
+fn create_chain(text: &[u8]) -> bool {
+    let Some(mut rest) = exec_open(text).map(|n| &text[n..]) else {
+        return false;
+    };
+    if let Some(after) = rest.strip_prefix(b"DEFINER=") {
+        let Some((first, _)) = quoted_name(after) else {
+            return false;
+        };
+        let Some(after) = after[first..].strip_prefix(b"@") else {
+            return false;
+        };
+        let Some((second, _)) = quoted_name(after) else {
+            return false;
+        };
+        let Some(after) = after[second..].strip_prefix(b"*/ ") else {
+            return false;
+        };
+        let Some(n) = exec_open(after) else {
+            return false;
+        };
+        rest = &after[n..];
+    }
+    routine_kind(rest)
+}
+
+/// A `SET` the dump clients print, by what it sets.
+fn set_form(rest: &[u8]) -> bool {
+    if let Some(after) = rest.strip_prefix(b"@@") {
+        return starts_with_ci(after, b"session.sql_log_bin");
+    }
+    if rest.first() == Some(&b'@') {
+        return true;
+    }
+    let word = String::from_utf8_lossy(&rest[..word_len(rest)]).to_ascii_lowercase();
+    SET_TARGETS.contains(&word.as_str())
+}
+
+/// Whether a statement of the dump starts in a form the dump clients print.
+/// `text` is the statement without the `/*!NNNNN ` that opens it, if any.
+fn known_start(text: &[u8]) -> bool {
+    if let Some(rest) = text.strip_prefix(b"SET ") {
+        return set_form(rest);
+    }
+    if let Some(rest) = text.strip_prefix(b"CREATE*/ ") {
+        return create_chain(rest);
+    }
+    if let Some(n) = definer(text) {
+        return routine_kind(&text[n..]);
+    }
+    if let Some(rest) = text.strip_prefix(b"CREATE ALGORITHM=") {
+        return !rest.is_empty();
+    }
+    if NAMED.iter().any(|form| {
+        text.strip_prefix(*form)
+            .is_some_and(|rest| form.ends_with(b"(") || plain_name(rest))
+    }) {
+        return true;
+    }
+    [&b"UNLOCK TABLES"[..], b"COMMIT"]
+        .iter()
+        .any(|word| text.starts_with(word) && !text.get(word.len()).is_some_and(|&b| is_word(b)))
+}
+
+/// The name of the object a `CREATE` statement makes, if it makes one.
+fn object_name(head: &[u8]) -> Option<String> {
+    if !head.starts_with(b"CREATE") && !head.starts_with(b"/*!") && !head.starts_with(b"/*M!") {
+        return None;
+    }
+    let window = &head[..head.len().min(512)];
+    for kind in [
+        &b"TRIGGER `"[..],
+        b"PROCEDURE `",
+        b"FUNCTION `",
+        b"EVENT `",
+        b"VIEW `",
+        b"TABLE `",
+    ] {
+        if let Some(at) = window.windows(kind.len()).position(|w| w == kind) {
+            return quoted_name(&window[at + kind.len() - 1..]).map(|(_, name)| name);
+        }
+    }
+    None
+}
+
+/// The modes a `sql_mode` list switches on, if it is a plain list of names.
+fn mode_of(list: &str) -> Option<Mode> {
+    list.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b',')
+        .then(|| Mode {
+            no_backslash_escapes: list.split(',').any(|m| m == "no_backslash_escapes"),
+            ansi_quotes: list.split(',').any(|m| MODE_ANSI.contains(&m)),
+        })
+}
+
 impl<W: Write> RestoreFilter<W> {
-    pub(crate) fn new(inner: W, source: &str, target: &str) -> Result<Self, NameError> {
+    pub(crate) fn new(
+        inner: W,
+        source: &str,
+        target: &str,
+        client: Client,
+    ) -> Result<Self, NameError> {
         Ok(RestoreFilter {
             inner,
             source: mysql_ident(source)?,
             target: mysql_ident(target)?,
-            delimiter: b";".to_vec(),
-            line: Vec::new(),
-            rest_of_long_line: false,
+            client,
+            lex: Lex {
+                delimiter: b";".to_vec(),
+                quote: 0,
+                block: false,
+                exec: false,
+                line_comment: false,
+                empty: true,
+                mode: Mode::default(),
+                saved: None,
+                old: None,
+            },
+            ahead: Vec::new(),
+            out: Vec::new(),
+            head: Vec::new(),
+            holding: false,
+            first: true,
             header: true,
             tail: Tail::default(),
             enabled_events: Vec::new(),
+            word: Vec::new(),
+            quoted: Vec::new(),
+            ref_seen: false,
+            object: None,
+            refs: Vec::new(),
+            ref_total: 0,
+            #[cfg(test)]
+            cur: Vec::new(),
+            #[cfg(test)]
+            splits: Vec::new(),
+            #[cfg(test)]
+            max_head: 0,
         })
     }
 
-    /// The `ALTER DATABASE` line `switch_db_collation` or
+    /// The `ALTER DATABASE` statement `switch_db_collation` or
     /// `restore_db_collation` prints, for the target. `ALTER DATABASE
     /// {source} CHARACTER SET {cs} COLLATE {coll} {delimiter}` and nothing
-    /// else: the delimiter is not in the text of any object, so a line of
-    /// this form ending with it is the client's, whatever block it is in.
-    fn alter_database(&self, line: &[u8]) -> Option<Vec<u8>> {
-        let rest = line
+    /// else.
+    fn alter_database(&self, statement: &[u8]) -> Option<Vec<u8>> {
+        let rest = statement
             .strip_prefix(b"ALTER DATABASE ")?
             .strip_prefix(self.source.as_bytes())?
             .strip_prefix(b" CHARACTER SET ")?;
@@ -95,18 +386,18 @@ impl<W: Write> RestoreFilter<W> {
         let collation = word_len(after);
         (charset > 0 && collation > 0).then_some(())?;
         let last = after[collation..].strip_prefix(b" ")?;
-        (last == self.delimiter.as_slice()).then_some(())?;
+        (last == self.lex.delimiter.as_slice()).then_some(())?;
         let mut out = format!("ALTER DATABASE {} CHARACTER SET ", self.target).into_bytes();
         out.extend_from_slice(&rest[..charset]);
         out.extend_from_slice(b" COLLATE ");
         out.extend_from_slice(&after[..collation]);
         out.push(b' ');
-        out.extend_from_slice(&self.delimiter);
+        out.extend_from_slice(&self.lex.delimiter);
         Some(out)
     }
 
     /// `CREATE EVENT` as the dump client prints it, made disabled. An event
-    /// line whose form is not understood is an error, never passed on.
+    /// statement whose form is not understood is an error, never passed on.
     fn event(&mut self, line: &[u8], complete: bool) -> io::Result<Vec<u8>> {
         let odd = || fail("an event of the dump is in a form the restore does not know");
         let mut at = EVENT_PREFIX.len();
@@ -138,11 +429,12 @@ impl<W: Write> RestoreFilter<W> {
                 if complete {
                     odd()
                 } else {
-                    fail("the status of an event is not in the first 4 KiB of its line")
+                    fail("the status of an event is not in the first 4 KiB of its statement")
                 }
             })?;
         at += found + preserve.len();
         let mut out = line.to_vec();
+        self.object = Some(name.clone());
         if line[at..].starts_with(b"ENABLE ") {
             out.splice(at..at + b"ENABLE".len(), *b"DISABLE");
             self.enabled_events.push(name);
@@ -152,41 +444,421 @@ impl<W: Write> RestoreFilter<W> {
         Ok(out)
     }
 
-    /// One line, without its newline, to the client. `complete` is false for
-    /// the start of a line that is longer than `LOOK`.
-    fn decide(&mut self, complete: bool) -> io::Result<()> {
-        let line = std::mem::take(&mut self.line);
-        let mut out = None;
-        if self.header && line == SQL_LOG_BIN {
+    /// The assignment of `sql_mode` a `SET` makes, in the forms the dump
+    /// clients print; any other `SET` that names `sql_mode` is refused.
+    fn set_mode(&mut self, statement: &[u8], exec: bool) -> io::Result<()> {
+        let mut body = statement;
+        if let Some(rest) = body.strip_suffix(self.lex.delimiter.as_slice()) {
+            body = rest;
+        }
+        body = body.trim_ascii_end();
+        if exec {
+            body = body.strip_suffix(b"*/").ok_or_else(|| {
+                fail("a SET statement of the dump is in a form the restore does not know")
+            })?;
+        }
+        let flat: String = body
+            .iter()
+            .filter(|b| !is_space(**b))
+            .map(|b| char::from(b.to_ascii_lowercase()))
+            .collect();
+        if !flat.contains("sql_mode") {
             return Ok(());
         }
-        if line.starts_with(b"CREATE TABLE") || line.starts_with(b"DELIMITER") {
+        let odd = || fail("sql_mode is set in a form the restore does not know");
+        let rest = flat.strip_prefix("set").ok_or_else(odd)?;
+        let mode = &mut self.lex.mode;
+        if rest == "sql_mode=@saved_sql_mode" {
+            *mode = self.lex.saved.ok_or_else(odd)?;
+        } else if rest == "@saved_sql_mode=@@sql_mode" {
+            self.lex.saved = Some(*mode);
+        } else if rest == "sql_mode=@old_sql_mode" {
+            *mode = self.lex.old.ok_or_else(odd)?;
+        } else if let Some(list) = rest
+            .strip_prefix("@old_sql_mode=@@sql_mode,sql_mode='")
+            .and_then(|r| r.strip_suffix('\''))
+        {
+            let next = mode_of(list).ok_or_else(odd)?;
+            self.lex.old = Some(*mode);
+            *mode = next;
+        } else if let Some(list) = rest
+            .strip_prefix("sql_mode='")
+            .and_then(|r| r.strip_suffix('\''))
+        {
+            *mode = mode_of(list).ok_or_else(odd)?;
+        } else {
+            return Err(odd());
+        }
+        Ok(())
+    }
+
+    /// Judges the start of a statement: the form it is in decides whether it
+    /// is passed on, passed on changed, or stopped.
+    fn judge(&mut self, head: &[u8], complete: bool) -> io::Result<Judged> {
+        if self.header && head == SQL_LOG_BIN {
+            return Ok(Judged::Drop);
+        }
+        if head.starts_with(b"CREATE TABLE") {
             self.header = false;
         }
-        if let Some(delimiter) = line.strip_prefix(b"DELIMITER ") {
-            self.delimiter = delimiter.strip_suffix(b"\r").unwrap_or(delimiter).to_vec();
-        } else if line.starts_with(EVENT_PREFIX) {
-            out = Some(self.event(&line, complete)?);
-        } else if complete {
-            out = self.alter_database(&line);
+        if head.starts_with(EVENT_PREFIX) {
+            return Ok(Judged::Replace(self.event(head, complete)?));
         }
-        self.inner.write_all(out.as_deref().unwrap_or(&line))?;
-        if complete {
-            self.inner.write_all(b"\n")?;
+        if head.starts_with(b"ALTER DATABASE ") {
+            return self
+                .alter_database(head)
+                .map(Judged::Replace)
+                .ok_or_else(|| {
+                    fail("an ALTER DATABASE statement of the dump is not the one the dump client prints")
+                });
         }
-        self.line = line;
-        self.line.clear();
+        let opened = exec_open(head);
+        let text = &head[opened.unwrap_or(0)..];
+        if !known_start(text) {
+            let shown: String = String::from_utf8_lossy(&head[..head.len().min(40)])
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            return Err(fail(&format!(
+                "the dump has a statement the restore does not know, starting with: {shown}"
+            )));
+        }
+        if text.starts_with(b"SET ") {
+            if !complete {
+                return Err(fail("a SET statement of the dump is longer than 4 KiB"));
+            }
+            self.set_mode(text, opened.is_some())?;
+        }
+        self.object = object_name(head);
+        Ok(Judged::Keep)
+    }
+
+    /// Holds the first `LOOK` bytes of a statement until its form is judged.
+    fn decide(&mut self, complete: bool) -> io::Result<()> {
+        let mut head = std::mem::take(&mut self.head);
+        self.holding = false;
+        #[cfg(test)]
+        {
+            self.max_head = self.max_head.max(head.len());
+        }
+        match self.judge(&head, complete)? {
+            Judged::Keep => self.out.extend_from_slice(&head),
+            Judged::Replace(text) => self.out.extend_from_slice(&text),
+            Judged::Drop => {}
+        }
+        head.clear();
+        self.head = head;
+        Ok(())
+    }
+
+    fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if !self.lex.empty {
+            self.cur.extend_from_slice(bytes);
+        }
+        let mut rest = bytes;
+        while self.holding && !rest.is_empty() {
+            let room = LOOK - self.head.len();
+            let (now, later) = rest.split_at(room.min(rest.len()));
+            self.head.extend_from_slice(now);
+            rest = later;
+            if self.head.len() >= LOOK {
+                self.decide(false)?;
+            }
+        }
+        self.out.extend_from_slice(rest);
+        Ok(())
+    }
+
+    fn begin_statement(&mut self) {
+        self.lex.empty = false;
+        self.holding = true;
+        self.head.clear();
+        self.ref_seen = false;
+        self.object = None;
+    }
+
+    /// The statement is over: its delimiter was read, or the dump ended.
+    fn end_statement(&mut self) -> io::Result<()> {
+        if self.holding {
+            self.decide(true)?;
+        }
+        if self.ref_seen
+            && let Some(name) = self.object.take()
+        {
+            self.ref_total += 1;
+            if self.refs.len() < MAX_REFS {
+                self.refs.push(name);
+            }
+        }
+        self.ref_seen = false;
+        self.object = None;
+        self.word.clear();
+        #[cfg(test)]
+        if !self.lex.empty {
+            let done = std::mem::take(&mut self.cur);
+            self.splits.push(done);
+        }
+        self.lex.empty = true;
+        Ok(())
+    }
+
+    /// `DELIMITER x` at the start of a statement, in the form the dump
+    /// clients print; the client takes the whole line.
+    fn delimiter_command(&mut self, la: &[u8], last: bool) -> io::Result<usize> {
+        let window = &la[..la.len().min(AHEAD)];
+        let line = match window.iter().position(|&b| b == b'\n') {
+            Some(end) => end,
+            None if last && la.len() <= AHEAD => la.len(),
+            None => return Err(fail("a DELIMITER line of the dump is too long")),
+        };
+        let arg = la[..line].strip_prefix(b"DELIMITER ").ok_or_else(|| {
+            fail("a DELIMITER command of the dump is in a form the restore does not know")
+        })?;
+        let arg = arg.strip_suffix(b"\r").unwrap_or(arg);
+        if arg.is_empty() || arg.len() > 16 || !arg.iter().all(|b| DELIMITER_BYTES.contains(b)) {
+            return Err(fail(
+                "the dump sets a statement delimiter the restore does not know",
+            ));
+        }
+        self.lex.delimiter = arg.to_vec();
+        self.header = false;
+        let taken = (line + 1).min(la.len());
+        self.emit(&la[..taken])?;
+        Ok(taken)
+    }
+
+    /// A line that starts with `delimiter` while a statement is open: the
+    /// client may or may not take it for the command, so the dump is refused.
+    fn after_newline(&self, next: &[u8]) -> io::Result<()> {
+        let at = next
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let line = &next[at..];
+        if starts_with_ci(line, b"delimiter") && !line.get(9).is_some_and(|&b| is_word(b)) {
+            return Err(fail(
+                "a line of the dump starts with DELIMITER inside a statement",
+            ));
+        }
+        Ok(())
+    }
+
+    fn note_ref(&mut self) {
+        self.ref_seen = true;
+    }
+
+    /// The byte after a name made of `word` characters.
+    fn word_ends(&mut self, next: u8) {
+        let name = self.source.trim_matches('`').as_bytes();
+        if next == b'.'
+            && !self.word.is_empty()
+            && self.word == name
+            && self.source.bytes().all(|b| b == b'`' || is_word(b))
+        {
+            self.note_ref();
+        }
+        self.word.clear();
+    }
+
+    /// The run of bytes that need no per-byte attention in this state.
+    fn plain_run(&self, rest: &[u8]) -> usize {
+        let l = &self.lex;
+        if l.line_comment {
+            rest.iter().position(|&b| b == b'\n')
+        } else if l.quote != 0 && l.quote != b'`' {
+            rest.iter().position(|&b| b == l.quote || b == b'\\')
+        } else if l.block {
+            rest.iter().position(|&b| b == b'*' || b == b'/')
+        } else {
+            Some(0)
+        }
+        .unwrap_or(rest.len())
+    }
+
+    /// Reads one byte, or the few that make one token, the way the client
+    /// does, and returns how many it took.
+    fn step(&mut self, la: &[u8]) -> io::Result<usize> {
+        let c = la[0];
+        let get = |i: usize| la.get(i).copied().unwrap_or(0);
+        let mariadb = self.client == Client::Mariadb;
+
+        if self.lex.line_comment {
+            self.emit(&la[..1])?;
+            if c == b'\n' {
+                self.lex.line_comment = false;
+                if !self.lex.empty {
+                    self.after_newline(&la[1..])?;
+                }
+            }
+            return Ok(1);
+        }
+
+        let quote = self.lex.quote;
+        if quote != 0 {
+            let escapes = quote != b'`'
+                && !(quote == b'"' && self.lex.mode.ansi_quotes)
+                && !self.lex.mode.no_backslash_escapes;
+            if c == b'\\' && escapes {
+                let n = la.len().min(2);
+                self.emit(&la[..n])?;
+                return Ok(n);
+            }
+            if quote == b'`' && self.quoted.len() <= self.source.len() {
+                self.quoted.push(c);
+            }
+            if c == quote {
+                self.lex.quote = 0;
+                if quote == b'`' && get(1) != b'`' {
+                    if self.quoted == self.source.as_bytes() && get(1) == b'.' {
+                        self.note_ref();
+                    }
+                    self.quoted.clear();
+                }
+            }
+            self.emit(&la[..1])?;
+            return Ok(1);
+        }
+
+        let block = self.lex.block;
+        if !block && c == b'\\' {
+            return Err(fail("the dump has a backslash outside a literal"));
+        }
+        if !block && la.starts_with(&self.lex.delimiter) {
+            if self.lex.exec {
+                return Err(fail(
+                    "the dump has the statement delimiter inside an executable comment",
+                ));
+            }
+            let n = self.lex.delimiter.len();
+            self.word_ends(c);
+            self.emit(&la[..n])?;
+            self.end_statement()?;
+            return Ok(n);
+        }
+        let dash = c == b'-' && get(1) == b'-' && (la.len() < 3 || is_space(get(2)));
+        if !block && (c == b'#' || dash) {
+            self.word_ends(c);
+            self.lex.line_comment = true;
+            self.emit(&la[..1])?;
+            return Ok(1);
+        }
+        let opens_exec = c == b'/'
+            && get(1) == b'*'
+            && (get(2) == b'!' || (mariadb && get(2) == b'M' && get(3) == b'!'));
+        if c == b'/' && get(1) == b'*' && !opens_exec {
+            if self.lex.exec {
+                return Err(fail("the dump has a comment inside an executable comment"));
+            }
+            self.word_ends(c);
+            self.lex.block = true;
+            self.emit(&la[..2])?;
+            return Ok(2);
+        }
+        if block && !self.lex.exec && c == b'*' && get(1) == b'/' {
+            self.lex.block = false;
+            self.emit(&la[..2])?;
+            return Ok(2);
+        }
+
+        if !block && self.lex.empty {
+            if is_space(c) {
+                self.emit(&la[..1])?;
+                return Ok(1);
+            }
+            if starts_with_ci(la, b"delimiter") {
+                return self.delimiter_command(la, la.len() < AHEAD);
+            }
+            self.begin_statement();
+        }
+        if opens_exec {
+            if self.lex.exec && !block {
+                return Err(fail(
+                    "the dump has an executable comment inside an executable comment",
+                ));
+            }
+            self.lex.exec = true;
+        } else if self.lex.exec && c == b'*' && get(1) == b'/' {
+            self.lex.exec = false;
+        }
+        if !block {
+            if matches!(c, b'\'' | b'"' | b'`') {
+                self.word_ends(c);
+                self.lex.quote = c;
+                if c == b'`' {
+                    self.quoted.clear();
+                    self.quoted.push(c);
+                }
+            } else if is_word(c) {
+                if self.word.len() <= self.source.len() {
+                    self.word.push(c);
+                }
+            } else {
+                self.word_ends(c);
+            }
+            if c == b'\n' {
+                self.after_newline(&la[1..])?;
+            }
+        }
+        self.emit(&la[..1])?;
+        Ok(1)
+    }
+
+    /// Reads what is received, all of it at the end.
+    fn run(&mut self, last: bool) -> io::Result<()> {
+        let buf = std::mem::take(&mut self.ahead);
+        let mut at = 0;
+        if self.first {
+            if !last && buf.len() < SANDBOX.len() {
+                self.ahead = buf;
+                return Ok(());
+            }
+            self.first = false;
+            if buf.starts_with(SANDBOX) {
+                self.out.extend_from_slice(SANDBOX);
+                at = SANDBOX.len();
+            }
+        }
+        while at < buf.len() {
+            let rest = &buf[at..];
+            let n = self.plain_run(rest);
+            if n > 0 {
+                self.emit(&rest[..n])?;
+                at += n;
+                continue;
+            }
+            if !last && rest.len() < AHEAD {
+                break;
+            }
+            at += self.step(rest)?;
+        }
+        self.ahead = buf[at..].to_vec();
+        Ok(())
+    }
+
+    fn drain(&mut self) -> io::Result<()> {
+        let out = std::mem::take(&mut self.out);
+        self.inner.write_all(&out)?;
+        self.out = out;
+        self.out.clear();
         Ok(())
     }
 
     pub(crate) fn finish(mut self) -> io::Result<FilterReport> {
-        if !self.line.is_empty() {
-            self.decide(true)?;
+        self.run(true)?;
+        if self.lex.quote != 0 || self.lex.block {
+            return Err(fail("the dump ends inside a literal or a comment"));
         }
+        if !self.lex.empty {
+            self.end_statement()?;
+        }
+        self.drain()?;
         self.inner.flush()?;
         Ok(FilterReport {
             enabled_events: std::mem::take(&mut self.enabled_events),
             completed: self.tail.completed(),
+            source_refs: std::mem::take(&mut self.refs),
+            source_ref_total: self.ref_total,
         })
     }
 }
@@ -194,34 +866,9 @@ impl<W: Write> RestoreFilter<W> {
 impl<W: Write> Write for RestoreFilter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.tail.push(buf);
-        let mut rest = buf;
-        while !rest.is_empty() {
-            if self.rest_of_long_line {
-                let end = rest.iter().position(|&b| b == b'\n').map(|i| i + 1);
-                let (now, later) = rest.split_at(end.unwrap_or(rest.len()));
-                self.inner.write_all(now)?;
-                self.rest_of_long_line = end.is_none();
-                rest = later;
-                continue;
-            }
-            let room = LOOK - self.line.len();
-            let window = &rest[..room.min(rest.len())];
-            match window.iter().position(|&b| b == b'\n') {
-                Some(i) => {
-                    self.line.extend_from_slice(&window[..i]);
-                    rest = &rest[i + 1..];
-                    self.decide(true)?;
-                }
-                None => {
-                    self.line.extend_from_slice(window);
-                    rest = &rest[window.len()..];
-                    if self.line.len() == LOOK {
-                        self.decide(false)?;
-                        self.rest_of_long_line = true;
-                    }
-                }
-            }
-        }
+        self.ahead.extend_from_slice(buf);
+        self.run(false)?;
+        self.drain()?;
         Ok(buf.len())
     }
 
@@ -236,14 +883,14 @@ mod tests {
 
     use super::*;
 
-    const MYSQL_HEAD: &str = "-- MySQL dump 10.13  Distrib 8.4.3, for Linux (x86_64)\n\n/*!50503 SET NAMES utf8mb4 */;\nSET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;\nSET @@SESSION.SQL_LOG_BIN= 0;\n\nSET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ 'abc:1-5';\n\nDROP TABLE IF EXISTS `t`;\nCREATE TABLE `t` (\n  `id` int NOT NULL\n);\nINSERT INTO `t` VALUES (1);\nSET @@SESSION.SQL_LOG_BIN= 0;\nSET @@SESSION.SQL_LOG_BIN = @MYSQLDUMP_TEMP_LOG_BIN;\n-- Dump completed\n";
+    const MYSQL_HEAD: &str = "-- MySQL dump 10.13  Distrib 8.4.3, for Linux (x86_64)\n\n/*!50503 SET NAMES utf8mb4 */;\nSET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;\nSET @@SESSION.SQL_LOG_BIN= 0;\n\n/*  SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ 'abc:1-5';*/;\n\nDROP TABLE IF EXISTS `t`;\nCREATE TABLE `t` (\n  `id` int NOT NULL\n);\nINSERT INTO `t` VALUES (1);\nSET @@SESSION.SQL_LOG_BIN= 0;\nSET @@SESSION.SQL_LOG_BIN = @MYSQLDUMP_TEMP_LOG_BIN;\n-- Dump completed\n";
 
     const SWITCH: &str = "ALTER DATABASE `shop` CHARACTER SET latin1 COLLATE latin1_swedish_ci";
     const EVENT: &str = "/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`localhost`*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 SECOND STARTS '2026-12-02 14:31:17' ON COMPLETION NOT PRESERVE ENABLE DO insert into t values (2,'a','b') */ ;;";
 
     fn filtered(input: &str) -> (String, FilterReport) {
         let mut out = Vec::new();
-        let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy").unwrap();
+        let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mysql).unwrap();
         filter.write_all(input.as_bytes()).unwrap();
         let report = filter.finish().unwrap();
         (String::from_utf8(out).unwrap(), report)
@@ -251,7 +898,7 @@ mod tests {
 
     fn event_block() -> String {
         format!(
-            "DELIMITER ;;\n{SWITCH} ;;\nSET x ;;\n{EVENT}\nSET y ;;\n{SWITCH_BACK} ;;\nDELIMITER ;\n-- Dump completed\n",
+            "DELIMITER ;;\n{SWITCH} ;;\nSET @x = 1 ;;\n{EVENT}\nSET @y = 1 ;;\n{SWITCH_BACK} ;;\nDELIMITER ;\n-- Dump completed\n",
             SWITCH_BACK =
                 "ALTER DATABASE `shop` CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci"
         )
@@ -288,7 +935,7 @@ mod tests {
 
         for delimiter in [";;;", "|", ";;"] {
             let block = format!(
-                "DELIMITER {delimiter}\n{SWITCH} {delimiter}\nCREATE PROCEDURE p() BEGIN SELECT 1; END {delimiter}\nDELIMITER ;\n"
+                "DELIMITER {delimiter}\n{SWITCH} {delimiter}\n{PROC} BEGIN SELECT 1; END {delimiter}\nDELIMITER ;\n"
             );
             let (out, _) = filtered(&block);
             assert!(
@@ -303,14 +950,21 @@ mod tests {
 
     #[test]
     fn what_is_not_the_clients_line_is_not_touched() {
-        let body = format!(
-            "DELIMITER ;;\nCREATE PROCEDURE p() BEGIN\n{SWITCH};\nEND ;;\nDELIMITER ;\nALTER DATABASE `other` CHARACTER SET latin1 COLLATE latin1_swedish_ci ;\n{SWITCH} ;;\n"
-        );
+        let body =
+            format!("DELIMITER ;;\n{PROC}\nBEGIN\n{SWITCH};\nEND ;;\nDELIMITER ;\n{SWITCH} ;;\n");
         let (out, _) = filtered(&body);
         assert!(out.contains(&format!("\n{SWITCH};\nEND ;;")), "{out}");
-        assert!(out.contains("`other` CHARACTER SET"), "{out}");
-        // Outside any block the delimiter is `;`, so a `;;` line is not the client's.
-        assert!(out.ends_with(&format!("{SWITCH} ;;\n")), "{out}");
+        // Outside a block the delimiter is `;`: the client runs the statement
+        // and then an empty one.
+        assert!(
+            out.ends_with(
+                "ALTER DATABASE `shop_copy` CHARACTER SET latin1 COLLATE latin1_swedish_ci ;;\n"
+            ),
+            "{out}"
+        );
+        assert!(refused(
+            "ALTER DATABASE `other` CHARACTER SET latin1 COLLATE latin1_swedish_ci ;\n"
+        ));
     }
 
     #[test]
@@ -351,44 +1005,41 @@ mod tests {
             "/*!50106 CREATE*/ /*!50106 EVENT `e` ON COMPLETION PRESERVE MAYBE DO select 1 */ ;;\n",
             "/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`h` EVENT `e` PRESERVE ENABLE */ ;;\n",
         ] {
-            let mut filter = RestoreFilter::new(Vec::new(), "shop", "shop_copy").unwrap();
-            assert!(filter.write_all(line.as_bytes()).is_err(), "{line}");
+            assert!(refused(line), "{line}");
         }
         let mut long = EVENT.replace("ON SCHEDULE", &format!("ON SCHEDULE {}", " ".repeat(LOOK)));
         long.push('\n');
-        let mut filter = RestoreFilter::new(Vec::new(), "shop", "shop_copy").unwrap();
-        assert!(filter.write_all(long.as_bytes()).is_err());
+        assert!(refused(&long));
     }
 
     #[test]
     fn the_end_of_the_dump_decides_completed() {
-        assert!(filtered("INSERT 1;\n-- Dump completed\n").1.completed);
-        assert!(filtered("INSERT 1;\n-- Dump completed").1.completed);
-        assert!(!filtered("INSERT 1;\n").1.completed);
-        assert!(!filtered("-- Dump completed\nINSERT 1;\n").1.completed);
+        assert!(filtered("SET @a = 1;\n-- Dump completed\n").1.completed);
+        assert!(filtered("SET @a = 1;\n-- Dump completed").1.completed);
+        assert!(!filtered("SET @a = 1;\n").1.completed);
+        assert!(!filtered("-- Dump completed\nSET @a = 1;\n").1.completed);
         assert!(!filtered("").1.completed);
     }
 
     #[test]
     fn a_very_long_line_passes_in_a_few_kib() {
-        let line = format!("INSERT INTO t VALUES ('{}');\n", "x".repeat(8 << 20));
+        let line = format!("INSERT INTO `t` VALUES ('{}');\n", "x".repeat(8 << 20));
         let mut out = Vec::new();
-        let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy").unwrap();
+        let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mysql).unwrap();
         for chunk in line.as_bytes().chunks(64 << 10) {
             filter.write_all(chunk).unwrap();
-            assert!(
-                filter.line.capacity() <= 2 * LOOK,
-                "{}",
-                filter.line.capacity()
-            );
+            assert!(filter.head.capacity() <= 2 * LOOK);
+            assert!(filter.ahead.len() < AHEAD);
         }
+        assert!(filter.max_head <= LOOK);
         let report = filter.finish().unwrap();
         assert!(!report.completed);
         assert_eq!(out, line.as_bytes());
     }
 
     fn refused(input: &str) -> bool {
-        let mut filter = RestoreFilter::new(Vec::new(), "shop", "shop_copy").unwrap();
+        let mut filter =
+            RestoreFilter::new(Vec::new(), "shop", "shop_copy", Client::Mysql).unwrap();
         filter
             .write_all(input.as_bytes())
             .and_then(|()| filter.finish().map(|_| ()))
@@ -434,12 +1085,12 @@ mod tests {
         );
         assert!(out.contains(&format!("'a\\' ;; {SWITCH} ;;\n'")), "{out}");
 
-        assert!(refused(&format!(
+        assert!(refused(
             "DELIMITER ;;\n/*!50003 SET sql_mode = CONCAT('NO_', 'BACKSLASH_ESCAPES') */ ;;\n"
-        )));
-        assert!(refused(&format!(
+        ));
+        assert!(refused(
             "DELIMITER ;;\n/*!50003 SET @@session.sql_mode = 'NO_BACKSLASH_ESCAPES' */ ;;\n"
-        )));
+        ));
     }
 
     #[test]
@@ -483,7 +1134,7 @@ mod tests {
 
     fn fixture() -> String {
         format!(
-            "{MYSQL_HEAD}{}\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\nDELIMITER ;\n-- Dump completed\n",
+            "{MYSQL_HEAD}INSERT INTO `t` VALUES ('{}');\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\nDELIMITER ;\n-- Dump completed\n",
             "x".repeat(5000),
             "1,".repeat(3000)
         )
@@ -495,7 +1146,7 @@ mod tests {
             let input = fixture();
             let (whole, whole_report) = filtered(&input);
             let mut out = Vec::new();
-            let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy").unwrap();
+            let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mysql).unwrap();
             let mut rest = input.as_bytes();
             for size in sizes.iter().cycle() {
                 if rest.is_empty() {
