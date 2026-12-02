@@ -15,8 +15,8 @@ use lodestore_agent::db::{ClientRoots, DbHooks, DbJobs, FilePolicy};
 use lodestore_agent::discovery::Config;
 use lodestore_agent::jobs::JobHub;
 use lodestore_agent::jobs::restore::{RestoreOptions, run_restore_with};
-use lodestore_format::crypto::BlobId;
-use lodestore_format::db::{DbEngine, check_manifest, check_top};
+use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId};
+use lodestore_format::db::{DbEngine, GlobalsMode, check_manifest, check_top};
 use lodestore_format::pb::{Node, NodeType, Snapshot};
 use lodestore_format::reader::Reader;
 use lodestore_format::repo::Repository;
@@ -28,9 +28,9 @@ use lodestore_proto::agent::v1::plan_item::Kind;
 use lodestore_proto::agent::v1::restore_spec::Target;
 use lodestore_proto::agent::v1::server_message::Body as ServerBody;
 use lodestore_proto::agent::v1::{
-    AgentMessage, ChunkLoc, DatabaseKind, DatabaseTarget, JobAssign, JobFinished, JobOutcome,
-    JobSpec, PlanEntry, PlanItem, RestorePlanBatch, RestoreSpec, RestoreTotals, SourceInstance,
-    SourceSelector,
+    AgentMessage, ChunkLoc, DatabaseKind, DatabaseTarget, JobAssign, JobCancel, JobFinished,
+    JobOutcome, JobSpec, PlanEntry, PlanItem, RestorePlanBatch, RestoreSpec, RestoreTotals,
+    SourceInstance, SourceSelector,
 };
 use prost::Message;
 
@@ -45,12 +45,17 @@ fn finished(msgs: &[AgentMessage], id: &str) -> Option<JobFinished> {
 }
 
 async fn wait(hub: &JobHub, id: &str) -> JobFinished {
+    wait_all(hub, id).await.0
+}
+
+/// The end of the job and everything the agent sent about it.
+async fn wait_all(hub: &JobHub, id: &str) -> (JobFinished, Vec<AgentMessage>) {
     let mut all = Vec::new();
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         all.extend(hub.outbound());
         if let Some(done) = finished(&all, id) {
-            return done;
+            return (done, all);
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -71,8 +76,34 @@ pub(crate) struct TempPg {
     pub port: u16,
     pub account: String,
     bin: PathBuf,
-    child: Child,
+    data: PathBuf,
+    child: Option<Child>,
     ids: Option<(u32, u32)>,
+}
+
+fn spawn_postgres(
+    bin: &Path,
+    data: &Path,
+    socket_dir: &Path,
+    port: u16,
+    ids: Option<(u32, u32)>,
+) -> Child {
+    let mut cmd = Command::new(bin.join("postgres"));
+    cmd.args(["-D"])
+        .arg(data)
+        .arg("-k")
+        .arg(socket_dir)
+        .args(["-p", &port.to_string()])
+        .args(["-c", "listen_addresses=", "-c", "fsync=off"])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some((uid, gid)) = ids {
+        cmd.uid(uid).gid(gid);
+    }
+    cmd.spawn().unwrap()
 }
 
 fn newest_bin() -> PathBuf {
@@ -150,48 +181,97 @@ impl TempPg {
         assert!(status.success(), "initdb failed");
         let hba = data.join("pg_hba.conf");
         let rules = std::fs::read_to_string(&hba).unwrap();
-        std::fs::write(&hba, format!("local all backup scram-sha-256\n{rules}")).unwrap();
+        std::fs::write(
+            &hba,
+            format!("local all backup scram-sha-256\nlocal all limited scram-sha-256\n{rules}"),
+        )
+        .unwrap();
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
-        let child = run(
-            bin.join("postgres"),
-            &[
-                "-D",
-                data.to_str().unwrap(),
-                "-k",
-                socket_dir.to_str().unwrap(),
-                "-p",
-                &port.to_string(),
-                "-c",
-                "listen_addresses=",
-                "-c",
-                "fsync=off",
-            ],
-        )
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        let child = spawn_postgres(&bin, &data, &socket_dir, port, ids);
         let pg = TempPg {
             _dir: dir,
             socket_dir,
             port,
             account,
             bin,
-            child,
+            data,
+            child: Some(child),
             ids,
         };
+        pg.wait_ready();
+        pg
+    }
+
+    fn wait_ready(&self) {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while pg.try_psql("postgres", "SELECT 1").is_err() {
+        while self.try_psql("postgres", "SELECT 1").is_err() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "PostgreSQL did not start"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        pg
+    }
+
+    /// A clean shutdown, as `systemctl stop`.
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::INT);
+            }
+            let _ = child.wait();
+        }
+    }
+
+    /// The same cluster again: same data, socket and port.
+    pub fn restart(&mut self) {
+        self.stop();
+        self.child = Some(spawn_postgres(
+            &self.bin,
+            &self.data,
+            &self.socket_dir,
+            self.port,
+            self.ids,
+        ));
+        self.wait_ready();
+    }
+
+    /// `psql` that keeps running after this call; the caller kills it.
+    pub fn psql_background(&self, db: &str, sql: &str) -> Child {
+        let mut cmd = Command::new(self.bin.join("psql"));
+        cmd.args(["-X", "-A", "-t", "-q", "-h"])
+            .arg(&self.socket_dir)
+            .args(["-p", &self.port.to_string(), "-U", &self.account])
+            .args(["-d", db, "-c", sql])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some((uid, gid)) = self.ids {
+            cmd.uid(uid).gid(gid);
+        }
+        cmd.spawn().unwrap()
+    }
+
+    /// An empty directory the server may use as a tablespace.
+    pub fn tablespace_dir(&self, name: &str) -> PathBuf {
+        let dir = self.data.parent().unwrap().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some((uid, gid)) = self.ids {
+            std::os::unix::fs::chown(&dir, Some(uid), Some(gid)).unwrap();
+        }
+        dir
+    }
+
+    pub fn major(&self) -> u32 {
+        self.psql("postgres", "SHOW server_version_num")
+            .parse::<u32>()
+            .unwrap()
+            / 10000
     }
 
     fn try_psql(&self, db: &str, sql: &str) -> Result<String, String> {
@@ -258,49 +338,59 @@ impl TempPg {
         )
     }
 
-    /// A superuser `backup` that the cluster lets in only with a password
-    /// from a file, the file, and the `agent.yaml` that names it. Returns the
-    /// policy under which the agent accepts the file.
-    pub fn password_login(&self, secrets: &Path, agent: &TestAgent, password: &str) -> FilePolicy {
+    /// The role `role` (`backup` or `limited`, the two the cluster lets in by
+    /// password), created with `attrs`, a password file for it and the
+    /// `agent.yaml` that names the file. Returns the policy under which the
+    /// agent accepts the file, and the file.
+    pub fn password_login(
+        &self,
+        secrets: &Path,
+        agent: &TestAgent,
+        (role, attrs): (&str, &str),
+        password: &str,
+    ) -> (FilePolicy, PathBuf) {
         self.psql(
             "postgres",
-            &format!("CREATE ROLE backup LOGIN SUPERUSER PASSWORD '{password}'"),
+            &format!("CREATE ROLE {role} LOGIN {attrs} PASSWORD '{password}'"),
         );
         std::fs::create_dir_all(secrets).unwrap();
         std::fs::set_permissions(secrets, std::fs::Permissions::from_mode(0o700)).unwrap();
         let secrets = secrets.canonicalize().unwrap();
         let file = secrets.join("pgpass");
-        std::fs::write(&file, format!("*:*:*:backup:{password}\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_pgpass(&file, &format!("*:*:*:{role}:{password}\n"));
         std::fs::create_dir_all(&agent.paths.config_dir).unwrap();
         let yaml = agent.paths.agent_yaml();
         std::fs::write(
             &yaml,
             format!(
-                "databases:\n  postgres:\n    - port: {}\n      user: backup\n      password_file: {}\n",
+                "databases:\n  postgres:\n    - port: {}\n      user: {role}\n      password_file: {}\n",
                 self.port,
                 file.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o600)).unwrap();
-        FilePolicy {
+        let policy = FilePolicy {
             owner: rustix::process::geteuid().as_raw(),
             trust_from: secrets,
-        }
+        };
+        (policy, file)
     }
+}
+
+fn write_pgpass(file: &Path, content: &str) {
+    std::fs::write(file, content).unwrap();
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 impl Drop for TempPg {
     fn drop(&mut self) {
-        if let Some(pid) = rustix::process::Pid::from_raw(self.child.id() as i32) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::INT);
-        }
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 
 struct Plan {
+    globals: Vec<u8>,
     repo_id: [u8; 16],
     k_id: [u8; 32],
     batches: Vec<RestorePlanBatch>,
@@ -323,6 +413,7 @@ async fn plan_of(agent: &TestAgent, id: &BlobId, snapshot: &Snapshot) -> Plan {
     let mut index: HashMap<BlobId, u32> = HashMap::new();
     let mut items = Vec::new();
     let (mut files, mut bytes) = (0u64, 0u64);
+    let mut globals = Vec::new();
     while let Some(step) = walk.next(&mut reader).await.unwrap() {
         let PlanStep::Entry(mut node) = step else {
             continue;
@@ -332,6 +423,12 @@ async fn plan_of(agent: &TestAgent, id: &BlobId, snapshot: &Snapshot) -> Plan {
         files += 1;
         bytes += node.size;
         let found = reader.chunk_locations(&node).await.unwrap();
+        if node.name == b"globals.sql" {
+            for cid in &node.content {
+                let id: BlobId = cid.as_slice().try_into().unwrap();
+                globals.extend(reader.read_blob(&id, BLOB_TYPE_DATA).await.unwrap());
+            }
+        }
         for (cid, loc) in node.content.iter().zip(&found) {
             let pack = match index.get(&loc.pack_id) {
                 Some(p) => *p,
@@ -372,6 +469,7 @@ async fn plan_of(agent: &TestAgent, id: &BlobId, snapshot: &Snapshot) -> Plan {
         ..Default::default()
     };
     Plan {
+        globals,
         repo_id: ids.0,
         k_id: ids.1,
         batches: vec![RestorePlanBatch {
@@ -549,6 +647,7 @@ async fn db_pg_backup_restore_roundtrip() {
         "CREATE TABLE t (x int); INSERT INTO t VALUES (1), (2)",
     );
     let mut cut = Plan {
+        globals: plan.globals.clone(),
         batches: plan.batches.clone(),
         manifest: plan.manifest.clone(),
         ..plan
@@ -615,7 +714,12 @@ async fn db_pg_new_database_keeps_owner_and_closed_public() {
 
     let dir = tempfile::tempdir().unwrap();
     let agent = local_agent(&dir.path().join("agent")).await;
-    let policy = source.password_login(&dir.path().join("secrets"), &agent, "canary-9f2c");
+    let (policy, _) = source.password_login(
+        &dir.path().join("secrets"),
+        &agent,
+        ("backup", "SUPERUSER"),
+        "canary-9f2c",
+    );
     let hub = JobHub::open_with_tick(&agent.paths, &agent.agent_id, PAUSE).unwrap();
     hub.set_db(TempPg::jobs_for(&[&source, &target], policy));
 
@@ -697,5 +801,767 @@ async fn db_pg_new_database_keeps_owner_and_closed_public() {
             table_md5(&source, "shop", table),
             table_md5(&target, "shop_copy", table)
         );
+    }
+}
+
+fn hub_for(agent: &TestAgent, jobs: DbJobs) -> Arc<JobHub> {
+    let hub = JobHub::open_with_tick(&agent.paths, &agent.agent_id, PAUSE).unwrap();
+    hub.set_db(jobs);
+    hub
+}
+
+/// The plan of the snapshot of the database `db`.
+async fn plan_named(agent: &TestAgent, db: &str) -> Plan {
+    for entry in snapshots(agent).await {
+        if check_manifest(&entry.snapshot).unwrap().1.database == db {
+            return plan_of(agent, &entry.id, &entry.snapshot).await;
+        }
+    }
+    panic!("no snapshot of {db}");
+}
+
+fn shop(pg: &TempPg) {
+    pg.psql("postgres", "CREATE DATABASE shop");
+    pg.psql(
+        "shop",
+        "CREATE TABLE items (id int PRIMARY KEY, name text); \
+         INSERT INTO items SELECT g, 'item ' || g FROM generate_series(1, 200) g",
+    );
+}
+
+fn databases(pg: &TempPg) -> String {
+    pg.psql(
+        "postgres",
+        "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database",
+    )
+}
+
+fn open_records(agent: &TestAgent) -> usize {
+    std::fs::read_dir(agent.paths.state_dir.join("db-restore")).map_or(0, Iterator::count)
+}
+
+fn record_of(agent: &TestAgent, job: &str) -> serde_json::Value {
+    let path = agent.paths.state_dir.join(format!("db-restore/{job}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Whether a `tool` of this cluster (named by its socket directory in the
+/// command line) is running.
+fn client_running(pg: &TempPg, tool: &str) -> bool {
+    let socket = pg.socket_dir.to_string_lossy().into_owned();
+    std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+        let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&cmd);
+        text.split('\0')
+            .next()
+            .is_some_and(|a| a.rsplit('/').next() == Some(tool))
+            && text.contains(&socket)
+    })
+}
+
+async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until `pg_dump` of the job runs; a job that ends first is a failure.
+async fn until_dump_runs(pg: &TempPg, hub: &JobHub, id: &str) {
+    let mut seen = Vec::new();
+    until("pg_dump did not start", || {
+        seen.extend(hub.outbound());
+        assert!(
+            finished(&seen, id).is_none(),
+            "the job ended before pg_dump ran: {seen:?}"
+        );
+        client_running(pg, "pg_dump")
+    })
+    .await;
+}
+
+fn assign_backup(hub: &Arc<JobHub>, id: &str, sysid: &str, oid: &str) {
+    hub.handle(ServerBody::JobAssign(JobAssign {
+        job_id: id.into(),
+        spec: Some(JobSpec {
+            policy_name: "db".into(),
+            source: Some(SourceSelector {
+                r#type: "postgres".into(),
+                ..Default::default()
+            }),
+            instance: Some(SourceInstance {
+                key: format!("postgres/{sysid}/{oid}"),
+                vmid: 0,
+            }),
+            max_runtime_s: 600,
+            ..Default::default()
+        }),
+        restore: None,
+    }));
+}
+
+/// A session that holds `items` of `shop` locked until it is killed, so that
+/// `pg_dump` of `shop` connects and then waits.
+struct Blocker(Child);
+
+impl Blocker {
+    async fn lock_items(pg: &TempPg) -> Blocker {
+        let child = pg.psql_background(
+            "shop",
+            "BEGIN; LOCK TABLE items IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(600)",
+        );
+        until("the lock was not taken", || {
+            pg.psql(
+                "postgres",
+                "SELECT count(*) > 0 FROM pg_locks WHERE locktype = 'relation' AND granted \
+                 AND mode = 'AccessExclusiveLock' \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = 'shop')",
+            ) == "t"
+        })
+        .await;
+        Blocker(child)
+    }
+}
+
+impl Blocker {
+    /// The session ends only when the server is told to end it: a backend in
+    /// `pg_sleep` does not notice that its client is gone.
+    fn release(self, pg: &TempPg) {
+        pg.psql(
+            "postgres",
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE query LIKE '%pg_sleep(600)%' AND pid <> pg_backend_pid()",
+        );
+    }
+}
+
+impl Drop for Blocker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_backup_unknown_oid() {
+    let pg = TempPg::start();
+    shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(&agent, pg.jobs());
+    let done = backup(&hub, "backup-1", &pg.sysid(), "999999").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "source_not_found", "{done:?}");
+    assert!(snapshots(&agent).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_backup_cancel_leaves_no_snapshot() {
+    let pg = TempPg::start();
+    shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(&agent, pg.jobs());
+    let _blocker = Blocker::lock_items(&pg).await;
+
+    assign_backup(&hub, "backup-1", &pg.sysid(), &pg.oid("shop"));
+    until_dump_runs(&pg, &hub, "backup-1").await;
+    hub.handle(ServerBody::JobCancel(JobCancel {
+        job_id: "backup-1".into(),
+    }));
+    let done = wait(&hub, "backup-1").await;
+    assert_eq!(done.outcome, JobOutcome::Cancelled as i32, "{done:?}");
+    until("pg_dump is still running", || {
+        !client_running(&pg, "pg_dump")
+    })
+    .await;
+    assert!(snapshots(&agent).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_backup_renamed_during_dump() {
+    let pg = TempPg::start();
+    shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let mut jobs = pg.jobs();
+    jobs.hooks.delay_after = Some(("dumped", Duration::from_secs(5)));
+    let hub = hub_for(&agent, jobs);
+    let blocker = Blocker::lock_items(&pg).await;
+
+    assign_backup(&hub, "backup-1", &pg.sysid(), &pg.oid("shop"));
+    until_dump_runs(&pg, &hub, "backup-1").await;
+    blocker.release(&pg);
+    // Refused for as long as pg_dump is connected; allowed once it is done,
+    // while the agent waits before it looks at the database again.
+    until("the database could not be renamed", || {
+        pg.try_psql("postgres", "ALTER DATABASE shop RENAME TO shop_renamed")
+            .is_ok()
+    })
+    .await;
+    let done = wait(&hub, "backup-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_changed_during_dump", "{done:?}");
+    assert!(snapshots(&agent).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_existing_name() {
+    let pg = TempPg::start();
+    shop(&pg);
+    pg.psql("postgres", "CREATE DATABASE other");
+    pg.psql("other", "CREATE TABLE t (x int); INSERT INTO t VALUES (7)");
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(&agent, pg.jobs());
+    let done = backup(&hub, "backup-1", &pg.sysid(), &pg.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+    let (before, names) = (table_md5(&pg, "shop", "items"), databases(&pg));
+    for (n, name) in ["other", "shop"].into_iter().enumerate() {
+        let id = format!("restore-{n}");
+        let done = restore_into(
+            &agent,
+            &hub,
+            &id,
+            &plan,
+            db_target(&plan, name, &pg.sysid()),
+        )
+        .await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+        assert_eq!(done.error_code, "db_exists", "{done:?}");
+    }
+    assert_eq!(databases(&pg), names);
+    assert_eq!(table_md5(&pg, "shop", "items"), before);
+    assert_eq!(pg.psql("other", "SELECT x FROM t"), "7");
+    assert_eq!(open_records(&agent), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_in_place_disabled() {
+    let pg = TempPg::start();
+    shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(&agent, pg.jobs());
+    let done = backup(&hub, "backup-1", &pg.sysid(), &pg.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+    let (before, names) = (table_md5(&pg, "shop", "items"), databases(&pg));
+    let target = DatabaseTarget {
+        in_place: true,
+        ..db_target(&plan, "shop", &pg.sysid())
+    };
+    let done = restore_into(&agent, &hub, "restore-1", &plan, target).await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_in_place_disabled", "{done:?}");
+    assert_eq!(databases(&pg), names);
+    assert_eq!(table_md5(&pg, "shop", "items"), before);
+    assert_eq!(open_records(&agent), 0);
+    assert!(!client_running(&pg, "pg_restore"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_failure_drops_only_own_database() {
+    let (source, target) = (TempPg::start(), TempPg::start());
+    // The target has no tablespace `lonely`, so pg_restore fails after the
+    // whole dump arrived and the client exits non-zero.
+    let place = source.tablespace_dir("lonely_place");
+    source.psql(
+        "postgres",
+        &format!("CREATE TABLESPACE lonely LOCATION '{}'", place.display()),
+    );
+    source.psql("postgres", "CREATE DATABASE shop");
+    source.psql(
+        "shop",
+        "CREATE TABLE t (x int) TABLESPACE lonely; INSERT INTO t VALUES (1)",
+    );
+    target.psql("postgres", "CREATE DATABASE shop");
+    target.psql("postgres", "CREATE DATABASE keepme");
+    target.psql(
+        "keepme",
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1), (2)",
+    );
+    let names = databases(&target);
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(
+        &agent,
+        TempPg::jobs_for(&[&source, &target], FilePolicy::system()),
+    );
+    let done = backup(&hub, "backup-1", &source.sysid(), &source.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+
+    let target_db = db_target(&plan, "shop_failed", &target.sysid());
+    let done = restore_into(&agent, &hub, "restore-1", &plan, target_db).await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(
+        done.error_message.contains("shop_failed was removed"),
+        "{done:?}"
+    );
+    assert_eq!(databases(&target), names);
+    assert_eq!(target.psql("keepme", "SELECT count(*) FROM t"), "2");
+    assert_eq!(
+        target.psql(
+            "shop",
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"
+        ),
+        "0"
+    );
+    assert_eq!(source.psql("shop", "SELECT count(*) FROM t"), "1");
+    assert_eq!(open_records(&agent), 0);
+}
+
+fn outcome_code(record: &serde_json::Value) -> Option<&str> {
+    record["outcome"]["code"].as_str()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_restore_crash_repaired_at_start() {
+    let mut pg = TempPg::start();
+    shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let (policy, _) = pg.password_login(
+        &dir.path().join("secrets"),
+        &agent,
+        ("backup", "SUPERUSER"),
+        "Canary-Crash-77",
+    );
+    let jobs = TempPg::jobs_for(&[&pg], policy);
+    let hub = hub_for(&agent, jobs.clone());
+    let sysid = pg.sysid();
+    let done = backup(&hub, "backup-1", &sysid, &pg.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+
+    // The agent stops right after the database was created and recorded.
+    let mut crashing = jobs.clone();
+    crashing.hooks.stop_after = Some("restoring");
+    let crash_hub = hub_for(&agent, crashing);
+    let crash = async |id: &str, name: &str| {
+        let done = restore_into(
+            &agent,
+            &crash_hub,
+            id,
+            &plan,
+            db_target(&plan, name, &sysid),
+        )
+        .await;
+        assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+        assert!(databases(&pg).contains(name), "{name} was not created");
+    };
+    let repair =
+        || lodestore_agent::db::repair_at_start(&agent.paths, &jobs, Duration::from_secs(60));
+
+    crash("crash-1", "shop_a").await;
+    repair().await;
+    assert!(!databases(&pg).contains("shop_a"));
+    let record = record_of(&agent, "crash-1");
+    assert_eq!(
+        outcome_code(&record),
+        Some("db_restore_interrupted"),
+        "{record}"
+    );
+    assert!(
+        record["outcome"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("was removed"),
+        "{record}"
+    );
+
+    // A database of the same name but another identity is not ours to drop.
+    crash("crash-2", "shop_b").await;
+    pg.psql("postgres", "DROP DATABASE shop_b");
+    pg.psql("postgres", "CREATE DATABASE shop_b");
+    pg.psql("shop_b", "CREATE TABLE mine (x int)");
+    repair().await;
+    assert!(databases(&pg).contains("shop_b"));
+    assert_eq!(
+        pg.psql(
+            "shop_b",
+            "SELECT count(*) FROM pg_tables WHERE tablename = 'mine'"
+        ),
+        "1"
+    );
+    let record = record_of(&agent, "crash-2");
+    assert_eq!(
+        outcome_code(&record),
+        Some("db_restore_interrupted"),
+        "{record}"
+    );
+    let message = record["outcome"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("shop_b") && message.contains("was not touched"),
+        "{message}"
+    );
+
+    // The server is down while the agent starts: the record waits, and the
+    // next pass, with the server up, removes the database.
+    crash("crash-3", "shop_c").await;
+    pg.stop();
+    repair().await;
+    let waiting = record_of(&agent, "crash-3");
+    assert!(waiting["outcome"].is_null(), "{waiting}");
+    assert!(waiting["attempts"].as_u64().unwrap() >= 1, "{waiting}");
+    pg.restart();
+    repair().await;
+    assert!(!databases(&pg).contains("shop_c"));
+    let record = record_of(&agent, "crash-3");
+    assert_eq!(
+        outcome_code(&record),
+        Some("db_restore_interrupted"),
+        "{record}"
+    );
+}
+
+fn create_props_of(pg: &TempPg, db: &str) -> String {
+    let locale = if pg.major() >= 17 {
+        "datlocale"
+    } else {
+        "daticulocale"
+    };
+    pg.psql(
+        "postgres",
+        &format!(
+            "SELECT pg_encoding_to_char(encoding), datcollate, datctype, datlocprovider, coalesce({locale}, '') \
+             FROM pg_database WHERE datname = '{db}'"
+        ),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_meta_locale() {
+    let pg = TempPg::start();
+    shop(&pg);
+    let icu = pg
+        .try_psql(
+            "postgres",
+            "CREATE DATABASE shop_icu TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu \
+             ICU_LOCALE 'en-US' LC_COLLATE 'C' LC_CTYPE 'C'",
+        )
+        .is_ok();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(&agent, pg.jobs());
+    let sysid = pg.sysid();
+    let mut wanted = vec!["shop"];
+    wanted.extend(icu.then_some("shop_icu"));
+    for (n, db) in wanted.iter().enumerate() {
+        let done = backup(&hub, &format!("backup-{n}"), &sysid, &pg.oid(db)).await;
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    }
+    for (n, db) in wanted.into_iter().enumerate() {
+        let entry = snapshots(&agent)
+            .await
+            .into_iter()
+            .find(|e| check_manifest(&e.snapshot).unwrap().1.database == db)
+            .unwrap();
+        let (_, meta) = check_manifest(&entry.snapshot).unwrap();
+        let provider = if db == "shop" { "libc" } else { "icu" };
+        assert_eq!(meta.create["encoding"], "UTF8");
+        assert_eq!(meta.create["lc_collate"], "C");
+        assert_eq!(meta.create["lc_ctype"], "C");
+        assert_eq!(meta.create["locale_provider"], provider);
+        assert_eq!(meta.create.contains_key("locale"), provider == "icu");
+        let plan = plan_of(&agent, &entry.id, &entry.snapshot).await;
+        let copy = format!("{db}_copy");
+        let done = restore_into(
+            &agent,
+            &hub,
+            &format!("restore-{n}"),
+            &plan,
+            db_target(&plan, &copy, &sysid),
+        )
+        .await;
+        assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+        assert_eq!(create_props_of(&pg, &copy), create_props_of(&pg, db));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_globals_without_superuser() {
+    let pg = TempPg::start();
+    shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let (policy, _) = pg.password_login(
+        &dir.path().join("secrets"),
+        &agent,
+        ("limited", ""),
+        "Canary-Limited-4",
+    );
+    pg.psql(
+        "shop",
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO limited",
+    );
+    let hub = hub_for(&agent, TempPg::jobs_for(&[&pg], policy));
+    let done = backup(&hub, "backup-1", &pg.sysid(), &pg.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let entry = snapshots(&agent).await.remove(0);
+    let (_, meta) = check_manifest(&entry.snapshot).unwrap();
+    assert_eq!(meta.globals, Some(GlobalsMode::NoPasswords));
+    let plan = plan_of(&agent, &entry.id, &entry.snapshot).await;
+    let globals = String::from_utf8(plan.globals.clone()).unwrap();
+    assert!(globals.contains("CREATE ROLE limited"), "{globals}");
+    assert!(!globals.contains("PASSWORD"), "{globals}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_two_clusters() {
+    let (first, second) = (TempPg::start(), TempPg::start());
+    for (pg, marker) in [(&first, "first"), (&second, "second")] {
+        shop(pg);
+        pg.psql(
+            "shop",
+            &format!("CREATE TABLE marker AS SELECT '{marker}' AS which"),
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let hub = hub_for(
+        &agent,
+        TempPg::jobs_for(&[&first, &second], FilePolicy::system()),
+    );
+    let done = backup(&hub, "backup-1", &second.sysid(), &second.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+    let done = restore_into(
+        &agent,
+        &hub,
+        "restore-1",
+        &plan,
+        db_target(&plan, "shop_copy", &first.sysid()),
+    )
+    .await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    assert_eq!(
+        first.psql("shop_copy", "SELECT which FROM marker"),
+        "second"
+    );
+    assert_eq!(first.psql("shop", "SELECT which FROM marker"), "first");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_no_space() {
+    let (source, target) = (TempPg::start(), TempPg::start());
+    source.psql("postgres", "CREATE ROLE only_here");
+    shop(&source);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let mut jobs = TempPg::jobs_for(&[&source, &target], FilePolicy::system());
+    let hub = hub_for(&agent, jobs.clone());
+    let done = backup(&hub, "backup-1", &source.sysid(), &source.oid("shop")).await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+
+    jobs.hooks.free_bytes = Some(1 << 20);
+    let tight = hub_for(&agent, jobs);
+    let names = databases(&target);
+    let done = restore_into(
+        &agent,
+        &tight,
+        "restore-1",
+        &plan,
+        db_target(&plan, "shop_copy", &target.sysid()),
+    )
+    .await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_no_space", "{done:?}");
+    assert_eq!(databases(&target), names);
+    assert_eq!(
+        target.psql(
+            "postgres",
+            "SELECT count(*) FROM pg_roles WHERE rolname = 'only_here'"
+        ),
+        "0"
+    );
+    assert_eq!(open_records(&agent), 0);
+}
+
+/// What the agent and its clients let out, collected while a job runs.
+struct Leaks {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    sampler: std::thread::JoinHandle<std::collections::HashSet<Vec<u8>>>,
+    log: Log,
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Leaks {
+    fn start() -> Leaks {
+        use std::sync::atomic::Ordering;
+        static LOG: std::sync::OnceLock<Log> = std::sync::OnceLock::new();
+        let log = LOG
+            .get_or_init(|| {
+                let log = Log::default();
+                let sink = log.clone();
+                tracing::subscriber::set_global_default(
+                    tracing_subscriber::fmt()
+                        .with_max_level(tracing::Level::TRACE)
+                        .with_writer(move || sink.clone())
+                        .with_ansi(false)
+                        .finish(),
+                )
+                .unwrap();
+                log
+            })
+            .clone();
+        log.0.lock().unwrap().clear();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let sampler = std::thread::spawn(move || {
+            let mut seen = std::collections::HashSet::new();
+            while !flag.load(Ordering::Relaxed) {
+                for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+                    if let Ok(cmd) = std::fs::read(entry.path().join("cmdline")) {
+                        seen.insert(cmd);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            seen
+        });
+        Leaks { stop, sampler, log }
+    }
+
+    /// Every command line seen, and the log, as text.
+    fn finish(self) -> (String, String) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = self.sampler.join().unwrap();
+        let cmdlines: Vec<String> = seen
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).replace('\0', " "))
+            .collect();
+        let log = String::from_utf8_lossy(&self.log.0.lock().unwrap()).into_owned();
+        (cmdlines.join("\n"), log)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL server binaries"]
+async fn db_pg_password_file_canary() {
+    let pg = TempPg::start();
+    shop(&pg);
+    let dir = tempfile::tempdir().unwrap();
+    let agent = local_agent(&dir.path().join("agent")).await;
+    let password = "Canary-Password-91e7";
+    let (policy, file) = pg.password_login(
+        &dir.path().join("secrets"),
+        &agent,
+        ("backup", "SUPERUSER"),
+        password,
+    );
+    // A line that is no entry, an entry that matches nothing with a canary
+    // in each field, and the entry that works.
+    let canaries = [
+        password,
+        "Canary-Broken-line",
+        "Canary-Host",
+        "Canary-Port",
+        "Canary-Db",
+        "Canary-User",
+        "Canary-Other-Pw",
+    ];
+    write_pgpass(
+        &file,
+        &format!(
+            "Canary-Broken-line without colons\nCanary-Host:Canary-Port:Canary-Db:Canary-User:Canary-Other-Pw\n*:*:*:backup:{password}\n"
+        ),
+    );
+    let hub = hub_for(&agent, TempPg::jobs_for(&[&pg], policy.clone()));
+    let sysid = pg.sysid();
+
+    let leaks = Leaks::start();
+    assign_backup(&hub, "backup-1", &sysid, &pg.oid("shop"));
+    let (done, mut messages) = wait_all(&hub, "backup-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let plan = plan_named(&agent, "shop").await;
+    let target = db_target(&plan, "shop_copy", &sysid);
+    let spec = RestoreSpec {
+        snapshot_id: "db-snapshot".into(),
+        source_repo_id: plan.repo_id.to_vec(),
+        k_id: plan.k_id.to_vec(),
+        target: Some(Target::Database(target)),
+        ..Default::default()
+    };
+    let (batches, root) = (plan.batches.clone(), agent.repo_root.clone());
+    let options = RestoreOptions {
+        plan_pauses: vec![PAUSE; 3],
+        ..Default::default()
+    };
+    hub.start_restore_with("restore-1".into(), spec, move |ctx, spec| {
+        run_restore_with(
+            &ctx,
+            spec,
+            MemPlan(batches, 0),
+            StoreFetch(LocalFsStore::new(root)),
+            &options,
+        );
+    });
+    let (done, more) = wait_all(&hub, "restore-1").await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    messages.extend(more);
+    let (cmdlines, log) = leaks.finish();
+    assert!(
+        cmdlines.contains("pg_dump") && cmdlines.contains("pg_restore"),
+        "the sampler saw no client"
+    );
+    let events = format!("{messages:?}");
+    for canary in canaries {
+        for (what, text) in [
+            ("a command line", &cmdlines),
+            ("an event", &events),
+            ("the log", &log),
+        ] {
+            assert!(!text.contains(canary), "{canary} is in {what}");
+        }
+    }
+
+    // A wrong password: refused, and neither password is told.
+    let wrong = "Canary-Wrong-3c";
+    write_pgpass(
+        &file,
+        &format!("Canary-Broken-line\n*:*:*:backup:{wrong}\n"),
+    );
+    let leaks = Leaks::start();
+    assign_backup(&hub, "backup-2", &sysid, &pg.oid("shop"));
+    let (done, messages) = wait_all(&hub, "backup-2").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_access_denied", "{done:?}");
+    let (cmdlines, log) = leaks.finish();
+    let told = format!("{done:?} {messages:?} {cmdlines} {log}");
+    for canary in canaries.into_iter().chain([wrong]) {
+        assert!(!told.contains(canary), "{canary} was told");
     }
 }

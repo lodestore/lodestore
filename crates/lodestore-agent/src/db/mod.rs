@@ -29,6 +29,12 @@ pub(crate) const REPLACE_CRITICAL_BUDGET: Duration = Duration::from_secs(10 * 60
 pub(crate) const CRITICAL_DRAIN: Duration =
     Duration::from_secs(REPLACE_CRITICAL_BUDGET.as_secs() + 60);
 
+/// What the agent does at start about database restores an earlier run left
+/// unfinished: one repair pass over their records.
+pub async fn repair_at_start(paths: &crate::Paths, db: &DbJobs, budget: Duration) {
+    recovery::repair_at_start(paths, db, budget).await;
+}
+
 /// A job that ends before or instead of a snapshot or a restored database.
 pub(crate) type Refused = Box<JobFinished>;
 

@@ -72,31 +72,68 @@ struct Facts {
     encoding: String,
     collate: String,
     ctype: String,
+    /// `libc`, `icu` or `builtin`.
+    provider: &'static str,
+    /// The ICU or builtin locale; empty for `libc`.
+    locale: String,
     size: u64,
+}
+
+/// The column of `pg_database` that holds the ICU or builtin locale: it was
+/// `daticulocale` in 15 and 16 and is `datlocale` from 17.
+fn locale_column(major: u32) -> &'static str {
+    match major {
+        0..=14 => "NULL",
+        15..=16 => "d.daticulocale",
+        _ => "d.datlocale",
+    }
+}
+
+fn provider_column(major: u32) -> &'static str {
+    if major < 15 {
+        "'c'"
+    } else {
+        "d.datlocprovider"
+    }
+}
+
+fn provider_name(letter: &str) -> Option<&'static str> {
+    match letter {
+        "c" => Some("libc"),
+        "i" => Some("icu"),
+        "b" => Some("builtin"),
+        _ => None,
+    }
 }
 
 async fn read_facts(
     login: &PgLogin,
     clients: &PgClients,
+    major: u32,
     oid: u32,
 ) -> Result<Option<Facts>, super::QueryError> {
     let sql = format!(
         "SELECT d.datname, pg_catalog.pg_encoding_to_char(d.encoding), d.datcollate, d.datctype, \
-         pg_catalog.pg_database_size(d.oid) FROM pg_catalog.pg_database d WHERE d.oid = {oid};\n"
+         {}, coalesce({}, ''), pg_catalog.pg_database_size(d.oid) \
+         FROM pg_catalog.pg_database d WHERE d.oid = {oid};\n",
+        provider_column(major),
+        locale_column(major)
     );
     let fields = query(login, clients, "postgres", &sql, QUERY_TIMEOUT).await?;
     if fields.is_empty() {
         return Ok(None);
     }
     let text = |i: usize| fields.get(i).and_then(|f| text_of(f)).map(str::to_string);
-    let facts = (fields.len() == 5)
+    let facts = (fields.len() == 7)
         .then(|| {
             Some(Facts {
                 name: text(0)?,
                 encoding: text(1)?,
                 collate: text(2)?,
                 ctype: text(3)?,
-                size: text(4)?.parse().ok()?,
+                provider: provider_name(&text(4)?)?,
+                locale: text(5)?,
+                size: text(6)?.parse().ok()?,
             })
         })
         .flatten();
@@ -115,11 +152,16 @@ fn create_props(facts: &Facts) -> (BTreeMap<String, String>, Vec<(String, String
     };
     let mut create = BTreeMap::new();
     let mut warnings = Vec::new();
+    create.insert("locale_provider".to_string(), facts.provider.to_string());
+    let locale = (facts.provider != "libc").then_some(&facts.locale);
     for (key, value) in [
         ("encoding", &facts.encoding),
         ("lc_collate", &facts.collate),
         ("lc_ctype", &facts.ctype),
-    ] {
+    ]
+    .into_iter()
+    .chain(locale.map(|l| ("locale", l)))
+    {
         if fine(value) {
             create.insert(key.to_string(), value.clone());
         } else {
@@ -154,6 +196,39 @@ fn read_globals(
 }
 
 const MAX_OWNER_BYTES: usize = 63;
+
+/// `pg_dumpall --globals-only`; a role that may not read `pg_authid` gets the
+/// globals without the password hashes, and the snapshot says so.
+async fn read_cluster_globals(
+    login: &PgLogin,
+    clients: &PgClients,
+    stop: &StopFlag,
+) -> Result<(Vec<u8>, GlobalsMode), Refused> {
+    let attempt = |flags: &'static [&'static str]| {
+        let spec = client_spec(clients.pg_dumpall(), login, "postgres", flags)
+            .map_err(|e| dump_failed(&e.to_string()));
+        let flag = stop.flag();
+        async move {
+            let spec = spec?;
+            tokio::task::spawn_blocking(move || read_globals(&spec, flag))
+                .await
+                .map_err(|e| dump_failed(&e.to_string()))
+        }
+    };
+    let first = attempt(&["--globals-only"]).await?;
+    match first {
+        Ok(bytes) => Ok((bytes, GlobalsMode::Full)),
+        Err(why) if why.contains("pg_authid") => {
+            let bytes = attempt(&["--globals-only", "--no-role-passwords"])
+                .await?
+                .map_err(|why| dump_failed(&format!("pg_dumpall --globals-only failed: {why}")))?;
+            Ok((bytes, GlobalsMode::NoPasswords))
+        }
+        Err(why) => Err(dump_failed(&format!(
+            "pg_dumpall --globals-only failed: {why}"
+        ))),
+    }
+}
 
 fn dump_failed(text: &str) -> Refused {
     refuse("db_dump_failed", text)
@@ -193,7 +268,7 @@ pub(crate) async fn prepare(
     let clients = pg_clients(&db.clients, major, major)
         .await
         .map_err(|e| client_refused(&e))?;
-    let facts = read_facts(&login, &clients, oid)
+    let facts = read_facts(&login, &clients, major, oid)
         .await
         .map_err(|e| e.refused("cannot read the database"))?
         .ok_or_else(|| {
@@ -226,7 +301,7 @@ pub(crate) async fn prepare(
         ));
         None
     };
-    let meta = DbMeta {
+    let mut meta = DbMeta {
         engine: DbEngine::Postgres,
         database: facts.name.clone(),
         server_version: version,
@@ -244,18 +319,8 @@ pub(crate) async fn prepare(
     };
 
     let stop = StopFlag::watch(ctx.cancel_flag(), deadline);
-    let globals_spec = client_spec(
-        clients.pg_dumpall(),
-        &login,
-        "postgres",
-        &["--globals-only"],
-    )
-    .map_err(|e| dump_failed(&e.to_string()))?;
-    let flag = stop.flag();
-    let side = tokio::task::spawn_blocking(move || read_globals(&globals_spec, flag))
-        .await
-        .map_err(|e| dump_failed(&e.to_string()))?
-        .map_err(|why| dump_failed(&format!("pg_dumpall --globals-only failed: {why}")))?;
+    let (side, globals) = read_cluster_globals(&login, &clients, &stop).await?;
+    meta.globals = Some(globals);
 
     let dump_spec = client_spec(
         clients.pg_dump(),

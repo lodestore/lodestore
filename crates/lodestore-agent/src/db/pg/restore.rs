@@ -11,13 +11,13 @@ use lodestore_proto::agent::v1::{
 use super::props::{apply_new_props, close_new_database, extra_name};
 use super::roles::{ensure_roles, parse_globals_roles, role_exists};
 use super::{
-    Cluster, PgLogin, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_cluster,
-    major_of, query, text_of,
+    Cluster, FindError, PgLogin, QUERY_TIMEOUT, QueryError, client_refused, client_spec,
+    find_cluster, major_of, query, space_ok, text_of,
 };
 use crate::Paths;
 use crate::db::clients::PgClients;
 use crate::db::quote::{pg_ident, pg_literal, pg_text};
-use crate::db::recovery::{Record, Records, Repair, unrepaired};
+use crate::db::recovery::{Outcome, Record, Records, Repair, unrepaired};
 use crate::db::{DbJobs, Refused, refuse};
 use crate::db::{
     clients::pg_clients,
@@ -39,17 +39,10 @@ fn safe_property(value: &str) -> bool {
 
 /// `CREATE DATABASE` from `template0` with the properties of the snapshot;
 /// only values of the allowed characters ever reach the statement.
-fn create_sql(name: &str, files: &PlanFiles<'_>) -> Result<String, Refused> {
+fn create_sql(name: &str, files: &PlanFiles<'_>, major: u32) -> Result<String, Refused> {
     let ident = pg_ident(name).map_err(|e| refuse("restore_failed", &e.to_string()))?;
-    let mut sql = format!("CREATE DATABASE {ident} TEMPLATE template0");
-    for (key, word) in [
-        ("encoding", "ENCODING"),
-        ("lc_collate", "LC_COLLATE"),
-        ("lc_ctype", "LC_CTYPE"),
-    ] {
-        let Some(value) = files.meta.create.get(key) else {
-            continue;
-        };
+    let create = &files.meta.create;
+    let literal = |key: &str, value: &str| {
         if !safe_property(value) {
             return Err(refuse(
                 "restore_failed",
@@ -58,10 +51,103 @@ fn create_sql(name: &str, files: &PlanFiles<'_>) -> Result<String, Refused> {
                 ),
             ));
         }
-        let literal = pg_literal(value).map_err(|e| refuse("restore_failed", &e.to_string()))?;
-        sql.push_str(&format!(" {word} {literal}"));
+        pg_literal(value).map_err(|e| refuse("restore_failed", &e.to_string()))
+    };
+    let mut sql = format!("CREATE DATABASE {ident} TEMPLATE template0");
+    for (key, word) in [
+        ("encoding", "ENCODING"),
+        ("lc_collate", "LC_COLLATE"),
+        ("lc_ctype", "LC_CTYPE"),
+    ] {
+        if let Some(value) = create.get(key) {
+            sql.push_str(&format!(" {word} {}", literal(key, value)?));
+        }
+    }
+    // The provider is named even for libc: a template0 made by an ICU
+    // cluster would otherwise hand ICU to the new database.
+    let provider = create.get("locale_provider").map(String::as_str);
+    match (provider, major) {
+        (None, _) | (Some("libc"), ..15) => {}
+        (Some(provider @ ("libc" | "icu" | "builtin")), 15..) => {
+            sql.push_str(&format!(" LOCALE_PROVIDER {provider}"));
+            if let Some(locale) = create.get("locale") {
+                match provider {
+                    "icu" => sql.push_str(&format!(" ICU_LOCALE {}", literal("locale", locale)?)),
+                    "builtin" => {
+                        sql.push_str(&format!(" BUILTIN_LOCALE {}", literal("locale", locale)?));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (Some(other), _) => {
+            return Err(refuse(
+                "restore_failed",
+                &format!(
+                    "The locale provider {other} of the snapshot cannot be used by a PostgreSQL {major} server."
+                ),
+            ));
+        }
     }
     Ok(sql)
+}
+
+/// The free space the file system of `data_directory` has, by the agent's own
+/// `statvfs`; `None` if the server does not say where the directory is or the
+/// agent cannot look at it.
+async fn free_space(login: &PgLogin, clients: &PgClients) -> Option<u64> {
+    let fields = query(
+        login,
+        clients,
+        "postgres",
+        "SHOW data_directory;\n",
+        QUERY_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let dir = std::path::PathBuf::from(text_of(fields.first()?)?);
+    tokio::task::spawn_blocking(move || {
+        let stat = rustix::fs::statvfs(&dir).ok()?;
+        stat.f_bavail.checked_mul(stat.f_frsize)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Refuses a restore that would fill the disk of the server: a full disk
+/// stops the whole cluster, which is worse than a refused restore.
+async fn check_space(
+    ctx: &JobCtx,
+    login: &PgLogin,
+    clients: &PgClients,
+    need: u64,
+) -> Result<(), Refused> {
+    let free = match ctx.db().hooks.free_bytes {
+        Some(free) => Some(free),
+        None => free_space(login, clients).await,
+    };
+    match free {
+        Some(free) if !space_ok(free, need) => Err(refuse(
+            "db_no_space",
+            &format!(
+                "The file system of the data directory has {} MiB free; a restore of this snapshot needs about {} MiB and a GiB to spare.",
+                free >> 20,
+                (u128::from(need) * 11 / 10) >> 20
+            ),
+        )),
+        Some(_) => Ok(()),
+        None => {
+            ctx.event(
+                JobEventLevel::Warning,
+                "db_space_unknown",
+                b"",
+                "",
+                "The agent cannot tell how much space the data directory of the server has, so it did not check.",
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn exists(login: &PgLogin, clients: &PgClients, name: &str) -> Result<bool, QueryError> {
@@ -109,7 +195,6 @@ pub(crate) async fn restore_new(
 ) -> Result<DatabaseRestoreResult, Refused> {
     let db = ctx.db();
     let name = target.database.clone();
-    let create = create_sql(&name, &files)?;
     let Cluster { login, major, .. } = find_cluster(ctx.paths(), db, &target.server_id)
         .await
         .map_err(|e| {
@@ -129,6 +214,7 @@ pub(crate) async fn restore_new(
         .await
         .map_err(|e| client_refused(&e))?;
 
+    let create = create_sql(&name, &files, major)?;
     let taken = exists(&login, &clients, &name)
         .await
         .map_err(|e| e.refused("cannot look for the database"))?;
@@ -139,6 +225,7 @@ pub(crate) async fn restore_new(
         ));
     }
 
+    check_space(ctx, &login, &clients, files.meta.db_size).await?;
     let globals = std::str::from_utf8(&files.side).map_err(|_| {
         refuse(
             "restore_failed",
@@ -356,10 +443,60 @@ pub(crate) async fn replace(
     ))
 }
 
-/// Reports what a record left behind; removing the unfinished database is
-/// not part of this build.
-pub(crate) async fn repair_new(_paths: &Paths, _db: &DbJobs, record: &Record) -> Repair {
-    Repair::Done(unrepaired(record))
+fn interrupted(message: String) -> Repair {
+    Repair::Done(Outcome {
+        code: "db_restore_interrupted".into(),
+        message,
+        replaced: false,
+    })
+}
+
+/// Removes the database an interrupted restore into a new database left, if
+/// it is still the database that restore created: the oid of the record has
+/// to match. The server is found as a job finds it, with the credentials of
+/// `agent.yaml` read now; a server that cannot be reached, or that refuses
+/// the agent, leaves the record for the next try.
+pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> Repair {
+    let (Some(name), Some(oid)) = (record.created.as_deref(), record.created_oid) else {
+        return Repair::Done(unrepaired(record));
+    };
+    let cluster = match find_cluster(paths, db, &record.server).await {
+        Ok(cluster) => cluster,
+        Err(FindError::NotFound) => {
+            return Repair::Pending(
+                "no PostgreSQL cluster of this host has the identifier of the record".into(),
+            );
+        }
+        Err(FindError::Denied) => {
+            return Repair::Pending("the server did not let the agent in".into());
+        }
+        Err(FindError::Refused(refused)) => return Repair::Pending(refused.error_message),
+    };
+    let clients = match pg_clients(&db.clients, cluster.major, cluster.major).await {
+        Ok(clients) => clients,
+        Err(e) => return Repair::Pending(e.to_string()),
+    };
+    let login = cluster.login;
+    let sql = format!("SELECT datname FROM pg_catalog.pg_database WHERE oid = {oid};\n");
+    let found = match query(&login, &clients, "postgres", &sql, QUERY_TIMEOUT).await {
+        Ok(found) => found,
+        Err(e) => return Repair::Pending(e.text()),
+    };
+    let current = found.first().and_then(|f| text_of(f)).map(str::to_string);
+    match current {
+        Some(current) if current == name => match drop_own(&login, &clients, name, oid).await {
+            Ok(()) => interrupted(format!(
+                "The agent stopped while restoring into {name}. The unfinished database {name} was removed."
+            )),
+            Err(why) => Repair::Pending(why),
+        },
+        Some(current) => interrupted(format!(
+            "The agent stopped while restoring into {name}. The unfinished database is now named {current}; the agent left it alone. Drop it by hand."
+        )),
+        None => interrupted(format!(
+            "The agent stopped while restoring into {name}. The unfinished database is gone already; a database now named {name}, if there is one, is not the one the restore made and was not touched."
+        )),
+    }
 }
 
 pub(crate) async fn repair_replace(_paths: &Paths, _db: &DbJobs, record: &Record) -> Repair {

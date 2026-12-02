@@ -117,6 +117,14 @@ impl FindError {
     }
 }
 
+const SPACE_RESERVE: u128 = 1 << 30;
+
+/// Whether `free` bytes hold a restore of `need` bytes of dump: the dump
+/// size and a tenth more, and a gibibyte for the server's own writes.
+pub(crate) fn space_ok(free: u64, need: u64) -> bool {
+    u128::from(free) >= u128::from(need) * 11 / 10 + SPACE_RESERVE
+}
+
 pub(crate) fn major_of(version: &str) -> Option<u32> {
     let digits: String = version.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
@@ -300,4 +308,20 @@ pub(crate) fn client_spec(
         env: login.env(),
         account: login.account(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::space_ok;
+
+    #[test]
+    fn space_needs_the_dump_a_tenth_more_and_a_gibibyte() {
+        let gib = 1u64 << 30;
+        assert!(space_ok(gib, 0));
+        assert!(!space_ok(gib - 1, 0));
+        assert!(space_ok(11 * gib / 10 + gib, gib));
+        assert!(!space_ok(11 * gib / 10 + gib - 1, gib));
+        assert!(!space_ok(u64::MAX, u64::MAX));
+        assert!(space_ok(u64::MAX, u64::MAX / 2));
+    }
 }
