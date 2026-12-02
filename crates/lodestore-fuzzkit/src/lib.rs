@@ -24,6 +24,7 @@ use lodestore_format::crypto::{
     seal_provenance_body, seal_snapshot_body, seal_snapshot_key, seal_writer_marker_body,
 };
 use lodestore_format::ct::{self, CtMeta, IdMap};
+use lodestore_format::db::{self, DbEngine, DbMeta};
 use lodestore_format::error::Result;
 use lodestore_format::fs::idmap::{Direction, translate_acl, translate_caps};
 use lodestore_format::fs::restore::check_extents;
@@ -383,6 +384,30 @@ pub fn vm_layout(data: &[u8]) {
             Some(data),
             "a parsed disk list must be canonical"
         );
+    }
+}
+
+/// A hostile database manifest, source meta or root tree is refused or checks
+/// out; a parsed meta encodes back to the meta it came from, and a root that
+/// checks out holds a globals or grants file within its limit.
+pub fn db_layout(data: &[u8]) {
+    if let Ok(snapshot) = pb::Snapshot::decode(data) {
+        let _ = db::check_manifest(&snapshot);
+    }
+    if let Ok(claimed) = pb::Source::decode(data)
+        && let Ok((_, meta)) = source::decode(Some(&claimed))
+        && let Ok(parsed) = DbMeta::from_meta(&meta)
+    {
+        let again = parsed.to_meta().expect("a parsed database meta encodes");
+        assert_eq!(again, meta, "a database meta must encode to what it parsed");
+        assert_eq!(DbMeta::from_meta(&again).ok(), Some(parsed));
+    }
+    if let Ok(tree) = pb::Tree::decode(data) {
+        for engine in DbEngine::ALL {
+            if let Ok(files) = db::check_top(engine, &tree.nodes) {
+                assert!(files.side.size <= db::MAX_DB_SMALL_FILE as u64);
+            }
+        }
     }
 }
 
@@ -1044,6 +1069,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("source_decode", source_decode),
     ("image_layout", image_layout),
     ("ct_layout", ct_layout),
+    ("db_layout", db_layout),
     ("vm_layout", vm_layout),
     ("vm_record", vm_record),
     ("guest_config", guest_config),

@@ -124,6 +124,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "db_layout"
+path = "fuzz_targets/db_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "vm_layout"
 path = "fuzz_targets/vm_layout.rs"
 test = false
