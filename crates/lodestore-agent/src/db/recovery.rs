@@ -186,7 +186,6 @@ impl Records {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn update(
         &self,
         job_id: &str,

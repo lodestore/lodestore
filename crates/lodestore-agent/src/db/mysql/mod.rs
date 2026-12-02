@@ -28,6 +28,8 @@ use crate::jobs::db_restore::PlanFiles;
 
 pub(crate) mod dump;
 pub(crate) mod filter;
+mod objects;
+mod replace;
 pub(crate) mod restore;
 
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -269,16 +271,29 @@ pub(crate) async fn query(
     sql: &str,
     timeout: Duration,
 ) -> Result<Vec<Vec<Vec<u8>>>, QueryError> {
-    let spec = client_spec(
+    query_raw(
         server,
         clients,
-        &[
-            "--default-character-set=utf8mb4",
-            "--batch",
-            "--skip-column-names",
-        ],
-    );
-    let ran = run_buffered(&spec, timeout, Some(sql.as_bytes()))
+        sql.as_bytes(),
+        &["--default-character-set=utf8mb4"],
+        timeout,
+    )
+    .await
+}
+
+/// `query` for a script of bytes, with the options of the caller after the
+/// ones every query has; the definitions of objects are not always UTF-8.
+pub(crate) async fn query_raw(
+    server: &MyServer,
+    clients: &MyClients,
+    sql: &[u8],
+    options: &[&str],
+    timeout: Duration,
+) -> Result<Vec<Vec<Vec<u8>>>, QueryError> {
+    let mut extra = vec!["--batch", "--skip-column-names"];
+    extra.extend_from_slice(options);
+    let spec = client_spec(server, clients, &extra);
+    let ran = run_buffered(&spec, timeout, Some(sql))
         .await
         .map_err(|e| QueryError::Failed {
             code: None,
@@ -334,18 +349,20 @@ pub(crate) async fn restore(
     files: PlanFiles<'_>,
 ) -> Result<DatabaseRestoreResult, Refused> {
     if target.in_place {
-        return Err(refuse(
-            "restore_failed",
-            "Replacing a MySQL or MariaDB schema is not available in this agent build.",
-        ));
+        replace::replace(ctx, target, files).await
+    } else {
+        restore::restore_new(ctx, target, files).await
     }
-    restore::restore_new(ctx, target, files).await
 }
 
-/// Reports what a record left behind; the repair of a replacement is not
-/// part of this build.
-pub(crate) async fn repair(_paths: &Paths, _db: &DbJobs, record: &Record) -> Repair {
-    Repair::Done(unrepaired(record))
+/// A replacement is repaired as far as the agent can do it alone; a restore
+/// into a new schema only reports what it left behind.
+pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repair {
+    if record.mode == "replace" {
+        replace::repair(paths, db, record).await
+    } else {
+        Repair::Done(unrepaired(record))
+    }
 }
 
 #[cfg(test)]
