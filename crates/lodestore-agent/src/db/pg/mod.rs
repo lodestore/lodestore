@@ -21,6 +21,7 @@ use crate::discovery::{self, AUTH_RETRY_AFTER, Config, ProbeMemo, scan_databases
 
 pub(crate) mod dump;
 pub(crate) mod props;
+pub(crate) mod replace;
 pub(crate) mod restore;
 pub(crate) mod roles;
 

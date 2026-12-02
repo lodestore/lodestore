@@ -27,7 +27,7 @@ use crate::jobs::JobCtx;
 use crate::jobs::db_restore::PlanFiles;
 use crate::jobs::restore::stopped;
 
-const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 const DROP_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn safe_property(value: &str) -> bool {
@@ -39,7 +39,7 @@ fn safe_property(value: &str) -> bool {
 
 /// `CREATE DATABASE` from `template0` with the properties of the snapshot;
 /// only values of the allowed characters ever reach the statement.
-fn create_sql(name: &str, files: &PlanFiles<'_>, major: u32) -> Result<String, Refused> {
+pub(super) fn create_sql(name: &str, files: &PlanFiles<'_>, major: u32) -> Result<String, Refused> {
     let ident = pg_ident(name).map_err(|e| refuse("restore_failed", &e.to_string()))?;
     let create = &files.meta.create;
     let literal = |key: &str, value: &str| {
@@ -117,7 +117,7 @@ async fn free_space(login: &PgLogin, clients: &PgClients) -> Option<u64> {
 
 /// Refuses a restore that would fill the disk of the server: a full disk
 /// stops the whole cluster, which is worse than a refused restore.
-async fn check_space(
+pub(super) async fn check_space(
     ctx: &JobCtx,
     login: &PgLogin,
     clients: &PgClients,
@@ -163,7 +163,7 @@ async fn exists(login: &PgLogin, clients: &PgClients, name: &str) -> Result<bool
 /// Removes the database `name` if, and only if, it still has the oid it was
 /// created with; the check and the drop are one statement of the server.
 /// `Ok` means no database with that oid is left.
-async fn drop_own(
+pub(super) async fn drop_own(
     login: &PgLogin,
     clients: &PgClients,
     name: &str,
@@ -182,6 +182,36 @@ async fn drop_own(
         Some("0") => Ok(()),
         _ => Err("the database is still there".to_string()),
     }
+}
+
+/// The roles of the snapshot's `globals.sql` that the server lacks, created
+/// without login; the job tells which.
+pub(super) async fn create_roles(
+    ctx: &JobCtx,
+    login: &PgLogin,
+    clients: &PgClients,
+    globals: &[u8],
+) -> Result<(Vec<String>, u32), Refused> {
+    let globals = std::str::from_utf8(globals).map_err(|_| {
+        refuse(
+            "restore_failed",
+            "The globals of the snapshot are not text in UTF-8.",
+        )
+    })?;
+    let (created, total) = ensure_roles(login, clients, &parse_globals_roles(globals)?).await?;
+    if total > 0 {
+        ctx.event(
+            JobEventLevel::Info,
+            "db_roles_created",
+            b"",
+            "",
+            &format!(
+                "Created {total} roles that the snapshot names and this server lacks, without login, password or attributes: {}.",
+                created.join(", ")
+            ),
+        );
+    }
+    Ok((created, total))
 }
 
 fn already_there(text: &str) -> bool {
@@ -226,26 +256,7 @@ pub(crate) async fn restore_new(
     }
 
     check_space(ctx, &login, &clients, files.meta.db_size).await?;
-    let globals = std::str::from_utf8(&files.side).map_err(|_| {
-        refuse(
-            "restore_failed",
-            "The globals of the snapshot are not text in UTF-8.",
-        )
-    })?;
-    let (roles_created, roles_total) =
-        ensure_roles(&login, &clients, &parse_globals_roles(globals)?).await?;
-    if roles_total > 0 {
-        ctx.event(
-            JobEventLevel::Info,
-            "db_roles_created",
-            b"",
-            "",
-            &format!(
-                "Created {roles_total} roles that the snapshot names and this server lacks, without login, password or attributes: {}.",
-                roles_created.join(", ")
-            ),
-        );
-    }
+    let (roles_created, roles_total) = create_roles(ctx, &login, &clients, &files.side).await?;
     let owner_exists = match &files.meta.owner {
         Some(owner) => role_exists(&login, &clients, owner).await?,
         None => false,
@@ -400,7 +411,7 @@ async fn open_new(login: &PgLogin, clients: &PgClients, sql: &str) -> Result<(),
 
 /// Runs `pg_restore` and feeds it the dump; `Ok` only if the whole dump was
 /// written and the client exited with code 0.
-async fn stream_into_client(
+pub(super) async fn stream_into_client(
     ctx: &JobCtx,
     login: &PgLogin,
     clients: &PgClients,
@@ -433,14 +444,11 @@ fn verdict(copied: Result<u64, Refused>, ended: Result<(), RunError>) -> Result<
 }
 
 pub(crate) async fn replace(
-    _ctx: &JobCtx,
-    _target: &DatabaseTarget,
-    _files: PlanFiles<'_>,
+    ctx: &JobCtx,
+    target: &DatabaseTarget,
+    files: PlanFiles<'_>,
 ) -> Result<DatabaseRestoreResult, Refused> {
-    Err(refuse(
-        "restore_failed",
-        "Replacing a database is not available in this agent build.",
-    ))
+    super::replace::replace(ctx, target, files).await
 }
 
 fn interrupted(message: String) -> Repair {
@@ -497,10 +505,6 @@ pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> R
             "The agent stopped while restoring into {name}. The unfinished database is gone already; a database now named {name}, if there is one, is not the one the restore made and was not touched."
         )),
     }
-}
-
-pub(crate) async fn repair_replace(_paths: &Paths, _db: &DbJobs, record: &Record) -> Repair {
-    Repair::Done(unrepaired(record))
 }
 
 #[cfg(test)]

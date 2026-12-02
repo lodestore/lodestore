@@ -117,7 +117,6 @@ fn stop_refused(stop: Stop) -> Refused {
 
 /// What the plan of a database snapshot holds, with the manifest checked.
 pub(crate) struct PlanFiles<'a> {
-    #[allow(dead_code)]
     pub key: SourceKey,
     pub meta: DbMeta,
     pub side: Vec<u8>,
@@ -463,7 +462,6 @@ async fn restore<P: PlanSource, F: PackFetcher>(
     Ok((result, bytes))
 }
 
-#[allow(dead_code)]
 pub(crate) struct DerivedNames {
     pub temp: String,
     pub before: String,
@@ -472,7 +470,6 @@ pub(crate) struct DerivedNames {
 /// `{db}_restoring_{date}` and `{db}_before_restore_{date}`, with `_2` to
 /// `_9` when either is taken; names that do not fit `max_bytes` or are all
 /// taken are refused.
-#[allow(dead_code)]
 pub(crate) fn derived_names(
     db: &str,
     (year, month, day): (i32, u32, u32),
@@ -512,7 +509,6 @@ pub(crate) fn derived_names(
 }
 
 /// Today in UTC as year, month and day.
-#[allow(dead_code)]
 pub(crate) fn today_utc() -> (i32, u32, u32) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -301,7 +301,6 @@ pub(crate) enum Repair {
     Done(Outcome),
     /// The server cannot be reached, refused the login or did not answer;
     /// the text is already scrubbed.
-    #[allow(dead_code)]
     Pending(String),
 }
 
@@ -487,7 +486,7 @@ pub(crate) fn engine_branch(
         Box::pin(async move {
             match (record.engine.as_str(), record.mode.as_str()) {
                 ("postgres", "new") => pg::restore::repair_new(&paths, &db, &record).await,
-                ("postgres", "replace") => pg::restore::repair_replace(&paths, &db, &record).await,
+                ("postgres", "replace") => pg::replace::repair(&paths, &db, &record).await,
                 ("mysql" | "mariadb", _) => mysql::repair(&paths, &db, &record).await,
                 _ => Repair::Done(Outcome {
                     code: "db_restore_interrupted".into(),
