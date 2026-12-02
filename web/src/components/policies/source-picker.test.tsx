@@ -401,6 +401,60 @@ describe("Source picker", () => {
 		).toBeVisible();
 	});
 
+	it("keeps nonTransactional of a mysql policy and drops it with the type", async () => {
+		const validated = mockValidate({
+			type: "mysql",
+			databases: ["shop"],
+			nonTransactional: "lock",
+		});
+		mockOptions((request) => ({
+			...empty,
+			databases: ["app", "shop"].map((name) => ({
+				name,
+				source_type: request.source_type,
+				hosts: ["db-02"],
+			})),
+		}));
+		const user = await openForm(/MySQL/);
+		await loadYaml(user);
+
+		await user.click(await screen.findByRole("checkbox", { name: "app" }));
+		await waitFor(() =>
+			expect(lastSource(validated)).toEqual({
+				type: "mysql",
+				databases: ["app", "shop"],
+				nonTransactional: "lock",
+			}),
+		);
+
+		await user.click(screen.getByRole("radio", { name: /PostgreSQL/ }));
+		await waitFor(() => expect(lastSource(validated)?.type).toBe("postgres"));
+		expect(lastSource(validated)).not.toHaveProperty("nonTransactional");
+	});
+
+	it("saves a mysql policy without nonTransactional without the field", async () => {
+		const validated = mockValidate({ type: "mysql", databases: ["shop"] });
+		mockOptions((request) => ({
+			...empty,
+			databases: ["app", "shop"].map((name) => ({
+				name,
+				source_type: request.source_type,
+				hosts: ["db-02"],
+			})),
+		}));
+		const user = await openForm(/MySQL/);
+		await loadYaml(user);
+
+		await user.click(await screen.findByRole("checkbox", { name: "app" }));
+		await waitFor(() =>
+			expect(lastSource(validated)).toEqual({
+				type: "mysql",
+				databases: ["app", "shop"],
+			}),
+		);
+		expect(lastSource(validated)).not.toHaveProperty("nonTransactional");
+	});
+
 	it("keeps ticked values the agents no longer report", async () => {
 		const validated = mockValidate({ type: "proxmox-vm", vmids: [101, 150] });
 		mockOptions({
