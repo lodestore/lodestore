@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod clients;
 pub(crate) mod credentials;
 pub(crate) mod mysql;
 pub(crate) mod pg;
