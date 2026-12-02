@@ -1,35 +1,36 @@
 //! Database servers of this host, found by their local sockets.
 //!
-//! This is the one place where the agent, running as root, starts programs of
-//! the host: `psql` as the PostgreSQL account and `mysql` as root, both over
-//! a local socket and without a password. Each gets a constant argv with a constant read-only catalog
-//! query, a clean environment, `/` as working directory, no stdin, its own
-//! process group, a deadline and an output limit. Nothing read from a file or
-//! a reply ever reaches an argv.
+//! This is where the agent, running as root, asks the servers of the host what
+//! they hold: `psql` as the PostgreSQL account and `mysql` as root, both over
+//! a local socket and without a password, or, for a server with an entry in
+//! `agent.yaml`, with the same credentials file a backup uses. Each gets a
+//! constant catalog query, a clean environment, `/` as working directory, no
+//! stdin, its own process group, a deadline and an output limit (see
+//! `crate::db::process`). Nothing read from a file or a reply reaches an argv.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
-use std::io::{self, Read};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lodestore_format::source::SourceKey;
 use lodestore_proto::agent::v1::{Database, DatabaseKind, DatabaseServer};
-use rustix::process::{Pid, Signal, kill_process_group};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::mariadb_ids;
 use super::{Config, MAX_DATABASES, MAX_NAME_BYTES, MAX_SERVERS};
-use crate::hooks::terminate;
+use crate::db::credentials::{MyAuth, PgAuth, mysql_auth, pg_auth};
+use crate::db::mysql::{MyLogin, MyTool};
+use crate::db::pg::PgLogin;
+use crate::db::process::{Ran, RunError, Spec, run_buffered};
 
 /// One statement: before PostgreSQL 15 `-c` with several prints only the last
 /// result. Every object is schema-qualified and the session `search_path` is
@@ -42,27 +43,30 @@ pub(crate) const PG_SQL: &str = "SELECT 's', s.system_identifier::pg_catalog.tex
 /// `server_uuid` is what tells MySQL from MariaDB, which has no such variable.
 pub(crate) const MYSQL_SQL: &str = "SELECT 's', @@server_uuid, @@port, @@version; \
     SELECT 'd', schema_name FROM information_schema.schemata \
-    WHERE schema_name NOT IN ('information_schema', 'performance_schema', 'sys') \
+    WHERE schema_name NOT IN ('information_schema', 'performance_schema', 'sys', 'mysql') \
     ORDER BY schema_name LIMIT 1001";
-pub(crate) const MAX_COMMAND_OUTPUT: usize = 1 << 20;
-pub(crate) const MAX_COMMAND_STDERR: usize = 64 << 10;
-pub(crate) const COMMAND_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+/// MariaDB answers `MYSQL_SQL` with error 1193; this is what it can tell.
+pub(crate) const MARIADB_SQL: &str = "SELECT 's', @@port, @@version, @@datadir; \
+    SELECT 'd', schema_name FROM information_schema.schemata \
+    WHERE schema_name NOT IN ('information_schema', 'performance_schema', 'sys', 'mysql') \
+    ORDER BY schema_name LIMIT 1001";
 pub(crate) const MAX_PARALLEL_COMMANDS: usize = 4;
 pub(crate) const FS_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const AUTH_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-const MAX_EXCERPT_BYTES: usize = 256;
 const MAX_LOCK_BYTES: u64 = 4 << 10;
 const MAX_PG_VERSION_BYTES: u64 = 32;
 const PG_SOCKET: &str = ".s.PGSQL.";
 const MYSQL_NO_SERVER_UUID: u32 = 1193;
 const MYSQL_ACCESS_DENIED: [u32; 4] = [1045, 1698, 3118, 3955];
-const PG_ENV: [(&str, &str); 3] = [
-    ("PGPASSFILE", "/dev/null"),
-    ("PGCLIENTENCODING", "UTF8"),
-    ("PGOPTIONS", "-c search_path=pg_catalog"),
-];
+const PG_OPTIONS: (&str, &str) = ("PGOPTIONS", "-c search_path=pg_catalog");
+const PG_PEER_ENV: [(&str, &str); 2] = [("PGPASSFILE", "/dev/null"), ("PGCLIENTENCODING", "UTF8")];
+const MARIADB_CLIENT: &str = "/usr/bin/mariadb";
+const PLACEHOLDER_SERVER_ID: &str = "00000000-0000-4000-8000-000000000000";
 
 type Inode = (u64, u64);
+/// A socket, and the credentials file the login used: a server that refused
+/// one file is asked again at once when its entry names another.
+type Denied = (Inode, Option<PathBuf>);
 
 /// What the agent keeps between discovery runs: the sockets that refused
 /// the login, so a server that does not let the agent in is not asked again
@@ -71,7 +75,7 @@ type Inode = (u64, u64);
 #[derive(Clone)]
 pub(crate) struct ProbeMemo {
     retry_after: Duration,
-    denied: Arc<Mutex<HashMap<Inode, Instant>>>,
+    denied: Arc<Mutex<HashMap<Denied, Instant>>>,
     fs_busy: Arc<AtomicBool>,
 }
 
@@ -86,15 +90,15 @@ impl ProbeMemo {
         }
     }
 
-    fn denied_recently(&self, inode: Inode) -> bool {
+    fn denied_recently(&self, inode: Inode, file: Option<&Path>) -> bool {
         let mut denied = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
         denied.retain(|_, at| at.elapsed() < self.retry_after);
-        denied.contains_key(&inode)
+        denied.contains_key(&(inode, file.map(Path::to_path_buf)))
     }
 
-    fn deny(&self, inode: Inode) {
+    fn deny(&self, inode: Inode, file: Option<&Path>) {
         let mut denied = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
-        denied.insert(inode, Instant::now());
+        denied.insert((inode, file.map(Path::to_path_buf)), Instant::now());
     }
 }
 
@@ -471,15 +475,11 @@ fn account(name: &str) -> Option<(u32, u32)> {
     }
 }
 
-async fn scan_postgres(
-    config: &Config,
-    memo: &ProbeMemo,
-    pg: &Postgres,
-    account: (u32, u32),
-    timeout: Duration,
-) -> (DatabaseServer, bool) {
-    let port = pg.port.to_string();
-    let mut args: Vec<&OsStr> = [
+/// Peer login keeps the argv of a socket directory and the account of the
+/// cluster; a password file is handed to libpq by path and the agent stays
+/// root, as a backup does.
+fn psql_spec(config: &Config, login: &PgLogin) -> Result<Spec, crate::db::quote::NameError> {
+    let mut args: Vec<OsString> = [
         "-X",
         "-w",
         "-A",
@@ -489,12 +489,48 @@ async fn scan_postgres(
         "-0",
         "-v",
         "ON_ERROR_STOP=1",
-        "-h",
     ]
-    .map(OsStr::new)
-    .to_vec();
-    args.push(pg.dir.as_os_str());
-    args.extend(["-p", port.as_str(), "-d", "postgres", "-c", PG_SQL].map(OsStr::new));
+    .map(OsString::from)
+    .into();
+    let mut env: Vec<(&'static str, OsString)> = match login.auth {
+        PgAuth::Peer { .. } => {
+            let port = login.port.to_string();
+            args.extend(
+                [
+                    OsStr::new("-h"),
+                    login.socket_dir.as_os_str(),
+                    OsStr::new("-p"),
+                    OsStr::new(&port),
+                    OsStr::new("-d"),
+                    OsStr::new("postgres"),
+                    OsStr::new("-c"),
+                    OsStr::new(PG_SQL),
+                ]
+                .map(OsString::from),
+            );
+            PG_PEER_ENV.map(|(k, v)| (k, OsString::from(v))).into()
+        }
+        PgAuth::PasswordFile { .. } => {
+            args.extend(["-c".into(), PG_SQL.into(), login.conninfo("postgres")?]);
+            login.env()
+        }
+    };
+    env.push((PG_OPTIONS.0, PG_OPTIONS.1.into()));
+    Ok(Spec {
+        program: config.psql.clone(),
+        args,
+        env,
+        account: login.account(),
+    })
+}
+
+async fn scan_postgres(
+    config: &Config,
+    memo: &ProbeMemo,
+    pg: &Postgres,
+    account: (u32, u32),
+    timeout: Duration,
+) -> (DatabaseServer, bool) {
     let mut server = DatabaseServer {
         kind: DatabaseKind::Postgres as i32,
         port: u32::from(pg.port),
@@ -502,18 +538,46 @@ async fn scan_postgres(
         unreachable: true,
         ..DatabaseServer::default()
     };
-    if memo.denied_recently(pg.inode) {
+    let auth = match pg_auth(
+        &config.credentials,
+        pg.port,
+        Some(account),
+        &config.pg_user,
+        &config.file_policy,
+    ) {
+        Ok(auth) => auth,
+        Err(error) => {
+            tracing::warn!(port = pg.port, %error, "the cluster is not asked and is reported unreachable");
+            return (server, false);
+        }
+    };
+    let file = match &auth {
+        PgAuth::PasswordFile { path, .. } => Some(path.clone()),
+        PgAuth::Peer { .. } => None,
+    };
+    if memo.denied_recently(pg.inode, file.as_deref()) {
         return (server, false);
     }
-    let ran = match run(&config.psql, &args, timeout, &PG_ENV, Some(account)).await {
+    let login = PgLogin {
+        socket_dir: pg.dir.clone(),
+        port: pg.port,
+        auth,
+    };
+    let spec = match psql_spec(config, &login) {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::warn!(port = pg.port, %error, "the cluster is not asked and is reported unreachable");
+            return (server, false);
+        }
+    };
+    let ran = match run_buffered(&spec, timeout, None).await {
         Ok(ran) if ran.code == Some(0) => ran,
         Ok(ran) => {
-            let stderr = stderr_excerpt(&ran.stderr);
             if pg_login_refused(&ran.stderr) {
-                memo.deny(pg.inode);
-                tracing::warn!(port = pg.port, %stderr, user = %config.pg_user, "the cluster does not let its account in over the socket; it is reported unreachable and asked again after a restart or in a day");
+                memo.deny(pg.inode, file.as_deref());
+                tracing::warn!(port = pg.port, stderr = %ran.excerpt, user = %login.user(), "the cluster does not let this login in over the socket; it is reported unreachable and asked again after a restart or in a day");
             } else {
-                tracing::warn!(port = pg.port, code = ?ran.code, %stderr, "psql failed; the cluster is reported unreachable");
+                tracing::warn!(port = pg.port, code = ?ran.code, stderr = %ran.excerpt, "psql failed; the cluster is reported unreachable");
             }
             return (server, false);
         }
@@ -600,64 +664,101 @@ pub(crate) fn pg_system_id(text: &str) -> Option<u64> {
     text.parse::<i64>().ok().map(i64::cast_unsigned)
 }
 
+/// The client of the host: `mysql`, or `mariadb` where MariaDB 11 no longer
+/// ships the old name. Both paths are fixed.
+fn mysql_client(config: &Config) -> PathBuf {
+    if !config.mysql.exists() && Path::new(MARIADB_CLIENT).exists() {
+        PathBuf::from(MARIADB_CLIENT)
+    } else {
+        config.mysql.clone()
+    }
+}
+
+async fn mysql_query(
+    program: &Path,
+    login: &MyLogin,
+    sql: &str,
+    timeout: Duration,
+) -> Result<Ran, RunError> {
+    let mut args = login.args(MyTool::Client);
+    args.extend(
+        [
+            "--default-character-set=utf8mb4",
+            "--batch",
+            "--skip-column-names",
+            "-e",
+            sql,
+        ]
+        .map(OsString::from),
+    );
+    let spec = Spec {
+        program: program.to_path_buf(),
+        args,
+        env: Vec::new(),
+        account: None,
+    };
+    run_buffered(&spec, timeout, None).await
+}
+
+fn unreachable_mysql() -> DatabaseServer {
+    DatabaseServer {
+        kind: DatabaseKind::Mysql as i32,
+        unreachable: true,
+        ..DatabaseServer::default()
+    }
+}
+
 async fn scan_mysql(
     config: &Config,
     memo: &ProbeMemo,
     my: &Mysql,
     timeout: Duration,
 ) -> (Option<DatabaseServer>, bool) {
-    let mut socket = OsString::from("--socket=");
-    socket.push(&my.socket);
-    // The server may ask the client for any file root can read.
-    let mut args: Vec<&OsStr> = ["--no-defaults", "--protocol=socket", "--local-infile=0"]
-        .map(OsStr::new)
-        .to_vec();
-    args.push(&socket);
-    args.extend(
-        [
-            "--user=root",
-            "--default-character-set=utf8mb4",
-            "--batch",
-            "--skip-column-names",
-            "-e",
-            MYSQL_SQL,
-        ]
-        .map(OsStr::new),
-    );
-    let unreachable = DatabaseServer {
-        kind: DatabaseKind::Mysql as i32,
-        unreachable: true,
-        ..DatabaseServer::default()
-    };
     let at = my.socket.display();
-    if memo.denied_recently(my.inode) {
-        return (Some(unreachable), false);
+    let auth = match mysql_auth(&config.credentials, &my.socket, &config.file_policy) {
+        Ok(auth) => auth,
+        Err(error) => {
+            tracing::warn!(socket = %at, %error, "the server is not asked and is reported unreachable");
+            return (Some(unreachable_mysql()), false);
+        }
+    };
+    let file = match &auth {
+        MyAuth::OptionsFile(path) => Some(path.clone()),
+        MyAuth::SocketRoot => None,
+    };
+    if memo.denied_recently(my.inode, file.as_deref()) {
+        return (Some(unreachable_mysql()), false);
     }
-    let ran = match run(&config.mysql, &args, timeout, &[], None).await {
+    let login = MyLogin {
+        socket: my.socket.clone(),
+        auth,
+    };
+    let program = mysql_client(config);
+    let started = Instant::now();
+    let ran = match mysql_query(&program, &login, MYSQL_SQL, timeout).await {
         Ok(ran) if ran.code == Some(0) => ran,
         Ok(ran) => {
             let error = mysql_error_code(&ran.stderr);
             if error == Some(MYSQL_NO_SERVER_UUID) {
-                tracing::info!(socket = %at, "the server has no server_uuid, so it is MariaDB, which is not reported");
-                return (None, false);
+                let left = timeout.saturating_sub(started.elapsed());
+                return scan_mariadb(config, &program, &login, left).await;
             }
-            let stderr = stderr_excerpt(&ran.stderr);
             if error.is_some_and(|e| MYSQL_ACCESS_DENIED.contains(&e)) {
-                memo.deny(my.inode);
-                tracing::warn!(socket = %at, code = ?error, %stderr, "root may not log in over the socket; the server is reported unreachable and asked again after a restart or in a day");
+                memo.deny(my.inode, file.as_deref());
+                tracing::warn!(socket = %at, code = ?error, stderr = %ran.excerpt, "this login may not log in over the socket; the server is reported unreachable and asked again after a restart or in a day");
             } else {
-                tracing::warn!(socket = %at, code = ?ran.code, error = ?error, %stderr, "mysql failed; the server is reported unreachable");
+                tracing::warn!(socket = %at, code = ?ran.code, error = ?error, stderr = %ran.excerpt, "mysql failed; the server is reported unreachable");
             }
-            return (Some(unreachable), false);
+            return (Some(unreachable_mysql()), false);
         }
         Err(error) => {
             tracing::warn!(socket = %at, %error, "mysql did not answer; the server is reported unreachable");
-            return (Some(unreachable), false);
+            return (Some(unreachable_mysql()), false);
         }
     };
     let Some(reply) = parse_mysql(&ran.stdout) else {
         tracing::warn!(socket = %at, "mysql printed something else than the catalog query result");
-        return (Some(unreachable), false);
+        return (Some(unreachable_mysql()), false);
     };
     let server = DatabaseServer {
         kind: DatabaseKind::Mysql as i32,
@@ -671,6 +772,61 @@ async fn scan_mysql(
             .map(|name| Database { name, oid: 0 })
             .collect(),
         mariadb: false,
+    };
+    (Some(server), reply.truncated)
+}
+
+/// A server without `server_uuid` is MariaDB. Its id is made up by the agent
+/// and kept per data directory; without a saved id it is reported without
+/// one, and the server of this fleet does not accept such a source.
+async fn scan_mariadb(
+    config: &Config,
+    program: &Path,
+    login: &MyLogin,
+    timeout: Duration,
+) -> (Option<DatabaseServer>, bool) {
+    let at = login.socket.display();
+    let ran = match mysql_query(program, login, MARIADB_SQL, timeout).await {
+        Ok(ran) if ran.code == Some(0) => ran,
+        Ok(ran) => {
+            tracing::warn!(socket = %at, code = ?ran.code, stderr = %ran.excerpt, "mariadb failed; the server is reported unreachable");
+            return (Some(unreachable_mysql()), false);
+        }
+        Err(error) => {
+            tracing::warn!(socket = %at, %error, "mariadb did not answer; the server is reported unreachable");
+            return (Some(unreachable_mysql()), false);
+        }
+    };
+    let Some(reply) = parse_mariadb(&ran.stdout) else {
+        tracing::warn!(socket = %at, "mariadb printed something else than the catalog query result");
+        return (Some(unreachable_mysql()), false);
+    };
+    let (ids, datadir) = (config.mariadb_ids.clone(), reply.datadir.clone());
+    let task =
+        tokio::task::spawn_blocking(move || mariadb_ids::instance_id(ids.as_deref(), &datadir));
+    let server_id = match tokio::time::timeout(FS_TIMEOUT, task).await {
+        Ok(Ok(Ok(id))) => id.unwrap_or_default(),
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(socket = %at, %error, "the server is reported unreachable");
+            return (Some(unreachable_mysql()), false);
+        }
+        _ => {
+            tracing::warn!(socket = %at, "the MariaDB data directory cannot be inspected in time; the server is reported without an id");
+            String::new()
+        }
+    };
+    let server = DatabaseServer {
+        kind: DatabaseKind::Mysql as i32,
+        port: reply.port,
+        version: reply.version,
+        unreachable: false,
+        server_id,
+        databases: reply
+            .schemas
+            .into_iter()
+            .map(|name| Database { name, oid: 0 })
+            .collect(),
+        mariadb: true,
     };
     (Some(server), reply.truncated)
 }
@@ -691,15 +847,6 @@ fn pg_login_refused(stderr: &[u8]) -> bool {
             .split("role \"")
             .skip(1)
             .any(|rest| rest.contains("\" does not exist"))
-}
-
-/// A bounded and escaped piece of a client's stderr for the agent log: the
-/// text comes from the database server and may hold terminal escapes.
-fn stderr_excerpt(stderr: &[u8]) -> String {
-    format!(
-        "{:?}",
-        String::from_utf8_lossy(&stderr[..stderr.len().min(MAX_EXCERPT_BYTES)])
-    )
 }
 
 /// The code of a client error line such as `ERROR 1193 (HY000) at line 1:
@@ -730,6 +877,51 @@ fn parse_mysql(out: &[u8]) -> Option<MysqlReply> {
     };
     let server_id = mysql_server_id(std::str::from_utf8(&unescape(id)).ok()?)?;
     let port = std::str::from_utf8(port).ok()?.parse::<u16>().ok()?;
+    let (schemas, truncated) = parse_schemas(lines, &server_id)?;
+    Some(MysqlReply {
+        server_id,
+        port: u32::from(port),
+        version: String::from_utf8_lossy(&unescape(version)).into_owned(),
+        schemas,
+        truncated,
+    })
+}
+
+struct MariadbReply {
+    port: u32,
+    version: String,
+    datadir: String,
+    schemas: Vec<String>,
+    truncated: bool,
+}
+
+/// The answer to `MARIADB_SQL`: the version without the `-MariaDB...` suffix
+/// of the package, and the data directory that tells servers apart.
+fn parse_mariadb(out: &[u8]) -> Option<MariadbReply> {
+    let mut lines = out.strip_suffix(b"\n")?.split(|&b| b == b'\n');
+    let first: Vec<&[u8]> = lines.next()?.split(|&b| b == b'\t').collect();
+    let [b"s", port, version, datadir] = first.as_slice() else {
+        return None;
+    };
+    let port = std::str::from_utf8(port).ok()?.parse::<u16>().ok()?;
+    let version = numeric_version(std::str::from_utf8(&unescape(version)).ok()?)?;
+    let datadir = String::from_utf8(unescape(datadir)).ok()?;
+    let (schemas, truncated) = parse_schemas(lines, PLACEHOLDER_SERVER_ID)?;
+    Some(MariadbReply {
+        port: u32::from(port),
+        version,
+        datadir,
+        schemas,
+        truncated,
+    })
+}
+
+/// The `d` rows. Whether a name is a valid key segment does not depend on
+/// which server it belongs to.
+fn parse_schemas<'a>(
+    lines: impl Iterator<Item = &'a [u8]>,
+    server_id: &str,
+) -> Option<(Vec<String>, bool)> {
     let mut rows = Vec::new();
     for line in lines {
         match line.split(|&b| b == b'\t').collect::<Vec<_>>().as_slice() {
@@ -745,19 +937,22 @@ fn parse_mysql(out: &[u8]) -> Option<MysqlReply> {
         // key a schema that does not exist.
         let name = String::from_utf8(unescape(name))
             .ok()
-            .filter(|n| n.len() <= MAX_NAME_BYTES && SourceKey::mysql(&server_id, n).is_ok());
+            .filter(|n| n.len() <= MAX_NAME_BYTES && SourceKey::mysql(server_id, n).is_ok());
         match name {
             Some(name) => schemas.push(name),
             None => truncated = true,
         }
     }
-    Some(MysqlReply {
-        server_id,
-        port: u32::from(port),
-        version: String::from_utf8_lossy(&unescape(version)).into_owned(),
-        schemas,
-        truncated,
-    })
+    Some((schemas, truncated))
+}
+
+/// `11.4.4-MariaDB-ubu2404` is `11.4.4`: the suffix names the package, and
+/// the key of a server must not change with it.
+pub(crate) fn numeric_version(text: &str) -> Option<String> {
+    let head = text.split('-').next()?;
+    let parts: Vec<&str> = head.split('.').collect();
+    let numeric = |p: &&str| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    ((2..=4).contains(&parts.len()) && parts.iter().all(numeric)).then(|| head.to_owned())
 }
 
 fn unescape(field: &[u8]) -> Vec<u8> {
@@ -793,115 +988,6 @@ pub(crate) fn mysql_server_id(text: &str) -> Option<String> {
     (uuid && id.bytes().any(|b| b != b'0' && b != b'-')).then_some(id)
 }
 
-#[derive(Debug, thiserror::Error)]
-enum RunError {
-    #[error("cannot be started: {0}")]
-    Spawn(io::Error),
-    #[error("{0}")]
-    Io(io::Error),
-    #[error("timed out")]
-    Timeout,
-    #[error("wrote more than the output limit")]
-    TooLarge,
-}
-
-struct Ran {
-    code: Option<i32>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-/// Kills the whole process group if the run is dropped before its child was
-/// reaped, so a client and anything it started never outlive the agent's
-/// interest in them.
-struct KillGroupOnDrop(Option<Pid>);
-
-impl Drop for KillGroupOnDrop {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.0 {
-            let _ = kill_process_group(pgid, Signal::KILL);
-        }
-    }
-}
-
-async fn run(
-    program: &Path,
-    args: &[&OsStr],
-    timeout: Duration,
-    extra_env: &[(&str, &str)],
-    uid_gid: Option<(u32, u32)>,
-) -> Result<Ran, RunError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env_clear()
-        .env("PATH", COMMAND_PATH)
-        .env("LC_ALL", "C")
-        .envs(extra_env.iter().copied())
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
-    if let Some((uid, gid)) = uid_gid {
-        cmd.uid(uid).gid(gid);
-    }
-    let mut child = cmd.spawn().map_err(RunError::Spawn)?;
-    let mut guard = KillGroupOnDrop(
-        child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw),
-    );
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let done = tokio::time::timeout(timeout, async {
-        tokio::try_join!(
-            read_limited(stdout, MAX_COMMAND_OUTPUT),
-            read_limited(stderr, MAX_COMMAND_STDERR),
-            async { child.wait().await.map_err(RunError::Io) },
-        )
-    })
-    .await;
-    let result = match done {
-        Ok(Ok((stdout, stderr, status))) => Ok(Ran {
-            code: status.code(),
-            stdout,
-            stderr,
-        }),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(RunError::Timeout),
-    };
-    if result.is_err() {
-        match guard.0 {
-            Some(pgid) => terminate(&mut child, pgid).await,
-            None => {
-                let _ = child.kill().await;
-            }
-        }
-    }
-    guard.0 = None;
-    result
-}
-
-/// Reads at most `limit` bytes; more is an error and ends the run at once.
-async fn read_limited(
-    stream: Option<impl AsyncRead + Unpin>,
-    limit: usize,
-) -> Result<Vec<u8>, RunError> {
-    let mut bytes = Vec::new();
-    if let Some(stream) = stream {
-        stream
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(RunError::Io)?;
-    }
-    if bytes.len() > limit {
-        return Err(RunError::TooLarge);
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -909,7 +995,10 @@ mod tests {
 
     use super::*;
     use crate::Paths;
+    use crate::config::{MysqlCredentials, PgCredentials};
+    use crate::db::process::COMMAND_PATH;
     use crate::discovery::collect;
+    use rustix::process::Pid;
 
     /// A fake client. Its files live next to the socket directory it is
     /// pointed at: `<root>/f` for `-h <root>/<dir>` or
@@ -919,8 +1008,12 @@ name=$(basename "$0")
 key=
 prev=
 f=
+q="'"
 for a in "$@"; do
-  case "$a" in --socket=*) s=${a#--socket=}; key=$(basename "$s"); f=$(dirname "$(dirname "$s")")/f ;; esac
+  case "$a" in
+    --socket=*) s=${a#--socket=}; key=$(basename "$s"); f=$(dirname "$(dirname "$s")")/f ;;
+    host=$q*) h=${a#host=$q}; h=${h%%$q*}; f=$(dirname "$h")/f; p=${a#*port=}; key=${p%% *} ;;
+  esac
   [ "$prev" = -p ] && key=$a
   [ "$prev" = -h ] && f=$(dirname "$a")/f
   prev=$a
@@ -1014,6 +1107,10 @@ exit 0
                 mysql: bin.join("mysql"),
                 command_timeout: Duration::from_secs(10),
                 db_deadline: Duration::from_secs(30),
+                file_policy: crate::db::credentials::FilePolicy {
+                    owner: crate::db::testing::euid(),
+                    trust_from: root.canonicalize().unwrap(),
+                },
                 ..Config::proxmox_only(root.join("no-pve"))
             };
             Host {
@@ -1231,9 +1328,12 @@ exit 0
         [
             "--no-defaults",
             "--protocol=socket",
-            "--local-infile=0",
             &format!("--socket={}", socket.display()),
             "--user=root",
+            "--skip-force",
+            "--skip-reconnect",
+            "--skip-one-database",
+            "--local-infile=0",
             "--default-character-set=utf8mb4",
             "--batch",
             "--skip-column-names",
@@ -1246,14 +1346,6 @@ exit 0
 
     fn names(server: &DatabaseServer) -> Vec<&str> {
         server.databases.iter().map(|d| d.name.as_str()).collect()
-    }
-
-    fn unreachable_mysql() -> DatabaseServer {
-        DatabaseServer {
-            kind: DatabaseKind::Mysql as i32,
-            unreachable: true,
-            ..DatabaseServer::default()
-        }
     }
 
     #[tokio::test]
@@ -1312,7 +1404,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn mariadb_is_not_listed() {
+    async fn a_mysql_error_is_not_mariadb() {
         let mut host = Host::new();
         host.mysql_socket("mysqld.sock");
         host.set("mysql", "", "code", b"1");
@@ -1320,17 +1412,10 @@ exit 0
             "mysql",
             "",
             "err",
-            b"ERROR 1193 (HY000) at line 1: Unbekannte Systemvariable 'server_uuid'\n",
-        );
-        assert_eq!(host.scan().await, (Vec::new(), false));
-
-        host.set(
-            "mysql",
-            "",
-            "err",
             b"ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: NO)\n",
         );
         assert_eq!(host.scan().await, (vec![unreachable_mysql()], false));
+        assert_eq!(host.calls("mysql").len(), 1);
         assert_eq!(
             mysql_error_code(b"mysql: [Warning] x\nERROR 1698 (28000): y"),
             Some(1698)
@@ -1489,6 +1574,388 @@ exit 0
         assert!(host.calls("psql").is_empty() && host.calls("mysql").is_empty());
     }
 
+    const CANARY: &str = "lodestore-canary-7f3c91";
+
+    impl Host {
+        /// A credentials file in a directory the check accepts: canonical
+        /// path, owned by the test user, closed to group and others.
+        fn creds(&self, name: &str, content: &str, bits: u32) -> PathBuf {
+            let dir = self.root().canonicalize().unwrap().join("creds");
+            std::fs::create_dir_all(&dir).unwrap();
+            mode(&dir, 0o700);
+            crate::db::testing::file(&dir, name, content, bits)
+        }
+
+        fn use_pg_file(&mut self, port: u16, user: &str, file: &Path) {
+            self.config.credentials.postgres.push(PgCredentials {
+                port,
+                user: user.into(),
+                password_file: file.to_path_buf(),
+            });
+        }
+
+        fn use_my_file(&mut self, socket: &Path, file: &Path) {
+            self.config.credentials.mysql.push(MysqlCredentials {
+                socket: socket.to_path_buf(),
+                options_file: file.to_path_buf(),
+            });
+        }
+    }
+
+    fn pg_server(port: u32, version: &str) -> DatabaseServer {
+        DatabaseServer {
+            kind: DatabaseKind::Postgres as i32,
+            port,
+            version: version.into(),
+            unreachable: true,
+            ..DatabaseServer::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_with_password_file_runs_as_root_with_passfile() {
+        let (mut host, dir) = one_cluster();
+        let pass = host.creds(".pgpass", &format!("*:*:*:backup:{CANARY}\n"), 0o600);
+        host.use_pg_file(5432, "backup", &pass);
+        let (servers, truncated) = host.scan().await;
+        assert!(!truncated);
+        assert_eq!(servers.len(), 1);
+        assert!(!servers[0].unreachable);
+        assert_eq!(servers[0].server_id, SYSID);
+        let calls = host.calls("psql");
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.uid, crate::db::testing::euid());
+        assert!(call.env.contains(&format!("PGPASSFILE={}", pass.display())));
+        assert!(
+            call.env
+                .contains(&"PGOPTIONS=-c search_path=pg_catalog".to_string())
+        );
+        assert!(
+            !call
+                .argv
+                .iter()
+                .any(|a| a == "-h" || a == "-p" || a == "-d")
+        );
+        assert_eq!(
+            call.argv.last().unwrap(),
+            &format!(
+                "host='{}' port=5432 user='backup' dbname='postgres'",
+                dir.display()
+            )
+        );
+        assert!(call.argv.iter().any(|a| a == PG_SQL));
+        assert!(
+            !call
+                .argv
+                .iter()
+                .chain(&call.env)
+                .any(|v| v.contains(CANARY))
+        );
+
+        let login = PgLogin {
+            socket_dir: dir,
+            port: 5432,
+            auth: PgAuth::PasswordFile {
+                path: pass,
+                user: "backup".into(),
+            },
+        };
+        assert_eq!(psql_spec(&host.config, &login).unwrap().account, None);
+        let peer = PgLogin {
+            auth: PgAuth::Peer {
+                account: (7, 8),
+                user: "postgres".into(),
+            },
+            ..login
+        };
+        assert_eq!(
+            psql_spec(&host.config, &peer).unwrap().account,
+            Some((7, 8))
+        );
+    }
+
+    #[tokio::test]
+    async fn mysql_with_options_file_puts_it_first() {
+        let mut host = Host::new();
+        let socket = host.mysql_socket("mysqld.sock");
+        let options = host.creds("my.cnf", &format!("[client]\npassword={CANARY}\n"), 0o600);
+        host.use_my_file(&socket, &options);
+        host.set(
+            "mysql",
+            "",
+            "out",
+            format!("s\t{UUID}\t3306\t8.4.2\nd\tshop\n").as_bytes(),
+        );
+        let (servers, _) = host.scan().await;
+        assert_eq!(servers.len(), 1);
+        assert!(!servers[0].unreachable);
+        let calls = host.calls("mysql");
+        assert_eq!(calls.len(), 1);
+        let argv = &calls[0].argv;
+        assert_eq!(
+            argv[0],
+            format!("--defaults-extra-file={}", options.display())
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a == "--no-defaults" || a.starts_with("--user"))
+        );
+        assert!(argv.contains(&format!("--socket={}", socket.display())));
+        assert!(!argv.iter().chain(&calls[0].env).any(|v| v.contains(CANARY)));
+    }
+
+    #[tokio::test]
+    async fn unsafe_credentials_file_reports_unreachable_without_login() {
+        let logs = crate::db::testing::LogBuf::default();
+        let _guard = logs.capture();
+        let (mut host, _dir) = one_cluster();
+        let socket = host.mysql_socket("mysqld.sock");
+        let pass = host.creds(".pgpass", "*:*:*:postgres:x\n", 0o644);
+        let options = host.creds("my.cnf", "[client]\n", 0o660);
+        host.use_pg_file(5432, "postgres", &pass);
+        host.use_my_file(&socket, &options);
+        let (servers, truncated) = host.scan().await;
+        assert!(!truncated);
+        assert_eq!(servers, vec![pg_server(5432, ""), unreachable_mysql()]);
+        assert!(host.calls("psql").is_empty() && host.calls("mysql").is_empty());
+        let log = logs.text();
+        assert!(log.contains(&pass.display().to_string()), "{log}");
+        assert!(log.contains(&options.display().to_string()), "{log}");
+        assert!(log.contains("0600"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_is_asked_again_for_another_file() {
+        let mut host = Host::new();
+        let socket = host.mysql_socket("mysqld.sock");
+        let first = host.creds("one.cnf", "[client]\n", 0o600);
+        let second = host.creds("two.cnf", "[client]\n", 0o600);
+        host.set("mysql", "", "code", b"1");
+        host.set(
+            "mysql",
+            "",
+            "err",
+            b"ERROR 1045 (28000): Access denied for user 'backup'@'localhost'\n",
+        );
+        host.use_my_file(&socket, &first);
+        host.scan().await;
+        host.scan().await;
+        assert_eq!(host.calls("mysql").len(), 1, "a refusal is remembered");
+        host.config.credentials.mysql.clear();
+        host.use_my_file(&socket, &second);
+        host.scan().await;
+        assert_eq!(
+            host.calls("mysql").len(),
+            2,
+            "another file is another login"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_password_never_reaches_a_log_or_an_argv() {
+        let logs = crate::db::testing::LogBuf::default();
+        let _guard = logs.capture();
+        let (mut host, _dir) = one_cluster();
+        let socket = host.mysql_socket("mysqld.sock");
+        let pass = host.creds(".pgpass", &format!("*:*:*:postgres:{CANARY}\n"), 0o600);
+        let options = host.creds("my.cnf", &format!("[client]\npassword={CANARY}\n"), 0o600);
+        host.use_pg_file(5432, "postgres", &pass);
+        host.use_my_file(&socket, &options);
+        host.set("psql", "", "code", b"2");
+        host.set(
+            "psql",
+            "",
+            "err",
+            format!("psql: error: connection failed: password={CANARY}\n").as_bytes(),
+        );
+        host.set("mysql", "", "code", b"7");
+        host.set(
+            "mysql",
+            "",
+            "err",
+            format!("mysql: [ERROR] unknown variable 'password={CANARY}'\n").as_bytes(),
+        );
+        let (servers, _) = host.scan().await;
+        assert!(servers.iter().all(|s| s.unreachable));
+        let log = logs.text();
+        assert!(
+            log.contains("psql failed") && log.contains("mysql failed"),
+            "{log}"
+        );
+        assert!(!log.contains(CANARY), "{log}");
+        for call in host.calls("psql").iter().chain(&host.calls("mysql")) {
+            assert!(
+                !call
+                    .argv
+                    .iter()
+                    .chain(&call.env)
+                    .any(|v| v.contains(CANARY))
+            );
+        }
+    }
+
+    const MARIADB_CLIENT_SH: &str = "case \"$*\" in *server_uuid*)\n\
+        echo \"ERROR 1193 (HY000) at line 1: Unknown system variable 'server_uuid'\" >&2\n\
+        exit 1;; esac\n\
+        printf 's\\t3306\\t%s\\t%s\\nd\\tshop\\nd\\tapp\\n' \"$(cat \"$f/mysql.version\")\" \"$(cat \"$f/mysql.datadir\")\"\n";
+
+    /// A MariaDB server whose data directory is `<root>/mysql-data`.
+    fn mariadb_host() -> (Host, PathBuf) {
+        let mut host = Host::new();
+        host.mysql_socket("mysqld.sock");
+        let data = host.root().join("mysql-data");
+        std::fs::create_dir(&data).unwrap();
+        host.config.mariadb_ids = Some(host.root().join("state").join("mariadb-ids.json"));
+        host.set("mysql", "", "sh", MARIADB_CLIENT_SH.as_bytes());
+        host.set("mysql", "", "version", b"11.4.4-MariaDB-ubu2404");
+        host.set(
+            "mysql",
+            "",
+            "datadir",
+            format!("{}/", data.display()).as_bytes(),
+        );
+        (host, data)
+    }
+
+    async fn mariadb_server(host: &Host) -> DatabaseServer {
+        let (mut servers, _) = host.scan().await;
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        servers.remove(0)
+    }
+
+    #[tokio::test]
+    async fn mariadb_is_reported_with_a_kept_id() {
+        let (host, data) = mariadb_host();
+        for sql in [MYSQL_SQL, MARIADB_SQL] {
+            assert!(sql.contains("'mysql'"), "the system schema is not offered");
+        }
+        let server = mariadb_server(&host).await;
+        assert!(
+            uuid::Uuid::parse_str(&server.server_id).is_ok(),
+            "{server:?}"
+        );
+        assert_eq!(
+            server,
+            DatabaseServer {
+                kind: DatabaseKind::Mysql as i32,
+                port: 3306,
+                version: "11.4.4".into(),
+                unreachable: false,
+                server_id: server.server_id.clone(),
+                databases: vec![db("shop", 0), db("app", 0)],
+                mariadb: true,
+            }
+        );
+        let calls = host.calls("mysql");
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().any(|c| c.argv.last().unwrap() == MARIADB_SQL));
+
+        let again = mariadb_server(&host).await;
+        assert_eq!(again.server_id, server.server_id);
+
+        std::fs::rename(&data, host.root().join("mysql-data-old")).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let recreated = mariadb_server(&host).await;
+        assert_ne!(recreated.server_id, server.server_id);
+        assert!(uuid::Uuid::parse_str(&recreated.server_id).is_ok());
+        assert_eq!(mariadb_server(&host).await.server_id, recreated.server_id);
+    }
+
+    #[tokio::test]
+    async fn mariadb_without_a_saved_id_is_reported_without_one() {
+        let (mut host, _data) = mariadb_host();
+        host.config.mariadb_ids = None;
+        let server = mariadb_server(&host).await;
+        assert!(server.mariadb && !server.unreachable);
+        assert_eq!(server.server_id, "");
+
+        if is_root() {
+            return;
+        }
+        let (mut host, _data) = mariadb_host();
+        let state = host.root().join("state");
+        std::fs::create_dir(&state).unwrap();
+        mode(&state, 0o500);
+        host.config.mariadb_ids = Some(state.join("mariadb-ids.json"));
+        let server = mariadb_server(&host).await;
+        mode(&state, 0o700);
+        assert!(server.mariadb && !server.unreachable);
+        assert_eq!(
+            server.server_id, "",
+            "an id that is not saved is not made up"
+        );
+        assert!(!state.join("mariadb-ids.json").exists());
+    }
+
+    #[tokio::test]
+    async fn mariadb_with_a_bad_data_directory_or_version_is_unreachable() {
+        let (host, data) = mariadb_host();
+        let link = host.root().join("mysql-link");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        let file = host.root().join("a-file");
+        std::fs::write(&file, "").unwrap();
+        for bad in [
+            "relative/dir".to_string(),
+            link.display().to_string(),
+            file.display().to_string(),
+            host.root().join("missing").display().to_string(),
+        ] {
+            host.set("mysql", "", "datadir", bad.as_bytes());
+            assert_eq!(
+                host.scan().await,
+                (vec![unreachable_mysql()], false),
+                "{bad}"
+            );
+        }
+        host.set(
+            "mysql",
+            "",
+            "datadir",
+            data.display().to_string().as_bytes(),
+        );
+        host.set("mysql", "", "version", b"garbage");
+        assert_eq!(host.scan().await, (vec![unreachable_mysql()], false));
+        assert!(!host.config.mariadb_ids.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn mariadb_answers_are_parsed_strictly() {
+        let reply = parse_mariadb(
+            b"s\t3306\t10.11.6-MariaDB-0+deb12u1\t/var/lib/mysql/\nd\tshop\nd\tw\\teird\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (reply.port, reply.version.as_str(), reply.datadir.as_str()),
+            (3306, "10.11.6", "/var/lib/mysql/")
+        );
+        assert_eq!(reply.schemas, ["shop", "w\teird"]);
+        assert!(parse_mariadb(b"s\t3306\t10.11.6\t/d\nx\tshop\n").is_none());
+        assert!(parse_mariadb(b"s\t3306\t10.11.6\n").is_none());
+        assert!(parse_mariadb(b"s\tx\t10.11.6\t/d\n").is_none());
+        assert!(parse_mariadb(b"s\t3306\t10.11.6\t/d").is_none());
+        assert!(parse_mysql(b"s\t3306\t10.11.6\t/d\n").is_none());
+    }
+
+    #[test]
+    fn versions_lose_their_package_suffix() {
+        for (text, wanted) in [
+            ("11.4.4-MariaDB-ubu2404", Some("11.4.4")),
+            ("8.4.3", Some("8.4.3")),
+            ("10.11.6-MariaDB-0+deb12u1", Some("10.11.6")),
+            ("10.5", Some("10.5")),
+            ("garbage", None),
+            ("", None),
+            ("-MariaDB", None),
+            ("11..4", None),
+            ("11.4.x", None),
+            ("1.2.3.4.5", None),
+        ] {
+            assert_eq!(numeric_version(text).as_deref(), wanted, "{text:?}");
+        }
+    }
+
     fn is_root() -> bool {
         rustix::process::getuid().is_root()
     }
@@ -1585,7 +2052,7 @@ exit 0
     #[tokio::test]
     async fn database_lists_are_ordered_and_limited() {
         assert_eq!(1001, MAX_DATABASES + 1);
-        for sql in [PG_SQL, MYSQL_SQL] {
+        for sql in [PG_SQL, MYSQL_SQL, MARIADB_SQL] {
             assert!(
                 sql.contains("ORDER BY") && sql.contains("LIMIT 1001"),
                 "{sql}"
@@ -1713,19 +2180,15 @@ exit 0
     async fn dropped_run_kills_the_process_group() {
         let (host, dir) = one_cluster();
         host.set("psql", "", "sh", HANG);
-        let args = [
-            OsStr::new("-h"),
-            dir.as_os_str(),
-            OsStr::new("-p"),
-            OsStr::new("1"),
-        ];
-        let mut call = Box::pin(run(
-            &host.config.psql,
-            &args,
-            Duration::from_secs(30),
-            &[],
-            None,
-        ));
+        let spec = Spec {
+            program: host.config.psql.clone(),
+            args: ["-h", &dir.display().to_string(), "-p", "1"]
+                .map(OsString::from)
+                .into(),
+            env: Vec::new(),
+            account: None,
+        };
+        let mut call = Box::pin(run_buffered(&spec, Duration::from_secs(30), None));
         let kids = host.fake.join("kids");
         let started = async {
             while !kids.exists() {
@@ -1909,21 +2372,6 @@ exit 0
                 .iter()
                 .all(|s| s.unreachable && s.databases.is_empty())
         );
-    }
-
-    #[test]
-    fn stderr_excerpt_is_short_and_escaped() {
-        let mut stderr = b"\x1b[31mERROR\x1b[0m\nline two\r\n".repeat(4096);
-        stderr.truncate(64 << 10);
-        let excerpt = stderr_excerpt(&stderr);
-        assert!(!excerpt.contains('\x1b') && !excerpt.contains('\n') && !excerpt.contains('\r'));
-        let expected = format!(
-            "{:?}",
-            String::from_utf8_lossy(&stderr[..MAX_EXCERPT_BYTES])
-        );
-        assert_eq!(excerpt, expected);
-        assert!(excerpt.contains("\\u{1b}[31m"));
-        assert_eq!(stderr_excerpt(b"short"), "\"short\"");
     }
 
     #[tokio::test]
@@ -2114,7 +2562,11 @@ exit 0
             })
             .expect("the system identifier");
 
-        let config = Config::system();
+        let ids = tempfile::tempdir().unwrap();
+        let config = Config {
+            mariadb_ids: Some(ids.path().join("mariadb-ids.json")),
+            ..Config::system()
+        };
         let (servers, truncated) = scan_databases(&config, &ProbeMemo::new(AUTH_RETRY_AFTER)).await;
         eprintln!("servers: {servers:#?}\ntruncated: {truncated}");
         let pg: Vec<_> = servers
@@ -2129,16 +2581,18 @@ exit 0
             .iter()
             .filter(|s| s.kind == DatabaseKind::Mysql as i32)
             .collect();
+        assert_eq!(mysql.len(), 1);
+        assert!(!mysql[0].unreachable);
+        assert_eq!(mysql[0].mariadb, mariadb);
+        assert!(!mysql[0].databases.iter().any(|d| d.name == "mysql"));
         if mariadb {
-            assert!(mysql.is_empty(), "MariaDB is not reported");
+            assert!(uuid::Uuid::parse_str(&mysql[0].server_id).is_ok());
+            assert!(!mysql[0].version.contains('-'), "{}", mysql[0].version);
         } else {
-            assert_eq!(mysql.len(), 1);
-            assert!(!mysql[0].unreachable);
             assert_eq!(
                 mysql_server_id(&mysql[0].server_id).as_deref(),
                 Some(mysql[0].server_id.as_str())
             );
-            assert!(mysql[0].databases.iter().any(|d| d.name == "mysql"));
         }
 
         // A real refusal: the cluster's socket asked by an account without a role.
@@ -2154,7 +2608,7 @@ exit 0
         eprintln!("as nobody: {server:#?}");
         assert!(server.unreachable && server.databases.is_empty());
         assert!(
-            memo.denied_recently(real.inode),
+            memo.denied_recently(real.inode, None),
             "the refusal is recognised"
         );
     }

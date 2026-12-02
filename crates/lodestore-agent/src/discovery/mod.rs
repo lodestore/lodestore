@@ -4,6 +4,7 @@
 //! servers are asked over their local sockets (see `database`).
 
 mod database;
+mod mariadb_ids;
 pub(crate) mod proxmox;
 
 use std::fs::File;
@@ -22,7 +23,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::Paths;
-use crate::config::AgentSettings;
+use crate::config::{AgentSettings, DatabaseSettings};
+use crate::db::credentials::FilePolicy;
 use crate::pve::socket::DEFAULT_RUN_ROOT;
 pub(crate) use database::ProbeMemo;
 
@@ -65,6 +67,9 @@ pub struct Config {
     pub mysql: PathBuf,
     pub command_timeout: Duration,
     pub db_deadline: Duration,
+    pub(crate) credentials: DatabaseSettings,
+    pub(crate) file_policy: FilePolicy,
+    pub(crate) mariadb_ids: Option<PathBuf>,
 }
 
 impl Config {
@@ -99,6 +104,17 @@ impl Config {
             mysql: PathBuf::from("/usr/bin/mysql"),
             command_timeout: Duration::from_secs(10),
             db_deadline: Duration::from_secs(30),
+            credentials: DatabaseSettings::default(),
+            file_policy: FilePolicy::system(),
+            mariadb_ids: None,
+        }
+    }
+
+    /// The same configuration with the credentials files of `agent.yaml`.
+    pub(crate) fn with_credentials(self, settings: &DatabaseSettings) -> Config {
+        Config {
+            credentials: settings.clone(),
+            ..self
         }
     }
 }
@@ -161,24 +177,32 @@ pub(crate) async fn collect(
         dpkg_status: config.dpkg_status.clone(),
         run: PathBuf::from(DEFAULT_RUN_ROOT),
     };
-    let (ids, paths) = (paths.source_ids(), paths.clone());
+    let ids = paths.source_ids();
+    let settings = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || AgentSettings::load(&paths))
+            .await
+            .map_err(|e| ScanFailed(format!("the discovery thread failed: {e}")))?
+    };
+    let allowed = settings.restore.allow_guest_in_place;
+    let db_config = Config {
+        mariadb_ids: Some(paths.mariadb_ids()),
+        ..config.clone().with_credentials(&settings.databases)
+    };
     let proxmox = async {
-        tokio::task::spawn_blocking(move || {
-            let allowed = AgentSettings::load(&paths).restore.allow_guest_in_place;
-            proxmox::scan(&roots, &ids, allowed)
-        })
-        .await
-        .map_err(|e| ScanFailed(format!("the discovery thread failed: {e}")))?
+        tokio::task::spawn_blocking(move || proxmox::scan(&roots, &ids, allowed))
+            .await
+            .map_err(|e| ScanFailed(format!("the discovery thread failed: {e}")))?
     };
     let (found, (databases, db_truncated)) =
-        tokio::join!(proxmox, database::scan_databases(config, memo));
+        tokio::join!(proxmox, database::scan_databases(&db_config, memo));
     let found = found?;
     Ok(bound(SourceFacts {
         age_ms: 0,
         truncated: db_truncated || found.as_ref().is_some_and(|f| f.truncated),
         proxmox: found.map(|f| f.proxmox),
         databases,
-        db_in_place_allowed: false,
+        db_in_place_allowed: settings.restore.allow_db_in_place,
     }))
 }
 
@@ -458,6 +482,50 @@ mod tests {
                 .expect("the discovery task ends on shutdown")
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn db_in_place_allowed_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: tmp.path().join("etc"),
+            state_dir: tmp.path().join("state"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let pve = tmp.path().join("no-pve");
+        let config = Config::proxmox_only(pve);
+        let memo = ProbeMemo::new(database::AUTH_RETRY_AFTER);
+        let facts = collect(&config, &paths, &memo).await.unwrap();
+        assert!(!facts.db_in_place_allowed, "off unless agent.yaml says so");
+
+        for (yaml, allowed) in [
+            ("restore:\n  allow_db_in_place: true\n", true),
+            ("restore:\n  allow_db_in_place: false\n", false),
+        ] {
+            let file = paths.agent_yaml();
+            std::fs::write(&file, yaml).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let facts = collect(&config, &paths, &memo).await.unwrap();
+            assert_eq!(facts.db_in_place_allowed, allowed, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn with_credentials_replaces_only_the_credentials() {
+        let settings = DatabaseSettings {
+            postgres: vec![crate::config::PgCredentials {
+                port: 5432,
+                user: "postgres".into(),
+                password_file: PathBuf::from("/etc/lodestore/pg.pass"),
+            }],
+            mysql: Vec::new(),
+        };
+        let config = Config::system().with_credentials(&settings);
+        assert_eq!(config.credentials, settings);
+        assert_eq!(config.pg_user, "postgres");
+        assert!(Config::system().credentials.postgres.is_empty());
+        assert!(config.mariadb_ids.is_none());
     }
 
     fn guest(vmid: u32, name: &str, tags: Vec<String>) -> ProxmoxGuest {
