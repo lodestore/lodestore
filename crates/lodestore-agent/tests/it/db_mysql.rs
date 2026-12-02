@@ -27,6 +27,8 @@ use lodestore_proto::agent::v1::{
     AgentMessage, DatabaseKind, DatabaseTarget, JobAssign, JobFinished, JobOutcome, JobSpec,
     SourceInstance, SourceSelector,
 };
+use proptest::arbitrary::any;
+use proptest::strategy::{Strategy, ValueTree};
 use prost::Message;
 
 const WAIT: Duration = Duration::from_secs(180);
@@ -1809,6 +1811,304 @@ async fn db_mysql_replace_target_changed() {
     .await;
     assert_eq!(other.error_code, "db_target_changed", "{other:?}");
     assert_eq!(s.env.schemas(), ["shop"]);
+}
+
+#[derive(Debug, Clone)]
+struct GenCell {
+    null: bool,
+    n: i32,
+    s: String,
+    b: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct GenTable {
+    kinds: Vec<u8>,
+    rows: Vec<Vec<GenCell>>,
+    indexed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GenSchema {
+    latin1: bool,
+    tables: Vec<GenTable>,
+    events: u8,
+}
+
+const MY_KINDS: [&str; 5] = ["int", "varchar(40)", "blob", "json", "datetime"];
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl GenSchema {
+    fn value(&self, kind: u8, cell: &GenCell) -> String {
+        if cell.null {
+            return "NULL".into();
+        }
+        let text: String = if self.latin1 {
+            cell.s
+                .chars()
+                .map(|c| if u32::from(c) < 256 { c } else { '?' })
+                .collect()
+        } else {
+            cell.s.clone()
+        };
+        let text = format!("CONVERT(X'{}' USING utf8mb4)", hex_of(text.as_bytes()));
+        match kind {
+            0 => cell.n.to_string(),
+            1 => text,
+            2 => format!("X'{}'", hex_of(&cell.b)),
+            3 => format!("JSON_OBJECT('k', {}, 's', {text})", cell.n),
+            _ => format!(
+                "DATE_ADD('2000-01-01 00:00:00', INTERVAL {} SECOND)",
+                cell.n.unsigned_abs() % 100_000_000
+            ),
+        }
+    }
+
+    fn statements(&self, name: &str) -> String {
+        let cs = if self.latin1 { "latin1" } else { "utf8mb4" };
+        let mut sql = format!(
+            "CREATE DATABASE {} CHARACTER SET {cs}; USE {}; CREATE TABLE log (n int) ENGINE=InnoDB;\n",
+            q(name),
+            q(name)
+        );
+        for (i, table) in self.tables.iter().enumerate() {
+            let columns: Vec<String> = table
+                .kinds
+                .iter()
+                .enumerate()
+                .map(|(c, k)| format!("c{c} {}", MY_KINDS[usize::from(*k)]))
+                .collect();
+            let mut parts = vec!["id int AUTO_INCREMENT PRIMARY KEY".to_string()];
+            if i > 0 {
+                parts.push("parent int NULL".into());
+            }
+            parts.extend(columns);
+            if table.indexed && table.kinds[0] != 2 && table.kinds[0] != 3 {
+                parts.push("INDEX (c0)".into());
+            }
+            if i > 0 {
+                parts.push("FOREIGN KEY (parent) REFERENCES t0 (id)".into());
+            }
+            sql.push_str(&format!(
+                "CREATE TABLE t{i} ({}) ENGINE=InnoDB;\n",
+                parts.join(", ")
+            ));
+            let names: Vec<String> = (0..table.kinds.len()).map(|c| format!("c{c}")).collect();
+            let rows: Vec<String> = table
+                .rows
+                .iter()
+                .map(|row| {
+                    let values: Vec<String> = table
+                        .kinds
+                        .iter()
+                        .zip(row)
+                        .map(|(k, cell)| self.value(*k, cell))
+                        .collect();
+                    format!("({})", values.join(", "))
+                })
+                .collect();
+            if !rows.is_empty() {
+                sql.push_str(&format!(
+                    "INSERT INTO t{i} ({}) VALUES {};\n",
+                    names.join(", "),
+                    rows.join(", ")
+                ));
+            }
+        }
+        sql.push_str(
+            "CREATE VIEW v0 AS SELECT id FROM t0;\n\
+             CREATE VIEW v1 AS SELECT COUNT(*) AS n FROM v0;\n\
+             CREATE TRIGGER trg AFTER INSERT ON t0 FOR EACH ROW INSERT INTO log VALUES (NEW.id);\n\
+             CREATE PROCEDURE p0() SELECT COUNT(*) FROM t0;\n\
+             CREATE FUNCTION f0(x int) RETURNS int DETERMINISTIC RETURN x + 1;\n",
+        );
+        for e in 0..self.events {
+            sql.push_str(&format!(
+                "CREATE EVENT e{e} ON SCHEDULE EVERY {} DAY DO INSERT INTO log VALUES (0);\n",
+                e + 1
+            ));
+        }
+        sql
+    }
+}
+
+fn gen_schema() -> impl Strategy<Value = GenSchema> {
+    let cell = (
+        any::<bool>(),
+        any::<i32>(),
+        "[ -~éàüöß✓😀]{0,12}",
+        proptest::collection::vec(any::<u8>(), 0..24),
+    )
+        .prop_map(|(null, n, s, b)| GenCell { null, n, s, b });
+    let table = (
+        proptest::collection::vec(0u8..5, 1..4),
+        proptest::collection::vec(proptest::collection::vec(cell, 3), 0..12),
+        any::<bool>(),
+    )
+        .prop_map(|(kinds, rows, indexed)| GenTable {
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().take(kinds.len()).collect())
+                .collect(),
+            kinds,
+            indexed,
+        });
+    (
+        any::<bool>(),
+        proptest::collection::vec(table, 1..6),
+        0u8..3,
+    )
+        .prop_map(|(latin1, tables, events)| GenSchema {
+            latin1,
+            tables,
+            events,
+        })
+}
+
+fn runner(cases: u32) -> proptest::test_runner::TestRunner {
+    proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases,
+        ..Default::default()
+    })
+}
+
+impl Env {
+    async fn replace_named(&self, plan: &Plan, name: &str, id: &str) -> JobFinished {
+        restore_into(
+            &self.agent,
+            &self.hub,
+            id,
+            plan,
+            self.replace_target(plan, name),
+        )
+        .await
+    }
+
+    /// A schema made by `generated`, backed up, and the plan of that backup.
+    async fn prepared(&self, generated: &GenSchema, name: &str, job: &str) -> (Plan, Fingerprint) {
+        self.maria.script(&generated.statements(name));
+        let want = my_fingerprint(&self.maria, name);
+        let (done, _) = self.backup(name, job).await;
+        succeeded(&done);
+        let (_, plan, _) = self.latest().await;
+        (plan, want)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_new_equals_source() {
+    let env = Env::start(Opts::default()).await;
+    let mut cases = runner(4);
+    for case in 0..4 {
+        let generated = gen_schema().new_tree(&mut cases).unwrap().current();
+        let source = format!("gen{case}");
+        eprintln!("the generated schema is {generated:#?}");
+        let (plan, want) = env
+            .prepared(&generated, &source, &format!("backup-{case}"))
+            .await;
+        let copy = format!("gen{case}_copy");
+        let done = env.restore(&plan, &copy, &format!("restore-{case}")).await;
+        succeeded(&done);
+        let result = done.restore.unwrap().database.unwrap();
+        let got = my_fingerprint(&env.maria, &copy);
+        assert_eq!(got.body, want.body, "{generated:#?}");
+        assert_eq!(names(&got), names(&want));
+        assert!(
+            got.events.iter().all(|(_, status)| status == "DISABLED"),
+            "{:?}",
+            got.events
+        );
+        assert_eq!(
+            got.events.len(),
+            usize::try_from(result.events_disabled).unwrap()
+        );
+        assert_eq!(usize::from(generated.events), got.events.len());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_equals_source() {
+    let env = Env::start(Opts::default()).await;
+    let mut cases = runner(2);
+    for case in 0..2 {
+        let generated = gen_schema().new_tree(&mut cases).unwrap().current();
+        let name = format!("gen{case}");
+        eprintln!("the generated schema is {generated:#?}");
+        let (plan, want) = env
+            .prepared(&generated, &name, &format!("backup-{case}"))
+            .await;
+
+        // The live schema moves away from the snapshot in data, objects and default collation.
+        let other = if generated.latin1 {
+            "utf8mb4"
+        } else {
+            "latin1"
+        };
+        env.maria.script(&format!(
+            "USE {}; INSERT INTO t0 () VALUES (); DROP VIEW v1; CREATE TABLE zzz (x int); \
+             ALTER DATABASE {} CHARACTER SET {other};",
+            q(&name),
+            q(&name)
+        ));
+        let live = my_fingerprint(&env.maria, &name);
+        assert_ne!(live.body, want.body);
+
+        let done = env
+            .replace_named(&plan, &name, &format!("replace-{case}"))
+            .await;
+        succeeded(&done);
+        let result = done.restore.unwrap().database.unwrap();
+        let got = my_fingerprint(&env.maria, &name);
+        assert_eq!(got.body, want.body, "{generated:#?}");
+        assert_eq!(got.events, want.events, "events are on as in the snapshot");
+        let old = my_fingerprint(&env.maria, &result.before_name);
+        assert_eq!(names(&old), names(&want));
+        assert!(old.events.iter().all(|(_, status)| status == "DISABLED"));
+        // The old schema keeps what it had, apart from the default of the schema
+        // that was changed after the snapshot.
+        let tables = |f: &Fingerprint| -> Vec<String> {
+            f.body
+                .iter()
+                .filter(|l| l.starts_with("table "))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(tables(&old), tables(&live));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_names() {
+    let env = Env::start(Opts::default()).await;
+    let mut cases = runner(2);
+    for (n, (source, copy)) in [("we`ird db", "copy `of` it"), ("схема", "копия схемы")]
+        .into_iter()
+        .enumerate()
+    {
+        let generated = gen_schema().new_tree(&mut cases).unwrap().current();
+        let (plan, want) = env
+            .prepared(&generated, source, &format!("backup-{n}"))
+            .await;
+
+        let done = env.restore(&plan, copy, &format!("restore-{n}")).await;
+        succeeded(&done);
+        let got = my_fingerprint(&env.maria, copy);
+        assert_eq!(got.body, want.body, "{source}: {generated:#?}");
+
+        let done = env
+            .replace_named(&plan, source, &format!("replace-{n}"))
+            .await;
+        succeeded(&done);
+        let again = my_fingerprint(&env.maria, source);
+        assert_eq!(again.body, want.body, "{source} after the replacement");
+        assert_eq!(again.events, want.events);
+    }
 }
 
 /// The run that decides the branch of MariaDB: `RENAME TABLE` is refused under
