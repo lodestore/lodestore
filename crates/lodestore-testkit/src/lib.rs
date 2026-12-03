@@ -1,5 +1,6 @@
 //! Test harness shared by the integration tests: a pinned MinIO, fake-gcs-server
-//! and Azurite started as processes, an sshd in a container, a proxy that
+//! and Azurite started as processes, an sshd and MySQL and MariaDB servers in
+//! containers, a proxy that
 //! injects S3 failures and records requests, and an HTTP CONNECT proxy.
 #![forbid(unsafe_code)]
 
@@ -9,6 +10,7 @@ pub mod fault_proxy;
 pub mod gcs;
 pub mod minio;
 pub mod minisign;
+pub mod mysql_engine;
 pub mod qemu;
 pub mod sshd;
 

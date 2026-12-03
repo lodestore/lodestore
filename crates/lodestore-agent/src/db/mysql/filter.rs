@@ -1038,8 +1038,11 @@ mod tests {
     }
 
     fn refused(input: &str) -> bool {
-        let mut filter =
-            RestoreFilter::new(Vec::new(), "shop", "shop_copy", Client::Mysql).unwrap();
+        refused_by(Client::Mysql, input)
+    }
+
+    fn refused_by(client: Client, input: &str) -> bool {
+        let mut filter = RestoreFilter::new(Vec::new(), "shop", "shop_copy", client).unwrap();
         filter
             .write_all(input.as_bytes())
             .and_then(|()| filter.finish().map(|_| ()))
@@ -1132,6 +1135,81 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn each_client_lexes_its_own_comments() {
+        let comment =
+            "DELIMITER ;;\n/*M!100100 SET @a = 1 ;; DROP DATABASE shop;; */ ;;\nDELIMITER ;\n";
+        assert!(!refused_by(Client::Mysql, comment));
+        assert!(refused_by(Client::Mariadb, comment));
+        let exec = comment.replace("/*M!100100", "/*!50003");
+        assert!(refused_by(Client::Mysql, &exec));
+        assert!(refused_by(Client::Mariadb, &exec));
+
+        // `\` is not an escape in a `"` literal under ANSI_QUOTES.
+        let mode = |mode: &str| {
+            format!(
+                "DELIMITER ;;\n/*!50003 SET sql_mode = '{mode}' */ ;;\n{PROC} BEGIN SELECT \"a\\\" ;; {SWITCH} ;; -- \"\nSET @a = 1 ;;\nDELIMITER ;\n"
+            )
+        };
+        for client in [Client::Mysql, Client::Mariadb] {
+            let run = |input: &str| {
+                let mut out = Vec::new();
+                let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", client).unwrap();
+                filter.write_all(input.as_bytes()).unwrap();
+                filter.finish().unwrap();
+                String::from_utf8(out).unwrap()
+            };
+            assert_eq!(run(&mode("ANSI_QUOTES")).matches("`shop_copy`").count(), 1);
+            assert_eq!(run(&mode("TRADITIONAL")).matches("`shop_copy`").count(), 0);
+        }
+    }
+
+    #[test]
+    fn the_sandbox_line_is_accepted_only_first() {
+        let line = "/*M!999999\\- enable the sandbox mode */ \n";
+        let dump = format!("{line}-- MariaDB dump\nSET @a = 1;\n-- Dump completed\n");
+        for client in [Client::Mysql, Client::Mariadb] {
+            let mut out = Vec::new();
+            let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", client).unwrap();
+            for chunk in dump.as_bytes().chunks(7) {
+                filter.write_all(chunk).unwrap();
+            }
+            assert!(filter.finish().unwrap().completed);
+            assert_eq!(out, dump.as_bytes());
+        }
+        let later = format!("-- MariaDB dump\n{line}SET @a = 1;\n-- Dump completed\n");
+        assert!(refused_by(Client::Mariadb, &later));
+        assert!(!refused_by(Client::Mysql, &later));
+    }
+
+    #[test]
+    fn source_references_in_bodies_are_reported() {
+        let proc = |name: &str, body: &str| {
+            format!("CREATE DEFINER=`root`@`localhost` PROCEDURE `{name}`() BEGIN {body}; END ;;\n")
+        };
+        let mut input = String::from("DELIMITER ;;\n");
+        input += &proc("quoted", "INSERT INTO `shop`.`log` VALUES (1)");
+        input += &proc("bare", "INSERT INTO shop.log VALUES (1)");
+        input += &proc("literal", "SELECT 'shop.log', \"`shop`.log\"");
+        input += &proc("other", "SELECT myshop.log, `shop2`.log, shop FROM t");
+        input += &format!("{SWITCH} ;;\n{EVENT}\n");
+        input += &EVENT
+            .replace("`e`", "`ev`")
+            .replace("insert into t", "insert into shop.t");
+        input += "\nDELIMITER ;\n-- Dump completed\n";
+        let (_, report) = filtered(&input);
+        assert_eq!(report.source_refs, ["quoted", "bare", "ev"]);
+        assert_eq!(report.source_ref_total, 3);
+
+        let mut many = String::from("DELIMITER ;;\n");
+        for n in 0..20 {
+            many += &proc(&format!("p{n}"), "SELECT shop.t.a FROM shop.t");
+        }
+        let (_, report) = filtered(&many);
+        assert_eq!(report.source_refs.len(), MAX_REFS);
+        assert_eq!(report.source_ref_total, 20);
+    }
+
     fn fixture() -> String {
         format!(
             "{MYSQL_HEAD}INSERT INTO `t` VALUES ('{}');\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\nDELIMITER ;\n-- Dump completed\n",
@@ -1159,6 +1237,158 @@ mod tests {
             let report = filter.finish().unwrap();
             prop_assert_eq!(String::from_utf8(out).unwrap(), whole);
             prop_assert_eq!(report, whole_report);
+        }
+    }
+
+    /// The tests that need a database server in a container (`docker`).
+    mod real_engine {
+        use lodestore_testkit::mysql_engine::{Engine, MATRIX};
+
+        use super::*;
+
+        const FIXTURE: &str = include_str!("../../../../../scripts/db/fixtures/mysql.sql");
+
+        fn section(name: &str) -> String {
+            let marker = format!("-- @@@ {name}\n");
+            let start = FIXTURE.find(&marker).expect("fixture section") + marker.len();
+            let end = FIXTURE[start..]
+                .find("-- @@@ ")
+                .map_or(FIXTURE.len(), |i| start + i);
+            FIXTURE[start..end].to_string()
+        }
+
+        fn start(image: &str, extra: &[&str]) -> Engine {
+            let mut args = if image.starts_with("mariadb") {
+                vec!["--log-bin=binlog", "--server-id=1"]
+            } else {
+                vec!["--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
+            };
+            args.extend_from_slice(extra);
+            Engine::start(image, &args)
+        }
+
+        fn load(engine: &Engine, script: &str) {
+            let out = engine.client(script.as_bytes(), &["--default-character-set=utf8mb4"]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        /// The dump of one schema with the arguments the agent builds.
+        fn dump(engine: &Engine, schema: &str) -> Vec<u8> {
+            let mut args = vec![
+                "--single-transaction",
+                "--quick",
+                "--routines",
+                "--events",
+                "--triggers",
+                "--hex-blob",
+                "--no-tablespaces",
+                "--skip-dump-date",
+                "--default-character-set=utf8mb4",
+            ];
+            if engine.mariadb() {
+                args.push("--master-data=2");
+            } else {
+                args.extend(["--set-gtid-purged=COMMENTED", "--source-data=2"]);
+            }
+            args.extend(["--", schema]);
+            engine.dump(&args)
+        }
+
+        /// What the server says about every schema but the system's.
+        fn fingerprint(engine: &Engine) -> String {
+            let mut all = String::new();
+            for query in [
+                "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA ORDER BY 1",
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema') ORDER BY 1, 2",
+                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DATABASE_COLLATION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA NOT IN ('mysql', 'sys') ORDER BY 1, 2",
+                "SELECT EVENT_SCHEMA, EVENT_NAME, STATUS, DATABASE_COLLATION FROM information_schema.EVENTS ORDER BY 1, 2",
+                "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, DATABASE_COLLATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA NOT IN ('mysql', 'sys') ORDER BY 1, 2",
+            ] {
+                all += &engine.sql(query);
+                all.push('\n');
+            }
+            all
+        }
+
+        fn client_of(engine: &Engine) -> Client {
+            if engine.mariadb() {
+                Client::Mariadb
+            } else {
+                Client::Mysql
+            }
+        }
+
+        fn filter_dump(
+            engine: &Engine,
+            dump: &[u8],
+            source: &str,
+            copy: &str,
+        ) -> io::Result<(Vec<u8>, FilterReport)> {
+            let mut out = Vec::new();
+            let mut filter = RestoreFilter::new(&mut out, source, copy, client_of(engine)).unwrap();
+            for chunk in dump.chunks(8192) {
+                filter.write_all(chunk)?;
+            }
+            let report = filter.finish()?;
+            Ok((out, report))
+        }
+
+        /// The client of the restore, as `stream_into_client` starts it.
+        fn load_filtered(engine: &Engine, filtered: &[u8], copy: &str) -> std::process::Output {
+            let database = format!("--database={copy}");
+            engine.client(
+                filtered,
+                &[
+                    "--binary-mode",
+                    "--default-character-set=utf8mb4",
+                    "--init-command=SET SESSION sql_mode = ''",
+                    &database,
+                ],
+            )
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn real_dumps_pass_the_filter() {
+            for image in MATRIX {
+                let engine = start(image, &[]);
+                load(&engine, &section("shop"));
+                if !engine.mariadb() {
+                    load(&engine, &section("shop8"));
+                }
+                load(&engine, &section("weird"));
+                let before = fingerprint(&engine);
+                for (schema, copy) in [("shop", "shop_copy"), ("we`ird db", "weird_copy")] {
+                    let dump = dump(&engine, schema);
+                    let (filtered, report) = filter_dump(&engine, &dump, schema, copy)
+                        .unwrap_or_else(|e| panic!("{image} {schema}: {e}"));
+                    assert!(report.completed, "{image} {schema}");
+                    if schema == "shop" {
+                        assert_eq!(report.source_refs, ["tick"], "{image}");
+                    }
+                    let charset = engine.sql(&format!(
+                        "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{schema}'"
+                    ));
+                    let (cs, coll) = charset.trim().split_once('\t').unwrap();
+                    engine.sql(&format!(
+                        "CREATE DATABASE `{copy}` CHARACTER SET {cs} COLLATE {coll}"
+                    ));
+                    let loaded = load_filtered(&engine, &filtered, copy);
+                    assert!(
+                        loaded.status.success(),
+                        "{image} {schema}: {}",
+                        String::from_utf8_lossy(&loaded.stderr)
+                    );
+                }
+                let after = fingerprint(&engine);
+                for line in before.lines() {
+                    assert!(after.contains(line), "{image}: {line} changed\n{after}");
+                }
+            }
         }
     }
 }
