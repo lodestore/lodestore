@@ -17,7 +17,7 @@ Disk space is needed on the server only for a restore, see [Restore into a new d
 
 By default the agent signs in the way the discovery of sources does: over the local socket, without a password. It looks for a socket `.s.PGSQL.<port>` in `/run/postgresql`, `/var/run/postgresql` or `/tmp` that belongs to the operating system user `postgres`, and runs `psql`, `pg_dump`, `pg_dumpall` and `pg_restore` with the uid and gid of that user, as a database superuser through peer authentication. The environment of the clients is cleared, and no password is ever in a command line, an environment variable, a log or a job message.
 
-A host with several clusters has one socket for each; the agent backs up all of them. A host where that sign-in is not possible, because there is no `postgres` account or `pg_hba.conf` does not let it in, needs a credentials file for the cluster.
+Every client connects with `requirepeer` set to the operating system account of the cluster (`postgres`), so the socket must belong to that account, and a socket that another local user planted is refused. A host with several clusters has one socket for each; the agent backs up all of them. A cluster is told apart by its system identifier and its data directory, the port being only a hint: a copy of a cluster, such as a clone or a standby with the same identifier on another port, is not backed up or restored into by mistake and is not listed as a separate server. A host where that sign-in is not possible, because there is no `postgres` account or `pg_hba.conf` does not let it in, needs a credentials file for the cluster.
 
 ## Credentials
 
@@ -57,7 +57,9 @@ The agent hands the file to the clients by path through `PGPASSFILE`; it never r
 
 A file that fails the check ends the backup of that cluster with `db_credentials_unsafe`, and the message says which rule. A cluster that has no file and that the agent cannot sign in to fails with `db_access_denied`; the message points to this section. Discovery uses the same file, so the host page shows the cluster as readable once the backup can read it. The agent reads `agent.yaml` again for every job. A file that does not parse, or a `databases` entry that breaks the rules above, makes the agent ignore `agent.yaml` as a whole and use the defaults, with a warning in its log.
 
-A backup needs a login that can read the whole database and the roles of the cluster. A superuser does; a login that cannot read `pg_authid` gets the roles of the cluster without their password hashes, and the snapshot says so. A restore creates databases and roles and runs the SQL of the dump, and is written for a superuser.
+A backup needs a login that can read the whole database and the roles of the cluster. A superuser does; a login that cannot read `pg_authid` gets the roles of the cluster without their password hashes, and the snapshot says so. A restore creates databases and roles and runs the SQL of the dump, and needs a superuser: a new database is closed with `CONNECTION LIMIT 0` until it is loaded, and that limit holds for its owner too, so a login without `SUPERUSER` cannot load it.
+
+**A run that could not see everything.** The server makes one job per database it finds. When the agent could not list the databases of a server (no credentials for it), or the list was cut short, a run of a policy with "all databases" fails with `source_unknown`, and a run of a policy that names `databases` fails with `source_not_found` when no listed server has one of the names, or with `source_unknown` when the list is incomplete. The message names the ports and the names. The databases that were found are still backed up, so a run never reports success for databases it could not see. A server without credentials, with "all databases", fails every run until you give the agent a credentials file for it in `agent.yaml`, as above, or name the databases in the policy. With named `databases`, a server the agent cannot list is not checked: a database of the same name on that server is not backed up when the name is found on another server of the host, and the run succeeds, because the policy has no way to name a server. The way out is a credentials file for that server.
 
 ## What a snapshot holds
 
@@ -106,13 +108,16 @@ Open the snapshot in **Restore** and choose **Restore database**. The default is
 
 What the agent does, in this order:
 
-1. It creates the database from `template0` with the encoding, locale and locale provider of the snapshot. A server that cannot use the locale provider of the snapshot refuses.
+1. It creates the database from `template0` with the encoding, locale and locale provider of the snapshot. The database is born closed: `CONNECTION LIMIT 0`, no rights for PUBLIC, and the account of the agent as its owner. A server that cannot use the locale provider of the snapshot refuses.
 2. It checks the free space of the file system that holds `data_directory`: the size of the dump and a tenth more, and a gibibyte to spare. When it cannot tell where that is, it says so (`db_space_unknown`) and goes on. A server that is short of space refuses with `db_no_space`, because a full disk stops the whole cluster. Tablespaces on other file systems are not checked.
 3. It creates the roles that `globals.sql` names and the server lacks, without login, without a password and without attributes, and names them in the event `db_roles_created`. A role that exists is not changed. The roles are there so that the owners and grants of the dump can be restored; give a role a login and a password yourself when you want to use it.
-4. It makes the new database closed to PUBLIC, gives it the owner of the source database when that role exists on the server (otherwise the new database stays with the account of the agent, `db_owner_missing`) and the same rights for PUBLIC as the source had.
+4. It writes a record of the job on the host, see [If the agent stops during a restore](#if-the-agent-stops-during-a-restore).
 5. It streams the dump into `pg_restore --single-transaction --exit-on-error`, with no file on disk in between.
+6. After `pg_restore` ended with exit code 0, one script gives the database the owner of the source database when that role exists on the server (otherwise it stays with the account of the agent, `db_owner_missing`), the same rights for PUBLIC as the source had, and `CONNECTION LIMIT -1` last. Only then is the database open to anyone but the agent.
 
-If anything fails, the agent drops the one database it created, and only by its name and its oid together. A restore never touches another database. Nothing that is not new is changed in the cluster except the roles of step 3.
+If the restore fails before the database is complete, the agent drops the one database it created. The drop is one script of `psql` that looks the database up by its name and its oid together and runs `DROP DATABASE` only when both match and the database is still closed, so a database that someone created under that name in the meantime, or one that takes connections, is not touched. A restore never drops any other database. Nothing that is not new is changed in the cluster except the roles of step 3.
+
+If the dump is loaded but the script of step 6 fails, the job fails with `db_restore_failed`, and the database stays complete and closed. The agent opens it itself, every minute and before each database job. A restore that was loaded stays: if the agent stops after `pg_restore` ended, the database is not dropped, and the report shows the restore as complete. If the agent cannot write the mark of the end to its state folder but the database opened, the job succeeds with the warning `db_restore_unmarked`, which names the record; delete that file by hand, before the agent restarts, if the state folder cannot be written. A repair never drops a database that takes connections, even with no record on disk.
 
 The dump is a script that the server runs with the rights of the agent's login, which is a superuser: it can run any SQL that the source database's owners put into their objects. That is the case for a snapshot of another host too. Restore only dumps from hosts you trust, see [Database dumps and restores](/docs/security/threat-model/#database-dumps-and-restores).
 
@@ -142,7 +147,7 @@ A replace restores the snapshot over the database it was taken from, and keeps t
 - the scope `restore:db-in-place` for an API token, or your password entered in the last 15 minutes in the web interface;
 - `restore.allow_db_in_place: true` in the `agent.yaml` of the host, see [Restoring on the host](/docs/install/binary/#restoring-on-the-host). The server cannot set it. Without it the job is refused with `db_in_place_disabled`;
 - a snapshot that the server signed;
-- the server the snapshot was taken from, with a database of that name on it. The dialog asks you to confirm that database by its oid; if the database was dropped and created again, the oid differs and the agent refuses with `db_target_changed`.
+- the server the snapshot was taken from, with a database of that name on it. The dialog asks you to confirm that database by its oid, and the request carries it as `expected_oid` (see [Database restore](/docs/reference/api/#database-restore)). If the database was dropped and created again, the oid differs: the server answers `409 db_target_changed` when its list is current, and the agent checks the oid once more before it starts and refuses with `db_target_changed` too.
 
 The steps are the ones the dialog shows:
 
@@ -151,7 +156,7 @@ The steps are the ones the dialog shows:
 3. Closes sessions to `{db}` and renames it to `{db}_before_restore_{date}`. It stays closed to connections.
 4. Renames the temporary database to `{db}`. Nothing is deleted.
 
-The temporary database is named `{db}_restoring_{date}`. When a replace has already happened that day, the names get the suffix `_2` to `_9`. The date is `YYYY_MM_DD` in UTC. The names must fit in 63 bytes, so the server accepts a replace only for a database whose name is at most 35 bytes (`db_name_too_long` otherwise); a longer name can be restored into a new database.
+The temporary database is named `{db}_restoring_{date}_{hex4}`, with four random hexadecimal characters at the end, so nobody can guess the name before it is created; it is born closed like a new database. When a replace has already happened that day, the names get the suffix `_2` to `_9` before the random part. The date is `YYYY_MM_DD` in UTC. The names must fit in 63 bytes, so the server accepts a replace only for a database whose name is at most 35 bytes (`db_name_too_long` otherwise); a longer name can be restored into a new database.
 
 Steps 3 and 4 are the point of no return. The agent writes down what it is about to do, ends the sessions to `{db}` and closes the database to connections. Then, in one transaction, it renames the live database out of the way, renames the restored one to `{db}` and copies the properties of the live database to it: the owner, all rights (those of PUBLIC and of named roles, with grant option), the connection limit, the comment, the settings of the database and of roles in the database, and whether it accepts connections. A live database without explicit rights keeps the default rights of PUBLIC (`CONNECT` and `TEMPORARY`). The renames and the copy commit together or not at all. From the moment the sessions end, the job does not stop for a cancel or for the time limit, and the whole step has 10 minutes. Clients lose their connections and connect again to the restored database; prepared transactions, or sessions that the agent cannot end, keep the database busy. After five tries the job fails with `db_target_busy`, nothing is renamed, `{db}` accepts connections again and the temporary database is dropped. Roll back the prepared transactions (`ROLLBACK PREPARED`) and run the replace again.
 
@@ -167,6 +172,8 @@ ALTER DATABASE shop WITH ALLOW_CONNECTIONS true;
 
 Drop what you no longer need yourself; Lodestore never deletes a database. A replace needs room for the restored copy next to the live database and keeps the old one, so plan for two copies.
 
+A second replace right after the first can be refused with `db_target_changed`: the new database has a new oid, and the server knows it only when the agent has listed its databases again, which it does every five minutes. Wait for the list and open the dialog again.
+
 After a replace, `{db}` is a new instance: a new database has a new oid, and Lodestore tells databases apart by it. Its history of snapshots starts again with the next backup, the snapshots made before stay with the old instance, which counts as gone ([Source no longer selected](/docs/guides/alerts/#source-no-longer-selected)), and keeps its two newest snapshots under the retention rules. A second replace from the same snapshot is possible: the dialog then warns that `{db}` was replaced after the snapshot, and the confirmation names the current database.
 
 ## If the agent stops during a restore
@@ -174,14 +181,14 @@ After a replace, `{db}` is a new instance: a new database has a new oid, and Lod
 Before the first change on the server, the agent writes a record of the job to `{state_dir}/db-restore/{job_id}.json` (`/var/lib/lodestore/db-restore/` by default, mode `0600` in a folder of mode `0700`). The record names the database that the job created and the one it renamed, each with its oid. If the agent is killed, the host reboots or the service stops, the record stays and the agent finishes the job itself:
 
 - at start, again every minute, and before every database job;
-- it repairs only what the record names and what the catalog of the server confirms, never by the result of a command;
+- it repairs only what the record names and what the catalog of the server confirms, never by the result of a command, and it opens a database that it closed itself, never one that a DBA closed;
 - while the cluster is not reachable or does not let the agent in, the record stays and the agent tries again.
 
 The report of the interrupted job says what was found:
 
 | Code | What happened |
 |------|---------------|
-| `db_restore_interrupted` | A restore into a new database was cut. The unfinished database was dropped. If the cluster cannot be reached yet, the report says that the agent will drop it as soon as it can |
+| `db_restore_interrupted` | A restore into a new database was cut before `pg_restore` ended. The unfinished database was dropped. If the cluster cannot be reached yet, the report says that the agent will drop it as soon as it can. A database that was loaded is never dropped: the agent opens it, and the job counts as a success |
 | `db_replace_interrupted` | A replace stopped before the swap. `{db}` accepts connections again and the temporary database was dropped |
 | `agent_restarted` | A replace stopped after the swap. `{db}` is the restored database and the previous one is `{db}_before_restore_{date}`, closed. Nothing was deleted |
 | `db_replace_incomplete` | The names in the catalog do not say what happened, or the cluster could not be reached yet. The report names the record. The agent changed nothing it was not sure of |
@@ -192,7 +199,7 @@ While the cluster has not been reached, `{db}` may be closed to connections (`da
 ALTER DATABASE shop WITH ALLOW_CONNECTIONS true;
 ```
 
-then drop the temporary database `shop_restoring_{date}` if it is still there. A new restore or replace of a database that a record of an earlier restore still names is refused with `db_restore_pending`, with the path of the record. So is a replace of a database that is closed to connections. Finish or roll back the earlier one first; the agent removes the record when it has finished the repair.
+then drop the temporary database `shop_restoring_{date}` if it is still there. A cut between the creation of the database and the writing of its record leaves an empty database that is closed to connections and has no record; the agent does not know it, so drop it by hand. A new restore or replace of a database that a record of an earlier restore still names is refused with `db_restore_pending`, with the path of the record. So is a replace of a database that is closed to connections. Finish or roll back the earlier one first; the agent removes the record when it has finished the repair.
 
 Stopping the service waits for a replace that is past the point of no return. The unit of the agent has `KillMode=mixed` and `TimeoutStopSec=12min`, so `systemctl stop`, `systemctl restart` and a shutdown wait up to 11 minutes for the step to end instead of killing it, and clients of the step end with it. A host that was installed before this version has a unit without these lines: run the install command of [Add a host](/docs/quickstart/#add-a-host) again, without `--force`. On a host that is already registered it keeps the identity, updates the binary and rewrites the unit; check the result with `systemctl cat lodestore-agent`.
 

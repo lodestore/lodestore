@@ -55,7 +55,7 @@ With an option file the clients also read the default files of the host, `/etc/m
 
 If a client fails while an option file is in use, the job log shows only the number of the error, its SQLSTATE, the line number and a fixed text for the code, in the form `mysql: error 1045 (28000)`. A line of another form is replaced by `[client error hidden; check the credentials file]`, because the client can repeat a line of the file in its message.
 
-The login of an option file is not `root@localhost` through the socket, so it needs the privileges that root has. A backup reads the definitions of the objects of the schema (`SHOW CREATE` must not answer `NULL`), and a replace also needs `EVENT`, `TRIGGER`, `CREATE ROUTINE`, `SET USER` or `SUPER` (to recreate objects with their original definer) and, on MySQL, `LOCK TABLES`. The checks ran with `root` and with an account that has all privileges.
+The login of an option file is not `root@localhost` through the socket, so it needs the privileges that root has. A backup reads the definitions of the objects of the schema (`SHOW CREATE` must not answer `NULL`), and a replace also needs `EVENT`, `TRIGGER`, `CREATE ROUTINE` and, on MySQL, `LOCK TABLES`, and the privileges to create objects with their original definer. On MySQL 8.2 and later that is `SET_ANY_DEFINER` for an object whose definer is another account and, when that account does not exist on the server, `ALLOW_NONEXISTENT_DEFINER` as well; before 8.2 it is `SET_USER_ID` or `SUPER`. Grant them to the login itself: privileges that come through a role are not seen, and the replace then refuses before it changes anything, naming the objects and the privileges. The checks ran with `root` and with an account that has all privileges.
 
 ## What a snapshot holds
 
@@ -98,6 +98,8 @@ spec:
 
 The agent backs up every server it finds on the host. `databases` and `excludeDatabases` name schemas and apply to each server; with neither, every schema is backed up, and one created later is picked up at the next run. The server makes one job per schema. Fields, retention and the jobs that do not start are in [Backup policies](/docs/guides/policies/).
 
+**A run that could not see everything.** When the agent could not list the schemas of a server (no credentials for it), or the list was cut short, a run of a policy with "all schemas" fails with `source_unknown`, and a run of a policy that names `databases` fails with `source_not_found` when no listed server has one of the names, or with `source_unknown` when the list is incomplete. The message names the ports and the names. The schemas that were found are still backed up, so a run never reports success for schemas it could not see. A server without credentials, with "all schemas", fails every run until you give the agent an option file for it in `agent.yaml`, as above, or name the schemas in the policy. With named `databases`, a server the agent cannot list is not checked: a schema of the same name on that server is not backed up when the name is found on another server of the host, and the run succeeds, because the policy has no way to name a server. The way out is an option file for that server. A second server with the same `server_uuid` on the host, such as a replica or a copy of the data directory, is not backed up on its own.
+
 ### Non-transactional tables
 
 A dump with `--single-transaction` is consistent only for tables of an engine with transactions, such as InnoDB. A table in MyISAM, Aria, MEMORY or another engine without them is read at the moment the dump reaches it. `nonTransactional` says what to do about a schema that has such tables:
@@ -121,7 +123,7 @@ Open the snapshot in **Restore** and choose **Restore database**. The default is
 What the agent does:
 
 1. It creates the schema with the character set and collation of the snapshot.
-2. It streams the dump into `mysql --binary-mode`, with no file on disk in between, after a filter that changes four things, described under [What a restore changes](#what-a-restore-changes).
+2. It streams the dump into `mysql --binary-mode`, with no file on disk in between, after a filter that lets through only what the dump clients print and changes five things, described under [What a restore changes](#what-a-restore-changes).
 3. It accepts the result only when the whole dump was written, it ended with `-- Dump completed` and the client exited with code 0. Otherwise it drops the one schema it created.
 
 Users and grants are not changed; `grants.sql` is there for you. A snapshot that nothing signed can be restored into a new schema only after you confirm it, and never over a live one.
@@ -130,14 +132,17 @@ The dump is a script that the server runs with the rights of the agent's login: 
 
 ### What a restore changes
 
-The stream goes through a filter, line by line, that changes only what would otherwise reach beyond the new schema:
+The stream goes through a filter that reads it the way the client does, byte by byte: quotes, comments, executable comments and the current delimiter. It lets through only the statements that `mysqldump` and `mariadb-dump` print, and changes only what would otherwise reach beyond the new schema:
 
 - **The binary log.** `mysqldump` starts a dump with `SET @@SESSION.SQL_LOG_BIN= 0`. The filter removes that line from the header, so the restore is written to the binary log and reaches replicas. Without it a replica would not have the schema.
 - **Events.** An event of the dump that is enabled is created disabled, so the restored copy does not run beside the live schema. The job names how many (`db_events_disabled`). Enable one with `ALTER EVENT … ENABLE` when the schema takes over.
 - **`ALTER DATABASE` of the source.** The dump brackets routines, triggers and events with `ALTER DATABASE \`source\` CHARACTER SET … COLLATE …`. Restored under another name, these lines would change the character set of the source schema. The filter points them at the new schema.
+- **Trigger names.** A trigger that was created with the name of its schema (`CREATE TRIGGER \`shop\`.\`t\` … ON \`shop\`.\`orders\``, which MariaDB keeps in the definition) is rewritten to the new schema, so it does not land on a table of the live one. A header that names another schema, or one the agent cannot read, stops the restore.
 - **The GTID state.** The dump has it as a comment, so nothing sets `gtid_purged`.
 
-A line the filter does not understand where it must (an event in an unknown form) stops the restore and drops the new schema; the rest of the dump is passed on unchanged. To do the same by hand, see [Recovery by hand](#recovery-by-hand).
+The session of the client starts with an explicit `sql_mode`, so what the dump does does not depend on the default of the server. A statement that is not in the forms of the dump clients, a `DELIMITER` that is not in the form they print or that follows a comment the two clients read differently, a backslash command, a delimiter inside an executable comment, and a dump that ends inside a quoted string or a comment, stop the restore and drop the new schema; nothing outside the new schema has been changed. The filter is checked against the real clients, see [How we test data safety](/docs/security/how-we-test/#database-dumps-and-restores). To do the same by hand, see [Recovery by hand](#recovery-by-hand).
+
+**What the filter does not rewrite.** The bodies of triggers, procedures, functions and events are passed as they are. A body that names the source schema (`INSERT INTO shop.log …`) runs against the live source schema, from the copy, when the object fires. The restore into a new schema tells you which objects do that (`db_source_referenced`, with their names); read those bodies before you restore a snapshot beside the live schema, or before you enable the events of the copy.
 
 ## Replace a live schema
 
@@ -146,25 +151,43 @@ A replace restores the snapshot over the schema it was taken from, and keeps the
 - the scope `restore:db-in-place` for an API token, or your password entered in the last 15 minutes in the web interface;
 - `restore.allow_db_in_place: true` in the `agent.yaml` of the host, see [Restoring on the host](/docs/install/binary/#restoring-on-the-host). The server cannot set it. Without it the job is refused with `db_in_place_disabled`;
 - a snapshot that the server signed;
-- the server the snapshot was taken from, with a schema of that name on it.
+- the server the snapshot was taken from, with a schema of that name on it. A MySQL or MariaDB schema has no oid, so a replace is bound to the name and the server, and the agent refuses with `db_target_changed` if the schema is gone.
 
 MySQL has no `RENAME DATABASE`, and triggers and views do not move with their tables, so a replace is not one transaction. The steps are the ones the dialog shows:
 
 1. Restores the snapshot into a temporary schema on the host. Needs free space for the whole dump.
 2. If anything fails, stops here. `{db}` is not touched.
-3. Moves the tables of `{db}` to `{db}_before_restore_{date}` and the restored tables into `{db}`.
-4. Nothing is deleted.
+3. Takes a lock and, on MySQL, tries to lock all the tables of both schemas. If anything fails, stops here. `{db}` is not touched.
+4. Moves the tables of `{db}` to `{db}_before_restore_{date}` and the restored tables into `{db}`.
+5. Nothing is deleted.
 
 The temporary schema is `{db}_restoring_{date}`. When a replace has already happened that day, the names get the suffix `_2` to `_9`. The date is `YYYY_MM_DD` in UTC. The names must fit in 64 characters, so the server accepts a replace only for a schema whose name is at most 36 characters (`db_name_too_long` otherwise); a longer name can be restored into a new schema.
 
-Step 3 is the point of no return, and the part that is not atomic. Before it the agent loads the temporary schema completely, reads the definitions of every view, trigger, routine and event of both schemas and writes them to a journal (`{state_dir}/db-restore/{job_id}.sql`, mode `0600`, in a folder of mode `0700`); two schemas with more than 10,000 objects together (tables, views, triggers, routines and events), or a journal over 16 MiB, ends the job with `db_restore_failed` and `{db}` is not touched. From the point of no return the job does not stop for a cancel or for the time limit, and the steps have 10 minutes together. In order:
+Steps 3 and 4 are where the replace stops being safe to undo, and the part that is not atomic. Before them the agent loads the temporary schema completely, reads the definitions of every view, trigger, routine and event of both schemas and writes them to a journal (`{state_dir}/db-restore/{job_id}.sql`, mode `0600`, in a folder of mode `0700`); two schemas with more than 10,000 objects together (tables, views, triggers, routines and events), or a journal over 16 MiB, ends the job with `db_restore_failed` and `{db}` is not touched. It also checks, before any change, that it may create every object as it was:
 
-1. In one client session, the triggers of both schemas are dropped, the tables of `{db}` move to `{db}_before_restore_{date}` and those of the temporary schema into `{db}` with one `RENAME TABLE`, and the triggers are created again, each on its table.
+- on MySQL, that the triggers of one schema were not created under different default collations of the schema (see below);
+- the definers of the objects: an event whose definer the agent cannot read is refused, and on MySQL the login needs the privileges named under [Credentials](#credentials) for every definer that is not the login itself, otherwise the job fails with `db_restore_failed` and the message names up to five objects.
+
+Then, in one client session, it prepares: it takes a lock named `lodestore-replace-{job_id}` and sets `lock_wait_timeout`, so that a lock held by an application cannot stall the replace for long; on MySQL it locks every table of both schemas with `LOCK TABLES … WRITE` once as a trial and releases them; it creates the empty `{db}_before_restore_{date}` and sets the default character set and collation of the schemas so that the triggers can be created back. A failure in this part, such as a table that another session holds past the wait (`db_target_busy`), a server that refuses a lock, or a record the agent cannot write, ends the job with `db_target_busy` or `db_restore_failed`. The message says that `{db}` is not touched, the default of `{db}` is back, the empty schema for the old tables is dropped and the temporary schema is removed. It does not leave an unfinished replace behind.
+
+The point of no return is the moment the agent has written down that it is about to drop the first trigger. From there the job does not stop for a cancel or for the time limit, and the steps have 10 minutes together. In order:
+
+1. In one client session, the triggers of both schemas are dropped, the tables of `{db}` move to `{db}_before_restore_{date}` and those of the temporary schema into `{db}` with one `RENAME TABLE`, and the triggers are created again, each on its table, in the order in which they fire: triggers of one table, time and event keep their `ACTION_ORDER`, and the order is kept without `FOLLOWS` or `PRECEDES`. A trigger that was created with the name of its schema is created again in the schema it now belongs to.
 2. The views, then the procedures and functions, are created one by one in their new schema and dropped from the old one.
-3. The events move one by one. The events of `{db}_before_restore_{date}` are turned off; those of the restored schema are enabled as the snapshot had them. Definers and `sql_mode` of the objects are kept, and so are the grants on the schema and its tables, which belong to the name `{db}`.
+3. The events move one by one. The events of `{db}_before_restore_{date}` are turned off; those of the restored schema are enabled as the snapshot had them. Definers (a MariaDB role included) and `sql_mode` of the objects are kept, and so are the grants on the schema and its tables, which belong to the name `{db}`.
 4. The temporary schema, which is empty by now, is dropped.
 
 The default character set and collation of `{db}` become those of the snapshot.
+
+**Triggers of two collations (MySQL).** MySQL cannot change the default collation of a schema while its tables are locked, and a trigger takes the default of its schema at the moment it is created. A replace therefore refuses, before the point of no return, when the triggers of one schema, the live one or the snapshot, were created under different default collations. The message names the triggers by collation and ends with "`{db}` is not touched". MariaDB does not lock the tables and does not make this check. To see the collations of the live triggers:
+
+```sql
+SELECT TRIGGER_NAME, DATABASE_COLLATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'shop';
+```
+
+There are two ways out. Bring the triggers of the live schema to one collation: set the default of the schema with `ALTER DATABASE shop COLLATE …`, drop the triggers that have another one and create them again, then take a new snapshot (the snapshot that holds triggers of two collations cannot replace anything). Or restore the snapshot into a new schema, which does not lock the live tables, and move to it.
+
+**Not possible with GTIDs and MyISAM (MySQL).** With `enforce_gtid_consistency=ON`, MySQL refuses `LOCK TABLES … WRITE` on a schema that holds a MyISAM table, in either of the two schemas, with error 1785. The replace stops at the trial lock, before it changes anything: `{db}` is not touched and the temporary schema is removed. Such a schema cannot be replaced; restore the snapshot into a new schema instead, which works. MariaDB takes no lock and is not affected.
 
 **Stop writers first.** On MySQL 8.4 the tables of both schemas are locked with `LOCK TABLES … WRITE` while they move, and writers wait. MariaDB does not allow `RENAME TABLE` under `LOCK TABLES` (error 1192), so a replace on MariaDB runs without a lock, and the job warns with `db_replace_unlocked`: a writer that runs at the moment of the swap can write to a table that has no triggers yet. Stop the applications that write to the schema before you start a replace, on either product. For a few seconds clients can see some tables from the snapshot and some from before; views, triggers, routines and events follow after the tables.
 
@@ -174,7 +197,7 @@ After a replace the key of the schema does not change, so the history continues.
 
 ### Finish a replace by hand
 
-If the agent stops after the point of no return (a crash, a reboot, `kill -9`), the record `{state_dir}/db-restore/{job_id}.json` and the journal stay, and the agent finishes what it can on its own, at start, every minute, and before every database job, until the record has an outcome:
+If the agent stops after the point of no return, that is after it has written down that it drops the first trigger (a crash, a reboot, `kill -9`), the record `{state_dir}/db-restore/{job_id}.json` and the journal stay, and the agent finishes what it can on its own, at start, every minute, and before every database job, until the record has an outcome:
 
 - It puts back **the triggers** on their tables, wherever the tables are now. Nothing else is repaired automatically.
 - It ends a client session of the job that outlived the agent, found by the lock `lodestore-replace-{job_id}`.
@@ -187,7 +210,11 @@ sudo mysql --binary-mode < part-of-the-journal.sql
 
 When the schema is as you want it, delete the record `{job_id}.json`, and the journal and the `.objects` file next to it if you no longer need them. Until the record is deleted, the agent refuses a new restore or replace of this schema with `db_restore_pending`, with the path of the record. If the server was not reachable when the agent stopped, the report says that the agent puts the triggers back as soon as it can reach it.
 
-A replace that stops before the point of no return leaves nothing to finish: `{db}` was not touched, and the agent drops the temporary schema. A restore into a new schema that is cut leaves the unfinished schema on the server; the agent only reports it (`db_restore_interrupted`), so drop the schema by hand.
+A replace that stops for a reason inside the job before the point of no return leaves nothing to finish: `{db}` was not touched, and the job removes the temporary schema itself.
+
+If the agent itself is killed before the point of no return, it cannot drop the temporary schema. At the next start it undoes the preparation: the default character set and collation of `{db}` are back, the empty `{db}_before_restore_{date}` is dropped, a session of the job that outlived the agent is ended, and the record is released, since nothing of the live schema was touched. The report is `db_replace_interrupted`, and it names the restored copy `{db}_restoring_{date}…` that is still on the server. The agent does not drop it; drop it by hand.
+
+A restore into a new schema that is cut while it loads leaves the unfinished schema on the server; the agent only reports it (`db_restore_interrupted`), so drop the schema by hand. A restore whose dump was loaded completely, with the end of the dump seen and the client exited with code 0, is different: if the agent stops after that, the schema is complete and the agent leaves it alone, and the report shows a success. If it could not mark the end on the host, the job succeeds with the warning `db_restore_unmarked`, which names the record; delete that file by hand.
 
 Stopping the service waits for a replace that is past the point of no return. The unit of the agent has `KillMode=mixed` and `TimeoutStopSec=12min`, so `systemctl stop`, `systemctl restart` and a shutdown wait up to 11 minutes for the steps to end instead of killing them. A host that was installed before this version has a unit without these lines: run the install command of [Add a host](/docs/quickstart/#add-a-host) again, without `--force`. On a host that is already registered it keeps the identity, updates the binary and rewrites the unit.
 
@@ -209,7 +236,9 @@ sudo mysql -e 'CREATE DATABASE shop_restored CHARACTER SET utf8mb4 COLLATE utf8m
 lode dump SNAPSHOT_ID /database.sql | sudo mysql --binary-mode --default-character-set=utf8mb4 --database=shop_restored
 ```
 
-That is what a restore into the schema of the same name does. For another name, three things in the dump need your attention, and the agent's filter does them:
+That is what a restore into the schema of the same name does. A dump whose triggers were created with the name of their schema (`CREATE TRIGGER \`shop\`.\`t\` … ON \`shop\`.\`orders\``, as MariaDB keeps them), or, on MySQL, whose triggers were created under a default collation other than the one of the schema, must be loaded by hand into a schema with the name of the source. Loaded into another name, the first kind fails with `ERROR 1359 Trigger already exists` or, worse, puts a trigger on the table of a schema that is still alive, and in the second kind the triggers get the default collation of the new schema instead of their own, so the copy differs from the source. After a loss of the server the schema `shop` is empty anyway, so create it, with the character set and collation of the snapshot page, and load the dump into it.
+
+For another name, three things in the dump need your attention, and the agent's filter does them:
 
 - the line `SET @@SESSION.SQL_LOG_BIN= 0;` at the top of a MySQL dump keeps the load out of the binary log; remove it, as the agent does, if replicas should get the schema;
 - the lines `ALTER DATABASE \`shop\` CHARACTER SET … COLLATE …` around routines, triggers and events name the source schema, so loaded as they are they change the character set of the schema `shop`: change the name in them to the new schema, or drop them;
@@ -235,7 +264,11 @@ lode dump SNAPSHOT_ID /grants.sql
 - **Not one transaction.** A replace moves objects one at a time, see [Replace a live schema](#replace-a-live-schema). A restore into a new schema is not atomic either; on failure the new schema is dropped.
 - **Non-transactional tables.** The dump of such a table is consistent only with `nonTransactional: lock`.
 - **Grants.** They are not applied. `grants.sql` has the users that hold a privilege on the schema and not those that hold a pattern grant or a global one.
-- **MySQL only by e2e.** MySQL 8.4 is covered by the end-to-end checks, not by the tests of the agent that run against a real server; MariaDB is covered by both.
+- **MySQL 8.4 with GTIDs and MyISAM.** A schema with a MyISAM table cannot be replaced while `enforce_gtid_consistency=ON` (error 1785); restore it into a new schema. A restore into a new schema works.
+- **Triggers of two collations.** On MySQL a replace is refused when the triggers of one schema, the live one or the snapshot, were created under different default collations, see [Replace a live schema](#replace-a-live-schema).
+- **Bodies that name the source.** A trigger, procedure, function or event whose body names its own schema as `shop.` writes there from a copy under another name; the restore warns with `db_source_referenced` and does not rewrite the body.
+- **A server the agent cannot list.** With named `databases`, such a server is not checked, see [Policies](#policies).
+- **MySQL 8.4 in the tests.** The filter and the script of the replace are tested against a real MySQL 8.4 and MariaDB 11.4 in containers, and the whole of MySQL 8.4 by the end-to-end checks; the integration tests of the agent that run the real jobs run against MariaDB.
 - **Same product, same or newer server.** A snapshot restores into a server of the same product and the same or a newer version, never an older one.
 - **Another host.** A snapshot can be restored on another host that has an agent. The dump is executable SQL of the source and runs there with the agent's login; see the [threat model](/docs/security/threat-model/#database-dumps-and-restores). A replace works only on the server the snapshot was taken from.
 - **Not covered.** Physical backups (`mysqlbackup`, `mariabackup`), point-in-time recovery from the binary log, replication objects and remote or managed servers (such as RDS) are not part of this source. The binlog position in the snapshot is there for you to use.
