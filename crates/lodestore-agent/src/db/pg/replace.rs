@@ -16,11 +16,12 @@ use lodestore_proto::agent::v1::{
 
 use super::props::{LiveProps, close_new_database, copy_sql, read_live_props};
 use super::restore::{
-    CREATE_TIMEOUT, check_space, create_roles, create_sql, drop_own, stream_into_client,
+    CREATE_TIMEOUT, already_there, check_space, create_roles, create_sql, drop_own,
+    stream_into_client,
 };
 use super::{
-    Cluster, FindError, PgLogin, QUERY_TIMEOUT, QueryError, client_refused, find_cluster, major_of,
-    pg_key, psql_spec, query, text_of,
+    Cluster, FindError, PgLogin, QUERY_TIMEOUT, QueryError, client_refused, find_cluster_on,
+    major_of, pg_key, psql_spec, query, text_of,
 };
 use crate::Paths;
 use crate::db::clients::{PgClients, pg_clients};
@@ -29,7 +30,7 @@ use crate::db::quote::{pg_ident, pg_text};
 use crate::db::recovery::{Outcome, Record, Records, Repair, finished_for, unrepaired};
 use crate::db::{DbHooks, DbJobs, REPLACE_CRITICAL_BUDGET, REPLACE_STEP_TIMEOUT, Refused, refuse};
 use crate::jobs::JobCtx;
-use crate::jobs::db_restore::{PlanFiles, derived_names, today_utc};
+use crate::jobs::db_restore::{DerivedNames, PlanFiles, derived_names, today_utc};
 use crate::jobs::restore::stopped;
 
 const SWAP_ATTEMPTS: u32 = 5;
@@ -301,10 +302,12 @@ impl Replace<'_> {
     /// repair.
     async fn undo(&mut self) -> String {
         let timeout = self.step_timeout();
-        let reopened = if self.record.allow_conn_orig == Some(false) {
-            Ok(())
-        } else {
+        // Only a database the agent closed is the agent's to open again.
+        let agent_closed = self.record.allow_conn_orig == Some(true);
+        let reopened = if agent_closed {
             reopen(&self.login, &self.clients, self.live_oid, timeout).await
+        } else {
+            Ok(())
         };
         let dropped = drop_own(&self.login, &self.clients, &self.temp, self.temp_oid).await;
         match (reopened, dropped) {
@@ -312,8 +315,13 @@ impl Replace<'_> {
                 if let Err(e) = self.records.remove(self.ctx.job_id()) {
                     tracing::warn!(job_id = self.ctx.job_id(), error = %e, "cannot remove the replace record");
                 }
+                let open = if agent_closed {
+                    " and accepts connections"
+                } else {
+                    ""
+                };
                 format!(
-                    "{} is not touched and accepts connections; the temporary database {} was removed.",
+                    "{} is not touched{open}; the temporary database {} was removed.",
                     self.db, self.temp
                 )
             }
@@ -528,26 +536,90 @@ async fn names_taken(
         .collect())
 }
 
+/// The temporary database of a replacement, under `base` and four random hex
+/// digits so that nobody can name it beforehand, created closed (`CONNECTION
+/// LIMIT 0`, no rights for PUBLIC). A name that is taken is tried again with
+/// other digits, three times.
+async fn create_temp(
+    login: &PgLogin,
+    clients: &PgClients,
+    base: &str,
+    taken: &HashSet<String>,
+    files: &PlanFiles<'_>,
+    major: u32,
+) -> Result<(String, u32), Refused> {
+    for _ in 0..3 {
+        let mut bytes = [0u8; 2];
+        getrandom::fill(&mut bytes).map_err(|e| {
+            refuse(
+                "db_restore_failed",
+                &format!("The agent cannot get random bytes for a database name: {e}"),
+            )
+        })?;
+        let temp = format!("{base}_{:02x}{:02x}", bytes[0], bytes[1]);
+        if taken.contains(&temp) {
+            continue;
+        }
+        let create = create_sql(&temp, files, major)?;
+        let closing =
+            close_new_database(&temp).map_err(|e| refuse("restore_failed", &e.to_string()))?;
+        let script = format!(
+            "{create};\n{closing}SELECT oid FROM pg_catalog.pg_database WHERE datname = {};\n",
+            pg_text(&temp)
+        );
+        match query(login, clients, "postgres", &script, CREATE_TIMEOUT).await {
+            Ok(created) => {
+                let oid = created.first().and_then(|f| oid_of(f)).ok_or_else(|| {
+                    refuse(
+                        "db_restore_failed",
+                        &format!(
+                            "The temporary database {temp} was created but its identity could not be read."
+                        ),
+                    )
+                })?;
+                return Ok((temp, oid));
+            }
+            Err(QueryError::Failed(why)) if already_there(&why) => {}
+            Err(QueryError::Failed(why)) => {
+                return Err(refuse(
+                    "db_restore_failed",
+                    &format!("The temporary database {temp} could not be created: {why}"),
+                ));
+            }
+            Err(other) => return Err(other.refused("cannot create the temporary database")),
+        }
+    }
+    Err(refuse(
+        "db_exists",
+        &format!("The names this restore derives from {base} are all taken on this server."),
+    ))
+}
+
 pub(crate) async fn replace(
     ctx: &JobCtx,
     target: &DatabaseTarget,
     files: PlanFiles<'_>,
 ) -> Result<DatabaseRestoreResult, Refused> {
     let name = target.database.clone();
-    let Cluster { login, major, .. } = find_cluster(ctx.paths(), ctx.db(), &target.server_id)
+    let port = u16::try_from(target.port).map_err(|_| {
+        refuse(
+            "db_server_not_found",
+            "The port the replacement names is not a port.",
+        )
+    })?;
+    let Cluster {
+        login,
+        major,
+        data_dir,
+        ..
+    } = find_cluster_on(ctx.paths(), ctx.db(), &target.server_id, port, None)
         .await
         .map_err(|e| {
             e.refused((
                 "db_server_not_found",
-                "No PostgreSQL cluster of this host has the identifier the replacement names.",
+                "No PostgreSQL cluster of this host has the identifier and listens on the port the replacement names.",
             ))
         })?;
-    if target.port != 0 && target.port != u32::from(login.port) {
-        return Err(refuse(
-            "db_server_not_found",
-            "The PostgreSQL cluster with this identifier listens on another port than the replacement names.",
-        ));
-    }
     let changed = |why: String| refuse("db_target_changed", &why);
     if !matches!(pg_key(&files.key), Some((id, _)) if id == target.server_id) {
         return Err(changed(
@@ -586,38 +658,16 @@ pub(crate) async fn replace(
         ));
     }
     let taken = names_taken(&login, &clients, &name).await?;
-    let names = derived_names(&name, today_utc(), 63, &|n| taken.contains(n))?;
+    let derived = derived_names(&name, today_utc(), 63, &|n| taken.contains(n))?;
     check_space(ctx, &login, &clients, files.meta.db_size.max(live.size)).await?;
     let (roles_created, roles_total) = create_roles(ctx, &login, &clients, &files.side).await?;
 
-    let create = create_sql(&names.temp, &files, major)?;
-    let closing =
-        close_new_database(&names.temp).map_err(|e| refuse("restore_failed", &e.to_string()))?;
-    let script = format!(
-        "{create};\n{closing}SELECT oid FROM pg_catalog.pg_database WHERE datname = {};\n",
-        pg_text(&names.temp)
-    );
-    let created = query(&login, &clients, "postgres", &script, CREATE_TIMEOUT)
-        .await
-        .map_err(|e| match e {
-            QueryError::Failed(why) => refuse(
-                "db_restore_failed",
-                &format!(
-                    "The temporary database {} could not be created: {why}",
-                    names.temp
-                ),
-            ),
-            other => other.refused("cannot create the temporary database"),
-        })?;
-    let temp_oid: u32 = created.first().and_then(|f| oid_of(f)).ok_or_else(|| {
-        refuse(
-            "db_restore_failed",
-            &format!(
-                "The temporary database {} was created but its identity could not be read.",
-                names.temp
-            ),
-        )
-    })?;
+    let (temp, temp_oid) =
+        create_temp(&login, &clients, &derived.temp, &taken, &files, major).await?;
+    let names = DerivedNames {
+        temp,
+        before: derived.before,
+    };
 
     let records = Records::new(ctx.paths());
     let mut record = Record::new(
@@ -628,6 +678,7 @@ pub(crate) async fn replace(
         &name,
     );
     record.port = login.port;
+    record.data_dir = data_dir;
     record.temp = Some(names.temp.clone());
     record.temp_oid = Some(temp_oid);
     record.live_oid = Some(live.oid);
@@ -661,6 +712,7 @@ pub(crate) async fn replace(
         started: None,
     };
     run.hook("restoring")?;
+    run.delay("restoring").await;
 
     ctx.event(
         JobEventLevel::Info,
@@ -809,11 +861,19 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
     else {
         return Repair::Done(unrepaired(record));
     };
-    let cluster = match find_cluster(paths, db, &record.server).await {
+    let cluster = match find_cluster_on(
+        paths,
+        db,
+        &record.server,
+        record.port,
+        record.data_dir.as_deref(),
+    )
+    .await
+    {
         Ok(cluster) => cluster,
         Err(FindError::NotFound) => {
             return Repair::Pending(
-                "no PostgreSQL cluster of this host has the identifier of the record".into(),
+                "no PostgreSQL cluster of this host has the identifier and data directory of the record".into(),
             );
         }
         Err(FindError::Denied) => {
@@ -845,18 +905,23 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
             replaced: true,
         }),
         SwapState::NotSwapped => {
-            if record.allow_conn_orig != Some(false)
-                && let Err(why) = reopen(&login, &clients, live_oid, wait).await
-            {
+            // Only a database the agent closed is the agent's to open again.
+            let agent_closed = record.allow_conn_orig == Some(true);
+            if agent_closed && let Err(why) = reopen(&login, &clients, live_oid, wait).await {
                 return Repair::Pending(why);
             }
             if let Err(why) = drop_own(&login, &clients, temp, temp_oid).await {
                 return Repair::Pending(why);
             }
+            let open = if agent_closed {
+                " and accepts connections again"
+            } else {
+                ""
+            };
             Repair::Done(Outcome {
                 code: "db_replace_interrupted".into(),
                 message: format!(
-                    "The agent stopped before {name} was replaced. {name} is not touched and accepts connections again; the temporary copy was dropped."
+                    "The agent stopped before {name} was replaced. {name} is not touched{open}; the temporary copy was dropped."
                 ),
                 replaced: false,
             })

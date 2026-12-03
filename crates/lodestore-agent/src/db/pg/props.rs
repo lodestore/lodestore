@@ -3,7 +3,7 @@
 //! carry over. A new database is created closed and opened only as far as
 //! the source was.
 
-use lodestore_format::db::{DbExtra, DbMeta};
+use lodestore_format::db::DbExtra;
 
 use super::{PgLogin, QUERY_TIMEOUT, QueryError, query, text_of};
 use crate::db::clients::PgClients;
@@ -93,24 +93,24 @@ pub(crate) fn close_new_database(name: &str) -> Result<String, NameError> {
     ))
 }
 
-/// The owner and the rights of PUBLIC of the source, on the closed database.
-/// A snapshot that does not say what PUBLIC had leaves PUBLIC without rights.
+/// What opens a restored database: the owner and the rights of PUBLIC of the
+/// source, then, last of all, the end of `CONNECTION LIMIT 0`. A snapshot that
+/// does not say what PUBLIC had leaves PUBLIC without rights. Every statement
+/// can be run again, so a script that was cut short is run once more.
 pub(crate) fn apply_new_props(
     name: &str,
-    meta: &DbMeta,
-    owner_exists: bool,
+    owner: Option<&str>,
+    public_privs: Option<&str>,
 ) -> Result<String, NameError> {
     let ident = pg_ident(name)?;
     let mut sql = String::new();
-    if let (Some(owner), true) = (&meta.owner, owner_exists) {
+    if let Some(owner) = owner {
         sql.push_str(&format!(
             "ALTER DATABASE {ident} OWNER TO {};\n",
             pg_ident(owner)?
         ));
     }
-    let rights: Vec<&str> = meta
-        .public_privs
-        .as_deref()
+    let rights: Vec<&str> = public_privs
         .unwrap_or("none")
         .chars()
         .filter_map(|c| match c {
@@ -126,6 +126,7 @@ pub(crate) fn apply_new_props(
             rights.join(", ")
         ));
     }
+    sql.push_str(&format!("ALTER DATABASE {ident} CONNECTION LIMIT -1;\n"));
     Ok(sql)
 }
 
@@ -398,30 +399,7 @@ pub(crate) fn extra_name(extra: DbExtra) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use lodestore_format::db::DbEngine;
-
     use super::*;
-
-    fn meta(owner: Option<&str>, privs: Option<&str>) -> DbMeta {
-        DbMeta {
-            engine: DbEngine::Postgres,
-            database: "shop".into(),
-            server_version: String::new(),
-            port: 0,
-            client_tool: String::new(),
-            client_version: String::new(),
-            db_size: 0,
-            create: BTreeMap::new(),
-            globals: None,
-            binlog: None,
-            nontx: None,
-            owner: owner.map(str::to_string),
-            public_privs: privs.map(str::to_string),
-            db_extra: Vec::new(),
-        }
-    }
 
     #[test]
     fn public_privs_are_written_in_layout_order() {
@@ -541,16 +519,28 @@ mod tests {
 
     #[test]
     fn new_props_never_grant_more_than_the_source_had() {
-        let sql = apply_new_props("copy", &meta(Some("app"), Some("Tc")), true).unwrap();
+        let sql = apply_new_props("copy", Some("app"), Some("Tc")).unwrap();
         assert!(sql.contains("OWNER TO \"app\""));
         assert!(sql.contains("GRANT TEMPORARY, CONNECT ON DATABASE \"copy\" TO PUBLIC;"));
         assert!(!sql.contains("CREATE"));
         for unknown in [Some("none"), None] {
-            let sql = apply_new_props("copy", &meta(None, unknown), true).unwrap();
+            let sql = apply_new_props("copy", None, unknown).unwrap();
             assert!(!sql.contains("GRANT"), "{sql}");
             assert!(!sql.contains("OWNER"), "{sql}");
         }
-        let sql = apply_new_props("copy", &meta(Some("gone"), Some("none")), false).unwrap();
-        assert!(sql.is_empty(), "{sql}");
+    }
+
+    #[test]
+    fn the_opening_ends_the_limit_last_and_can_be_run_again() {
+        let sql = apply_new_props("copy", Some("app"), Some("CTc")).unwrap();
+        assert!(sql.ends_with("ALTER DATABASE \"copy\" CONNECTION LIMIT -1;\n"));
+        assert_eq!(sql.matches("CONNECTION LIMIT").count(), 1);
+        assert!(!sql.to_ascii_uppercase().contains("DROP"), "{sql}");
+        assert_eq!(
+            sql,
+            apply_new_props("copy", Some("app"), Some("CTc")).unwrap()
+        );
+        let bare = apply_new_props("copy", None, None).unwrap();
+        assert_eq!(bare, "ALTER DATABASE \"copy\" CONNECTION LIMIT -1;\n");
     }
 }

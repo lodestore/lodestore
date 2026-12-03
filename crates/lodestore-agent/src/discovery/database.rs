@@ -131,6 +131,18 @@ pub(crate) async fn scan_databases(
     config: &Config,
     memo: &ProbeMemo,
 ) -> (Vec<DatabaseServer>, bool) {
+    let (mut servers, mut truncated) = scan_databases_all(config, memo).await;
+    truncated |= dedup(&mut servers);
+    (servers, truncated)
+}
+
+/// Every server that answered, in candidate order, before servers of one
+/// identifier are cut down to the first: what a job needs to tell a clone
+/// from the server it was copied from. `true` if some server was not asked.
+pub(crate) async fn scan_databases_all(
+    config: &Config,
+    memo: &ProbeMemo,
+) -> (Vec<DatabaseServer>, bool) {
     if config.pg_socket_dirs.is_empty() && config.mysql_sockets.is_empty() {
         return (Vec::new(), false);
     }
@@ -195,7 +207,6 @@ pub(crate) async fn scan_databases(
             "some database servers were not asked in time and are not reported"
         );
     }
-    truncated |= dedup(&mut servers);
     (servers, truncated)
 }
 
@@ -217,7 +228,7 @@ async fn probe_one(
 /// A standby or a copied data directory reports the identifier of another
 /// server; two servers under one identifier would be two instances under one
 /// key, so only the first in candidate order is kept.
-fn dedup(servers: &mut Vec<DatabaseServer>) -> bool {
+pub(crate) fn dedup(servers: &mut Vec<DatabaseServer>) -> bool {
     let before = servers.len();
     let mut seen: HashMap<(i32, String), u32> = HashMap::new();
     servers.retain(|server| {
@@ -508,7 +519,10 @@ fn psql_spec(config: &Config, login: &PgLogin) -> Result<Spec, crate::db::quote:
                 ]
                 .map(OsString::from),
             );
-            PG_PEER_ENV.map(|(k, v)| (k, OsString::from(v))).into()
+            let mut env: Vec<(&'static str, OsString)> =
+                PG_PEER_ENV.map(|(k, v)| (k, OsString::from(v))).into();
+            env.push(("PGREQUIREPEER", OsString::from(&login.os_user)));
+            env
         }
         PgAuth::PasswordFile { .. } => {
             args.extend(["-c".into(), PG_SQL.into(), login.conninfo("postgres")?]);
@@ -562,6 +576,7 @@ async fn scan_postgres(
         socket_dir: pg.dir.clone(),
         port: pg.port,
         auth,
+        os_user: config.pg_user.clone(),
     };
     let spec = match psql_spec(config, &login) {
         Ok(spec) => spec,
@@ -1659,6 +1674,7 @@ exit 0
                 path: pass,
                 user: "backup".into(),
             },
+            os_user: "postgres".into(),
         };
         assert_eq!(psql_spec(&host.config, &login).unwrap().account, None);
         let peer = PgLogin {
@@ -2448,6 +2464,7 @@ exit 0
             env
         };
         let path = format!("PATH={COMMAND_PATH}");
+        let peer = format!("PGREQUIREPEER={}", host.config.pg_user);
         let psql = &host.calls("psql")[0];
         assert_eq!(
             env(psql),
@@ -2457,6 +2474,7 @@ exit 0
                 "PGCLIENTENCODING=UTF8",
                 "PGOPTIONS=-c search_path=pg_catalog",
                 "PGPASSFILE=/dev/null",
+                &peer,
             ]
         );
         let mysql = &host.calls("mysql")[0];

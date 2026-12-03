@@ -6,7 +6,7 @@
 //! a minute and before every database job. A record without an outcome is
 //! never removed by anything but a repair that finished.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -24,6 +24,7 @@ use super::quote::pg_ident;
 use super::{DbJobs, Refused, mysql, pg, refuse};
 use crate::Paths;
 use crate::identity::{ensure_dir, sync_dir, write_atomic};
+use crate::jobs::store::{FINISHED, JobStore};
 use crate::jobs::{JobHub, now_ms, valid_id};
 
 pub(crate) const MAX_RECORDS: usize = 64;
@@ -33,6 +34,9 @@ pub(crate) const REPAIR_EVERY: Duration = Duration::from_secs(60);
 pub(crate) const REPAIR_BUDGET: Duration = Duration::from_secs(60);
 pub(crate) const REPAIR_BEFORE_JOB: Duration = Duration::from_secs(30);
 const RECORD_VERSION: u32 = 1;
+/// The code of the outcome of a restore into a new database that went to its
+/// end; its report is a success.
+pub(crate) const RESTORE_COMPLETE: &str = "db_restore_complete";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Outcome {
@@ -72,6 +76,17 @@ pub(crate) struct Record {
     pub before: Option<String>,
     #[serde(default)]
     pub allow_conn_orig: Option<bool>,
+    /// The owner of the source of a restore into a new database, if the
+    /// server has that role: what the opening after `pg_restore` gives it.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// The rights of PUBLIC on the source, as the layout writes them.
+    #[serde(default)]
+    pub public_privs: Option<String>,
+    /// The data directory of the cluster the record was made on, which tells
+    /// two clusters of one identifier apart.
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
     pub step: String,
     #[serde(default)]
     pub journal: Option<PathBuf>,
@@ -114,6 +129,9 @@ impl Record {
             live_oid: None,
             before: None,
             allow_conn_orig: None,
+            owner: None,
+            public_privs: None,
+            data_dir: None,
             step: "restoring".to_string(),
             journal: None,
             keep: false,
@@ -307,7 +325,10 @@ pub(crate) enum Repair {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobState {
     Live,
+    /// Ended, and not as a success.
     Finished,
+    /// Ended as a success: the agent saw it, and told the server.
+    Succeeded,
     Gone,
     /// Before the job store is open.
     Unknown,
@@ -322,6 +343,17 @@ fn rollback_command(record: &Record) -> String {
 fn pending_text(record: &Record) -> (&'static str, String) {
     let name = record.filled();
     let path = record.path.display();
+    if record.mode == "new" && record.is_pg() && record.step == "loaded" {
+        return (
+            "db_restore_interrupted",
+            format!(
+                "The agent stopped after {name} was restored and before it was opened. {name} is complete but closed to everybody but the account of the agent; the agent opens it as soon as it can, every minute and before each database job. Record: {path}."
+            ),
+        );
+    }
+    if record.mode == "new" && record.is_pg() && record.step == "done" {
+        return (RESTORE_COMPLETE, complete(name).message);
+    }
     if record.step == "restoring" {
         let text = if !record.is_pg() {
             format!(
@@ -358,6 +390,19 @@ fn pending_text(record: &Record) -> (&'static str, String) {
 pub(crate) fn unrepaired(record: &Record) -> Outcome {
     let name = record.filled();
     let path = record.path.display();
+    if record.mode == "new" && record.is_pg() && record.step == "loaded" {
+        return Outcome {
+            code: "db_restore_interrupted".into(),
+            message: format!(
+                "The agent stopped after {name} was restored and before it was opened. {name} is complete but closed to everybody but the account of the agent; open it by hand: ALTER DATABASE {} CONNECTION LIMIT -1. Record: {path}.",
+                pg_ident(name).unwrap_or_else(|_| "\"?\"".to_string())
+            ),
+            replaced: false,
+        };
+    }
+    if record.mode == "new" && record.is_pg() && record.step == "done" {
+        return complete(name);
+    }
     if record.step == "restoring" {
         return Outcome {
             code: "db_restore_interrupted".into(),
@@ -390,10 +435,48 @@ pub(crate) fn unrepaired(record: &Record) -> Outcome {
     }
 }
 
+/// The outcome of a restore into a new database that reached its end.
+pub(crate) fn complete(name: &str) -> Outcome {
+    Outcome {
+        code: RESTORE_COMPLETE.into(),
+        message: format!("The agent stopped after {name} was restored; {name} is complete."),
+        replaced: false,
+    }
+}
+
 /// The result of an interrupted job, from its record. With an outcome that
 /// is the outcome; without one the repair has not run yet and the report
 /// says what the agent will do.
 pub(crate) fn finished_for(record: &Record, last_event_seq: u64) -> JobFinished {
+    let database = if record.mode == "new" {
+        record
+            .created
+            .clone()
+            .unwrap_or_else(|| record.database.clone())
+    } else {
+        record.database.clone()
+    };
+    // The restore went to its end and only the agent stopped: the job is a
+    // success, as the report of a job that ended in time would have said.
+    if record
+        .outcome
+        .as_ref()
+        .is_some_and(|o| o.code == RESTORE_COMPLETE)
+    {
+        return JobFinished {
+            outcome: JobOutcome::Succeeded as i32,
+            restore: Some(RestoreStats {
+                database: Some(DatabaseRestoreResult {
+                    database,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            finished_at_ms: now_ms(),
+            last_event_seq,
+            ..Default::default()
+        };
+    }
     let (code, message, replaced) = match &record.outcome {
         Some(o) => (o.code.clone(), o.message.clone(), o.replaced),
         None => {
@@ -417,14 +500,6 @@ pub(crate) fn finished_for(record: &Record, last_event_seq: u64) -> JobFinished 
     if let Some(error) = &record.last_error {
         detail.insert("last_error".into(), error.clone());
     }
-    let database = if record.mode == "new" {
-        record
-            .created
-            .clone()
-            .unwrap_or_else(|| record.database.clone())
-    } else {
-        record.database.clone()
-    };
     JobFinished {
         outcome: JobOutcome::Interrupted as i32,
         error_code: code,
@@ -532,6 +607,18 @@ pub(crate) async fn pass_with(
             open += 1;
             continue;
         }
+        if record.is_pg() && record.mode == "new" && job_state == JobState::Succeeded {
+            // The agent saw the job succeed, so the database is complete,
+            // whatever the record on disk still says: it is never repaired.
+            record.outcome = Some(complete(
+                record.created.as_deref().unwrap_or(&record.database),
+            ));
+            record.step = "done".to_string();
+            if let Err(e) = records.write(&mut record) {
+                tracing::warn!(job_id = %record.job_id, error = %e, "cannot store the state of a database restore record");
+            }
+            continue;
+        }
         let left = until.saturating_duration_since(Instant::now());
         let repaired = if left.is_zero() {
             None
@@ -578,8 +665,35 @@ pub(crate) async fn repair_pending(
     pass_with(paths, budget, skip_job, state, &branch).await
 }
 
+/// The jobs the job store of the agent holds as ended in a success; the hub
+/// that tells the same is not open yet when the agent starts.
+fn succeeded_jobs(paths: &Paths) -> HashSet<String> {
+    let Ok(store) = JobStore::open(paths.jobs_dir()) else {
+        return HashSet::new();
+    };
+    store
+        .load_all()
+        .into_iter()
+        .filter(|job| {
+            job.state == FINISHED
+                && job
+                    .finished()
+                    .is_some_and(|f| f.outcome == JobOutcome::Succeeded as i32)
+        })
+        .map(|job| job.job_id)
+        .collect()
+}
+
 pub(crate) async fn repair_at_start(paths: &Paths, db: &DbJobs, budget: Duration) {
-    let open = repair_pending(paths, db, budget, None, &|_| JobState::Unknown).await;
+    let succeeded = succeeded_jobs(paths);
+    let state = |id: &str| {
+        if succeeded.contains(id) {
+            JobState::Succeeded
+        } else {
+            JobState::Unknown
+        }
+    };
+    let open = repair_pending(paths, db, budget, None, &state).await;
     if open > 0 {
         tracing::warn!(
             open,
@@ -982,5 +1096,92 @@ mod tests {
         assert_eq!(restoring.error_code, "db_restore_interrupted");
         assert!(restoring.error_message.contains("shop_copy"));
         assert!(!restoring.error_detail.contains_key("rollback"));
+    }
+
+    #[test]
+    fn a_restore_that_reached_its_end_is_reported_as_a_success() {
+        let mut r = record("job-a", "new", "done");
+        r.outcome = Some(complete("shop_copy"));
+        let f = finished_for(&r, 3);
+        assert_eq!(f.outcome, JobOutcome::Succeeded as i32);
+        assert!(f.error_code.is_empty() && f.error_message.is_empty());
+        assert_eq!(f.last_event_seq, 3);
+        assert_eq!(f.restore.unwrap().database.unwrap().database, "shop_copy");
+
+        let loaded = finished_for(&record("job-b", "new", "loaded"), 0);
+        assert_eq!(loaded.outcome, JobOutcome::Interrupted as i32);
+        assert!(loaded.error_message.contains("opens it"), "{loaded:?}");
+    }
+
+    #[tokio::test]
+    async fn a_succeeded_job_is_never_repaired() {
+        let (_dir, paths) = paths();
+        let records = Records::new(&paths);
+        records
+            .write(&mut record("job-a", "new", "restoring"))
+            .unwrap();
+        let never = |_: Record| -> BoxFuture<Repair> { panic!("a succeeded job is repaired") };
+        let open = pass_with(
+            &paths,
+            Duration::from_secs(5),
+            None,
+            &|_| JobState::Succeeded,
+            &never,
+        )
+        .await;
+        assert_eq!(open, 0);
+        let after = records.load("job-a").unwrap();
+        assert_eq!(after.step, "done");
+        assert_eq!(after.outcome.unwrap().code, RESTORE_COMPLETE);
+
+        for (n, state) in [JobState::Finished, JobState::Gone, JobState::Unknown]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("job-{n}");
+            records.write(&mut record(&id, "new", "restoring")).unwrap();
+            let calls = AtomicUsize::new(0);
+            let branch = |_: Record| -> BoxFuture<Repair> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { done() })
+            };
+            pass_with(
+                &paths,
+                Duration::from_secs(5),
+                None,
+                &|i| if i == id { state } else { JobState::Live },
+                &branch,
+            )
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{state:?}");
+        }
+
+        records
+            .write(&mut record("job-r", "replace", "closed"))
+            .unwrap();
+        let calls = AtomicUsize::new(0);
+        let branch = |_: Record| -> BoxFuture<Repair> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { done() })
+        };
+        pass_with(
+            &paths,
+            Duration::from_secs(5),
+            None,
+            &|i| {
+                if i == "job-r" {
+                    JobState::Succeeded
+                } else {
+                    JobState::Live
+                }
+            },
+            &branch,
+        )
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only a new database is spared"
+        );
     }
 }
