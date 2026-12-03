@@ -175,9 +175,15 @@ impl TempMaria {
 
     /// A script on stdin, so that `DELIMITER` works and no value reaches an argv.
     pub fn script(&self, sql: &str) {
+        self.script_in("utf8mb4", sql);
+    }
+
+    /// The same, from a session in the character set `charset`.
+    pub fn script_in(&self, charset: &str, sql: &str) {
         use std::io::Write;
         let mut child = self
             .client()
+            .arg(format!("--default-character-set={charset}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -2096,6 +2102,29 @@ async fn db_mysql_replace_names() {
     let first = first.restore.unwrap().database.unwrap().before_name;
     let second = second.restore.unwrap().database.unwrap().before_name;
     assert_eq!(second, format!("{first}_2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_refuses_an_object_in_a_multibyte_charset() {
+    let s = setup(Opts::default()).await;
+    s.env
+        .maria
+        .script_in("gbk", "USE shop; CREATE PROCEDURE gbk_proc() SELECT 1;");
+    let live = my_fingerprint(&s.env.maria, "shop");
+    let done = s.env.replace(&s.plan, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(
+        done.error_message.contains("gbk_proc") && done.error_message.contains("not touched"),
+        "{done:?}"
+    );
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &live, "shop");
+    assert_eq!(s.env.schemas(), ["shop"]);
+    assert_eq!(
+        std::fs::read_dir(s.env.records()).map_or(0, Iterator::count),
+        0
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

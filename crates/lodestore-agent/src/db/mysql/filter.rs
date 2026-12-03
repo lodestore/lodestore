@@ -10,6 +10,7 @@
 //! cannot end a statement early. Memory stays at a few KiB whatever the size
 //! of the dump.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 use super::dump::Tail;
@@ -51,6 +52,15 @@ const SET_TARGETS: [&str; 11] = [
     "sql_notes",
     "note_verbosity",
 ];
+/// Character sets in which no byte of a multibyte character is below 0x80, so a backslash or a quote is always itself.
+pub(super) const SESSION_CHARSETS: [&str; 33] = [
+    "armscii8", "ascii", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850", "cp852",
+    "cp866", "dec8", "eucjpms", "euckr", "gb2312", "geostd8", "greek", "hebrew", "hp8", "keybcs2",
+    "koi8r", "koi8u", "latin1", "latin2", "latin5", "latin7", "macce", "macroman", "swe7",
+    "tis620", "ujis", "utf8", "utf8mb3", "utf8mb4",
+];
+const MAX_SAVED_CS: usize = 64;
+const CHARSET_COMMAND: &str = "a line of the dump starts with the client command charset";
 const NAMED: [&[u8]; 14] = [
     b"DROP TABLE IF EXISTS ",
     b"DROP SEQUENCE IF EXISTS ",
@@ -96,6 +106,12 @@ struct Mode {
     ansi_quotes: bool,
 }
 
+pub(super) fn session_charset_ok(name: &str) -> bool {
+    SESSION_CHARSETS
+        .iter()
+        .any(|cs| cs.eq_ignore_ascii_case(name))
+}
+
 /// The state of the client's parser between two bytes.
 struct Lex {
     delimiter: Vec<u8>,
@@ -137,6 +153,10 @@ pub(crate) struct RestoreFilter<W: Write> {
     target_name: String,
     client: Client,
     lex: Lex,
+    /// The character set of the session as the dump left it, and the one each
+    /// variable of the dump saved it as.
+    client_cs: String,
+    saved_cs: HashMap<String, String>,
     /// Bytes received and not yet read: the end of the input stays here
     /// until `AHEAD` bytes follow it.
     ahead: Vec<u8>,
@@ -209,6 +229,11 @@ fn quoted_name(text: &[u8]) -> Option<(usize, String)> {
 /// A backtick-quoted name at the start of `text` that no schema qualifies.
 fn plain_name(text: &[u8]) -> bool {
     quoted_name(text).is_some_and(|(len, _)| text.get(len) != Some(&b'.'))
+}
+
+/// A line that starts with the client command `charset`.
+fn charset_command(line: &[u8]) -> bool {
+    starts_with_ci(line, b"charset") && !line.get(7).is_some_and(|&b| is_word(b))
 }
 
 fn word_len(text: &[u8]) -> usize {
@@ -377,6 +402,8 @@ impl<W: Write> RestoreFilter<W> {
                 saved: None,
                 old: None,
             },
+            client_cs: "utf8mb4".to_string(),
+            saved_cs: HashMap::new(),
             ahead: Vec::new(),
             out: Vec::new(),
             head: Vec::new(),
@@ -473,9 +500,8 @@ impl<W: Write> RestoreFilter<W> {
         Ok(out)
     }
 
-    /// The assignment of `sql_mode` a `SET` makes, in the forms the dump
-    /// clients print; any other `SET` that names `sql_mode` is refused.
-    fn set_mode(&mut self, statement: &[u8], exec: bool) -> io::Result<()> {
+    /// The body of a `SET` without its delimiter, spaces and capitals.
+    fn set_flat(&self, statement: &[u8], exec: bool) -> io::Result<String> {
         let mut body = statement;
         if let Some(rest) = body.strip_suffix(self.lex.delimiter.as_slice()) {
             body = rest;
@@ -486,11 +512,16 @@ impl<W: Write> RestoreFilter<W> {
                 fail("a SET statement of the dump is in a form the restore does not know")
             })?;
         }
-        let flat: String = body
+        Ok(body
             .iter()
             .filter(|b| !is_space(**b))
             .map(|b| char::from(b.to_ascii_lowercase()))
-            .collect();
+            .collect())
+    }
+
+    /// The assignment of `sql_mode` a `SET` makes, in the forms the dump
+    /// clients print; any other `SET` that names `sql_mode` is refused.
+    fn set_mode(&mut self, flat: &str) -> io::Result<()> {
         if !flat.contains("sql_mode") {
             return Ok(());
         }
@@ -519,6 +550,78 @@ impl<W: Write> RestoreFilter<W> {
             return Err(odd());
         }
         Ok(())
+    }
+
+    /// What a `SET` does to the character set of the session, which cuts the
+    /// literals for the server: only the forms the dump clients print, and
+    /// only to a character set of `SESSION_CHARSETS`. A return from a variable
+    /// is made to name the character set the dump saved, whatever the
+    /// variable holds by then.
+    fn session_charset(&mut self, head: &[u8], flat: &str) -> io::Result<Option<Vec<u8>>> {
+        if !flat.contains("names") && !flat.contains("character_set_client") {
+            return Ok(None);
+        }
+        let odd = || {
+            fail(
+                "The dump sets the character set of the session in a form the restore does not know.",
+            )
+        };
+        let word = |w: &str| {
+            !w.is_empty()
+                && w.len() <= 64
+                && w.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        let rest = flat.strip_prefix("set").ok_or_else(odd)?;
+        let assigned = rest.strip_prefix("character_set_client=");
+        if let Some(var) = assigned.and_then(|t| t.strip_prefix('@')) {
+            let saved = word(var)
+                .then(|| self.saved_cs.get(var))
+                .flatten()
+                .ok_or_else(odd)?;
+            let at = head.iter().position(|&b| b == b'@').ok_or_else(odd)?;
+            let end = at + 1 + head[at + 1..].iter().take_while(|&&b| is_word(b)).count();
+            if !head[at + 1..end].eq_ignore_ascii_case(var.as_bytes()) {
+                return Err(odd());
+            }
+            let mut out = head[..at].to_vec();
+            out.extend_from_slice(saved.as_bytes());
+            out.extend_from_slice(&head[end..]);
+            self.client_cs = saved.clone();
+            return Ok(Some(out));
+        }
+        if let Some(cs) = assigned.or_else(|| rest.strip_prefix("names")) {
+            if !word(cs) {
+                return Err(odd());
+            }
+            if !session_charset_ok(cs) {
+                return Err(fail(&format!(
+                    "The dump sets the character set {cs} for the session. A restore refuses big5, cp932, gbk, sjis, gb18030 and character sets it does not know: in them a byte of a character can be read as a backslash or a quote. Recreate the objects created in {cs} under utf8mb4, or load the dump by hand."
+                )));
+            }
+            self.client_cs = cs.to_string();
+            return Ok(None);
+        }
+        let (var, value) = rest
+            .strip_prefix('@')
+            .and_then(|r| r.split_once('='))
+            .ok_or_else(odd)?;
+        if !word(var)
+            || !matches!(
+                value,
+                "@@character_set_client" | "@@session.character_set_client"
+            )
+        {
+            return Err(odd());
+        }
+        if !self.saved_cs.contains_key(var) && self.saved_cs.len() >= MAX_SAVED_CS {
+            return Err(fail(
+                "The dump saves the character set of the session in more variables than the restore keeps.",
+            ));
+        }
+        self.saved_cs
+            .insert(var.to_string(), self.client_cs.clone());
+        Ok(None)
     }
 
     /// Judges the start of a statement: the form it is in decides whether it
@@ -556,7 +659,11 @@ impl<W: Write> RestoreFilter<W> {
             if !complete {
                 return Err(fail("a SET statement of the dump is longer than 4 KiB"));
             }
-            self.set_mode(text, opened.is_some())?;
+            let flat = self.set_flat(text, opened.is_some())?;
+            if let Some(out) = self.session_charset(head, &flat)? {
+                return Ok(Judged::Replace(out));
+            }
+            self.set_mode(&flat)?;
         }
         self.object = object_name(head);
         if trigger::is_trigger(head) {
@@ -714,6 +821,9 @@ impl<W: Write> RestoreFilter<W> {
                 "a line of the dump starts with DELIMITER inside a statement",
             ));
         }
+        if charset_command(line) {
+            return Err(fail(CHARSET_COMMAND));
+        }
         Ok(())
     }
 
@@ -844,6 +954,9 @@ impl<W: Write> RestoreFilter<W> {
             }
             if starts_with_ci(la, b"delimiter") {
                 return self.delimiter_command(la, la.len() < AHEAD);
+            }
+            if charset_command(la) {
+                return Err(fail(CHARSET_COMMAND));
             }
             self.begin_statement();
         }
@@ -1230,6 +1343,179 @@ mod tests {
         assert!(!refused(
             "-- c\n#d\n--\nDELIMITER ;;\nSET @a = 1 ;;\nDELIMITER ;\n  SET @a = 1;\n-- Dump completed\n"
         ));
+    }
+
+    fn refusal(client: Client, input: &str) -> Option<String> {
+        let mut filter = RestoreFilter::new(Vec::new(), "shop", "shop_copy", client).unwrap();
+        filter
+            .write_all(input.as_bytes())
+            .and_then(|()| filter.finish().map(|_| ()))
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    const BOTH: [Client; 2] = [Client::Mysql, Client::Mariadb];
+
+    #[test]
+    fn each_multibyte_session_charset_is_refused() {
+        for cs in ["gbk", "sjis", "big5", "cp932", "gb18030", "ucs2", "foo"] {
+            for input in [
+                format!("/*!40101 SET NAMES {cs} */;\n"),
+                format!("/*!50503 SET NAMES {cs} */;\n"),
+                format!("SET NAMES {cs};\n"),
+                format!("SET NAMES {} ;\n", cs.to_uppercase()),
+                format!("DELIMITER ;;\n/*!50003 SET character_set_client  = {cs} */ ;;\n"),
+                format!("SET character_set_client = {cs};\n"),
+            ] {
+                for client in BOTH {
+                    let why = refusal(client, &input)
+                        .unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                    assert!(why.contains(cs), "{input:?}: {why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn odd_session_charset_forms_are_refused() {
+        for input in [
+            "SET @a = 1, character_set_client = gbk;\n",
+            "SET autocommit = 0, NAMES gbk;\n",
+            "SET NAMES DEFAULT;\n",
+            "SET NAMES 'utf8mb4';\n",
+            "SET character_set_client = 'gbk';\n",
+            "SET NAMES utf8mb4 COLLATE utf8mb4_bin;\n",
+            "SET character_set_client = @x;\n",
+            "SET @v = @@global.character_set_client;\n",
+            "/*!50003 SET @@session.character_set_client = utf8mb4 */;\n",
+            "SET NAMES utf8mb4, sql_mode = '';\n",
+            // Refused before this rule too.
+            "SET CHARACTER SET gbk;\n",
+            "SET CHARSET gbk;\n",
+            "/*!50001 SET character_set_connection = gbk */;\n",
+        ] {
+            for client in BOTH {
+                let why =
+                    refusal(client, input).unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                assert!(
+                    why.contains("character set")
+                        || why.contains("statement the restore does not know"),
+                    "{input:?}: {why}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_restore_of_the_client_charset_takes_the_saved_value() {
+        let input = [
+            "/*!50503 SET NAMES utf8mb4 */;\n",
+            "/*!40101 SET @saved_cs_client = @@character_set_client */;\n",
+            "SET @saved_cs_client = 'gbk';\n",
+            "SET @`saved_cs_client` = 'gbk';\n",
+            "SET @'saved_cs_client' = 'gbk';\n",
+            "/*!50003 SET @saved_cs_client = 'gbk' */;\n",
+            "INSERT INTO `t` VALUES (1, @saved_cs_client := 'gbk');\n",
+            "/*!40101 SET character_set_client = @saved_cs_client */;\n",
+        ]
+        .concat();
+        for client in BOTH {
+            let mut out = Vec::new();
+            let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", client).unwrap();
+            filter.write_all(input.as_bytes()).unwrap();
+            filter.finish().unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(
+                out.ends_with("/*!40101 SET character_set_client = utf8mb4 */;\n"),
+                "{out}"
+            );
+            assert!(
+                !out.contains("character_set_client = @saved_cs_client"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_charsets_of_the_dump_clients_pass() {
+        let header = "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;\n/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;\n/*!50503 SET NAMES utf8mb4 */;\n";
+        let table = "DROP TABLE IF EXISTS `t`;\n/*!40101 SET @saved_cs_client     = @@character_set_client */;\n/*!50503 SET character_set_client = utf8mb4 */;\nCREATE TABLE `t` (\n  `id` int NOT NULL\n);\n/*!40101 SET character_set_client = @saved_cs_client */;\n";
+        let tail = "/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;\n/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;\n/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;\n-- Dump completed\n";
+        let mut input = format!("{header}{table}DELIMITER ;;\n");
+        for cs in [
+            "utf8mb4", "utf8", "utf8mb3", "latin1", "ascii", "binary", "cp1251", "koi8r", "latin2",
+            "ujis", "eucjpms", "euckr", "gb2312",
+        ] {
+            input.push_str(&format!(
+                "/*!50003 SET @saved_cs_client      = @@character_set_client */ ;;\n/*!50003 SET @saved_cs_results     = @@character_set_results */ ;;\n/*!50003 SET @saved_col_connection = @@collation_connection */ ;;\n/*!50003 SET character_set_client  = {cs} */ ;;\n/*!50003 SET character_set_results = {cs} */ ;;\n/*!50003 SET collation_connection  = {cs}_general_ci */ ;;\n{PROC} BEGIN SELECT 1; END ;;\n/*!50003 SET character_set_client  = @saved_cs_client */ ;;\n/*!50003 SET character_set_results = @saved_cs_results */ ;;\n/*!50003 SET collation_connection  = @saved_col_connection */ ;;\n"
+            ));
+        }
+        input.push_str(&format!("DELIMITER ;\n{tail}"));
+        let wanted = input
+            .replace(
+                "character_set_client  = @saved_cs_client",
+                "character_set_client  = utf8mb4",
+            )
+            .replace(
+                "character_set_client = @saved_cs_client",
+                "character_set_client = utf8mb4",
+            )
+            .replace(
+                "CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT",
+                "CHARACTER_SET_CLIENT=utf8mb4",
+            );
+        for client in BOTH {
+            let mut out = Vec::new();
+            let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", client).unwrap();
+            filter.write_all(input.as_bytes()).unwrap();
+            assert!(filter.finish().unwrap().completed);
+            assert_eq!(String::from_utf8(out).unwrap(), wanted, "{client:?}");
+        }
+        let (out, _) = filtered(&format!("/*!40101 SET NAMES utf8mb4 */;\n{table}"));
+        assert!(
+            out.contains("character_set_client = utf8mb4 */;\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_client_command_charset_is_refused() {
+        for input in [
+            "charset gbk\n",
+            "SET @a = 1;\ncharset gbk\n",
+            "DELIMITER ;;\ncharset gbk\n",
+            "CHARSET gbk\n",
+            " charset gbk;\n",
+            "CREATE TABLE `t` (\n charset gbk\n a int);\n",
+        ] {
+            for client in BOTH {
+                let why =
+                    refusal(client, input).unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                assert!(why.contains("charset"), "{input:?}: {why}");
+            }
+        }
+        for client in BOTH {
+            let input =
+                "CREATE TABLE `t` (\n  `charset` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n";
+            assert_eq!(refusal(client, input), None);
+        }
+    }
+
+    #[test]
+    fn a_refused_charset_reaches_nothing() {
+        let mut out = Vec::new();
+        let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mysql).unwrap();
+        let (head, _) = MYSQL_HEAD.rsplit_once("-- Dump completed\n").unwrap();
+        filter.write_all(head.as_bytes()).unwrap();
+        let rest = "/*!50003 SET character_set_client = gbk */ ;\nCREATE TABLE `u` (`a` int);\n";
+        let err = filter
+            .write_all(rest.as_bytes())
+            .and_then(|()| filter.finish().map(|_| ()));
+        let why = err.unwrap_err().to_string();
+        assert!(why.contains("gbk"), "{why}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("CREATE TABLE `t`"), "{out}");
+        assert!(!out.contains("gbk") && !out.contains("`u`"), "{out}");
     }
 
     #[test]
@@ -1927,7 +2213,7 @@ mod tests {
                 &[
                     "--binary-mode",
                     "--default-character-set=utf8mb4",
-                    "--init-command=SET SESSION sql_mode = ''",
+                    "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
                     &database,
                 ],
             )
@@ -2076,7 +2362,7 @@ mod tests {
                         &[
                             "--binary-mode",
                             "--default-character-set=utf8mb4",
-                            "--init-command=SET SESSION sql_mode = ''",
+                            "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
                             "--database=shop_copy",
                             "--force",
                             "-vvv",

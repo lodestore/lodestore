@@ -17,6 +17,7 @@ use lodestore_proto::agent::v1::{
     DatabaseRestoreResult, DatabaseTarget, JobEventLevel, JobFinished, RestoreStats,
 };
 
+use super::filter::session_charset_ok;
 use super::objects::{
     Catalog, Def, Kind, MAX_OBJECTS, Objects, Side, check_definers, definer_clause, drop_triggers,
     journal, read, recreate, recreate_locked, trigger_collation,
@@ -150,6 +151,37 @@ struct Lock {
 fn part(marker: &'static str, mut sql: Vec<u8>) -> Part {
     sql.extend_from_slice(format!("SELECT '{MARKER}{marker}';\n").as_bytes());
     Part { marker, sql }
+}
+
+const MAX_NAMED_OBJECTS: usize = 16;
+
+/// The objects of the live schema and of the snapshot that step 8 would create
+/// in a character set outside `SESSION_CHARSETS`, named, for the refusal.
+fn foreign_charsets(live: &Catalog, restored: &Catalog) -> Option<String> {
+    let foreign: Vec<String> = [(live, ""), (restored, " in the snapshot")]
+        .into_iter()
+        .flat_map(|(catalog, place)| {
+            catalog
+                .defs
+                .iter()
+                .filter(|d| !session_charset_ok(&d.cs_client))
+                .map(move |d| format!("`{}` ({}{place})", d.name, d.cs_client))
+        })
+        .collect();
+    if foreign.is_empty() {
+        return None;
+    }
+    let shown = foreign[..foreign.len().min(MAX_NAMED_OBJECTS)].join(", ");
+    let more = foreign.len().saturating_sub(MAX_NAMED_OBJECTS);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} objects were created in a character set the replacement cannot run them in (big5, cp932, gbk, sjis, gb18030 or one it does not know): {shown}{more}. The replacement stops before anything changes; recreate them under utf8mb4, or restore into a new schema.",
+        foreign.len()
+    ))
 }
 
 /// The pieces of step 8, in the order they are sent. The caller sends each,
@@ -943,6 +975,9 @@ pub(crate) async fn replace(
         )
         .await;
         return Err(refuse("db_restore_failed", &format!("{why} {removal}")));
+    }
+    if let Some(why) = foreign_charsets(&live_catalog, &restored) {
+        return Err(give_up(why).await);
     }
     if let Err(why) =
         check_definers(&server, &clients, [&live_catalog, &restored], READ_TIMEOUT).await
@@ -1773,6 +1808,52 @@ mod tests {
         assert!(dropped.contains("DROP TRIGGER"));
         assert!(!dropped.contains("LOCK TABLES"));
         assert!(dropped.ends_with(&format!("SELECT '{MARKER}triggers_dropped';\n")));
+    }
+
+    #[test]
+    fn foreign_charsets_name_the_objects() {
+        let mut live = catalog("shop", &["t"], &[]);
+        let mut restored = catalog("shop_restoring_x", &["t"], &[]);
+        for (n, cs) in ["utf8mb4", "latin1", "binary", "cp1251", "ujis"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut def = trigger("shop", &format!("ok{n}"), "t", DEFAULT);
+            def.cs_client = cs.into();
+            live.defs.push(def);
+        }
+        assert_eq!(foreign_charsets(&live, &restored), None);
+
+        let mut def = trigger("shop", "bad", "t", DEFAULT);
+        def.cs_client = "gbk".into();
+        live.defs.push(def);
+        let mut def = trigger("shop_restoring_x", "worse", "t", DEFAULT);
+        def.cs_client = "cp932".into();
+        restored.defs.push(def);
+        let mut def = trigger("shop_restoring_x", "odd", "t", DEFAULT);
+        def.cs_client = "ucs2".into();
+        restored.defs.push(def);
+        let why = foreign_charsets(&live, &restored).unwrap();
+        for needle in [
+            "`bad` (gbk)",
+            "`worse` (cp932 in the snapshot)",
+            "`odd` (ucs2 in the snapshot)",
+            "3 objects",
+        ] {
+            assert!(why.contains(needle), "{needle} in {why}");
+        }
+
+        for n in 0..20 {
+            let mut def = trigger("shop", &format!("many{n}"), "t", DEFAULT);
+            def.cs_client = "sjis".into();
+            live.defs.push(def);
+        }
+        let why = foreign_charsets(&live, &restored).unwrap();
+        assert!(
+            why.contains("23 objects") && why.contains("and 7 more"),
+            "{why}"
+        );
+        assert_eq!(why.matches('`').count(), 2 * 16, "{why}");
     }
 
     #[test]
