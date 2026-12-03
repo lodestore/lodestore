@@ -278,6 +278,11 @@ impl RepoLocation {
                 for option in ["endpoint", "user", "key"] {
                     self.require(option)?;
                 }
+                if self.opt("endpoint").is_some_and(|e| e.trim().is_empty()) {
+                    return Err(Error::InvalidInput(
+                        "Enter the SFTP server's address as host:port.".into(),
+                    ));
+                }
                 if self.opt("host_key").is_none() {
                     return Err(Error::InvalidInput(
                         "Enter the SFTP server's host key: one line of `ssh-keyscan -p <port> <host>` output"
@@ -485,6 +490,16 @@ mod tests {
             sftp(&[("endpoint", "  ")])
                 .validate_first_contact()
                 .is_err()
+        );
+        assert!(
+            sftp(&[
+                ("endpoint", " "),
+                ("user", "u"),
+                ("key", "k"),
+                ("host_key", "h")
+            ])
+            .validate_new()
+            .is_err()
         );
         let err = sftp(&[("endpoint", "h:22"), ("hostkey", "SECRET")])
             .validate_first_contact()
