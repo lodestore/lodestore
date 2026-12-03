@@ -97,6 +97,93 @@ pub fn select(source: &Source, stored: Option<&Stored>, now_ms: i64) -> Selectio
     }
 }
 
+const GAP_NAMES_BYTES: usize = 512;
+const GAP_EXIT: &str =
+    "Give the agent a credentials file for it in agent.yaml, or name the databases in the policy.";
+
+/// The names that fit in the message of a failed run, cut with an ellipsis.
+fn name_list(names: &[&String]) -> String {
+    let mut text = String::new();
+    for name in names {
+        if text.len() + name.len() > GAP_NAMES_BYTES {
+            text.push('…');
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(name);
+    }
+    text
+}
+
+/// What a database selection could not see, as the code and text of the failed run: `source_unknown`
+/// when the list of the host is incomplete, `source_not_found` when a complete list lacks a named
+/// database. With named databases a server without a list is no gap as long as every name was found
+/// on another server; there is no cluster selector in the policy to say which server a name is for.
+pub fn db_gap(
+    source: &Source,
+    found: &Discovery,
+    complete: bool,
+) -> Option<(&'static str, String)> {
+    let (kind, wanted) = match source {
+        Source::Postgres(d) => (DbType::Postgres, d),
+        Source::Mysql(d) => (DbType::Mysql, d),
+        _ => return None,
+    };
+    let servers = || found.servers.iter().filter(|s| s.kind == kind);
+    let ports: Vec<String> = servers()
+        .filter(|s| s.databases.is_none())
+        .map(|s| s.port.to_string())
+        .collect();
+    let mut why = Vec::new();
+    if !ports.is_empty() {
+        why.push(format!(
+            "The agent could not list the databases of the server on port {}. {GAP_EXIT}",
+            ports.join(", ")
+        ));
+    }
+    if found.databases_truncated {
+        why.push("The list of databases of this host was cut short.".to_owned());
+    }
+    if wanted.databases.is_empty() {
+        let text = format!(
+            "Some databases may be missing from this run. {}",
+            why.join(" ")
+        );
+        return (!complete).then_some(("source_unknown", text));
+    }
+    let listed = |name: &String| {
+        servers()
+            .filter_map(|s| s.databases.as_ref())
+            .flatten()
+            .any(|d| &d.name == name)
+    };
+    let missing: Vec<&String> = wanted
+        .databases
+        .iter()
+        .filter(|n| !wanted.exclude_databases.contains(n) && !listed(n))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let names = name_list(&missing);
+    Some(if complete {
+        (
+            "source_not_found",
+            format!("The policy names databases that no server on this host has: {names}."),
+        )
+    } else {
+        (
+            "source_unknown",
+            format!(
+                "Not found among the databases the agent listed: {names}. {}",
+                why.join(" ")
+            ),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use lodestore_policy::source::{DatabaseSource, ProxmoxGuests};
