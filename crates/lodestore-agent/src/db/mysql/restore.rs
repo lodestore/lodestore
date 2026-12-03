@@ -300,7 +300,7 @@ pub(super) async fn stream_into_client(
         &[
             "--binary-mode",
             "--default-character-set=utf8mb4",
-            "--init-command=SET SESSION sql_mode = ''",
+            "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
             &database,
         ],
     );

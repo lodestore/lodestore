@@ -10,6 +10,7 @@
 //! cannot end a statement early. Memory stays at a few KiB whatever the size
 //! of the dump.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 use super::dump::Tail;
@@ -51,6 +52,14 @@ const SET_TARGETS: [&str; 11] = [
     "sql_notes",
     "note_verbosity",
 ];
+/// Character sets in which no byte of a multibyte character is below 0x80, so a backslash or a quote is always itself.
+pub(super) const SESSION_CHARSETS: [&str; 33] = [
+    "armscii8", "ascii", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850", "cp852",
+    "cp866", "dec8", "eucjpms", "euckr", "gb2312", "geostd8", "greek", "hebrew", "hp8", "keybcs2",
+    "koi8r", "koi8u", "latin1", "latin2", "latin5", "latin7", "macce", "macroman", "swe7",
+    "tis620", "ujis", "utf8", "utf8mb3", "utf8mb4",
+];
+const MAX_SAVED_CS: usize = 64;
 const NAMED: [&[u8]; 14] = [
     b"DROP TABLE IF EXISTS ",
     b"DROP SEQUENCE IF EXISTS ",
@@ -96,6 +105,12 @@ struct Mode {
     ansi_quotes: bool,
 }
 
+pub(super) fn session_charset_ok(name: &str) -> bool {
+    SESSION_CHARSETS
+        .iter()
+        .any(|cs| cs.eq_ignore_ascii_case(name))
+}
+
 /// The state of the client's parser between two bytes.
 struct Lex {
     delimiter: Vec<u8>,
@@ -137,6 +152,10 @@ pub(crate) struct RestoreFilter<W: Write> {
     target_name: String,
     client: Client,
     lex: Lex,
+    /// The character set of the session as the dump left it, and the one each
+    /// variable of the dump saved it as.
+    client_cs: String,
+    saved_cs: HashMap<String, String>,
     /// Bytes received and not yet read: the end of the input stays here
     /// until `AHEAD` bytes follow it.
     ahead: Vec<u8>,
@@ -377,6 +396,8 @@ impl<W: Write> RestoreFilter<W> {
                 saved: None,
                 old: None,
             },
+            client_cs: "utf8mb4".to_string(),
+            saved_cs: HashMap::new(),
             ahead: Vec::new(),
             out: Vec::new(),
             head: Vec::new(),
@@ -473,9 +494,8 @@ impl<W: Write> RestoreFilter<W> {
         Ok(out)
     }
 
-    /// The assignment of `sql_mode` a `SET` makes, in the forms the dump
-    /// clients print; any other `SET` that names `sql_mode` is refused.
-    fn set_mode(&mut self, statement: &[u8], exec: bool) -> io::Result<()> {
+    /// The body of a `SET` without its delimiter, spaces and capitals.
+    fn set_flat(&self, statement: &[u8], exec: bool) -> io::Result<String> {
         let mut body = statement;
         if let Some(rest) = body.strip_suffix(self.lex.delimiter.as_slice()) {
             body = rest;
@@ -486,11 +506,16 @@ impl<W: Write> RestoreFilter<W> {
                 fail("a SET statement of the dump is in a form the restore does not know")
             })?;
         }
-        let flat: String = body
+        Ok(body
             .iter()
             .filter(|b| !is_space(**b))
             .map(|b| char::from(b.to_ascii_lowercase()))
-            .collect();
+            .collect())
+    }
+
+    /// The assignment of `sql_mode` a `SET` makes, in the forms the dump
+    /// clients print; any other `SET` that names `sql_mode` is refused.
+    fn set_mode(&mut self, flat: &str) -> io::Result<()> {
         if !flat.contains("sql_mode") {
             return Ok(());
         }
@@ -519,6 +544,78 @@ impl<W: Write> RestoreFilter<W> {
             return Err(odd());
         }
         Ok(())
+    }
+
+    /// What a `SET` does to the character set of the session, which cuts the
+    /// literals for the server: only the forms the dump clients print, and
+    /// only to a character set of `SESSION_CHARSETS`. A return from a variable
+    /// is made to name the character set the dump saved, whatever the
+    /// variable holds by then.
+    fn session_charset(&mut self, head: &[u8], flat: &str) -> io::Result<Option<Vec<u8>>> {
+        if !flat.contains("names") && !flat.contains("character_set_client") {
+            return Ok(None);
+        }
+        let odd = || {
+            fail(
+                "The dump sets the character set of the session in a form the restore does not know.",
+            )
+        };
+        let word = |w: &str| {
+            !w.is_empty()
+                && w.len() <= 64
+                && w.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        let rest = flat.strip_prefix("set").ok_or_else(odd)?;
+        let assigned = rest.strip_prefix("character_set_client=");
+        if let Some(var) = assigned.and_then(|t| t.strip_prefix('@')) {
+            let saved = word(var)
+                .then(|| self.saved_cs.get(var))
+                .flatten()
+                .ok_or_else(odd)?;
+            let at = head.iter().position(|&b| b == b'@').ok_or_else(odd)?;
+            let end = at + 1 + head[at + 1..].iter().take_while(|&&b| is_word(b)).count();
+            if !head[at + 1..end].eq_ignore_ascii_case(var.as_bytes()) {
+                return Err(odd());
+            }
+            let mut out = head[..at].to_vec();
+            out.extend_from_slice(saved.as_bytes());
+            out.extend_from_slice(&head[end..]);
+            self.client_cs = saved.clone();
+            return Ok(Some(out));
+        }
+        if let Some(cs) = assigned.or_else(|| rest.strip_prefix("names")) {
+            if !word(cs) {
+                return Err(odd());
+            }
+            if !session_charset_ok(cs) {
+                return Err(fail(&format!(
+                    "The dump sets the character set {cs} for the session. A restore refuses big5, cp932, gbk, sjis, gb18030 and character sets it does not know: in them a byte of a character can be read as a backslash or a quote. Recreate the objects created in {cs} under utf8mb4, or load the dump by hand."
+                )));
+            }
+            self.client_cs = cs.to_string();
+            return Ok(None);
+        }
+        let (var, value) = rest
+            .strip_prefix('@')
+            .and_then(|r| r.split_once('='))
+            .ok_or_else(odd)?;
+        if !word(var)
+            || !matches!(
+                value,
+                "@@character_set_client" | "@@session.character_set_client"
+            )
+        {
+            return Err(odd());
+        }
+        if !self.saved_cs.contains_key(var) && self.saved_cs.len() >= MAX_SAVED_CS {
+            return Err(fail(
+                "The dump saves the character set of the session in more variables than the restore keeps.",
+            ));
+        }
+        self.saved_cs
+            .insert(var.to_string(), self.client_cs.clone());
+        Ok(None)
     }
 
     /// Judges the start of a statement: the form it is in decides whether it
@@ -556,7 +653,11 @@ impl<W: Write> RestoreFilter<W> {
             if !complete {
                 return Err(fail("a SET statement of the dump is longer than 4 KiB"));
             }
-            self.set_mode(text, opened.is_some())?;
+            let flat = self.set_flat(text, opened.is_some())?;
+            if let Some(out) = self.session_charset(head, &flat)? {
+                return Ok(Judged::Replace(out));
+            }
+            self.set_mode(&flat)?;
         }
         self.object = object_name(head);
         if trigger::is_trigger(head) {
@@ -2077,7 +2178,7 @@ mod tests {
                 &[
                     "--binary-mode",
                     "--default-character-set=utf8mb4",
-                    "--init-command=SET SESSION sql_mode = ''",
+                    "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
                     &database,
                 ],
             )
@@ -2226,7 +2327,7 @@ mod tests {
                         &[
                             "--binary-mode",
                             "--default-character-set=utf8mb4",
-                            "--init-command=SET SESSION sql_mode = ''",
+                            "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
                             "--database=shop_copy",
                             "--force",
                             "-vvv",
