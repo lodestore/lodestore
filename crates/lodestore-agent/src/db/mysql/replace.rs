@@ -19,7 +19,7 @@ use lodestore_proto::agent::v1::{
 
 use super::objects::{
     Catalog, Def, Kind, MAX_OBJECTS, Objects, Side, definer_clause, drop_triggers, journal, read,
-    recreate,
+    recreate, recreate_locked, trigger_collation,
 };
 use super::restore::{
     CREATE_TIMEOUT, create_sql, drop_own, preflight, query_failed, safe_property,
@@ -144,6 +144,56 @@ fn step8_script(
     let q = |name: &str| mysql_ident(name).map_err(|e| e.to_string());
     let (qdb, qtemp, qbefore) = (q(&names.db)?, q(&names.temp)?, q(&names.before)?);
 
+    // MySQL cannot change the default of a schema while its tables are
+    // locked, so the default the triggers of a schema need is set before the
+    // lock and the final one after it. MariaDB locks nothing.
+    let (live_coll, new_coll) = if mariadb {
+        (None, None)
+    } else {
+        (
+            trigger_collation(live, &names.db, &names.db)?,
+            trigger_collation(
+                restored,
+                &format!("the snapshot of {}", names.db),
+                &names.db,
+            )?,
+        )
+    };
+
+    let locked = part(
+        "locked",
+        format!(
+            "SET SESSION lock_wait_timeout = {};\nSELECT GET_LOCK({}, 0);\n",
+            lock.timeout,
+            mysql_text(&lock.name)
+        )
+        .into_bytes(),
+    );
+
+    let mut locks = String::new();
+    if !mariadb {
+        let tables: Vec<String> = live
+            .tables
+            .iter()
+            .map(|t| q(t).map(|t| format!("{qdb}.{t} WRITE")))
+            .chain(
+                restored
+                    .tables
+                    .iter()
+                    .map(|t| q(t).map(|t| format!("{qtemp}.{t} WRITE"))),
+            )
+            .collect::<Result<_, _>>()?;
+        if !tables.is_empty() {
+            locks = format!("LOCK TABLES {};\n", tables.join(", "));
+        }
+    }
+    let probe = if locks.is_empty() {
+        String::new()
+    } else {
+        format!("{locks}UNLOCK TABLES;\n")
+    };
+    let probed = part("probed", probe.into_bytes());
+
     let mut setup = format!(
         "CREATE DATABASE {qbefore} CHARACTER SET {} COLLATE {};\n",
         props.charset, props.collation
@@ -156,37 +206,23 @@ fn step8_script(
             setup.push_str(&format!("ALTER DATABASE {qdb} {word} {value};\n"));
         }
     }
-    let first = part("prepared", setup.into_bytes());
-
-    let second = part(
-        "locked",
-        format!(
-            "SET SESSION lock_wait_timeout = {};\nSELECT GET_LOCK({}, 0);\n",
-            lock.timeout,
-            mysql_text(&lock.name)
-        )
-        .into_bytes(),
-    );
-
-    let mut drop = String::new();
-    if !mariadb {
-        let locks: Vec<String> = live
-            .tables
-            .iter()
-            .map(|t| q(t).map(|t| format!("{qdb}.{t} WRITE")))
-            .chain(
-                restored
-                    .tables
-                    .iter()
-                    .map(|t| q(t).map(|t| format!("{qtemp}.{t} WRITE"))),
-            )
-            .collect::<Result<_, _>>()?;
-        if !locks.is_empty() {
-            drop.push_str(&format!("LOCK TABLES {};\n", locks.join(", ")));
+    let mut after_unlock = String::new();
+    for (schema, wanted, kept) in [
+        (&qbefore, live_coll, &finals.before),
+        (&qdb, new_coll, &finals.db),
+    ] {
+        if let Some(wanted) = wanted.filter(|w| *w != kept.as_str()) {
+            setup.push_str(&format!("ALTER DATABASE {schema} COLLATE {wanted};\n"));
+            after_unlock.push_str(&format!("ALTER DATABASE {schema} COLLATE {kept};\n"));
         }
     }
-    drop.push_str(&drop_triggers(&[live, restored])?);
-    let dropped = part("triggers_dropped", drop.into_bytes());
+    let prepared = part("prepared", setup.into_bytes());
+
+    let tables_locked = part("tables_locked", locks.into_bytes());
+    let dropped = part(
+        "triggers_dropped",
+        drop_triggers(&[live, restored])?.into_bytes(),
+    );
 
     let mut renames = Vec::new();
     for t in &live.tables {
@@ -203,13 +239,27 @@ fn step8_script(
 
     let old: Vec<&Def> = live.of(Kind::Trigger).collect();
     let new: Vec<&Def> = restored.of(Kind::Trigger).collect();
-    let mut create = recreate(&names.before, &finals.before, &old)?;
-    create.extend(recreate(&names.db, &finals.db, &new)?);
-    if !mariadb {
+    let create = if mariadb {
+        let mut create = recreate(&names.before, &finals.before, &old)?;
+        create.extend(recreate(&names.db, &finals.db, &new)?);
+        create
+    } else {
+        let mut create = recreate_locked(&names.before, &old)?;
+        create.extend(recreate_locked(&names.db, &new)?);
         create.extend_from_slice(b"UNLOCK TABLES;\n");
-    }
+        create.extend_from_slice(after_unlock.as_bytes());
+        create
+    };
     let created = part("triggers_created", create);
-    Ok(vec![first, second, dropped, renamed, created])
+    Ok(vec![
+        locked,
+        probed,
+        prepared,
+        tables_locked,
+        dropped,
+        renamed,
+        created,
+    ])
 }
 
 /// Whether `column` is one of `names`, compared as bytes.
@@ -769,6 +819,21 @@ pub(crate) async fn replace(
         ))
         .await);
     }
+    if !server.mariadb
+        && let Err(why) = trigger_collation(&live_catalog, &live, &live)
+            .and_then(|_| trigger_collation(&restored, &format!("the snapshot of {live}"), &live))
+    {
+        let removal = clean_up(
+            ctx.paths(),
+            &records,
+            &server,
+            &clients,
+            &names,
+            ctx.job_id(),
+        )
+        .await;
+        return Err(refuse("db_restore_failed", &format!("{why} {removal}")));
+    }
     let finals = (
         props.collation.as_str(),
         props
@@ -789,6 +854,7 @@ pub(crate) async fn replace(
             &live_catalog,
             &restored,
         )
+        .with_live_default(&props.charset, &props.collation)
         .to_bytes()?;
         write_atomic(&journal_file.with_extension("objects"), &objects, 0o600)
             .and_then(|()| write_atomic(&journal_file, &journal, 0o600))
