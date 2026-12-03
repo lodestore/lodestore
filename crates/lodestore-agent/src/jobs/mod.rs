@@ -1146,6 +1146,32 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_replace_reports_no_renamed_database() {
+        for engine in ["mysql", "postgres"] {
+            let (_tmp, dir) = tempdir();
+            let paths = paths_in(&dir);
+            running_job(&paths, "job-a");
+            let mut record = Record::new("job-a", engine, "replace", "uuid", "shop");
+            record.step = "moving".into();
+            record.before = Some("shop_before_restore_2026_12_03_3".into());
+            record.outcome = Some(Outcome {
+                code: "db_replace_interrupted".into(),
+                message: "The repair put the old database back.".into(),
+                replaced: false,
+            });
+            Records::new(&paths).write(&mut record).unwrap();
+
+            let hub = JobHub::open(&paths, "agent-test").unwrap();
+            let report = report_of(&hub, "job-a");
+            assert_eq!(report.error_code, "db_replace_interrupted");
+            let result = report.restore.unwrap().database.unwrap();
+            assert_eq!(result.database, "shop", "{engine}");
+            assert!(!result.replaced, "{engine}");
+            assert_eq!(result.before_name, "", "{engine}");
+        }
+    }
+
+    #[test]
     fn record_without_outcome_survives_open() {
         let (_tmp, dir) = tempdir();
         let paths = paths_in(&dir);
