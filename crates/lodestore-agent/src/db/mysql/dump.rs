@@ -97,23 +97,35 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// What the header says after a key.
+enum Quoted {
+    /// The key is not there.
+    Absent,
+    Value(Vec<u8>),
+    /// The key is there, but its value is longer than the scan reads or the
+    /// header ends before it is closed.
+    TooLong,
+}
+
 /// The text between the quotes after `key`, up to the `;` outside quotes.
-fn quoted_value(text: &[u8], key: &[u8]) -> Option<Vec<u8>> {
-    let start = find(text, key)? + key.len();
+fn quoted_value(text: &[u8], key: &[u8]) -> Quoted {
+    let Some(at) = find(text, key) else {
+        return Quoted::Absent;
+    };
     let mut out = Vec::new();
     let mut quoted = false;
-    for &b in &text[start..] {
+    for &b in &text[at + key.len()..] {
         match b {
             b'\'' => quoted = !quoted,
-            b';' if !quoted => return Some(out),
+            b';' if !quoted => return Quoted::Value(out),
             _ if quoted => out.push(b),
             _ => {}
         }
         if out.len() > 8 * MAX_GTID {
-            return None;
+            return Quoted::TooLong;
         }
     }
-    None
+    Quoted::TooLong
 }
 
 fn file_name_ok(name: &[u8]) -> bool {
@@ -149,11 +161,21 @@ pub(crate) fn parse_dump_header(head: &[u8], engine: DbEngine) -> BinlogState {
     } else {
         b"GTID_PURGED="
     };
-    let gtid: Vec<u8> = quoted_value(text, key)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let gtid: Vec<u8> = match quoted_value(text, key) {
+        Quoted::Absent => Vec::new(),
+        Quoted::Value(value) => value
+            .into_iter()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect(),
+        Quoted::TooLong => {
+            return BinlogState::On {
+                file: String::from_utf8_lossy(&file).into_owned(),
+                pos,
+                gtid: None,
+                gtid_in_dump: true,
+            };
+        }
+    };
     let gtid = gtid.strip_prefix(b"+").unwrap_or(&gtid);
     if !gtid
         .iter()
@@ -704,6 +726,46 @@ mod tests {
             BinlogState::On {
                 gtid: None,
                 gtid_in_dump: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_gtid_longer_than_the_scan_stays_in_the_dump() {
+        let on = |head: String, engine| parse_dump_header(head.as_bytes(), engine);
+        let long = format!("{}:1-5", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        let long = vec![long; 90].join(",");
+        assert!(long.len() > 8 * MAX_GTID);
+        let mysql = format!(
+            "-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='a', SOURCE_LOG_POS=1;\n-- SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ '{long}';\n"
+        );
+        assert!(matches!(
+            on(mysql, DbEngine::Mysql),
+            BinlogState::On {
+                gtid: None,
+                gtid_in_dump: true,
+                ..
+            }
+        ));
+        let unclosed = format!(
+            "-- CHANGE MASTER TO MASTER_LOG_FILE='a', MASTER_LOG_POS=1;\n-- SET GLOBAL gtid_slave_pos='0-1-{}",
+            "1,".repeat(100)
+        );
+        assert!(matches!(
+            on(unclosed, DbEngine::Mariadb),
+            BinlogState::On {
+                gtid: None,
+                gtid_in_dump: true,
+                ..
+            }
+        ));
+        let none = "-- CHANGE MASTER TO MASTER_LOG_FILE='a', MASTER_LOG_POS=1;\n".to_string();
+        assert!(matches!(
+            on(none, DbEngine::Mariadb),
+            BinlogState::On {
+                gtid: None,
+                gtid_in_dump: false,
                 ..
             }
         ));

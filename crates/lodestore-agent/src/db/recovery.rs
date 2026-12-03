@@ -607,7 +607,7 @@ pub(crate) async fn pass_with(
             open += 1;
             continue;
         }
-        if record.is_pg() && record.mode == "new" && job_state == JobState::Succeeded {
+        if record.mode == "new" && job_state == JobState::Succeeded {
             // The agent saw the job succeed, so the database is complete,
             // whatever the record on disk still says: it is never repaired.
             record.outcome = Some(complete(
@@ -631,6 +631,10 @@ pub(crate) async fn pass_with(
             Some(Repair::Done(outcome)) => {
                 tracing::info!(database = %record.database, code = %outcome.code, "a database restore that was interrupted has been dealt with");
                 record.outcome = Some(outcome);
+                // A repair that undid a replacement releases its record.
+                if let Some(fresh) = records.load(&record.job_id) {
+                    record.keep = fresh.keep;
+                }
                 if !record.keep && matches!(job_state, JobState::Finished | JobState::Gone) {
                     records.remove(&record.job_id)
                 } else {

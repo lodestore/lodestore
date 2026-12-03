@@ -114,7 +114,12 @@ fn definition(field: &[u8], what: &str) -> Result<Vec<u8>, String> {
 }
 
 /// A row of `SHOW CREATE`, by the kind of the object.
-fn parse_row(kind: Kind, schema: &str, listed: &Listed, row: &[Vec<u8>]) -> Result<Def, String> {
+pub(super) fn parse_row(
+    kind: Kind,
+    schema: &str,
+    listed: &Listed,
+    row: &[Vec<u8>],
+) -> Result<Def, String> {
     let what = format!("{} {} of {schema}", kind.show().to_lowercase(), listed.name);
     let field = |i: usize| {
         row.get(i)
@@ -156,10 +161,10 @@ fn parse_row(kind: Kind, schema: &str, listed: &Listed, row: &[Vec<u8>]) -> Resu
     })
 }
 
-struct Listed {
-    name: String,
+pub(super) struct Listed {
+    pub name: String,
     /// The table of a trigger, the status of an event.
-    extra: String,
+    pub extra: String,
 }
 
 fn failed(what: &str, e: QueryError) -> String {
@@ -315,11 +320,27 @@ fn delimiter(stmt: &[u8]) -> Vec<u8> {
 /// the schema keeps at the end: an object takes the default of the schema it
 /// is created in, so the schema is switched to the one of the object first.
 pub(super) fn recreate(schema: &str, final_coll: &str, defs: &[&Def]) -> Result<Vec<u8>, String> {
+    build(schema, Some(final_coll), defs)
+}
+
+/// `recreate` for a schema whose tables are locked, where MySQL refuses
+/// `ALTER DATABASE`: the schema already has the one default collation that
+/// all of `defs` were created under, and keeps it.
+pub(super) fn recreate_locked(schema: &str, defs: &[&Def]) -> Result<Vec<u8>, String> {
+    build(schema, None, defs)
+}
+
+fn build(schema: &str, switch_to: Option<&str>, defs: &[&Def]) -> Result<Vec<u8>, String> {
+    let final_coll = switch_to.unwrap_or_default();
     let ident = mysql_ident(schema).map_err(|e| e.to_string())?;
     let mut out = format!("SET @lodestore_mode = @@SESSION.sql_mode;\nUSE {ident};\n").into_bytes();
     let mut current = final_coll.to_string();
     for def in defs {
-        if let Some(coll) = def.db_coll.as_ref().filter(|c| **c != current) {
+        if let Some(coll) = def
+            .db_coll
+            .as_ref()
+            .filter(|c| switch_to.is_some() && **c != current)
+        {
             out.extend_from_slice(format!("ALTER DATABASE {ident} COLLATE {coll};\n").as_bytes());
             current.clone_from(coll);
         }
@@ -347,7 +368,7 @@ pub(super) fn recreate(schema: &str, final_coll: &str, defs: &[&Def]) -> Result<
             b"\nDELIMITER ;\nSET NAMES utf8mb4;\nSET SESSION sql_mode = @lodestore_mode;\n",
         );
     }
-    if current != final_coll {
+    if switch_to.is_some() && current != final_coll {
         out.extend_from_slice(format!("ALTER DATABASE {ident} COLLATE {final_coll};\n").as_bytes());
     }
     Ok(out)
@@ -433,6 +454,12 @@ pub(super) struct Objects {
     pub before: String,
     pub tables: TableLists,
     pub triggers: Vec<TriggerEntry>,
+    /// The default character set and collation of the live schema before the
+    /// replacement changed them.
+    #[serde(default)]
+    pub live_charset: Option<String>,
+    #[serde(default)]
+    pub live_collation: Option<String>,
 }
 
 impl Objects {
@@ -459,7 +486,25 @@ impl Objects {
                 temp: restored.tables.clone(),
             },
             triggers,
+            live_charset: None,
+            live_collation: None,
         }
+    }
+
+    pub(super) fn with_live_default(mut self, charset: &str, collation: &str) -> Objects {
+        self.live_charset = Some(charset.to_string());
+        self.live_collation = Some(collation.to_string());
+        self
+    }
+
+    /// The default of the live schema, if the file says it and it is a name
+    /// the agent accepts.
+    pub(super) fn live_default(&self) -> Option<(&str, &str)> {
+        let (charset, collation) = (
+            self.live_charset.as_deref()?,
+            self.live_collation.as_deref()?,
+        );
+        (safe_property(charset) && safe_property(collation)).then_some((charset, collation))
     }
 
     pub(super) fn to_bytes(&self) -> Result<Vec<u8>, String> {
@@ -485,6 +530,36 @@ impl Objects {
             (Side::Temp, true) => &self.db,
         }
     }
+}
+
+/// The one default collation the triggers of `catalog` were created under,
+/// if it has any. MySQL cannot change the default of a schema while its
+/// tables are locked, so triggers that need two cannot be created back.
+pub(super) fn trigger_collation<'a>(
+    catalog: &'a Catalog,
+    what: &str,
+    db: &str,
+) -> Result<Option<&'a str>, String> {
+    let mut by: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    for def in catalog.of(Kind::Trigger) {
+        if let Some(coll) = def.db_coll.as_deref() {
+            by.entry(coll).or_default().push(&def.name);
+        }
+    }
+    if by.len() > 1 {
+        let groups: Vec<String> = by
+            .iter()
+            .map(|(coll, names)| {
+                let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+                format!("{coll}: {}", names.join(", "))
+            })
+            .collect();
+        return Err(format!(
+            "The triggers of {what} were created under different default collations ({}). MySQL cannot change the default of a schema while its tables are locked for the replacement. Recreate the triggers under one collation, or restore into a new schema. {db} is not touched.",
+            groups.join("; ")
+        ));
+    }
+    Ok(by.keys().next().copied())
 }
 
 /// `DROP TRIGGER` for every trigger of the catalogs.

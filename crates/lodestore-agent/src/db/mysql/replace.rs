@@ -19,7 +19,7 @@ use lodestore_proto::agent::v1::{
 
 use super::objects::{
     Catalog, Def, Kind, MAX_OBJECTS, Objects, Side, definer_clause, drop_triggers, journal, read,
-    recreate,
+    recreate, recreate_locked, trigger_collation,
 };
 use super::restore::{
     CREATE_TIMEOUT, create_sql, drop_own, preflight, query_failed, safe_property,
@@ -47,6 +47,7 @@ const LOCK_WAIT: Duration = Duration::from_millis(250);
 const MARKER: &str = "lodestore-step:";
 const SCRIPT_OPTIONS: [&str; 2] = ["--default-character-set=utf8mb4", "--binary-mode"];
 const INCOMPLETE: &str = "db_replace_incomplete";
+const BUDGET_SPENT: &str = "the steps used more time than a replacement may take";
 
 struct Names {
     db: String,
@@ -90,17 +91,38 @@ impl Budget {
             .checked_sub(self.started.elapsed())
             .filter(|left| !left.is_zero())
             .map(|left| left.min(self.step))
-            .ok_or_else(|| {
-                Halt::Failed("the steps used more time than a replacement may take".into())
-            })
+            .ok_or_else(|| Halt::Failed(BUDGET_SPENT.into()))
     }
 }
 
-/// Why the steps after the point of no return ended.
+/// The steps up to the one that noted `dropping_triggers` in the record can
+/// be undone; the ones after it cannot.
+const POINT_OF_NO_RETURN: &str = "dropping_triggers";
+
+/// The steps whose record a repair undoes: nothing was lost yet.
+const UNDOABLE: [&str; 5] = ["moving", "locked", "probed", "prepared", "tables_locked"];
+
+/// Why the steps ended.
 enum Halt {
     /// A test hook ended the job as a killed agent would.
     Stopped(Refused),
+    /// After the point of no return.
     Failed(String),
+    /// Before it: the live schema and its triggers are as they were, except
+    /// for the default of the schemas, which `touched` says may have changed.
+    Early {
+        why: String,
+        touched: bool,
+        busy: bool,
+    },
+}
+
+fn early(why: impl std::fmt::Display, touched: bool) -> Halt {
+    Halt::Early {
+        why: why.to_string(),
+        touched,
+        busy: false,
+    }
 }
 
 fn halt(e: impl std::fmt::Display) -> Halt {
@@ -109,6 +131,157 @@ fn halt(e: impl std::fmt::Display) -> Halt {
 
 fn sql_error(e: &QueryError) -> Halt {
     Halt::Failed(e.text())
+}
+
+/// One piece of the script of step 8; what it sends ends with the line that
+/// prints `marker`.
+struct Part {
+    marker: &'static str,
+    sql: Vec<u8>,
+}
+
+/// The lock of the session of a replacement and how long the session waits
+/// for any other lock.
+struct Lock {
+    name: String,
+    timeout: u64,
+}
+
+fn part(marker: &'static str, mut sql: Vec<u8>) -> Part {
+    sql.extend_from_slice(format!("SELECT '{MARKER}{marker}';\n").as_bytes());
+    Part { marker, sql }
+}
+
+/// The pieces of step 8, in the order they are sent. The caller sends each,
+/// waits for its marker and notes the step.
+fn step8_script(
+    mariadb: bool,
+    live: &Catalog,
+    restored: &Catalog,
+    names: &Names,
+    props: &SchemaProps,
+    finals: &Finals,
+    lock: &Lock,
+) -> Result<Vec<Part>, String> {
+    let q = |name: &str| mysql_ident(name).map_err(|e| e.to_string());
+    let (qdb, qtemp, qbefore) = (q(&names.db)?, q(&names.temp)?, q(&names.before)?);
+
+    // MySQL cannot change the default of a schema while its tables are
+    // locked, so the default the triggers of a schema need is set before the
+    // lock and the final one after it. MariaDB locks nothing.
+    let (live_coll, new_coll) = if mariadb {
+        (None, None)
+    } else {
+        (
+            trigger_collation(live, &names.db, &names.db)?,
+            trigger_collation(
+                restored,
+                &format!("the snapshot of {}", names.db),
+                &names.db,
+            )?,
+        )
+    };
+
+    let locked = part(
+        "locked",
+        format!(
+            "SET SESSION lock_wait_timeout = {};\nSELECT GET_LOCK({}, 0);\n",
+            lock.timeout,
+            mysql_text(&lock.name)
+        )
+        .into_bytes(),
+    );
+
+    let mut locks = String::new();
+    if !mariadb {
+        let tables: Vec<String> = live
+            .tables
+            .iter()
+            .map(|t| q(t).map(|t| format!("{qdb}.{t} WRITE")))
+            .chain(
+                restored
+                    .tables
+                    .iter()
+                    .map(|t| q(t).map(|t| format!("{qtemp}.{t} WRITE"))),
+            )
+            .collect::<Result<_, _>>()?;
+        if !tables.is_empty() {
+            locks = format!("LOCK TABLES {};\n", tables.join(", "));
+        }
+    }
+    let probe = if locks.is_empty() {
+        String::new()
+    } else {
+        format!("{locks}UNLOCK TABLES;\n")
+    };
+    let probed = part("probed", probe.into_bytes());
+
+    let mut setup = format!(
+        "CREATE DATABASE {qbefore} CHARACTER SET {} COLLATE {};\n",
+        props.charset, props.collation
+    );
+    for (word, value) in [
+        ("CHARACTER SET", &props.snapshot_charset),
+        ("COLLATE", &props.snapshot_collation),
+    ] {
+        if let Some(value) = value {
+            setup.push_str(&format!("ALTER DATABASE {qdb} {word} {value};\n"));
+        }
+    }
+    let mut after_unlock = String::new();
+    for (schema, wanted, kept) in [
+        (&qbefore, live_coll, &finals.before),
+        (&qdb, new_coll, &finals.db),
+    ] {
+        if let Some(wanted) = wanted.filter(|w| *w != kept.as_str()) {
+            setup.push_str(&format!("ALTER DATABASE {schema} COLLATE {wanted};\n"));
+            after_unlock.push_str(&format!("ALTER DATABASE {schema} COLLATE {kept};\n"));
+        }
+    }
+    let prepared = part("prepared", setup.into_bytes());
+
+    let tables_locked = part("tables_locked", locks.into_bytes());
+    let dropped = part(
+        "triggers_dropped",
+        drop_triggers(&[live, restored])?.into_bytes(),
+    );
+
+    let mut renames = Vec::new();
+    for t in &live.tables {
+        renames.push(format!("{qdb}.{} TO {qbefore}.{}", q(t)?, q(t)?));
+    }
+    for t in &restored.tables {
+        renames.push(format!("{qtemp}.{} TO {qdb}.{}", q(t)?, q(t)?));
+    }
+    let mut rename = String::new();
+    if !renames.is_empty() {
+        rename.push_str(&format!("RENAME TABLE {};\n", renames.join(", ")));
+    }
+    let renamed = part("tables_renamed", rename.into_bytes());
+
+    let old: Vec<&Def> = live.of(Kind::Trigger).collect();
+    let new: Vec<&Def> = restored.of(Kind::Trigger).collect();
+    let create = if mariadb {
+        let mut create = recreate(&names.before, &finals.before, &old)?;
+        create.extend(recreate(&names.db, &finals.db, &new)?);
+        create
+    } else {
+        let mut create = recreate_locked(&names.before, &old)?;
+        create.extend(recreate_locked(&names.db, &new)?);
+        create.extend_from_slice(b"UNLOCK TABLES;\n");
+        create.extend_from_slice(after_unlock.as_bytes());
+        create
+    };
+    let created = part("triggers_created", create);
+    Ok(vec![
+        locked,
+        probed,
+        prepared,
+        tables_locked,
+        dropped,
+        renamed,
+        created,
+    ])
 }
 
 /// Whether `column` is one of `names`, compared as bytes.
@@ -133,10 +306,30 @@ impl Run<'_> {
     /// Notes a step in the record and the events; a test hook may end the
     /// job right here.
     fn mark(&self, step: &'static str) -> Result<(), Halt> {
-        if let Err(e) = self
-            .records
-            .update(self.ctx.job_id(), |r| r.step = step.to_string())
-        {
+        let stored = if step == POINT_OF_NO_RETURN && self.ctx.db().hooks.records_fail {
+            Err(std::io::Error::other(
+                "a test hook made the state directory fail",
+            ))
+        } else {
+            self.records
+                .update(self.ctx.job_id(), |r| r.step = step.to_string())
+        };
+        if step == POINT_OF_NO_RETURN {
+            // Without this on disk a repair would take what the batch that
+            // follows does for a failure that lost nothing.
+            match stored {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(early("the record of the replacement is gone", true));
+                }
+                Err(e) => {
+                    return Err(early(
+                        format!("the agent cannot note the step in its record ({e})"),
+                        true,
+                    ));
+                }
+            }
+        } else if let Err(e) = stored {
             tracing::warn!(job_id = self.ctx.job_id(), error = %e, "cannot note the step of a replacement");
         }
         self.ctx.event(
@@ -238,11 +431,37 @@ impl Run<'_> {
         self.run(&sql).await
     }
 
+    /// The default collation `{db}` has once it is switched to the one of
+    /// the snapshot.
+    async fn snapshot_default(&self, props: &SchemaProps) -> Result<String, String> {
+        if let Some(collation) = &props.snapshot_collation {
+            return Ok(collation.clone());
+        }
+        let Some(charset) = &props.snapshot_charset else {
+            return Ok(props.collation.clone());
+        };
+        let sql = format!(
+            "SELECT DEFAULT_COLLATE_NAME FROM information_schema.CHARACTER_SETS WHERE CHARACTER_SET_NAME = {};\n",
+            mysql_text(charset)
+        );
+        let rows = query_raw(
+            self.server,
+            self.clients,
+            sql.as_bytes(),
+            &SCRIPT_OPTIONS,
+            self.budget.slice().map_err(|_| BUDGET_SPENT.to_string())?,
+        )
+        .await
+        .map_err(|e| e.text())?;
+        free_text(&rows, 0)
+            .filter(|c| safe_property(c))
+            .map(str::to_string)
+            .ok_or_else(|| "the server did not name the collation of the schema".to_string())
+    }
+
     /// Step 8: one session. The lock of the session is how a repair finds the
     /// session again if the agent dies and the client does not.
-    async fn swap(&self, live: &Catalog, restored: &Catalog, finals: &Finals) -> Result<(), Halt> {
-        let (db, temp, before) = (&self.names.db, &self.names.temp, &self.names.before);
-        let q = |name: &str| mysql_ident(name).map_err(halt);
+    async fn swap(&self, parts: Vec<Part>) -> Result<(), Halt> {
         let spec = client_spec(
             self.server,
             self.clients,
@@ -254,93 +473,79 @@ impl Run<'_> {
                 "--unbuffered",
             ],
         );
-        let mut session = Session::start(&spec).map_err(halt)?;
-        let marker = |name: &str| format!("SELECT '{MARKER}{name}';\n");
-        let wait = |name: &str| format!("{MARKER}{name}");
-
-        let first = format!(
-            "SELECT GET_LOCK({}, 0);\n{}",
-            mysql_text(&lock_name(self.ctx.job_id())),
-            marker("locked")
-        );
-        let lines = session
-            .step(first.as_bytes(), &wait("locked"), self.budget.slice()?)
-            .await
-            .map_err(halt)?;
-        if lines.first().map(String::as_str) != Some("1") {
-            session.kill().await;
-            return Err(Halt::Failed(
-                "another session holds the lock of this replacement".into(),
-            ));
-        }
-        self.marked(&mut session, "locked").await?;
-
-        let (qdb, qtemp, qbefore) = (q(db)?, q(temp)?, q(before)?);
-        let mut drop = String::new();
-        if !self.server.mariadb {
-            let locks: Vec<String> = live
-                .tables
-                .iter()
-                .map(|t| q(t).map(|t| format!("{qdb}.{t} WRITE")))
-                .chain(
-                    restored
-                        .tables
-                        .iter()
-                        .map(|t| q(t).map(|t| format!("{qtemp}.{t} WRITE"))),
-                )
-                .collect::<Result<_, _>>()?;
-            if !locks.is_empty() {
-                drop.push_str(&format!("LOCK TABLES {};\n", locks.join(", ")));
+        let mut session = Session::start(&spec).map_err(|e| early(e, false))?;
+        let (mut touched, mut past) = (false, false);
+        let ended = |past: bool, touched: bool, why: String| {
+            if past {
+                Halt::Failed(why)
+            } else {
+                early(why, touched)
             }
+        };
+        for part in &parts {
+            let mut sql = part.sql.clone();
+            if part.marker == "prepared" {
+                touched = true;
+            }
+            if part.marker == "triggers_dropped" {
+                if let Err(halted) = self.mark(POINT_OF_NO_RETURN) {
+                    session.kill().await;
+                    return Err(halted);
+                }
+                past = true;
+                if let Some(extra) = &self.ctx.db().hooks.sql_in_trigger_drop
+                    && let Some(at) = sql.iter().position(|&b| b == b'\n')
+                {
+                    let hook = format!("{};\n", extra.replace("{temp}", &self.names.temp));
+                    sql.splice(at + 1..at + 1, hook.into_bytes());
+                }
+            }
+            let slice = match self.budget.slice() {
+                Ok(slice) => slice,
+                Err(_) => {
+                    session.kill().await;
+                    return Err(ended(past, touched, BUDGET_SPENT.into()));
+                }
+            };
+            let marker = format!("{MARKER}{}", part.marker);
+            let sent = session.step(&sql, &marker, slice);
+            let killed_after = self
+                .ctx
+                .db()
+                .hooks
+                .kill_in_trigger_drop
+                .filter(|_| part.marker == "triggers_dropped");
+            let stepped = match killed_after {
+                Some(after) => match tokio::time::timeout(after, sent).await {
+                    Ok(stepped) => stepped,
+                    Err(_) => {
+                        // A killed agent leaves its client behind, still
+                        // holding the lock and running the batch.
+                        std::mem::forget(session);
+                        return Err(Halt::Stopped(refuse(
+                            "agent_stopped",
+                            "Stopped by a test hook.",
+                        )));
+                    }
+                },
+                None => sent.await,
+            };
+            let lines = match stepped {
+                Ok(lines) => lines,
+                Err(e) => return Err(ended(past, touched, e.to_string())),
+            };
+            if part.marker == "locked" && lines.first().map(String::as_str) != Some("1") {
+                session.kill().await;
+                return Err(Halt::Early {
+                    why: "another session holds the lock of this replacement".into(),
+                    touched: false,
+                    busy: true,
+                });
+            }
+            self.marked(&mut session, part.marker).await?;
         }
-        drop.push_str(&drop_triggers(&[live, restored]).map_err(halt)?);
-        drop.push_str(&marker("triggers_dropped"));
-        session
-            .step(
-                drop.as_bytes(),
-                &wait("triggers_dropped"),
-                self.budget.slice()?,
-            )
-            .await
-            .map_err(halt)?;
-        self.marked(&mut session, "triggers_dropped").await?;
-
-        let mut renames = Vec::new();
-        for t in &live.tables {
-            renames.push(format!("{qdb}.{} TO {qbefore}.{}", q(t)?, q(t)?));
-        }
-        for t in &restored.tables {
-            renames.push(format!("{qtemp}.{} TO {qdb}.{}", q(t)?, q(t)?));
-        }
-        let mut rename = String::new();
-        if !renames.is_empty() {
-            rename.push_str(&format!("RENAME TABLE {};\n", renames.join(", ")));
-        }
-        rename.push_str(&marker("tables_renamed"));
-        session
-            .step(
-                rename.as_bytes(),
-                &wait("tables_renamed"),
-                self.budget.slice()?,
-            )
-            .await
-            .map_err(halt)?;
-        self.marked(&mut session, "tables_renamed").await?;
-
-        let old: Vec<&Def> = live.of(Kind::Trigger).collect();
-        let new: Vec<&Def> = restored.of(Kind::Trigger).collect();
-        let mut create = recreate(before, &finals.before, &old).map_err(halt)?;
-        create.extend(recreate(db, &finals.db, &new).map_err(halt)?);
-        if !self.server.mariadb {
-            create.extend_from_slice(b"UNLOCK TABLES;\n");
-        }
-        create.extend_from_slice(marker("triggers_created").as_bytes());
-        session
-            .step(&create, &wait("triggers_created"), self.budget.slice()?)
-            .await
-            .map_err(halt)?;
-        self.marked(&mut session, "triggers_created").await?;
-        session.finish(self.budget.slice()?).await.map_err(halt)
+        let slice = self.budget.slice()?;
+        session.finish(slice).await.map_err(halt)
     }
 
     /// Steps 7 to 12, the ones that cannot be stopped.
@@ -355,38 +560,34 @@ impl Run<'_> {
         let q = |name: &str| mysql_ident(name).map_err(halt);
         let (qdb, qtemp, qbefore) = (q(db)?, q(temp)?, q(before)?);
 
-        let mut setup = format!(
-            "CREATE DATABASE {qbefore} CHARACTER SET {} COLLATE {};\n",
-            schema.charset, schema.collation
-        );
-        for (word, value) in [
-            ("CHARACTER SET", &schema.snapshot_charset),
-            ("COLLATE", &schema.snapshot_collation),
-        ] {
-            if let Some(value) = value {
-                setup.push_str(&format!("ALTER DATABASE {qdb} {word} {value};\n"));
-            }
-        }
-        setup.push_str(&format!(
-            "SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE {};\n",
-            in_list("SCHEMA_NAME", &[db])
-        ));
-        let rows = self.script(setup.as_bytes()).await?;
-        let db_final = rows
-            .first()
-            .and_then(|r| r.first())
-            .and_then(|f| text_of(f))
-            .filter(|c| safe_property(c))
-            .ok_or_else(|| {
-                Halt::Failed("the server did not name the collation of the schema".into())
-            })?
-            .to_string();
         let finals = Finals {
             before: schema.collation.clone(),
-            db: db_final,
+            db: self
+                .snapshot_default(schema)
+                .await
+                .map_err(|why| early(why, false))?,
         };
+        let lock = Lock {
+            name: lock_name(self.ctx.job_id()),
+            timeout: self
+                .budget
+                .slice()
+                .map_err(|_| early(BUDGET_SPENT, false))?
+                .as_secs()
+                .max(1),
+        };
+        let parts = step8_script(
+            self.server.mariadb,
+            live,
+            restored,
+            self.names,
+            schema,
+            &finals,
+            &lock,
+        )
+        .map_err(|why| early(why, false))?;
 
-        self.swap(live, restored, &finals).await?;
+        self.swap(parts).await?;
         self.mark("tables_moved")?;
 
         if let Some(sql) = &self.ctx.db().hooks.sql_after_swap {
@@ -728,6 +929,21 @@ pub(crate) async fn replace(
         ))
         .await);
     }
+    if !server.mariadb
+        && let Err(why) = trigger_collation(&live_catalog, &live, &live)
+            .and_then(|_| trigger_collation(&restored, &format!("the snapshot of {live}"), &live))
+    {
+        let removal = clean_up(
+            ctx.paths(),
+            &records,
+            &server,
+            &clients,
+            &names,
+            ctx.job_id(),
+        )
+        .await;
+        return Err(refuse("db_restore_failed", &format!("{why} {removal}")));
+    }
     let finals = (
         props.collation.as_str(),
         props
@@ -748,6 +964,7 @@ pub(crate) async fn replace(
             &live_catalog,
             &restored,
         )
+        .with_live_default(&props.charset, &props.collation)
         .to_bytes()?;
         write_atomic(&journal_file.with_extension("objects"), &objects, 0o600)
             .and_then(|()| write_atomic(&journal_file, &journal, 0o600))
@@ -828,6 +1045,17 @@ pub(crate) async fn replace(
         Ok(()) => {}
         Err(Halt::Stopped(refused)) => return Err(refused),
         Err(Halt::Failed(why)) => return Err(incomplete(ctx, &records, &names, &why).await),
+        Err(Halt::Early { why, touched, busy }) => {
+            return Err(undo(
+                ctx,
+                &records,
+                (&server, &clients),
+                &names,
+                &props,
+                (why, touched, busy),
+            )
+            .await);
+        }
     }
     if let Err(e) = records.remove(ctx.job_id()) {
         tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
@@ -840,6 +1068,110 @@ pub(crate) async fn replace(
         before_name: names.before,
         ..Default::default()
     })
+}
+
+/// A step before the point of no return failed: the default of the live
+/// schema goes back, the empty schema for the old tables goes, and the copy,
+/// the record and the journal with them. The live schema and its triggers
+/// were never touched.
+async fn undo(
+    ctx: &JobCtx,
+    records: &Records,
+    (server, clients): (&MyServer, &MyClients),
+    names: &Names,
+    props: &SchemaProps,
+    (why, touched, busy): (String, bool, bool),
+) -> Refused {
+    let live = &names.db;
+    let rolled = if touched {
+        roll_back(
+            server,
+            clients,
+            live,
+            &names.before,
+            Some((&props.charset, &props.collation)),
+        )
+        .await
+    } else {
+        Ok(String::new())
+    };
+    match rolled {
+        Ok(note) => {
+            let removal =
+                clean_up(ctx.paths(), records, server, clients, names, ctx.job_id()).await;
+            let code = if busy {
+                "db_target_busy"
+            } else {
+                "db_restore_failed"
+            };
+            refuse(
+                code,
+                &format!("{why} {live} is not touched. {note} {removal}"),
+            )
+        }
+        Err(e) => refuse(
+            "db_restore_failed",
+            &format!(
+                "{why} The agent could not put the default of {live} back ({}); it tries again every minute. Record: {}.",
+                e.text(),
+                records.path_of(ctx.job_id()).display()
+            ),
+        ),
+    }
+}
+
+/// Undoes what the preparation of step 8 did to the server: the default
+/// character set and collation of the live schema go back to what the
+/// schema had, and the schema for the old tables is dropped if it holds
+/// nothing. Safe to run again and when nothing was done.
+async fn roll_back(
+    server: &MyServer,
+    clients: &MyClients,
+    db: &str,
+    before: &str,
+    default: Option<(&str, &str)>,
+) -> Result<String, QueryError> {
+    let name = |n: &str| {
+        mysql_ident(n).map_err(|e| QueryError::Failed {
+            code: Some(1064),
+            text: e.to_string(),
+        })
+    };
+    if let Some((charset, collation)) = default {
+        let sql = format!(
+            "ALTER DATABASE {} CHARACTER SET {charset} COLLATE {collation};\n",
+            name(db)?
+        );
+        query(server, clients, &sql, QUERY_TIMEOUT).await?;
+    }
+    let sql = format!(
+        "SELECT (SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE {s}), \
+         (SELECT COUNT(*) FROM information_schema.TABLES WHERE {t}) \
+         + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE {r}) \
+         + (SELECT COUNT(*) FROM information_schema.EVENTS WHERE {e}) \
+         + (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE {g});\n",
+        s = in_list("SCHEMA_NAME", &[before]),
+        t = in_list("TABLE_SCHEMA", &[before]),
+        r = in_list("ROUTINE_SCHEMA", &[before]),
+        e = in_list("EVENT_SCHEMA", &[before]),
+        g = in_list("TRIGGER_SCHEMA", &[before]),
+    );
+    let rows = query(server, clients, &sql, QUERY_TIMEOUT).await?;
+    let count = |i: usize| rows.first().and_then(|r| row_text(r, i));
+    match (count(0).as_deref(), count(1).as_deref()) {
+        (Some("0"), _) => Ok(String::new()),
+        (Some(_), Some("0")) => {
+            query(
+                server,
+                clients,
+                &format!("DROP DATABASE {};\n", name(before)?),
+                QUERY_TIMEOUT,
+            )
+            .await?;
+            Ok(format!("{before} was removed."))
+        }
+        _ => Ok(format!("{before} holds objects, so the agent left it.")),
+    }
 }
 
 /// A step after the point of no return failed: the repair of the record runs
@@ -1039,6 +1371,40 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
     if let Err(why) = free_lock(&server, &clients, &record.job_id).await {
         return pending(why);
     }
+    if UNDOABLE.contains(&record.step.as_str()) {
+        let note = match roll_back(
+            &server,
+            &clients,
+            &objects.db,
+            &objects.before,
+            objects.live_default(),
+        )
+        .await
+        {
+            Ok(note) => note,
+            Err(e) if refused_by_server(&e) => {
+                return manual(
+                    record,
+                    &format!("The server refused to undo the preparation ({}).", e.text()),
+                );
+            }
+            Err(e) => return pending(e.text()),
+        };
+        if let Err(e) = Records::new(paths).update(&record.job_id, |r| r.keep = false) {
+            tracing::warn!(job_id = %record.job_id, error = %e, "cannot release the restore record");
+        }
+        return Repair::Done(Outcome {
+            code: "db_replace_interrupted".into(),
+            message: format!(
+                "The agent stopped while it prepared the replacement of {}, before it dropped a trigger. {} and its triggers are as they were and the default of the schema is back. {note} The restored copy {} is still on the server; drop it by hand. Record: {}.",
+                record.database,
+                record.database,
+                objects.temp,
+                record.path.display()
+            ),
+            replaced: false,
+        });
+    }
     let schemas = [
         objects.db.as_str(),
         objects.temp.as_str(),
@@ -1126,6 +1492,28 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
     if !failed.is_empty() {
         text.push_str(&format!(" It could not put back: {}.", failed.join("; ")));
     }
+    if !moved && failed.is_empty() {
+        match roll_back(
+            &server,
+            &clients,
+            &objects.db,
+            &objects.before,
+            objects.live_default(),
+        )
+        .await
+        {
+            Ok(note) => text.push_str(&format!(
+                " The tables were not moved, so the default of {} is back. {note}",
+                objects.db
+            )),
+            Err(e) if refused_by_server(&e) => text.push_str(&format!(
+                " The server refused to put the default of {} back ({}).",
+                objects.db,
+                e.text()
+            )),
+            Err(e) => return pending(e.text()),
+        }
+    }
     manual(record, &text)
 }
 
@@ -1197,5 +1585,354 @@ mod tests {
         assert!(!sql.contains("a'b"));
         assert!(sql.starts_with("BINARY SCHEMA_NAME IN ("));
         let _ = Kind::View;
+    }
+
+    fn trigger(schema: &str, name: &str, table: &str, collation: &str) -> Def {
+        Def {
+            kind: Kind::Trigger,
+            schema: schema.into(),
+            name: name.into(),
+            table: table.into(),
+            sql_mode: Some("STRICT_TRANS_TABLES".into()),
+            cs_client: "utf8mb4".into(),
+            coll_conn: DEFAULT.into(),
+            db_coll: Some(collation.into()),
+            enabled: false,
+            stmt: format!(
+                "CREATE TRIGGER `{name}` AFTER INSERT ON `{table}` FOR EACH ROW SET @a = 1"
+            )
+            .into_bytes(),
+        }
+    }
+
+    fn catalog(schema: &str, tables: &[&str], triggers: &[(&str, &str, &str)]) -> Catalog {
+        Catalog {
+            tables: tables.iter().map(ToString::to_string).collect(),
+            defs: triggers
+                .iter()
+                .map(|(name, table, coll)| trigger(schema, name, table, coll))
+                .collect(),
+        }
+    }
+
+    const DEFAULT: &str = "utf8mb4_0900_ai_ci";
+
+    fn names() -> Names {
+        Names {
+            db: "shop".into(),
+            temp: "shop_restoring_x".into(),
+            before: "shop_before_restore_x".into(),
+        }
+    }
+
+    fn props() -> SchemaProps {
+        SchemaProps {
+            charset: "utf8mb4".into(),
+            collation: DEFAULT.into(),
+            snapshot_charset: None,
+            snapshot_collation: None,
+        }
+    }
+
+    fn parts_of(mariadb: bool, live: &Catalog, restored: &Catalog) -> Result<Vec<Part>, String> {
+        let finals = Finals {
+            before: DEFAULT.into(),
+            db: DEFAULT.into(),
+        };
+        let lock = Lock {
+            name: "lodestore-replace-j1".into(),
+            timeout: 30,
+        };
+        step8_script(mariadb, live, restored, &names(), &props(), &finals, &lock)
+    }
+
+    fn script(
+        mariadb: bool,
+        live: &Catalog,
+        restored: &Catalog,
+    ) -> Result<Vec<(&'static str, String)>, String> {
+        parts_of(mariadb, live, restored).map(|parts| {
+            parts
+                .into_iter()
+                .map(|p| (p.marker, String::from_utf8_lossy(&p.sql).into_owned()))
+                .collect()
+        })
+    }
+
+    fn whole(parts: &[(&'static str, String)]) -> String {
+        parts.iter().map(|(_, sql)| sql.as_str()).collect()
+    }
+
+    fn two_schemas() -> (Catalog, Catalog) {
+        (
+            catalog(
+                "shop",
+                &["t", "u"],
+                &[
+                    ("t_ai", "t", "utf8mb4_general_ci"),
+                    ("u_ai", "u", "utf8mb4_general_ci"),
+                ],
+            ),
+            catalog(
+                "shop_restoring_x",
+                &["t", "u"],
+                &[
+                    ("t_ai", "t", "utf8mb4_unicode_ci"),
+                    ("u_ai", "u", "utf8mb4_unicode_ci"),
+                ],
+            ),
+        )
+    }
+
+    #[test]
+    fn the_locked_part_has_no_alter_database() {
+        let (live, restored) = two_schemas();
+        let parts = script(false, &live, &restored).unwrap();
+        let mut locked = false;
+        for line in whole(&parts).lines() {
+            if line.starts_with("LOCK TABLES") {
+                locked = true;
+            } else if line.starts_with("UNLOCK TABLES") {
+                locked = false;
+            }
+            assert!(
+                !(locked && line.starts_with("ALTER DATABASE")),
+                "{line} runs under LOCK TABLES"
+            );
+        }
+        let text = whole(&parts);
+        let first = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+        let last = |needle: &str| {
+            text.rfind(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+        assert!(first("ALTER DATABASE `shop` COLLATE utf8mb4_unicode_ci") < last("LOCK TABLES"));
+        assert!(
+            first("ALTER DATABASE `shop_before_restore_x` COLLATE utf8mb4_general_ci")
+                < last("LOCK TABLES")
+        );
+        assert!(last("UNLOCK TABLES") < last(&format!("ALTER DATABASE `shop` COLLATE {DEFAULT}")));
+        assert!(
+            last("UNLOCK TABLES")
+                < last(&format!(
+                    "ALTER DATABASE `shop_before_restore_x` COLLATE {DEFAULT}"
+                ))
+        );
+
+        let maria = whole(&script(true, &live, &restored).unwrap());
+        assert!(!maria.contains("LOCK TABLES"));
+        assert!(maria.contains("ALTER DATABASE `shop` COLLATE utf8mb4_unicode_ci"));
+    }
+
+    #[test]
+    fn the_lock_is_taken_before_anything_changes() {
+        let (live, restored) = two_schemas();
+        let parts = script(false, &live, &restored).unwrap();
+        let markers: Vec<&str> = parts.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            markers,
+            [
+                "locked",
+                "probed",
+                "prepared",
+                "tables_locked",
+                "triggers_dropped",
+                "tables_renamed",
+                "triggers_created"
+            ]
+        );
+        let text = whole(&parts);
+        let first = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+        assert!(first("lock_wait_timeout = 30") < first("GET_LOCK"));
+        assert!(first("GET_LOCK") < first("LOCK TABLES"));
+        assert!(first("LOCK TABLES") < first("UNLOCK TABLES"));
+        assert!(first("UNLOCK TABLES") < first("CREATE DATABASE"));
+        assert!(first("UNLOCK TABLES") < first("ALTER DATABASE"));
+        let part = |marker: &str| &parts.iter().find(|(m, _)| *m == marker).unwrap().1;
+        assert!(part("prepared").contains("CREATE DATABASE"));
+        assert!(part("tables_locked").contains("LOCK TABLES"));
+        let dropped = part("triggers_dropped");
+        assert!(dropped.contains("DROP TRIGGER"));
+        assert!(!dropped.contains("LOCK TABLES"));
+        assert!(dropped.ends_with(&format!("SELECT '{MARKER}triggers_dropped';\n")));
+    }
+
+    #[test]
+    fn mixed_trigger_collations_are_refused() {
+        let (live, restored) = two_schemas();
+        let mixed_live = catalog(
+            "shop",
+            &["t", "u"],
+            &[
+                ("a", "t", "utf8mb4_general_ci"),
+                ("b", "u", "utf8mb4_unicode_ci"),
+            ],
+        );
+        let why = script(false, &mixed_live, &restored).unwrap_err();
+        for needle in [
+            "`a`",
+            "`b`",
+            "utf8mb4_general_ci",
+            "utf8mb4_unicode_ci",
+            "shop is not touched",
+        ] {
+            assert!(why.contains(needle), "{needle} in {why}");
+        }
+        let mixed_restored = catalog(
+            "shop_restoring_x",
+            &["t"],
+            &[
+                ("c", "t", "utf8mb4_general_ci"),
+                ("d", "t", "utf8mb4_unicode_ci"),
+            ],
+        );
+        let why = script(false, &live, &mixed_restored).unwrap_err();
+        assert!(
+            why.contains("snapshot") && why.contains("`c`") && why.contains("`d`"),
+            "{why}"
+        );
+        assert!(script(false, &live, &restored).is_ok());
+        assert!(script(true, &mixed_live, &mixed_restored).is_ok());
+    }
+
+    /// The tests that need a database server in a container (`docker`).
+    mod real_engine {
+        use std::process::Output;
+
+        use lodestore_testkit::mysql_engine::{Engine, IMAGE_MYSQL_8_4};
+
+        use super::*;
+        use crate::db::mysql::objects::{Listed, parse_row};
+        use crate::db::mysql::rows;
+
+        fn schema(name: &str, table_engine: &str, trigger_collation: &str) -> String {
+            format!(
+                "CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE {DEFAULT};\n\
+                 USE `{name}`;\n\
+                 CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE={table_engine};\n\
+                 CREATE TABLE u (id INT PRIMARY KEY) ENGINE=InnoDB;\n\
+                 ALTER DATABASE `{name}` COLLATE {trigger_collation};\n\
+                 CREATE TRIGGER t_ai AFTER INSERT ON t FOR EACH ROW SET @a = 1;\n\
+                 CREATE TRIGGER u_ai AFTER INSERT ON u FOR EACH ROW SET @a = 2;\n\
+                 ALTER DATABASE `{name}` COLLATE {DEFAULT};\n"
+            )
+        }
+
+        fn catalog_of(engine: &Engine, schema: &str) -> Catalog {
+            let tables = engine
+                .sql(&format!(
+                    "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{schema}' AND TABLE_TYPE <> 'VIEW' ORDER BY 1"
+                ))
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let listed = engine.sql(&format!(
+                "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = '{schema}' ORDER BY 1"
+            ));
+            let mut defs = Vec::new();
+            for line in listed.lines() {
+                let (name, table) = line.split_once('\t').unwrap();
+                let shown = engine.client(
+                    format!("USE `{schema}`;\nSHOW CREATE TRIGGER `{name}`;\n").as_bytes(),
+                    &[
+                        "--batch",
+                        "--skip-column-names",
+                        "--default-character-set=binary",
+                    ],
+                );
+                assert!(shown.status.success());
+                let row = rows(&shown.stdout).remove(0);
+                let listed = Listed {
+                    name: name.into(),
+                    extra: table.into(),
+                };
+                defs.push(parse_row(Kind::Trigger, schema, &listed, &row).unwrap());
+            }
+            Catalog { tables, defs }
+        }
+
+        fn run(engine: &Engine, parts: &[Part]) -> Output {
+            let sql: Vec<u8> = parts.iter().flat_map(|p| p.sql.clone()).collect();
+            engine.client(
+                &sql,
+                &[
+                    "--binary-mode",
+                    "--default-character-set=utf8mb4",
+                    "--batch",
+                    "--skip-column-names",
+                ],
+            )
+        }
+
+        fn parts_for(engine: &Engine) -> Vec<Part> {
+            let live = catalog_of(engine, "shop");
+            let restored = catalog_of(engine, "shop_restoring_x");
+            parts_of(false, &live, &restored).unwrap()
+        }
+
+        #[test]
+        #[ignore = "needs Docker and the pinned mysql:8.4 image"]
+        fn step8_runs_on_mysql_8_4() {
+            let engine = Engine::start(IMAGE_MYSQL_8_4, &[]);
+            engine.sql(&schema("shop", "InnoDB", "utf8mb4_general_ci"));
+            engine.sql(&schema("shop_restoring_x", "InnoDB", "utf8mb4_unicode_ci"));
+            let out = run(&engine, &parts_for(&engine));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("ERROR 1192"), "{stderr}");
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(
+                engine.sql(
+                    "SELECT TRIGGER_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME, DATABASE_COLLATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA LIKE 'shop%' ORDER BY 1, 2, 3"
+                ),
+                "shop\tt\tt_ai\tutf8mb4_unicode_ci\n\
+                 shop\tu\tu_ai\tutf8mb4_unicode_ci\n\
+                 shop_before_restore_x\tt\tt_ai\tutf8mb4_general_ci\n\
+                 shop_before_restore_x\tu\tu_ai\tutf8mb4_general_ci\n"
+            );
+            assert_eq!(
+                engine.sql(
+                    "SELECT SCHEMA_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE 'shop%' ORDER BY 1"
+                ),
+                format!(
+                    "shop\t{DEFAULT}\nshop_before_restore_x\t{DEFAULT}\nshop_restoring_x\t{DEFAULT}\n"
+                )
+            );
+            assert_eq!(
+                engine.sql(
+                    "SELECT TABLE_SCHEMA, COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA LIKE 'shop%' GROUP BY 1 ORDER BY 1"
+                ),
+                "shop\t2\nshop_before_restore_x\t2\n"
+            );
+        }
+
+        #[test]
+        #[ignore = "needs Docker and the pinned mysql:8.4 image"]
+        fn step8_runs_on_mysql_8_4_stops_on_myisam_under_gtid_consistency() {
+            let engine = Engine::start(
+                IMAGE_MYSQL_8_4,
+                &["--gtid-mode=ON", "--enforce-gtid-consistency=ON"],
+            );
+            engine.sql(&schema("shop", "MyISAM", "utf8mb4_general_ci"));
+            engine.sql(&schema("shop_restoring_x", "InnoDB", "utf8mb4_unicode_ci"));
+            let before = engine.sql(
+                "SELECT SCHEMA_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE 'shop%' ORDER BY 1",
+            );
+            let out = run(&engine, &parts_for(&engine));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{stderr}");
+            assert!(stderr.contains("1785"), "{stderr}");
+            assert_eq!(
+                engine.sql(
+                    "SELECT SCHEMA_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE 'shop%' ORDER BY 1"
+                ),
+                before
+            );
+        }
     }
 }

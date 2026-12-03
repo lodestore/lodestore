@@ -1274,6 +1274,47 @@ impl Env {
         .await
     }
 
+    /// Rewrites the step of a record, as if the agent had noted it before it died.
+    fn set_step(&self, job: &str, step: &str) {
+        let path = self.records().join(format!("{job}.json"));
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["step"] = step.into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    }
+
+    /// A client that holds the lock of the replacement `job` and keeps the
+    /// connection open until it is dropped.
+    fn hold_lock(&self, job: &str) -> (std::process::Child, std::process::ChildStdin) {
+        let lock = format!("lodestore-replace-{job}");
+        let mut holder = self
+            .maria
+            .client()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = holder.stdin.take().unwrap();
+        {
+            use std::io::Write;
+            writeln!(stdin, "SELECT GET_LOCK('{lock}', 0); SELECT SLEEP(300);").unwrap();
+        }
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while self
+            .maria
+            .sql(&format!("SELECT IS_USED_LOCK('{lock}') IS NOT NULL"))
+            != "1"
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "the holder did not start"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        (holder, stdin)
+    }
+
     fn record(&self, job: &str) -> serde_json::Value {
         let path = self.records().join(format!("{job}.json"));
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -1516,9 +1557,18 @@ async fn db_mysql_replace_crash_at_every_step() {
     for (step, copies) in [
         ("restoring", 1),
         ("moving", 2),
+        ("locked", 2),
+        ("probed", 2),
+        ("prepared", 2),
+        ("tables_locked", 2),
+        ("dropping_triggers", 2),
         ("tables_moved", 2),
         ("objects_moved", 2),
     ] {
+        let undone = matches!(
+            step,
+            "moving" | "locked" | "probed" | "prepared" | "tables_locked"
+        );
         let s = setup(Opts::default()).await;
         let hub = s.env.hub_with(|h| h.stop_after = Some(step));
         let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
@@ -1530,7 +1580,7 @@ async fn db_mysql_replace_crash_at_every_step() {
 
         s.env.repair().await;
         let record = s.env.record("replace-1");
-        assert_eq!(record["keep"], true, "{step}");
+        assert_eq!(record["keep"], !undone && step != "restoring", "{step}");
         let code = record["outcome"]["code"].as_str().unwrap();
         let message = record["outcome"]["message"].as_str().unwrap();
         if step == "restoring" {
@@ -1538,6 +1588,14 @@ async fn db_mysql_replace_crash_at_every_step() {
             let (temp, _) = s.env.derived("replace-1");
             assert!(message.contains(&temp), "{message}");
             assert!(record["journal"].is_null());
+        } else if undone {
+            assert_eq!(code, "db_replace_interrupted", "{step}: {message}");
+            let (temp, before) = s.env.derived("replace-1");
+            assert!(message.contains(&temp), "{message}");
+            assert!(
+                !s.env.schemas().contains(&before),
+                "{step}: the empty schema for the old tables is gone"
+            );
         } else {
             assert_eq!(code, "db_replace_incomplete", "{message}");
             let journal = PathBuf::from(record["journal"].as_str().unwrap());
@@ -1545,7 +1603,7 @@ async fn db_mysql_replace_crash_at_every_step() {
             assert!(journal.with_extension("objects").exists(), "{step}");
             assert!(message.contains(journal.to_str().unwrap()), "{message}");
         }
-        if step == "restoring" || step == "moving" {
+        if step == "restoring" || undone {
             same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.live, step);
         }
         assert_nothing_lost(&s.env, copies, step);
@@ -1648,6 +1706,233 @@ async fn db_mysql_replace_killed_inside_step8() {
     }
 }
 
+/// The schema the snapshot was taken from has another default character set
+/// than the live one, so the preparation of the replacement has something to
+/// change and to put back.
+fn live_default_changed(s: &Setup) -> Fingerprint {
+    s.env
+        .maria
+        .sql("ALTER DATABASE shop CHARACTER SET latin1 COLLATE latin1_swedish_ci");
+    my_fingerprint(&s.env.maria, "shop")
+}
+
+fn holds_nothing_of(env: &Env, job: &str) {
+    for schema in env.schemas() {
+        assert!(
+            !schema.contains("_before_restore_") && !schema.contains("_restoring_"),
+            "{schema} is left on the server"
+        );
+    }
+    assert!(!env.records().join(format!("{job}.json")).exists());
+    assert!(!env.records().join(format!("{job}.sql")).exists());
+    assert!(!env.records().join(format!("{job}.objects")).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_busy_lock_changes_nothing() {
+    let s = setup(Opts::default()).await;
+    let live = live_default_changed(&s);
+    let (mut holder, stdin) = s.env.hold_lock("replace-1");
+    let done = s.env.replace(&s.plan, "replace-1").await;
+    assert_eq!(done.error_code, "db_target_busy", "{done:?}");
+    assert!(done.error_message.contains("is not touched"), "{done:?}");
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &live, "shop");
+    holds_nothing_of(&s.env, "replace-1");
+
+    drop(stdin);
+    let _ = holder.kill();
+    let _ = holder.wait();
+    let again = s.env.replace(&s.plan, "replace-2").await;
+    succeeded(&again);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_crash_before_dropping_triggers_restores_the_schema() {
+    let s = setup(Opts::default()).await;
+    let live = live_default_changed(&s);
+    let hub = s.env.hub_with(|h| h.stop_after = Some("prepared"));
+    let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(stopped.error_code, "agent_stopped", "{stopped:?}");
+    assert_ne!(
+        my_fingerprint(&s.env.maria, "shop").body,
+        live.body,
+        "the preparation changed the default of the schema"
+    );
+    let (temp, before) = s.env.derived("replace-1");
+    assert!(s.env.schemas().contains(&before));
+
+    s.env.repair().await;
+    let record = s.env.record("replace-1");
+    assert_eq!(record["outcome"]["code"], "db_replace_interrupted");
+    assert_eq!(record["keep"], false);
+    let message = record["outcome"]["message"].as_str().unwrap();
+    assert!(message.contains(&temp), "{message}");
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &live, "shop");
+    assert!(!s.env.schemas().contains(&before), "{before} was removed");
+    assert!(
+        s.env
+            .triggers()
+            .contains(&"shop.orders.orders_ai".to_string()),
+        "{:?}",
+        s.env.triggers()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_record_that_cannot_be_written_stops_before_dropping_triggers() {
+    let s = setup(Opts::default()).await;
+    let live = live_default_changed(&s);
+    let hub = s.env.hub_with(|h| h.records_fail = true);
+    let done = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(done.error_message.contains("is not touched"), "{done:?}");
+    assert_ne!(done.error_code, "db_replace_incomplete");
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &live, "shop");
+    holds_nothing_of(&s.env, "replace-1");
+    assert!(
+        s.env
+            .triggers()
+            .contains(&"shop.orders.orders_ai".to_string()),
+        "{:?}",
+        s.env.triggers()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_partial_trigger_drop_is_repaired() {
+    let s = setup(Opts::default()).await;
+    let hub = s
+        .env
+        .hub_with(|h| h.sql_in_trigger_drop = Some("DROP TRIGGER `{temp}`.orders_ai".into()));
+    let done = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(done.error_code, "db_replace_incomplete", "{done:?}");
+    assert!(!done.error_message.contains("is not touched"), "{done:?}");
+    let (temp, before) = s.env.derived("replace-1");
+    let mut both = vec![
+        "shop.orders.orders_ai".to_string(),
+        format!("{temp}.orders.orders_ai"),
+    ];
+    both.sort();
+    assert_eq!(s.env.triggers(), both);
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.live, "shop");
+    assert!(!s.env.schemas().contains(&before), "{before} was removed");
+    let record = s.env.record("replace-1");
+    assert_eq!(record["keep"], true);
+    let journal = PathBuf::from(record["journal"].as_str().unwrap());
+    assert_eq!(mode_of(&journal), 0o600);
+    assert!(journal.with_extension("objects").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_killed_mid_trigger_drop_is_repaired() {
+    let s = setup(Opts::default()).await;
+    let hub = s.env.hub_with(|h| {
+        h.sql_in_trigger_drop = Some("SELECT SLEEP(30)".into());
+        h.kill_in_trigger_drop = Some(Duration::from_secs(3));
+    });
+    let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(stopped.error_code, "agent_stopped", "{stopped:?}");
+    let record = s.env.record("replace-1");
+    assert_eq!(record["step"], "dropping_triggers");
+    assert!(record["outcome"].is_null(), "{record}");
+    assert_eq!(record["keep"], true);
+    let (temp, before) = s.env.derived("replace-1");
+    assert_eq!(
+        s.env.triggers(),
+        [format!("{temp}.orders.orders_ai")],
+        "the first trigger of the batch is gone, the second is not"
+    );
+
+    s.env.repair().await;
+    let record = s.env.record("replace-1");
+    assert_eq!(record["outcome"]["code"], "db_replace_incomplete");
+    let mut both = vec![
+        "shop.orders.orders_ai".to_string(),
+        format!("{temp}.orders.orders_ai"),
+    ];
+    both.sort();
+    assert_eq!(s.env.triggers(), both);
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &s.live, "shop");
+    assert!(!s.env.schemas().contains(&before), "{before} was removed");
+    let journal = PathBuf::from(record["journal"].as_str().unwrap());
+    assert_eq!(mode_of(&journal), 0o600);
+    assert_eq!(mode_of(&journal.with_extension("objects")), 0o600);
+}
+
+/// The job store says the job was still running, as it does after a kill.
+fn crash_as_running(agent: &TestAgent, job: &str) {
+    let path = agent.paths.jobs_dir().join(format!("{job}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["state"] = "running".into();
+    record.as_object_mut().unwrap().remove("finished");
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+fn reported_outcome(env: &Env, job: &str) -> i32 {
+    env.hub_with(|_| {})
+        .reports()
+        .into_iter()
+        .find(|r| r.job_id == job)
+        .and_then(|r| r.finished)
+        .unwrap()
+        .outcome
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_done_survives_repair() {
+    let s = setup(Opts::default()).await;
+    let copy = |name: &str| s.env.target(&s.plan, name);
+
+    // The agent stops after the load, before it removes the record.
+    let hub = s.env.hub_with(|h| h.stop_after = Some("restored"));
+    let done = restore_into(&s.env.agent, &hub, "restore-1", &s.plan, copy("shop_copy")).await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    assert_eq!(s.env.record("restore-1")["step"], "done");
+    crash_as_running(&s.env.agent, "restore-1");
+    s.env.repair().await;
+    assert!(s.env.schemas().contains(&"shop_copy".to_string()));
+    let record = s.env.record("restore-1");
+    assert_eq!(record["outcome"]["code"], "db_restore_complete", "{record}");
+    let message = record["outcome"]["message"].as_str().unwrap();
+    assert!(!message.contains("drop it by hand"), "{message}");
+    assert_eq!(
+        reported_outcome(&s.env, "restore-1"),
+        JobOutcome::Succeeded as i32
+    );
+
+    // The record can be neither marked nor removed: the job succeeds, the
+    // event names the record, and a repair leaves the schema alone.
+    let hub = s.env.hub_with(|h| h.records_fail = true);
+    let done = restore_into(
+        &s.env.agent,
+        &hub,
+        "restore-2",
+        &s.plan,
+        copy("shop_copy_2"),
+    )
+    .await;
+    succeeded(&done);
+    let events =
+        std::fs::read_to_string(s.env.agent.paths.jobs_dir().join("restore-2.events")).unwrap();
+    assert!(events.contains("db_restore_unmarked"), "{events}");
+    assert!(events.contains("db-restore/restore-2.json"), "{events}");
+    s.env.repair().await;
+    assert!(s.env.schemas().contains(&"shop_copy_2".to_string()));
+    let record = s.env.record("restore-2");
+    assert_eq!(record["outcome"]["code"], "db_restore_complete", "{record}");
+    assert_eq!(
+        reported_outcome(&s.env, "restore-2"),
+        JobOutcome::Succeeded as i32
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]
 async fn db_mysql_replace_repair_kills_orphan_session() {
@@ -1655,6 +1940,7 @@ async fn db_mysql_replace_repair_kills_orphan_session() {
     let hub = s.env.hub_with(|h| h.stop_after = Some("moving"));
     let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
     assert_eq!(stopped.error_code, "agent_stopped", "{stopped:?}");
+    s.env.set_step("replace-1", "dropping_triggers");
 
     // A client that outlived the agent: it holds the lock of the replacement
     // and has dropped a trigger of the live schema.
