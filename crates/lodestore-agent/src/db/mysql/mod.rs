@@ -31,6 +31,7 @@ pub(crate) mod filter;
 mod objects;
 mod replace;
 pub(crate) mod restore;
+mod trigger;
 
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const CREDENTIALS_LINK: &str = "https://lodestore.dev/docs/guides/mysql/#credentials";
