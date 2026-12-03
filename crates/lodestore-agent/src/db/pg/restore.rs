@@ -527,7 +527,7 @@ impl Restored<'_> {
         refuse(
             "db_restore_failed",
             &format!(
-                "{name} is restored but could not be opened ({why}); it stays closed (CONNECTION LIMIT 0, no rights for PUBLIC) {tail}"
+                "The database {name} is restored but could not be opened ({why}); it stays closed (CONNECTION LIMIT 0, no rights for PUBLIC) {tail}"
             ),
         )
     }
@@ -705,7 +705,7 @@ pub(crate) async fn repair_new(paths: &Paths, db: &DbJobs, record: &Record) -> R
         Some(current) if current == name && open => Repair::Done(Outcome {
             code: RESTORE_COMPLETE.into(),
             message: format!(
-                "{name} accepts connections: the agent opens a restored database only after pg_restore has finished, so it left {name} as it is."
+                "The database {name} accepts connections: the agent opens a restored database only after pg_restore has finished, so it left {name} as it is."
             ),
             replaced: false,
         }),

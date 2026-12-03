@@ -1767,6 +1767,25 @@ describe("Database restore job page", () => {
 		).toBeVisible();
 	});
 
+	it("does not claim a rename after an interrupted replace", async () => {
+		mockJob(
+			makeDbRestore(
+				{
+					state: "interrupted",
+					error_code: "db_replace_interrupted",
+					error_message: "x",
+					restore_result: {
+						database: { database: "shop", replaced: false, before_name: "" },
+					},
+				},
+				{ replace: true, database: "shop" },
+			),
+		);
+		await openJob();
+		expect(await screen.findByText(/shop is not touched/)).toBeVisible();
+		expect(screen.queryByText(/Renamed shop to/)).toBeNull();
+	});
+
 	it.each([
 		["db_exists", /shop_copy already exists on db1\. Nothing was restored/],
 		["db_client_too_old", /dump tools on db1 are older than the server/],

@@ -599,7 +599,7 @@ pub async fn create_db_restore(
         ApiError::ConflictCode(
             "db_facts_stale",
             format!(
-                "{hostname} has not listed its databases in the last 15 minutes. Check that the \
+                "The host {hostname} has not listed its databases in the last 15 minutes. Check that the \
                  agent is connected and try again."
             ),
         )
@@ -611,7 +611,7 @@ pub async fn create_db_restore(
         .find(|s| !s.server_id.is_empty() && s.server_id == body.server_id)
         .ok_or_else(|| {
             ApiError::NotFound(format!(
-                "{hostname} has no database server {}.",
+                "The host {hostname} has no database server {}.",
                 body.server_id
             ))
         })?;
@@ -666,7 +666,7 @@ pub async fn create_db_restore(
             ApiError::NotFoundCode(
                 "db_not_found",
                 format!(
-                    "{} is not on {hostname} now. Restore the snapshot as a new database instead.",
+                    "The database {} is not on {hostname} now. Restore the snapshot as a new database instead.",
                     meta.database
                 ),
             )
@@ -699,7 +699,7 @@ pub async fn create_db_restore(
             return Err(ApiError::ConflictCode(
                 "db_target_changed",
                 format!(
-                    "{} on {hostname} is not the database that was confirmed; look at the \
+                    "The database {} on {hostname} is not the database that was confirmed; look at the \
                      targets again.",
                     meta.database
                 ),
@@ -716,7 +716,9 @@ pub async fn create_db_restore(
         {
             return Err(ApiError::ConflictCode(
                 "db_exists",
-                format!("{name} already exists on the server on {hostname}. Choose another name."),
+                format!(
+                    "The database {name} already exists on the server on {hostname}. Choose another name."
+                ),
             ));
         }
         (name, 0)

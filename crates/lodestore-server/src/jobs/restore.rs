@@ -178,7 +178,7 @@ fn check_agent_roots(
             return Err(ApiError::BadRequest(
                 "restore_in_place_disabled",
                 format!(
-                    "{hostname} does not allow restores in place. Set restore.allow_in_place: \
+                    "The host {hostname} does not allow restores in place. Set restore.allow_in_place: \
                      true in the agent's agent.yaml, or install with install.sh \
                      --allow-in-place-restore."
                 ),

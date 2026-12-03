@@ -423,7 +423,11 @@ describe("Database restore dialog", { timeout: 30_000 }, () => {
 			let loads = 0;
 			const { user, dialog } = await open({
 				post: () =>
-					apiError(409, "db_target_changed", "orders is not the confirmed one"),
+					apiError(
+						409,
+						"db_target_changed",
+						"The database orders on db-01 is not the database that was confirmed; look at the targets again.",
+					),
 			});
 			server.use(
 				http.get("/api/v1/restore/snapshots/:id/database/targets", () => {
@@ -439,7 +443,7 @@ describe("Database restore dialog", { timeout: 30_000 }, () => {
 			);
 			await user.click(view.getByRole("button", { name: "Replace orders" }));
 			const alert = await view.findByRole("alert");
-			expect(alert).toHaveTextContent("Orders is not the confirmed one");
+			expect(alert).toHaveTextContent("The database orders on db-01 is not");
 			expect(
 				view.getByRole("button", { name: "Replace orders" }),
 			).toBeDisabled();

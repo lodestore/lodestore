@@ -321,7 +321,7 @@ impl Replace<'_> {
                     ""
                 };
                 format!(
-                    "{} is not touched{open}; the temporary database {} was removed.",
+                    "The database {} is not touched{open}; the temporary database {} was removed.",
                     self.db, self.temp
                 )
             }
@@ -465,7 +465,7 @@ impl Replace<'_> {
                 Ok(SwapState::Unknown { db_oid, temp_oid }) => {
                     if changed {
                         let why = format!(
-                            "{} is not the database that was confirmed; another session changed it.",
+                            "The database {} is not the database that was confirmed; another session changed it.",
                             self.db
                         );
                         return Err(self.fail("db_target_changed", &why).await);
@@ -652,7 +652,7 @@ pub(crate) async fn replace(
         return Err(refuse(
             "db_restore_pending",
             &format!(
-                "{name} does not accept connections; an earlier replace may be unfinished. Open it with ALTER DATABASE {} WITH ALLOW_CONNECTIONS true; if nothing else is wrong.",
+                "The database {name} does not accept connections; an earlier replace may be unfinished. Open it with ALTER DATABASE {} WITH ALLOW_CONNECTIONS true; if nothing else is wrong.",
                 pg_ident(&name).unwrap_or_default()
             ),
         ));
@@ -748,7 +748,7 @@ pub(crate) async fn replace(
                 .fail(
                     "db_restore_pending",
                     &format!(
-                        "{name} stopped accepting connections while the snapshot was restored."
+                        "The database {name} stopped accepting connections while the snapshot was restored."
                     ),
                 )
                 .await);
@@ -805,13 +805,15 @@ pub(crate) async fn replace(
             return Err(run
                 .fail(
                     "db_target_changed",
-                    &format!("{name} is not the database that was confirmed any more."),
+                    &format!(
+                        "The database {name} is not the database that was confirmed any more."
+                    ),
                 )
                 .await);
         }
         Err(e) => {
             let why = format!(
-                "{name} could not be closed to new connections: {}.",
+                "The database {name} could not be closed to new connections: {}.",
                 e.text()
             );
             return Err(run.fail("db_restore_failed", &why).await);
