@@ -511,6 +511,15 @@ async fn cli_host_without_latest_key_is_a_usage_error() {
 }
 
 async fn claiming_backup(repo: &Path, src: &Path, claim: &str) -> BlobId {
+    claiming_backup_with(repo, src, claim, &[]).await
+}
+
+async fn claiming_backup_with(
+    repo: &Path,
+    src: &Path,
+    claim: &str,
+    claimed_meta: &[(&str, &str)],
+) -> BlobId {
     let store = LocalFsStore::new(repo.to_path_buf());
     let repository = Repository::open(&store, PASSWORD.as_bytes()).await.unwrap();
     let keys = repository.read_keys().write_keys(repository.config_hash());
@@ -519,7 +528,14 @@ async fn claiming_backup(repo: &Path, src: &Path, claim: &str) -> BlobId {
         .unwrap();
     let key = SourceKey::parse(claim).unwrap();
     let options = BackupOptions {
-        source: source::encode(&key, &Meta::new()).unwrap(),
+        source: source::encode(
+            &key,
+            &claimed_meta
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        )
+        .unwrap(),
         ..Default::default()
     };
     writer
@@ -609,7 +625,17 @@ async fn snapshots_text_names_the_source() {
         let dir = fx.src.with_file_name(name);
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("f"), name.as_bytes()).unwrap();
-        ids.push(backup(&fx.repo, &dir));
+        ids.push(if name == "pg" {
+            claiming_backup_with(
+                &fx.repo,
+                &dir,
+                PG,
+                &[("lc_collate", "C"), ("encoding", "LATIN1")],
+            )
+            .await
+        } else {
+            backup(&fx.repo, &dir)
+        });
     }
     let plain = backup(&fx.repo, &fx.src);
     sign(
@@ -661,7 +687,16 @@ async fn snapshots_text_names_the_source() {
             .unwrap()["source_meta"]
             .clone()
     };
-    assert_eq!(meta_of(ids[1])["encoding"], "UTF8");
+    assert_eq!(
+        meta_of(ids[1])["encoding"],
+        "UTF8",
+        "the signed record wins"
+    );
+    assert_eq!(
+        meta_of(ids[1])["lc_collate"],
+        "C",
+        "the snapshot's own property"
+    );
     assert_eq!(meta_of(ids[1])["database"], "shop");
     assert!(meta_of(plain).is_null());
 }

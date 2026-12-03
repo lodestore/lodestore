@@ -1,6 +1,7 @@
 use anyhow::Result;
 use lodestore_format::index::hex32;
-use lodestore_format::provenance::Signer;
+use lodestore_format::provenance::{ProvenanceSet, Signer};
+use lodestore_format::snapshot::SnapshotEntry;
 use lodestore_format::source::{self, Meta, SourceType};
 use serde::Serialize;
 
@@ -28,6 +29,23 @@ struct SnapshotJson<'a> {
 #[derive(Serialize)]
 struct SnapshotsJson<'a> {
     snapshots: Vec<SnapshotJson<'a>>,
+}
+
+/// What the signed record and the snapshot itself say about a source that is not files: the
+/// snapshot's own properties (a database's encoding, collation, locale and dump tool) as the agent
+/// wrote them, under what the signed record says; `None` for a snapshot with no signed source.
+fn source_meta(provenance: &ProvenanceSet, entry: &SnapshotEntry) -> Option<Meta> {
+    let key = provenance.source_of(&entry.id);
+    if key.is_files() {
+        return None;
+    }
+    let (_, signed) = source::decode(provenance.get(&entry.id)?.source.as_ref()).ok()?;
+    let mut meta = match source::decode(entry.snapshot.source.as_ref()) {
+        Ok((claimed, meta)) if claimed == key => meta,
+        _ => Meta::new(),
+    };
+    meta.extend(signed);
+    Some(meta)
 }
 
 pub async fn run(
@@ -79,11 +97,7 @@ pub async fn run(
                     verified_by: verified_by(&e.id),
                     source_type: provenance.source_of(&e.id).kind().as_str(),
                     source_label: provenance.label_of(&e.id),
-                    source_meta: provenance
-                        .get(&e.id)
-                        .and_then(|r| source::decode(r.source.as_ref()).ok())
-                        .map(|(_, meta)| meta)
-                        .filter(|_| !provenance.source_of(&e.id).is_files()),
+                    source_meta: source_meta(&provenance, e),
                 }
             })
             .collect();
