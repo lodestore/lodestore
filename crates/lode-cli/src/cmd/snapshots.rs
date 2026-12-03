@@ -1,7 +1,7 @@
 use anyhow::Result;
 use lodestore_format::index::hex32;
 use lodestore_format::provenance::Signer;
-use lodestore_format::source::SourceType;
+use lodestore_format::source::{self, Meta, SourceType};
 use serde::Serialize;
 
 use crate::cli::{SecretArgs, UsageError};
@@ -22,6 +22,7 @@ struct SnapshotJson<'a> {
     verified_by: Option<&'static str>,
     source_type: &'static str,
     source_label: Option<String>,
+    source_meta: Option<Meta>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +79,11 @@ pub async fn run(
                     verified_by: verified_by(&e.id),
                     source_type: provenance.source_of(&e.id).kind().as_str(),
                     source_label: provenance.label_of(&e.id),
+                    source_meta: provenance
+                        .get(&e.id)
+                        .and_then(|r| source::decode(r.source.as_ref()).ok())
+                        .map(|(_, meta)| meta)
+                        .filter(|_| !provenance.source_of(&e.id).is_files()),
                 }
             })
             .collect();
@@ -96,8 +102,18 @@ pub async fn run(
             (true, Some(_)) => "  owner",
             (true, None) => "  unverified",
         };
+        let key = provenance.source_of(&entry.id);
+        let source = if key.is_files() {
+            String::new()
+        } else {
+            let label = provenance
+                .label_of(&entry.id)
+                .map(|l| format!("  {}", l.replace(|c: char| c.is_control(), "?")))
+                .unwrap_or_default();
+            format!("  {key}{label}")
+        };
         println!(
-            "{}  {}  {}  {}{mark}",
+            "{}  {}  {}  {}{mark}{source}",
             &hex32(&entry.id)[..8],
             utc(snap.time.as_ref()),
             String::from_utf8_lossy(&snap.hostname),

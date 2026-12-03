@@ -598,3 +598,70 @@ async fn cli_snapshots_filter_by_signed_source_type() {
         .failure()
         .code(2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshots_text_names_the_source() {
+    const PG: &str = "postgres/7301234567890123456/16384";
+    const PG_ODD: &str = "postgres/7301234567890123456/16385";
+    let fx = fixture();
+    let mut ids = Vec::new();
+    for name in ["vm", "pg", "odd"] {
+        let dir = fx.src.with_file_name(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), name.as_bytes()).unwrap();
+        ids.push(backup(&fx.repo, &dir));
+    }
+    let plain = backup(&fx.repo, &fx.src);
+    sign(
+        &fx.repo,
+        &[
+            from_source(
+                record(ids[0], "host", "job"),
+                GUEST,
+                &[("vmid", "101"), ("name", "web")],
+            ),
+            from_source(
+                record(ids[1], "host", "job"),
+                PG,
+                &[
+                    ("database", "shop"),
+                    ("server_version", "18.1"),
+                    ("encoding", "UTF8"),
+                ],
+            ),
+            from_source(
+                record(ids[2], "host", "job"),
+                PG_ODD,
+                &[("database", "sh\nop"), ("server_version", "18.1")],
+            ),
+            record(plain, "host", "job"),
+        ],
+    )
+    .await;
+
+    let text = stdout_of(lode(&fx.repo).arg("snapshots"));
+    let line = |id: BlobId| {
+        let prefix = short(id);
+        text.lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no line for {prefix}: {text}"))
+            .to_owned()
+    };
+    assert!(line(ids[0]).ends_with(&format!("  {GUEST}  VM 101 · web")));
+    assert!(line(ids[1]).ends_with(&format!("  {PG}  shop · PostgreSQL 18")));
+    assert!(line(ids[2]).ends_with(&format!("  {PG_ODD}  sh?op · PostgreSQL 18")));
+    let src_name = fx.src.file_name().unwrap().to_str().unwrap();
+    assert!(line(plain).ends_with(src_name), "{text}");
+    assert_eq!(text.lines().count(), 4, "a label broke the line: {text}");
+
+    let json = snapshots_json(&mut lode(&fx.repo));
+    let meta_of = |id: BlobId| {
+        json.iter()
+            .find(|s| s["id"] == lodestore_format::index::hex32(&id).as_str())
+            .unwrap()["source_meta"]
+            .clone()
+    };
+    assert_eq!(meta_of(ids[1])["encoding"], "UTF8");
+    assert_eq!(meta_of(ids[1])["database"], "shop");
+    assert!(meta_of(plain).is_null());
+}
