@@ -9,7 +9,7 @@ use lodestore_proto::agent::v1::{
     DatabaseRestoreResult, DatabaseTarget, JobEventLevel, JobFinished,
 };
 
-use super::filter::{FilterReport, RestoreFilter};
+use super::filter::{Client, FilterReport, RestoreFilter};
 use super::{MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query};
 use crate::db::clients::{MyClients, mysql_clients};
 use crate::db::process::{ChildWriter, RunError};
@@ -178,6 +178,26 @@ pub(crate) async fn restore_new(
             if let Err(e) = records.remove(ctx.job_id()) {
                 tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
             }
+            if !report.source_refs.is_empty() {
+                let more = report
+                    .source_ref_total
+                    .saturating_sub(report.source_refs.len());
+                ctx.event(
+                    JobEventLevel::Warning,
+                    "db_source_referenced",
+                    b"",
+                    "",
+                    &format!(
+                        "These objects of {name} name the source schema {source} in their bodies and read or write it when they run: {}{}.",
+                        report.source_refs.join(", "),
+                        if more > 0 {
+                            format!(" and {more} more")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                );
+            }
             let disabled = report.enabled_events.len();
             if disabled > 0 {
                 ctx.event(
@@ -240,13 +260,20 @@ pub(super) async fn stream_into_client(
         &[
             "--binary-mode",
             "--default-character-set=utf8mb4",
+            "--init-command=SET SESSION sql_mode = ''",
             &database,
         ],
     );
     let cancel = ctx.cancel_flag();
     let mut writer = ChildWriter::spawn(&spec, cancel.clone(), None)
         .map_err(|e| format!("{} cannot be started: {e}", clients.client.display()))?;
-    let mut filter = RestoreFilter::new(&mut writer, source, name).map_err(|e| e.to_string())?;
+    let client = if server.mariadb {
+        Client::Mariadb
+    } else {
+        Client::Mysql
+    };
+    let mut filter =
+        RestoreFilter::new(&mut writer, source, name, client).map_err(|e| e.to_string())?;
     let copied = files.dump.copy_into(&mut filter, &cancel).await;
     let filtered = filter.finish();
     verdict(copied, filtered, writer.finish())
@@ -276,8 +303,8 @@ mod tests {
 
     fn report(completed: bool) -> FilterReport {
         FilterReport {
-            enabled_events: Vec::new(),
             completed,
+            ..FilterReport::default()
         }
     }
 

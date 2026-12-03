@@ -1391,6 +1391,44 @@ async fn db_mysql_replace_restore_fails_live_untouched() {
     );
 }
 
+const HOSTILE_OBJECTS: &str = "CREATE DATABASE shop; USE shop; \
+    CREATE TABLE note (s text); \
+    ALTER DATABASE shop CHARACTER SET latin1; \
+    CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DO INSERT INTO shop.note VALUES ('a
+DELIMITER ;
+b'); \
+    ALTER DATABASE shop CHARACTER SET utf8mb4; \
+    SET sql_mode = 'NO_BACKSLASH_ESCAPES'; \
+    CREATE PROCEDURE q() SELECT 'a\\'; \
+    SET sql_mode = DEFAULT;";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_hostile_dump_leaves_the_source_alone() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(HOSTILE_OBJECTS);
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    env.maria
+        .sql("ALTER DATABASE shop CHARACTER SET latin1 COLLATE latin1_swedish_ci");
+    let before = my_fingerprint(&env.maria, "shop");
+
+    let done = env.restore(&plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    same_schema(&my_fingerprint(&env.maria, "shop"), &before, "shop");
+    assert_eq!(
+        env.maria
+            .sql("SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = 'shop_copy'"),
+        "1"
+    );
+
+    let hub = env.hub_with(|h| h.stop_after = Some("moving"));
+    let stopped = env.replace_with(&hub, &plan, "replace-1").await;
+    assert_eq!(stopped.error_code, "agent_stopped", "{stopped:?}");
+    same_schema(&my_fingerprint(&env.maria, "shop"), &before, "shop");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]
 async fn db_mysql_replace_incomplete_keeps_journal() {
