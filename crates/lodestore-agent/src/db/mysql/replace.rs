@@ -47,6 +47,7 @@ const LOCK_WAIT: Duration = Duration::from_millis(250);
 const MARKER: &str = "lodestore-step:";
 const SCRIPT_OPTIONS: [&str; 2] = ["--default-character-set=utf8mb4", "--binary-mode"];
 const INCOMPLETE: &str = "db_replace_incomplete";
+const BUDGET_SPENT: &str = "the steps used more time than a replacement may take";
 
 struct Names {
     db: String,
@@ -90,17 +91,38 @@ impl Budget {
             .checked_sub(self.started.elapsed())
             .filter(|left| !left.is_zero())
             .map(|left| left.min(self.step))
-            .ok_or_else(|| {
-                Halt::Failed("the steps used more time than a replacement may take".into())
-            })
+            .ok_or_else(|| Halt::Failed(BUDGET_SPENT.into()))
     }
 }
 
-/// Why the steps after the point of no return ended.
+/// The steps up to the one that noted `dropping_triggers` in the record can
+/// be undone; the ones after it cannot.
+const POINT_OF_NO_RETURN: &str = "dropping_triggers";
+
+/// The steps whose record a repair undoes: nothing was lost yet.
+const UNDOABLE: [&str; 5] = ["moving", "locked", "probed", "prepared", "tables_locked"];
+
+/// Why the steps ended.
 enum Halt {
     /// A test hook ended the job as a killed agent would.
     Stopped(Refused),
+    /// After the point of no return.
     Failed(String),
+    /// Before it: the live schema and its triggers are as they were, except
+    /// for the default of the schemas, which `touched` says may have changed.
+    Early {
+        why: String,
+        touched: bool,
+        busy: bool,
+    },
+}
+
+fn early(why: impl std::fmt::Display, touched: bool) -> Halt {
+    Halt::Early {
+        why: why.to_string(),
+        touched,
+        busy: false,
+    }
 }
 
 fn halt(e: impl std::fmt::Display) -> Halt {
@@ -284,10 +306,30 @@ impl Run<'_> {
     /// Notes a step in the record and the events; a test hook may end the
     /// job right here.
     fn mark(&self, step: &'static str) -> Result<(), Halt> {
-        if let Err(e) = self
-            .records
-            .update(self.ctx.job_id(), |r| r.step = step.to_string())
-        {
+        let stored = if step == POINT_OF_NO_RETURN && self.ctx.db().hooks.records_fail {
+            Err(std::io::Error::other(
+                "a test hook made the state directory fail",
+            ))
+        } else {
+            self.records
+                .update(self.ctx.job_id(), |r| r.step = step.to_string())
+        };
+        if step == POINT_OF_NO_RETURN {
+            // Without this on disk a repair would take what the batch that
+            // follows does for a failure that lost nothing.
+            match stored {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(early("the record of the replacement is gone", true));
+                }
+                Err(e) => {
+                    return Err(early(
+                        format!("the agent cannot note the step in its record ({e})"),
+                        true,
+                    ));
+                }
+            }
+        } else if let Err(e) = stored {
             tracing::warn!(job_id = self.ctx.job_id(), error = %e, "cannot note the step of a replacement");
         }
         self.ctx.event(
@@ -391,7 +433,7 @@ impl Run<'_> {
 
     /// The default collation `{db}` has once it is switched to the one of
     /// the snapshot.
-    async fn snapshot_default(&self, props: &SchemaProps) -> Result<String, Halt> {
+    async fn snapshot_default(&self, props: &SchemaProps) -> Result<String, String> {
         if let Some(collation) = &props.snapshot_collation {
             return Ok(collation.clone());
         }
@@ -402,13 +444,19 @@ impl Run<'_> {
             "SELECT DEFAULT_COLLATE_NAME FROM information_schema.CHARACTER_SETS WHERE CHARACTER_SET_NAME = {};\n",
             mysql_text(charset)
         );
-        let rows = self.script(sql.as_bytes()).await?;
+        let rows = query_raw(
+            self.server,
+            self.clients,
+            sql.as_bytes(),
+            &SCRIPT_OPTIONS,
+            self.budget.slice().map_err(|_| BUDGET_SPENT.to_string())?,
+        )
+        .await
+        .map_err(|e| e.text())?;
         free_text(&rows, 0)
             .filter(|c| safe_property(c))
             .map(str::to_string)
-            .ok_or_else(|| {
-                Halt::Failed("the server did not name the collation of the schema".into())
-            })
+            .ok_or_else(|| "the server did not name the collation of the schema".to_string())
     }
 
     /// Step 8: one session. The lock of the session is how a repair finds the
@@ -425,25 +473,79 @@ impl Run<'_> {
                 "--unbuffered",
             ],
         );
-        let mut session = Session::start(&spec).map_err(halt)?;
+        let mut session = Session::start(&spec).map_err(|e| early(e, false))?;
+        let (mut touched, mut past) = (false, false);
+        let ended = |past: bool, touched: bool, why: String| {
+            if past {
+                Halt::Failed(why)
+            } else {
+                early(why, touched)
+            }
+        };
         for part in &parts {
-            let lines = session
-                .step(
-                    &part.sql,
-                    &format!("{MARKER}{}", part.marker),
-                    self.budget.slice()?,
-                )
-                .await
-                .map_err(halt)?;
+            let mut sql = part.sql.clone();
+            if part.marker == "prepared" {
+                touched = true;
+            }
+            if part.marker == "triggers_dropped" {
+                if let Err(halted) = self.mark(POINT_OF_NO_RETURN) {
+                    session.kill().await;
+                    return Err(halted);
+                }
+                past = true;
+                if let Some(extra) = &self.ctx.db().hooks.sql_in_trigger_drop
+                    && let Some(at) = sql.iter().position(|&b| b == b'\n')
+                {
+                    let hook = format!("{};\n", extra.replace("{temp}", &self.names.temp));
+                    sql.splice(at + 1..at + 1, hook.into_bytes());
+                }
+            }
+            let slice = match self.budget.slice() {
+                Ok(slice) => slice,
+                Err(_) => {
+                    session.kill().await;
+                    return Err(ended(past, touched, BUDGET_SPENT.into()));
+                }
+            };
+            let marker = format!("{MARKER}{}", part.marker);
+            let sent = session.step(&sql, &marker, slice);
+            let killed_after = self
+                .ctx
+                .db()
+                .hooks
+                .kill_in_trigger_drop
+                .filter(|_| part.marker == "triggers_dropped");
+            let stepped = match killed_after {
+                Some(after) => match tokio::time::timeout(after, sent).await {
+                    Ok(stepped) => stepped,
+                    Err(_) => {
+                        // A killed agent leaves its client behind, still
+                        // holding the lock and running the batch.
+                        std::mem::forget(session);
+                        return Err(Halt::Stopped(refuse(
+                            "agent_stopped",
+                            "Stopped by a test hook.",
+                        )));
+                    }
+                },
+                None => sent.await,
+            };
+            let lines = match stepped {
+                Ok(lines) => lines,
+                Err(e) => return Err(ended(past, touched, e.to_string())),
+            };
             if part.marker == "locked" && lines.first().map(String::as_str) != Some("1") {
                 session.kill().await;
-                return Err(Halt::Failed(
-                    "another session holds the lock of this replacement".into(),
-                ));
+                return Err(Halt::Early {
+                    why: "another session holds the lock of this replacement".into(),
+                    touched: false,
+                    busy: true,
+                });
             }
             self.marked(&mut session, part.marker).await?;
         }
-        session.finish(self.budget.slice()?).await.map_err(halt)
+        let slice = self.budget.slice()?;
+        session.finish(slice).await.map_err(halt)
     }
 
     /// Steps 7 to 12, the ones that cannot be stopped.
@@ -460,11 +562,19 @@ impl Run<'_> {
 
         let finals = Finals {
             before: schema.collation.clone(),
-            db: self.snapshot_default(schema).await?,
+            db: self
+                .snapshot_default(schema)
+                .await
+                .map_err(|why| early(why, false))?,
         };
         let lock = Lock {
             name: lock_name(self.ctx.job_id()),
-            timeout: self.budget.slice()?.as_secs().max(1),
+            timeout: self
+                .budget
+                .slice()
+                .map_err(|_| early(BUDGET_SPENT, false))?
+                .as_secs()
+                .max(1),
         };
         let parts = step8_script(
             self.server.mariadb,
@@ -475,7 +585,7 @@ impl Run<'_> {
             &finals,
             &lock,
         )
-        .map_err(Halt::Failed)?;
+        .map_err(|why| early(why, false))?;
 
         self.swap(parts).await?;
         self.mark("tables_moved")?;
@@ -935,6 +1045,17 @@ pub(crate) async fn replace(
         Ok(()) => {}
         Err(Halt::Stopped(refused)) => return Err(refused),
         Err(Halt::Failed(why)) => return Err(incomplete(ctx, &records, &names, &why).await),
+        Err(Halt::Early { why, touched, busy }) => {
+            return Err(undo(
+                ctx,
+                &records,
+                (&server, &clients),
+                &names,
+                &props,
+                (why, touched, busy),
+            )
+            .await);
+        }
     }
     if let Err(e) = records.remove(ctx.job_id()) {
         tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
@@ -947,6 +1068,110 @@ pub(crate) async fn replace(
         before_name: names.before,
         ..Default::default()
     })
+}
+
+/// A step before the point of no return failed: the default of the live
+/// schema goes back, the empty schema for the old tables goes, and the copy,
+/// the record and the journal with them. The live schema and its triggers
+/// were never touched.
+async fn undo(
+    ctx: &JobCtx,
+    records: &Records,
+    (server, clients): (&MyServer, &MyClients),
+    names: &Names,
+    props: &SchemaProps,
+    (why, touched, busy): (String, bool, bool),
+) -> Refused {
+    let live = &names.db;
+    let rolled = if touched {
+        roll_back(
+            server,
+            clients,
+            live,
+            &names.before,
+            Some((&props.charset, &props.collation)),
+        )
+        .await
+    } else {
+        Ok(String::new())
+    };
+    match rolled {
+        Ok(note) => {
+            let removal =
+                clean_up(ctx.paths(), records, server, clients, names, ctx.job_id()).await;
+            let code = if busy {
+                "db_target_busy"
+            } else {
+                "db_restore_failed"
+            };
+            refuse(
+                code,
+                &format!("{why} {live} is not touched. {note} {removal}"),
+            )
+        }
+        Err(e) => refuse(
+            "db_restore_failed",
+            &format!(
+                "{why} The agent could not put the default of {live} back ({}); it tries again every minute. Record: {}.",
+                e.text(),
+                records.path_of(ctx.job_id()).display()
+            ),
+        ),
+    }
+}
+
+/// Undoes what the preparation of step 8 did to the server: the default
+/// character set and collation of the live schema go back to what the
+/// schema had, and the schema for the old tables is dropped if it holds
+/// nothing. Safe to run again and when nothing was done.
+async fn roll_back(
+    server: &MyServer,
+    clients: &MyClients,
+    db: &str,
+    before: &str,
+    default: Option<(&str, &str)>,
+) -> Result<String, QueryError> {
+    let name = |n: &str| {
+        mysql_ident(n).map_err(|e| QueryError::Failed {
+            code: Some(1064),
+            text: e.to_string(),
+        })
+    };
+    if let Some((charset, collation)) = default {
+        let sql = format!(
+            "ALTER DATABASE {} CHARACTER SET {charset} COLLATE {collation};\n",
+            name(db)?
+        );
+        query(server, clients, &sql, QUERY_TIMEOUT).await?;
+    }
+    let sql = format!(
+        "SELECT (SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE {s}), \
+         (SELECT COUNT(*) FROM information_schema.TABLES WHERE {t}) \
+         + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE {r}) \
+         + (SELECT COUNT(*) FROM information_schema.EVENTS WHERE {e}) \
+         + (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE {g});\n",
+        s = in_list("SCHEMA_NAME", &[before]),
+        t = in_list("TABLE_SCHEMA", &[before]),
+        r = in_list("ROUTINE_SCHEMA", &[before]),
+        e = in_list("EVENT_SCHEMA", &[before]),
+        g = in_list("TRIGGER_SCHEMA", &[before]),
+    );
+    let rows = query(server, clients, &sql, QUERY_TIMEOUT).await?;
+    let count = |i: usize| rows.first().and_then(|r| row_text(r, i));
+    match (count(0).as_deref(), count(1).as_deref()) {
+        (Some("0"), _) => Ok(String::new()),
+        (Some(_), Some("0")) => {
+            query(
+                server,
+                clients,
+                &format!("DROP DATABASE {};\n", name(before)?),
+                QUERY_TIMEOUT,
+            )
+            .await?;
+            Ok(format!("{before} was removed."))
+        }
+        _ => Ok(format!("{before} holds objects, so the agent left it.")),
+    }
 }
 
 /// A step after the point of no return failed: the repair of the record runs
@@ -1146,6 +1371,40 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
     if let Err(why) = free_lock(&server, &clients, &record.job_id).await {
         return pending(why);
     }
+    if UNDOABLE.contains(&record.step.as_str()) {
+        let note = match roll_back(
+            &server,
+            &clients,
+            &objects.db,
+            &objects.before,
+            objects.live_default(),
+        )
+        .await
+        {
+            Ok(note) => note,
+            Err(e) if refused_by_server(&e) => {
+                return manual(
+                    record,
+                    &format!("The server refused to undo the preparation ({}).", e.text()),
+                );
+            }
+            Err(e) => return pending(e.text()),
+        };
+        if let Err(e) = Records::new(paths).update(&record.job_id, |r| r.keep = false) {
+            tracing::warn!(job_id = %record.job_id, error = %e, "cannot release the restore record");
+        }
+        return Repair::Done(Outcome {
+            code: "db_replace_interrupted".into(),
+            message: format!(
+                "The agent stopped while it prepared the replacement of {}, before it dropped a trigger. {} and its triggers are as they were and the default of the schema is back. {note} The restored copy {} is still on the server; drop it by hand. Record: {}.",
+                record.database,
+                record.database,
+                objects.temp,
+                record.path.display()
+            ),
+            replaced: false,
+        });
+    }
     let schemas = [
         objects.db.as_str(),
         objects.temp.as_str(),
@@ -1232,6 +1491,28 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
     );
     if !failed.is_empty() {
         text.push_str(&format!(" It could not put back: {}.", failed.join("; ")));
+    }
+    if !moved && failed.is_empty() {
+        match roll_back(
+            &server,
+            &clients,
+            &objects.db,
+            &objects.before,
+            objects.live_default(),
+        )
+        .await
+        {
+            Ok(note) => text.push_str(&format!(
+                " The tables were not moved, so the default of {} is back. {note}",
+                objects.db
+            )),
+            Err(e) if refused_by_server(&e) => text.push_str(&format!(
+                " The server refused to put the default of {} back ({}).",
+                objects.db,
+                e.text()
+            )),
+            Err(e) => return pending(e.text()),
+        }
     }
     manual(record, &text)
 }

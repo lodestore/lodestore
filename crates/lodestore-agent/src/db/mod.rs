@@ -59,12 +59,21 @@ pub struct DbHooks {
     pub free_bytes: Option<u64>,
     pub sql_between_renames: Option<String>,
     pub sql_after_swap: Option<String>,
+    /// SQL a MySQL replacement sends inside the batch that drops the
+    /// triggers, right after its first statement; `{temp}` stands for the
+    /// name of the temporary schema.
+    pub sql_in_trigger_drop: Option<String>,
+    /// The job of a MySQL replacement ends as a killed agent would this long
+    /// after it sent the batch that drops the triggers, and leaves the client
+    /// of the batch running.
+    pub kill_in_trigger_drop: Option<Duration>,
     pub step_timeout: Option<Duration>,
     pub delay_after: Option<(&'static str, Duration)>,
     pub swap_attempts: Option<u32>,
     /// The record of a restore into a new database cannot be written or
     /// removed after `pg_restore` ended well, as if the state directory of
-    /// the agent had failed.
+    /// the agent had failed. The record of a MySQL replacement cannot note
+    /// that the triggers are about to be dropped.
     pub records_fail: bool,
     /// The opening of a restored database fails and the database stays closed.
     pub open_fails: bool,

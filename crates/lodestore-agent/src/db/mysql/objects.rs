@@ -497,6 +497,16 @@ impl Objects {
         self
     }
 
+    /// The default of the live schema, if the file says it and it is a name
+    /// the agent accepts.
+    pub(super) fn live_default(&self) -> Option<(&str, &str)> {
+        let (charset, collation) = (
+            self.live_charset.as_deref()?,
+            self.live_collation.as_deref()?,
+        );
+        (safe_property(charset) && safe_property(collation)).then_some((charset, collation))
+    }
+
     pub(super) fn to_bytes(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(self).map_err(|e| e.to_string())
     }
