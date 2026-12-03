@@ -484,6 +484,12 @@ pub(crate) fn finished_for(record: &Record, last_event_seq: u64) -> JobFinished 
             (code.to_string(), message, false)
         }
     };
+    // The repair put the original name back, so no `_before_restore_` database exists.
+    let before_name = if code == "db_replace_interrupted" {
+        String::new()
+    } else {
+        record.before.clone().unwrap_or_default()
+    };
     let mut detail: HashMap<String, String> = HashMap::new();
     detail.insert("record".into(), record.path.display().to_string());
     detail.insert("step".into(), record.step.clone());
@@ -509,7 +515,7 @@ pub(crate) fn finished_for(record: &Record, last_event_seq: u64) -> JobFinished 
             database: Some(DatabaseRestoreResult {
                 database,
                 replaced,
-                before_name: record.before.clone().unwrap_or_default(),
+                before_name,
                 journal: journal.unwrap_or_default(),
                 ..Default::default()
             }),
