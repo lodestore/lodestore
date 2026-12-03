@@ -1467,6 +1467,29 @@ mod tests {
     }
 
     #[test]
+    fn the_client_command_charset_is_refused() {
+        for input in [
+            "charset gbk\n",
+            "SET @a = 1;\ncharset gbk\n",
+            "DELIMITER ;;\ncharset gbk\n",
+            "CHARSET gbk\n",
+            " charset gbk;\n",
+            "CREATE TABLE `t` (\n charset gbk\n a int);\n",
+        ] {
+            for client in BOTH {
+                let why =
+                    refusal(client, input).unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                assert!(why.contains("charset"), "{input:?}: {why}");
+            }
+        }
+        for client in BOTH {
+            let input =
+                "CREATE TABLE `t` (\n  `charset` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n";
+            assert_eq!(refusal(client, input), None);
+        }
+    }
+
+    #[test]
     fn a_refused_charset_reaches_nothing() {
         let mut out = Vec::new();
         let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mysql).unwrap();

@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(client[0], "--no-defaults");
         let user = position(&client, "--user=root");
         assert!(position(&client, "--socket=/run/mysqld/mysqld.sock") < user);
-        for wanted in ["--skip-force", "--local-infile=0"] {
+        for wanted in ["--skip-force", "--local-infile=0", "--skip-named-commands"] {
             assert!(position(&client, wanted) > user, "{wanted}");
         }
         assert!(!client.iter().any(|a| a == "--where=1"));
