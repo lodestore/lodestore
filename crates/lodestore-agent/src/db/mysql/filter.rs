@@ -107,6 +107,13 @@ struct Lex {
     /// No statement text yet: whitespace and comments only since the last
     /// delimiter.
     empty: bool,
+    /// A comment other than a whole line starting with `-- ` or `#` stands
+    /// in front of the statement. The MySQL client keeps such a comment in
+    /// its buffer, the MariaDB client drops it, and a `DELIMITER` after it is
+    /// a command for the one and not for the other.
+    commented: bool,
+    /// The byte before the next one, a newline at the start.
+    prev: u8,
     mode: Mode,
     saved: Option<Mode>,
     old: Option<Mode>,
@@ -345,6 +352,8 @@ impl<W: Write> RestoreFilter<W> {
                 exec: false,
                 line_comment: false,
                 empty: true,
+                commented: false,
+                prev: b'\n',
                 mode: Mode::default(),
                 saved: None,
                 old: None,
@@ -552,6 +561,9 @@ impl<W: Write> RestoreFilter<W> {
     }
 
     fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if let Some(&last) = bytes.last() {
+            self.lex.prev = last;
+        }
         #[cfg(test)]
         if !self.lex.empty {
             self.cur.extend_from_slice(bytes);
@@ -600,12 +612,18 @@ impl<W: Write> RestoreFilter<W> {
             self.splits.push(done);
         }
         self.lex.empty = true;
+        self.lex.commented = false;
         Ok(())
     }
 
     /// `DELIMITER x` at the start of a statement, in the form the dump
     /// clients print; the client takes the whole line.
     fn delimiter_command(&mut self, la: &[u8], last: bool) -> io::Result<usize> {
+        if self.lex.commented {
+            return Err(fail(
+                "a DELIMITER command of the dump follows a comment the clients read differently",
+            ));
+        }
         let window = &la[..la.len().min(AHEAD)];
         let line = match window.iter().position(|&b| b == b'\n') {
             Some(end) => end,
@@ -738,6 +756,7 @@ impl<W: Write> RestoreFilter<W> {
         }
         let dash = c == b'-' && get(1) == b'-' && (la.len() < 3 || is_space(get(2)));
         if !block && (c == b'#' || dash) {
+            self.lex.commented |= self.lex.empty && self.lex.prev != b'\n';
             self.word_ends(c);
             self.lex.line_comment = true;
             self.emit(&la[..1])?;
@@ -751,6 +770,7 @@ impl<W: Write> RestoreFilter<W> {
                 return Err(fail("the dump has a comment inside an executable comment"));
             }
             self.word_ends(c);
+            self.lex.commented |= self.lex.empty;
             self.lex.block = true;
             self.emit(&la[..2])?;
             return Ok(2);
@@ -844,7 +864,8 @@ impl<W: Write> RestoreFilter<W> {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> io::Result<FilterReport> {
+    /// The dump is all here: reads what is left and ends the last statement.
+    fn close(&mut self) -> io::Result<()> {
         self.run(true)?;
         if self.lex.quote != 0 || self.lex.block {
             return Err(fail("the dump ends inside a literal or a comment"));
@@ -853,7 +874,11 @@ impl<W: Write> RestoreFilter<W> {
             self.end_statement()?;
         }
         self.drain()?;
-        self.inner.flush()?;
+        self.inner.flush()
+    }
+
+    pub(crate) fn finish(mut self) -> io::Result<FilterReport> {
+        self.close()?;
         Ok(FilterReport {
             enabled_events: std::mem::take(&mut self.enabled_events),
             completed: self.tail.completed(),
@@ -1136,6 +1161,22 @@ mod tests {
     }
 
     #[test]
+    fn a_delimiter_after_a_comment_the_clients_read_differently_is_refused() {
+        assert!(refused(
+            "  -- c\nDELIMITER ;;\nSET @a = 1 ;;\nDELIMITER ;\n"
+        ));
+        assert!(refused(
+            "/* c */\nDELIMITER ;;\nSET @a = 1 ;;\nDELIMITER ;\n"
+        ));
+        assert!(refused(
+            "SET @a = 1; # c\nDELIMITER ;;\nSET @a = 1 ;;\nDELIMITER ;\n"
+        ));
+        assert!(!refused(
+            "-- c\n#d\n--\nDELIMITER ;;\nSET @a = 1 ;;\nDELIMITER ;\n  SET @a = 1;\n-- Dump completed\n"
+        ));
+    }
+
+    #[test]
     fn each_client_lexes_its_own_comments() {
         let comment =
             "DELIMITER ;;\n/*M!100100 SET @a = 1 ;; DROP DATABASE shop;; */ ;;\nDELIMITER ;\n";
@@ -1208,6 +1249,405 @@ mod tests {
         let (_, report) = filtered(&many);
         assert_eq!(report.source_refs.len(), MAX_REFS);
         assert_eq!(report.source_ref_total, 20);
+    }
+
+    /// The client's `add_line`, one line at a time and from the client's own
+    /// rules, written down apart from the filter: what the client would send
+    /// to the server.
+    struct Model {
+        client: Client,
+        delimiter: Vec<u8>,
+        in_string: u8,
+        ml: bool,
+        ss: bool,
+        no_backslash: bool,
+        ansi: bool,
+        saved: (bool, bool),
+        buffer: Vec<u8>,
+        sent: Vec<Vec<u8>>,
+        command: bool,
+        split_in_comment: bool,
+    }
+
+    impl Model {
+        fn read(input: &[u8], client: Client) -> Model {
+            let mut m = Model {
+                client,
+                delimiter: b";".to_vec(),
+                in_string: 0,
+                ml: false,
+                ss: false,
+                no_backslash: false,
+                ansi: false,
+                saved: (false, false),
+                buffer: Vec::new(),
+                sent: Vec::new(),
+                command: false,
+                split_in_comment: false,
+            };
+            for line in input.split(|&b| b == b'\n') {
+                m.line(line);
+            }
+            m.go();
+            m
+        }
+
+        fn line(&mut self, line: &[u8]) {
+            if self.buffer.is_empty() && !self.ml && self.in_string == 0 {
+                let word = line.trim_ascii_start();
+                if word.len() >= 9 && word[..9].eq_ignore_ascii_case(b"delimiter") {
+                    let arg = word[9..].trim_ascii_start();
+                    let end = arg.iter().position(u8::is_ascii_whitespace);
+                    self.delimiter = arg[..end.unwrap_or(arg.len())].to_vec();
+                    return;
+                }
+            }
+            let maria = self.client == Client::Mariadb;
+            let mut i = 0;
+            let mut taken = false;
+            while i < line.len() {
+                let c = line[i];
+                let at = |k: usize| line.get(i + k).copied().unwrap_or(0);
+                if c.is_ascii_whitespace() && self.buffer.is_empty() && !taken {
+                    i += 1;
+                    continue;
+                }
+                let escape = !self.ml
+                    && c == b'\\'
+                    && self.in_string != b'`'
+                    && !(self.in_string == b'"' && self.ansi)
+                    && !(self.in_string != 0 && self.no_backslash);
+                if escape {
+                    if self.in_string == 0 {
+                        self.command = true;
+                        return;
+                    }
+                    self.buffer.push(c);
+                    if let Some(&next) = line.get(i + 1) {
+                        self.buffer.push(next);
+                    }
+                    taken = true;
+                    i += 2;
+                    continue;
+                }
+                if !self.ml && self.in_string == 0 && line[i..].starts_with(&self.delimiter) {
+                    self.split_in_comment |= self.ss;
+                    i += self.delimiter.len();
+                    self.go();
+                    taken = false;
+                    continue;
+                }
+                let dash = c == b'-'
+                    && at(1) == b'-'
+                    && (i + 2 >= line.len() || at(2).is_ascii_whitespace());
+                if !self.ml && self.in_string == 0 && (c == b'#' || dash) {
+                    break;
+                }
+                let exec_open = c == b'/'
+                    && at(1) == b'*'
+                    && (at(2) == b'!' || (maria && at(2) == b'M' && at(3) == b'!'));
+                if self.in_string == 0 && c == b'/' && at(1) == b'*' && !exec_open {
+                    self.ml = true;
+                    i += 2;
+                    continue;
+                }
+                if self.ml && !self.ss && c == b'*' && at(1) == b'/' {
+                    self.ml = false;
+                    i += 2;
+                    continue;
+                }
+                if self.in_string == 0 && exec_open {
+                    self.ss = true;
+                } else if self.in_string == 0 && self.ss && c == b'*' && at(1) == b'/' {
+                    self.ss = false;
+                }
+                if c == self.in_string {
+                    self.in_string = 0;
+                } else if !self.ml && self.in_string == 0 && matches!(c, b'\'' | b'"' | b'`') {
+                    self.in_string = c;
+                }
+                if !self.ml {
+                    self.buffer.push(c);
+                    taken = true;
+                }
+                i += 1;
+            }
+            if !self.buffer.is_empty() {
+                self.buffer.push(b'\n');
+            }
+        }
+
+        /// The buffer goes to the server.
+        fn go(&mut self) {
+            if self.buffer.is_empty() {
+                return;
+            }
+            let text = std::mem::take(&mut self.buffer);
+            let lower = String::from_utf8_lossy(&text).to_ascii_lowercase();
+            let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+            let now = (self.no_backslash, self.ansi);
+            if compact.contains("@saved_sql_mode=@@sql_mode") {
+                self.saved = now;
+            } else if compact.contains("sql_mode=@saved_sql_mode") {
+                (self.no_backslash, self.ansi) = self.saved;
+            } else if let Some(at) = compact.rfind("sql_mode='") {
+                let list = &compact[at + 10..];
+                let list = &list[..list.find('\'').unwrap_or(list.len())];
+                self.no_backslash = list.contains("no_backslash_escapes");
+                self.ansi = list.contains("ansi_quotes");
+            }
+            self.sent.push(text);
+        }
+    }
+
+    /// The statement alters or switches to the schema `shop`.
+    fn touches_source(text: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(text).to_ascii_lowercase();
+        let mut t = text.trim_start();
+        if t.starts_with("/*!") || t.starts_with("/*m!") {
+            t = t.split_once(' ').map_or("", |(_, rest)| rest.trim_start());
+        }
+        if !(t.starts_with("alter database")
+            || t.starts_with("alter schema")
+            || t.starts_with("use "))
+        {
+            return false;
+        }
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        t.match_indices("shop").any(|(at, found)| {
+            !t[..at].chars().next_back().is_some_and(word)
+                && !t[at + found.len()..].chars().next().is_some_and(word)
+        })
+    }
+
+    /// The statement without the comments the client keeps in front of it.
+    fn after_comments(text: &str, client: Client) -> &str {
+        let mut t = text;
+        loop {
+            t = t.trim_start();
+            let exec = t.starts_with("/*!") || (client == Client::Mariadb && t.starts_with("/*M!"));
+            if t.starts_with("/*") && !exec {
+                t = t.split_once("*/").map_or("", |(_, rest)| rest);
+            } else if t.starts_with("-- ") || t.starts_with("--\n") || t.starts_with('#') {
+                t = t.split_once('\n').map_or("", |(_, rest)| rest);
+            } else {
+                return t;
+            }
+        }
+    }
+
+    /// What names a statement in a comparison: the label of a row, or the
+    /// first word.
+    fn key(text: &[u8], client: Client) -> String {
+        let text = String::from_utf8_lossy(text);
+        let mut t = after_comments(&text, client);
+        if t.starts_with("/*!") || t.starts_with("/*M!") {
+            t = t.split_once(' ').map_or("", |(_, rest)| rest);
+        }
+        if t.starts_with("INSERT INTO")
+            && let Some(at) = t.find("VALUES (")
+        {
+            let digits: String = t[at + 8..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            return format!("row{digits}");
+        }
+        t.chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect::<String>()
+            .to_ascii_uppercase()
+    }
+
+    const BASE: [&str; 20] = [
+        "abc",
+        " ",
+        "\n",
+        ";",
+        ";;",
+        " ;; ",
+        "\nDELIMITER ;\n",
+        "\ndelimiter ;;\n",
+        "ALTER DATABASE `shop` CHARACTER SET latin1 COLLATE latin1_swedish_ci ;;",
+        "\nUSE shop ;;\n",
+        "/*",
+        "/*!99999 ",
+        "-- ",
+        "#",
+        "--",
+        "\\\\",
+        "\n-- x\n",
+        "\n--x' ",
+        "\n#x' ",
+        "\n  -- c ' \n",
+    ];
+
+    fn text(extra: &'static [&'static str]) -> impl Strategy<Value = String> {
+        let all: Vec<&'static str> = BASE.iter().chain(extra).copied().collect();
+        prop::collection::vec(prop::sample::select(all), 0..5).prop_map(|v| v.concat())
+    }
+
+    fn atom() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => prop::sample::select(vec!["1", "x", ",", "(", ")", " ", "@a", ";"])
+                .prop_map(String::from),
+            3 => text(&["''", "\\'", "\"", "`"]).prop_map(|s| format!("'{s}'")),
+            1 => text(&["\"\"", "\\\"", "'", "`"]).prop_map(|s| format!("\"{s}\"")),
+            1 => text(&["``", "'", "\""]).prop_map(|s| format!("`{s}`")),
+            2 => text(&["'", "\"", "`"]).prop_map(|s| format!("/* {s} */")),
+            1 => text(&[]).prop_map(|s| format!("-- {} \n", s.replace('\n', " "))),
+            1 => text(&[]).prop_map(|s| format!("# {} \n", s.replace('\n', " "))),
+            2 => text(&["'"]).prop_map(|s| format!("/*!99999 {s} */")),
+            1 => text(&["'"]).prop_map(|s| format!("/*M!99999 {s} */")),
+        ]
+    }
+
+    fn statement() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => (0u32..30, prop::collection::vec(atom(), 0..4)).prop_map(|(n, atoms)| format!(
+                "CREATE DEFINER=`root`@`localhost` PROCEDURE `p{n}`() BEGIN SELECT {}; END ;;\n",
+                atoms.concat()
+            )),
+            2 => Just(format!("{SWITCH} ;;\n")),
+            2 => prop::sample::select(vec![
+                "/*!50003 SET @saved_sql_mode = @@sql_mode */ ;;\n",
+                "/*!50003 SET sql_mode = 'NO_BACKSLASH_ESCAPES' */ ;;\n",
+                "/*!50003 SET sql_mode = 'ANSI_QUOTES,STRICT_ALL_TABLES' */ ;;\n",
+                "/*!50003 SET sql_mode = '' */ ;;\n",
+                "/*!50003 SET sql_mode = @saved_sql_mode */ ;;\n",
+                "/*!50003 SET sql_mode = CONCAT('NO_', 'X') */ ;;\n",
+            ]).prop_map(String::from),
+            1 => prop::collection::vec(atom(), 0..3)
+                .prop_map(|atoms| format!("/*!50003 SET @a = {} */ ;;\n", atoms.concat())),
+            1 => Just(format!("SET @a = 1 ;; {SWITCH} ;;\n")),
+            1 => prop::sample::select(vec![
+                "USE shop ;;\n",
+                "DROP DATABASE shop ;;\n",
+                "\\g\n",
+                " delimiter ; \n",
+                "\n;;\n",
+            ]).prop_map(String::from),
+        ]
+    }
+
+    fn item() -> impl Strategy<Value = String> {
+        prop_oneof![
+            3 => (0u32..30, text(&["''", "\\'", "\"", "`"]))
+                .prop_map(|(n, s)| format!("INSERT INTO `t` VALUES ({n}, '{s}');\n")),
+            1 => Just(format!("{SWITCH} ;\n")),
+            1 => Just("SET @a = 1;\n".to_string()),
+            4 => prop::collection::vec(statement(), 1..5)
+                .prop_map(|v| format!("DELIMITER ;;\n{}DELIMITER ;\n", v.concat())),
+            1 => prop::sample::select(vec![
+                "USE shop;\n",
+                "--x' ;;\n",
+                "DROP DATABASE shop;\n",
+                "\\g\n",
+                "delimiter ;;\n",
+            ]).prop_map(String::from),
+        ]
+    }
+
+    fn hostile_dump() -> impl Strategy<Value = String> {
+        prop::collection::vec(item(), 1..8).prop_map(|v| v.concat() + "-- Dump completed\n")
+    }
+
+    struct Ran {
+        out: Vec<u8>,
+        splits: Vec<Vec<u8>>,
+        max_head: usize,
+    }
+
+    /// The dump through the filter in pieces of `sizes` (in one if empty).
+    fn run(client: Client, dump: &[u8], sizes: &[usize]) -> io::Result<Ran> {
+        let mut out = Vec::new();
+        let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", client).unwrap();
+        let mut rest = dump;
+        let mut at = 0;
+        while !rest.is_empty() {
+            let size = if sizes.is_empty() {
+                rest.len()
+            } else {
+                sizes[at % sizes.len()].clamp(1, rest.len())
+            };
+            filter.write_all(&rest[..size])?;
+            assert!(filter.ahead.len() < AHEAD);
+            rest = &rest[size..];
+            at += 1;
+        }
+        filter.close()?;
+        let (splits, max_head) = (std::mem::take(&mut filter.splits), filter.max_head);
+        drop(filter);
+        Ok(Ran {
+            out,
+            splits,
+            max_head,
+        })
+    }
+
+    fn property(client: Client, dump: &str, sizes: &[usize]) -> Result<(), TestCaseError> {
+        let whole = run(client, dump.as_bytes(), &[]);
+        let chunked = run(client, dump.as_bytes(), sizes);
+        match (&whole, &chunked) {
+            (Ok(a), Ok(b)) => {
+                prop_assert_eq!(&a.out, &b.out);
+                prop_assert_eq!(&a.splits, &b.splits);
+            }
+            (Err(a), Err(b)) => prop_assert_eq!(a.to_string(), b.to_string()),
+            _ => prop_assert!(false, "the size of the pieces changed the verdict"),
+        }
+        let Ok(ran) = whole else {
+            return Ok(());
+        };
+        prop_assert!(ran.max_head <= LOOK);
+        let model = Model::read(&ran.out, client);
+        prop_assert!(!model.command, "a backslash command got through");
+        prop_assert!(
+            !model.split_in_comment,
+            "a delimiter inside an executable comment got through"
+        );
+        for sent in &model.sent {
+            prop_assert!(!touches_source(sent), "{}", String::from_utf8_lossy(sent));
+        }
+        let want: Vec<String> = ran.splits.iter().map(|s| key(s, client)).collect();
+        let got: Vec<String> = model.sent.iter().map(|s| key(s, client)).collect();
+        prop_assert_eq!(got, want);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn no_statement_reaches_the_source_schema(
+            dump in hostile_dump(),
+            mariadb in any::<bool>(),
+            sizes in prop::collection::vec(1usize..90, 1..20),
+        ) {
+            let client = if mariadb { Client::Mariadb } else { Client::Mysql };
+            property(client, &dump, &sizes)?;
+        }
+    }
+
+    /// The dumps of a fixed corpus: the same ones on every run.
+    fn corpus(count: usize) -> Vec<String> {
+        use proptest::strategy::ValueTree as _;
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        (0..count)
+            .map(|_| hostile_dump().new_tree(&mut runner).unwrap().current())
+            .collect()
+    }
+
+    #[test]
+    fn the_generator_makes_dumps_the_filter_accepts_and_dumps_it_refuses() {
+        let dumps = corpus(300);
+        let accepted = dumps
+            .iter()
+            .filter(|d| run(Client::Mysql, d.as_bytes(), &[]).is_ok())
+            .count();
+        eprintln!("accepted {accepted} of {}", dumps.len());
+        assert!(accepted >= dumps.len() / 4, "{accepted}");
+        assert!(accepted <= dumps.len() * 9 / 10, "{accepted}");
     }
 
     fn fixture() -> String {
@@ -1388,6 +1828,124 @@ mod tests {
                 for line in before.lines() {
                     assert!(after.contains(line), "{image}: {line} changed\n{after}");
                 }
+            }
+        }
+
+        /// The statements the client says it sends (`-vvv` echoes each one
+        /// between lines of dashes), without those that are only comments.
+        fn echoed(stdout: &[u8], client: Client) -> Vec<String> {
+            let text = String::from_utf8_lossy(stdout);
+            let mut all = Vec::new();
+            let mut open: Option<Vec<&str>> = None;
+            for line in text.lines() {
+                if line == "--------------" {
+                    match open.take() {
+                        Some(lines) => all.push(lines.join("\n")),
+                        None => open = Some(Vec::new()),
+                    }
+                } else if let Some(lines) = open.as_mut() {
+                    lines.push(line);
+                }
+            }
+            all.iter()
+                .filter(|s| !after_comments(s, client).trim().is_empty())
+                .map(|s| key(s.as_bytes(), client))
+                .collect()
+        }
+
+        /// What the real clients do with the constructs the filter refuses:
+        /// they differ, which is why the filter does not choose for them.
+        #[test]
+        #[ignore = "needs docker"]
+        fn the_clients_differ_where_the_filter_refuses() {
+            use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
+
+            let args = [
+                "--binary-mode",
+                "--default-character-set=utf8mb4",
+                "--force",
+                "-vvv",
+            ];
+            let comment = "SELECT 91 /*M!100100 ;; SELECT 92 */;\nSELECT 93;\n";
+            let indented = "  -- c\nDELIMITER ;;\nSELECT 51 ;;\nDELIMITER ;\nSELECT 52;\n";
+            for (image, client, split, command) in [
+                (IMAGE_MYSQL_8_4, Client::Mysql, 2, 3),
+                (IMAGE_MARIADB_11_4, Client::Mariadb, 3, 2),
+            ] {
+                let engine = Engine::start(image, &[]);
+                let sent =
+                    |dump: &str| echoed(&engine.client(dump.as_bytes(), &args).stdout, client);
+                assert_eq!(sent(comment).len(), split, "{image}");
+                assert_eq!(sent(indented).len(), command, "{image}");
+                assert!(refused_by(client, indented));
+            }
+        }
+
+        /// The dumps of the corpus that the filter accepts and the real client
+        /// runs, per client.
+        const WANTED: usize = 96;
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn the_clients_split_like_the_filter() {
+            use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
+
+            let dumps = corpus(600);
+            for (image, client) in [
+                (IMAGE_MYSQL_8_4, Client::Mysql),
+                (IMAGE_MARIADB_11_4, Client::Mariadb),
+            ] {
+                let engine = Engine::start(image, &[]);
+                load(&engine, &section("shop"));
+                engine.sql(
+                    "CREATE DATABASE shop_copy CHARACTER SET latin1 COLLATE latin1_swedish_ci",
+                );
+                let before = fingerprint(&engine);
+                let (mut accepted, mut refused) = (0, 0);
+                for (n, dump) in dumps.iter().enumerate() {
+                    if accepted == WANTED {
+                        break;
+                    }
+                    let Ok(ran) = run(client, dump.as_bytes(), &[]) else {
+                        refused += 1;
+                        continue;
+                    };
+                    accepted += 1;
+                    // Random bodies are not SQL: the client goes on after an
+                    // error, so that every statement it splits is sent.
+                    let sent = engine.client(
+                        &ran.out,
+                        &[
+                            "--binary-mode",
+                            "--default-character-set=utf8mb4",
+                            "--init-command=SET SESSION sql_mode = ''",
+                            "--database=shop_copy",
+                            "--force",
+                            "-vvv",
+                        ],
+                    );
+                    let want: Vec<String> = ran.splits.iter().map(|s| key(s, client)).collect();
+                    assert_eq!(
+                        echoed(&sent.stdout, client),
+                        want,
+                        "{image}, dump {n}\n{dump}\nafter the filter:\n{}",
+                        String::from_utf8_lossy(&ran.out)
+                    );
+                }
+                eprintln!("{image}: {accepted} dumps accepted, {refused} refused");
+                assert_eq!(accepted, WANTED, "{image}: {refused} refused");
+                assert!(refused > 0, "{image}: the corpus has no hostile dump");
+                let source_only = |all: &str| -> Vec<String> {
+                    all.lines()
+                        .filter(|l| !l.starts_with("shop_copy\t"))
+                        .map(String::from)
+                        .collect()
+                };
+                assert_eq!(
+                    source_only(&fingerprint(&engine)),
+                    source_only(&before),
+                    "{image}"
+                );
             }
         }
     }
