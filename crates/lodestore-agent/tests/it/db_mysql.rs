@@ -2610,3 +2610,123 @@ async fn db_mysql_replace_repair_requalifies_triggers() {
     assert_eq!(audit_notes(&s.env, "shop"), new + 1);
     assert_eq!(audit_notes(&s.env, &before), old);
 }
+
+/// `REPLACE_SCHEMA` with `extra` created before its last `DELIMITER ;` and `before` ahead of it all.
+fn replace_schema_with(before: &str, extra: &str) -> String {
+    let at = REPLACE_SCHEMA.rfind("DELIMITER ;\n").unwrap();
+    format!(
+        "{before}\n{}{extra}\n    {}",
+        &REPLACE_SCHEMA[..at],
+        &REPLACE_SCHEMA[at..]
+    )
+}
+
+fn event_definers(env: &Env, schema: &str) -> Vec<String> {
+    env.maria
+        .rows(&format!(
+            "SELECT CONCAT(EVENT_NAME, '=', DEFINER) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = {} ORDER BY 1",
+            lit(schema)
+        ))
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_keeps_role_definers() {
+    let schema = replace_schema_with(
+        "CREATE ROLE app_role;",
+        "CREATE DEFINER = app_role EVENT role_tick ON SCHEDULE EVERY 1 DAY DO INSERT INTO audit (note) VALUES ('role');;",
+    );
+    let s = setup_with(Opts::default(), &schema).await;
+    let mut want = vec![
+        "role_tick=app_role@".to_string(),
+        "tick=root@localhost".to_string(),
+    ];
+    want.sort();
+    assert_eq!(event_definers(&s.env, "shop"), want);
+
+    let done = s.env.replace(&s.plan, "replace-1").await;
+    succeeded(&done);
+    let before = done.restore.unwrap().database.unwrap().before_name;
+    assert_eq!(event_definers(&s.env, "shop"), want);
+    assert_eq!(event_definers(&s.env, &before), want);
+
+    let done = s.env.restore(&s.plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    assert_eq!(event_definers(&s.env, "shop_copy"), want);
+}
+
+const ORDERED_TRIGGERS: &str = "CREATE TRIGGER o_z BEFORE INSERT ON orders FOR EACH ROW INSERT INTO audit (note) VALUES ('ord-z');;
+    CREATE TRIGGER o_a BEFORE INSERT ON orders FOR EACH ROW FOLLOWS o_z INSERT INTO audit (note) VALUES ('ord-a');;
+    CREATE TRIGGER o_m BEFORE INSERT ON orders FOR EACH ROW PRECEDES o_z INSERT INTO audit (note) VALUES ('ord-m');;";
+
+/// The BEFORE INSERT triggers of the orders of `schema` in the order they fire.
+fn firing_order(env: &Env, schema: &str) -> Vec<String> {
+    env.maria
+        .rows(&format!(
+            "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {} \
+             AND EVENT_OBJECT_TABLE = 'orders' AND ACTION_TIMING = 'BEFORE' ORDER BY ACTION_ORDER",
+            lit(schema)
+        ))
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect()
+}
+
+/// What the triggers of `schema` do on one insert, in the order they did it.
+fn fired(env: &Env, schema: &str) -> String {
+    let last = env.maria.sql(&format!(
+        "SELECT COALESCE(MAX(id), 0) FROM {}.audit",
+        q(schema)
+    ));
+    env.maria.sql(&format!(
+        "INSERT INTO {}.orders (customer, total) VALUES (1, 1)",
+        q(schema)
+    ));
+    env.maria.sql(&format!(
+        "SELECT GROUP_CONCAT(note ORDER BY id) FROM {}.audit WHERE id > {last} AND note LIKE 'ord-%'",
+        q(schema)
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_keeps_trigger_order() {
+    let schema = replace_schema_with("", ORDERED_TRIGGERS);
+    let s = setup_with(Opts::default(), &schema).await;
+    let source: Vec<String> = ["o_m", "o_z", "o_a"].map(String::from).into();
+    assert_eq!(firing_order(&s.env, "shop"), source);
+
+    let done = s.env.replace(&s.plan, "replace-1").await;
+    succeeded(&done);
+    let before = done.restore.unwrap().database.unwrap().before_name;
+    for schema in ["shop", before.as_str()] {
+        assert_eq!(firing_order(&s.env, schema), source, "{schema}");
+        assert_eq!(fired(&s.env, schema), "ord-m,ord-z,ord-a", "{schema}");
+    }
+
+    let done = s.env.restore(&s.plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    assert_eq!(firing_order(&s.env, "shop_copy"), source);
+    assert_eq!(fired(&s.env, "shop_copy"), "ord-m,ord-z,ord-a");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_repair_keeps_trigger_order() {
+    let schema = replace_schema_with("", ORDERED_TRIGGERS);
+    let s = setup_with(Opts::default(), &schema).await;
+    let source: Vec<String> = ["o_m", "o_z", "o_a"].map(String::from).into();
+    let hub = s.env.hub_with(|h| h.stop_after = Some("tables_renamed"));
+    let stopped = s.env.replace_with(&hub, &s.plan, "replace-1").await;
+    assert_eq!(stopped.error_code, "agent_stopped", "{stopped:?}");
+    let (_, before) = s.env.derived("replace-1");
+
+    s.env.repair().await;
+    for schema in ["shop", before.as_str()] {
+        assert_eq!(firing_order(&s.env, schema), source, "{schema}");
+        assert_eq!(fired(&s.env, schema), "ord-m,ord-z,ord-a", "{schema}");
+    }
+}
