@@ -2669,6 +2669,90 @@ mod tests {
                 .collect()
         }
 
+        /// A routine made by a client in gbk, the body of which holds the
+        /// character `0x95 0x5C` (the second byte is a backslash): the dump
+        /// clients print the character set the routine was made in, and the
+        /// filter refuses it before the statement.
+        #[test]
+        #[ignore = "needs docker"]
+        fn a_dump_of_an_object_made_in_gbk_is_refused() {
+            use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
+
+            let mut script = b"DELIMITER ;;\nCREATE PROCEDURE `p`() BEGIN SELECT '".to_vec();
+            script.extend_from_slice(&[0x95, 0x5c]);
+            script.extend_from_slice(b"' AS `c`; END ;;\n");
+            for image in [IMAGE_MYSQL_8_4, IMAGE_MARIADB_11_4] {
+                let engine = start(image, &[]);
+                engine.sql("CREATE DATABASE `shop`");
+                let made =
+                    engine.client(&script, &["--default-character-set=gbk", "--database=shop"]);
+                assert!(
+                    made.status.success(),
+                    "{image}: {}",
+                    String::from_utf8_lossy(&made.stderr)
+                );
+                let dump = dump(&engine, "shop");
+                let text = String::from_utf8_lossy(&dump);
+                let set: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.contains("SET character_set_client"))
+                    .collect();
+                eprintln!("{image}: {set:?}");
+                assert!(set.iter().any(|l| l.contains("gbk")), "{image}: {set:?}");
+                let why = filter_dump(&engine, &dump, "shop", "shop_copy")
+                    .err()
+                    .unwrap_or_else(|| panic!("{image}: the dump of a gbk object was accepted"));
+                assert!(why.to_string().contains("gbk"), "{image}: {why}");
+            }
+        }
+
+        /// The allow-list against the character sets the servers have: every
+        /// one-byte set passes and the multibyte ones that pass are those
+        /// in which no byte of a character is below 0x80.
+        #[test]
+        #[ignore = "needs docker"]
+        fn the_allowlist_covers_the_charsets_of_the_server() {
+            use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
+
+            const MULTI_BYTE_SAFE: [&str; 6] =
+                ["utf8mb4", "utf8mb3", "ujis", "eucjpms", "euckr", "gb2312"];
+            const REFUSED: [&str; 5] = ["big5", "cp932", "gbk", "sjis", "gb18030"];
+            for image in [IMAGE_MYSQL_8_4, IMAGE_MARIADB_11_4] {
+                let engine = start(image, &[]);
+                let rows = engine.sql(
+                    "SELECT CHARACTER_SET_NAME, MAXLEN FROM information_schema.CHARACTER_SETS ORDER BY 1",
+                );
+                let mut seen = Vec::new();
+                for row in rows.lines() {
+                    let (name, maxlen) = row.split_once('\t').expect("a row of two columns");
+                    let ok = session_charset_ok(name);
+                    if maxlen == "1" {
+                        assert!(ok, "{image}: the one-byte {name} is refused");
+                    } else {
+                        assert_eq!(ok, MULTI_BYTE_SAFE.contains(&name), "{image}: {name}");
+                    }
+                    seen.push(name.to_string());
+                }
+                for name in REFUSED {
+                    assert!(!session_charset_ok(name), "{image}: {name} passes");
+                }
+                assert!(
+                    REFUSED
+                        .iter()
+                        .filter(|n| seen.iter().any(|s| s == *n))
+                        .count()
+                        >= 4,
+                    "{image}: {seen:?}"
+                );
+                for name in MULTI_BYTE_SAFE {
+                    assert!(
+                        seen.iter().any(|s| s == name),
+                        "{image}: {name} is not a character set of the server"
+                    );
+                }
+            }
+        }
+
         /// What the real clients do with the constructs the filter refuses:
         /// they differ, which is why the filter does not choose for them.
         #[test]
