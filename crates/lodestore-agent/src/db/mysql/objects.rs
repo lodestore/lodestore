@@ -114,7 +114,12 @@ fn definition(field: &[u8], what: &str) -> Result<Vec<u8>, String> {
 }
 
 /// A row of `SHOW CREATE`, by the kind of the object.
-fn parse_row(kind: Kind, schema: &str, listed: &Listed, row: &[Vec<u8>]) -> Result<Def, String> {
+pub(super) fn parse_row(
+    kind: Kind,
+    schema: &str,
+    listed: &Listed,
+    row: &[Vec<u8>],
+) -> Result<Def, String> {
     let what = format!("{} {} of {schema}", kind.show().to_lowercase(), listed.name);
     let field = |i: usize| {
         row.get(i)
@@ -156,10 +161,10 @@ fn parse_row(kind: Kind, schema: &str, listed: &Listed, row: &[Vec<u8>]) -> Resu
     })
 }
 
-struct Listed {
-    name: String,
+pub(super) struct Listed {
+    pub name: String,
     /// The table of a trigger, the status of an event.
-    extra: String,
+    pub extra: String,
 }
 
 fn failed(what: &str, e: QueryError) -> String {
