@@ -1942,6 +1942,14 @@ mod tests {
                 if !engine.mariadb() {
                     load(&engine, &section("shop8"));
                 }
+                load(
+                    &engine,
+                    &section(if engine.mariadb() {
+                        "shop_mariadb"
+                    } else {
+                        "shop_mysql"
+                    }),
+                );
                 load(&engine, &section("weird"));
                 let before = fingerprint(&engine);
                 for (schema, copy) in [("shop", "shop_copy"), ("we`ird db", "weird_copy")] {
@@ -1950,7 +1958,15 @@ mod tests {
                         .unwrap_or_else(|e| panic!("{image} {schema}: {e}"));
                     assert!(report.completed, "{image} {schema}");
                     if schema == "shop" {
-                        assert_eq!(report.source_refs, ["tick"], "{image}");
+                        // The qualified names in the header of a trigger are not references.
+                        let mut refs = report.source_refs.clone();
+                        refs.sort();
+                        let want: &[&str] = if engine.mariadb() {
+                            &["notes", "role_tick", "tick"]
+                        } else {
+                            &["notes", "tick"]
+                        };
+                        assert_eq!(refs, want, "{image}");
                     }
                     let charset = engine.sql(&format!(
                         "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{schema}'"
