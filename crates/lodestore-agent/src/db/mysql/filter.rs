@@ -1232,6 +1232,156 @@ mod tests {
         ));
     }
 
+    fn refusal(client: Client, input: &str) -> Option<String> {
+        let mut filter = RestoreFilter::new(Vec::new(), "shop", "shop_copy", client).unwrap();
+        filter
+            .write_all(input.as_bytes())
+            .and_then(|()| filter.finish().map(|_| ()))
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    const BOTH: [Client; 2] = [Client::Mysql, Client::Mariadb];
+
+    #[test]
+    fn each_multibyte_session_charset_is_refused() {
+        for cs in ["gbk", "sjis", "big5", "cp932", "gb18030", "ucs2", "foo"] {
+            for input in [
+                format!("/*!40101 SET NAMES {cs} */;\n"),
+                format!("/*!50503 SET NAMES {cs} */;\n"),
+                format!("SET NAMES {cs};\n"),
+                format!("SET NAMES {} ;\n", cs.to_uppercase()),
+                format!("DELIMITER ;;\n/*!50003 SET character_set_client  = {cs} */ ;;\n"),
+                format!("SET character_set_client = {cs};\n"),
+            ] {
+                for client in BOTH {
+                    let why = refusal(client, &input)
+                        .unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                    assert!(why.contains(cs), "{input:?}: {why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn odd_session_charset_forms_are_refused() {
+        for input in [
+            "SET @a = 1, character_set_client = gbk;\n",
+            "SET autocommit = 0, NAMES gbk;\n",
+            "SET NAMES DEFAULT;\n",
+            "SET NAMES 'utf8mb4';\n",
+            "SET character_set_client = 'gbk';\n",
+            "SET NAMES utf8mb4 COLLATE utf8mb4_bin;\n",
+            "SET character_set_client = @x;\n",
+            "SET @v = @@global.character_set_client;\n",
+            "/*!50003 SET @@session.character_set_client = utf8mb4 */;\n",
+            "SET NAMES utf8mb4, sql_mode = '';\n",
+            // Refused before this rule too.
+            "SET CHARACTER SET gbk;\n",
+            "SET CHARSET gbk;\n",
+            "/*!50001 SET character_set_connection = gbk */;\n",
+        ] {
+            for client in BOTH {
+                let why =
+                    refusal(client, input).unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                assert!(
+                    why.contains("character set")
+                        || why.contains("statement the restore does not know"),
+                    "{input:?}: {why}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_restore_of_the_client_charset_takes_the_saved_value() {
+        let input = [
+            "/*!50503 SET NAMES utf8mb4 */;\n",
+            "/*!40101 SET @saved_cs_client = @@character_set_client */;\n",
+            "SET @saved_cs_client = 'gbk';\n",
+            "SET @`saved_cs_client` = 'gbk';\n",
+            "SET @'saved_cs_client' = 'gbk';\n",
+            "/*!50003 SET @saved_cs_client = 'gbk' */;\n",
+            "INSERT INTO `t` VALUES (1, @saved_cs_client := 'gbk');\n",
+            "/*!40101 SET character_set_client = @saved_cs_client */;\n",
+        ]
+        .concat();
+        for client in BOTH {
+            let mut out = Vec::new();
+            let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", client).unwrap();
+            filter.write_all(input.as_bytes()).unwrap();
+            filter.finish().unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(
+                out.ends_with("/*!40101 SET character_set_client = utf8mb4 */;\n"),
+                "{out}"
+            );
+            assert!(
+                !out.contains("character_set_client = @saved_cs_client"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_charsets_of_the_dump_clients_pass() {
+        let header = "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;\n/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;\n/*!50503 SET NAMES utf8mb4 */;\n";
+        let table = "DROP TABLE IF EXISTS `t`;\n/*!40101 SET @saved_cs_client     = @@character_set_client */;\n/*!50503 SET character_set_client = utf8mb4 */;\nCREATE TABLE `t` (\n  `id` int NOT NULL\n);\n/*!40101 SET character_set_client = @saved_cs_client */;\n";
+        let tail = "/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;\n/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;\n/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;\n-- Dump completed\n";
+        let mut input = format!("{header}{table}DELIMITER ;;\n");
+        for cs in [
+            "utf8mb4", "utf8", "utf8mb3", "latin1", "ascii", "binary", "cp1251", "koi8r", "latin2",
+            "ujis", "eucjpms", "euckr", "gb2312",
+        ] {
+            input.push_str(&format!(
+                "/*!50003 SET @saved_cs_client      = @@character_set_client */ ;;\n/*!50003 SET @saved_cs_results     = @@character_set_results */ ;;\n/*!50003 SET @saved_col_connection = @@collation_connection */ ;;\n/*!50003 SET character_set_client  = {cs} */ ;;\n/*!50003 SET character_set_results = {cs} */ ;;\n/*!50003 SET collation_connection  = {cs}_general_ci */ ;;\n{PROC} BEGIN SELECT 1; END ;;\n/*!50003 SET character_set_client  = @saved_cs_client */ ;;\n/*!50003 SET character_set_results = @saved_cs_results */ ;;\n/*!50003 SET collation_connection  = @saved_col_connection */ ;;\n"
+            ));
+        }
+        input.push_str(&format!("DELIMITER ;\n{tail}"));
+        let wanted = input
+            .replace(
+                "character_set_client  = @saved_cs_client",
+                "character_set_client  = utf8mb4",
+            )
+            .replace(
+                "character_set_client = @saved_cs_client",
+                "character_set_client = utf8mb4",
+            )
+            .replace(
+                "CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT",
+                "CHARACTER_SET_CLIENT=utf8mb4",
+            );
+        for client in BOTH {
+            let mut out = Vec::new();
+            let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", client).unwrap();
+            filter.write_all(input.as_bytes()).unwrap();
+            assert!(filter.finish().unwrap().completed);
+            assert_eq!(String::from_utf8(out).unwrap(), wanted, "{client:?}");
+        }
+        let (out, _) = filtered(&format!("/*!40101 SET NAMES utf8mb4 */;\n{table}"));
+        assert!(
+            out.contains("character_set_client = utf8mb4 */;\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_refused_charset_reaches_nothing() {
+        let mut out = Vec::new();
+        let mut filter = RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mysql).unwrap();
+        let (head, _) = MYSQL_HEAD.rsplit_once("-- Dump completed\n").unwrap();
+        filter.write_all(head.as_bytes()).unwrap();
+        let rest = "/*!50003 SET character_set_client = gbk */ ;\nCREATE TABLE `u` (`a` int);\n";
+        let err = filter
+            .write_all(rest.as_bytes())
+            .and_then(|()| filter.finish().map(|_| ()));
+        let why = err.unwrap_err().to_string();
+        assert!(why.contains("gbk"), "{why}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("CREATE TABLE `t`"), "{out}");
+        assert!(!out.contains("gbk") && !out.contains("`u`"), "{out}");
+    }
+
     #[test]
     fn each_client_lexes_its_own_comments() {
         let comment =
