@@ -13,6 +13,7 @@
 use std::io::{self, Write};
 
 use super::dump::Tail;
+use super::trigger;
 use crate::db::quote::{NameError, mysql_ident};
 
 /// The most of a statement that is looked at before it is let through or
@@ -20,6 +21,8 @@ use crate::db::quote::{NameError, mysql_ident};
 const LOOK: usize = 4096;
 /// The bytes after the one being read that the lexer needs to see.
 const AHEAD: usize = 64;
+/// The most of a trigger header that is held to rewrite its names.
+const MAX_HEADER: usize = 64 << 10;
 const MAX_REFS: usize = 16;
 const SANDBOX: &[u8] = b"/*M!999999\\- enable the sandbox mode */";
 const SQL_LOG_BIN: &[u8] = b"SET @@SESSION.SQL_LOG_BIN= 0;";
@@ -129,6 +132,9 @@ pub(crate) struct RestoreFilter<W: Write> {
     inner: W,
     source: String,
     target: String,
+    /// The names as they are, for the headers of triggers.
+    source_name: String,
+    target_name: String,
     client: Client,
     lex: Lex,
     /// Bytes received and not yet read: the end of the input stays here
@@ -139,6 +145,15 @@ pub(crate) struct RestoreFilter<W: Write> {
     /// its form is judged.
     head: Vec<u8>,
     holding: bool,
+    /// How much of the statement is held: `LOOK`, or `MAX_HEADER` for a
+    /// trigger whose header has not ended by then.
+    cap: usize,
+    /// The bytes of the statement read so far, and where the last name of the
+    /// source schema before a dot was seen and where the header of a trigger
+    /// ends.
+    read: usize,
+    ref_at: usize,
+    header_len: usize,
     first: bool,
     header: bool,
     tail: Tail,
@@ -216,14 +231,22 @@ fn exec_open(text: &[u8]) -> Option<usize> {
     ((5..=6).contains(&digits) && rest.get(digits) == Some(&b' ')).then_some(lead + digits + 1)
 }
 
+/// The length of a definer that is `` `user`@`host` `` or one role in
+/// backticks (MariaDB), at the start of `text`.
+fn account_len(text: &[u8]) -> Option<usize> {
+    let (user, _) = quoted_name(text)?;
+    match text[user..].strip_prefix(b"@") {
+        Some(host) => Some(user + 1 + quoted_name(host)?.0),
+        None => Some(user),
+    }
+}
+
 /// `CREATE DEFINER=`u`@`h` ` and the length of it.
 fn definer(text: &[u8]) -> Option<usize> {
     let rest = text.strip_prefix(b"CREATE DEFINER=")?;
-    let (first, _) = quoted_name(rest)?;
-    let rest = rest[first..].strip_prefix(b"@")?;
-    let (second, _) = quoted_name(rest)?;
-    rest[second..].strip_prefix(b" ")?;
-    Some(b"CREATE DEFINER=".len() + first + 1 + second + 1)
+    let account = account_len(rest)?;
+    rest[account..].strip_prefix(b" ")?;
+    Some(b"CREATE DEFINER=".len() + account + 1)
 }
 
 fn routine_kind(text: &[u8]) -> bool {
@@ -244,16 +267,10 @@ fn create_chain(text: &[u8]) -> bool {
         return false;
     };
     if let Some(after) = rest.strip_prefix(b"DEFINER=") {
-        let Some((first, _)) = quoted_name(after) else {
+        let Some(account) = account_len(after) else {
             return false;
         };
-        let Some(after) = after[first..].strip_prefix(b"@") else {
-            return false;
-        };
-        let Some((second, _)) = quoted_name(after) else {
-            return false;
-        };
-        let Some(after) = after[second..].strip_prefix(b"*/ ") else {
+        let Some(after) = after[account..].strip_prefix(b"*/ ") else {
             return false;
         };
         let Some(n) = exec_open(after) else {
@@ -344,6 +361,8 @@ impl<W: Write> RestoreFilter<W> {
             inner,
             source: mysql_ident(source)?,
             target: mysql_ident(target)?,
+            source_name: source.to_string(),
+            target_name: target.to_string(),
             client,
             lex: Lex {
                 delimiter: b";".to_vec(),
@@ -362,6 +381,10 @@ impl<W: Write> RestoreFilter<W> {
             out: Vec::new(),
             head: Vec::new(),
             holding: false,
+            cap: LOOK,
+            read: 0,
+            ref_at: 0,
+            header_len: 0,
             first: true,
             header: true,
             tail: Tail::default(),
@@ -412,10 +435,7 @@ impl<W: Write> RestoreFilter<W> {
         let mut at = EVENT_PREFIX.len();
         if line[at..].starts_with(DEFINER_PREFIX) {
             at += DEFINER_PREFIX.len();
-            at += quoted_name(&line[at..]).ok_or_else(odd)?.0;
-            line.get(at).filter(|&&b| b == b'@').ok_or_else(odd)?;
-            at += 1;
-            at += quoted_name(&line[at..]).ok_or_else(odd)?.0;
+            at += account_len(&line[at..]).ok_or_else(odd)?;
             line[at..]
                 .starts_with(b"*/ ")
                 .then_some(())
@@ -539,7 +559,27 @@ impl<W: Write> RestoreFilter<W> {
             self.set_mode(text, opened.is_some())?;
         }
         self.object = object_name(head);
+        if trigger::is_trigger(head) {
+            return self.trigger(head, complete);
+        }
         Ok(Judged::Keep)
+    }
+
+    /// A trigger of the dump names its own schema before a dot; it is made
+    /// to name the target. Any other schema is an error.
+    fn trigger(&mut self, head: &[u8], complete: bool) -> io::Result<Judged> {
+        let Some(end) = trigger::header_end(head) else {
+            return Err(fail(if complete {
+                "a trigger of the dump has a header the restore does not read"
+            } else {
+                "the header of a trigger of the dump is longer than 64 KiB"
+            }));
+        };
+        let out = trigger::requalify(head, &self.source_name, &self.target_name, false)
+            .map_err(|why| fail(&format!("a trigger of the dump: {why}")))?;
+        self.header_len = end;
+        self.object = trigger::name_of(head);
+        Ok(Judged::Replace(out))
     }
 
     /// Holds the first `LOOK` bytes of a statement until its form is judged.
@@ -568,14 +608,24 @@ impl<W: Write> RestoreFilter<W> {
         if !self.lex.empty {
             self.cur.extend_from_slice(bytes);
         }
+        if !self.lex.empty {
+            self.read += bytes.len();
+        }
         let mut rest = bytes;
         while self.holding && !rest.is_empty() {
-            let room = LOOK - self.head.len();
+            let room = self.cap - self.head.len();
             let (now, later) = rest.split_at(room.min(rest.len()));
             self.head.extend_from_slice(now);
             rest = later;
-            if self.head.len() >= LOOK {
-                self.decide(false)?;
+            if self.head.len() >= self.cap {
+                if self.cap == LOOK
+                    && trigger::is_trigger(&self.head)
+                    && trigger::header_end(&self.head).is_none()
+                {
+                    self.cap = MAX_HEADER;
+                } else {
+                    self.decide(false)?;
+                }
             }
         }
         self.out.extend_from_slice(rest);
@@ -585,6 +635,10 @@ impl<W: Write> RestoreFilter<W> {
     fn begin_statement(&mut self) {
         self.lex.empty = false;
         self.holding = true;
+        self.cap = LOOK;
+        self.read = 0;
+        self.ref_at = 0;
+        self.header_len = 0;
         self.head.clear();
         self.ref_seen = false;
         self.object = None;
@@ -596,6 +650,7 @@ impl<W: Write> RestoreFilter<W> {
             self.decide(true)?;
         }
         if self.ref_seen
+            && self.ref_at >= self.header_len
             && let Some(name) = self.object.take()
         {
             self.ref_total += 1;
@@ -664,6 +719,7 @@ impl<W: Write> RestoreFilter<W> {
 
     fn note_ref(&mut self) {
         self.ref_seen = true;
+        self.ref_at = self.read;
     }
 
     /// The byte after a name made of `word` characters.
@@ -1251,6 +1307,83 @@ mod tests {
         assert_eq!(report.source_ref_total, 20);
     }
 
+    fn trigger_dump(header: &str, body: &str) -> String {
+        format!(
+            "DELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER {header} {body} */;;\nDELIMITER ;\n-- Dump completed\n"
+        )
+    }
+
+    #[test]
+    fn qualified_trigger_names_go_to_the_target() {
+        let body = "BEGIN INSERT INTO shop.log VALUES (1); END";
+        for header in [
+            "`shop`.`t_ins` AFTER INSERT ON `shop`.`t` FOR EACH ROW",
+            "shop.`t_ins`\nAFTER\nINSERT ON `shop` . `t`\n  FOR EACH ROW",
+            "`t_ins` AFTER INSERT ON `t` FOR EACH ROW",
+        ] {
+            let (out, report) = filtered(&trigger_dump(header, body));
+            let head = &out[..out.find("BEGIN").unwrap()];
+            assert!(!out.contains("`shop`"), "{out}");
+            assert!(!head.contains("shop.") && !head.contains("shop `"), "{out}");
+            assert!(out.contains(&format!("{body} */;;")), "{out}");
+            assert_eq!(
+                out.contains("`shop_copy`"),
+                header.contains("shop"),
+                "{out}"
+            );
+            assert_eq!(report.source_refs, ["t_ins"], "{header}");
+        }
+
+        // The name of the schema in the header alone is not a reference from a body.
+        let (_, report) = filtered(&trigger_dump(
+            "`shop`.`t_ins` AFTER INSERT ON `shop`.`t` FOR EACH ROW",
+            "SET @a = 1",
+        ));
+        assert!(report.source_refs.is_empty());
+        assert_eq!(report.source_ref_total, 0);
+
+        for header in [
+            "`other`.`t_ins` AFTER INSERT ON `t` FOR EACH ROW",
+            "`t_ins` AFTER INSERT ON `other`.`t` FOR EACH ROW",
+            "`t_ins` AFTER INSERT ON \"shop\".`t` FOR EACH ROW",
+            "`t_ins` SOMETIMES INSERT ON `t` FOR EACH ROW",
+        ] {
+            assert!(refused(&trigger_dump(header, body)), "{header}");
+        }
+
+        // A header that is not over after 4 KiB is held, up to 64 KiB.
+        let long = format!(
+            "`shop`.`t_ins` AFTER INSERT {} ON `shop`.`t` FOR EACH ROW",
+            " ".repeat(10_000)
+        );
+        let (out, _) = filtered(&trigger_dump(&long, body));
+        assert!(!out.contains("`shop`"), "a header of 10 KB");
+        let longer = long.replace(&" ".repeat(10_000), &" ".repeat(70_000));
+        assert!(refused(&trigger_dump(&longer, body)));
+    }
+
+    #[test]
+    fn a_role_definer_of_an_event_is_kept() {
+        let role = EVENT.replace("DEFINER=`root`@`localhost`*/", "DEFINER=`app_role`*/");
+        let (out, report) = filtered(&format!("{role}\n"));
+        assert!(
+            out.contains("DEFINER=`app_role`*/ /*!50106 EVENT `e`"),
+            "{out}"
+        );
+        assert!(out.contains("NOT PRESERVE DISABLE DO"), "{out}");
+        assert_eq!(report.enabled_events, ["e"]);
+        for odd in [
+            EVENT.replace("DEFINER=`root`@`localhost`*/", "DEFINER=`a`@*/"),
+            EVENT.replace("DEFINER=`root`@`localhost`*/", "DEFINER=`a` `b`*/"),
+            EVENT.replace("DEFINER=`root`@`localhost`*/", "DEFINER=a*/"),
+        ] {
+            assert!(refused(&format!("{odd}\n")), "{odd}");
+        }
+        let role_trigger = trigger_dump("`t` AFTER INSERT ON `t` FOR EACH ROW", "SET @a = 1")
+            .replace("DEFINER=`root`@`localhost`*/", "DEFINER=`app_role`*/");
+        assert!(!refused(&role_trigger));
+    }
+
     /// The client's `add_line`, one line at a time and from the client's own
     /// rules, written down apart from the filter: what the client would send
     /// to the server.
@@ -1508,6 +1641,15 @@ mod tests {
                 "CREATE DEFINER=`root`@`localhost` PROCEDURE `p{n}`() BEGIN SELECT {}; END ;;\n",
                 atoms.concat()
             )),
+            2 => (0u32..30, any::<bool>(), prop::collection::vec(atom(), 0..3)).prop_map(
+                |(n, qualified, atoms)| {
+                    let schema = if qualified { "`shop`." } else { "" };
+                    format!(
+                        "/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER {schema}`g{n}` AFTER INSERT ON {schema}`t` FOR EACH ROW BEGIN SELECT {}; END */ ;;\n",
+                        atoms.concat()
+                    )
+                }
+            ),
             2 => Just(format!("{SWITCH} ;;\n")),
             2 => prop::sample::select(vec![
                 "/*!50003 SET @saved_sql_mode = @@sql_mode */ ;;\n",
@@ -1800,6 +1942,14 @@ mod tests {
                 if !engine.mariadb() {
                     load(&engine, &section("shop8"));
                 }
+                load(
+                    &engine,
+                    &section(if engine.mariadb() {
+                        "shop_mariadb"
+                    } else {
+                        "shop_mysql"
+                    }),
+                );
                 load(&engine, &section("weird"));
                 let before = fingerprint(&engine);
                 for (schema, copy) in [("shop", "shop_copy"), ("we`ird db", "weird_copy")] {
@@ -1808,7 +1958,15 @@ mod tests {
                         .unwrap_or_else(|e| panic!("{image} {schema}: {e}"));
                     assert!(report.completed, "{image} {schema}");
                     if schema == "shop" {
-                        assert_eq!(report.source_refs, ["tick"], "{image}");
+                        // The qualified names in the header of a trigger are not references.
+                        let mut refs = report.source_refs.clone();
+                        refs.sort();
+                        let want: &[&str] = if engine.mariadb() {
+                            &["notes", "role_tick", "tick"]
+                        } else {
+                            &["notes", "tick"]
+                        };
+                        assert_eq!(refs, want, "{image}");
                     }
                     let charset = engine.sql(&format!(
                         "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '{schema}'"

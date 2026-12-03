@@ -18,8 +18,8 @@ use lodestore_proto::agent::v1::{
 };
 
 use super::objects::{
-    Catalog, Def, Kind, MAX_OBJECTS, Objects, Side, definer_clause, drop_triggers, journal, read,
-    recreate, recreate_locked, trigger_collation,
+    Catalog, Def, Kind, MAX_OBJECTS, Objects, Side, check_definers, definer_clause, drop_triggers,
+    journal, read, recreate, recreate_locked, trigger_collation,
 };
 use super::restore::{
     CREATE_TIMEOUT, create_sql, drop_own, preflight, query_failed, safe_property,
@@ -616,7 +616,7 @@ impl Run<'_> {
             let after = if def.enabled { " DISABLE" } else { "" };
             events.push_str(&format!(
                 "ALTER {}EVENT {qdb}.{n} RENAME TO {qbefore}.{n}{after};\n",
-                definer_clause(&def.stmt)
+                definer_clause(&def.stmt).map_err(halt)?
             ));
             disabled += usize::from(def.enabled);
         }
@@ -629,7 +629,7 @@ impl Run<'_> {
             };
             events.push_str(&format!(
                 "ALTER {}EVENT {qtemp}.{n} RENAME TO {qdb}.{n}{after};\n",
-                definer_clause(&def.stmt)
+                definer_clause(&def.stmt).map_err(halt)?
             ));
         }
         if !events.is_empty() {
@@ -943,6 +943,11 @@ pub(crate) async fn replace(
         )
         .await;
         return Err(refuse("db_restore_failed", &format!("{why} {removal}")));
+    }
+    if let Err(why) =
+        check_definers(&server, &clients, [&live_catalog, &restored], READ_TIMEOUT).await
+    {
+        return Err(give_up(why).await);
     }
     let finals = (
         props.collation.as_str(),
@@ -1464,7 +1469,7 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
             continue;
         };
         let script = match entry
-            .def(schema)
+            .def()
             .and_then(|def| recreate(schema, collation, &[&def]))
         {
             Ok(script) => script,
@@ -1604,6 +1609,7 @@ mod tests {
             coll_conn: DEFAULT.into(),
             db_coll: Some(collation.into()),
             enabled: false,
+            order: 0,
             stmt: format!(
                 "CREATE TRIGGER `{name}` AFTER INSERT ON `{table}` FOR EACH ROW SET @a = 1"
             )
@@ -1857,6 +1863,7 @@ mod tests {
                 let listed = Listed {
                     name: name.into(),
                     extra: table.into(),
+                    ..Listed::default()
                 };
                 defs.push(parse_row(Kind::Trigger, schema, &listed, &row).unwrap());
             }

@@ -24,7 +24,8 @@
 #     then equal to the source at the time of the snapshot, the changes made since
 #     kept in _before_restore_*, a second replacement from the same snapshot, a
 #     writer during the swap, a real kill -9 of the agent in the middle of it and a
-#     SIGTERM that waits for the end of it;
+#     SIGTERM that waits for the end of it; on MySQL also the two refusals that come before
+#     any change (a schema with a MyISAM table under GTIDs, triggers of two collations);
 #   - the unfinished-restore record that keeps the next replacement away until
 #     it is removed;
 #   - the recovery from the bucket alone: server and agent stopped, `lode restore`,
@@ -350,6 +351,7 @@ load_fixtures() {
     my_sql -e 'SELECT 1' >/dev/null || fail "the administrator cannot sign in to the server"
     fixture mysql.sql shop | my_sql
     [ "$flavor" != mysql ] || fixture mysql.sql shop8 | my_sql
+    fixture mysql.sql "shop_$flavor" | my_sql
     fixture mysql.sql weird | my_sql
     wait_for "the event of shop to run" shop_log_has_rows
   fi
@@ -546,7 +548,7 @@ qstr_pg() {
 
 # my_fingerprint SCHEMA [norm]: SHOW CREATE of every object without the name of the
 # schema, CHECKSUM TABLE and the character set; norm leaves out whether events are on, full the
-# character set in which events were created.
+# character set in which events were created, byhand the collation of the triggers.
 my_fingerprint() {
   local s=$1 mode=${2:-} q ql out='' t ty type name
   q=$(qid "$s")
@@ -568,8 +570,13 @@ my_fingerprint() {
   done < <(my_sql -e "SELECT routine_type, routine_name FROM information_schema.routines WHERE routine_schema = $ql ORDER BY 1, 2")
   while IFS=$'\t' read -r name; do
     [ -n "$name" ] || continue
-    out+="trigger $name: $(my_sql -e "SHOW CREATE TRIGGER $q.$(qid "$name")" | sed -E 's/\t[^\t]*$//')"$'\n'
+    local trg
+    trg=$(my_sql -e "SHOW CREATE TRIGGER $q.$(qid "$name")" | sed -E 's/\t[^\t]*$//')
+    # a schema loaded by hand has no say in the collation a trigger was created under
+    [[ $mode != *byhand* ]] || trg=$(sed -E 's/\t[^\t]*$//' <<<"$trg")
+    out+="trigger $name: $trg"$'\n'
   done < <(my_sql -e "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = $ql ORDER BY 1")
+  out+="trigger order: $(my_sql -e "SELECT event_object_table, action_timing, event_manipulation, action_order, trigger_name FROM information_schema.triggers WHERE trigger_schema = $ql ORDER BY 1, 2, 3, 4")"$'\n'
   while IFS=$'\t' read -r name; do
     [ -n "$name" ] || continue
     local ev
@@ -802,6 +809,75 @@ replace_flow() {
   fi
 }
 
+# schema_names: every schema of the server by name.
+schema_names() {
+  my_sql -e "SELECT schema_name FROM information_schema.schemata ORDER BY 1"
+}
+
+# MySQL with GTIDs on: a schema with a MyISAM table cannot be replaced, and the replacement says
+# so before it changes anything.
+gtid_myisam_flow() {
+  [ "$flavor" = mysql ] || return 0
+  local job state code message fp schemata schemas
+  refresh_listing
+  fp=$(fingerprint "$weird" norm)
+  schemata=$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = $(qstr "$weird")")
+  schemas=$(schema_names)
+  for _ in 1 2; do
+    step_up
+    job=$(restore_db "${snap[$weird]}" replace)
+    state=$(wait_end "$job" 300)
+    api GET "/api/v1/jobs/$job" >"$work/gtid.json"
+    code=$(jq -r '.error_code // ""' "$work/gtid.json")
+    message=$(jq -r '.error_message // ""' "$work/gtid.json")
+    [ "$state" = failed ] && [ "$code" = db_restore_failed ] || { show_job "$job"; fail "expected failed db_restore_failed, got $state $code"; }
+    case $message in
+      *1785*"is not touched"*) ;;
+      *) fail "the refusal does not name error 1785 and say that the database is not touched: $message" ;;
+    esac
+    [ "$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = $(qstr "$weird")")" = "$schemata" ] ||
+      fail "the SCHEMATA row of the schema with the MyISAM table changed"
+    same "the schema with the MyISAM table after the refused replacement" "$fp" "$(fingerprint "$weird" norm)"
+    [ "$(schema_names)" = "$schemas" ] || fail "the refused replacement left a schema behind: $(schema_names)"
+    [ -z "$(record_files)" ] || fail "the refused replacement left a record: $(record_files)"
+  done
+  echo "ok: the replacement of a schema with a MyISAM table stops before it changes anything ($(cut -c1-160 <<<"$message"))"
+}
+
+# MySQL: triggers of a schema made under two default collations cannot be put back while the tables
+# are locked, so the replacement says so first and names them.
+mixed_collation_flow() {
+  [ "$flavor" = mysql ] || return 0
+  local job state code message fp schemata schemas coll source
+  source=$(cat "$work/source-shop.fp")
+  refresh_listing
+  coll=$(my_sql -e "SELECT default_collation_name FROM information_schema.schemata WHERE schema_name = 'shop'")
+  my_sql -e "ALTER DATABASE shop COLLATE utf8mb4_0900_ai_ci; CREATE TRIGGER shop.mixed_extra BEFORE INSERT ON shop.log FOR EACH ROW SET @mixed = 1; ALTER DATABASE shop COLLATE $coll"
+  fp=$(fingerprint shop full)
+  schemata=$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = 'shop'")
+  schemas=$(schema_names)
+  job=$(replace_job)
+  state=$(wait_end "$job" 300)
+  api GET "/api/v1/jobs/$job" >"$work/mixed.json"
+  code=$(jq -r '.error_code // ""' "$work/mixed.json")
+  message=$(jq -r '.error_message // ""' "$work/mixed.json")
+  [ "$state" = failed ] && [ "$code" = db_restore_failed ] || { show_job "$job"; fail "expected failed db_restore_failed, got $state $code"; }
+  case $message in
+    *mixed_extra*orders_touch* | *orders_touch*mixed_extra*) ;;
+    *) fail "the refusal does not name the two triggers: $message" ;;
+  esac
+  case $message in *"is not touched"*) ;; *) fail "the refusal does not say that shop is not touched: $message" ;; esac
+  [ "$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = 'shop'")" = "$schemata" ] || fail "the SCHEMATA row of shop changed"
+  same "shop after the refused replacement" "$fp" "$(fingerprint shop full)"
+  [ "$(schema_names)" = "$schemas" ] || fail "the refused replacement left a schema behind: $(schema_names)"
+  [ -z "$(record_files)" ] || fail "the refused replacement left a record: $(record_files)"
+  echo "ok: triggers of two collations stop the replacement before it changes anything ($(cut -c1-200 <<<"$message"))"
+  my_sql -e "DROP TRIGGER shop.mixed_extra"
+  job=$(replace_job)
+  wait_ok "$job"
+  same "shop after the replacement without the second collation" "$source" "$(fingerprint shop full)"
+}
+
 # interrupted_replace SIGNAL MYSQL_STEP: starts a replacement of shop, signals the agent when the
 # swap has reached the step and prints the job id; the agent is not started again.
 interrupted_replace() {
@@ -934,7 +1010,7 @@ my_checks() {
   [ "$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = 'shop'")" = "$schemata_before" ] ||
     fail "the SCHEMATA row of shop changed when it was restored under another name"
   [ "$(my_sql -e 'SELECT COUNT(*) FROM shop.log')" = "$log_before" ] || fail "the event of shop wrote while shop was restored under another name"
-  events=$(my_sql -e "SELECT status FROM information_schema.events WHERE event_schema = 'shop_binlog'")
+  events=$(my_sql -e "SELECT DISTINCT status FROM information_schema.events WHERE event_schema = 'shop_binlog'")
   case $events in DISABLED | *SLAVESIDE_DISABLED*) ;; *) fail "the events of the copy are '$events', not disabled" ;; esac
   echo "ok: the source schema and its event are untouched, the event of the copy is $events"
   if [ "$flavor" = mysql ]; then
@@ -995,8 +1071,8 @@ bad_credentials() {
 # stopped, `lode restore` reads the snapshot with the password of the repository, then
 # pg_restore or mysql loads it into a new database.
 recover_by_hand() {
-  local expect dir=$work/by-hand header charset collation
-  expect=$(if [ "$kind" = pg ]; then fingerprint shop nodb; else fingerprint shop "full norm"; fi)
+  local expect dir=$work/by-hand header charset collation target=shop_by_hand
+  expect=$(if [ "$kind" = pg ]; then fingerprint shop nodb; else fingerprint shop "full norm byhand"; fi)
   stop_agent
   kill "$server_pid"
   wait "$server_pid" 2>/dev/null || true
@@ -1014,9 +1090,15 @@ recover_by_hand() {
   else
     # database.sql carries no CREATE DATABASE: the default character set of the schema has to be named by hand
     read -r charset collation < <(my_sql -e "SELECT default_character_set_name, default_collation_name FROM information_schema.schemata WHERE schema_name = 'shop'")
-    my_sql -e "CREATE DATABASE shop_by_hand CHARACTER SET $charset COLLATE $collation"
-    my_sql shop_by_hand <"$dir/database.sql"
-    same "shop_by_hand restored by hand" "$expect" "$(fingerprint shop_by_hand "full norm")"
+    # MariaDB keeps the schema in the names of a trigger that was made with it, so a dump with such a
+    # trigger loads only where that schema is the one: shop is dropped and made again.
+    if [ "$flavor" = mariadb ]; then
+      my_sql -e "DROP DATABASE shop"
+      target=shop
+    fi
+    my_sql -e "CREATE DATABASE $target CHARACTER SET $charset COLLATE $collation"
+    my_sql "$target" <"$dir/database.sql"
+    same "$target restored by hand" "$expect" "$(fingerprint "$target" "full norm byhand")"
     header=$(grep -m 1 -E '^-- CHANGE (REPLICATION SOURCE|MASTER) TO ' "$dir/database.sql")
     case $header in
       *"$(jq -r .binlog.file "$work/facts-shop.json")"*"$(jq -r .binlog.pos "$work/facts-shop.json")"*) ;;
@@ -1027,7 +1109,7 @@ recover_by_hand() {
 }
 
 steps=(build start_storage start_server create_repository start_database load_fixtures install_agent
-  start_sampler backup_all restore_into_new my_checks replace_flow kill_flow pending_flow term_flow bad_credentials scan_canary recover_by_hand)
+  start_sampler backup_all restore_into_new my_checks replace_flow gtid_myisam_flow mixed_collation_flow kill_flow pending_flow term_flow bad_credentials scan_canary recover_by_hand)
 [ -z "${E2E_STEPS:-}" ] || read -r -a steps <<<"$E2E_STEPS"
 SECONDS=0
 for name in "${steps[@]}"; do
