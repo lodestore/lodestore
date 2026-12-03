@@ -1686,6 +1686,9 @@ mod tests {
         sent: Vec<Vec<u8>>,
         command: bool,
         split_in_comment: bool,
+        cs: Val,
+        vars: HashMap<String, Val>,
+        bad_charset: Option<String>,
     }
 
     impl Model {
@@ -1703,6 +1706,9 @@ mod tests {
                 sent: Vec::new(),
                 command: false,
                 split_in_comment: false,
+                cs: Val::Text("utf8mb4".into()),
+                vars: HashMap::new(),
+                bad_charset: None,
             };
             for line in input.split(|&b| b == b'\n') {
                 m.line(line);
@@ -1802,6 +1808,7 @@ mod tests {
                 return;
             }
             let text = std::mem::take(&mut self.buffer);
+            self.server(&text);
             let lower = String::from_utf8_lossy(&text).to_ascii_lowercase();
             let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
             let now = (self.no_backslash, self.ansi);
@@ -1816,6 +1823,272 @@ mod tests {
                 self.ansi = list.contains("ansi_quotes");
             }
             self.sent.push(text);
+        }
+    }
+
+    /// What the server holds for a name: a text, `NULL`, or something the
+    /// model does not compute.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Val {
+        Text(String),
+        Null,
+        Unknown,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Tok {
+        Word(String),
+        Ident(String),
+        Str(String),
+        Var(String),
+        Sys(String),
+        Assign,
+        Op(char),
+    }
+
+    /// The text of a literal or quoted name that starts at `start`, and where
+    /// it ends.
+    fn quoted(text: &[u8], start: usize, escapes: bool) -> (String, usize) {
+        let quote = text[start];
+        let mut out = Vec::new();
+        let mut i = start + 1;
+        while i < text.len() {
+            let c = text[i];
+            if c == b'\\' && escapes && quote != b'`' {
+                out.extend(text.get(i + 1));
+                i += 2;
+            } else if c == quote && text.get(i + 1) == Some(&quote) {
+                out.push(quote);
+                i += 2;
+            } else if c == quote {
+                return (String::from_utf8_lossy(&out).into_owned(), i + 1);
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        }
+        (String::from_utf8_lossy(&out).into_owned(), text.len())
+    }
+
+    /// The tokens the server reads out of one statement the client sent:
+    /// comments dropped, executable comments opened when the server runs
+    /// them (every `/*!` for MariaDB, which is the safe reading).
+    fn tokens(text: &[u8], client: Client, no_backslash: bool, ansi: bool) -> Vec<Tok> {
+        let limit = if client == Client::Mariadb {
+            110_400
+        } else {
+            80_400
+        };
+        let at = |k: usize| text.get(k).copied().unwrap_or(0);
+        let name = |from: usize, dots: bool| {
+            let n = text[from.min(text.len())..]
+                .iter()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric() || matches!(**b, b'_' | b'$') || (dots && **b == b'.')
+                })
+                .count();
+            (
+                String::from_utf8_lossy(&text[from..from + n]).to_ascii_lowercase(),
+                from + n,
+            )
+        };
+        let mut toks = Vec::new();
+        let (mut open, mut i) = (0, 0);
+        while i < text.len() {
+            let c = text[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c == b'#'
+                || (c == b'-'
+                    && at(i + 1) == b'-'
+                    && (i + 2 >= text.len() || at(i + 2).is_ascii_whitespace()))
+            {
+                i = text[i..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(text.len(), |p| i + p + 1);
+            } else if c == b'/' && at(i + 1) == b'*' {
+                let plain = at(i + 2) == b'!';
+                if plain || (client == Client::Mariadb && at(i + 2) == b'M' && at(i + 3) == b'!') {
+                    let from = i + if plain { 3 } else { 4 };
+                    let digits = text[from..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    let take = if digits >= 5 { digits.min(6) } else { 0 };
+                    let version: usize = std::str::from_utf8(&text[from..from + take])
+                        .unwrap()
+                        .parse()
+                        .unwrap_or(0);
+                    if version <= limit || (plain && client == Client::Mariadb) {
+                        open += 1;
+                        i = from + take;
+                        continue;
+                    }
+                }
+                i = text[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(text.len(), |p| i + 2 + p + 2);
+            } else if c == b'*' && at(i + 1) == b'/' && open > 0 {
+                open -= 1;
+                i += 2;
+            } else if matches!(c, b'\'' | b'"' | b'`') {
+                let escapes = !no_backslash && !(c == b'"' && ansi);
+                let (text, next) = quoted(text, i, escapes);
+                toks.push(if c == b'`' || (c == b'"' && ansi) {
+                    Tok::Ident(text)
+                } else {
+                    Tok::Str(text)
+                });
+                i = next;
+            } else if c == b'@' && at(i + 1) == b'@' {
+                let (word, next) = name(i + 2, true);
+                toks.push(Tok::Sys(word));
+                i = next;
+            } else if c == b'@' && matches!(at(i + 1), b'\'' | b'"' | b'`') {
+                let (word, next) = quoted(text, i + 1, !no_backslash);
+                toks.push(Tok::Var(word.to_ascii_lowercase()));
+                i = next;
+            } else if c == b'@' {
+                let (word, next) = name(i + 1, true);
+                toks.push(Tok::Var(word));
+                i = next;
+            } else if c == b':' && at(i + 1) == b'=' {
+                toks.push(Tok::Assign);
+                i += 2;
+            } else if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') {
+                let (word, next) = name(i, false);
+                toks.push(Tok::Word(word));
+                i = next;
+            } else {
+                toks.push(Tok::Op(char::from(c)));
+                i += 1;
+            }
+        }
+        toks
+    }
+
+    /// The character sets with one byte per character, and the multibyte ones
+    /// in which no byte of a character is below 0x80.
+    const ONE_BYTE: [&str; 26] = [
+        "armscii8", "ascii", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850", "cp852",
+        "cp866", "dec8", "geostd8", "greek", "hebrew", "hp8", "keybcs2", "koi8r", "koi8u",
+        "latin1", "latin2", "latin5", "latin7", "macce", "macroman", "swe7", "tis620",
+    ];
+    const MULTI_BYTE_SAFE: [&str; 7] = [
+        "utf8mb4", "utf8mb3", "utf8", "ujis", "eucjpms", "euckr", "gb2312",
+    ];
+    const SESSION_NAMES: [&str; 3] = [
+        "character_set_client",
+        "session.character_set_client",
+        "local.character_set_client",
+    ];
+
+    impl Model {
+        /// What the server does to the character set of the session and to
+        /// the user variables when it runs a statement the client sent.
+        fn server(&mut self, text: &[u8]) {
+            let toks = tokens(text, self.client, self.no_backslash, self.ansi);
+            for stmt in toks.split(|t| *t == Tok::Op(';')) {
+                match stmt.first() {
+                    Some(Tok::Word(w)) if w == "create" => {}
+                    Some(Tok::Word(w)) if w == "set" => {
+                        let mut depth = 0;
+                        let mut from = 1;
+                        for (i, t) in stmt.iter().enumerate().skip(1) {
+                            match t {
+                                Tok::Op('(') => depth += 1,
+                                Tok::Op(')') => depth -= 1,
+                                Tok::Op(',') if depth == 0 => {
+                                    self.assignment(&stmt[from..i]);
+                                    from = i + 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.assignment(&stmt[from..]);
+                    }
+                    _ => {
+                        for (i, t) in stmt.iter().enumerate() {
+                            if let (Tok::Var(v), Some(Tok::Assign)) = (t, stmt.get(i + 1)) {
+                                let value = self.value(stmt.get(i + 2..i + 3).unwrap_or(&[]));
+                                self.vars.insert(v.clone(), value);
+                            }
+                        }
+                    }
+                }
+                let safe = match &self.cs {
+                    Val::Text(cs) => {
+                        ONE_BYTE.contains(&cs.as_str()) || MULTI_BYTE_SAFE.contains(&cs.as_str())
+                    }
+                    _ => false,
+                };
+                if !safe && self.bad_charset.is_none() {
+                    self.bad_charset = Some(format!(
+                        "{:?} after {}",
+                        self.cs,
+                        String::from_utf8_lossy(text)
+                    ));
+                }
+            }
+        }
+
+        fn value(&self, v: &[Tok]) -> Val {
+            match v {
+                [Tok::Str(s)] => Val::Text(s.to_ascii_lowercase()),
+                [Tok::Word(w)] if w == "null" => Val::Null,
+                [Tok::Word(w)] if w != "default" => Val::Text(w.clone()),
+                [Tok::Var(n)] => self.vars.get(n).cloned().unwrap_or(Val::Null),
+                [Tok::Sys(s)] if SESSION_NAMES.contains(&s.as_str()) => self.cs.clone(),
+                _ => Val::Unknown,
+            }
+        }
+
+        /// A value for the client's character set; `NULL` is an error of the
+        /// server and leaves it as it was.
+        fn set_cs(&mut self, value: Val) {
+            if value != Val::Null {
+                self.cs = value;
+            }
+        }
+
+        /// One item of a `SET` list.
+        fn assignment(&mut self, part: &[Tok]) {
+            let word = |at: usize| match part.get(at) {
+                Some(Tok::Word(w)) => w.as_str(),
+                _ => "",
+            };
+            let skip = match (word(0), word(1)) {
+                ("names" | "charset", _) => 1,
+                ("character", "set") => 2,
+                _ => 0,
+            };
+            if skip > 0 {
+                let value = self.value(part.get(skip..skip + 1).unwrap_or(&[]));
+                return self.set_cs(value);
+            }
+            let Some(eq) = part
+                .iter()
+                .position(|t| matches!(t, Tok::Op('=') | Tok::Assign))
+            else {
+                return;
+            };
+            let value = self.value(&part[eq + 1..]);
+            match &part[..eq] {
+                [Tok::Var(v)] => {
+                    self.vars.insert(v.clone(), value);
+                }
+                [Tok::Sys(s)] if SESSION_NAMES.contains(&s.as_str()) => self.set_cs(value),
+                [Tok::Word(w)] if w == "character_set_client" => self.set_cs(value),
+                [Tok::Word(scope), Tok::Word(w)]
+                    if matches!(scope.as_str(), "session" | "local")
+                        && w == "character_set_client" =>
+                {
+                    self.set_cs(value)
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1921,6 +2194,98 @@ mod tests {
         ]
     }
 
+    const CHARSETS: [&str; 18] = [
+        "utf8mb4", "utf8", "utf8mb3", "latin1", "ascii", "binary", "cp1251", "koi8r", "ujis",
+        "euckr", "gb2312", "gbk", "sjis", "big5", "cp932", "gb18030", "ucs2", "foo",
+    ];
+
+    /// The spellings of one user variable: quotes in the name, case.
+    const VARIABLES: [&str; 5] = [
+        "@saved_cs_client",
+        "@`saved_cs_client`",
+        "@'saved_cs_client'",
+        "@\"saved_cs_client\"",
+        "@SAVED_CS_Client",
+    ];
+
+    /// What may stand between a variable and its `=`.
+    const GAPS: [&str; 5] = ["", " ", " /* c */ ", " -- c\n", " # c\n"];
+
+    /// Wraps a statement as the dump clients do, or not.
+    fn wrap(statement: String, version: usize) -> String {
+        match version {
+            0 => statement,
+            v => format!("/*!{v} {statement} */"),
+        }
+    }
+
+    /// The statements that set the character set of the session or a user
+    /// variable, in every form the filter has a rule for and in many it has
+    /// not, each ended by `end`.
+    fn charset(end: &'static str) -> impl Strategy<Value = String> {
+        let cs = prop_oneof![
+            4 => prop::sample::select(CHARSETS[..11].to_vec()),
+            1 => prop::sample::select(CHARSETS[11..].to_vec()),
+        ];
+        let version = prop::sample::select(vec![0usize, 40101, 50503, 50003, 99999]);
+        let variable = prop::sample::select(VARIABLES.to_vec());
+        let gap = prop::sample::select(GAPS.to_vec());
+        let saved = prop::sample::select(vec!["@saved_cs_client", "@OLD_CHARACTER_SET_CLIENT"]);
+        let target = prop::sample::select(vec![
+            "character_set_client",
+            "@@character_set_client",
+            "@@session.character_set_client",
+            "SESSION character_set_client",
+            "@@global.character_set_client",
+        ]);
+        let single = (
+            cs.clone(),
+            version.clone(),
+            variable.clone(),
+            gap,
+            saved.clone(),
+            target,
+        )
+            .prop_flat_map(move |(cs, version, variable, gap, saved, target)| {
+                prop::sample::select(vec![
+                    wrap(format!("SET NAMES {cs}"), version),
+                    wrap(format!("SET character_set_client = {cs}"), version),
+                    wrap(format!("SET {target} = {cs}"), version),
+                    wrap(format!("SET {saved} = @@character_set_client"), version),
+                    wrap(
+                        format!("SET {saved} = @@session.character_set_client"),
+                        version,
+                    ),
+                    wrap(
+                        format!("SET {saved} = @@global.character_set_client"),
+                        version,
+                    ),
+                    wrap(format!("SET character_set_client = {saved}"), version),
+                    wrap(format!("SET {variable}{gap}= '{cs}'"), version),
+                    wrap(format!("SET {variable}{gap}:= '{cs}'"), version),
+                    wrap(format!("SET {variable} = {saved}"), version),
+                    format!("INSERT INTO `t` VALUES (7, {variable}{gap}:= '{cs}')"),
+                    wrap(format!("SET @a = 1, character_set_client = {cs}"), version),
+                    wrap("SET character_set_client = @x".into(), version),
+                    wrap(format!("SET CHARACTER SET {cs}"), version),
+                    wrap(format!("SET CHARSET {cs}"), version),
+                    format!("charset {cs}"),
+                ])
+            })
+            .prop_map(move |s| format!("{s}{end}"));
+        // The pairs a dump makes: save, set, change the variable, return.
+        let pair = (cs.clone(), cs, version, variable, saved).prop_map(
+            move |(cs, other, version, variable, saved)| {
+                let save = wrap(format!("SET {saved} = @@character_set_client"), version);
+                let set = wrap(format!("SET character_set_client = {cs}"), version);
+                let change = format!("SET {variable} = '{other}'");
+                let back = wrap(format!("SET character_set_client = {saved}"), version);
+                format!("{save}{end}{set}{end}{change}{end}{back}{end}")
+            },
+        );
+        prop_oneof![1 => single, 4 => pair]
+    }
+
     fn statement() -> impl Strategy<Value = String> {
         prop_oneof![
             4 => (0u32..30, prop::collection::vec(atom(), 0..4)).prop_map(|(n, atoms)| format!(
@@ -1955,15 +2320,16 @@ mod tests {
                 " delimiter ; \n",
                 "\n;;\n",
             ]).prop_map(String::from),
+            1 => charset(" ;;\n"),
         ]
     }
 
     fn item() -> impl Strategy<Value = String> {
         prop_oneof![
-            3 => (0u32..30, text(&["''", "\\'", "\"", "`"]))
+            5 => (0u32..30, text(&["''", "\\'", "\"", "`"]))
                 .prop_map(|(n, s)| format!("INSERT INTO `t` VALUES ({n}, '{s}');\n")),
             1 => Just(format!("{SWITCH} ;\n")),
-            1 => Just("SET @a = 1;\n".to_string()),
+            2 => Just("SET @a = 1;\n".to_string()),
             4 => prop::collection::vec(statement(), 1..5)
                 .prop_map(|v| format!("DELIMITER ;;\n{}DELIMITER ;\n", v.concat())),
             1 => prop::sample::select(vec![
@@ -1973,6 +2339,7 @@ mod tests {
                 "\\g\n",
                 "delimiter ;;\n",
             ]).prop_map(String::from),
+            1 => charset(";\n"),
         ]
     }
 
@@ -2034,6 +2401,11 @@ mod tests {
             !model.split_in_comment,
             "a delimiter inside an executable comment got through"
         );
+        prop_assert!(
+            model.bad_charset.is_none(),
+            "the session left the allowed character sets: {:?}",
+            model.bad_charset
+        );
         for sent in &model.sent {
             prop_assert!(!touches_source(sent), "{}", String::from_utf8_lossy(sent));
         }
@@ -2080,7 +2452,7 @@ mod tests {
 
     fn fixture() -> String {
         format!(
-            "{MYSQL_HEAD}INSERT INTO `t` VALUES ('{}');\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\nDELIMITER ;\n-- Dump completed\n",
+            "{MYSQL_HEAD}INSERT INTO `t` VALUES ('{}');\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\n/*!50003 SET @saved_cs_client = @@character_set_client */ ;;\n/*!50003 SET character_set_client = latin1 */ ;;\nSET @saved_cs_client = 'gbk' ;;\n/*!50003 SET character_set_client = @saved_cs_client */ ;;\nDELIMITER ;\n-- Dump completed\n",
             "x".repeat(5000),
             "1,".repeat(3000)
         )
@@ -2295,6 +2667,90 @@ mod tests {
                 .filter(|s| !after_comments(s, client).trim().is_empty())
                 .map(|s| key(s.as_bytes(), client))
                 .collect()
+        }
+
+        /// A routine made by a client in gbk, the body of which holds the
+        /// character `0x95 0x5C` (the second byte is a backslash): the dump
+        /// clients print the character set the routine was made in, and the
+        /// filter refuses it before the statement.
+        #[test]
+        #[ignore = "needs docker"]
+        fn a_dump_of_an_object_made_in_gbk_is_refused() {
+            use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
+
+            let mut script = b"DELIMITER ;;\nCREATE PROCEDURE `p`() BEGIN SELECT '".to_vec();
+            script.extend_from_slice(&[0x95, 0x5c]);
+            script.extend_from_slice(b"' AS `c`; END ;;\n");
+            for image in [IMAGE_MYSQL_8_4, IMAGE_MARIADB_11_4] {
+                let engine = start(image, &[]);
+                engine.sql("CREATE DATABASE `shop`");
+                let made =
+                    engine.client(&script, &["--default-character-set=gbk", "--database=shop"]);
+                assert!(
+                    made.status.success(),
+                    "{image}: {}",
+                    String::from_utf8_lossy(&made.stderr)
+                );
+                let dump = dump(&engine, "shop");
+                let text = String::from_utf8_lossy(&dump);
+                let set: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.contains("SET character_set_client"))
+                    .collect();
+                eprintln!("{image}: {set:?}");
+                assert!(set.iter().any(|l| l.contains("gbk")), "{image}: {set:?}");
+                let why = filter_dump(&engine, &dump, "shop", "shop_copy")
+                    .err()
+                    .unwrap_or_else(|| panic!("{image}: the dump of a gbk object was accepted"));
+                assert!(why.to_string().contains("gbk"), "{image}: {why}");
+            }
+        }
+
+        /// The allow-list against the character sets the servers have: every
+        /// one-byte set passes and the multibyte ones that pass are those
+        /// in which no byte of a character is below 0x80.
+        #[test]
+        #[ignore = "needs docker"]
+        fn the_allowlist_covers_the_charsets_of_the_server() {
+            use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
+
+            const MULTI_BYTE_SAFE: [&str; 6] =
+                ["utf8mb4", "utf8mb3", "ujis", "eucjpms", "euckr", "gb2312"];
+            const REFUSED: [&str; 5] = ["big5", "cp932", "gbk", "sjis", "gb18030"];
+            for image in [IMAGE_MYSQL_8_4, IMAGE_MARIADB_11_4] {
+                let engine = start(image, &[]);
+                let rows = engine.sql(
+                    "SELECT CHARACTER_SET_NAME, MAXLEN FROM information_schema.CHARACTER_SETS ORDER BY 1",
+                );
+                let mut seen = Vec::new();
+                for row in rows.lines() {
+                    let (name, maxlen) = row.split_once('\t').expect("a row of two columns");
+                    let ok = session_charset_ok(name);
+                    if maxlen == "1" {
+                        assert!(ok, "{image}: the one-byte {name} is refused");
+                    } else {
+                        assert_eq!(ok, MULTI_BYTE_SAFE.contains(&name), "{image}: {name}");
+                    }
+                    seen.push(name.to_string());
+                }
+                for name in REFUSED {
+                    assert!(!session_charset_ok(name), "{image}: {name} passes");
+                }
+                assert!(
+                    REFUSED
+                        .iter()
+                        .filter(|n| seen.iter().any(|s| s == *n))
+                        .count()
+                        >= 4,
+                    "{image}: {seen:?}"
+                );
+                for name in MULTI_BYTE_SAFE {
+                    assert!(
+                        seen.iter().any(|s| s == name),
+                        "{image}: {name} is not a character set of the server"
+                    );
+                }
+            }
         }
 
         /// What the real clients do with the constructs the filter refuses:
