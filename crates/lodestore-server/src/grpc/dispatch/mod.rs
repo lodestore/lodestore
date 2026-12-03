@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::RepositoryUnavailable;
 use crate::db::now_ms;
 use crate::grpc::registry::{
-    CAP_GC, CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM, CAP_LIMITS, CAP_RESTORE,
+    CAP_DB_RESTORE, CAP_GC, CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM, CAP_LIMITS, CAP_RESTORE,
 };
 use crate::jobs::guest_restore::REPLACE_TTL_MS;
 use crate::jobs::restore::{GuestRestoreKind, RestoreRecord};
@@ -26,7 +26,7 @@ use crate::jobs::source_of;
 use crate::maintenance::attest::load_distrusted;
 use crate::maintenance::gc::db as gc_db;
 use crate::repos::db::server_access_checked;
-use crate::sources::{self, Guest, is_fresh, select::Selection};
+use crate::sources::{self, Db, DbServer, Discovery, Guest, is_fresh, select::Selection};
 use crate::state::AppState;
 
 const KIND_RESTORE: &str = "restore";
@@ -238,11 +238,24 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 .await?;
                 continue;
             }
+            if record.as_ref().is_some_and(|r| r.database.is_some())
+                && !state.registry.supports(&host_id, CAP_DB_RESTORE)
+            {
+                fail_job(
+                    state,
+                    &job_id,
+                    "restore_agent_outdated",
+                    "Update the agent on this host to restore databases to it.",
+                )
+                .await?;
+                continue;
+            }
             let queued_at: i64 = row.try_get("queued_at")?;
-            if record
-                .as_ref()
-                .and_then(|r| r.guest.as_ref())
-                .is_some_and(|g| g.replace)
+            let replaces = |r: &RestoreRecord| {
+                r.guest.as_ref().is_some_and(|g| g.replace)
+                    || r.database.as_ref().is_some_and(|d| d.replace)
+            };
+            if record.as_ref().is_some_and(replaces)
                 && now_ms().saturating_sub(queued_at) > REPLACE_TTL_MS
             {
                 fail_job(
@@ -286,13 +299,11 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                         spec.max_runtime_s = DEFAULT_MAX_RUNTIME.as_secs();
                     }
                     match source_of(&spec) {
-                        Ok(Some(source))
-                            if matches!(source, Source::ProxmoxCt(_) | Source::ProxmoxVm(_)) =>
-                        {
+                        Ok(Some(source)) => {
                             let source_ref: String = row.try_get("source_ref")?;
                             let meta: Option<String> = row.try_get("source_meta_json")?;
                             let queued_at: i64 = row.try_get("queued_at")?;
-                            match prepare_guest_job(
+                            match prepare_instance_job(
                                 state,
                                 &job_id,
                                 &host_id,
@@ -325,22 +336,6 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                                     }
                                     spec.instance = Some(instance);
                                 }
-                            }
-                        }
-                        Ok(Some(source)) => {
-                            if let Some((code, message)) =
-                                source_gate(state, &host_id, &source, row.try_get("queued_at")?)
-                                    .await?
-                            {
-                                fail_job_with_detail(
-                                    state,
-                                    &job_id,
-                                    code,
-                                    &message,
-                                    source.type_name(),
-                                )
-                                .await?;
-                                continue;
                             }
                         }
                         Ok(None) => {}
@@ -572,6 +567,14 @@ async fn fail_with(
     Ok(())
 }
 
+fn instance_noun(source_type: &str) -> &'static str {
+    match source_type {
+        "proxmox-vm" => "virtual machine",
+        "proxmox-ct" => "container",
+        _ => "database",
+    }
+}
+
 fn source_noun(source_type: &str) -> &'static str {
     match source_type {
         "proxmox-vm" => "virtual machines",
@@ -607,10 +610,11 @@ enum GuestStep {
     Go(SourceInstance),
 }
 
-/// A container job is one instance. The job of a selector is expanded into one
-/// job per selected container once the node has listed its containers after the
-/// job was queued; the keys come from the stored list, never from the agent.
-async fn prepare_guest_job(
+/// An instance job names its instance. The job of a selector is expanded into one
+/// job per selected container, virtual machine or database once the host has listed
+/// them after the job was queued; the keys come from the stored list, never from
+/// the agent.
+async fn prepare_instance_job(
     state: &AppState,
     job_id: &str,
     host_id: &str,
@@ -619,6 +623,7 @@ async fn prepare_guest_job(
     queued_at: i64,
 ) -> anyhow::Result<GuestStep> {
     let source_type = source.type_name();
+    let noun = source_noun(source_type);
     let fail = |code: &'static str, message: String| async move {
         fail_job_with_detail(state, job_id, code, &message, source_type).await?;
         Ok::<_, anyhow::Error>(GuestStep::Done)
@@ -633,7 +638,9 @@ async fn prepare_guest_job(
         is_fresh(s.collected_at, now)
             && (instance || s.collected_at.is_some_and(|at| at >= queued_at))
     });
-    if let Some(node) = listed.and_then(|s| s.discovery.proxmox.as_ref())
+    let guests = matches!(source, Source::ProxmoxCt(_) | Source::ProxmoxVm(_));
+    if guests
+        && let Some(node) = listed.and_then(|s| s.discovery.proxmox.as_ref())
         && !node.plugin_installed
     {
         let hostname: String = sqlx::query("SELECT hostname FROM agents WHERE id = $1")
@@ -650,11 +657,15 @@ async fn prepare_guest_job(
         .await;
     }
     if instance {
-        let vmid = meta_json
-            .and_then(|json| {
-                serde_json::from_str::<std::collections::BTreeMap<String, String>>(json).ok()
-            })
-            .and_then(|meta| meta.get("vmid")?.parse().ok());
+        let vmid = if guests {
+            meta_json
+                .and_then(|json| {
+                    serde_json::from_str::<std::collections::BTreeMap<String, String>>(json).ok()
+                })
+                .and_then(|meta| meta.get("vmid")?.parse().ok())
+        } else {
+            Some(0)
+        };
         return Ok(match vmid {
             Some(vmid) => GuestStep::Go(SourceInstance {
                 key: source_ref.to_string(),
@@ -667,30 +678,42 @@ async fn prepare_guest_job(
         Selection::NoSource | Selection::Nothing => {
             fail(
                 "source_not_found",
-                "No containers were found on this host, or the policy selects none of them."
-                    .to_string(),
+                format!("No {noun} were found on this host, or the policy selects none of them."),
             )
             .await
         }
         Selection::Unknown if now.saturating_sub(queued_at) > GUEST_FACTS_WAIT_MS => {
             fail(
                 "source_unknown",
-                "The agent has not listed its containers since the job was queued.".to_string(),
+                format!("The agent has not listed its {noun} since the job was queued."),
             )
             .await
         }
         Selection::Unknown => Ok(GuestStep::Wait),
-        Selection::Some { keys, .. } => {
-            let guests: Vec<&Guest> = listed
-                .and_then(|s| s.discovery.proxmox.as_ref())
-                .into_iter()
-                .flat_map(|p| &p.guests)
-                .filter(|g| keys.contains(&g.key))
-                .collect();
-            Ok(match expand_guest_job(state, job_id, &guests).await? {
-                Some(instance) => GuestStep::Go(instance),
-                None => GuestStep::Done,
-            })
+        Selection::Some { keys, complete } => {
+            let gap = listed.and_then(|s| {
+                sources::select::db_gap(source, &s.discovery, complete)
+                    .map(|(code, message)| (&s.discovery, code, message))
+            });
+            if let Some((found, code, message)) = gap {
+                fail_selector_with_jobs(
+                    state,
+                    job_id,
+                    (source_type, code, &message),
+                    (found, &keys),
+                )
+                .await?;
+                return Ok(GuestStep::Done);
+            }
+            let planned = listed
+                .map(|s| planned_instances(&s.discovery, &keys))
+                .unwrap_or_default();
+            Ok(
+                match expand_planned(state, job_id, source_type, &planned).await? {
+                    Some(instance) => GuestStep::Go(instance),
+                    None => GuestStep::Done,
+                },
+            )
         }
     }
 }
@@ -704,6 +727,51 @@ pub(crate) fn guest_meta(guest: &Guest) -> String {
     serde_json::to_string(&meta).unwrap_or_default()
 }
 
+/// What the signed provenance record and the label of the snapshot of a database say about it;
+/// the server writes it from the stored list, the agent's job never carries it.
+pub(crate) fn db_meta(server: &DbServer, db: &Db) -> String {
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert("database", db.name.clone());
+    meta.insert("engine", server.engine.as_str().to_string());
+    if let Some(version) = &server.version {
+        meta.insert("server_version", version.clone());
+    }
+    serde_json::to_string(&meta).unwrap_or_default()
+}
+
+/// An instance a selector job expands to, as the stored list describes it.
+struct Planned {
+    key: String,
+    meta: String,
+    vmid: u32,
+}
+
+fn planned_instances(found: &Discovery, keys: &[String]) -> Vec<Planned> {
+    let guests = found
+        .proxmox
+        .iter()
+        .flat_map(|p| &p.guests)
+        .filter(|g| keys.contains(&g.key))
+        .map(|g| Planned {
+            key: g.key.clone(),
+            meta: guest_meta(g),
+            vmid: g.vmid,
+        });
+    let databases = found.servers.iter().flat_map(|server| {
+        server
+            .databases
+            .iter()
+            .flatten()
+            .filter(|d| keys.contains(&d.key))
+            .map(move |d| Planned {
+                key: d.key.clone(),
+                meta: db_meta(server, d),
+                vmid: 0,
+            })
+    });
+    guests.chain(databases).collect()
+}
+
 /// The selector job becomes the job of the first selected container without an
 /// active job; the others get queued jobs of their own with the same policy,
 /// spec, origin and queue time. `None`: every selected container is already in
@@ -715,16 +783,133 @@ pub async fn expand_guest_job(
     job_id: &str,
     guests: &[&Guest],
 ) -> anyhow::Result<Option<SourceInstance>> {
-    match expand_selector(state, job_id, guests).await {
+    let source_type = match guests.first().map(|g| g.kind) {
+        Some(sources::GuestType::Vm) => "proxmox-vm",
+        _ => "proxmox-ct",
+    };
+    let planned: Vec<Planned> = guests
+        .iter()
+        .map(|g| Planned {
+            key: g.key.clone(),
+            meta: guest_meta(g),
+            vmid: g.vmid,
+        })
+        .collect();
+    expand_planned(state, job_id, source_type, &planned).await
+}
+
+async fn expand_planned(
+    state: &AppState,
+    job_id: &str,
+    source_type: &str,
+    planned: &[Planned],
+) -> anyhow::Result<Option<SourceInstance>> {
+    match expand_selector(state, job_id, source_type, planned).await {
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(None),
         result => Ok(result?),
     }
 }
 
+/// The planned instances without an active job of the policy on this host.
+async fn free_instances<'a>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    (host_id, policy_id): (&str, &Option<String>),
+    job_id: &str,
+    planned: &'a [Planned],
+) -> sqlx::Result<Vec<&'a Planned>> {
+    let mut free = Vec::new();
+    for instance in planned {
+        let busy = sqlx::query(
+            "SELECT 1 FROM jobs WHERE host_id = $1 AND policy_id = $2 AND source_ref = $3 \
+             AND state IN ('queued', 'assigned', 'running') AND id <> $4",
+        )
+        .bind(host_id)
+        .bind(policy_id)
+        .bind(&instance.key)
+        .bind(job_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some();
+        if !busy {
+            free.push(instance);
+        }
+    }
+    Ok(free)
+}
+
+/// A run whose selection missed databases: every database that was found gets a job of its own
+/// and the selector job fails, so the run does not read as a success. One transaction, and only
+/// for a selector that is still queued.
+#[doc(hidden)]
+pub async fn fail_selector_with_jobs(
+    state: &AppState,
+    job_id: &str,
+    (source_type, code, message): (&str, &str, &str),
+    (found, keys): (&Discovery, &[String]),
+) -> anyhow::Result<()> {
+    let planned = planned_instances(found, keys);
+    match selector_gap(state, job_id, (source_type, code, message), &planned).await {
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+async fn selector_gap(
+    state: &AppState,
+    job_id: &str,
+    (source_type, code, message): (&str, &str, &str),
+    planned: &[Planned],
+) -> sqlx::Result<()> {
+    let mut tx = state.db.pool.begin().await?;
+    let Some(row) = sqlx::query(
+        "SELECT host_id, policy_id, policy_name, spec, queued_at, origin FROM jobs \
+         WHERE id = $1 AND state = 'queued' AND source_ref = ''",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let host_id: String = row.try_get("host_id")?;
+    let policy_id: Option<String> = row.try_get("policy_id")?;
+    let policy_name: Option<String> = row.try_get("policy_name")?;
+    let spec: Vec<u8> = row.try_get("spec")?;
+    let queued_at: i64 = row.try_get("queued_at")?;
+    let origin: String = row.try_get("origin")?;
+    for instance in free_instances(&mut tx, (&host_id, &policy_id), job_id, planned).await? {
+        insert_instance_job(
+            &mut tx,
+            (&host_id, &policy_id, &policy_name),
+            (&spec, queued_at, &origin),
+            (&instance.key, &instance.meta),
+        )
+        .await?;
+    }
+    let detail = serde_json::json!({ "source_type": source_type }).to_string();
+    let failed = sqlx::query(
+        "UPDATE jobs SET state = 'failed', finished_at = $1, error_code = $2, error_message = $3, \
+         error_detail_json = $4 WHERE id = $5 AND state = 'queued' AND source_ref = ''",
+    )
+    .bind(now_ms())
+    .bind(code)
+    .bind(message)
+    .bind(detail)
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if failed == 1 {
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 async fn expand_selector(
     state: &AppState,
     job_id: &str,
-    guests: &[&Guest],
+    source_type: &str,
+    planned: &[Planned],
 ) -> sqlx::Result<Option<SourceInstance>> {
     let mut tx = state.db.pool.begin().await?;
     let Some(row) = sqlx::query(
@@ -739,30 +924,17 @@ async fn expand_selector(
     };
     let host_id: String = row.try_get("host_id")?;
     let policy_id: Option<String> = row.try_get("policy_id")?;
-    let mut free = Vec::new();
-    for guest in guests {
-        let busy = sqlx::query(
-            "SELECT 1 FROM jobs WHERE host_id = $1 AND policy_id = $2 AND source_ref = $3 \
-             AND state IN ('queued', 'assigned', 'running') AND id <> $4",
-        )
-        .bind(&host_id)
-        .bind(&policy_id)
-        .bind(&guest.key)
-        .bind(job_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-        if !busy {
-            free.push(*guest);
-        }
-    }
+    let free = free_instances(&mut tx, (&host_id, &policy_id), job_id, planned).await?;
     let Some((first, rest)) = free.split_first() else {
         sqlx::query(
             "UPDATE jobs SET state = 'cancelled', finished_at = $1, error_code = 'coalesced', \
-             error_message = 'Every selected container already has a job in progress.' \
-             WHERE id = $2 AND state = 'queued' AND source_ref = ''",
+             error_message = $2 WHERE id = $3 AND state = 'queued' AND source_ref = ''",
         )
         .bind(now_ms())
+        .bind(format!(
+            "Every selected {} already has a job in progress.",
+            instance_noun(source_type)
+        ))
         .bind(job_id)
         .execute(&mut *tx)
         .await?;
@@ -778,7 +950,7 @@ async fn expand_selector(
          WHERE id = $3 AND state = 'queued' AND source_ref = ''",
     )
     .bind(&first.key)
-    .bind(guest_meta(first))
+    .bind(&first.meta)
     .bind(job_id)
     .execute(&mut *tx)
     .await?
@@ -786,12 +958,12 @@ async fn expand_selector(
     if claimed == 0 {
         return Ok(None);
     }
-    for guest in rest {
-        insert_guest_job(
+    for instance in rest {
+        insert_instance_job(
             &mut tx,
             (&host_id, &policy_id, &policy_name),
             (&spec, queued_at, &origin),
-            guest,
+            (&instance.key, &instance.meta),
         )
         .await?;
     }
@@ -880,11 +1052,11 @@ async fn redispatch_guest(state: &AppState, job_id: &str) -> anyhow::Result<()> 
             continue;
         }
         let mut tx = state.db.pool.begin().await?;
-        insert_guest_job(
+        insert_instance_job(
             &mut tx,
             (&host_id, &Some(policy_id.clone()), &policy_name),
             (&spec, queued_at, &origin),
-            guest,
+            (&guest.key, &guest_meta(guest)),
         )
         .await?;
         tx.commit().await?;
@@ -892,11 +1064,11 @@ async fn redispatch_guest(state: &AppState, job_id: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-pub(crate) async fn insert_guest_job(
+pub(crate) async fn insert_instance_job(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     (host_id, policy_id, policy_name): (&str, &Option<String>, &Option<String>),
     (spec, queued_at, origin): (&[u8], i64, &str),
-    guest: &Guest,
+    (key, meta): (&str, &str),
 ) -> sqlx::Result<bool> {
     let inserted = sqlx::query(
         "INSERT INTO jobs (id, host_id, policy_id, policy_name, source, state, spec, \
@@ -910,41 +1082,12 @@ pub(crate) async fn insert_guest_job(
     .bind(spec.to_vec())
     .bind(queued_at)
     .bind(origin)
-    .bind(&guest.key)
-    .bind(guest_meta(guest))
+    .bind(key)
+    .bind(meta)
     .execute(&mut **tx)
     .await?
     .rows_affected();
     Ok(inserted == 1)
-}
-
-/// Why a job for a source that is not files must not reach the agent: the agent
-/// cannot back the type up, or a fresh, complete list collected after the job
-/// was queued shows nothing to back up. Stale, unknown, partial or older data
-/// sends the job on: a guest or database made just before the job may not be
-/// listed yet, and the agent checks again.
-async fn source_gate(
-    state: &AppState,
-    host_id: &str,
-    source: &Source,
-    queued_at: i64,
-) -> anyhow::Result<Option<(&'static str, String)>> {
-    if let Some(refusal) = capability_refusal(state, host_id, source) {
-        return Ok(Some(refusal));
-    }
-    let noun = source_noun(source.type_name());
-    let stored = sources::load(state, host_id)
-        .await?
-        .filter(|s| s.collected_at.is_some_and(|at| at >= queued_at));
-    Ok(
-        match sources::select::select(source, stored.as_ref(), now_ms()) {
-            Selection::NoSource | Selection::Nothing => Some((
-                "source_not_found",
-                format!("No {noun} were found on this host, or the policy selects none of them."),
-            )),
-            Selection::Unknown | Selection::Some { .. } => None,
-        },
-    )
 }
 
 async fn log_limits_ignored(state: &AppState, job_id: &str) -> anyhow::Result<()> {

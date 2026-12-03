@@ -1,7 +1,8 @@
 use anyhow::Result;
 use lodestore_format::index::hex32;
-use lodestore_format::provenance::Signer;
-use lodestore_format::source::SourceType;
+use lodestore_format::provenance::{ProvenanceSet, Signer};
+use lodestore_format::snapshot::SnapshotEntry;
+use lodestore_format::source::{self, Meta, SourceType};
 use serde::Serialize;
 
 use crate::cli::{SecretArgs, UsageError};
@@ -22,11 +23,29 @@ struct SnapshotJson<'a> {
     verified_by: Option<&'static str>,
     source_type: &'static str,
     source_label: Option<String>,
+    source_meta: Option<Meta>,
 }
 
 #[derive(Serialize)]
 struct SnapshotsJson<'a> {
     snapshots: Vec<SnapshotJson<'a>>,
+}
+
+/// What the signed record and the snapshot itself say about a source that is not files: the
+/// snapshot's own properties (a database's encoding, collation, locale and dump tool) as the agent
+/// wrote them, under what the signed record says; `None` for a snapshot with no signed source.
+fn source_meta(provenance: &ProvenanceSet, entry: &SnapshotEntry) -> Option<Meta> {
+    let key = provenance.source_of(&entry.id);
+    if key.is_files() {
+        return None;
+    }
+    let (_, signed) = source::decode(provenance.get(&entry.id)?.source.as_ref()).ok()?;
+    let mut meta = match source::decode(entry.snapshot.source.as_ref()) {
+        Ok((claimed, meta)) if claimed == key => meta,
+        _ => Meta::new(),
+    };
+    meta.extend(signed);
+    Some(meta)
 }
 
 pub async fn run(
@@ -78,6 +97,7 @@ pub async fn run(
                     verified_by: verified_by(&e.id),
                     source_type: provenance.source_of(&e.id).kind().as_str(),
                     source_label: provenance.label_of(&e.id),
+                    source_meta: source_meta(&provenance, e),
                 }
             })
             .collect();
@@ -96,8 +116,18 @@ pub async fn run(
             (true, Some(_)) => "  owner",
             (true, None) => "  unverified",
         };
+        let key = provenance.source_of(&entry.id);
+        let source = if key.is_files() {
+            String::new()
+        } else {
+            let label = provenance
+                .label_of(&entry.id)
+                .map(|l| format!("  {}", l.replace(|c: char| c.is_control(), "?")))
+                .unwrap_or_default();
+            format!("  {key}{label}")
+        };
         println!(
-            "{}  {}  {}  {}{mark}",
+            "{}  {}  {}  {}{mark}{source}",
             &hex32(&entry.id)[..8],
             utc(snap.time.as_ref()),
             String::from_utf8_lossy(&snap.hostname),

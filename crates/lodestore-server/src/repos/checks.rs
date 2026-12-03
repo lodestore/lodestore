@@ -102,7 +102,7 @@ pub fn check_agent_options(
         .find_map(|(k, v)| (!names.contains(&k.as_str()) || v.is_empty()).then_some(k))
     {
         return Err(ApiError::Validation(format!(
-            "{backend} agent_options support only: {}; `{name}` is not accepted or is empty",
+            "The agent_options of {backend} support only: {}; `{name}` is not accepted or is empty",
             names.join(", ")
         )));
     }

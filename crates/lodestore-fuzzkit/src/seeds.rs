@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use lodestore_format::crypto::{BLOB_TYPE_TREE, BlobId};
+use lodestore_format::db::{BinlogState, DbEngine, DbMeta, GlobalsMode, NonTx, NonTxMode};
 use lodestore_format::image::{FullReason, ImageState, ReadMode};
 use lodestore_format::index::open_shard;
 use lodestore_format::pack::{ENTRY_LEN, PACK_MAGIC, PACK_PREFIX_LEN, read_pack_header};
@@ -404,6 +405,93 @@ fn vm_dir(name: &[u8]) -> Node {
     }
 }
 
+fn db_file(name: &[u8]) -> Node {
+    Node {
+        name: name.to_vec(),
+        r#type: NodeType::File as i32,
+        mode: 0o600,
+        size: 1 << 20,
+        ..Default::default()
+    }
+}
+
+/// The manifest, the source and the root of a PostgreSQL and of a MariaDB
+/// snapshot, as `Writer::backup_db` writes them.
+fn db_layout_seeds() -> lodestore_format::Result<Seeds> {
+    let mut out = Seeds::new();
+    let postgres = DbMeta {
+        engine: DbEngine::Postgres,
+        database: "app".to_owned(),
+        server_version: "16.4".to_owned(),
+        port: 5432,
+        client_tool: "pg_dump".to_owned(),
+        client_version: "16.4".to_owned(),
+        db_size: 1 << 30,
+        create: [("encoding".to_owned(), "UTF8".to_owned())].into(),
+        globals: Some(GlobalsMode::Full),
+        binlog: None,
+        nontx: None,
+        owner: Some("app".to_owned()),
+        public_privs: Some("CTc".to_owned()),
+        db_extra: Vec::new(),
+    };
+    let maria = DbMeta {
+        engine: DbEngine::Mariadb,
+        database: "shop".to_owned(),
+        server_version: "11.4.2".to_owned(),
+        port: 3306,
+        client_tool: "mariadb-dump".to_owned(),
+        client_version: "11.4.2".to_owned(),
+        db_size: 1 << 20,
+        create: [("charset".to_owned(), "utf8mb4".to_owned())].into(),
+        globals: None,
+        binlog: Some(BinlogState::On {
+            file: "mysql-bin.000001".to_owned(),
+            pos: 4,
+            gtid: Some("0-1-2".to_owned()),
+            gtid_in_dump: true,
+        }),
+        nontx: Some(NonTx {
+            mode: NonTxMode::Warn,
+            total: 1,
+            tables: vec!["logs(MyISAM)".to_owned()],
+        }),
+        owner: None,
+        public_privs: None,
+        db_extra: Vec::new(),
+    };
+    let cases = [
+        (
+            SourceKey::postgres(7_300_000_000_000_000_001, 16384)?,
+            postgres,
+            [b"/database.dump".to_vec(), b"/globals.sql".to_vec()],
+            [b"database.dump".as_slice(), b"globals.sql".as_slice()],
+        ),
+        (
+            SourceKey::mysql("0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d", "shop")?,
+            maria,
+            [b"/database.sql".to_vec(), b"/grants.sql".to_vec()],
+            [b"database.sql".as_slice(), b"grants.sql".as_slice()],
+        ),
+    ];
+    for (key, meta, paths, names) in cases {
+        if let Some(source) = source::encode(&key, &meta.to_meta()?)? {
+            out.push(("db_layout", source.encode_to_vec()));
+            let snapshot = Snapshot {
+                paths: paths.to_vec(),
+                source: Some(source),
+                ..Default::default()
+            };
+            out.push(("db_layout", snapshot.encode_to_vec()));
+        }
+        let root = Tree {
+            nodes: names.iter().map(|name| db_file(name)).collect(),
+        };
+        out.push(("db_layout", root.encode_to_vec()));
+    }
+    Ok(out)
+}
+
 /// A manifest, its source, a top tree, a `/config` listing and a disk list
 /// that a snapshot of a VM holds.
 fn vm_layout_seeds() -> lodestore_format::Result<Seeds> {
@@ -776,6 +864,7 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
     ));
     out.extend(listing_seeds());
     out.extend(vm_layout_seeds().map_err(|e| format!("VM layout seeds: {e}"))?);
+    out.extend(db_layout_seeds().map_err(|e| format!("database layout seeds: {e}"))?);
     out.extend(nbd_transcripts()?);
     out.extend(
         restore_plan_seeds()

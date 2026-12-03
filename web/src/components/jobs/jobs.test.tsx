@@ -1624,7 +1624,7 @@ describe("Container backup job errors", () => {
 			"guest_not_local",
 			/The container is not on web-1, so nothing was backed up\./,
 		],
-		["source_unknown", /The agent on web-1 has not listed its containers/],
+		["source_unknown", /The agent on web-1 has not listed its sources/],
 		["ct_mode_mismatch", /backed up in a mode Lodestore did not expect/],
 	])("explains %s", async (code, text) => {
 		mockJob(
@@ -1634,7 +1634,22 @@ describe("Container backup job errors", () => {
 		expect(await screen.findByRole("alert")).toHaveTextContent(text);
 	});
 
-	it("says every selected container already has a job when the run coalesced", async () => {
+	it("names the kind of source the agent has not listed", async () => {
+		mockJob(
+			makeDetail({
+				state: "failed",
+				error_code: "source_unknown",
+				error_message: "x",
+				error_detail: { source_type: "postgres" },
+			}),
+		);
+		await openJob();
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			/has not listed its PostgreSQL databases since the job was queued/,
+		);
+	});
+
+	it("says every selected source already has a job when the run coalesced", async () => {
 		mockJob(
 			makeDetail({
 				state: "cancelled",
@@ -1645,9 +1660,269 @@ describe("Container backup job errors", () => {
 		await openJob();
 		expect(
 			await screen.findByText(
-				"Every selected container already has a job in progress.",
+				"Every selected source already has a job in progress.",
 			),
 		).toBeVisible();
+	});
+});
+
+function makeDbRestore(
+	over: Partial<JobDetail> = {},
+	info: Partial<
+		NonNullable<NonNullable<JobDetail["restore"]>["database"]>
+	> = {},
+): JobDetail {
+	const base = makeRestore();
+	return makeRestore({
+		hostname: "db1",
+		restore: {
+			...base.restore,
+			source_host_key: "host-1",
+			source_hostname: "db1",
+			destination: "",
+			database: {
+				cross_host: false,
+				database: "shop_copy",
+				engine: "postgres",
+				port: 5432,
+				replace: false,
+				server_id: "srv-1",
+				source_database: "shop",
+				source_hostname: "db1",
+				...info,
+			},
+		} as NonNullable<JobDetail["restore"]>,
+		...over,
+	});
+}
+
+describe("Database restore job page", () => {
+	it("names what the restore did", async () => {
+		mockJob(
+			makeDbRestore({
+				restore_result: {
+					database: {
+						database: "shop_copy",
+						roles_created: ["app_owner"],
+						roles_created_total: 1,
+						events_disabled: 2,
+						props_not_applied: ["acl", "settings", "comment"],
+					},
+				},
+			}),
+		);
+		await openJob();
+		expect(
+			await screen.findByText("Restore of shop as shop_copy on db1"),
+		).toBeVisible();
+		const job = screen
+			.getByRole("heading", { name: "Job" })
+			.closest("[data-slot=card]") as HTMLElement;
+		expect(within(job).getByText("PostgreSQL · port 5432")).toBeVisible();
+		const result = screen
+			.getByRole("heading", { name: "Result" })
+			.closest("[data-slot=card]") as HTMLElement;
+		expect(within(result).getByText("Created shop_copy on db1")).toBeVisible();
+		expect(
+			within(result).getByText("Created 1 role without login: app_owner"),
+		).toBeVisible();
+		expect(
+			within(result).getByText("Turned off 2 events in shop_copy"),
+		).toBeVisible();
+		expect(
+			within(result).getByText(
+				"Not applied to shop_copy: database grants, settings, comment",
+			),
+		).toBeVisible();
+	});
+
+	it("names the source host when the dump came from another host", async () => {
+		mockJob(makeDbRestore({}, { cross_host: true, source_hostname: "db0" }));
+		await openJob();
+		expect(
+			await screen.findByText("Restore of shop from db0 as shop_copy on db1"),
+		).toBeVisible();
+	});
+
+	it("says a replace kept the old database", async () => {
+		mockJob(
+			makeDbRestore(
+				{
+					restore_result: {
+						database: {
+							database: "shop",
+							replaced: true,
+							before_name: "shop_before_restore_2026_12_02",
+						},
+					},
+				},
+				{ replace: true, database: "shop" },
+			),
+		);
+		await openJob();
+		expect(await screen.findByText("Replace of shop on db1")).toBeVisible();
+		expect(screen.getByText("Replaced shop on db1")).toBeVisible();
+		expect(
+			screen.getByText("Renamed shop to shop_before_restore_2026_12_02"),
+		).toBeVisible();
+	});
+
+	it("does not claim a rename after an interrupted replace", async () => {
+		mockJob(
+			makeDbRestore(
+				{
+					state: "interrupted",
+					error_code: "db_replace_interrupted",
+					error_message: "x",
+					restore_result: {
+						database: { database: "shop", replaced: false, before_name: "" },
+					},
+				},
+				{ replace: true, database: "shop" },
+			),
+		);
+		await openJob();
+		expect(await screen.findByText(/shop is not touched/)).toBeVisible();
+		expect(screen.queryByText(/Renamed shop to/)).toBeNull();
+	});
+
+	it.each([
+		["db_exists", /shop_copy already exists on db1\. Nothing was restored/],
+		["db_client_too_old", /dump tools on db1 are older than the server/],
+		["db_in_place_disabled", /restore\.allow_db_in_place: true/],
+		["db_no_space", /not enough free space on db1/],
+		["db_replace_interrupted", /shop is not touched/],
+	])("explains %s", async (code, text) => {
+		mockJob(
+			makeDbRestore({
+				state: "failed",
+				error_code: code,
+				error_message: "x",
+			}),
+		);
+		await openJob();
+		expect(await screen.findByRole("alert")).toHaveTextContent(text);
+	});
+
+	it("links the guide when the agent cannot sign in", async () => {
+		mockJob(
+			makeDbRestore({
+				state: "failed",
+				error_code: "db_access_denied",
+				error_message: "x",
+			}),
+		);
+		await openJob();
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			/could not sign in to the database server/,
+		);
+		expect(
+			screen.getByRole("link", {
+				name: "How the agent signs in to the database server",
+			}),
+		).toHaveAttribute(
+			"href",
+			"https://lodestore.dev/docs/guides/postgresql/#credentials",
+		);
+	});
+
+	it("names the database an interrupted restore left behind", async () => {
+		mockJob(
+			makeDbRestore({
+				state: "interrupted",
+				error_code: "db_restore_interrupted",
+				restore_result: { database: { database: "shop_copy" } },
+			}),
+		);
+		await openJob();
+		expect(await screen.findByRole("note")).toHaveTextContent(
+			/while restoring into shop_copy\. shop_copy is not complete/,
+		);
+	});
+
+	it("shows the journal and step of a replace the agent could not finish", async () => {
+		mockJob(
+			makeDbRestore(
+				{
+					state: "interrupted",
+					error_code: "db_replace_incomplete",
+					error_detail: {
+						step: "swap",
+						journal: "/var/lib/lodestore/db/shop.journal",
+						record: "/var/lib/lodestore/db/shop.json",
+					},
+				},
+				{ replace: true, database: "shop" },
+			),
+		);
+		await openJob();
+		const note = await screen.findByRole("note");
+		expect(note).toHaveTextContent(
+			/The replace of shop did not finish \(step: swap\)/,
+		);
+		expect(note).toHaveTextContent(/Journal: .*shop\.journal/);
+		expect(note).toHaveTextContent(/Record: .*shop\.json/);
+	});
+
+	it("tells PostgreSQL may refuse connections and shows the rollback command", async () => {
+		const rollback = 'ALTER DATABASE "shop" WITH ALLOW_CONNECTIONS true;';
+		mockJob(
+			makeDbRestore(
+				{
+					state: "interrupted",
+					error_code: "db_replace_incomplete",
+					error_detail: { pending: "true", rollback },
+				},
+				{ replace: true, database: "shop" },
+			),
+		);
+		await openJob();
+		const note = await screen.findByRole("note");
+		expect(note).toHaveTextContent(/datallowconn = false/);
+		expect(note).toHaveTextContent(/retries every minute/);
+		expect(within(note).getByText(rollback).tagName).toBe("CODE");
+	});
+
+	it("tells MySQL which objects the agent puts back and which are left to the journal", async () => {
+		mockJob(
+			makeDbRestore(
+				{
+					state: "interrupted",
+					error_code: "db_replace_incomplete",
+					error_detail: {
+						pending: "true",
+						journal: "/var/lib/lodestore/db/shop.journal",
+						triggers: "3",
+					},
+				},
+				{ replace: true, database: "shop", engine: "mysql" },
+			),
+		);
+		await openJob();
+		const note = await screen.findByRole("note");
+		expect(note).toHaveTextContent(
+			/Put back 3 triggers\. Finish views, routines and events by the journal \/var\/lib\/lodestore\/db\/shop\.journal, then delete the record\./,
+		);
+	});
+
+	it("names the record of an earlier restore that is still open", async () => {
+		mockJob(
+			makeDbRestore({
+				state: "failed",
+				error_code: "db_restore_pending",
+				error_detail: { record: "/var/lib/lodestore/db/shop.json" },
+			}),
+		);
+		await openJob();
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			/An earlier restore on this server is not finished: .*shop\.json\. Finish or roll back the earlier restore first\./,
+		);
+		expect(
+			screen.getByRole("link", { name: "Recovery by hand" }),
+		).toHaveAttribute(
+			"href",
+			"https://lodestore.dev/docs/guides/postgresql/#recovery-by-hand",
+		);
 	});
 });
 

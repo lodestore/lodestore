@@ -511,6 +511,15 @@ async fn cli_host_without_latest_key_is_a_usage_error() {
 }
 
 async fn claiming_backup(repo: &Path, src: &Path, claim: &str) -> BlobId {
+    claiming_backup_with(repo, src, claim, &[]).await
+}
+
+async fn claiming_backup_with(
+    repo: &Path,
+    src: &Path,
+    claim: &str,
+    claimed_meta: &[(&str, &str)],
+) -> BlobId {
     let store = LocalFsStore::new(repo.to_path_buf());
     let repository = Repository::open(&store, PASSWORD.as_bytes()).await.unwrap();
     let keys = repository.read_keys().write_keys(repository.config_hash());
@@ -519,7 +528,14 @@ async fn claiming_backup(repo: &Path, src: &Path, claim: &str) -> BlobId {
         .unwrap();
     let key = SourceKey::parse(claim).unwrap();
     let options = BackupOptions {
-        source: source::encode(&key, &Meta::new()).unwrap(),
+        source: source::encode(
+            &key,
+            &claimed_meta
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        )
+        .unwrap(),
         ..Default::default()
     };
     writer
@@ -597,4 +613,90 @@ async fn cli_snapshots_filter_by_signed_source_type() {
         .assert()
         .failure()
         .code(2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshots_text_names_the_source() {
+    const PG: &str = "postgres/7301234567890123456/16384";
+    const PG_ODD: &str = "postgres/7301234567890123456/16385";
+    let fx = fixture();
+    let mut ids = Vec::new();
+    for name in ["vm", "pg", "odd"] {
+        let dir = fx.src.with_file_name(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), name.as_bytes()).unwrap();
+        ids.push(if name == "pg" {
+            claiming_backup_with(
+                &fx.repo,
+                &dir,
+                PG,
+                &[("lc_collate", "C"), ("encoding", "LATIN1")],
+            )
+            .await
+        } else {
+            backup(&fx.repo, &dir)
+        });
+    }
+    let plain = backup(&fx.repo, &fx.src);
+    sign(
+        &fx.repo,
+        &[
+            from_source(
+                record(ids[0], "host", "job"),
+                GUEST,
+                &[("vmid", "101"), ("name", "web")],
+            ),
+            from_source(
+                record(ids[1], "host", "job"),
+                PG,
+                &[
+                    ("database", "shop"),
+                    ("server_version", "18.1"),
+                    ("encoding", "UTF8"),
+                ],
+            ),
+            from_source(
+                record(ids[2], "host", "job"),
+                PG_ODD,
+                &[("database", "sh\nop"), ("server_version", "18.1")],
+            ),
+            record(plain, "host", "job"),
+        ],
+    )
+    .await;
+
+    let text = stdout_of(lode(&fx.repo).arg("snapshots"));
+    let line = |id: BlobId| {
+        let prefix = short(id);
+        text.lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no line for {prefix}: {text}"))
+            .to_owned()
+    };
+    assert!(line(ids[0]).ends_with(&format!("  {GUEST}  VM 101 · web")));
+    assert!(line(ids[1]).ends_with(&format!("  {PG}  shop · PostgreSQL 18")));
+    assert!(line(ids[2]).ends_with(&format!("  {PG_ODD}  sh?op · PostgreSQL 18")));
+    let src_name = fx.src.file_name().unwrap().to_str().unwrap();
+    assert!(line(plain).ends_with(src_name), "{text}");
+    assert_eq!(text.lines().count(), 4, "a label broke the line: {text}");
+
+    let json = snapshots_json(&mut lode(&fx.repo));
+    let meta_of = |id: BlobId| {
+        json.iter()
+            .find(|s| s["id"] == lodestore_format::index::hex32(&id).as_str())
+            .unwrap()["source_meta"]
+            .clone()
+    };
+    assert_eq!(
+        meta_of(ids[1])["encoding"],
+        "UTF8",
+        "the signed record wins"
+    );
+    assert_eq!(
+        meta_of(ids[1])["lc_collate"],
+        "C",
+        "the snapshot's own property"
+    );
+    assert_eq!(meta_of(ids[1])["database"], "shop");
+    assert!(meta_of(plain).is_null());
 }

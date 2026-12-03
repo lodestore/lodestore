@@ -167,6 +167,13 @@ impl ScopeName for RestoreGuestWrite {
     const NAME: &'static str = "restore:guest or restore:guest-in-place";
 }
 
+pub struct RestoreDbWrite;
+
+impl ScopeName for RestoreDbWrite {
+    const SCOPES: &'static [Scope] = &[Scope::RestoreDb, Scope::RestoreDbInPlace];
+    const NAME: &'static str = "restore:db or restore:db-in-place";
+}
+
 #[derive(Debug, Clone)]
 pub enum Principal {
     Session(AuthUser),

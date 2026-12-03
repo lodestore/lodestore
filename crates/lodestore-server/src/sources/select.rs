@@ -53,7 +53,10 @@ pub fn select(source: &Source, stored: Option<&Stored>, now_ms: i64) -> Selectio
     };
     let found: &Discovery = &stored.discovery;
     let mut keys = Vec::new();
-    let mut complete = !found.truncated;
+    let mut complete = match source {
+        Source::Postgres(_) | Source::Mysql(_) => !found.databases_truncated,
+        _ => !found.truncated,
+    };
     match source {
         Source::Files(_) => return Selection::Unknown,
         Source::ProxmoxVm(_) | Source::ProxmoxCt(_) => {
@@ -94,12 +97,99 @@ pub fn select(source: &Source, stored: Option<&Stored>, now_ms: i64) -> Selectio
     }
 }
 
+const GAP_NAMES_BYTES: usize = 512;
+const GAP_EXIT: &str =
+    "Give the agent a credentials file for it in agent.yaml, or name the databases in the policy.";
+
+/// The names that fit in the message of a failed run, cut with an ellipsis.
+fn name_list(names: &[&String]) -> String {
+    let mut text = String::new();
+    for name in names {
+        if text.len() + name.len() > GAP_NAMES_BYTES {
+            text.push('…');
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(name);
+    }
+    text
+}
+
+/// What a database selection could not see, as the code and text of the failed run: `source_unknown`
+/// when the list of the host is incomplete, `source_not_found` when a complete list lacks a named
+/// database. With named databases a server without a list is no gap as long as every name was found
+/// on another server; there is no cluster selector in the policy to say which server a name is for.
+pub fn db_gap(
+    source: &Source,
+    found: &Discovery,
+    complete: bool,
+) -> Option<(&'static str, String)> {
+    let (kind, wanted) = match source {
+        Source::Postgres(d) => (DbType::Postgres, d),
+        Source::Mysql(d) => (DbType::Mysql, d),
+        _ => return None,
+    };
+    let servers = || found.servers.iter().filter(|s| s.kind == kind);
+    let ports: Vec<String> = servers()
+        .filter(|s| s.databases.is_none())
+        .map(|s| s.port.to_string())
+        .collect();
+    let mut why = Vec::new();
+    if !ports.is_empty() {
+        why.push(format!(
+            "The agent could not list the databases of the server on port {}. {GAP_EXIT}",
+            ports.join(", ")
+        ));
+    }
+    if found.databases_truncated {
+        why.push("The list of databases of this host was cut short.".to_owned());
+    }
+    if wanted.databases.is_empty() {
+        let text = format!(
+            "Some databases may be missing from this run. {}",
+            why.join(" ")
+        );
+        return (!complete).then_some(("source_unknown", text));
+    }
+    let listed = |name: &String| {
+        servers()
+            .filter_map(|s| s.databases.as_ref())
+            .flatten()
+            .any(|d| &d.name == name)
+    };
+    let missing: Vec<&String> = wanted
+        .databases
+        .iter()
+        .filter(|n| !wanted.exclude_databases.contains(n) && !listed(n))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let names = name_list(&missing);
+    Some(if complete {
+        (
+            "source_not_found",
+            format!("The policy names databases that no server on this host has: {names}."),
+        )
+    } else {
+        (
+            "source_unknown",
+            format!(
+                "Not found among the databases the agent listed: {names}. {}",
+                why.join(" ")
+            ),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use lodestore_policy::source::{DatabaseSource, ProxmoxGuests};
 
     use super::*;
-    use crate::sources::{DbServer, ProxmoxNode, ScopeKind};
+    use crate::sources::{DbEngine, DbServer, ProxmoxNode, ScopeKind};
 
     const NOW: i64 = 10_000_000;
 
@@ -148,6 +238,11 @@ mod tests {
     fn server(kind: DbType, names: &[&str]) -> DbServer {
         DbServer {
             kind,
+            engine: match kind {
+                DbType::Postgres => DbEngine::Postgres,
+                DbType::Mysql => DbEngine::Mysql,
+            },
+            server_id: String::new(),
             port: 5432,
             version: None,
             unreachable: false,
@@ -172,6 +267,7 @@ mod tests {
                 ..Default::default()
             }),
             servers: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -230,13 +326,49 @@ mod tests {
         let named = Source::Postgres(DatabaseSource {
             databases: vec!["app".into()],
             exclude_databases: Vec::new(),
+            non_transactional: None,
         });
         assert_eq!(databases(&named, DbType::Postgres), ["app"]);
         let except = Source::Postgres(DatabaseSource {
             databases: Vec::new(),
             exclude_databases: vec!["scratch".into()],
+            non_transactional: None,
         });
         assert_eq!(databases(&except, DbType::Postgres), ["app", "billing"]);
+    }
+
+    #[test]
+    fn database_completeness_ignores_guest_truncation() {
+        let pg = Source::Postgres(DatabaseSource::default());
+        let found = |truncated, databases_truncated, servers| {
+            stored(
+                Discovery {
+                    truncated,
+                    databases_truncated,
+                    servers,
+                    ..Default::default()
+                },
+                0,
+            )
+        };
+        let listed = || vec![server(DbType::Postgres, &["app"])];
+        let complete = |found: &Stored, source: &Source| match select(source, Some(found), NOW) {
+            Selection::Some { complete, .. } => complete,
+            other => panic!("{other:?}"),
+        };
+        assert!(complete(&found(true, false, listed()), &pg));
+        assert!(!complete(&found(true, true, listed()), &pg));
+        let mut unlisted = server(DbType::Postgres, &[]);
+        unlisted.databases = None;
+        let both = vec![server(DbType::Postgres, &["app"]), unlisted];
+        assert!(!complete(&found(false, false, both), &pg));
+
+        let guests = found_guests(true);
+        assert!(!complete(&guests, &vms(&[101], None, &[])));
+    }
+
+    fn found_guests(truncated: bool) -> Stored {
+        stored(node(vec![vm(101, None, &[])], truncated), 0)
     }
 
     #[test]
@@ -349,7 +481,8 @@ mod tests {
             select(
                 &Source::Postgres(DatabaseSource {
                     databases: vec!["x".into()],
-                    exclude_databases: Vec::new()
+                    exclude_databases: Vec::new(),
+                    non_transactional: None,
                 }),
                 Some(&pg),
                 NOW

@@ -165,9 +165,32 @@ pub struct Db {
     pub key: String,
 }
 
+/// The product behind a source type: `mysql` covers MySQL and MariaDB servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbEngine {
+    Postgres,
+    Mysql,
+    Mariadb,
+}
+
+impl DbEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DbEngine::Postgres => "postgres",
+            DbEngine::Mysql => "mysql",
+            DbEngine::Mariadb => "mariadb",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredDbServer")]
 pub struct DbServer {
     pub kind: DbType,
+    pub engine: DbEngine,
+    /// The system identifier (PostgreSQL) or server uuid (MySQL, MariaDB); empty for a server that was not reachable.
+    pub server_id: String,
     pub port: u16,
     pub version: Option<String>,
     pub unreachable: bool,
@@ -175,11 +198,47 @@ pub struct DbServer {
     pub databases: Option<Vec<Db>>,
 }
 
+/// A server stored before `engine` existed has the engine its type implies.
+#[derive(Deserialize)]
+struct StoredDbServer {
+    kind: DbType,
+    engine: Option<DbEngine>,
+    #[serde(default)]
+    server_id: String,
+    port: u16,
+    version: Option<String>,
+    unreachable: bool,
+    databases: Option<Vec<Db>>,
+}
+
+impl From<StoredDbServer> for DbServer {
+    fn from(stored: StoredDbServer) -> Self {
+        DbServer {
+            kind: stored.kind,
+            engine: stored.engine.unwrap_or(match stored.kind {
+                DbType::Postgres => DbEngine::Postgres,
+                DbType::Mysql => DbEngine::Mysql,
+            }),
+            server_id: stored.server_id,
+            port: stored.port,
+            version: stored.version,
+            unreachable: stored.unreachable,
+            databases: stored.databases,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Discovery {
     pub truncated: bool,
     pub proxmox: Option<ProxmoxNode>,
     pub servers: Vec<DbServer>,
+    /// What the agent says its `restore.allow_db_in_place` is; shown, never a grant.
+    #[serde(default)]
+    pub db_in_place_allowed: bool,
+    /// The list of database servers or of their databases is incomplete; `truncated` also counts guests and the like.
+    #[serde(default)]
+    pub databases_truncated: bool,
 }
 
 pub struct Stored {
@@ -211,9 +270,12 @@ impl Discovery {
                 truncated: true,
                 proxmox: None,
                 servers: Vec::new(),
+                db_in_place_allowed: false,
+                databases_truncated: true,
             };
         }
         let mut truncated = facts.truncated;
+        let mut databases_truncated = facts.databases_truncated;
         let mut seen = HashSet::new();
         let proxmox = facts
             .proxmox
@@ -225,6 +287,7 @@ impl Discovery {
         for server in &facts.databases {
             if servers.len() >= MAX_SERVERS {
                 truncated = true;
+                databases_truncated = true;
                 break;
             }
             let found = db_server(
@@ -232,17 +295,22 @@ impl Discovery {
                 &mut identities,
                 &mut seen,
                 &mut databases_left,
-                &mut truncated,
+                (&mut truncated, &mut databases_truncated),
             );
             match found {
                 Some(server) => servers.push(server),
-                None => truncated = true,
+                None => {
+                    truncated = true;
+                    databases_truncated = true;
+                }
             }
         }
         Discovery {
             truncated,
             proxmox,
             servers,
+            db_in_place_allowed: facts.db_in_place_allowed,
+            databases_truncated,
         }
     }
 
@@ -520,12 +588,13 @@ fn db_server(
     identities: &mut HashSet<String>,
     seen: &mut HashSet<String>,
     databases_left: &mut usize,
-    truncated: &mut bool,
+    (truncated, databases_truncated): (&mut bool, &mut bool),
 ) -> Option<DbServer> {
-    let kind = match DatabaseKind::try_from(server.kind).ok()? {
-        DatabaseKind::Postgres => DbType::Postgres,
-        DatabaseKind::Mysql => DbType::Mysql,
-        DatabaseKind::Unspecified => return None,
+    let (kind, engine) = match DatabaseKind::try_from(server.kind).ok()? {
+        DatabaseKind::Postgres if !server.mariadb => (DbType::Postgres, DbEngine::Postgres),
+        DatabaseKind::Mysql if server.mariadb => (DbType::Mysql, DbEngine::Mariadb),
+        DatabaseKind::Mysql => (DbType::Mysql, DbEngine::Mysql),
+        DatabaseKind::Postgres | DatabaseKind::Unspecified => return None,
     };
     let port = u16::try_from(server.port).ok()?;
     if !server.unreachable {
@@ -560,20 +629,31 @@ fn db_server(
         for database in &server.databases {
             if *databases_left == 0 {
                 *truncated = true;
+                *databases_truncated = true;
                 break;
             }
             match db_entry(kind, &server.server_id, database, seen) {
                 Some(entry) => {
                     *databases_left -= 1;
+                    *databases_truncated |= entry.name.len() != database.name.len();
                     kept.push(entry);
                 }
-                None => *truncated = true,
+                None => {
+                    *truncated = true;
+                    *databases_truncated = true;
+                }
             }
         }
         kept
     });
     Some(DbServer {
         kind,
+        engine,
+        server_id: if server.unreachable {
+            String::new()
+        } else {
+            server.server_id.clone()
+        },
         port,
         version: clipped(&server.version, MAX_VERSION_BYTES),
         unreachable: server.unreachable,
@@ -855,7 +935,7 @@ mod tests {
 
         let many = Discovery::from_proto(&node((100..1600).map(vm).collect()));
         assert_eq!(guests(&many).len(), MAX_GUESTS);
-        assert!(many.truncated);
+        assert!(many.truncated && !many.databases_truncated);
 
         let mut tagged = vm(100);
         tagged.tags = (0..25).rev().map(|n| format!("t{n:02}")).collect();
@@ -895,16 +975,23 @@ mod tests {
                 .collect(),
         ));
         assert_eq!(many_servers.servers.len(), MAX_SERVERS);
-        assert!(many_servers.truncated);
+        assert!(many_servers.truncated && many_servers.databases_truncated);
 
         let dbs = (1..=1500).map(|n| db("d", n)).collect();
         let many_dbs = Discovery::from_proto(&servers(vec![pg(5432, "7", dbs)]));
         let kept = many_dbs.servers[0].databases.as_ref().unwrap();
         assert_eq!(kept.len(), MAX_DATABASES);
-        assert!(many_dbs.truncated);
+        assert!(many_dbs.truncated && many_dbs.databases_truncated);
 
         let few = Discovery::from_proto(&servers(vec![pg(5432, "7", vec![db("app", 16384)])]));
-        assert!(!few.truncated);
+        assert!(!few.truncated && !few.databases_truncated);
+
+        let long = Discovery::from_proto(&servers(vec![pg(
+            5432,
+            "7",
+            vec![db(&"d".repeat(MAX_NAME_BYTES + 1), 1), db("app", 2)],
+        )]));
+        assert!(long.databases_truncated);
     }
 
     #[test]

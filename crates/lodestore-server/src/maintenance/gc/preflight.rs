@@ -126,7 +126,9 @@ async fn foreign_cycle(
         Err(FormatError::Corrupt { object, .. }) => {
             return Ok(Some(problem(
                 PreflightKind::ForeignCycle,
-                format!("{object} can't be read, so another cleanup may be marked in this bucket."),
+                format!(
+                    "The object {object} can't be read, so another cleanup may be marked in this bucket."
+                ),
             )));
         }
         Err(error) => {

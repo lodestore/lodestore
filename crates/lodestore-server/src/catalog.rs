@@ -35,6 +35,7 @@ use crate::state::AppState;
 
 pub mod actions;
 pub mod anomaly;
+pub mod db_api;
 pub mod retention;
 pub mod vm;
 pub mod vm_api;

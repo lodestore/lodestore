@@ -729,16 +729,13 @@ async fn ct_restore_capability() {
         target: Some(Target::Database(DatabaseTarget {
             database: "app".into(),
             in_place: false,
+            ..Default::default()
         })),
         ..lab.spec(&snap, new_ct(105))
     };
     let ran = lab.run(&snap, spec).await;
     failed_with(&ran, "restore_failed");
-    assert!(
-        ran.done
-            .error_message
-            .contains("unsupported restore target")
-    );
+    assert!(ran.done.error_message.contains("manifest"));
     assert!(ran.argv.is_none());
 }
 

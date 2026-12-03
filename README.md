@@ -84,7 +84,7 @@ Repositories live on S3-compatible object storage (AWS S3, MinIO, Ceph and other
 
 ## Version 0.2 and roadmap
 
-Version 0.2 backs up files and directories on Linux (x86_64 and arm64). Databases are covered by [dumping them in a pre-backup hook](https://lodestore.dev/docs/recipes/database-backup-hook/). Proxmox VE virtual machines and containers come with the next release.
+Version 0.2 backs up files and directories on Linux (x86_64 and arm64). The next release adds PostgreSQL, MySQL and MariaDB: the agent dumps each database straight into the repository, restores it into a new database or over a live one and keeps the old one, and the dump can be restored from the bucket without the server ([PostgreSQL](https://lodestore.dev/docs/guides/postgresql/), [MySQL and MariaDB](https://lodestore.dev/docs/guides/mysql/)). Other database engines go through [a dump in a pre-backup hook](https://lodestore.dev/docs/recipes/database-backup-hook/). Proxmox VE virtual machines and containers come with the next release too.
 
 What works today, what is next and what comes later is on the public roadmap: <https://lodestore.dev/roadmap/>
 

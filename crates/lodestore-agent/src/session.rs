@@ -18,6 +18,7 @@ use tonic::transport::Channel;
 
 use crate::config::AgentSettings;
 use crate::connect::channel;
+use crate::db::DbJobs;
 use crate::discovery::{self, Discovery};
 use crate::identity::{AgentConfig, Identity, Paths, load_pair, replace_pair, write_json_file};
 use crate::jobs::JobHub;
@@ -41,7 +42,7 @@ const STABLE_STREAM: Duration = Duration::from_secs(60);
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_SKEW_SECS: i64 = 300;
 const JOBS_DRAIN: Duration = Duration::from_secs(30);
-pub const CAPABILITIES: [&str; 13] = [
+pub const CAPABILITIES: [&str; 16] = [
     "restore_v1",
     "limits_v1",
     "gc_v1",
@@ -50,11 +51,14 @@ pub const CAPABILITIES: [&str; 13] = [
     "source:files",
     "source:proxmox-ct",
     "source:proxmox-vm",
+    "source:postgres",
+    "source:mysql",
     "host_key_v1",
     "location_v1",
     "sas_refresh_v1",
     "guest_restore_ct_v1",
     "guest_restore_vm_v1",
+    "db_restore_v1",
 ];
 const CAP_UPDATE: &str = "update_v1";
 const QM: &str = "/usr/sbin/qm";
@@ -156,8 +160,21 @@ pub async fn run_with(
         clean_stale_devices(Path::new(RESTORE_RUN_ROOT), &QemuNbd::default());
     })
     .await;
+    crate::db::recovery::repair_at_start(
+        &args.paths,
+        &DbJobs::system(),
+        crate::db::recovery::REPAIR_AT_START,
+    )
+    .await;
     let hub = JobHub::open(&args.paths, &first.agent_id)?;
+    hub.set_db(DbJobs::system());
     hub.set_net(args.net.clone());
+    tokio::spawn(crate::db::recovery::repair_loop(
+        args.paths.clone(),
+        Arc::clone(&hub),
+        args.shutdown.clone(),
+        crate::db::recovery::REPAIR_EVERY,
+    ));
     let socket_stop = args.shutdown.child_token();
     let pve = Arc::new(PveSessions::new(ROOT_UID));
     let socket_path = AgentSettings::load(&args.paths).socket_path();
@@ -188,7 +205,7 @@ pub async fn run_with(
     let result = run_sessions(&args, &hub, &runtime, &discovery).await;
     socket_stop.cancel();
     hub.shutdown();
-    hub.wait_idle(JOBS_DRAIN).await;
+    hub.wait_idle(JOBS_DRAIN, crate::db::CRITICAL_DRAIN).await;
     result
 }
 

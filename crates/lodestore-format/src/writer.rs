@@ -57,12 +57,14 @@ pub const INDEX_FLUSH_PACKS: usize = 8;
 // ponytail: a file whose chunk list exceeds this (about 430 GB at the 1 MiB
 // average chunk) is reported as TOO_LARGE and left out; lifting the ceiling
 // needs a content-list indirection and so a higher min_reader_version.
-const MAX_CONTENT_IDS: usize = (MAX_TREE_ULEN - (2 << 20)) / 34;
+pub(crate) const MAX_CONTENT_IDS: usize = (MAX_TREE_ULEN - (2 << 20)) / 34;
 
 mod ct;
+mod db;
 mod image;
 mod vm;
 pub use ct::{CtBackup, PendingContainer};
+pub use db::{DbBackup, PendingDb};
 pub use image::{ImageOptions, ImageOutcome};
 pub use vm::{PendingVm, VmBackup, VmDiskOutcome, VmDiskParent};
 

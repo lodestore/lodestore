@@ -7,7 +7,7 @@ import {
 	CancelJobDialog,
 	useRerunAction,
 } from "@/components/jobs/cancel-job-dialog";
-import { GuestSubline, JobCards } from "@/components/jobs/job-cards";
+import { DbSubline, GuestSubline, JobCards } from "@/components/jobs/job-cards";
 import { JobLog, LOG_ANCHOR, type LogFilter } from "@/components/jobs/job-log";
 import {
 	JobProgress,
@@ -135,6 +135,9 @@ function JobSubline({ job }: { job: JobDetail }) {
 	const info = job.restore ?? job.download;
 	if (job.kind === "restore" && job.restore?.guest) {
 		return <GuestSubline job={job} />;
+	}
+	if (job.kind === "restore" && job.restore?.database) {
+		return <DbSubline job={job} />;
 	}
 	if (job.kind === "restore" || job.kind === "download") {
 		if (!info) return null;

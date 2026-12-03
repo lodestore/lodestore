@@ -741,6 +741,38 @@ fn source_block_rules() {
 }
 
 #[test]
+fn non_transactional_mysql_only() {
+    let db = |ty: &str, value: &str| {
+        sourced(&format!(
+            "    type: {ty}\n    databases: [a]\n    nonTransactional: {value}\n"
+        ))
+    };
+    for value in ["warn", "lock", "fail"] {
+        assert!(parse_yaml(&db("mysql", value)).is_ok(), "{value}");
+    }
+    one_problem(
+        &db("postgres", "lock"),
+        "spec.source.nonTransactional",
+        "only to a mysql source",
+    );
+    assert!(parse_yaml(&db("mysql", "skip")).is_err());
+}
+
+#[test]
+fn non_transactional_yaml_roundtrip() {
+    let with = parse_yaml(&sourced(
+        "    type: mysql\n    databases: [app]\n    nonTransactional: lock\n",
+    ))
+    .unwrap();
+    let text = to_yaml(&with);
+    assert!(text.contains("nonTransactional: lock"), "{text}");
+    assert_eq!(to_yaml(&parse_yaml(&text).unwrap()), text);
+
+    let without = parse_yaml(&sourced("    type: mysql\n    databases: [app]\n")).unwrap();
+    assert!(!to_yaml(&without).contains("nonTransactional"));
+}
+
+#[test]
 fn source_minimal_export() {
     let files = parse_yaml(&(sourced("    type: files\n") + "  paths: [/etc]\n")).unwrap();
     assert!(files.spec.source.as_ref().is_some_and(Source::is_files));

@@ -54,6 +54,9 @@ pub struct RestoreRecord {
     /// The guest to create or replace; absent for a restore of files.
     #[serde(default)]
     pub guest: Option<GuestRestoreRecord>,
+    /// The database to restore; absent for a restore of files or a guest.
+    #[serde(default)]
+    pub database: Option<super::db_restore::DbRestoreRecord>,
 }
 
 /// What a guest restore creates; a record without the field is a container.
@@ -175,7 +178,7 @@ fn check_agent_roots(
             return Err(ApiError::BadRequest(
                 "restore_in_place_disabled",
                 format!(
-                    "{hostname} does not allow restores in place. Set restore.allow_in_place: \
+                    "The host {hostname} does not allow restores in place. Set restore.allow_in_place: \
                      true in the agent's agent.yaml, or install with install.sh \
                      --allow-in-place-restore."
                 ),
@@ -286,6 +289,7 @@ pub async fn enqueue_restore_checked(
         .ok_or_else(|| ApiError::NotFound("The snapshot was not found.".into()))?;
     let source_type: String = snapshot.try_get("source_type")?;
     let container = source_type == "proxmox-ct";
+    let database = matches!(source_type.as_str(), "postgres" | "mysql");
     let mut image = None;
     if source_type == "image" && req.in_place {
         return Err(invalid(
@@ -298,12 +302,18 @@ pub async fn enqueue_restore_checked(
              into a folder.",
         ));
     }
+    if database && req.in_place {
+        return Err(invalid(
+            "A database snapshot cannot be restored in place as files; restore it into a folder \
+             or use Restore database.",
+        ));
+    }
     if replaces_a_disk_image(&source_type, &req) {
         on_image_replace()?;
     }
     if source_type == "image" && req.items == [b"/".to_vec()] {
         image = Some(signed_image(state, &req.snapshot_id).await?);
-    } else if source_type != "files" && source_type != "image" && !container {
+    } else if source_type != "files" && source_type != "image" && !container && !database {
         return Err(ApiError::Validation(format!(
             "This snapshot is a {source_type} backup and cannot be restored as files."
         )));
@@ -379,6 +389,7 @@ pub async fn enqueue_restore_checked(
         started_by: started_by.to_string(),
         image,
         guest: None,
+        database: None,
     };
     let spec = RestoreSpec {
         snapshot_id: req.snapshot_id,

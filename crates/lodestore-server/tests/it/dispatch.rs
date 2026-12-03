@@ -2612,7 +2612,7 @@ async fn dispatch_refuses_a_source_missing_on_the_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dispatch_sends_on_stale_or_incomplete_discovery() {
+async fn dispatch_waits_for_fresh_discovery_of_databases() {
     let pg = || db_server(DatabaseKind::Postgres, false, &["billing"]);
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
@@ -2648,12 +2648,38 @@ async fn dispatch_sends_on_stale_or_incomplete_discovery() {
             if let Some(facts) = &facts {
                 seed_facts(&ts, &host, facts).await;
             }
-            run_now(&api, name).await;
+            let job = run_now(&api, name).await;
             let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY]).await;
+            assert!(
+                agent
+                    .drain(Duration::from_millis(1500))
+                    .await
+                    .into_iter()
+                    .all(|m| is_assign(m).is_none()),
+                "[{name}] the agent got a job before the host listed its databases"
+            );
+            let pool = &ts.state().db.pool;
+            assert_eq!(
+                text(pool, "SELECT state FROM jobs WHERE id = $1", &job)
+                    .await
+                    .as_deref(),
+                Some("queued"),
+                "[{name}]"
+            );
+            seed_facts(
+                &ts,
+                &host,
+                &db_facts(vec![db_server(DatabaseKind::Postgres, false, &["app"])]),
+            )
+            .await;
             let spec = agent.recv(assigned_spec).await;
             let source = spec.source.unwrap_or_else(|| panic!("[{name}] no source"));
             assert_eq!(source.r#type, "postgres", "[{name}]");
             assert!(spec.paths.is_empty(), "[{name}]");
+            let instance = spec
+                .instance
+                .unwrap_or_else(|| panic!("[{name}] no instance"));
+            assert_eq!(instance.key, "postgres/7/16384", "[{name}]");
         }
         ts.stop().await;
     }
@@ -2725,6 +2751,7 @@ fn db_server(kind: DatabaseKind, unreachable: bool, names: &[&str]) -> DatabaseS
                 })
                 .collect()
         },
+        mariadb: false,
     }
 }
 
@@ -2752,6 +2779,7 @@ fn dispatch_agent_and_server_agree_on_missing_sources() {
     let dbs = |databases: &[&str], exclude: &[&str]| DatabaseSource {
         databases: databases.iter().map(|d| d.to_string()).collect(),
         exclude_databases: exclude.iter().map(|d| d.to_string()).collect(),
+        non_transactional: None,
     };
     let vm = |g| Source::ProxmoxVm(g);
     let ct = |g| Source::ProxmoxCt(g);

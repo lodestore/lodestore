@@ -27,6 +27,9 @@ pub enum ApiError {
     DemoMode,
     #[error("{0}")]
     NotFound(String),
+    /// A not-found refused with its own error code.
+    #[error("{1}")]
+    NotFoundCode(&'static str, String),
     #[error("{0}")]
     Validation(String),
     /// A request refused with its own error code.
@@ -73,6 +76,7 @@ impl ApiError {
             ApiError::SetupRequired => (StatusCode::CONFLICT, "setup_required"),
             ApiError::DemoMode => (StatusCode::FORBIDDEN, "demo_mode"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            ApiError::NotFoundCode(code, _) => (StatusCode::NOT_FOUND, code),
             ApiError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "validation"),
             ApiError::BadRequest(code, _) => (StatusCode::BAD_REQUEST, code),
             ApiError::Unprocessable(code, _) => (StatusCode::UNPROCESSABLE_ENTITY, code),

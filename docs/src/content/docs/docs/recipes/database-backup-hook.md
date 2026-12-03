@@ -1,11 +1,13 @@
 ---
-title: Back up PostgreSQL with a hook
-description: Dump a PostgreSQL database before each backup with a pre-backup hook, and back up the dump file.
+title: Back up a database with a hook
+description: Dump a database before each backup with a pre-backup hook, and back up the dump file. For databases that Lodestore does not back up itself.
 ---
+
+PostgreSQL, MySQL and MariaDB have native sources: the agent dumps each database or schema straight into the repository, with a restore into a new database or over a live one. Use them where you can: [PostgreSQL](/docs/guides/postgresql/) and [MySQL and MariaDB](/docs/guides/mysql/). This recipe is for other database engines, and for a PostgreSQL database that you want to dump in your own way, for example one larger than a snapshot of a database can hold.
 
 A database file copied while the database runs is not a reliable backup. The safe way is to ask the database for a consistent dump, write it to disk and back up that file. A backup policy can do this with a hook: a script on the host that runs before the backup.
 
-This recipe dumps one PostgreSQL database with `pg_dump` and backs up the dump.
+The example dumps one PostgreSQL database with `pg_dump` and backs up the dump; replace the dump command with the one of your engine.
 
 ## How hooks work
 

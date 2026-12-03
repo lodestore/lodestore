@@ -4,6 +4,7 @@
 //! servers are asked over their local sockets (see `database`).
 
 mod database;
+mod mariadb_ids;
 pub(crate) mod proxmox;
 
 use std::fs::File;
@@ -22,9 +23,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::Paths;
-use crate::config::AgentSettings;
+use crate::config::{AgentSettings, DatabaseSettings};
+use crate::db::credentials::FilePolicy;
 use crate::pve::socket::DEFAULT_RUN_ROOT;
-pub(crate) use database::ProbeMemo;
+pub(crate) use database::{
+    AUTH_RETRY_AFTER, MYSQL_ACCESS_DENIED, ProbeMemo, account, mysql_error_code, scan_databases,
+    scan_databases_all, unescape,
+};
 
 pub const DISCOVERY_EVERY: Duration = Duration::from_secs(5 * 60);
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -65,6 +70,9 @@ pub struct Config {
     pub mysql: PathBuf,
     pub command_timeout: Duration,
     pub db_deadline: Duration,
+    pub credentials: DatabaseSettings,
+    pub file_policy: FilePolicy,
+    pub mariadb_ids: Option<PathBuf>,
 }
 
 impl Config {
@@ -99,6 +107,17 @@ impl Config {
             mysql: PathBuf::from("/usr/bin/mysql"),
             command_timeout: Duration::from_secs(10),
             db_deadline: Duration::from_secs(30),
+            credentials: DatabaseSettings::default(),
+            file_policy: FilePolicy::system(),
+            mariadb_ids: None,
+        }
+    }
+
+    /// The same configuration with the credentials files of `agent.yaml`.
+    pub(crate) fn with_credentials(self, settings: &DatabaseSettings) -> Config {
+        Config {
+            credentials: settings.clone(),
+            ..self
         }
     }
 }
@@ -161,23 +180,34 @@ pub(crate) async fn collect(
         dpkg_status: config.dpkg_status.clone(),
         run: PathBuf::from(DEFAULT_RUN_ROOT),
     };
-    let (ids, paths) = (paths.source_ids(), paths.clone());
-    let proxmox = async {
-        tokio::task::spawn_blocking(move || {
-            let allowed = AgentSettings::load(&paths).restore.allow_guest_in_place;
-            proxmox::scan(&roots, &ids, allowed)
-        })
-        .await
-        .map_err(|e| ScanFailed(format!("the discovery thread failed: {e}")))?
+    let ids = paths.source_ids();
+    let settings = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || AgentSettings::load(&paths))
+            .await
+            .map_err(|e| ScanFailed(format!("the discovery thread failed: {e}")))?
     };
-    let (found, (databases, db_truncated)) =
-        tokio::join!(proxmox, database::scan_databases(config, memo));
+    let allowed = settings.restore.allow_guest_in_place;
+    let db_config = Config {
+        mariadb_ids: Some(paths.mariadb_ids()),
+        ..config.clone().with_credentials(&settings.databases)
+    };
+    let proxmox = async {
+        tokio::task::spawn_blocking(move || proxmox::scan(&roots, &ids, allowed))
+            .await
+            .map_err(|e| ScanFailed(format!("the discovery thread failed: {e}")))?
+    };
+    let (found, (mut databases, db_truncated)) =
+        tokio::join!(proxmox, scan_databases_all(&db_config, memo));
     let found = found?;
+    let deduped = database::dedup(&mut databases);
     Ok(bound(SourceFacts {
         age_ms: 0,
-        truncated: db_truncated || found.as_ref().is_some_and(|f| f.truncated),
+        truncated: db_truncated || deduped || found.as_ref().is_some_and(|f| f.truncated),
         proxmox: found.map(|f| f.proxmox),
         databases,
+        db_in_place_allowed: settings.restore.allow_db_in_place,
+        databases_truncated: db_truncated,
     }))
 }
 
@@ -185,6 +215,7 @@ pub(crate) async fn collect(
 /// encoded, always from the tail of the already ordered lists.
 fn bound(mut facts: SourceFacts) -> SourceFacts {
     let mut truncated = facts.truncated;
+    let mut databases_truncated = facts.databases_truncated;
     if let Some(proxmox) = &mut facts.proxmox
         && proxmox.guests.len() > MAX_GUESTS
     {
@@ -194,12 +225,14 @@ fn bound(mut facts: SourceFacts) -> SourceFacts {
     if facts.databases.len() > MAX_SERVERS {
         facts.databases.truncate(MAX_SERVERS);
         truncated = true;
+        databases_truncated = true;
     }
     let mut left = MAX_DATABASES;
     for server in &mut facts.databases {
         if server.databases.len() > left {
             server.databases.truncate(left);
             truncated = true;
+            databases_truncated = true;
         }
         left -= server.databases.len();
         if server.version.len() > MAX_VERSION_BYTES {
@@ -213,6 +246,7 @@ fn bound(mut facts: SourceFacts) -> SourceFacts {
     let mut len = facts.encoded_len();
     while len > MAX_FACTS_BYTES {
         let cut = if let Some(server) = facts.databases.last_mut() {
+            databases_truncated = true;
             match server.databases.pop() {
                 Some(db) => prost::encoding::message::encoded_len(6, &db),
                 None => facts
@@ -245,6 +279,7 @@ fn bound(mut facts: SourceFacts) -> SourceFacts {
         }
     }
     facts.truncated = truncated;
+    facts.databases_truncated = databases_truncated;
     facts
 }
 
@@ -459,6 +494,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn db_in_place_allowed_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: tmp.path().join("etc"),
+            state_dir: tmp.path().join("state"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let pve = tmp.path().join("no-pve");
+        let config = Config::proxmox_only(pve);
+        let memo = ProbeMemo::new(database::AUTH_RETRY_AFTER);
+        let facts = collect(&config, &paths, &memo).await.unwrap();
+        assert!(!facts.db_in_place_allowed, "off unless agent.yaml says so");
+
+        for (yaml, allowed) in [
+            ("restore:\n  allow_db_in_place: true\n", true),
+            ("restore:\n  allow_db_in_place: false\n", false),
+        ] {
+            let file = paths.agent_yaml();
+            std::fs::write(&file, yaml).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let facts = collect(&config, &paths, &memo).await.unwrap();
+            assert_eq!(facts.db_in_place_allowed, allowed, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn with_credentials_replaces_only_the_credentials() {
+        let settings = DatabaseSettings {
+            postgres: vec![crate::config::PgCredentials {
+                port: 5432,
+                user: "postgres".into(),
+                password_file: PathBuf::from("/etc/lodestore/pg.pass"),
+            }],
+            mysql: Vec::new(),
+        };
+        let config = Config::system().with_credentials(&settings);
+        assert_eq!(config.credentials, settings);
+        assert_eq!(config.pg_user, "postgres");
+        assert!(Config::system().credentials.postgres.is_empty());
+        assert!(config.mariadb_ids.is_none());
+    }
+
     fn guest(vmid: u32, name: &str, tags: Vec<String>) -> ProxmoxGuest {
         ProxmoxGuest {
             kind: GuestKind::Ct as i32,
@@ -531,6 +610,48 @@ mod tests {
         let small = with_guests(vec![guest(101, "web", vec!["a".into()])]);
         assert_eq!(bound(small.clone()), small);
         assert!(!bound(small).truncated);
+    }
+
+    #[test]
+    fn databases_truncated_is_only_about_databases() {
+        let many = (100..1600).map(|v| guest(v, "g", Vec::new())).collect();
+        let cut = bound(with_guests(many));
+        assert!(cut.truncated && !cut.databases_truncated);
+
+        let server = |port: u32, count: u32| DatabaseServer {
+            port,
+            server_id: port.to_string(),
+            databases: (1..=count)
+                .map(|oid| Database {
+                    name: format!("db{oid}"),
+                    oid,
+                })
+                .collect(),
+            ..DatabaseServer::default()
+        };
+        let cut = bound(SourceFacts {
+            databases: vec![server(5432, 1500)],
+            ..SourceFacts::default()
+        });
+        assert!(cut.truncated && cut.databases_truncated);
+
+        let servers = (0..20).map(|port| server(5000 + port, 1)).collect();
+        let cut = bound(SourceFacts {
+            databases: servers,
+            ..SourceFacts::default()
+        });
+        assert!(cut.truncated && cut.databases_truncated);
+
+        let mut twins = vec![server(5432, 1), server(5433, 1)];
+        twins[1].server_id = twins[0].server_id.clone();
+        let deduped = database::dedup(&mut twins);
+        let kept = bound(SourceFacts {
+            truncated: deduped,
+            databases: twins,
+            ..SourceFacts::default()
+        });
+        assert!(kept.truncated && !kept.databases_truncated);
+        assert_eq!(kept.databases.len(), 1);
     }
 
     #[test]

@@ -24,6 +24,7 @@ const TAG_RULE: &str = "Use up to 64 letters, digits, \"-\", \"_\", \"+\" and \"
 const VERIFY_EVERY_RULE: &str = "Verify every is a number of runs from 1 to 100.";
 const VERIFY_VM_ONLY_RULE: &str = "Verification reads apply to virtual machines only.";
 const DATABASE_RULE: &str = "Use a name of 1 to 64 bytes without control characters.";
+const NON_TRANSACTIONAL_MYSQL_ONLY: &str = "nonTransactional applies only to a mysql source.";
 
 /// The `type` selects the variant and the other fields of the block sit next to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +78,29 @@ pub struct DatabaseSource {
     pub databases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_databases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_transactional: Option<NonTransactional>,
+}
+
+/// What a MySQL backup does with tables that cannot be dumped in one consistent transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum NonTransactional {
+    #[default]
+    Warn,
+    Lock,
+    Fail,
+}
+
+impl NonTransactional {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NonTransactional::Warn => "warn",
+            NonTransactional::Lock => "lock",
+            NonTransactional::Fail => "fail",
+        }
+    }
 }
 
 impl Source {
@@ -98,6 +122,19 @@ impl Source {
 /// The source that decides what is backed up: `files` and no source are the same thing.
 pub fn normalized(source: &Option<Source>) -> Option<&Source> {
     source.as_ref().filter(|s| !s.is_files())
+}
+
+/// Whether two sources back up the same instances and databases: `non_transactional`
+/// changes how a dump runs, not what it holds.
+pub fn same_instances(a: Option<&Source>, b: Option<&Source>) -> bool {
+    fn bare(source: Option<&Source>) -> Option<Source> {
+        let mut source = source.cloned()?;
+        if let Source::Postgres(d) | Source::Mysql(d) = &mut source {
+            d.non_transactional = None;
+        }
+        Some(source)
+    }
+    bare(a) == bare(b)
 }
 
 /// Errors inside the buffered block carry no path and a made-up position; naming the
@@ -145,7 +182,16 @@ pub(crate) fn validate_source(spec: &PolicySpec, out: &mut Vec<Problem>) {
                 out.push(Problem::at("spec.source.verify_every", VERIFY_VM_ONLY_RULE));
             }
         }
-        Source::Postgres(d) | Source::Mysql(d) => validate_databases(d, out),
+        Source::Postgres(d) => {
+            validate_databases(d, out);
+            if d.non_transactional.is_some() {
+                out.push(Problem::at(
+                    "spec.source.nonTransactional",
+                    NON_TRANSACTIONAL_MYSQL_ONLY,
+                ));
+            }
+        }
+        Source::Mysql(d) => validate_databases(d, out),
     }
 }
 

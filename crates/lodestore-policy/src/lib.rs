@@ -15,7 +15,7 @@ pub mod source;
 
 pub use duration::{format_duration, format_size, parse_duration, parse_rate, parse_size};
 pub use jiff;
-pub use source::{DatabaseSource, FilesSource, ProxmoxGuests, Source};
+pub use source::{DatabaseSource, FilesSource, NonTransactional, ProxmoxGuests, Source};
 
 pub const API_VERSION: &str = "lodestore.io/v1alpha1";
 pub const API_VERSION_SOURCES: &str = "lodestore.io/v1alpha2";
