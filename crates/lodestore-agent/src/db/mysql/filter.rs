@@ -236,6 +236,19 @@ fn charset_command(line: &[u8]) -> bool {
     starts_with_ci(line, b"charset") && !line.get(7).is_some_and(|&b| is_word(b))
 }
 
+/// Whether `text` holds the word `char`, `character` or `charset`; leading
+/// digits of a word are dropped, because the server reads the version of an
+/// executable comment without a space before the word that follows it.
+fn names_a_charset(text: &[u8]) -> bool {
+    text.split(|&b| !is_word(b)).any(|word| {
+        let digits = word.iter().take_while(|b| b.is_ascii_digit()).count();
+        let word = &word[digits..];
+        [&b"char"[..], b"character", b"charset"]
+            .iter()
+            .any(|w| word.eq_ignore_ascii_case(w))
+    })
+}
+
 fn word_len(text: &[u8]) -> usize {
     text.iter()
         .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
@@ -556,9 +569,13 @@ impl<W: Write> RestoreFilter<W> {
     /// literals for the server: only the forms the dump clients print, and
     /// only to a character set of `SESSION_CHARSETS`. A return from a variable
     /// is made to name the character set the dump saved, whatever the
-    /// variable holds by then.
+    /// variable holds by then. A `SET` that holds `names`, `character_set_client`
+    /// or the separate word `char`, `character` or `charset` is read by this rule.
     fn session_charset(&mut self, head: &[u8], flat: &str) -> io::Result<Option<Vec<u8>>> {
-        if !flat.contains("names") && !flat.contains("character_set_client") {
+        if !flat.contains("names")
+            && !flat.contains("character_set_client")
+            && !names_a_charset(head)
+        {
             return Ok(None);
         }
         let odd = || {
@@ -1403,6 +1420,75 @@ mod tests {
                     "{input:?}: {why}"
                 );
             }
+        }
+    }
+
+    const LISTED: [&str; 14] = [
+        "SET @a = 1, CHARACTER SET {cs};\n",
+        "SET time_zone='+00:00', CHARSET {cs};\n",
+        "SET @a = 1, @b = 2, CHARACTER SET {cs};\n",
+        "SET time_zone = '+00:00', @a = 1, CHARSET {cs};\n",
+        "SET @a = 1, CHAR SET {cs};\n",
+        "SET @a = 1, CHARACTER /* c */ SET {cs};\n",
+        "set @a=1,character\tset\n{cs};\n",
+        "SET @a = 1, Charset   {cs};\n",
+        "/*!40101 SET @a = 1, CHARACTER SET {cs} */;\n",
+        "/*!40101 SET time_zone='+00:00', CHARSET {cs} */;\n",
+        "SET @a = 1 /*!40101 , CHARSET {cs} */;\n",
+        "SET @a = 1, /*!40101CHARSET {cs}*/;\n",
+        "SET @a=1,/*!50503CHAR SET {cs}*/;\n",
+        "SET @a=1,/*M!100100CHARACTER SET {cs}*/;\n",
+    ];
+
+    #[test]
+    fn a_character_set_anywhere_in_a_set_is_refused() {
+        for cs in ["gbk", "sjis", "utf8mb4", "DEFAULT", "'gbk'", "foo"] {
+            for form in LISTED {
+                let input = form.replace("{cs}", cs);
+                for client in BOTH {
+                    let why = refusal(client, &input)
+                        .unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                    assert!(why.contains("character set"), "{input:?}: {why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_character_set_later_in_a_set_reaches_nothing() {
+        let (head, _) = MYSQL_HEAD.rsplit_once("-- Dump completed\n").unwrap();
+        for form in LISTED {
+            let mut out = Vec::new();
+            let mut filter =
+                RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mariadb).unwrap();
+            filter.write_all(head.as_bytes()).unwrap();
+            let rest = format!(
+                "{}CREATE TABLE `u` (`a` int);\n",
+                form.replace("{cs}", "gbk")
+            );
+            let why = filter
+                .write_all(rest.as_bytes())
+                .and_then(|()| filter.finish().map(|_| ()))
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains("character set"), "{form:?}: {why}");
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains("CREATE TABLE `t`"), "{out}");
+            assert!(
+                !out.contains("gbk") && !out.contains("`u`"),
+                "{form:?}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_that_only_holds_char_passes() {
+        let input = format!(
+            "{}SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH,STRICT_TRANS_TABLES';\n/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n-- Dump completed\n",
+            MYSQL_HEAD.rsplit_once("-- Dump completed\n").unwrap().0
+        );
+        for client in BOTH {
+            assert_eq!(refusal(client, &input), None, "{client:?}");
         }
     }
 
