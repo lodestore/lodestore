@@ -1348,6 +1348,12 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
         .clone()
         .filter(|_| record.step != "restoring")
     else {
+        // Nothing of the live schema was touched while restoring, so nothing is kept.
+        if record.step == "restoring"
+            && let Err(e) = Records::new(paths).update(&record.job_id, |r| r.keep = false)
+        {
+            tracing::warn!(job_id = %record.job_id, error = %e, "cannot release the restore record");
+        }
         return Repair::Done(unrepaired(record));
     };
     let objects = match std::fs::read(journal.with_extension("objects"))
