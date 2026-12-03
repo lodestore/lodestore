@@ -607,7 +607,7 @@ pub(crate) async fn pass_with(
             open += 1;
             continue;
         }
-        if record.is_pg() && record.mode == "new" && job_state == JobState::Succeeded {
+        if record.mode == "new" && job_state == JobState::Succeeded {
             // The agent saw the job succeed, so the database is complete,
             // whatever the record on disk still says: it is never repaired.
             record.outcome = Some(complete(

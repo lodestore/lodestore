@@ -14,7 +14,7 @@ use super::{MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, fi
 use crate::db::clients::{MyClients, mysql_clients};
 use crate::db::process::{ChildWriter, RunError};
 use crate::db::quote::{mysql_ident, mysql_text};
-use crate::db::recovery::{Record, Records};
+use crate::db::recovery::{Record, Records, complete};
 use crate::db::{Refused, refuse};
 use crate::jobs::JobCtx;
 use crate::jobs::db_restore::PlanFiles;
@@ -175,8 +175,48 @@ pub(crate) async fn restore_new(
     let ended = stream_into_client(ctx, &server, &clients, &source, &name, files).await;
     let failure = match ended {
         Ok(report) => {
-            if let Err(e) = records.remove(ctx.job_id()) {
-                tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
+            // The dump went in whole. The record says so before it goes, so
+            // that an agent that stops now is not taken for one that stopped
+            // in the middle of the load.
+            record.step = "done".to_string();
+            record.outcome = Some(complete(&name));
+            let marked = if db.hooks.records_fail {
+                Err(std::io::Error::other(
+                    "a test hook made the state directory fail",
+                ))
+            } else {
+                records.write(&mut record)
+            };
+            match marked {
+                Ok(()) => {
+                    if db.hooks.stop_after == Some("restored") {
+                        return Err(refuse("agent_stopped", "Stopped by a test hook."));
+                    }
+                    if let Err(e) = records.remove(ctx.job_id()) {
+                        tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
+                    }
+                }
+                Err(e) => {
+                    let removed = if db.hooks.records_fail {
+                        Err(std::io::Error::other(
+                            "a test hook made the state directory fail",
+                        ))
+                    } else {
+                        records.remove(ctx.job_id())
+                    };
+                    if removed.is_err() {
+                        ctx.event(
+                            JobEventLevel::Warning,
+                            "db_restore_unmarked",
+                            b"",
+                            "",
+                            &format!(
+                                "The restore of {name} is complete, but the agent could not mark it on this host ({e}); delete {} by hand. While this agent runs it does not touch {name}.",
+                                records.path_of(ctx.job_id()).display()
+                            ),
+                        );
+                    }
+                }
             }
             if !report.source_refs.is_empty() {
                 let more = report

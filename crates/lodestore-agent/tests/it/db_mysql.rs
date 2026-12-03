@@ -1864,6 +1864,75 @@ async fn db_mysql_replace_killed_mid_trigger_drop_is_repaired() {
     assert_eq!(mode_of(&journal.with_extension("objects")), 0o600);
 }
 
+/// The job store says the job was still running, as it does after a kill.
+fn crash_as_running(agent: &TestAgent, job: &str) {
+    let path = agent.paths.jobs_dir().join(format!("{job}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["state"] = "running".into();
+    record.as_object_mut().unwrap().remove("finished");
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+fn reported_outcome(env: &Env, job: &str) -> i32 {
+    env.hub_with(|_| {})
+        .reports()
+        .into_iter()
+        .find(|r| r.job_id == job)
+        .and_then(|r| r.finished)
+        .unwrap()
+        .outcome
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_done_survives_repair() {
+    let s = setup(Opts::default()).await;
+    let copy = |name: &str| s.env.target(&s.plan, name);
+
+    // The agent stops after the load, before it removes the record.
+    let hub = s.env.hub_with(|h| h.stop_after = Some("restored"));
+    let done = restore_into(&s.env.agent, &hub, "restore-1", &s.plan, copy("shop_copy")).await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    assert_eq!(s.env.record("restore-1")["step"], "done");
+    crash_as_running(&s.env.agent, "restore-1");
+    s.env.repair().await;
+    assert!(s.env.schemas().contains(&"shop_copy".to_string()));
+    let record = s.env.record("restore-1");
+    assert_eq!(record["outcome"]["code"], "db_restore_complete", "{record}");
+    let message = record["outcome"]["message"].as_str().unwrap();
+    assert!(!message.contains("drop it by hand"), "{message}");
+    assert_eq!(
+        reported_outcome(&s.env, "restore-1"),
+        JobOutcome::Succeeded as i32
+    );
+
+    // The record can be neither marked nor removed: the job succeeds, the
+    // event names the record, and a repair leaves the schema alone.
+    let hub = s.env.hub_with(|h| h.records_fail = true);
+    let done = restore_into(
+        &s.env.agent,
+        &hub,
+        "restore-2",
+        &s.plan,
+        copy("shop_copy_2"),
+    )
+    .await;
+    succeeded(&done);
+    let events =
+        std::fs::read_to_string(s.env.agent.paths.jobs_dir().join("restore-2.events")).unwrap();
+    assert!(events.contains("db_restore_unmarked"), "{events}");
+    assert!(events.contains("db-restore/restore-2.json"), "{events}");
+    s.env.repair().await;
+    assert!(s.env.schemas().contains(&"shop_copy_2".to_string()));
+    let record = s.env.record("restore-2");
+    assert_eq!(record["outcome"]["code"], "db_restore_complete", "{record}");
+    assert_eq!(
+        reported_outcome(&s.env, "restore-2"),
+        JobOutcome::Succeeded as i32
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]
 async fn db_mysql_replace_repair_kills_orphan_session() {
