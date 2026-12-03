@@ -197,15 +197,17 @@ pub(crate) async fn collect(
             .await
             .map_err(|e| ScanFailed(format!("the discovery thread failed: {e}")))?
     };
-    let (found, (databases, db_truncated)) =
-        tokio::join!(proxmox, database::scan_databases(&db_config, memo));
+    let (found, (mut databases, db_truncated)) =
+        tokio::join!(proxmox, scan_databases_all(&db_config, memo));
     let found = found?;
+    let deduped = database::dedup(&mut databases);
     Ok(bound(SourceFacts {
         age_ms: 0,
-        truncated: db_truncated || found.as_ref().is_some_and(|f| f.truncated),
+        truncated: db_truncated || deduped || found.as_ref().is_some_and(|f| f.truncated),
         proxmox: found.map(|f| f.proxmox),
         databases,
         db_in_place_allowed: settings.restore.allow_db_in_place,
+        databases_truncated: db_truncated,
     }))
 }
 
@@ -213,6 +215,7 @@ pub(crate) async fn collect(
 /// encoded, always from the tail of the already ordered lists.
 fn bound(mut facts: SourceFacts) -> SourceFacts {
     let mut truncated = facts.truncated;
+    let mut databases_truncated = facts.databases_truncated;
     if let Some(proxmox) = &mut facts.proxmox
         && proxmox.guests.len() > MAX_GUESTS
     {
@@ -222,12 +225,14 @@ fn bound(mut facts: SourceFacts) -> SourceFacts {
     if facts.databases.len() > MAX_SERVERS {
         facts.databases.truncate(MAX_SERVERS);
         truncated = true;
+        databases_truncated = true;
     }
     let mut left = MAX_DATABASES;
     for server in &mut facts.databases {
         if server.databases.len() > left {
             server.databases.truncate(left);
             truncated = true;
+            databases_truncated = true;
         }
         left -= server.databases.len();
         if server.version.len() > MAX_VERSION_BYTES {
@@ -241,6 +246,7 @@ fn bound(mut facts: SourceFacts) -> SourceFacts {
     let mut len = facts.encoded_len();
     while len > MAX_FACTS_BYTES {
         let cut = if let Some(server) = facts.databases.last_mut() {
+            databases_truncated = true;
             match server.databases.pop() {
                 Some(db) => prost::encoding::message::encoded_len(6, &db),
                 None => facts
@@ -273,6 +279,7 @@ fn bound(mut facts: SourceFacts) -> SourceFacts {
         }
     }
     facts.truncated = truncated;
+    facts.databases_truncated = databases_truncated;
     facts
 }
 
@@ -603,6 +610,48 @@ mod tests {
         let small = with_guests(vec![guest(101, "web", vec!["a".into()])]);
         assert_eq!(bound(small.clone()), small);
         assert!(!bound(small).truncated);
+    }
+
+    #[test]
+    fn databases_truncated_is_only_about_databases() {
+        let many = (100..1600).map(|v| guest(v, "g", Vec::new())).collect();
+        let cut = bound(with_guests(many));
+        assert!(cut.truncated && !cut.databases_truncated);
+
+        let server = |port: u32, count: u32| DatabaseServer {
+            port,
+            server_id: port.to_string(),
+            databases: (1..=count)
+                .map(|oid| Database {
+                    name: format!("db{oid}"),
+                    oid,
+                })
+                .collect(),
+            ..DatabaseServer::default()
+        };
+        let cut = bound(SourceFacts {
+            databases: vec![server(5432, 1500)],
+            ..SourceFacts::default()
+        });
+        assert!(cut.truncated && cut.databases_truncated);
+
+        let servers = (0..20).map(|port| server(5000 + port, 1)).collect();
+        let cut = bound(SourceFacts {
+            databases: servers,
+            ..SourceFacts::default()
+        });
+        assert!(cut.truncated && cut.databases_truncated);
+
+        let mut twins = vec![server(5432, 1), server(5433, 1)];
+        twins[1].server_id = twins[0].server_id.clone();
+        let deduped = database::dedup(&mut twins);
+        let kept = bound(SourceFacts {
+            truncated: deduped,
+            databases: twins,
+            ..SourceFacts::default()
+        });
+        assert!(kept.truncated && !kept.databases_truncated);
+        assert_eq!(kept.databases.len(), 1);
     }
 
     #[test]

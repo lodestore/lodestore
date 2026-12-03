@@ -53,7 +53,10 @@ pub fn select(source: &Source, stored: Option<&Stored>, now_ms: i64) -> Selectio
     };
     let found: &Discovery = &stored.discovery;
     let mut keys = Vec::new();
-    let mut complete = !found.truncated;
+    let mut complete = match source {
+        Source::Postgres(_) | Source::Mysql(_) => !found.databases_truncated,
+        _ => !found.truncated,
+    };
     match source {
         Source::Files(_) => return Selection::Unknown,
         Source::ProxmoxVm(_) | Source::ProxmoxCt(_) => {
@@ -245,6 +248,40 @@ mod tests {
             non_transactional: None,
         });
         assert_eq!(databases(&except, DbType::Postgres), ["app", "billing"]);
+    }
+
+    #[test]
+    fn database_completeness_ignores_guest_truncation() {
+        let pg = Source::Postgres(DatabaseSource::default());
+        let found = |truncated, databases_truncated, servers| {
+            stored(
+                Discovery {
+                    truncated,
+                    databases_truncated,
+                    servers,
+                    ..Default::default()
+                },
+                0,
+            )
+        };
+        let listed = || vec![server(DbType::Postgres, &["app"])];
+        let complete = |found: &Stored, source: &Source| match select(source, Some(found), NOW) {
+            Selection::Some { complete, .. } => complete,
+            other => panic!("{other:?}"),
+        };
+        assert!(complete(&found(true, false, listed()), &pg));
+        assert!(!complete(&found(true, true, listed()), &pg));
+        let mut unlisted = server(DbType::Postgres, &[]);
+        unlisted.databases = None;
+        let both = vec![server(DbType::Postgres, &["app"]), unlisted];
+        assert!(!complete(&found(false, false, both), &pg));
+
+        let guests = found_guests(true);
+        assert!(!complete(&guests, &vms(&[101], None, &[])));
+    }
+
+    fn found_guests(truncated: bool) -> Stored {
+        stored(node(vec![vm(101, None, &[])], truncated), 0)
     }
 
     #[test]

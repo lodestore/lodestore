@@ -174,6 +174,10 @@ message SourceFacts {
   repeated DatabaseServer databases = 4;
   // restore.allow_db_in_place of the agent; information only.
   bool db_in_place_allowed = 5;
+  // The list of database servers or of their databases is incomplete: a server
+  // was not asked, a list was cut. Unlike truncated, it says nothing about
+  // guests, storages or a second server of the same identifier.
+  bool databases_truncated = 6;
 }
 
 message ProxmoxFacts {
