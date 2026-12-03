@@ -605,11 +605,19 @@ server_id_of() {
   api GET "/api/v1/restore/snapshots/$1/database/targets" | jq -r '[.targets[] | select(.is_source)][0].server_id'
 }
 
+# replace_oid_of SNAPSHOT: the oid of the live database a replacement would overwrite, as the targets list it.
+replace_oid_of() {
+  api GET "/api/v1/restore/snapshots/$1/database/targets" | jq -r '[.targets[] | select(.is_source)][0].replace_database.oid'
+}
+
 # restore_db SNAPSHOT MODE [NAME]: queues the restore and prints the job id.
 restore_db() {
-  local snapshot=$1 mode=$2 name=${3:-} body
-  body=$(jq -n --arg s "$snapshot" --arg h "$host_id" --arg v "$(server_id_of "$snapshot")" --arg m "$mode" --arg n "$name" \
-    '{snapshot_id: $s, target_host_id: $h, server_id: $v, mode: $m} + (if $n == "" then {} else {name: $n} end)')
+  local snapshot=$1 mode=$2 name=${3:-} oid='' body
+  if [ "$mode" = replace ] && [ "$kind" = pg ]; then
+    oid=$(replace_oid_of "$snapshot")
+  fi
+  body=$(jq -n --arg s "$snapshot" --arg h "$host_id" --arg v "$(server_id_of "$snapshot")" --arg m "$mode" --arg n "$name" --arg o "$oid" \
+    '{snapshot_id: $s, target_host_id: $h, server_id: $v, mode: $m} + (if $n == "" then {} else {name: $n} end) + (if $o == "" then {} else {expected_oid: ($o | tonumber)} end)')
   api POST /api/v1/restores/database "$body" | jq -r .job_id
 }
 
@@ -743,12 +751,15 @@ signal_at_swap() {
 }
 
 replace_flow() {
-  local source job job2 oid before before2 body
+  local source job job2 oid before before2 body confirmed=
   source=$(cat "$work/source-shop.fp")
   change_source
   step_up
-  body=$(jq -n --arg s "${snap[shop]}" --arg h "$host_id" --arg v "$(server_id_of "${snap[shop]}")" \
-    '{snapshot_id: $s, target_host_id: $h, server_id: $v, mode: "replace"}')
+  if [ "$kind" = pg ]; then
+    confirmed=$(replace_oid_of "${snap[shop]}")
+  fi
+  body=$(jq -n --arg s "${snap[shop]}" --arg h "$host_id" --arg v "$(server_id_of "${snap[shop]}")" --arg o "$confirmed" \
+    '{snapshot_id: $s, target_host_id: $h, server_id: $v, mode: "replace"} + (if $o == "" then {} else {expected_oid: ($o | tonumber)} end)')
   [ "$(http POST /api/v1/restores/database "$body")" = 400 ] && [ "$(jq -r .code "$work/resp")" = db_in_place_disabled ] ||
     { cat "$work/resp" >&2; fail "a replacement is not refused with db_in_place_disabled while agent.yaml does not allow it"; }
   echo "ok: db_in_place_disabled"

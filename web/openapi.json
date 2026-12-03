@@ -6644,7 +6644,7 @@
             }
           },
           "400": {
-            "description": "`validation`: `name` is missing for `new`, given for `replace`, or not a valid database name; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot replace a database; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `db_in_place_disabled`: the host does not allow replacing a database",
+            "description": "`validation`: `name` is missing for `new`, given for `replace`, or not a valid database name; `expected_oid` is missing for a PostgreSQL `replace` or given for anything else; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot replace a database; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `db_in_place_disabled`: the host does not allow replacing a database",
             "content": {
               "application/json": {
                 "schema": {
@@ -6674,7 +6674,7 @@
             }
           },
           "409": {
-            "description": "`db_exists`: the server has a database with this name; `db_facts_stale`: the host has not listed its databases in the last 15 minutes; `db_server_unreachable`: the agent could not reach the server",
+            "description": "`db_exists`: the server has a database with this name; `db_target_changed`: the database to replace is not the one with `expected_oid` now; `db_facts_stale`: the host has not listed its databases in the last 15 minutes; `db_server_unreachable`: the agent could not reach the server",
             "content": {
               "application/json": {
                 "schema": {
@@ -10134,6 +10134,15 @@
           "accept_unverified": {
             "type": "boolean",
             "description": "Must be true to restore a snapshot that nothing signed into a new database; such a snapshot cannot replace one."
+          },
+          "expected_oid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "PostgreSQL replace only: the oid of the database the user confirmed, from `replace_database.oid` of the targets.",
+            "minimum": 0
           },
           "mode": {
             "$ref": "#/components/schemas/DbRestoreMode"

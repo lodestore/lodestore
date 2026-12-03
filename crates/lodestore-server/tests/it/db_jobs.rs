@@ -599,3 +599,253 @@ async fn db_jobs_snapshot_label_comes_from_the_list() {
         ts.stop().await;
     }
 }
+
+async fn finish_assigned(agent: &mut Fake, jobs: usize) {
+    for _ in 0..jobs {
+        let (job, _) = instance_job(agent).await;
+        succeed(agent, &job, "").await;
+    }
+}
+
+fn unlisted(port: u32) -> DatabaseServer {
+    DatabaseServer {
+        unreachable: true,
+        server_id: String::new(),
+        ..postgres("", port, &[])
+    }
+}
+
+/// `(state, error_code, error_message)` of a job.
+async fn outcome(pool: &AnyPool, id: &str) -> (String, String, String) {
+    let row = sqlx::query("SELECT state, error_code, error_message FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let text = |column: &str| {
+        row.try_get::<Option<String>, _>(column)
+            .unwrap()
+            .unwrap_or_default()
+    };
+    (row.get("state"), text("error_code"), text("error_message"))
+}
+
+async fn instances_of(pool: &AnyPool, policy: &str) -> Vec<String> {
+    sqlx::query(
+        "SELECT source_ref FROM jobs WHERE policy_id = $1 AND source_ref <> '' ORDER BY source_ref",
+    )
+    .bind(policy)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get("source_ref"))
+    .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_unlisted_server_fails_the_run() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        let pool = &ts.state().db.pool;
+        let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY]).await;
+        let listed = || postgres("7", 5432, &["orders", "shop"]);
+        let both = ["postgres/7/16384", "postgres/7/16385"];
+
+        seed_policy(&ts, &repo, "unlisted", &host, "    type: postgres\n").await;
+        let run = run_now(&api, "unlisted").await;
+        seed_facts(&ts, &host, &facts(vec![listed(), unlisted(5433)])).await;
+        wait_state(pool, &run, "failed").await;
+        finish_assigned(&mut agent, 2).await;
+        let (_, code, message) = outcome(pool, &run).await;
+        assert_eq!(code, "source_unknown", "[{name}]");
+        for part in [
+            "5433",
+            "credentials file",
+            "agent.yaml",
+            "databases in the policy",
+        ] {
+            assert!(message.contains(part), "[{name}] {part}: {message}");
+        }
+        assert_eq!(instances_of(pool, "unlisted").await, both, "[{name}]");
+
+        seed_policy(&ts, &repo, "cut", &host, "    type: postgres\n").await;
+        let run = run_now(&api, "cut").await;
+        let mut cut = facts(vec![listed()]);
+        cut.databases_truncated = true;
+        seed_facts(&ts, &host, &cut).await;
+        wait_state(pool, &run, "failed").await;
+        finish_assigned(&mut agent, 2).await;
+        assert_eq!(outcome(pool, &run).await.1, "source_unknown", "[{name}]");
+        assert_eq!(instances_of(pool, "cut").await, both, "[{name}]");
+
+        seed_policy(&ts, &repo, "guests", &host, "    type: postgres\n").await;
+        let run = run_now(&api, "guests").await;
+        let mut guests = facts(vec![listed()]);
+        guests.truncated = true;
+        seed_facts(&ts, &host, &guests).await;
+        let reached = wait_until(Duration::from_secs(10), || async {
+            instances_of(pool, "guests").await == both
+        })
+        .await;
+        assert!(reached, "[{name}] the jobs of the run");
+        assert_ne!(
+            outcome(pool, &run).await.0,
+            "failed",
+            "[{name}] a cut of guests"
+        );
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_named_database_missing_fails_the_run() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        let pool = &ts.state().db.pool;
+        let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY]).await;
+        seed_policy(
+            &ts,
+            &repo,
+            "named",
+            &host,
+            "    type: postgres\n    databases: [orders, billing]\n",
+        )
+        .await;
+        let run = run_now(&api, "named").await;
+        seed_facts(&ts, &host, &facts(vec![postgres("7", 5432, &["orders"])])).await;
+        wait_state(pool, &run, "failed").await;
+        finish_assigned(&mut agent, 1).await;
+        let (_, code, message) = outcome(pool, &run).await;
+        assert_eq!(code, "source_not_found", "[{name}]");
+        assert!(message.contains("billing"), "[{name}] {message}");
+        assert!(!message.contains("orders"), "[{name}] {message}");
+        assert_eq!(
+            instances_of(pool, "named").await,
+            ["postgres/7/16384"],
+            "[{name}]"
+        );
+
+        seed_policy(
+            &ts,
+            &repo,
+            "named-cut",
+            &host,
+            "    type: postgres\n    databases: [orders, billing]\n",
+        )
+        .await;
+        let run = run_now(&api, "named-cut").await;
+        let mut cut = facts(vec![postgres("7", 5432, &["orders"]), unlisted(5433)]);
+        cut.databases_truncated = true;
+        seed_facts(&ts, &host, &cut).await;
+        wait_state(pool, &run, "failed").await;
+        let (_, code, message) = outcome(pool, &run).await;
+        assert_eq!(code, "source_unknown", "[{name}]");
+        assert!(
+            message.contains("billing") && message.contains("5433"),
+            "[{name}] {message}"
+        );
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_named_databases_ignore_an_unlisted_server() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        let pool = &ts.state().db.pool;
+        let agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY]).await;
+        seed_policy(
+            &ts,
+            &repo,
+            "named",
+            &host,
+            "    type: postgres\n    databases: [orders]\n",
+        )
+        .await;
+        let run = run_now(&api, "named").await;
+        seed_facts(
+            &ts,
+            &host,
+            &facts(vec![postgres("7", 5432, &["orders"]), unlisted(5433)]),
+        )
+        .await;
+        let reached = wait_until(Duration::from_secs(10), || async {
+            !instances_of(pool, "named").await.is_empty()
+        })
+        .await;
+        assert!(reached, "[{name}] no job for orders");
+        assert_eq!(
+            instances_of(pool, "named").await,
+            ["postgres/7/16384"],
+            "[{name}]"
+        );
+        assert_ne!(outcome(pool, &run).await.0, "failed", "[{name}]");
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_gap_path_needs_a_queued_selector() {
+    use lodestore_server::grpc::dispatch::fail_selector_with_jobs;
+    use lodestore_server::sources::Discovery;
+
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        let pool = &ts.state().db.pool;
+        let found = Discovery::from_proto(&facts(vec![postgres("7", 5432, &["orders", "shop"])]));
+        let keys = found.keys();
+        let fail = |run: String| {
+            let (state, found, keys) = (ts.state().clone(), found.clone(), keys.clone());
+            async move {
+                fail_selector_with_jobs(
+                    &state,
+                    &run,
+                    ("postgres", "source_unknown", "gap"),
+                    (&found, &keys),
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        seed_policy(&ts, &repo, "gone", &host, "    type: postgres\n").await;
+        let run = run_now(&api, "gone").await;
+        sqlx::query("UPDATE jobs SET state = 'cancelled' WHERE id = $1")
+            .bind(&run)
+            .execute(pool)
+            .await
+            .unwrap();
+        fail(run.clone()).await;
+        assert!(instances_of(pool, "gone").await.is_empty(), "[{name}]");
+        assert_eq!(outcome(pool, &run).await.0, "cancelled", "[{name}]");
+
+        seed_policy(&ts, &repo, "live", &host, "    type: postgres\n").await;
+        let run = run_now(&api, "live").await;
+        fail(run.clone()).await;
+        assert_eq!(outcome(pool, &run).await.0, "failed", "[{name}]");
+        assert_eq!(instances_of(pool, "live").await.len(), 2, "[{name}]");
+        fail(run.clone()).await;
+        assert_eq!(instances_of(pool, "live").await.len(), 2, "[{name}]");
+        ts.stop().await;
+    }
+}

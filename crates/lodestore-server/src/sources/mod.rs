@@ -236,6 +236,9 @@ pub struct Discovery {
     /// What the agent says its `restore.allow_db_in_place` is; shown, never a grant.
     #[serde(default)]
     pub db_in_place_allowed: bool,
+    /// The list of database servers or of their databases is incomplete; `truncated` also counts guests and the like.
+    #[serde(default)]
+    pub databases_truncated: bool,
 }
 
 pub struct Stored {
@@ -268,9 +271,11 @@ impl Discovery {
                 proxmox: None,
                 servers: Vec::new(),
                 db_in_place_allowed: false,
+                databases_truncated: true,
             };
         }
         let mut truncated = facts.truncated;
+        let mut databases_truncated = facts.databases_truncated;
         let mut seen = HashSet::new();
         let proxmox = facts
             .proxmox
@@ -282,6 +287,7 @@ impl Discovery {
         for server in &facts.databases {
             if servers.len() >= MAX_SERVERS {
                 truncated = true;
+                databases_truncated = true;
                 break;
             }
             let found = db_server(
@@ -289,11 +295,14 @@ impl Discovery {
                 &mut identities,
                 &mut seen,
                 &mut databases_left,
-                &mut truncated,
+                (&mut truncated, &mut databases_truncated),
             );
             match found {
                 Some(server) => servers.push(server),
-                None => truncated = true,
+                None => {
+                    truncated = true;
+                    databases_truncated = true;
+                }
             }
         }
         Discovery {
@@ -301,6 +310,7 @@ impl Discovery {
             proxmox,
             servers,
             db_in_place_allowed: facts.db_in_place_allowed,
+            databases_truncated,
         }
     }
 
@@ -578,7 +588,7 @@ fn db_server(
     identities: &mut HashSet<String>,
     seen: &mut HashSet<String>,
     databases_left: &mut usize,
-    truncated: &mut bool,
+    (truncated, databases_truncated): (&mut bool, &mut bool),
 ) -> Option<DbServer> {
     let (kind, engine) = match DatabaseKind::try_from(server.kind).ok()? {
         DatabaseKind::Postgres if !server.mariadb => (DbType::Postgres, DbEngine::Postgres),
@@ -619,14 +629,19 @@ fn db_server(
         for database in &server.databases {
             if *databases_left == 0 {
                 *truncated = true;
+                *databases_truncated = true;
                 break;
             }
             match db_entry(kind, &server.server_id, database, seen) {
                 Some(entry) => {
                     *databases_left -= 1;
+                    *databases_truncated |= entry.name.len() != database.name.len();
                     kept.push(entry);
                 }
-                None => *truncated = true,
+                None => {
+                    *truncated = true;
+                    *databases_truncated = true;
+                }
             }
         }
         kept
@@ -920,7 +935,7 @@ mod tests {
 
         let many = Discovery::from_proto(&node((100..1600).map(vm).collect()));
         assert_eq!(guests(&many).len(), MAX_GUESTS);
-        assert!(many.truncated);
+        assert!(many.truncated && !many.databases_truncated);
 
         let mut tagged = vm(100);
         tagged.tags = (0..25).rev().map(|n| format!("t{n:02}")).collect();
@@ -960,16 +975,23 @@ mod tests {
                 .collect(),
         ));
         assert_eq!(many_servers.servers.len(), MAX_SERVERS);
-        assert!(many_servers.truncated);
+        assert!(many_servers.truncated && many_servers.databases_truncated);
 
         let dbs = (1..=1500).map(|n| db("d", n)).collect();
         let many_dbs = Discovery::from_proto(&servers(vec![pg(5432, "7", dbs)]));
         let kept = many_dbs.servers[0].databases.as_ref().unwrap();
         assert_eq!(kept.len(), MAX_DATABASES);
-        assert!(many_dbs.truncated);
+        assert!(many_dbs.truncated && many_dbs.databases_truncated);
 
         let few = Discovery::from_proto(&servers(vec![pg(5432, "7", vec![db("app", 16384)])]));
-        assert!(!few.truncated);
+        assert!(!few.truncated && !few.databases_truncated);
+
+        let long = Discovery::from_proto(&servers(vec![pg(
+            5432,
+            "7",
+            vec![db(&"d".repeat(MAX_NAME_BYTES + 1), 1), db("app", 2)],
+        )]));
+        assert!(long.databases_truncated);
     }
 
     #[test]

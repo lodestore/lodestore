@@ -62,6 +62,9 @@ pub struct DbRestoreBody {
     /// Must be true to restore a snapshot that nothing signed into a new database; such a snapshot cannot replace one.
     #[serde(default)]
     pub accept_unverified: bool,
+    /// PostgreSQL replace only: the oid of the database the user confirmed, from `replace_database.oid` of the targets.
+    #[serde(default)]
+    pub expected_oid: Option<u32>,
 }
 
 /// The database a restore job creates or replaces.
@@ -511,10 +514,10 @@ fn kind_of(engine: DbEngine) -> DatabaseKind {
     request_body = DbRestoreBody,
     responses(
         (status = 201, description = "The restore job is queued", body = RestoreCreated),
-        (status = 400, description = "`validation`: `name` is missing for `new`, given for `replace`, or not a valid database name; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot replace a database; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `db_in_place_disabled`: the host does not allow replacing a database", body = ErrorBody),
+        (status = 400, description = "`validation`: `name` is missing for `new`, given for `replace`, or not a valid database name; `expected_oid` is missing for a PostgreSQL `replace` or given for anything else; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot replace a database; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `db_in_place_disabled`: the host does not allow replacing a database", body = ErrorBody),
         (status = 403, description = "The token lacks `restore:db` for a new database or `restore:db-in-place` to replace one; or `step_up_required`: a session replaces a database and the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 404, description = "Unknown snapshot, host or server; `db_not_found`: the database of the snapshot is not on the server now", body = ErrorBody),
-        (status = 409, description = "`db_exists`: the server has a database with this name; `db_facts_stale`: the host has not listed its databases in the last 15 minutes; `db_server_unreachable`: the agent could not reach the server", body = ErrorBody),
+        (status = 409, description = "`db_exists`: the server has a database with this name; `db_target_changed`: the database to replace is not the one with `expected_oid` now; `db_facts_stale`: the host has not listed its databases in the last 15 minutes; `db_server_unreachable`: the agent could not reach the server", body = ErrorBody),
         (status = 422, description = "`restore_snapshot_not_db`: the snapshot is not of a database; `db_snapshot_unreadable`: the snapshot cannot be read; `restore_agent_outdated`: the agent cannot restore databases; `db_target_incompatible`: the server is of another engine, or older than the one that took the dump; `db_replace_other_server`: a replace targets another server than the snapshot was taken from; `db_name_too_long`: the names derived from the database do not fit the engine", body = ErrorBody),
         (status = 502, description = "The repository storage is unavailable", body = ErrorBody),
     )
@@ -550,6 +553,19 @@ pub async fn create_db_restore(
             }
         }
         (None, true) => {}
+    }
+    match (replace && row.source_type == "postgres", body.expected_oid) {
+        (true, None) => {
+            return Err(invalid(
+                "Give expected_oid, the oid of the database to replace, from the targets.",
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(invalid(
+                "expected_oid is for replacing a PostgreSQL database; leave it out.",
+            ));
+        }
+        _ => {}
     }
     if !row.verified && replace {
         return Err(ApiError::BadRequest(
@@ -679,7 +695,17 @@ pub async fn create_db_restore(
                 ),
             ));
         }
-        (meta.database.clone(), live.oid.unwrap_or(0))
+        if body.expected_oid.is_some_and(|oid| live.oid != Some(oid)) {
+            return Err(ApiError::ConflictCode(
+                "db_target_changed",
+                format!(
+                    "{} on {hostname} is not the database that was confirmed; look at the \
+                     targets again.",
+                    meta.database
+                ),
+            ));
+        }
+        (meta.database.clone(), body.expected_oid.unwrap_or(0))
     } else {
         let name = body.name.unwrap_or_default();
         if server

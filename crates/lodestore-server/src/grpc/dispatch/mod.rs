@@ -690,7 +690,21 @@ async fn prepare_instance_job(
             .await
         }
         Selection::Unknown => Ok(GuestStep::Wait),
-        Selection::Some { keys, .. } => {
+        Selection::Some { keys, complete } => {
+            let gap = listed.and_then(|s| {
+                sources::select::db_gap(source, &s.discovery, complete)
+                    .map(|(code, message)| (&s.discovery, code, message))
+            });
+            if let Some((found, code, message)) = gap {
+                fail_selector_with_jobs(
+                    state,
+                    job_id,
+                    (source_type, code, &message),
+                    (found, &keys),
+                )
+                .await?;
+                return Ok(GuestStep::Done);
+            }
             let planned = listed
                 .map(|s| planned_instances(&s.discovery, &keys))
                 .unwrap_or_default();
@@ -796,6 +810,101 @@ async fn expand_planned(
     }
 }
 
+/// The planned instances without an active job of the policy on this host.
+async fn free_instances<'a>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    (host_id, policy_id): (&str, &Option<String>),
+    job_id: &str,
+    planned: &'a [Planned],
+) -> sqlx::Result<Vec<&'a Planned>> {
+    let mut free = Vec::new();
+    for instance in planned {
+        let busy = sqlx::query(
+            "SELECT 1 FROM jobs WHERE host_id = $1 AND policy_id = $2 AND source_ref = $3 \
+             AND state IN ('queued', 'assigned', 'running') AND id <> $4",
+        )
+        .bind(host_id)
+        .bind(policy_id)
+        .bind(&instance.key)
+        .bind(job_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some();
+        if !busy {
+            free.push(instance);
+        }
+    }
+    Ok(free)
+}
+
+/// A run whose selection missed databases: every database that was found gets a job of its own
+/// and the selector job fails, so the run does not read as a success. One transaction, and only
+/// for a selector that is still queued.
+#[doc(hidden)]
+pub async fn fail_selector_with_jobs(
+    state: &AppState,
+    job_id: &str,
+    (source_type, code, message): (&str, &str, &str),
+    (found, keys): (&Discovery, &[String]),
+) -> anyhow::Result<()> {
+    let planned = planned_instances(found, keys);
+    match selector_gap(state, job_id, (source_type, code, message), &planned).await {
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+async fn selector_gap(
+    state: &AppState,
+    job_id: &str,
+    (source_type, code, message): (&str, &str, &str),
+    planned: &[Planned],
+) -> sqlx::Result<()> {
+    let mut tx = state.db.pool.begin().await?;
+    let Some(row) = sqlx::query(
+        "SELECT host_id, policy_id, policy_name, spec, queued_at, origin FROM jobs \
+         WHERE id = $1 AND state = 'queued' AND source_ref = ''",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let host_id: String = row.try_get("host_id")?;
+    let policy_id: Option<String> = row.try_get("policy_id")?;
+    let policy_name: Option<String> = row.try_get("policy_name")?;
+    let spec: Vec<u8> = row.try_get("spec")?;
+    let queued_at: i64 = row.try_get("queued_at")?;
+    let origin: String = row.try_get("origin")?;
+    for instance in free_instances(&mut tx, (&host_id, &policy_id), job_id, planned).await? {
+        insert_instance_job(
+            &mut tx,
+            (&host_id, &policy_id, &policy_name),
+            (&spec, queued_at, &origin),
+            (&instance.key, &instance.meta),
+        )
+        .await?;
+    }
+    let detail = serde_json::json!({ "source_type": source_type }).to_string();
+    let failed = sqlx::query(
+        "UPDATE jobs SET state = 'failed', finished_at = $1, error_code = $2, error_message = $3, \
+         error_detail_json = $4 WHERE id = $5 AND state = 'queued' AND source_ref = ''",
+    )
+    .bind(now_ms())
+    .bind(code)
+    .bind(message)
+    .bind(detail)
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if failed == 1 {
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 async fn expand_selector(
     state: &AppState,
     job_id: &str,
@@ -815,23 +924,7 @@ async fn expand_selector(
     };
     let host_id: String = row.try_get("host_id")?;
     let policy_id: Option<String> = row.try_get("policy_id")?;
-    let mut free = Vec::new();
-    for instance in planned {
-        let busy = sqlx::query(
-            "SELECT 1 FROM jobs WHERE host_id = $1 AND policy_id = $2 AND source_ref = $3 \
-             AND state IN ('queued', 'assigned', 'running') AND id <> $4",
-        )
-        .bind(&host_id)
-        .bind(&policy_id)
-        .bind(&instance.key)
-        .bind(job_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-        if !busy {
-            free.push(instance);
-        }
-    }
+    let free = free_instances(&mut tx, (&host_id, &policy_id), job_id, planned).await?;
     let Some((first, rest)) = free.split_first() else {
         sqlx::query(
             "UPDATE jobs SET state = 'cancelled', finished_at = $1, error_code = 'coalesced', \
