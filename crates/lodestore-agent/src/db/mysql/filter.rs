@@ -236,6 +236,19 @@ fn charset_command(line: &[u8]) -> bool {
     starts_with_ci(line, b"charset") && !line.get(7).is_some_and(|&b| is_word(b))
 }
 
+/// Whether `text` holds the word `char`, `character` or `charset`; leading
+/// digits of a word are dropped, because the server reads the version of an
+/// executable comment without a space before the word that follows it.
+fn names_a_charset(text: &[u8]) -> bool {
+    text.split(|&b| !is_word(b)).any(|word| {
+        let digits = word.iter().take_while(|b| b.is_ascii_digit()).count();
+        let word = &word[digits..];
+        [&b"char"[..], b"character", b"charset"]
+            .iter()
+            .any(|w| word.eq_ignore_ascii_case(w))
+    })
+}
+
 fn word_len(text: &[u8]) -> usize {
     text.iter()
         .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
@@ -556,9 +569,13 @@ impl<W: Write> RestoreFilter<W> {
     /// literals for the server: only the forms the dump clients print, and
     /// only to a character set of `SESSION_CHARSETS`. A return from a variable
     /// is made to name the character set the dump saved, whatever the
-    /// variable holds by then.
+    /// variable holds by then. A `SET` that holds `names`, `character_set_client`
+    /// or the separate word `char`, `character` or `charset` is read by this rule.
     fn session_charset(&mut self, head: &[u8], flat: &str) -> io::Result<Option<Vec<u8>>> {
-        if !flat.contains("names") && !flat.contains("character_set_client") {
+        if !flat.contains("names")
+            && !flat.contains("character_set_client")
+            && !names_a_charset(head)
+        {
             return Ok(None);
         }
         let odd = || {
@@ -1406,6 +1423,96 @@ mod tests {
         }
     }
 
+    const LISTED: [&str; 14] = [
+        "SET @a = 1, CHARACTER SET {cs};\n",
+        "SET time_zone='+00:00', CHARSET {cs};\n",
+        "SET @a = 1, @b = 2, CHARACTER SET {cs};\n",
+        "SET time_zone = '+00:00', @a = 1, CHARSET {cs};\n",
+        "SET @a = 1, CHAR SET {cs};\n",
+        "SET @a = 1, CHARACTER /* c */ SET {cs};\n",
+        "set @a=1,character\tset\n{cs};\n",
+        "SET @a = 1, Charset   {cs};\n",
+        "/*!40101 SET @a = 1, CHARACTER SET {cs} */;\n",
+        "/*!40101 SET time_zone='+00:00', CHARSET {cs} */;\n",
+        "SET @a = 1 /*!40101 , CHARSET {cs} */;\n",
+        "SET @a = 1, /*!40101CHARSET {cs}*/;\n",
+        "SET @a=1,/*!50503CHAR SET {cs}*/;\n",
+        "SET @a=1,/*M!100100CHARACTER SET {cs}*/;\n",
+    ];
+
+    #[test]
+    fn a_character_set_anywhere_in_a_set_is_refused() {
+        for cs in ["gbk", "sjis", "utf8mb4", "DEFAULT", "'gbk'", "foo"] {
+            for form in LISTED {
+                let input = form.replace("{cs}", cs);
+                for client in BOTH {
+                    let why = refusal(client, &input)
+                        .unwrap_or_else(|| panic!("{client:?} took {input:?}"));
+                    assert!(why.contains("character set"), "{input:?}: {why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_character_set_later_in_a_set_reaches_nothing() {
+        let (head, _) = MYSQL_HEAD.rsplit_once("-- Dump completed\n").unwrap();
+        for form in LISTED {
+            let mut out = Vec::new();
+            let mut filter =
+                RestoreFilter::new(&mut out, "shop", "shop_copy", Client::Mariadb).unwrap();
+            filter.write_all(head.as_bytes()).unwrap();
+            let rest = format!(
+                "{}CREATE TABLE `u` (`a` int);\n",
+                form.replace("{cs}", "gbk")
+            );
+            let why = filter
+                .write_all(rest.as_bytes())
+                .and_then(|()| filter.finish().map(|_| ()))
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains("character set"), "{form:?}: {why}");
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains("CREATE TABLE `t`"), "{out}");
+            assert!(
+                !out.contains("gbk") && !out.contains("`u`"),
+                "{form:?}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_server_model_follows_a_character_set_later_in_a_set() {
+        for cs in ["gbk", "sjis"] {
+            for form in LISTED {
+                let input = form.replace("{cs}", cs);
+                for client in BOTH {
+                    let model = Model::read(input.as_bytes(), client);
+                    let seen = client == Client::Mariadb || !form.contains("M!");
+                    assert_eq!(model.bad_charset.is_some(), seen, "{client:?} {input:?}");
+                }
+            }
+        }
+        for form in LISTED {
+            let input = form.replace("{cs}", "utf8mb4");
+            for client in BOTH {
+                let model = Model::read(input.as_bytes(), client);
+                assert_eq!(model.bad_charset, None, "{client:?} {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_that_only_holds_char_passes() {
+        let input = format!(
+            "{}SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH,STRICT_TRANS_TABLES';\n/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n-- Dump completed\n",
+            MYSQL_HEAD.rsplit_once("-- Dump completed\n").unwrap().0
+        );
+        for client in BOTH {
+            assert_eq!(refusal(client, &input), None, "{client:?}");
+        }
+    }
+
     #[test]
     fn a_restore_of_the_client_charset_takes_the_saved_value() {
         let input = [
@@ -2061,7 +2168,7 @@ mod tests {
             };
             let skip = match (word(0), word(1)) {
                 ("names" | "charset", _) => 1,
-                ("character", "set") => 2,
+                ("character" | "char", "set") => 2,
                 _ => 0,
             };
             if skip > 0 {
@@ -2221,7 +2328,8 @@ mod tests {
 
     /// The statements that set the character set of the session or a user
     /// variable, in every form the filter has a rule for and in many it has
-    /// not, each ended by `end`.
+    /// not, a character set named after other items of a `SET` among them,
+    /// each ended by `end`.
     fn charset(end: &'static str) -> impl Strategy<Value = String> {
         let cs = prop_oneof![
             4 => prop::sample::select(CHARSETS[..11].to_vec()),
@@ -2273,6 +2381,34 @@ mod tests {
                 ])
             })
             .prop_map(move |s| format!("{s}{end}"));
+        let listed = (
+            cs.clone(),
+            version.clone(),
+            prop::sample::select(vec![
+                "@a = 1",
+                "time_zone = '+00:00'",
+                "@a = 1, @b = 2",
+                "time_zone = '+00:00', @a = 1",
+            ]),
+            prop::sample::select(vec![
+                "CHARACTER SET",
+                "CHARSET",
+                "CHAR SET",
+                "character /* c */ set",
+                "Charset ",
+            ]),
+            0usize..3,
+            prop::sample::select(vec![40101usize, 50503, 50003, 99999]),
+        )
+            .prop_map(move |(cs, version, before, form, shape, glued)| {
+                let form = format!("{form} {cs}");
+                match shape {
+                    0 => wrap(format!("SET {before}, {form}"), version),
+                    1 => format!("SET {before} /*!40101 , {form} */"),
+                    _ => format!("SET {before}, /*!{glued}{form} */"),
+                }
+            })
+            .prop_map(move |s| format!("{s}{end}"));
         // The pairs a dump makes: save, set, change the variable, return.
         let pair = (cs.clone(), cs, version, variable, saved).prop_map(
             move |(cs, other, version, variable, saved)| {
@@ -2283,7 +2419,7 @@ mod tests {
                 format!("{save}{end}{set}{end}{change}{end}{back}{end}")
             },
         );
-        prop_oneof![1 => single, 4 => pair]
+        prop_oneof![1 => single, 1 => listed, 4 => pair]
     }
 
     fn statement() -> impl Strategy<Value = String> {

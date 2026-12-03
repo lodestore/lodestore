@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7f42419857c7c358b0448012c0d55c4baec0b1a5add2e62aa3b8f57833f9d9f0 # shrinks to dump = "SET @a = 1, CHARACTER SET gbk;\n-- Dump completed\n", mariadb = false, sizes = [1]
