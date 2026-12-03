@@ -211,9 +211,13 @@ The bucket and the repository password or recovery key are enough to get a datab
 lode snapshots --source-type postgres
 ```
 
-Take the id of the snapshot. A snapshot of a database is not `latest`: name it by its id, or take the newest of one database with `latest@postgres/{system identifier}/{oid}`.
+Each line ends with the source key and the label of the snapshot: the label (`shop · PostgreSQL 18`) tells the databases apart, and the key before it is what `latest@` takes. Take the id from the first column. A snapshot of a database is not `latest`: name it by its id, or take the newest of one database with `latest@postgres/{system identifier}/{oid}`, the key from that line:
 
-Create the roles and tablespaces, if the cluster lacks them. `globals.sql` is made by `pg_dumpall`, and a `pg_dumpall` of the minor releases of August 2025 and later writes `\restrict` lines that an older `psql` cannot read (CVE-2025-8714), so use a `psql` of the same or a newer version than the dump tool that the snapshot page names. The file holds password hashes of roles, so read it as a stream, not into a folder that others can read:
+```sh
+lode ls latest@postgres/7123456789012345678/16384
+```
+
+Create the roles and tablespaces, if the cluster lacks them. `globals.sql` is made by `pg_dumpall`, and a `pg_dumpall` of the minor releases of August 2025 and later writes `\restrict` lines that an older `psql` cannot read (CVE-2025-8714), so use a `psql` of the same or a newer version than the dump tool of the snapshot, the `client_version` of its `source_meta` in `lode snapshots --source-type postgres --json`. The file holds password hashes of roles, so read it as a stream, not into a folder that others can read:
 
 ```sh
 lode dump SNAPSHOT_ID /globals.sql | sudo -u postgres psql -X -d postgres
@@ -229,7 +233,7 @@ sudo -u postgres createdb --template=template0 --encoding=UTF8 shop_restored
 lode dump SNAPSHOT_ID /database.dump | sudo -u postgres pg_restore --exit-on-error --single-transaction --dbname=shop_restored
 ```
 
-Take the encoding and the locale for `createdb` from the snapshot page (`--lc-collate`, `--lc-ctype`, and `--locale-provider` for ICU), because `createdb` would otherwise take them from the cluster. The dump contains the owners and rights of its objects, so create the roles first or restore with `--no-owner --no-privileges`.
+Take the encoding and the locale for `createdb` from `source_meta` of the snapshot in `lode snapshots --source-type postgres --json` (`encoding`, `lc_collate`, `lc_ctype`, `locale_provider` and `locale`, for `--lc-collate`, `--lc-ctype` and, for ICU, `--locale-provider` and `--icu-locale`), because `createdb` would otherwise take them from the cluster. `pg_restore --create`, below, needs none of this. The dump contains the owners and rights of its objects, so create the roles first or restore with `--no-owner --no-privileges`.
 
 To get the database back with its own name and properties (owner, rights, settings, comment), let `pg_restore` create it from the dump. The database must not exist yet:
 

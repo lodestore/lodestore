@@ -208,6 +208,12 @@ The report of the job is `db_replace_incomplete`, with the step that was reached
 sudo mysql --binary-mode < part-of-the-journal.sql
 ```
 
+On MariaDB, run the same with its client; MariaDB 11 has no `mysql` client without its compatibility package:
+
+```sh
+sudo mariadb --binary-mode < part-of-the-journal.sql
+```
+
 When the schema is as you want it, delete the record `{job_id}.json`, and the journal and the `.objects` file next to it if you no longer need them. Until the record is deleted, the agent refuses a new restore or replace of this schema with `db_restore_pending`, with the path of the record. If the server was not reachable when the agent stopped, the report says that the agent puts the triggers back as soon as it can reach it.
 
 A replace that stops for a reason inside the job before the point of no return leaves nothing to finish: `{db}` was not touched, and the job removes the temporary schema itself.
@@ -220,15 +226,26 @@ Stopping the service waits for a replace that is past the point of no return. Th
 
 ## Recovery by hand
 
-The bucket and the repository password or recovery key are enough to get a schema back, with `lode` and the `mysql` client and without the server. Set up `lode` as in [Restore without the server](/docs/recipes/restore-without-server/), then find the snapshot:
+The bucket and the repository password or recovery key are enough to get a schema back, with `lode` and the `mysql` client (`mariadb` for MariaDB) and without the server. Set up `lode` as in [Restore without the server](/docs/recipes/restore-without-server/), then find the snapshot:
 
 ```sh
 lode snapshots --source-type mysql
 ```
 
-Take the id of the snapshot. A snapshot of a schema is not `latest`: name it by its id, or take the newest of one schema with `latest@mysql/{server uuid}/{schema}`.
+Each line ends with the source key and the label of the snapshot: the label (`shop · MySQL 8`, `shop · MariaDB 11`) tells the schemas apart, and the key before it is what `latest@` takes. Take the id from the first column. A snapshot of a schema is not `latest`: name it by its id, or take the newest of one schema with `latest@mysql/{server uuid}/{schema}`, the key from that line:
 
-Create the schema, with the character set and collation that the snapshot page shows, and load the dump. The dump has no `CREATE DATABASE`, so the schema must exist:
+```sh
+lode ls latest@mysql/0b6f1a2c-3d4e-4f50-8a9b-1c2d3e4f5a6b/shop
+```
+
+The dump has no `CREATE DATABASE`, so the schema must exist, with the character set and collation it had. They are in `source_meta` of the snapshot in `lode snapshots --json`, with the first column of the listing as `ID`:
+
+```sh
+lode snapshots --source-type mysql --json \
+  | jq -r --arg id ID '.snapshots[] | select(.short_id == $id) | .source_meta | [.charset, .collation] | @tsv'
+```
+
+Create the schema with them and load the dump:
 
 ```sh
 set -o pipefail
@@ -236,7 +253,15 @@ sudo mysql -e 'CREATE DATABASE shop_restored CHARACTER SET utf8mb4 COLLATE utf8m
 lode dump SNAPSHOT_ID /database.sql | sudo mysql --binary-mode --default-character-set=utf8mb4 --database=shop_restored
 ```
 
-That is what a restore into the schema of the same name does. A dump whose triggers were created with the name of their schema (`CREATE TRIGGER \`shop\`.\`t\` … ON \`shop\`.\`orders\``, as MariaDB keeps them), or, on MySQL, whose triggers were created under a default collation other than the one of the schema, must be loaded by hand into a schema with the name of the source. Loaded into another name, the first kind fails with `ERROR 1359 Trigger already exists` or, worse, puts a trigger on the table of a schema that is still alive, and in the second kind the triggers get the default collation of the new schema instead of their own, so the copy differs from the source. After a loss of the server the schema `shop` is empty anyway, so create it, with the character set and collation of the snapshot page, and load the dump into it.
+On MariaDB:
+
+```sh
+set -o pipefail
+sudo mariadb -e 'CREATE DATABASE shop_restored CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci'
+lode dump SNAPSHOT_ID /database.sql | sudo mariadb --binary-mode --default-character-set=utf8mb4 --database=shop_restored
+```
+
+That is what a restore into the schema of the same name does. A dump whose triggers were created with the name of their schema (`CREATE TRIGGER \`shop\`.\`t\` … ON \`shop\`.\`orders\``, as MariaDB keeps them), or, on MySQL, whose triggers were created under a default collation other than the one of the schema, must be loaded by hand into a schema with the name of the source. Loaded into another name, the first kind fails with `ERROR 1359 Trigger already exists` or, worse, puts a trigger on the table of a schema that is still alive, and in the second kind the triggers get the default collation of the new schema instead of their own, so the copy differs from the source. After a loss of the server the schema `shop` is empty anyway, so create it, with the character set and collation of `source_meta`, and load the dump into it.
 
 For another name, three things in the dump need your attention, and the agent's filter does them:
 
@@ -252,7 +277,7 @@ lode dump SNAPSHOT_ID /database.sql \
   | sudo mysql --binary-mode --default-character-set=utf8mb4 --database=shop_restored
 ```
 
-A dump of MariaDB has no `SQL_LOG_BIN` line. The users and grants are in `grants.sql`; read it, change what you need and run it yourself:
+On MariaDB the pipe ends in `sudo mariadb --binary-mode --default-character-set=utf8mb4 --database=shop_restored`. A dump of MariaDB has no `SQL_LOG_BIN` line. The users and grants are in `grants.sql`; read it, change what you need and run it yourself:
 
 ```sh
 lode dump SNAPSHOT_ID /grants.sql

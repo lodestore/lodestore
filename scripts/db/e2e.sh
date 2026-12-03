@@ -58,6 +58,7 @@ minio_pid=
 server_pid=
 sampler_pid=
 writer_pid=
+hold_pid=
 ctr=db-e2e-$$
 canary=lodestore-e2e-canary-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 host_id=
@@ -100,6 +101,7 @@ cleanup() {
     docker logs "$ctr" >"$logs/db.log" 2>&1
   fi
   [ -z "$writer_pid" ] || kill "$writer_pid" 2>/dev/null
+  [ -z "$hold_pid" ] || kill "$hold_pid" 2>/dev/null
   [ -z "$sampler_pid" ] || kill "$sampler_pid" 2>/dev/null
   [ -z "$server_pid" ] || kill "$server_pid" 2>/dev/null
   [ -z "$minio_pid" ] || kill "$minio_pid" 2>/dev/null
@@ -749,12 +751,25 @@ stop_writer() {
   writer_pid=
 }
 
-# signal_at_swap SIGNAL STEP: in the container, as fast as a shell can loop, sends SIGNAL to the
-# agent as soon as the record of a replacement says STEP: "swapping" for PostgreSQL, for MySQL
-# "locked", "triggers_dropped" or "tables_renamed". Prints "sent" and whether the agent still
-# lives 50 ms later, or "timeout".
+# signal_at_swap SIGNAL STEPS: in the container, as fast as a shell can loop, sends SIGNAL to the
+# agent as soon as the record of a replacement says one of STEPS (an alternation for grep -E):
+# "swapping" for PostgreSQL, for MySQL and MariaDB the steps of the critical section. Prints
+# "sent", the step it saw and whether the agent still lives 50 ms later, or "timeout".
 signal_at_swap() {
-  docker exec "$ctr" sh -c "n=0; while [ \$n -lt 300000 ]; do if grep -qs '\"step\":\"$2\"' /var/lib/lodestore/db-restore/*.json; then p=\$(cat /run/lodestore-agent.pid); kill -$1 \$p; echo sent; sleep 0.05; if kill -0 \$p 2>/dev/null; then echo alive; else echo exited; fi; exit 0; fi; n=\$((n + 1)); done; echo timeout"
+  docker exec "$ctr" sh -c "n=0; while [ \$n -lt 300000 ]; do if grep -qsE '\"step\":\"($2)\"' /var/lib/lodestore/db-restore/*.json; then p=\$(cat /run/lodestore-agent.pid); kill -$1 \$p; echo sent; grep -hoE '\"step\":\"($2)\"' /var/lib/lodestore/db-restore/*.json | head -n 1 | cut -d'\"' -f4; sleep 0.05; if kill -0 \$p 2>/dev/null; then echo alive; else echo exited; fi; exit 0; fi; n=\$((n + 1)); done; echo timeout"
+}
+
+# hold_swap SECONDS (MySQL and MariaDB): a transaction that has read shop.orders and stays open for
+# SECONDS, so that a replacement of shop waits on the table instead of passing its critical section in
+# a few milliseconds. Returns when the transaction is open; term_flow waits for it to end.
+hold_swap() {
+  my_sql -e "START TRANSACTION; SELECT COUNT(*) FROM shop.orders; DO SLEEP($1); COMMIT" >/dev/null &
+  hold_pid=$!
+  wait_for "the reading transaction on shop.orders" hold_open
+}
+
+hold_open() {
+  [ "$(my_sql -e "SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'DO SLEEP%'")" -ge 1 ]
 }
 
 replace_flow() {
@@ -878,8 +893,9 @@ mixed_collation_flow() {
   same "shop after the replacement without the second collation" "$source" "$(fingerprint shop full)"
 }
 
-# interrupted_replace SIGNAL MYSQL_STEP: starts a replacement of shop, signals the agent when the
-# swap has reached the step and prints the job id; the agent is not started again.
+# interrupted_replace SIGNAL MYSQL_STEPS: starts a replacement of shop, signals the agent when the
+# swap has reached one of the steps (an alternation for grep -E) and prints the job id; the agent is
+# not started again.
 interrupted_replace() {
   local watcher job out step=swapping
   [ "$kind" = pg ] || step=$2
@@ -949,16 +965,37 @@ pg_shop_open() {
     [ "$(psqlx shop -c 'SELECT 1')" = 1 ]
 }
 
+# SIGTERM in the middle of the critical section of the replacement, which the agent has to finish.
+# A release build has no test hooks, so the server itself makes the replacement wait: a transaction
+# that has read shop.orders stays open for 20 seconds (less than the lock wait of the replacement),
+# and the watcher takes any step of the critical section, not one short step. MySQL waits in the
+# probe, a LOCK TABLES of the tables of both schemas that comes before the point of no return, and
+# the record then says "locked". MariaDB takes no table lock before the point of no return (it has
+# no probe and no LOCK TABLES), so its first wait is the DROP TRIGGER of "dropping_triggers", the
+# point of no return itself, and the signal comes right after it. The checks are the same on both
+# sides of the point. "moving" is no step to watch: it comes before the critical section, and a
+# signal there cancels the replacement.
 term_flow() {
-  local source job state
+  local source job state steps=swapping started
   source=$(cat "$work/source-shop.fp")
   refresh_listing
-  job=$(interrupted_replace TERM locked)
+  if [ "$kind" = my ]; then
+    steps='dropping_triggers|triggers_dropped|tables_renamed|triggers_created|tables_moved|objects_moved'
+    [ "$flavor" = mariadb ] || steps="locked|probed|prepared|tables_locked|$steps"
+    hold_swap 20
+  fi
+  started=$SECONDS
+  job=$(interrupted_replace TERM "$steps")
   for _ in $(seq 120); do
     agent_alive || break
     sleep 1
   done
   ! agent_alive || fail "the agent did not exit after SIGTERM and the end of the replacement"
+  echo "the agent exited $((SECONDS - started)) s after the replacement was queued"
+  if [ -n "$hold_pid" ]; then
+    wait "$hold_pid" 2>/dev/null || true
+    hold_pid=
+  fi
   sleep 5
   echo "the agent exited; five seconds later the server shows the job as $(job_state "$job")"
   start_agent
@@ -1067,20 +1104,44 @@ bad_credentials() {
   restart_agent
 }
 
+# lode_by_hand ARGS: the command line of the guides, with the bucket and the password of the repository.
+lode_by_hand() {
+  AWS_ACCESS_KEY_ID=$minio_user AWS_SECRET_ACCESS_KEY=$minio_password AWS_REGION=us-east-1 \
+    LODE_REPOSITORY="s3:http://$host:9000/$bucket" \
+    "$bin_dir/lode" "$@" --password-file "$work/repository-key"
+}
+
 # The recovery from the bucket alone, by the commands of the guides: the server and the agent are
-# stopped, `lode restore` reads the snapshot with the password of the repository, then
-# pg_restore or mysql loads it into a new database.
+# stopped, `lode snapshots` names the snapshot of shop by its label and gives the key that `latest@`
+# takes, `lode restore` reads the snapshot with the password of the repository, then pg_restore or
+# mysql loads it into a new database, created with the character set and the collation that
+# `lode snapshots --json` gives.
 recover_by_hand() {
   local expect dir=$work/by-hand header charset collation target=shop_by_hand
+  local type=postgres product=PostgreSQL line key label
   expect=$(if [ "$kind" = pg ]; then fingerprint shop nodb; else fingerprint shop "full norm byhand"; fi)
   stop_agent
   kill "$server_pid"
   wait "$server_pid" 2>/dev/null || true
   server_pid=
   printf '%s' "$repo_password" >"$work/repository-key"
-  AWS_ACCESS_KEY_ID=$minio_user AWS_SECRET_ACCESS_KEY=$minio_password AWS_REGION=us-east-1 \
-    LODE_REPOSITORY="s3:http://$host:9000/$bucket" \
-    "$bin_dir/lode" restore "${snap[shop]}" --target "$dir" --password-file "$work/repository-key"
+  if [ "$kind" = my ]; then
+    type=mysql
+    product=MySQL
+    [ "$flavor" != mariadb ] || product=MariaDB
+  fi
+  lode_by_hand snapshots --source-type "$type" | tee "$work/listing"
+  line=$(grep "^${snap[shop]:0:8}  " "$work/listing") || fail "the listing of lode snapshots has no line for the snapshot of shop"
+  label=${line##*  }
+  case $label in
+    "shop · $product "[0-9]*) ;;
+    *) fail "the line of the snapshot of shop ends with the label \"$label\", not \"shop · $product N\": $line" ;;
+  esac
+  key=${line%  *}
+  key=${key##*  }
+  lode_by_hand ls "latest@$key" >/dev/null || fail "lode ls latest@$key failed"
+  echo "ok: the listing names the snapshot of shop ($label) and the key $key, which latest@ takes"
+  lode_by_hand restore "${snap[shop]}" --target "$dir"
   ls -l "$dir"
   docker cp "$dir" "$ctr:/root/by-hand"
   if [ "$kind" = pg ]; then
@@ -1088,8 +1149,12 @@ recover_by_hand() {
     cx pg_restore -U postgres -d shop_by_hand /root/by-hand/database.dump
     same "shop_by_hand restored by hand" "$expect" "$(fingerprint shop_by_hand nodb)"
   else
-    # database.sql carries no CREATE DATABASE: the default character set of the schema has to be named by hand
-    read -r charset collation < <(my_sql -e "SELECT default_character_set_name, default_collation_name FROM information_schema.schemata WHERE schema_name = 'shop'")
+    # database.sql carries no CREATE DATABASE: the default character set of the schema is named by
+    # hand, from the signed record of the source that `lode snapshots --json` prints
+    read -r charset collation < <(lode_by_hand snapshots --source-type mysql --json |
+      jq -r --arg id "${snap[shop]:0:8}" '.snapshots[] | select(.short_id == $id) | .source_meta | [.charset, .collation] | @tsv')
+    [ -n "$charset" ] && [ -n "$collation" ] || fail "source_meta of the snapshot of shop has no charset and collation"
+    echo "ok: source_meta gives the schema $charset and $collation"
     # MariaDB keeps the schema in the names of a trigger that was made with it, so a dump with such a
     # trigger loads only where that schema is the one: shop is dropped and made again.
     if [ "$flavor" = mariadb ]; then
