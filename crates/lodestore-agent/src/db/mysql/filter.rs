@@ -1482,6 +1482,27 @@ mod tests {
     }
 
     #[test]
+    fn the_server_model_follows_a_character_set_later_in_a_set() {
+        for cs in ["gbk", "sjis"] {
+            for form in LISTED {
+                let input = form.replace("{cs}", cs);
+                for client in BOTH {
+                    let model = Model::read(input.as_bytes(), client);
+                    let seen = client == Client::Mariadb || !form.contains("M!");
+                    assert_eq!(model.bad_charset.is_some(), seen, "{client:?} {input:?}");
+                }
+            }
+        }
+        for form in LISTED {
+            let input = form.replace("{cs}", "utf8mb4");
+            for client in BOTH {
+                let model = Model::read(input.as_bytes(), client);
+                assert_eq!(model.bad_charset, None, "{client:?} {input:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_word_that_only_holds_char_passes() {
         let input = format!(
             "{}SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH,STRICT_TRANS_TABLES';\n/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n-- Dump completed\n",
@@ -2147,7 +2168,7 @@ mod tests {
             };
             let skip = match (word(0), word(1)) {
                 ("names" | "charset", _) => 1,
-                ("character", "set") => 2,
+                ("character" | "char", "set") => 2,
                 _ => 0,
             };
             if skip > 0 {
@@ -2307,7 +2328,8 @@ mod tests {
 
     /// The statements that set the character set of the session or a user
     /// variable, in every form the filter has a rule for and in many it has
-    /// not, each ended by `end`.
+    /// not, a character set named after other items of a `SET` among them,
+    /// each ended by `end`.
     fn charset(end: &'static str) -> impl Strategy<Value = String> {
         let cs = prop_oneof![
             4 => prop::sample::select(CHARSETS[..11].to_vec()),
@@ -2359,6 +2381,34 @@ mod tests {
                 ])
             })
             .prop_map(move |s| format!("{s}{end}"));
+        let listed = (
+            cs.clone(),
+            version.clone(),
+            prop::sample::select(vec![
+                "@a = 1",
+                "time_zone = '+00:00'",
+                "@a = 1, @b = 2",
+                "time_zone = '+00:00', @a = 1",
+            ]),
+            prop::sample::select(vec![
+                "CHARACTER SET",
+                "CHARSET",
+                "CHAR SET",
+                "character /* c */ set",
+                "Charset ",
+            ]),
+            0usize..3,
+            prop::sample::select(vec![40101usize, 50503, 50003, 99999]),
+        )
+            .prop_map(move |(cs, version, before, form, shape, glued)| {
+                let form = format!("{form} {cs}");
+                match shape {
+                    0 => wrap(format!("SET {before}, {form}"), version),
+                    1 => format!("SET {before} /*!40101 , {form} */"),
+                    _ => format!("SET {before}, /*!{glued}{form} */"),
+                }
+            })
+            .prop_map(move |s| format!("{s}{end}"));
         // The pairs a dump makes: save, set, change the variable, return.
         let pair = (cs.clone(), cs, version, variable, saved).prop_map(
             move |(cs, other, version, variable, saved)| {
@@ -2369,7 +2419,7 @@ mod tests {
                 format!("{save}{end}{set}{end}{change}{end}{back}{end}")
             },
         );
-        prop_oneof![1 => single, 4 => pair]
+        prop_oneof![1 => single, 1 => listed, 4 => pair]
     }
 
     fn statement() -> impl Strategy<Value = String> {
