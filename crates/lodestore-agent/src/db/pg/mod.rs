@@ -269,7 +269,7 @@ pub(crate) fn pick_cluster(
         None => candidates
             .iter()
             .position(|(p, _)| *p == port)
-            .or_else(|| (candidates.len() == 1).then_some(0)),
+            .or_else(|| (port == 0 && candidates.len() == 1).then_some(0)),
     }
 }
 
@@ -497,7 +497,8 @@ mod tests {
         assert_eq!(pick_cluster(&two, 5999, None), None);
         assert_eq!(pick_cluster(&two, 0, None), None);
         let one = [(5432, Some(a))];
-        assert_eq!(pick_cluster(&one, 5999, None), Some(0));
+        assert_eq!(pick_cluster(&one, 5999, None), None);
+        assert_eq!(pick_cluster(&one, 0, None), Some(0));
         assert_eq!(pick_cluster(&one, 5999, Some(b)), None);
         let unknown = [(5432, None)];
         assert_eq!(pick_cluster(&unknown, 5432, Some(a)), None);
