@@ -375,7 +375,7 @@ pub(crate) fn replace_target(
         return Err(ApiError::ConflictCode(
             "guest_facts_stale",
             format!(
-                "{} has not listed its {plural} in the last 15 minutes. Check that the agent \
+                "The host {} has not listed its {plural} in the last 15 minutes. Check that the agent \
                  is connected and try again.",
                 host.hostname
             ),
@@ -385,7 +385,7 @@ pub(crate) fn replace_target(
         return Err(ApiError::BadRequest(
             "guest_in_place_disabled",
             format!(
-                "{} does not allow replacing a guest. Run lodestore-agent pve install \
+                "The host {} does not allow replacing a guest. Run lodestore-agent pve install \
                  --allow-guest-in-place on the node, or set restore.allow_guest_in_place: true \
                  in its agent.yaml.",
                 host.hostname
@@ -417,7 +417,7 @@ fn refuse_ct_target(host: &AgentHost, guest: &sources::Guest) -> Result<(), ApiE
         return Err(ApiError::Unprocessable(
             "guest_target_unverifiable",
             format!(
-                "{} did not list every volume of CT {vmid}, so the replace cannot be checked.",
+                "The host {} did not list every volume of CT {vmid}, so the replace cannot be checked.",
                 host.hostname
             ),
         ));
@@ -735,7 +735,7 @@ pub async fn create_guest_restore(
         return Err(ApiError::Unprocessable(
             "restore_storage_invalid",
             format!(
-                "{} has no storage {storage} for containers.",
+                "The host {} has no storage {storage} for containers.",
                 target.hostname
             ),
         ));

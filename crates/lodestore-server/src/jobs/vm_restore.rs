@@ -121,7 +121,7 @@ pub(crate) fn refuse_vm_target(host: &AgentHost, guest: &Guest) -> Result<(), Ap
         return Err(ApiError::Unprocessable(
             "guest_target_unverifiable",
             format!(
-                "{} did not list every disk of {label}, so the replace cannot be checked.",
+                "The host {} did not list every disk of {label}, so the replace cannot be checked.",
                 host.hostname
             ),
         ));
@@ -194,7 +194,10 @@ pub(crate) async fn create_vm_restore(
         if !nodes.iter().any(|s| s.id == id && s.images) {
             return Err(ApiError::Unprocessable(
                 "restore_storage_invalid",
-                format!("{} has no storage {id} for disk images.", target.hostname),
+                format!(
+                    "The host {} has no storage {id} for disk images.",
+                    target.hostname
+                ),
             ));
         }
     }
@@ -216,7 +219,7 @@ pub(crate) async fn create_vm_restore(
         return Err(ApiError::Unprocessable(
             "restore_storage_invalid",
             format!(
-                "{} cannot place {} on a storage: its own storage is not on the node or does \
+                "The host {} cannot place {} on a storage: its own storage is not on the node or does \
                  not hold disk images. Choose a storage, or a fallback storage, that does.",
                 target.hostname,
                 filtered.unplaced.join(", ")

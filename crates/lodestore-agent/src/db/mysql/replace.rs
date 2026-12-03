@@ -389,7 +389,7 @@ impl Run<'_> {
             }
             if left.len() == pending.len() {
                 return Err(Halt::Failed(format!(
-                    "{} could not be created in {schema} ({why})",
+                    "The objects {} could not be created in {schema} ({why})",
                     left.iter()
                         .map(|d| d.name.as_str())
                         .collect::<Vec<_>>()
@@ -666,7 +666,7 @@ impl Run<'_> {
             .unwrap_or("?");
         if count != "0" {
             return Err(Halt::Failed(format!(
-                "{temp} still holds {count} object(s) after the move"
+                "The schema {temp} still holds {count} object(s) after the move"
             )));
         }
         self.run(&format!("DROP DATABASE {qtemp};\n")).await

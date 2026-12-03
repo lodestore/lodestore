@@ -570,6 +570,13 @@ async fn db_restore_replace_expected_oid() {
         let (status, got) = post(&env.api, &body).await;
         assert_eq!(status, 409, "[{name}] other oid: {got}");
         assert_eq!(got["code"], "db_target_changed", "[{name}]");
+        assert!(
+            got["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("The database app on "),
+            "[{name}] the name stays in the case it was written: {got}"
+        );
         assert_eq!(env.jobs().await, 0, "[{name}]");
 
         let (status, got) = post(&env.api, &env.replace_body()).await;

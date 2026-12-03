@@ -168,7 +168,7 @@ describe("scheduled cleanup switch", () => {
 						{
 							kind: "foreign_cycle",
 							message:
-								"locks/gc-ab12.json can't be read, so another cleanup may be marked in this bucket.",
+								"The object locks/gc-ab12.json can't be read, so another cleanup may be marked in this bucket.",
 						},
 						{
 							kind: "unreadable",
@@ -184,7 +184,7 @@ describe("scheduled cleanup switch", () => {
 		await view.findByText("Cleanup can't run yet");
 		const rows = view.getAllByRole("listitem").map((item) => item.textContent);
 		expect(rows).toContain(
-			"locks/gc-ab12.json can't be read, so another cleanup may be marked in this bucket.",
+			"The object locks/gc-ab12.json can't be read, so another cleanup may be marked in this bucket.",
 		);
 		expect(rows).toContain("The repository can't be opened: timeout");
 	});

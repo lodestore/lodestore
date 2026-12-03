@@ -1499,7 +1499,7 @@ async fn guest_restore_vm_replace_refusals() {
             },
             422,
             "guest_target_unverifiable",
-            "pve1 did not list every disk of VM 300 · web, so the replace cannot be checked.",
+            "The host pve1 did not list every disk of VM 300 · web, so the replace cannot be checked.",
         )
         .await;
         attempt(

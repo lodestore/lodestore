@@ -250,7 +250,7 @@ pub(super) async fn read(
         ));
         if listed.len() + catalog.tables.len() > MAX_OBJECTS {
             return Err(format!(
-                "{schema} has more than {MAX_OBJECTS} objects; the agent does not replace a schema that large"
+                "The schema {schema} has more than {MAX_OBJECTS} objects; the agent does not replace a schema that large"
             ));
         }
     }
