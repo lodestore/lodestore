@@ -63,7 +63,12 @@ const DUMP_OVERRIDES: [&str; 12] = [
     "--where=1",
 ];
 
-const CLIENT_OVERRIDES: [&str; 3] = ["--skip-force", "--skip-reconnect", "--local-infile=0"];
+const CLIENT_OVERRIDES: [&str; 4] = [
+    "--skip-force",
+    "--skip-reconnect",
+    "--local-infile=0",
+    "--skip-named-commands",
+];
 
 fn with_value(prefix: &str, value: &std::path::Path) -> OsString {
     let mut arg = OsString::from(prefix);

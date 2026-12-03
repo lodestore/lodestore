@@ -60,6 +60,7 @@ pub(super) const SESSION_CHARSETS: [&str; 33] = [
     "tis620", "ujis", "utf8", "utf8mb3", "utf8mb4",
 ];
 const MAX_SAVED_CS: usize = 64;
+const CHARSET_COMMAND: &str = "a line of the dump starts with the client command charset";
 const NAMED: [&[u8]; 14] = [
     b"DROP TABLE IF EXISTS ",
     b"DROP SEQUENCE IF EXISTS ",
@@ -228,6 +229,11 @@ fn quoted_name(text: &[u8]) -> Option<(usize, String)> {
 /// A backtick-quoted name at the start of `text` that no schema qualifies.
 fn plain_name(text: &[u8]) -> bool {
     quoted_name(text).is_some_and(|(len, _)| text.get(len) != Some(&b'.'))
+}
+
+/// A line that starts with the client command `charset`.
+fn charset_command(line: &[u8]) -> bool {
+    starts_with_ci(line, b"charset") && !line.get(7).is_some_and(|&b| is_word(b))
 }
 
 fn word_len(text: &[u8]) -> usize {
@@ -815,6 +821,9 @@ impl<W: Write> RestoreFilter<W> {
                 "a line of the dump starts with DELIMITER inside a statement",
             ));
         }
+        if charset_command(line) {
+            return Err(fail(CHARSET_COMMAND));
+        }
         Ok(())
     }
 
@@ -945,6 +954,9 @@ impl<W: Write> RestoreFilter<W> {
             }
             if starts_with_ci(la, b"delimiter") {
                 return self.delimiter_command(la, la.len() < AHEAD);
+            }
+            if charset_command(la) {
+                return Err(fail(CHARSET_COMMAND));
             }
             self.begin_statement();
         }
