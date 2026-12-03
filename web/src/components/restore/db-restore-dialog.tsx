@@ -63,8 +63,13 @@ const REFUSED = new Set([
 	"db_in_place_disabled",
 	"db_name_too_long",
 	"db_facts_stale",
+	"db_target_changed",
 ]);
-const RETRYABLE = new Set(["db_facts_stale", "db_server_unreachable"]);
+const RETRYABLE = new Set([
+	"db_facts_stale",
+	"db_server_unreachable",
+	"db_target_changed",
+]);
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const ymd = (ms: number) => {
@@ -373,7 +378,11 @@ function Form({
 			server_id: target.server_id,
 		};
 		const data: DbRestoreBody = replacing
-			? { ...base, mode: "replace" }
+			? {
+					...base,
+					mode: "replace",
+					...(postgres && { expected_oid: target.replace_database?.oid }),
+				}
 			: {
 					...base,
 					mode: "new",

@@ -114,6 +114,7 @@ impl Env {
             "target_host_id": self.host.id,
             "server_id": SYSID.to_string(),
             "mode": "replace",
+            "expected_oid": 16384,
         })
     }
 
@@ -514,6 +515,7 @@ async fn db_restore_replace_after_replace() {
 
         let mut body = env.replace_body();
         body["snapshot_id"] = json!(old);
+        body["expected_oid"] = json!(200);
         let (status, got) = post(&env.api, &body).await;
         assert_eq!(status, 201, "[{name}] {got}");
         let spec = queued_spec(&env.ts, got["job_id"].as_str().unwrap()).await;
@@ -538,6 +540,79 @@ async fn db_restore_replace_after_replace() {
         .await;
         let plain = env.targets(&env.snapshot).await;
         assert_eq!(plain["targets"][0]["replaced_since"], false, "[{name}]");
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_restore_replace_expected_oid() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = setup(&backend, true).await;
+
+        let mut body = env.replace_body();
+        body.as_object_mut().unwrap().remove("expected_oid");
+        let (status, got) = post(&env.api, &body).await;
+        assert_eq!(status, 400, "[{name}] missing oid: {got}");
+        assert_eq!(got["code"], "validation", "[{name}]");
+
+        let (status, got) = post(&env.api, &{
+            let mut body = env.new_body("app_x");
+            body["expected_oid"] = json!(16384);
+            body
+        })
+        .await;
+        assert_eq!(status, 400, "[{name}] oid on a new database: {got}");
+        assert_eq!(got["code"], "validation", "[{name}]");
+
+        let mut body = env.replace_body();
+        body["expected_oid"] = json!(999);
+        let (status, got) = post(&env.api, &body).await;
+        assert_eq!(status, 409, "[{name}] other oid: {got}");
+        assert_eq!(got["code"], "db_target_changed", "[{name}]");
+        assert_eq!(env.jobs().await, 0, "[{name}]");
+
+        let (status, got) = post(&env.api, &env.replace_body()).await;
+        assert_eq!(status, 201, "[{name}] {got}");
+        let spec = queued_spec(&env.ts, got["job_id"].as_str().unwrap()).await;
+        assert_eq!(database_target(&spec).expected_oid, 16384, "[{name}]");
+
+        seed(
+            &env.ts,
+            &env.host,
+            vec![pg(SYSID, 5432, "16.4", &[("app", 16385)])],
+            true,
+        )
+        .await;
+        let (status, got) = post(&env.api, &env.replace_body()).await;
+        assert_eq!(status, 409, "[{name}] oid changed since the listing: {got}");
+        assert_eq!(got["code"], "db_target_changed", "[{name}]");
+        assert_eq!(env.jobs().await, 1, "[{name}]");
+
+        let maria_snapshot = db_snapshot(
+            &env.ts,
+            &env.repo,
+            &env.host,
+            ("mysql", maria_backup(MARIA_SERVER)),
+        )
+        .await;
+        seed(
+            &env.ts,
+            &env.host,
+            vec![pg(SYSID, 5432, "16.4", &[("app", 16384)]), maria(&["shop"])],
+            true,
+        )
+        .await;
+        let maria_body = json!({
+            "snapshot_id": maria_snapshot,
+            "target_host_id": env.host.id,
+            "server_id": MARIA_SERVER,
+            "mode": "replace",
+            "expected_oid": 1,
+        });
+        let (status, got) = post(&env.api, &maria_body).await;
+        assert_eq!(status, 400, "[{name}] oid on MariaDB: {got}");
+        assert_eq!(got["code"], "validation", "[{name}]");
         env.ts.stop().await;
     }
 }

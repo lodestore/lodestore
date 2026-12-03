@@ -348,6 +348,7 @@ describe("Database restore dialog", { timeout: 30_000 }, () => {
 						target_host_id: DB_HOST,
 						server_id: "srv-1",
 						mode: "replace",
+						expected_oid: 16384,
 					},
 				]),
 			);
@@ -391,6 +392,65 @@ describe("Database restore dialog", { timeout: 30_000 }, () => {
 				),
 			).toBeVisible();
 			expect(radio(dialog, /Replace orders/)).toBeEnabled();
+		});
+
+		it("sends no oid when it replaces a MySQL schema", async () => {
+			const { posts, user, dialog } = await open({
+				type: "mysql",
+				stepUp: false,
+				targets: mysqlTargets(),
+			});
+			const view = within(dialog);
+			await view.findByLabelText("Name");
+			await user.click(radio(dialog, "Replace shop"));
+			await user.click(
+				view.getByRole("checkbox", { name: "Replace shop on shop-db" }),
+			);
+			await user.click(view.getByRole("button", { name: "Replace shop" }));
+			await waitFor(() =>
+				expect(posts).toEqual([
+					{
+						snapshot_id: DB_SNAP,
+						target_host_id: DB_HOST,
+						server_id: "srv-1",
+						mode: "replace",
+					},
+				]),
+			);
+		});
+
+		it("asks to look at the targets again when the database changed", async () => {
+			let loads = 0;
+			const { user, dialog } = await open({
+				post: () =>
+					apiError(409, "db_target_changed", "orders is not the confirmed one"),
+			});
+			server.use(
+				http.get("/api/v1/restore/snapshots/:id/database/targets", () => {
+					loads += 1;
+					return HttpResponse.json(dbTargets());
+				}),
+			);
+			const view = within(dialog);
+			await view.findByLabelText("Name");
+			await user.click(radio(dialog, "Replace orders"));
+			await user.click(
+				view.getByRole("checkbox", { name: "Replace orders on db-01" }),
+			);
+			await user.click(view.getByRole("button", { name: "Replace orders" }));
+			const alert = await view.findByRole("alert");
+			expect(alert).toHaveTextContent("Orders is not the confirmed one");
+			expect(
+				view.getByRole("button", { name: "Replace orders" }),
+			).toBeDisabled();
+			const before = loads;
+			await user.click(within(alert).getByRole("button", { name: "Retry" }));
+			await waitFor(() => expect(loads).toBeGreaterThan(before));
+			await waitFor(() =>
+				expect(
+					view.getByRole("checkbox", { name: "Replace orders on db-01" }),
+				).not.toBeChecked(),
+			);
 		});
 
 		it("explains a host that does not allow replacing", async () => {
