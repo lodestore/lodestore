@@ -1348,6 +1348,7 @@ exit 0
             "--skip-force",
             "--skip-reconnect",
             "--local-infile=0",
+            "--skip-named-commands",
             "--default-character-set=utf8mb4",
             "--batch",
             "--skip-column-names",
