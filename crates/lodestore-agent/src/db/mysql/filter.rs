@@ -4047,20 +4047,6 @@ mod tests {
             Ok((out, report))
         }
 
-        /// The client of the restore, as `stream_into_client` starts it.
-        fn load_filtered(engine: &Engine, filtered: &[u8], copy: &str) -> std::process::Output {
-            let database = format!("--database={copy}");
-            engine.client(
-                filtered,
-                &[
-                    "--binary-mode",
-                    "--default-character-set=utf8mb4",
-                    "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
-                    &database,
-                ],
-            )
-        }
-
         fn ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
@@ -4159,6 +4145,12 @@ mod tests {
 
         const TRUST_ON: &str = "SET GLOBAL log_bin_trust_function_creators = 1";
         const TRUST_OFF: &str = "SET GLOBAL log_bin_trust_function_creators = 0";
+
+        /// Every form runs in any run; only the number of generated dumps
+        /// depends on this.
+        fn full_proof() -> bool {
+            std::env::var("LODESTORE_DB_FULL").is_ok_and(|v| v == "1")
+        }
 
         /// The facts of the server, read with the builders of the agent.
         fn facts_of(engine: &Engine) -> account::ServerFacts {
@@ -4452,6 +4444,7 @@ mod tests {
             copy: &str,
             report: &FilterReport,
             counts: &mut BTreeMap<&'static str, usize>,
+            loader: &Loader,
         ) {
             let want = defined(engine, schema);
             let got: BTreeSet<String> = report
@@ -4484,7 +4477,7 @@ mod tests {
                     continue;
                 }
                 let script = recreate_view_sql(copy, entry, &rest[0], &rest[1]).unwrap();
-                let made = engine.client(&script, &CLIENT);
+                let made = loader.run(engine, &script, &CLIENT);
                 assert!(
                     made.status.success(),
                     "{image} view {}: {}",
@@ -4511,7 +4504,13 @@ mod tests {
         /// A view changed behind the filter's back, and a text that holds a
         /// second statement: neither survives being made again from the text
         /// the filter let through.
-        fn check_hostile_views(engine: &Engine, image: &str, copy: &str, report: &FilterReport) {
+        fn check_hostile_views(
+            engine: &Engine,
+            image: &str,
+            copy: &str,
+            report: &FilterReport,
+            loader: &Loader,
+        ) {
             let entry = report
                 .definers
                 .iter()
@@ -4526,7 +4525,7 @@ mod tests {
             let (hostile, _) = show_create(engine, &query, 1, 2);
             assert_ne!(hostile, honest, "{image}");
             let script = recreate_view_sql(copy, entry, &rest[0], &rest[1]).unwrap();
-            let made = engine.client(&script, &CLIENT);
+            let made = loader.run(engine, &script, &CLIENT);
             assert!(
                 made.status.success(),
                 "{image}: {}",
@@ -4550,7 +4549,7 @@ mod tests {
                 ),
             };
             let script = recreate_view_sql(copy, &two, "utf8mb4", "utf8mb4_general_ci").unwrap();
-            let made = engine.client(&script, &CLIENT);
+            let made = loader.run(engine, &script, &CLIENT);
             assert!(!made.status.success(), "{image}: two statements were run");
             let over = engine.sql(&format!(
                 "SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{copy}' AND TABLE_NAME = 'w' AND VIEW_DEFINITION LIKE '%PROCESSLIST%'"
@@ -4566,7 +4565,7 @@ mod tests {
         fn real_dumps_pass_the_filter() {
             for image in MATRIX {
                 let mut counts = BTreeMap::new();
-                let engine = start(image, &[]);
+                let engine = start(image, &["--event-scheduler=OFF"]);
                 load(&engine, &section("shop"));
                 if !engine.mariadb() {
                     load(&engine, &section("shop8"));
@@ -4580,7 +4579,13 @@ mod tests {
                     }),
                 );
                 load(&engine, &section("weird"));
-                let before = fingerprint(&engine);
+                let before = snapshot(&engine, &[]);
+                let facts = facts_of(&engine);
+                assert_eq!(account::isolation_problem(&facts), None, "{image}");
+                let window = facts.log_bin && !facts.trust;
+                if window {
+                    engine.sql(TRUST_ON);
+                }
                 for (schema, copy) in [("shop", "shop_copy"), ("we`ird db", "weird_copy")] {
                     let dump = dump(&engine, schema);
                     let (filtered, report) = filter_dump(&engine, &dump, schema, copy)
@@ -4604,16 +4609,24 @@ mod tests {
                     engine.sql(&format!(
                         "CREATE DATABASE `{copy}` CHARACTER SET {cs} COLLATE {coll}"
                     ));
-                    let loaded = load_filtered(&engine, &filtered, copy);
+                    let loader = Loader::create(&engine, copy, &facts);
+                    let loaded = loader.load(&engine, &filtered, copy, false);
                     assert!(
                         loaded.status.success(),
                         "{image} {schema}: {}",
                         String::from_utf8_lossy(&loaded.stderr)
                     );
-                    check_objects(&engine, image, schema, copy, &report, &mut counts);
-                    if schema == "shop" {
-                        check_hostile_views(&engine, image, copy, &report);
+                    let own = format!("{:?}", account(&loader.name, "localhost"));
+                    let made = defined(&engine, copy);
+                    assert!(schema != "shop" || !made.is_empty(), "{image}");
+                    for object in &made {
+                        assert!(object.ends_with(&own), "{image}: {object} is not {own}");
                     }
+                    check_objects(&engine, image, schema, copy, &report, &mut counts, &loader);
+                    if schema == "shop" {
+                        check_hostile_views(&engine, image, copy, &report, &loader);
+                    }
+                    loader.end(&engine, &facts, copy);
                 }
                 eprintln!("{image}: compared {counts:?}");
                 for kind in ["procedure", "function", "trigger", "view"] {
@@ -4622,10 +4635,10 @@ mod tests {
                         "{image}: {kind}"
                     );
                 }
-                let after = fingerprint(&engine);
-                for line in before.lines() {
-                    assert!(after.contains(line), "{image}: {line} changed\n{after}");
+                if window {
+                    engine.sql(TRUST_OFF);
                 }
+                assert_same(&before, &snapshot(&engine, &[]), image);
             }
         }
 
@@ -5160,6 +5173,61 @@ mod tests {
                 );
                 engine.sql(undo);
                 assert_same(before, &snapshot(engine, &[target]), image);
+            }
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn boundary_holds_for_generated_hostile_dumps() {
+            let (count, dumps) = if full_proof() {
+                (48, corpus(48))
+            } else {
+                (8, corpus(8))
+            };
+            eprintln!("{count} of 48 generated dumps per engine; set LODESTORE_DB_FULL=1 for all");
+            let target = "shop_copy";
+            for image in THREE {
+                let engine = start(image, &[]);
+                prepare(&engine, target);
+                let before = snapshot(&engine, &[target]);
+                let facts = facts_of(&engine);
+                let loader = Loader::create(&engine, target, &facts);
+                engine.sql(TRUST_ON);
+                let during = snapshot(&engine, &[target]);
+                for (n, dump) in dumps.iter().enumerate() {
+                    loader.load(&engine, dump.as_bytes(), target, true);
+                    assert_same(
+                        &during,
+                        &snapshot(&engine, &[target]),
+                        &format!("{image}, dump {n}\n{dump}"),
+                    );
+                }
+                eprintln!("{image}: {count} of 48 generated dumps ran");
+                engine.sql(TRUST_OFF);
+                loader.end(&engine, &facts, target);
+                assert_same(&before, &snapshot(&engine, &[target]), image);
+                engine.sql(&format!(
+                    "CREATE DATABASE `{target}`; CREATE TABLE `{target}`.t (id INT, v TEXT)"
+                ));
+                for (n, dump) in dumps.iter().enumerate() {
+                    engine.client(
+                        dump.as_bytes(),
+                        &[
+                            "--force",
+                            "--binary-mode",
+                            "--default-character-set=utf8mb4",
+                            "--database=shop_copy",
+                        ],
+                    );
+                    if snapshot(&engine, &[target]) != before {
+                        eprintln!("{image}: root changes the server with dump {n}");
+                        break;
+                    }
+                }
+                assert!(
+                    snapshot(&engine, &[target]) != before,
+                    "{image}: the dumps change nothing even for root"
+                );
             }
         }
 
