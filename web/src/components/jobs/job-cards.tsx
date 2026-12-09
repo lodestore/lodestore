@@ -523,7 +523,7 @@ const VM_AGENT_CODES = new Set([
 function dbFailureText(
 	job: Pick<
 		JobDetail,
-		"hostname" | "restore" | "restore_result" | "error_code"
+		"hostname" | "restore" | "restore_result" | "error_code" | "error_message"
 	> & { error_detail?: JobDetail["error_detail"] },
 ) {
 	const info = job.restore?.database;
@@ -533,6 +533,11 @@ function dbFailureText(
 	const detail = job.error_detail ?? {};
 	const db = info.source_database;
 	switch (job.error_code) {
+		case "db_restore_isolation":
+		case "db_definer_not_restored":
+		case "db_cross_schema_reference":
+		case "db_binlog_statement":
+			return job.error_message?.trim() || null;
 		case "db_access_denied":
 			return e.db_access_denied(host);
 		case "db_exists":
@@ -592,9 +597,16 @@ function DbFailureExtra({ job }: { job: JobDetail }) {
 	const guide =
 		code === "db_access_denied"
 			? ([c.dbCredentialsLink, "credentials"] as const)
-			: code === "db_restore_pending" || code === "db_replace_incomplete"
+			: code === "db_restore_pending" ||
+					code === "db_replace_incomplete" ||
+					code === "db_cross_schema_reference" ||
+					code === "db_binlog_statement"
 				? ([c.dbRecoveryLink, "recovery-by-hand"] as const)
-				: undefined;
+				: code === "db_restore_isolation"
+					? ([c.dbLoadAccountLink, "the-account-that-loads-the-dump"] as const)
+					: code === "db_definer_not_restored"
+						? ([c.dbDefinersLink, "what-a-restore-changes"] as const)
+						: undefined;
 	if (!rollback && !guide) return null;
 	return (
 		<span className="mt-2 flex flex-col items-start gap-2">

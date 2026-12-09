@@ -338,6 +338,8 @@ export const jobs = {
 			`https://lodestore.dev/docs/guides/${engine === "postgres" ? "postgresql" : "mysql"}/#${anchor}`,
 		dbCredentialsLink: "How the agent signs in to the database server",
 		dbRecoveryLink: "Recovery by hand",
+		dbLoadAccountLink: "What the account that loads the dump may do",
+		dbDefinersLink: "How a restore keeps definers",
 		containerEffects: {
 			stopped: (vmid: number) => `CT ${vmid} is stopped, start on boot is off`,
 			replaced: (vmid: number) =>
