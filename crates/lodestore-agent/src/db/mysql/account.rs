@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 
+use super::filter::{Definer, DefinerEntry};
 use super::{FindError, MyLogin, MyServer, QUERY_TIMEOUT, QueryError, find_server, query, text_of};
 use crate::Paths;
 use crate::db::DbJobs;
 use crate::db::clients::{MyClients, mysql_clients};
 use crate::db::credentials::MyAuth;
-use crate::db::quote::{mysql_account, mysql_grant_db, mysql_text};
+use crate::db::quote::{mysql_account, mysql_grant_db, mysql_ident, mysql_text};
 use crate::db::recovery::{Outcome, Record, Records, Repair};
 
 const PREFIX: &str = "lodestore_r_";
@@ -703,6 +704,158 @@ pub(super) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Resul
     Ok(())
 }
 
+/// The distinct definers the objects of a dump name.
+pub(super) fn definers_of(entries: &[DefinerEntry]) -> Vec<Definer> {
+    let mut out: Vec<Definer> = Vec::new();
+    for entry in entries {
+        if !out.contains(&entry.definer) {
+            out.push(entry.definer.clone());
+        }
+    }
+    out
+}
+
+fn shown(definer: &Definer) -> String {
+    match definer {
+        Definer::Account { user, host } => format!("`{user}`@`{host}`"),
+        Definer::Role(role) => format!("`{role}`"),
+    }
+}
+
+/// `(user, host, is a role)` of every row of `mysql.user`, hex-encoded so no
+/// byte of a name is read as anything else.
+fn users_sql(mariadb: bool) -> String {
+    format!(
+        "SELECT LOWER(HEX(User)), LOWER(HEX(Host)), {} FROM mysql.user;\n",
+        if mariadb { "is_role" } else { "'N'" }
+    )
+}
+
+/// The definers of `wanted` that the server has no account or role for.
+/// A missing account is refused, with nothing made, if creating it would
+/// change who an existing login is: the same user name on any other host
+/// (a new `app`@`localhost` would catch the local logins of `app`@`%`), or
+/// no user name at all.
+fn missing_in(
+    existing: &[(String, String, bool)],
+    wanted: &[Definer],
+) -> Result<Vec<Definer>, String> {
+    let mut missing = Vec::new();
+    for definer in wanted {
+        match definer {
+            Definer::Role(role) => {
+                if !existing.iter().any(|(u, _, is_role)| *is_role && u == role) {
+                    missing.push(definer.clone());
+                }
+            }
+            Definer::Account { user, host } => {
+                let mut accounts = existing.iter().filter(|(_, _, is_role)| !is_role);
+                if accounts
+                    .clone()
+                    .any(|(u, h, _)| u == user && h.eq_ignore_ascii_case(host))
+                {
+                    continue;
+                }
+                if user.is_empty() {
+                    return Err(format!(
+                        "definer {} is missing and has no user name; creating it would make an account every login could match",
+                        shown(definer)
+                    ));
+                }
+                if let Some((_, other, _)) = accounts.find(|(u, _, _)| u == user) {
+                    return Err(format!(
+                        "definer {} is missing, but `{user}`@`{other}` exists; creating it would take over local logins of `{user}`",
+                        shown(definer)
+                    ));
+                }
+                missing.push(definer.clone());
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// The definers of `wanted` the server lacks, or why they cannot be made.
+pub(super) async fn missing_definers(
+    server: &MyServer,
+    clients: &MyClients,
+    wanted: &[Definer],
+) -> Result<Vec<Definer>, String> {
+    let rows = query(server, clients, &users_sql(server.mariadb), QUERY_TIMEOUT)
+        .await
+        .map_err(|e| format!("cannot read the accounts of the server: {}", e.text()))?;
+    let odd = || "the server showed its accounts in a form the agent does not know".to_string();
+    let decode = |field: &[u8]| -> Result<String, String> {
+        String::from_utf8(HEXLOWER.decode(field).map_err(|_| odd())?).map_err(|_| odd())
+    };
+    let mut existing = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let [user, host, role] = row.as_slice() else {
+            return Err(odd());
+        };
+        existing.push((decode(user)?, decode(host)?, role.as_slice() == b"Y"));
+    }
+    missing_in(&existing, wanted)
+}
+
+fn create_definer_sql(
+    definer: &Definer,
+    password: &str,
+    facts: &ServerFacts,
+) -> Result<String, String> {
+    let log_off = if facts.mariadb {
+        "SET SESSION sql_log_off = ON;\n"
+    } else {
+        ""
+    };
+    match definer {
+        Definer::Account { user, host } => {
+            if !password.bytes().all(|b| PASSWORD_ALPHABET.contains(&b)) {
+                return Err("the password has a character that is not allowed".into());
+            }
+            let acct = mysql_account(user, host).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "{log_off}CREATE USER {acct} IDENTIFIED BY '{password}' ACCOUNT LOCK;\n"
+            ))
+        }
+        Definer::Role(role) => Ok(format!(
+            "{log_off}CREATE ROLE {};\n",
+            mysql_ident(role).map_err(|e| e.to_string())?
+        )),
+    }
+}
+
+/// Makes each definer in `missing`, locked, with a random password that is
+/// thrown away: it exists so that an object can name it, not to log in. The
+/// binary log is left on, so a replica gets the definers its objects name.
+/// Returns what was made, as `user@host` or the name of the role.
+pub(super) async fn create_locked_definers(
+    server: &MyServer,
+    clients: &MyClients,
+    missing: &[Definer],
+    facts: &ServerFacts,
+) -> Result<Vec<String>, String> {
+    let mut created = Vec::with_capacity(missing.len());
+    for definer in missing {
+        let password = LoadAccount::generate()?;
+        let sql = create_definer_sql(definer, password.password.as_str(), facts)?;
+        query(server, clients, &sql, QUERY_TIMEOUT)
+            .await
+            .map_err(|e| {
+                format!(
+                    "the definer {} could not be created: {}",
+                    shown(definer),
+                    password.hide(&e.text())
+                )
+            })?;
+        created.push(match definer {
+            Definer::Account { user, host } => format!("{user}@{host}"),
+            Definer::Role(role) => role.clone(),
+        });
+    }
+    Ok(created)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +876,102 @@ mod tests {
             log_bin: true,
             ..ServerFacts::default()
         }
+    }
+
+    fn account_definer(user: &str, host: &str) -> Definer {
+        Definer::Account {
+            user: user.into(),
+            host: host.into(),
+        }
+    }
+
+    fn row(user: &str, host: &str, role: bool) -> (String, String, bool) {
+        (user.into(), host.into(), role)
+    }
+
+    #[test]
+    fn missing_definers_names_only_what_the_server_lacks() {
+        let existing = [
+            row("root", "localhost", false),
+            row("app", "%", false),
+            row("app_role", "", true),
+        ];
+        let wanted = [
+            account_definer("root", "localhost"),
+            account_definer("ROOT", "localhost"),
+            account_definer("app", "%"),
+            Definer::Role("app_role".into()),
+            Definer::Role("other_role".into()),
+            account_definer("ghost", "localhost"),
+        ];
+        let missing = missing_in(&existing, &wanted).unwrap();
+        assert_eq!(
+            missing,
+            vec![
+                account_definer("ROOT", "localhost"),
+                Definer::Role("other_role".into()),
+                account_definer("ghost", "localhost"),
+            ]
+        );
+        assert!(missing_in(&existing, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_definers_refuses_an_account_that_would_take_over_a_login() {
+        let existing = [row("app", "%", false), row("root", "localhost", false)];
+        let why = missing_in(
+            &existing,
+            &[
+                account_definer("ghost", "localhost"),
+                account_definer("app", "localhost"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            why.contains("`app`@`localhost`")
+                && why.contains("`app`@`%`")
+                && why.contains("take over"),
+            "{why}"
+        );
+        let why = missing_in(&existing, &[account_definer("", "localhost")]).unwrap_err();
+        assert!(why.contains("no user name"), "{why}");
+        let existing = [row("app", "", true)];
+        assert_eq!(
+            missing_in(&existing, &[account_definer("app", "localhost")]).unwrap(),
+            vec![account_definer("app", "localhost")],
+            "a role of the same name is no login"
+        );
+    }
+
+    #[test]
+    fn a_definer_is_made_locked_with_its_binary_log_on() {
+        let maria = ServerFacts {
+            mariadb: true,
+            log_bin: true,
+            ..ServerFacts::default()
+        };
+        let sql =
+            create_definer_sql(&account_definer("ghost", "localhost"), "Pw-1", &maria).unwrap();
+        assert_eq!(
+            sql,
+            "SET SESSION sql_log_off = ON;\nCREATE USER `ghost`@`localhost` IDENTIFIED BY 'Pw-1' ACCOUNT LOCK;\n"
+        );
+        let mysql = ServerFacts {
+            log_bin: true,
+            ..ServerFacts::default()
+        };
+        let sql = create_definer_sql(&account_definer("g`; DROP", "h"), "Pw-1", &mysql).unwrap();
+        assert!(
+            sql.starts_with("CREATE USER `g``; DROP`@`h` IDENTIFIED BY"),
+            "{sql}"
+        );
+        assert!(!sql.contains("sql_log_bin") && !sql.contains("IF NOT EXISTS"));
+        let sql = create_definer_sql(&Definer::Role("app_role".into()), "", &maria).unwrap();
+        assert_eq!(
+            sql,
+            "SET SESSION sql_log_off = ON;\nCREATE ROLE `app_role`;\n"
+        );
+        assert!(create_definer_sql(&account_definer("a", "b"), "x'y", &mysql).is_err());
     }
 
     #[test]
