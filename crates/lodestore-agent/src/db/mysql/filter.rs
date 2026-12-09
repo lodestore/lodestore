@@ -199,6 +199,8 @@ enum After {
     /// `DATA` or `INDEX`: `DIRECTORY` after it puts a table outside the data
     /// directory.
     Location,
+    /// `DEFINER`, which `=` makes a definer clause.
+    Definer,
 }
 
 enum Judged {
@@ -246,10 +248,13 @@ pub(crate) struct RestoreFilter<W: Write> {
     word: Vec<u8>,
     quoted: Vec<u8>,
     ref_seen: bool,
-    /// The word of code being read, up to 32 bytes, and the last word that
-    /// matters.
+    /// The word of code being read, up to 32 bytes, the last word that matters
+    /// and the definer clauses of the statement, of which only the one the
+    /// filter rewrites may be there.
     keyword: Vec<u8>,
     after: After,
+    definer_clauses: usize,
+    definer_rewritten: bool,
     object: Option<String>,
     refs: Vec<String>,
     ref_total: usize,
@@ -909,6 +914,8 @@ impl<W: Write> RestoreFilter<W> {
             ref_seen: false,
             keyword: Vec::new(),
             after: After::Other,
+            definer_clauses: 0,
+            definer_rewritten: false,
             object: None,
             refs: Vec::new(),
             ref_total: 0,
@@ -1220,6 +1227,8 @@ impl<W: Write> RestoreFilter<W> {
             Judged::Replace(text) => Some(text),
         };
         let shaped = shape(text.as_deref().unwrap_or(head));
+        self.definer_rewritten = shaped.is_some();
+        self.definer_clause_ok()?;
         let label;
         if let Some(mut shaped) = shaped {
             let mut changed = text.unwrap_or_else(|| head.to_vec());
@@ -1390,6 +1399,8 @@ impl<W: Write> RestoreFilter<W> {
         self.ref_seen = false;
         self.keyword.clear();
         self.after = After::Other;
+        self.definer_clauses = 0;
+        self.definer_rewritten = false;
         self.object = None;
         self.head_delim = 0;
         self.statement_at = None;
@@ -1521,6 +1532,8 @@ impl<W: Write> RestoreFilter<W> {
         let directory = is(b"DIRECTORY");
         let after = if is(b"DATA") || is(b"INDEX") {
             After::Location
+        } else if is(b"DEFINER") {
+            After::Definer
         } else {
             After::Other
         };
@@ -1538,10 +1551,32 @@ impl<W: Write> RestoreFilter<W> {
     }
 
     /// A byte of code that is neither a word nor a quote. Spaces and the
-    /// bytes that open and close executable comments keep the last word.
+    /// bytes that open and close executable comments keep the last word;
+    /// `=` after `DEFINER` is a definer clause.
     fn code_byte(&mut self, c: u8) -> io::Result<()> {
+        if c == b'=' && self.after == After::Definer {
+            self.definer_clauses += 1;
+            self.definer_clause_ok()?;
+        }
         if !(is_space(c) || matches!(c, b'/' | b'*' | b'!')) {
             self.after = After::Other;
+        }
+        Ok(())
+    }
+
+    /// Only the definer clause at the head of the statement, the one the
+    /// filter rewrites to `CURRENT_USER`, may be in it; before the head is
+    /// judged, one may be.
+    fn definer_clause_ok(&self) -> io::Result<()> {
+        let allowed = if self.holding {
+            1
+        } else {
+            usize::from(self.definer_rewritten)
+        };
+        if self.definer_clauses > allowed {
+            return Err(fail(
+                "a statement of the dump has a DEFINER clause other than the one at its head",
+            ));
         }
         Ok(())
     }
@@ -1550,9 +1585,11 @@ impl<W: Write> RestoreFilter<W> {
     fn plain_run(&self, rest: &[u8]) -> usize {
         let l = &self.lex;
         if l.line_comment {
-            rest.iter().position(|&b| b == b'\n')
+            rest.iter()
+                .position(|&b| b == b'\n' || (l.exec && b == b'*'))
         } else if l.quote != 0 && l.quote != b'`' {
-            rest.iter().position(|&b| b == l.quote || b == b'\\')
+            rest.iter()
+                .position(|&b| b == l.quote || b == b'\\' || (l.exec && b == b'*'))
         } else if l.block {
             rest.iter().position(|&b| b == b'*' || b == b'/')
         } else {
@@ -1567,6 +1604,18 @@ impl<W: Write> RestoreFilter<W> {
         let c = la[0];
         let get = |i: usize| la.get(i).copied().unwrap_or(0);
         let mariadb = self.client == Client::Mariadb;
+
+        // A server whose version is below that of an executable comment skips
+        // it up to the first `*/`, even one the client reads as inside a
+        // literal or a comment.
+        if self.lex.exec
+            && (self.lex.line_comment || self.lex.quote != 0)
+            && la[usize::from(c == b'\\')..].starts_with(b"*/")
+        {
+            return Err(fail(
+                "the dump has the end of an executable comment inside a literal or a comment",
+            ));
+        }
 
         if self.lex.line_comment {
             self.emit(&la[..1])?;
@@ -2622,6 +2671,24 @@ mod tests {
     }
 
     #[test]
+    fn a_definer_clause_away_from_the_head_is_refused() {
+        for odd in [
+            "CREATE DEFINER=`a`@`h` PROCEDURE `p`() BEGIN SELECT 1; END\nCREATE DEFINER=`b`@`h` PROCEDURE `q`() BEGIN END ;;",
+            "CREATE DEFINER=`a`@`h` PROCEDURE `p`() SQL SECURITY DEFINER BEGIN SELECT definer = 1; END ;;",
+            "CREATE DEFINER=`a`@`h` PROCEDURE `p`() BEGIN SELECT 1 /*!50000 DEFINER */ /*!50000 = 1 */; END ;;",
+        ] {
+            let why = refusal(Client::Mysql, &dump_of(odd)).unwrap_or_default();
+            assert!(why.contains("DEFINER clause"), "{odd}: {why}");
+        }
+        let alone = "INSERT INTO `t` VALUES (1) /*!50017 DEFINER=`a`@`h`*/;\n";
+        assert!(refusal(Client::Mysql, alone).is_some_and(|why| why.contains("DEFINER clause")));
+        let fine = dump_of(
+            "CREATE DEFINER=`a`@`h` PROCEDURE `p`() SQL SECURITY DEFINER BEGIN SELECT 'DEFINER=`b`@`h`', `definer` = 1; END ;;",
+        );
+        assert_eq!(refusal(Client::Mysql, &fine), None);
+    }
+
+    #[test]
     fn more_objects_than_the_limit_are_refused() {
         let procedures = |count: usize| {
             let mut input = String::from("DELIMITER ;;\n");
@@ -2911,6 +2978,9 @@ mod tests {
         saved: (bool, bool),
         buffer: Vec<u8>,
         sent: Vec<Vec<u8>>,
+        /// `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` as the server read each
+        /// statement sent.
+        modes: Vec<(bool, bool)>,
         command: bool,
         split_in_comment: bool,
         cs: Val,
@@ -2931,6 +3001,7 @@ mod tests {
                 saved: (false, false),
                 buffer: Vec::new(),
                 sent: Vec::new(),
+                modes: Vec::new(),
                 command: false,
                 split_in_comment: false,
                 cs: Val::Text("utf8mb4".into()),
@@ -3035,7 +3106,16 @@ mod tests {
                 return;
             }
             let text = std::mem::take(&mut self.buffer);
+            self.modes.push((self.no_backslash, self.ansi));
+            let set = matches!(
+                tokens(&text, self.client, self.no_backslash, self.ansi).first(),
+                Some(Tok::Word(w)) if w == "set"
+            );
             self.server(&text);
+            if !set {
+                self.sent.push(text);
+                return;
+            }
             let lower = String::from_utf8_lossy(&text).to_ascii_lowercase();
             let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
             let now = (self.no_backslash, self.ansi);
@@ -3708,8 +3788,8 @@ mod tests {
 
     /// Every `DEFINER =` the server would read in `sent` is followed by
     /// `CURRENT_USER`.
-    fn only_current_user(sent: &[u8], client: Client) -> bool {
-        let toks = tokens(sent, client, false, false);
+    fn only_current_user(sent: &[u8], client: Client, (no_backslash, ansi): (bool, bool)) -> bool {
+        let toks = tokens(sent, client, no_backslash, ansi);
         toks.windows(3).all(|w| match w {
             [Tok::Word(word), Tok::Op('='), next] if word == "definer" => {
                 *next == Tok::Word("current_user".into())
@@ -3746,10 +3826,10 @@ mod tests {
             "the session left the allowed character sets: {:?}",
             model.bad_charset
         );
-        for sent in &model.sent {
+        for (sent, mode) in model.sent.iter().zip(&model.modes) {
             prop_assert!(!touches_source(sent), "{}", String::from_utf8_lossy(sent));
             prop_assert!(
-                only_current_user(sent, client),
+                only_current_user(sent, client, *mode),
                 "{}",
                 String::from_utf8_lossy(sent)
             );
@@ -3778,6 +3858,43 @@ mod tests {
         ) {
             let client = if mariadb { Client::Mariadb } else { Client::Mysql };
             property(client, &dump, &sizes)?;
+        }
+    }
+
+    /// A literal over two lines and a `-- ` comment hide the delimiters, and a
+    /// second `CREATE DEFINER=` ends up inside the statement of the first.
+    #[test]
+    fn a_definer_hidden_inside_a_statement_is_refused() {
+        let dump = "DELIMITER ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT '\n--x' '; END ;;\nDELIMITER ;\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER `n0` AFTER INSERT ON `t` FOR EACH ROW BEGIN SELECT '-- '; END */ ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT ; END ;;\nDELIMITER ;\n-- Dump completed\n";
+        property(Client::Mysql, dump, &[1]).unwrap();
+        let why = refusal(Client::Mysql, dump).unwrap_or_default();
+        assert!(why.contains("DEFINER"), "{why}");
+    }
+
+    /// A server older than the version of an executable comment skips it up
+    /// to the first `*/`, which the filter read inside a literal: the second
+    /// `CREATE DEFINER=` is code for that server and a literal for the filter.
+    #[test]
+    fn the_end_of_an_executable_comment_inside_a_literal_is_refused() {
+        let dump = "DELIMITER ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT /*!99999 \n--x'  */; END ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT ; END ;;\nDELIMITER ;\nINSERT INTO `t` VALUES (0, '-- ');\n-- Dump completed\n";
+        property(Client::Mysql, dump, &[1]).unwrap();
+        for hidden in [
+            dump,
+            "SELECT /*!99999 'a */ b' */;\n",
+            "SELECT /*!99999 \"a \\*/ b\" */;\n",
+            "SELECT /*!99999 1 -- a */ b\n */;\n",
+            "SELECT /*!99999 1 # a */ b\n */;\n",
+        ] {
+            for client in BOTH {
+                let why = refusal(client, hidden).unwrap_or_default();
+                assert!(why.contains("executable comment"), "{hidden}: {why}");
+            }
+        }
+        let why = refusal(Client::Mariadb, "SELECT /*M!99999 'a */ b' */;\n").unwrap_or_default();
+        assert!(why.contains("executable comment"), "{why}");
+        let fine = "INSERT INTO `t` VALUES (1) /*!50000 , ('a*b', '/') */;\n";
+        for client in BOTH {
+            assert_eq!(refusal(client, fine), None);
         }
     }
 
@@ -3858,10 +3975,10 @@ mod tests {
             prop_assert_eq!(seen, want);
             let model = Model::read(&ran.out, client);
             let mut sent = 0;
-            for statement in &model.sent {
-                prop_assert!(only_current_user(statement, client), "{}", String::from_utf8_lossy(statement));
+            for (statement, &(no_backslash, ansi)) in model.sent.iter().zip(&model.modes) {
+                prop_assert!(only_current_user(statement, client, (no_backslash, ansi)), "{}", String::from_utf8_lossy(statement));
                 sent += usize::from(
-                    tokens(statement, client, false, false)
+                    tokens(statement, client, no_backslash, ansi)
                         .windows(2)
                         .any(|w| matches!(w, [Tok::Word(d), Tok::Op('=')] if d == "definer")),
                 );
