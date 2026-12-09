@@ -286,7 +286,7 @@ my_sql() {
   if [ "$flavor" = mysql ]; then
     cxi mysql --defaults-extra-file=/etc/lodestore/my.cnf --default-character-set=utf8mb4 -N -B "$@"
   else
-    cxi mariadb -uroot --default-character-set=utf8mb4 -N -B "$@"
+    cxi mariadb -uroot --comments --default-character-set=utf8mb4 -N -B "$@"
   fi
 }
 

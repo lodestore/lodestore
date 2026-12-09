@@ -218,8 +218,9 @@ struct Lex {
     empty: bool,
     /// A comment other than a whole line starting with `-- ` or `#` stands
     /// in front of the statement. The MySQL client keeps such a comment in
-    /// its buffer, the MariaDB client drops it, and a `DELIMITER` after it is
-    /// a command for the one and not for the other.
+    /// its buffer, the MariaDB client drops it unless it runs with
+    /// `--comments`, and a `DELIMITER` after it is a command for the one and
+    /// not for the other.
     commented: bool,
     /// The byte before the next one, a newline at the start.
     prev: u8,
@@ -4360,7 +4361,10 @@ mod tests {
         }
 
         fn load(engine: &Engine, script: &str) {
-            let out = engine.client(script.as_bytes(), &["--default-character-set=utf8mb4"]);
+            let out = engine.client(
+                script.as_bytes(),
+                &["--comments", "--default-character-set=utf8mb4"],
+            );
             assert!(
                 out.status.success(),
                 "{}",
@@ -5742,13 +5746,18 @@ mod tests {
         }
 
         /// What the real clients do with the constructs the filter refuses:
-        /// they differ, which is why the filter does not choose for them.
+        /// they split an executable comment of MariaDB differently, which is
+        /// why the filter does not choose for them. With `--comments`, which
+        /// the agent passes, both take a `DELIMITER` after an indented
+        /// comment as a command (MariaDB without it does not); the filter
+        /// refuses it either way.
         #[test]
         #[ignore = "needs docker"]
         fn the_clients_differ_where_the_filter_refuses() {
             use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
 
             let args = [
+                "--comments",
                 "--binary-mode",
                 "--default-character-set=utf8mb4",
                 "--force",
@@ -5758,7 +5767,7 @@ mod tests {
             let indented = "  -- c\nDELIMITER ;;\nSELECT 51 ;;\nDELIMITER ;\nSELECT 52;\n";
             for (image, client, split, command) in [
                 (IMAGE_MYSQL_8_4, Client::Mysql, 2, 3),
-                (IMAGE_MARIADB_11_4, Client::Mariadb, 3, 2),
+                (IMAGE_MARIADB_11_4, Client::Mariadb, 3, 3),
             ] {
                 let engine = Engine::start(image, &[]);
                 let sent =
@@ -5804,6 +5813,7 @@ mod tests {
                     let sent = engine.client(
                         &ran.out,
                         &[
+                            "--comments",
                             "--binary-mode",
                             "--default-character-set=utf8mb4",
                             "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
