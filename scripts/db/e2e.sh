@@ -552,7 +552,7 @@ qstr_pg() {
 
 # my_fingerprint SCHEMA [norm]: SHOW CREATE of every object without the name of the
 # schema, CHECKSUM TABLE and the character set; norm leaves out whether events are on, full the
-# character set in which events were created, byhand the collation of the triggers.
+# character set in which events were created, byhand the collation of the triggers and routines.
 my_fingerprint() {
   # the lists are read on fd 3: my_sql runs docker exec -i, which would drain them from stdin
   local s=$1 mode=${2:-} q ql out='' t ty type name
@@ -571,7 +571,11 @@ my_fingerprint() {
   done 3< <(my_sql -e "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $ql ORDER BY 1")
   while IFS=$'\t' read -r type name <&3; do
     [ -n "$type" ] || continue
-    out+="$type $name: $(my_sql -e "SHOW CREATE $type $q.$(qid "$name")")"$'\n'
+    local rt
+    rt=$(my_sql -e "SHOW CREATE $type $q.$(qid "$name")")
+    # a schema loaded by hand has no say in the collation a routine was created under
+    [[ $mode != *byhand* ]] || rt=$(sed -E 's/\t[^\t]*$//' <<<"$rt")
+    out+="$type $name: $rt"$'\n'
   done 3< <(my_sql -e "SELECT routine_type, routine_name FROM information_schema.routines WHERE routine_schema = $ql ORDER BY 1, 2")
   while IFS=$'\t' read -r name <&3; do
     [ -n "$name" ] || continue
