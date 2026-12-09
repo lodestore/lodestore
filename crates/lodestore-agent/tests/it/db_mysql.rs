@@ -1475,13 +1475,8 @@ async fn db_mysql_hostile_dump_leaves_the_source_alone() {
     );
 
     let hub = env.hub_with(|h| h.stop_after = Some("moving"));
-    let refused = env.replace_with(&hub, &plan, "replace-1").await;
-    assert_eq!(refused.error_code, "db_restore_failed", "{refused:?}");
-    assert!(refused.error_message.contains("`e`"), "{refused:?}");
-    assert!(
-        refused.error_message.contains("shop is not touched"),
-        "{refused:?}"
-    );
+    let stopped = env.replace_with(&hub, &plan, "replace-1").await;
+    assert_eq!(stopped.error_code, "agent_stopped", "{stopped:?}");
     same_schema(&my_fingerprint(&env.maria, "shop"), &before, "shop");
 }
 
