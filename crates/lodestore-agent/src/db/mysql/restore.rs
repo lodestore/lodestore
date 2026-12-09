@@ -246,7 +246,7 @@ pub(super) async fn dump_creates_functions(
 /// the server prints other than the filter passed it is made again by that
 /// account and compared in the state it was read in. Nothing here changes
 /// an object but a view, and only under the account of the load.
-async fn judge_objects(
+pub(super) async fn judge_objects(
     server: &MyServer,
     load_server: &MyServer,
     clients: &MyClients,
