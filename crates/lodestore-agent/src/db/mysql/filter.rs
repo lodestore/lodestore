@@ -116,7 +116,6 @@ pub(crate) struct FilterReport {
 
 /// The definer an object had in the dump: an account, or a role of MariaDB.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum Definer {
     Account { user: String, host: String },
     Role(String),
@@ -124,7 +123,6 @@ pub(crate) enum Definer {
 
 /// One object of the dump that had a definer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct DefinerEntry {
     pub(super) kind: Kind,
     pub(super) name: String,
@@ -853,7 +851,6 @@ impl Digester {
 /// the hash the filter made of the statement of the dump when the object is
 /// the one that statement made, whichever account made it and whether the
 /// event runs.
-#[allow(dead_code)]
 pub(super) fn create_digest(kind: Kind, show_create: &[u8]) -> Result<[u8; 32], String> {
     let mut digest = Digester::new(kind, None, Vec::new());
     digest.feed(show_create)?;
@@ -865,7 +862,6 @@ pub(super) fn create_digest(kind: Kind, show_create: &[u8]) -> Result<[u8; 32], 
 /// digits, which the client does not read, and the server prepares it as one
 /// statement: a second statement hidden in the text is an error and is not
 /// run.
-#[allow(dead_code)]
 pub(super) fn recreate_view_sql(
     schema: &str,
     entry: &DefinerEntry,
@@ -1364,8 +1360,8 @@ impl<W: Write> RestoreFilter<W> {
 
     /// The object whose statement stands on `line` of what the client is
     /// given, by the way the filter read it.
-    #[allow(dead_code)]
-    pub(crate) fn object_at(&self, line: u64) -> Option<String> {
+    #[cfg(test)]
+    fn object_at(&self, line: u64) -> Option<String> {
         object_at(
             &self.lines,
             self.statement_at.as_ref(),
