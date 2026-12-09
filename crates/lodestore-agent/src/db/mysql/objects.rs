@@ -542,8 +542,9 @@ pub(super) fn script_text(def: &Def, schema: &str) -> Result<Vec<u8>, String> {
 
 /// Refuses a text the `mysql` client could read differently from the server:
 /// a script is run through the client with `--binary-mode`, which still
-/// obeys `\d` and `\C`, and the client does not take `--` and a control byte
-/// for a comment as the server does. Coarse on purpose, with no regard to
+/// obeys `\d` and `\C`, and the client does not take `--` and a control byte,
+/// or a byte past ASCII that the object's own charset counts as a space, for
+/// a comment as the server does. Coarse on purpose, with no regard to
 /// quotes or comments; an honest object that trips it is created by hand.
 pub(super) fn refuse_client_commands(stmt: &[u8]) -> Result<(), String> {
     if stmt
@@ -554,9 +555,11 @@ pub(super) fn refuse_client_commands(stmt: &[u8]) -> Result<(), String> {
     }
     if stmt
         .windows(3)
-        .any(|w| w[..2] == *b"--" && w[2] < 0x20 && !matches!(w[2], 9..=13))
+        .any(|w| w[..2] == *b"--" && (w[2] < 0x20 && !matches!(w[2], 9..=13) || w[2] >= 0x7f))
     {
-        return Err("the text has two dashes followed by a control character".into());
+        return Err(
+            "the text has two dashes followed by a control character or a byte past ASCII".into(),
+        );
     }
     let blank = |b: &u8| matches!(b, b' ' | 9..=13);
     for line in stmt.split(|&b| b == b'\n') {
@@ -1022,6 +1025,9 @@ mod tests {
             b"CREATE PROCEDURE p() SELECT 1 \\C latin1",
             b"CREATE PROCEDURE p() SELECT 1 --\x01 x",
             b"CREATE PROCEDURE p() SELECT 1 --\x1f",
+            b"CREATE PROCEDURE p() SELECT 1 --\xa0 x",
+            b"CREATE PROCEDURE p() SELECT 1 --\xc2\xa0 x",
+            b"CREATE PROCEDURE p() SELECT 1 --\x7f",
             b"CREATE PROCEDURE p()\nBEGIN\n   DELIMITER //\nEND",
             b"CREATE PROCEDURE p()\nBEGIN\n\t delimiter //\nEND",
             b"CREATE PROCEDURE p()\nBEGIN\nDeLiMiTeR //\nEND",
