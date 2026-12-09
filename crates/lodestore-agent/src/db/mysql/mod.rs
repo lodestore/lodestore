@@ -26,6 +26,7 @@ use crate::jobs::JobCtx;
 use crate::jobs::db_backup::{commit_dump, write_pending};
 use crate::jobs::db_restore::PlanFiles;
 
+pub(super) mod account;
 pub(crate) mod dump;
 pub(crate) mod filter;
 mod objects;
@@ -63,7 +64,8 @@ const DUMP_OVERRIDES: [&str; 12] = [
     "--where=1",
 ];
 
-const CLIENT_OVERRIDES: [&str; 4] = [
+const CLIENT_OVERRIDES: [&str; 5] = [
+    "--comments",
     "--skip-force",
     "--skip-reconnect",
     "--local-infile=0",
@@ -84,11 +86,14 @@ impl MyLogin {
         let mut args: Vec<OsString> = vec![match &self.auth {
             MyAuth::OptionsFile(path) => with_value("--defaults-extra-file=", path),
             MyAuth::SocketRoot => "--no-defaults".into(),
+            MyAuth::Load { options, .. } => with_value("--defaults-file=", options),
         }];
         args.push("--protocol=socket".into());
         args.push(with_value("--socket=", &self.socket));
-        if self.auth == MyAuth::SocketRoot {
-            args.push("--user=root".into());
+        match &self.auth {
+            MyAuth::SocketRoot => args.push("--user=root".into()),
+            MyAuth::Load { user, .. } => args.push(format!("--user={user}").into()),
+            MyAuth::OptionsFile(_) => {}
         }
         let overrides: &[&str] = match tool {
             MyTool::Dump => &DUMP_OVERRIDES,
@@ -361,9 +366,15 @@ pub(crate) async fn restore(
     }
 }
 
-/// A replacement is repaired as far as the agent can do it alone; a restore
-/// into a new schema only reports what it left behind.
+/// The temporary account and the raised trust flag of a restore go first,
+/// by the record. A replacement is repaired as far as the agent can do it
+/// alone; a restore into a new schema only reports what it left behind.
 pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repair {
+    if (record.account.is_some() || record.trust_orig.is_some())
+        && let Err(repair) = account::repair(paths, db, record).await
+    {
+        return repair;
+    }
     if record.mode == "replace" {
         replace::repair(paths, db, record).await
     } else {
@@ -371,8 +382,24 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
     }
 }
 
+/// `text` as a sentence: with a full stop unless it already ends one.
+pub(super) fn sentence(text: String) -> String {
+    if text.ends_with(['.', '!', '?']) {
+        text
+    } else {
+        text + "."
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sentence_ends_with_one_full_stop() {
+        assert_eq!(super::sentence("no stop".into()), "no stop.");
+        assert_eq!(super::sentence("a stop.".into()), "a stop.");
+        assert_eq!(super::sentence("why?".into()), "why?");
+    }
+
     use super::*;
 
     fn position(args: &[OsString], wanted: &str) -> usize {
@@ -406,9 +433,42 @@ mod tests {
         assert_eq!(client[0], "--no-defaults");
         let user = position(&client, "--user=root");
         assert!(position(&client, "--socket=/run/mysqld/mysqld.sock") < user);
-        for wanted in ["--skip-force", "--local-infile=0", "--skip-named-commands"] {
+        for wanted in [
+            "--comments",
+            "--skip-force",
+            "--local-infile=0",
+            "--skip-named-commands",
+        ] {
             assert!(position(&client, wanted) > user, "{wanted}");
         }
         assert!(!client.iter().any(|a| a == "--where=1"));
+
+        let load = MyLogin {
+            socket: PathBuf::from("/run/mysqld/mysqld.sock"),
+            auth: MyAuth::Load {
+                options: PathBuf::from("/var/lib/lodestore/db-restore/j.cnf"),
+                user: "lodestore_r_0123456789abcdef0123".into(),
+            },
+        };
+        let args = load.args(MyTool::Client);
+        assert_eq!(
+            args[0],
+            "--defaults-file=/var/lib/lodestore/db-restore/j.cnf"
+        );
+        assert_eq!(args[1], "--protocol=socket");
+        let user = position(&args, "--user=lodestore_r_0123456789abcdef0123");
+        assert!(position(&args, "--socket=/run/mysqld/mysqld.sock") < user);
+        for wanted in [
+            "--comments",
+            "--skip-force",
+            "--local-infile=0",
+            "--skip-named-commands",
+        ] {
+            assert!(position(&args, wanted) > user, "{wanted}");
+        }
+        assert!(args.iter().all(|a| {
+            let a = a.to_string_lossy();
+            !a.starts_with("--password") && !a.starts_with("-p")
+        }));
     }
 }

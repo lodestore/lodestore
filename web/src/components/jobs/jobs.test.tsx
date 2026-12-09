@@ -1736,6 +1736,36 @@ describe("Database restore job page", () => {
 		).toBeVisible();
 	});
 
+	it.each([
+		["mysql", 1, "Created 1 locked account for definers: ghost@localhost"],
+		[
+			"mariadb",
+			3,
+			"Created 3 locked accounts for definers: ghost@localhost and 2 more",
+		],
+	])(
+		"names locked definer accounts of a %s restore",
+		async (engine, total, text) => {
+			mockJob(
+				makeDbRestore(
+					{
+						restore_result: {
+							database: {
+								database: "shop_copy",
+								roles_created: ["ghost@localhost"],
+								roles_created_total: total,
+							},
+						},
+					},
+					{ engine, port: 3306 },
+				),
+			);
+			await openJob();
+			expect(await screen.findByText(text)).toBeVisible();
+			expect(screen.queryByText(/without login/)).toBeNull();
+		},
+	);
+
 	it("names the source host when the dump came from another host", async () => {
 		mockJob(makeDbRestore({}, { cross_host: true, source_hostname: "db0" }));
 		await openJob();
@@ -1802,6 +1832,65 @@ describe("Database restore job page", () => {
 		);
 		await openJob();
 		expect(await screen.findByRole("alert")).toHaveTextContent(text);
+	});
+
+	it.each([
+		[
+			"db_cross_schema_reference",
+			"The dump of table `child` refers to another schema.",
+			"Recovery by hand",
+			"recovery-by-hand",
+		],
+		[
+			"db_restore_isolation",
+			"The loading account `lode_load` could not be created.",
+			"What the account that loads the dump may do",
+			"the-account-that-loads-the-dump",
+		],
+		[
+			"db_definer_not_restored",
+			"The definer `ghost`@`localhost` of view `v` was not restored.",
+			"How a restore keeps definers",
+			"what-a-restore-changes",
+		],
+		[
+			"db_binlog_statement",
+			"binlog_format is STATEMENT and the dump has function `f`. Use ROW or MIXED.",
+			"Recovery by hand",
+			"recovery-by-hand",
+		],
+	])(
+		"shows the agent's text and the guide for %s",
+		async (code, message, label, anchor) => {
+			mockJob(
+				makeDbRestore(
+					{ state: "failed", error_code: code, error_message: message },
+					{ engine: "mysql", port: 3306 },
+				),
+			);
+			await openJob();
+			expect(await screen.findByRole("alert")).toHaveTextContent(message);
+			expect(screen.getByRole("link", { name: label })).toHaveAttribute(
+				"href",
+				`https://lodestore.dev/docs/guides/mysql/#${anchor}`,
+			);
+		},
+	);
+
+	it("falls back to the generic text when the agent sent no message for a new code", async () => {
+		mockJob(
+			makeDbRestore(
+				{
+					state: "failed",
+					error_code: "db_cross_schema_reference",
+					error_message: "  ",
+				},
+				{ engine: "mysql", port: 3306 },
+			),
+		);
+		await openJob();
+		const alert = await screen.findByRole("alert");
+		expect(alert.textContent?.trim()).not.toBe("");
 	});
 
 	it("links the guide when the agent cannot sign in", async () => {

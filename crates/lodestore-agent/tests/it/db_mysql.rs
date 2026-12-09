@@ -482,7 +482,11 @@ fn succeeded(done: &JobFinished) {
 }
 
 /// Whether `needle` shows up in the command line of any process while `stop` is not set.
-fn watch_cmdlines(needle: &'static str, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<bool> {
+fn watch_cmdlines(
+    needle: impl Into<String>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<bool> {
+    let needle: String = needle.into();
     std::thread::spawn(move || {
         let mut seen = false;
         while !stop.load(Ordering::Relaxed) {
@@ -1482,6 +1486,29 @@ async fn db_mysql_hostile_dump_leaves_the_source_alone() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_keeps_an_event_with_a_delimiter_in_a_literal() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(HOSTILE_OBJECTS);
+    let event = || {
+        env.maria.sql(
+            "SELECT CONCAT(STATUS, ' ', DEFINER, ' ', EVENT_DEFINITION) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = 'shop'",
+        )
+    };
+    let want = event();
+    assert!(want.contains("DELIMITER ;"), "{want}");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    env.maria.sql("DROP EVENT shop.e");
+
+    let done = env.replace(&plan, "replace-1").await;
+    succeeded(&done);
+    assert_eq!(event(), want);
+    assert_eq!(load_accounts(&env), "0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
 async fn db_mysql_replace_incomplete_keeps_journal() {
     let s = setup(Opts::default()).await;
     let hub = s
@@ -1587,9 +1614,17 @@ async fn db_mysql_replace_crash_at_every_step() {
         assert_eq!(record["step"], step);
         assert_eq!(record["keep"], true);
         assert!(record["outcome"].is_null(), "{step}: {record}");
+        assert_eq!(load_accounts(&s.env), "1", "{step}");
+        assert!(record["account"].as_str().is_some(), "{step}: {record}");
 
         s.env.repair().await;
+        assert_eq!(load_accounts(&s.env), "0", "{step}");
+        assert!(
+            !s.env.records().join("replace-1.cnf").exists(),
+            "{step}: the option file is left"
+        );
         let record = s.env.record("replace-1");
+        assert!(record["account"].is_null(), "{step}: {record}");
         assert_eq!(record["keep"], !undone && step != "restoring", "{step}");
         let code = record["outcome"]["code"].as_str().unwrap();
         let message = record["outcome"]["message"].as_str().unwrap();
@@ -1645,8 +1680,14 @@ async fn db_mysql_replace_killed_inside_step8() {
             "{marker}: the session was killed between the drop and the create"
         );
         let (temp, before) = s.env.derived("replace-1");
+        assert_eq!(load_accounts(&s.env), "1", "{marker}");
 
         s.env.repair().await;
+        assert_eq!(load_accounts(&s.env), "0", "{marker}");
+        assert!(
+            !s.env.records().join("replace-1.cnf").exists(),
+            "{marker}: the option file is left"
+        );
         let record = s.env.record("replace-1");
         assert_eq!(
             record["outcome"]["code"], "db_replace_incomplete",
@@ -2236,6 +2277,8 @@ struct GenSchema {
     latin1: bool,
     tables: Vec<GenTable>,
     events: u8,
+    /// The `DEFINER` values the objects take in turn; none leaves the default.
+    definers: Vec<String>,
 }
 
 const MY_KINDS: [&str; 5] = ["int", "varchar(40)", "blob", "json", "datetime"];
@@ -2321,16 +2364,31 @@ impl GenSchema {
                 ));
             }
         }
-        sql.push_str(
-            "CREATE VIEW v0 AS SELECT id FROM t0;\n\
-             CREATE VIEW v1 AS SELECT COUNT(*) AS n FROM v0;\n\
-             CREATE TRIGGER trg AFTER INSERT ON t0 FOR EACH ROW INSERT INTO log VALUES (NEW.id);\n\
-             CREATE PROCEDURE p0() SELECT COUNT(*) FROM t0;\n\
-             CREATE FUNCTION f0(x int) RETURNS int DETERMINISTIC RETURN x + 1;\n",
-        );
+        let mut next = 0usize;
+        let mut definer = || {
+            let clause = self
+                .definers
+                .get(next % self.definers.len().max(1))
+                .map_or_else(String::new, |d| format!("DEFINER={d} "));
+            next += 1;
+            clause
+        };
+        sql.push_str(&format!(
+            "CREATE {}VIEW v0 AS SELECT id FROM t0;\n\
+             CREATE {}VIEW v1 AS SELECT COUNT(*) AS n FROM v0;\n\
+             CREATE {}TRIGGER trg AFTER INSERT ON t0 FOR EACH ROW INSERT INTO log VALUES (NEW.id);\n\
+             CREATE {}PROCEDURE p0() SELECT COUNT(*) FROM t0;\n\
+             CREATE {}FUNCTION f0(x int) RETURNS int DETERMINISTIC RETURN x + 1;\n",
+            definer(),
+            definer(),
+            definer(),
+            definer(),
+            definer(),
+        ));
         for e in 0..self.events {
             sql.push_str(&format!(
-                "CREATE EVENT e{e} ON SCHEDULE EVERY {} DAY DO INSERT INTO log VALUES (0);\n",
+                "CREATE {}EVENT e{e} ON SCHEDULE EVERY {} DAY DO INSERT INTO log VALUES (0);\n",
+                definer(),
                 e + 1
             ));
         }
@@ -2368,6 +2426,7 @@ fn gen_schema() -> impl Strategy<Value = GenSchema> {
             latin1,
             tables,
             events,
+            definers: Vec::new(),
         })
 }
 
@@ -2803,5 +2862,1244 @@ async fn db_mysql_replace_repair_keeps_trigger_order() {
     for schema in ["shop", before.as_str()] {
         assert_eq!(firing_order(&s.env, schema), source, "{schema}");
         assert_eq!(fired(&s.env, schema), "ord-m,ord-z,ord-a", "{schema}");
+    }
+}
+
+const PLAIN: &str = "CREATE DATABASE plain; USE plain; \
+    CREATE TABLE parents (id int PRIMARY KEY, name text) ENGINE=InnoDB; \
+    CREATE TABLE children (id int AUTO_INCREMENT PRIMARY KEY, parent int NOT NULL, \
+      FOREIGN KEY (parent) REFERENCES parents (id)) ENGINE=InnoDB; \
+    INSERT INTO parents SELECT seq, CONCAT('parent ', seq, ' ✓') FROM seq_1_to_500; \
+    INSERT INTO children (parent) SELECT seq FROM seq_1_to_200; \
+    CREATE DATABASE bystander; \
+    CREATE TABLE bystander.t (x int); INSERT INTO bystander.t VALUES (1), (2);";
+
+fn load_accounts(env: &Env) -> String {
+    env.maria
+        .sql(r"SELECT COUNT(*) FROM mysql.user WHERE User LIKE 'lodestore\_r\_%'")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_loads_under_a_temporary_account() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(PLAIN);
+    let (done, _) = env.backup("plain", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let schemas = |env: &Env| -> Vec<(String, Fingerprint)> {
+        env.schemas()
+            .into_iter()
+            .filter(|s| s != "plain_copy")
+            .map(|s| {
+                let fingerprint = my_fingerprint(&env.maria, &s);
+                (s, fingerprint)
+            })
+            .collect()
+    };
+    let users = |env: &Env| {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let (schemas_before, users_before) = (schemas(&env), users(&env));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let account = watch_cmdlines("--user=lodestore_r_", Arc::clone(&stop));
+    let file = watch_cmdlines("--defaults-file=", Arc::clone(&stop));
+    let canary = watch_cmdlines(CANARY, Arc::clone(&stop));
+    let done = env.restore(&plan, "plain_copy", "restore-1").await;
+    stop.store(true, Ordering::Relaxed);
+    let (account, file, canary) = (
+        account.join().unwrap(),
+        file.join().unwrap(),
+        canary.join().unwrap(),
+    );
+    succeeded(&done);
+    assert!(account, "the dump was not loaded under a temporary account");
+    assert!(file, "the client of the load did not read its option file");
+    assert!(
+        !canary,
+        "the password of the option file was in a command line"
+    );
+
+    for table in ["parents", "children"] {
+        assert_eq!(
+            env.checksum("plain", table),
+            env.checksum("plain_copy", table),
+            "table {table} differs"
+        );
+    }
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+    assert_eq!(users(&env), users_before);
+    for (schema, before) in schemas_before {
+        same_schema(&my_fingerprint(&env.maria, &schema), &before, &schema);
+    }
+
+    let failed = env.restore(&cut(&plan), "plain_cut", "restore-2").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    assert!(!env.maria.sql("SHOW DATABASES").contains("plain_cut"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+    assert_eq!(users(&env), users_before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_refuses_isolation_breakers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(PLAIN);
+    let (done, _) = env.backup("plain", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let refused = |done: &JobFinished, name: &str, what: &str| {
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+        assert_eq!(done.error_code, "db_restore_isolation", "{done:?}");
+        assert!(done.error_message.contains(what), "{done:?}");
+        assert!(!env.maria.sql("SHOW DATABASES").contains(name));
+        assert_eq!(load_accounts(&env), "0");
+        assert_eq!(
+            std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+            0
+        );
+    };
+
+    env.maria.sql("CREATE DATABASE other");
+    match env.maria.try_sql("GRANT SELECT ON other.* TO PUBLIC") {
+        Ok(_) => {
+            let done = env.restore(&plan, "public_copy", "restore-1").await;
+            refused(&done, "public_copy", "PUBLIC");
+            env.maria.sql("REVOKE SELECT ON other.* FROM PUBLIC");
+        }
+        Err(why) => eprintln!(
+            "PUBLIC is not supported by MariaDB {}: {why}",
+            env.maria.sql("SELECT VERSION()")
+        ),
+    }
+    let done = env.restore(&plan, "public_copy", "restore-2").await;
+    succeeded(&done);
+
+    env.maria
+        .sql("CREATE USER ''@'localhost'; GRANT SELECT ON `test\\_%`.* TO ''@'localhost'");
+    let done = env.restore(&plan, "anonymous_copy", "restore-3").await;
+    refused(&done, "anonymous_copy", "anonymous");
+    env.maria.sql("DROP USER ''@'localhost'");
+    let done = env.restore(&plan, "anonymous_copy", "restore-4").await;
+    succeeded(&done);
+}
+
+fn job_events(env: &Env, job: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(env.agent.paths.jobs_dir().join(format!("{job}.events")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn has_event(env: &Env, job: &str, kind: &str) -> bool {
+    job_events(env, job).iter().any(|e| e["kind"] == kind)
+}
+
+fn trust_flag(env: &Env) -> String {
+    env.maria
+        .sql("SELECT @@GLOBAL.log_bin_trust_function_creators")
+}
+
+const FUNCTIONS: &str = "CREATE DATABASE shop; USE shop; \
+    CREATE USER app@localhost; \
+    CREATE TABLE t (id int PRIMARY KEY, n int) ENGINE=InnoDB; \
+    CREATE VIEW v AS SELECT id FROM t; \
+    CREATE PROCEDURE p() SELECT 1; \
+    CREATE DEFINER=app@localhost PROCEDURE pa() SELECT 2; \
+    CREATE FUNCTION f_det() RETURNS int DETERMINISTIC RETURN 1; \
+    CREATE FUNCTION f_plain() RETURNS int RETURN (SELECT COUNT(*) FROM t); \
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.n = f_det(); \
+    CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1;";
+
+const NO_FUNCTIONS: &str = "CREATE DATABASE lite; USE lite; \
+    CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB; INSERT INTO t VALUES (1); \
+    CREATE PROCEDURE p() SELECT 1;";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_trust_window() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    env.maria.script(FUNCTIONS);
+    env.maria.script(NO_FUNCTIONS);
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let (done, _) = env.backup("lite", "backup-2").await;
+    succeeded(&done);
+    let (_, lite, _) = env.latest().await;
+    assert_eq!(trust_flag(&env), "0");
+
+    let done = env.restore(&plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(has_event(&env, "restore-1", "db_function_creators_trusted"));
+    same_schema(
+        &my_fingerprint(&env.maria, "shop_copy"),
+        &my_fingerprint(&env.maria, "shop"),
+        "shop_copy",
+    );
+    assert_eq!(
+        env.maria.sql(
+            "SELECT DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'shop_copy' AND ROUTINE_NAME = 'pa'"
+        ),
+        "app@localhost"
+    );
+    assert_eq!(
+        env.maria
+            .sql("SELECT STATUS FROM information_schema.EVENTS WHERE EVENT_SCHEMA = 'shop_copy'"),
+        "DISABLED"
+    );
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    let done = env.restore(&plan, "shop_trusted", "restore-2").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "1");
+    assert!(!has_event(
+        &env,
+        "restore-2",
+        "db_function_creators_trusted"
+    ));
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+
+    env.maria.sql("SET GLOBAL binlog_format = 'STATEMENT'");
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let before = users();
+    let stop = Arc::new(AtomicBool::new(false));
+    // the option file of this agent's restores, so a load of another test running beside it does not count
+    let loader = watch_cmdlines(
+        format!("--defaults-file={}", env.records().display()),
+        Arc::clone(&stop),
+    );
+    let done = env.restore(&plan, "shop_statement", "restore-3").await;
+    stop.store(true, Ordering::Relaxed);
+    assert!(!loader.join().unwrap(), "a client loaded the dump");
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_binlog_statement", "{done:?}");
+    assert!(
+        done.error_message.contains("trigger tr")
+            && done.error_message.contains("binlog_format")
+            && done.error_message.contains("ROW"),
+        "{done:?}"
+    );
+    assert!(!env.maria.sql("SHOW DATABASES").contains("shop_statement"));
+    assert_eq!(users(), before);
+    assert_eq!(trust_flag(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+
+    let done = env.restore(&lite, "lite_copy", "restore-4").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "restore-4",
+        "db_function_creators_trusted"
+    ));
+    assert_eq!(env.checksum("lite", "t"), env.checksum("lite_copy", "t"));
+    assert_eq!(load_accounts(&env), "0");
+
+    env.maria.sql("SET GLOBAL binlog_format = 'ROW'");
+    let done = env.restore(&lite, "lite_row", "restore-5").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "restore-5",
+        "db_function_creators_trusted"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_refuses_client_commands_in_object_text() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(
+        "CREATE DATABASE cmd; USE cmd; \
+         CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB;\n\
+         DELIMITER //\n\
+         CREATE PROCEDURE pd() BEGIN SELECT 'a\\\\d'; END//\n\
+         DELIMITER ;\n",
+    );
+    let (done, _) = env.backup("cmd", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let users = env
+        .maria
+        .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2");
+
+    let done = env.restore(&plan, "cmd_copy", "restore-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_definer_not_restored", "{done:?}");
+    assert!(
+        done.error_message.contains("procedure pd of cmd_copy")
+            && done.error_message.contains("mysql client"),
+        "{done:?}"
+    );
+    assert!(!env.maria.sql("SHOW DATABASES").contains("cmd_copy"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2"),
+        users
+    );
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_crash_mid_load_drops_the_account() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    env.maria.script(FUNCTIONS);
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let hub = env.hub_with(|h| h.stop_after = Some("restoring"));
+    let done = restore_into(
+        &env.agent,
+        &hub,
+        "restore-1",
+        &plan,
+        env.target(&plan, "shop_copy"),
+    )
+    .await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    let options = env.records().join("restore-1.cnf");
+    assert_eq!(load_accounts(&env), "1");
+    assert!(options.exists());
+    assert_eq!(trust_flag(&env), "1");
+    let record = env.record("restore-1");
+    let account = record["account"].as_str().unwrap().to_string();
+    assert!(account.starts_with("lodestore_r_"), "{record}");
+    assert_eq!(record["trust_orig"], false, "{record}");
+
+    crash_as_running(&env.agent, "restore-1");
+    env.repair().await;
+    assert_eq!(load_accounts(&env), "0");
+    assert!(!options.exists());
+    assert_eq!(trust_flag(&env), "0");
+    assert!(env.schemas().contains(&"shop_copy".to_string()));
+    let record = env.record("restore-1");
+    assert_eq!(
+        record["outcome"]["code"], "db_restore_interrupted",
+        "{record}"
+    );
+    assert!(record["account"].is_null() && record["trust_orig"].is_null());
+    let message = record["outcome"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("drop it by hand") && message.contains(&account),
+        "{message}"
+    );
+    assert_eq!(
+        reported_outcome(&env, "restore-1"),
+        JobOutcome::Interrupted as i32
+    );
+
+    let again = env.restore(&plan, "shop_again", "restore-2").await;
+    succeeded(&again);
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(trust_flag(&env), "0");
+}
+
+/// `kind schema.name definer` of every view, routine, trigger and event of `schema`.
+fn definers_in(env: &Env, schema: &str) -> Vec<String> {
+    let at = lit(schema);
+    let mut all: Vec<String> = env
+        .maria
+        .rows(&format!(
+            "SELECT CONCAT('routine ', ROUTINE_TYPE, ' ', ROUTINE_NAME, ' ', DEFINER) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = {at} \
+             UNION ALL SELECT CONCAT('trigger ', TRIGGER_NAME, ' ', DEFINER) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {at} \
+             UNION ALL SELECT CONCAT('view ', TABLE_NAME, ' ', DEFINER) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = {at} \
+             UNION ALL SELECT CONCAT('event ', EVENT_NAME, ' ', DEFINER) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = {at}"
+        ))
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    all.sort();
+    all
+}
+
+fn account_exists(env: &Env, user: &str, host: &str) -> bool {
+    env.maria.sql(&format!(
+        "SELECT COUNT(*) FROM mysql.user WHERE User = {} AND Host = {}",
+        lit(user),
+        lit(host)
+    )) != "0"
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_keeps_definers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria
+        .script("CREATE USER app@'%'; CREATE ROLE app_role;");
+    let mut cases = runner(8);
+    for case in 0..8 {
+        let mut generated = gen_schema().new_tree(&mut cases).unwrap().current();
+        generated.definers = vec![
+            "`root`@`localhost`".into(),
+            "`app`@`%`".into(),
+            format!("`ghost_{case}`@`localhost`"),
+            "`app_role`".into(),
+        ];
+        let source = format!("gen{case}");
+        let (plan, _) = env
+            .prepared(&generated, &source, &format!("backup-{case}"))
+            .await;
+        let copy = format!("gen{case}_copy");
+        let ghost = format!("ghost_{case}");
+        assert!(!account_exists(&env, &ghost, "localhost"));
+        let done = env.restore(&plan, &copy, &format!("restore-{case}")).await;
+        succeeded(&done);
+        let result = done.restore.unwrap().database.unwrap();
+        let want = definers_in(&env, &source);
+        assert!(
+            want.iter()
+                .any(|d| d.ends_with(&format!(" {ghost}@localhost"))),
+            "{want:?}"
+        );
+        assert_eq!(definers_in(&env, &copy), want, "{generated:#?}");
+        assert!(account_exists(&env, &ghost, "localhost"));
+        assert!(
+            env.maria
+                .sql(&format!("SHOW CREATE USER {ghost}@localhost"))
+                .contains("ACCOUNT LOCK")
+        );
+        assert_eq!(result.roles_created, vec![format!("{ghost}@localhost")]);
+        assert_eq!(result.roles_created_total, 1);
+        assert_eq!(load_accounts(&env), "0");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_creates_locked_definers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(
+        "CREATE USER app@'%'; \
+         CREATE DATABASE dfn; USE dfn; \
+         CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB; \
+         CREATE DEFINER=`ghost`@`localhost` PROCEDURE pg() SELECT 1; \
+         CREATE DEFINER=`app`@`%` PROCEDURE pa() SELECT 2; \
+         CREATE DATABASE hijack; USE hijack; \
+         CREATE DEFINER=`app`@`localhost` PROCEDURE ph() SELECT 3;",
+    );
+    let app_before = env.maria.sql("SHOW CREATE USER app@'%'");
+    let (done, _) = env.backup("dfn", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let (done, _) = env.backup("hijack", "backup-2").await;
+    succeeded(&done);
+    let (_, hijack, _) = env.latest().await;
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+
+    let done = env.restore(&plan, "dfn_copy", "restore-1").await;
+    succeeded(&done);
+    let result = done.restore.unwrap().database.unwrap();
+    assert_eq!(result.roles_created, vec!["ghost@localhost".to_string()]);
+    assert_eq!(result.roles_created_total, 1);
+    let created = job_events(&env, "restore-1")
+        .into_iter()
+        .find(|e| e["kind"] == "db_roles_created")
+        .unwrap();
+    assert!(
+        created["message"]
+            .as_str()
+            .unwrap()
+            .contains("ghost@localhost"),
+        "{created}"
+    );
+    assert!(
+        env.maria
+            .sql("SHOW CREATE USER ghost@localhost")
+            .contains("ACCOUNT LOCK")
+    );
+    assert_eq!(env.maria.sql("SHOW CREATE USER app@'%'"), app_before);
+    assert_eq!(definers_in(&env, "dfn_copy"), definers_in(&env, "dfn"));
+    assert_eq!(load_accounts(&env), "0");
+
+    let before = users();
+    let done = env.restore(&hijack, "hijack_copy", "restore-2").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_definer_not_restored", "{done:?}");
+    assert!(
+        done.error_message.contains("`app`@`localhost`")
+            && done.error_message.contains("`app`@`%`"),
+        "{done:?}"
+    );
+    assert!(!account_exists(&env, "app", "localhost"));
+    assert_eq!(users(), before);
+    assert!(!env.maria.sql("SHOW DATABASES").contains("hijack_copy"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(env.maria.sql("SHOW CREATE USER app@'%'"), app_before);
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
+
+const TABLES_ONLY: &str = "CREATE DATABASE shop; USE shop; \
+    CREATE TABLE customers (id int PRIMARY KEY, name text) ENGINE=InnoDB; \
+    CREATE TABLE orders (id int AUTO_INCREMENT PRIMARY KEY, customer int NOT NULL, total int) ENGINE=InnoDB; \
+    INSERT INTO customers VALUES (1, 'ann'), (2, 'bob'); \
+    INSERT INTO orders (customer, total) VALUES (1, 10), (2, 20);";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_loads_under_a_temporary_account() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(TABLES_ONLY);
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let at_snapshot = my_fingerprint(&env.maria, "shop");
+    env.maria
+        .script("USE shop; INSERT INTO customers VALUES (3, 'carol'); CREATE TABLE extra (x int);");
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let users_before = users();
+    let flag = trust_flag(&env);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let account = watch_cmdlines("--user=lodestore_r_", Arc::clone(&stop));
+    let file = watch_cmdlines("--defaults-file=", Arc::clone(&stop));
+    let canary = watch_cmdlines(CANARY, Arc::clone(&stop));
+    let done = env.replace(&plan, "replace-1").await;
+    stop.store(true, Ordering::Relaxed);
+    let (account, file, canary) = (
+        account.join().unwrap(),
+        file.join().unwrap(),
+        canary.join().unwrap(),
+    );
+    succeeded(&done);
+    assert!(account, "the dump was not loaded under a temporary account");
+    assert!(file, "the client of the load did not read its option file");
+    assert!(
+        !canary,
+        "the password of the option file was in a command line"
+    );
+    same_schema(
+        &my_fingerprint(&env.maria, "shop"),
+        &at_snapshot,
+        "shop after the replacement",
+    );
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(users(), users_before);
+    assert_eq!(trust_flag(&env), flag);
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+
+    env.maria
+        .script("USE shop; INSERT INTO customers VALUES (3, 'carol');");
+    let failed = env.replace(&cut(&plan), "replace-2").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    assert!(failed.error_message.contains("not touched"), "{failed:?}");
+    assert_eq!(env.maria.sql("SELECT COUNT(*) FROM shop.customers"), "3");
+    assert!(
+        env.schemas().iter().all(|s| !s.contains("_restoring_")),
+        "{:?}",
+        env.schemas()
+    );
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(users(), users_before);
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_refuses_a_nondeterministic_function_under_binlog() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    env.maria.script(FUNCTIONS);
+    env.maria.script(NO_FUNCTIONS);
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let (done, _) = env.backup("lite", "backup-2").await;
+    succeeded(&done);
+    let (_, lite, _) = env.latest().await;
+    let live = my_fingerprint(&env.maria, "shop");
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let users_before = users();
+    let untouched = |what: &str| {
+        same_schema(&my_fingerprint(&env.maria, "shop"), &live, what);
+        assert_eq!(env.schemas(), ["lite", "shop"], "{what}");
+        assert_eq!(load_accounts(&env), "0", "{what}");
+        assert_eq!(users(), users_before, "{what}");
+        assert_eq!(trust_flag(&env), "0", "{what}");
+        assert_eq!(
+            std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+            0,
+            "{what}"
+        );
+    };
+
+    let done = env.replace(&plan, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(
+        done.error_message.contains("f_plain") && done.error_message.contains("DETERMINISTIC"),
+        "{done:?}"
+    );
+    assert!(has_event(&env, "replace-1", "db_function_creators_trusted"));
+    untouched("a nondeterministic function");
+
+    env.maria.sql("SET GLOBAL binlog_format = 'STATEMENT'");
+    let stop = Arc::new(AtomicBool::new(false));
+    // the option file of this agent's restores, so a load of another test running beside it does not count
+    let loader = watch_cmdlines(
+        format!("--defaults-file={}", env.records().display()),
+        Arc::clone(&stop),
+    );
+    let done = env.replace(&plan, "replace-2").await;
+    stop.store(true, Ordering::Relaxed);
+    assert!(!loader.join().unwrap(), "a client loaded the dump");
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_binlog_statement", "{done:?}");
+    assert!(
+        done.error_message.contains("trigger tr") && done.error_message.contains("ROW"),
+        "{done:?}"
+    );
+    untouched("binlog_format STATEMENT");
+
+    let done = env.replace_named(&lite, "lite", "replace-3").await;
+    succeeded(&done);
+    assert_eq!(load_accounts(&env), "0");
+    assert!(!has_event(
+        &env,
+        "replace-3",
+        "db_function_creators_trusted"
+    ));
+    env.maria.sql("SET GLOBAL binlog_format = 'ROW'");
+    let done = env.replace_named(&lite, "lite", "replace-5").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "replace-5",
+        "db_function_creators_trusted"
+    ));
+
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    let done = env.replace(&plan, "replace-4").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "1");
+    assert_eq!(load_accounts(&env), "0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_keeps_definers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria
+        .script("CREATE USER app@'%'; CREATE ROLE app_role;");
+    let mut cases = runner(6);
+    for case in 0..6 {
+        let mut generated = gen_schema().new_tree(&mut cases).unwrap().current();
+        generated.definers = vec![
+            "`root`@`localhost`".into(),
+            "`app`@`%`".into(),
+            format!("`ghost_{case}`@`localhost`"),
+            "`app_role`".into(),
+        ];
+        let name = format!("gen{case}");
+        let (plan, _) = env
+            .prepared(&generated, &name, &format!("backup-{case}"))
+            .await;
+        let ghost = format!("ghost_{case}");
+        let want = definers_in(&env, &name);
+        assert!(
+            want.iter()
+                .any(|d| d.ends_with(&format!(" {ghost}@localhost"))),
+            "{want:?}"
+        );
+        assert!(!account_exists(&env, &ghost, "localhost"));
+
+        let done = env
+            .replace_named(&plan, &name, &format!("replace-{case}"))
+            .await;
+        succeeded(&done);
+        let result = done.restore.unwrap().database.unwrap();
+        assert_eq!(definers_in(&env, &name), want, "{generated:#?}");
+        assert_eq!(definers_in(&env, &result.before_name), want);
+        assert!(account_exists(&env, &ghost, "localhost"));
+        assert!(
+            env.maria
+                .sql(&format!("SHOW CREATE USER {ghost}@localhost"))
+                .contains("ACCOUNT LOCK")
+        );
+        assert_eq!(result.roles_created, vec![format!("{ghost}@localhost")]);
+        assert_eq!(result.roles_created_total, 1);
+        assert_eq!(load_accounts(&env), "0");
+    }
+}
+
+const CROSS_SCHEMA: &str = "CREATE DATABASE other; \
+    CREATE TABLE other.parent (id int PRIMARY KEY) ENGINE=InnoDB; \
+    CREATE DATABASE xref; USE xref; \
+    CREATE TABLE child (id int PRIMARY KEY, p int, \
+      FOREIGN KEY (p) REFERENCES other.parent (id)) ENGINE=InnoDB; \
+    CREATE VIEW v AS SELECT id FROM other.parent;";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_cross_schema_reference() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(CROSS_SCHEMA);
+    let (done, _) = env.backup("xref", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let users_before = users();
+
+    let failed = env.restore(&plan, "xref_copy", "restore-1").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_cross_schema_reference", "{failed:?}");
+    for want in ["child", "lode dump", "line "] {
+        assert!(failed.error_message.contains(want), "{failed:?}");
+    }
+    assert!(!env.schemas().contains(&"xref_copy".to_string()));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(users(), users_before);
+
+    let before = my_fingerprint(&env.maria, "xref");
+    let failed = restore_into(
+        &env.agent,
+        &env.hub,
+        "replace-1",
+        &plan,
+        env.replace_target(&plan, "xref"),
+    )
+    .await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_cross_schema_reference", "{failed:?}");
+    assert!(failed.error_message.contains("not touched"), "{failed:?}");
+    same_schema(&my_fingerprint(&env.maria, "xref"), &before, "xref");
+    assert!(
+        env.schemas().iter().all(|s| !s.contains("_restoring_")),
+        "{:?}",
+        env.schemas()
+    );
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(users(), users_before);
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
+
+/// Every distinct command line of the host seen while `stop` is not set.
+fn collect_cmdlines(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<Vec<String>>> {
+    std::thread::spawn(move || {
+        let mut seen = std::collections::BTreeSet::new();
+        while !stop.load(Ordering::Relaxed) {
+            for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+                    seen.insert(
+                        cmdline
+                            .split(|&b| b == 0)
+                            .map(|a| String::from_utf8_lossy(a).into_owned())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        seen.into_iter().collect()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_load_account_password_never_leaves() {
+    let buf = LogBuf::default();
+    let writer = buf.clone();
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
+    );
+    let env = Env::start(Opts {
+        server: &["--general-log=1", "--general-log-file={dir}/general.log"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(PLAIN);
+    let (done, _) = env.backup("plain", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let general = env.maria._dir.path().join("general.log");
+    let hub = env.hub_with(|h| h.delay_after = Some(("db_load_started", Duration::from_secs(3))));
+
+    let cut_plan = cut(&plan);
+    for (case, plan) in [("whole", &plan), ("cut", &cut_plan)] {
+        let job = format!("restore-{case}");
+        let copy = format!("plain_{case}");
+        let options = env.records().join(format!("{job}.cnf"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = collect_cmdlines(Arc::clone(&stop));
+        let read_options = async {
+            let until = std::time::Instant::now() + Duration::from_secs(120);
+            while !options.exists() {
+                assert!(std::time::Instant::now() < until, "{case}: no option file");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(mode_of(&options), 0o600, "{case}");
+            let text = std::fs::read_to_string(&options).unwrap();
+            text.lines()
+                .find_map(|l| l.strip_prefix("password=").map(str::to_string))
+                .unwrap_or_else(|| panic!("{case}: no password in {text:?}"))
+        };
+        let (done, password) = tokio::join!(
+            restore_into(&env.agent, &hub, &job, plan, env.target(plan, &copy)),
+            read_options
+        );
+        stop.store(true, Ordering::Relaxed);
+        let seen = seen.join().unwrap();
+        assert!(password.len() >= 16, "{case}");
+        if case == "whole" {
+            succeeded(&done);
+        } else {
+            assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+        }
+
+        let loads: Vec<_> = seen
+            .iter()
+            .filter(|args| args.iter().any(|a| a.starts_with("--user=lodestore_r_")))
+            .collect();
+        assert!(!loads.is_empty(), "{case}: the load was not seen");
+        for args in loads {
+            assert!(
+                args.iter().any(|a| a.starts_with("--defaults-file=")),
+                "{case}: {args:?}"
+            );
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.starts_with("--password") || (a.starts_with("-p") && a.len() > 2)),
+                "{case}: {args:?}"
+            );
+        }
+        for args in &seen {
+            assert!(
+                !args.iter().any(|a| a.contains(&password)),
+                "{case}: the password was in a command line: {args:?}"
+            );
+        }
+        assert!(!options.exists(), "{case}");
+        let events =
+            std::fs::read_to_string(env.agent.paths.jobs_dir().join(format!("{job}.events")))
+                .unwrap_or_default();
+        let record =
+            std::fs::read_to_string(env.records().join(format!("{job}.json"))).unwrap_or_default();
+        let logs = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let general_log = std::fs::read(&general).unwrap();
+        assert!(
+            String::from_utf8_lossy(&general_log).contains("lodestore_r_"),
+            "{case}: the general log did not see the load"
+        );
+        for (what, text) in [
+            ("the result", format!("{done:?}")),
+            ("the events", events),
+            ("the record", record),
+            (
+                "the logs of the agent",
+                String::from_utf8_lossy(&logs).into_owned(),
+            ),
+            (
+                "the general log",
+                String::from_utf8_lossy(&general_log).into_owned(),
+            ),
+        ] {
+            assert!(!text.contains(&password), "{case}: {what}: {text}");
+        }
+        assert_eq!(load_accounts(&env), "0", "{case}");
+    }
+}
+
+const SMUGGLE: &str = "CREATE DATABASE other; \
+    CREATE TABLE other.orders (id int) ENGINE=InnoDB; \
+    CREATE USER app@localhost; \
+    GRANT ALL ON victim.* TO app@localhost; \
+    GRANT ALL ON victim_copy.* TO app@localhost; \
+    CREATE DATABASE victim; USE victim; \
+    CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB; \
+    CREATE TABLE trail (n int) ENGINE=InnoDB; \
+    INSERT INTO t VALUES (1); \
+    DELIMITER ;;
+    CREATE DEFINER=`root`@`localhost` PROCEDURE p() SQL SECURITY DEFINER INSERT INTO trail VALUES (-1);;
+    CREATE DEFINER=`root`@`localhost` PROCEDURE q() SQL SECURITY INVOKER INSERT INTO trail VALUES (-2);;
+    CREATE DEFINER=`root`@`localhost` TRIGGER tr BEFORE INSERT ON t FOR EACH ROW INSERT INTO trail VALUES (NEW.id);;
+    CREATE DEFINER=`root`@`localhost` EVENT dba_event ON SCHEDULE EVERY 1 HOUR ENABLE DO INSERT INTO trail VALUES (-9);;
+    DELIMITER ;
+    CREATE DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW v AS SELECT id FROM t;";
+
+const SMUGGLED: [(&str, &str); 8] = [
+    (
+        "a procedure made again",
+        "DROP PROCEDURE p; CREATE PROCEDURE p() SQL SECURITY DEFINER INSERT INTO other.orders VALUES (666);",
+    ),
+    (
+        "an event with another body",
+        "ALTER EVENT dba_event DO INSERT INTO other.orders VALUES (666);",
+    ),
+    (
+        "a procedure made to run as its definer",
+        "ALTER PROCEDURE q SQL SECURITY DEFINER;",
+    ),
+    (
+        "a trigger made again",
+        "DROP TRIGGER tr; CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW INSERT INTO other.orders VALUES (666);",
+    ),
+    ("an event enabled", "ALTER EVENT dba_event ENABLE;"),
+    (
+        "one more procedure",
+        "CREATE PROCEDURE extra() INSERT INTO other.orders VALUES (666);",
+    ),
+    (
+        "a view over the process list",
+        "ALTER VIEW v AS SELECT ID FROM information_schema.PROCESSLIST;",
+    ),
+    (
+        "a view with another body over its own schema",
+        "ALTER VIEW v AS SELECT COUNT(*) AS n FROM t;",
+    ),
+];
+
+impl TempMaria {
+    fn try_sql_as(&self, user: &str, sql: &str) -> Result<String, String> {
+        let out = self
+            .client()
+            .arg(format!("--user={user}"))
+            .args(["-e", sql])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+}
+
+/// What a server holds outside the schemas in `skip`: every other schema,
+/// the privilege tables and the global variables.
+fn outside(env: &Env, skip: &[&str]) -> Vec<String> {
+    let mut all: Vec<String> = env
+        .schemas()
+        .into_iter()
+        .filter(|s| !skip.contains(&s.as_str()))
+        .map(|s| format!("{s}: {:?}", my_fingerprint(&env.maria, &s)))
+        .collect();
+    let skipped = skip.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ");
+    for (table, filter) in [
+        ("global_priv", String::new()),
+        ("proxies_priv", String::new()),
+        ("roles_mapping", String::new()),
+        ("db", format!("WHERE Db NOT IN ({skipped})")),
+        ("tables_priv", format!("WHERE Db NOT IN ({skipped})")),
+        ("columns_priv", format!("WHERE Db NOT IN ({skipped})")),
+        ("procs_priv", format!("WHERE Db NOT IN ({skipped})")),
+    ] {
+        all.push(format!(
+            "{table}: {:?}",
+            env.maria.rows(&format!(
+                "SELECT * FROM mysql.{table} {filter} ORDER BY 1, 2, 3"
+            ))
+        ));
+    }
+    all.push(format!(
+        "variables: {:?}",
+        env.maria.rows(
+            "SHOW GLOBAL VARIABLES WHERE Variable_name NOT LIKE 'gtid%' \
+             AND Variable_name NOT IN ('timestamp', 'server_uuid')"
+        )
+    ));
+    all
+}
+
+/// The text the general log got after `from`, with the quotes of names gone.
+fn logged_since(general: &Path, from: u64) -> String {
+    let bytes = std::fs::read(general).unwrap();
+    String::from_utf8_lossy(&bytes[usize::try_from(from).unwrap()..])
+        .replace(['`', '\''], "")
+        .to_uppercase()
+}
+
+const ROOT_DEFINER: &str = "DEFINER=ROOT@LOCALHOST";
+
+/// A table that the load account puts outside the data directory, past the
+/// filter, is seen after the load, in a restore into a new schema and in a
+/// replace, whatever the filter read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_a_table_outside_the_data_directory_stops_the_restore() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SMUGGLE);
+    let place = env.maria._dir.path().join("outside");
+    std::fs::create_dir(&place).unwrap();
+    let probe = format!(
+        "CREATE TABLE victim.dd_probe (id int) ENGINE=InnoDB DATA DIRECTORY='{}'",
+        place.display()
+    );
+    if env.maria.try_sql_as("app", &probe).is_err() {
+        eprintln!("this MariaDB does not let an account of one schema use DATA DIRECTORY");
+        return;
+    }
+    env.maria.sql("DROP TABLE victim.dd_probe");
+    let (done, _) = env.backup("victim", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let sql = format!(
+        "CREATE TABLE dd (id int) ENGINE=InnoDB DATA DIRECTORY='{}';",
+        place.display()
+    );
+    let hub = env.hub_with(|h| h.sql_past_filter = Some(sql));
+    let live = my_fingerprint(&env.maria, "victim");
+    for (path, schema) in [("new", "victim_copy"), ("replace", "victim")] {
+        let before = outside(&env, &[schema]);
+        let target = if path == "new" {
+            env.target(&plan, schema)
+        } else {
+            env.replace_target(&plan, schema)
+        };
+        let done = restore_into(&env.agent, &hub, &format!("{path}-dd"), &plan, target).await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{path}: {done:?}");
+        assert_eq!(done.error_code, "db_restore_failed", "{path}: {done:?}");
+        assert!(
+            done.error_message.contains("outside the data directory")
+                && done.error_message.contains("dd"),
+            "{path}: {done:?}"
+        );
+        assert!(
+            env.schemas()
+                .iter()
+                .all(|s| s != "victim_copy" && !s.contains("_restoring_")),
+            "{path}: {:?}",
+            env.schemas()
+        );
+        assert_eq!(load_accounts(&env), "0", "{path}");
+        assert_eq!(outside(&env, &[schema]), before, "{path}");
+    }
+    same_schema(&my_fingerprint(&env.maria, "victim"), &live, "replace");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_smuggled_sql_never_gets_a_definer() {
+    let env = Env::start(Opts {
+        server: &["--general-log=1", "--general-log-file={dir}/general.log"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(SMUGGLE);
+    let (done, _) = env.backup("victim", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let general = env.maria._dir.path().join("general.log");
+    let size = || std::fs::metadata(&general).unwrap().len();
+    let hub = |sql: &str| env.hub_with(|h| h.sql_past_filter = Some(sql.to_string()));
+
+    for (i, (what, sql)) in SMUGGLED.iter().enumerate() {
+        let before = outside(&env, &["victim_copy"]);
+        let from = size();
+        let done = restore_into(
+            &env.agent,
+            &hub(sql),
+            &format!("new-{i}"),
+            &plan,
+            env.target(&plan, "victim_copy"),
+        )
+        .await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{what}: {done:?}");
+        assert_eq!(
+            done.error_code, "db_definer_not_restored",
+            "{what}: {done:?}"
+        );
+        assert!(
+            !env.schemas().contains(&"victim_copy".to_string()),
+            "{what}"
+        );
+        assert_eq!(load_accounts(&env), "0", "{what}");
+        let logged = logged_since(&general, from);
+        assert!(!logged.contains(ROOT_DEFINER), "{what}");
+        assert_eq!(outside(&env, &["victim_copy"]), before, "{what}");
+    }
+
+    for (i, (what, sql)) in SMUGGLED.iter().take(2).enumerate() {
+        let before = outside(&env, &["victim"]);
+        let live = my_fingerprint(&env.maria, "victim");
+        let from = size();
+        let done = restore_into(
+            &env.agent,
+            &hub(sql),
+            &format!("replace-{i}"),
+            &plan,
+            env.replace_target(&plan, "victim"),
+        )
+        .await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{what}: {done:?}");
+        assert_eq!(
+            done.error_code, "db_definer_not_restored",
+            "{what}: {done:?}"
+        );
+        same_schema(&my_fingerprint(&env.maria, "victim"), &live, what);
+        assert!(
+            env.schemas().iter().all(|s| !s.contains("_restoring_")),
+            "{what}: {:?}",
+            env.schemas()
+        );
+        assert_eq!(load_accounts(&env), "0", "{what}");
+        assert!(
+            !logged_since(&general, from).contains(ROOT_DEFINER),
+            "{what}"
+        );
+        assert_eq!(outside(&env, &["victim"]), before, "{what}");
+    }
+
+    let harmless = "INSERT INTO t VALUES (2);";
+    let source_definers = definers_in(&env, "victim");
+    let wait_ok = |done: &JobFinished| succeeded(done);
+    for (path, schema) in [("new", "victim_copy"), ("replace", "victim")] {
+        let before = outside(&env, &[schema]);
+        let from = size();
+        let target = if path == "new" {
+            env.target(&plan, schema)
+        } else {
+            env.replace_target(&plan, schema)
+        };
+        let done = restore_into(
+            &env.agent,
+            &hub(harmless),
+            &format!("{path}-ok"),
+            &plan,
+            target,
+        )
+        .await;
+        wait_ok(&done);
+        assert_eq!(
+            env.maria
+                .sql(&format!("SELECT GROUP_CONCAT(id) FROM {schema}.t")),
+            "1,2",
+            "{path}: the smuggled statement did not reach the server"
+        );
+        assert_eq!(definers_in(&env, schema), source_definers, "{path}");
+        assert!(
+            logged_since(&general, from).contains(ROOT_DEFINER),
+            "{path}"
+        );
+        let status = env.maria.sql(&format!(
+            "SELECT STATUS FROM information_schema.EVENTS WHERE EVENT_SCHEMA = {}",
+            lit(schema)
+        ));
+        assert_eq!(
+            status,
+            if path == "new" { "DISABLED" } else { "ENABLED" },
+            "{path}"
+        );
+
+        let app = |sql: &str| {
+            env.maria
+                .try_sql_as("app", sql)
+                .unwrap_or_else(|e| panic!("{path}: app: {sql}: {e}"))
+        };
+        app(&format!("CALL {schema}.p()"));
+        app(&format!("CALL {schema}.q()"));
+        app(&format!("INSERT INTO {schema}.t VALUES (5)"));
+        app(&format!("SELECT * FROM {schema}.v"));
+        assert_eq!(
+            env.maria.sql(&format!(
+                "SELECT GROUP_CONCAT(n ORDER BY n) FROM {schema}.trail"
+            )),
+            "-2,-1,2,5",
+            "{path}"
+        );
+        assert_eq!(load_accounts(&env), "0", "{path}");
+        let kept = env
+            .schemas()
+            .into_iter()
+            .find(|s| s.starts_with("victim_before_restore"));
+        assert_eq!(kept.is_some(), path == "replace", "{path}");
+        let skip: Vec<&str> = [Some(schema), kept.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(outside(&env, &skip), before, "{path}");
     }
 }

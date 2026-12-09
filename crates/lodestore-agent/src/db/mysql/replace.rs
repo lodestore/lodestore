@@ -17,15 +17,17 @@ use lodestore_proto::agent::v1::{
     DatabaseRestoreResult, DatabaseTarget, JobEventLevel, JobFinished, RestoreStats,
 };
 
-use super::filter::session_charset_ok;
+use super::account::{self, LoadAccount, Removal};
+use super::filter::{Client, session_charset_ok};
 use super::objects::{
-    Catalog, Def, Kind, MAX_OBJECTS, Objects, Side, check_definers, definer_clause, drop_triggers,
-    journal, read, recreate, recreate_locked, refuse_client_commands, script_text,
-    trigger_collation,
+    Catalog, Def, DefinerFacts, Kind, MAX_OBJECTS, Objects, Side, check_definers, definer_clause,
+    definer_facts, drop_triggers, journal, read, recreate, recreate_locked, refuse_client_commands,
+    script_text, trigger_collation,
 };
 use super::restore::{
-    CREATE_TIMEOUT, create_sql, drop_own, preflight, query_failed, safe_property,
-    stream_into_client,
+    CREATE_TIMEOUT, LoadError, create_sql, drop_own, dump_creates_functions, judge_objects,
+    load_refused, preflight, query_failed, safe_property, stream_into_client,
+    tables_inside_datadir,
 };
 use super::{
     FindError, MyServer, QUERY_TIMEOUT, QueryError, client_spec, find_server, mysql_key, query,
@@ -33,6 +35,7 @@ use super::{
 };
 use crate::Paths;
 use crate::db::clients::{MyClients, mysql_clients};
+use crate::db::pg::roles::REPORTED_ROLES;
 use crate::db::pg::space_ok;
 use crate::db::process::Session;
 use crate::db::quote::{mysql_ident, mysql_text};
@@ -696,7 +699,7 @@ impl Run<'_> {
             let after = if enabled.contains(&def.name) {
                 " ENABLE"
             } else {
-                ""
+                " DISABLE"
             };
             events.push_str(&format!(
                 "ALTER {}EVENT {qtemp}.{n} RENAME TO {qdb}.{n}{after};\n",
@@ -805,31 +808,132 @@ async fn check_space(
     }
 }
 
-/// The restored copy goes, the record and the journal with it: nothing of
-/// the live schema was touched, so nothing is left to finish.
+/// Takes the account of the load and a raised trust flag away, by what the
+/// record says of them. `Ok` also when it says nothing.
+async fn release(ctx: &JobCtx, records: &Records) -> Result<(), String> {
+    let Some(record) = records.load(ctx.job_id()) else {
+        return Ok(());
+    };
+    if record.account.is_none() && record.trust_orig.is_none() {
+        account::remove_options(&account::options_path(ctx.paths(), ctx.job_id()));
+        return Ok(());
+    }
+    match account::repair(ctx.paths(), ctx.db(), &record).await {
+        Ok(()) => Ok(()),
+        Err(Repair::Pending(why)) => Err(why),
+        Err(Repair::Done(outcome)) => Err(outcome.message),
+    }
+}
+
+/// The restored copy goes, the account of the load with it, then the record
+/// and the journal: nothing of the live schema was touched, so nothing is
+/// left to finish.
 async fn clean_up(
-    paths: &Paths,
+    ctx: &JobCtx,
     records: &Records,
     server: &MyServer,
     clients: &MyClients,
     names: &Names,
-    job_id: &str,
 ) -> String {
-    match drop_own(server, clients, &names.temp).await {
-        Ok(()) => {
+    let job_id = ctx.job_id();
+    let schema = drop_own(server, clients, &names.temp).await;
+    let account = release(ctx, records).await;
+    match (schema, account) {
+        (Ok(()), Ok(())) => {
             if let Err(e) = records.remove(job_id) {
                 tracing::warn!(job_id, error = %e, "cannot remove the restore record");
             }
-            let journal = journal_path(paths, job_id);
+            let journal = journal_path(ctx.paths(), job_id);
             let _ = std::fs::remove_file(journal.with_extension("objects"));
             let _ = std::fs::remove_file(journal);
             format!("{} was removed.", names.temp)
         }
-        Err(why) => format!(
-            "{} could not be removed ({why}); the agent keeps a record of it.",
-            names.temp
-        ),
+        (schema, account) => {
+            let mut text = match schema {
+                Ok(()) => format!("{} was removed.", names.temp),
+                Err(why) => format!("{} could not be removed ({why}).", names.temp),
+            };
+            if let Err(why) = account {
+                text.push_str(&format!(
+                    " The temporary account of the load could not be removed ({why})."
+                ));
+            }
+            text.push_str(" The agent keeps a record of it.");
+            text
+        }
     }
+}
+
+/// The functions of `temp` the server would refuse to make again while it
+/// writes a binary log and the trust flag is 0 (error 1418): not declared
+/// DETERMINISTIC, and not NO SQL or READS SQL DATA. Root gets the error as well.
+async fn nondeterministic_functions(
+    server: &MyServer,
+    clients: &MyClients,
+    temp: &str,
+) -> Result<Vec<String>, String> {
+    let sql = format!(
+        "SELECT CONVERT(ROUTINE_NAME USING utf8mb4) FROM information_schema.ROUTINES WHERE {} \
+         AND ROUTINE_TYPE = 'FUNCTION' AND IS_DETERMINISTIC = 'NO' \
+         AND SQL_DATA_ACCESS NOT IN ('NO SQL', 'READS SQL DATA') ORDER BY ROUTINE_NAME;\n",
+        in_list("ROUTINE_SCHEMA", &[temp])
+    );
+    let rows = query(server, clients, &sql, QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    Ok(rows.iter().filter_map(|r| row_text(r, 0)).collect())
+}
+
+/// Creating a function or a trigger while the server writes a binary log and
+/// the trust flag is 0 takes SUPER (error 1419).
+fn lacks_super(facts: &DefinerFacts) -> bool {
+    !facts.privileges.contains("SUPER")
+}
+
+/// The refusals that step 8 would otherwise meet after the point of no
+/// return: it makes the functions and triggers of the snapshot again with the
+/// flag at its own value, which the load no longer holds up.
+async fn recreation_problem(
+    server: &MyServer,
+    clients: &MyClients,
+    temp: &str,
+    restored: &Catalog,
+) -> Result<(), String> {
+    let functions = restored.of(Kind::Function).next().is_some();
+    if !functions && restored.of(Kind::Trigger).next().is_none() {
+        return Ok(());
+    }
+    let facts = definer_facts(server, clients, READ_TIMEOUT).await?;
+    if lacks_super(&facts) {
+        return Err("The server writes a binary log and log_bin_trust_function_creators is 0, so the account of the agent needs SUPER to make the functions and triggers of the snapshot again, and it has not. Grant it SUPER, or set log_bin_trust_function_creators to 1 yourself.".into());
+    }
+    if !functions {
+        return Ok(());
+    }
+    let bad = nondeterministic_functions(server, clients, temp).await?;
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<String> = bad
+        .iter()
+        .take(MAX_NAMED_OBJECTS)
+        .map(|n| {
+            format!(
+                "`{}`",
+                n.chars().filter(|c| !c.is_control()).collect::<String>()
+            )
+        })
+        .collect();
+    let more = bad.len().saturating_sub(MAX_NAMED_OBJECTS);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "The server writes a binary log and log_bin_trust_function_creators is 0, so it refuses to create these functions again (error 1418): {}{more}. Declare them DETERMINISTIC, NO SQL or READS SQL DATA, or set log_bin_trust_function_creators to 1 yourself, and run the replacement again.",
+        shown.join(", ")
+    ))
 }
 
 fn row_text(row: &[Vec<u8>], i: usize) -> Option<String> {
@@ -841,6 +945,7 @@ pub(crate) async fn replace(
     target: &DatabaseTarget,
     files: PlanFiles<'_>,
 ) -> Result<DatabaseRestoreResult, Refused> {
+    let mut files = files;
     let live = files.meta.database.clone();
     let changed = |why: &str| refuse("db_target_changed", why);
     let (key_server, key_schema) = mysql_key(&files.key).ok_or_else(|| {
@@ -855,6 +960,17 @@ pub(crate) async fn replace(
         ));
     }
     let (server, clients) = preflight(ctx, target, &files).await?;
+    let facts = account::facts(&server, &clients)
+        .await
+        .map_err(|e| query_failed(e, "cannot read the settings of the server"))?;
+    if let Some(why) = account::isolation_problem(&facts) {
+        return Err(refuse(
+            "db_restore_isolation",
+            &format!(
+                "The server would give the account that loads the dump more than the temporary schema of the replacement of {live}: {why}. Nothing was changed."
+            ),
+        ));
+    }
     let schemata = query(
         &server,
         &clients,
@@ -897,6 +1013,40 @@ pub(crate) async fn replace(
     check_space(ctx, &server, &clients, files.dump.size()).await?;
     let create = create_sql(&names.temp, &files)?;
 
+    let source = files.meta.database.clone();
+    let statement = facts.binlog_format.eq_ignore_ascii_case("STATEMENT");
+    // The flag is raised only for a dump that makes a function or a trigger.
+    let mut window = false;
+    if facts.log_bin && !facts.trust {
+        let client = if server.mariadb {
+            Client::Mariadb
+        } else {
+            Client::Mysql
+        };
+        let first =
+            dump_creates_functions(&mut files, &source, &names.temp, client, &ctx.cancel_flag())
+                .await
+                .map_err(|why| {
+                    refuse(
+                        "db_restore_failed",
+                        &format!(
+                            "The restore into {} failed: {why} {live} is not touched.",
+                            names.temp
+                        ),
+                    )
+                })?;
+        window = first.is_some() && !statement;
+        if let Some(object) = first.filter(|_| statement) {
+            return Err(refuse(
+                "db_binlog_statement",
+                &format!(
+                    "The dump creates the {object}, and this server writes a binary log with binlog_format STATEMENT and log_bin_trust_function_creators 0, so the account that loads the dump cannot create it and the agent does not raise the flag in this mode. Set binlog_format to ROW or MIXED, or load the dump by hand (#recovery-by-hand). Nothing was restored; {live} is not touched."
+                ),
+            ));
+        }
+    }
+    let acct = LoadAccount::generate().map_err(|e| refuse("db_restore_failed", &e))?;
+
     query(&server, &clients, &create, CREATE_TIMEOUT)
         .await
         .map_err(|e| {
@@ -917,6 +1067,7 @@ pub(crate) async fn replace(
     record.temp = Some(names.temp.clone());
     record.before = Some(names.before.clone());
     record.keep = true;
+    record.account = Some(acct.name.clone());
     if let Err(e) = records.write(&mut record) {
         let removed = drop_own(&server, &clients, &names.temp).await;
         return Err(refuse(
@@ -933,25 +1084,125 @@ pub(crate) async fn replace(
             ),
         ));
     }
+    let give_up = async |code: &str, why: String| {
+        let removal = clean_up(ctx, &records, &server, &clients, &names).await;
+        refuse(code, &format!("{why} {live} is not touched. {removal}"))
+    };
+    if window {
+        // The record names the value to put back before the server changes.
+        record.trust_orig = Some(false);
+        if let Err(e) = records.write(&mut record) {
+            return Err(give_up(
+                "db_restore_failed",
+                format!(
+                    "The agent cannot record the replacement on this host ({e}), so it did not start it."
+                ),
+            )
+            .await);
+        }
+        if let Err(e) = query(&server, &clients, account::trust_on_sql(), QUERY_TIMEOUT).await {
+            return Err(give_up(
+                "db_restore_failed",
+                format!(
+                    "log_bin_trust_function_creators could not be raised for the load: {}",
+                    e.text()
+                ),
+            )
+            .await);
+        }
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_function_creators_trusted",
+            b"",
+            "",
+            &format!(
+                "binary logging is on, so the agent set log_bin_trust_function_creators to 1 for the load of {} and sets it back to 0 before the replacement of {live} starts; while it is 1, accounts without SUPER may create functions and triggers on this server.",
+                names.temp
+            ),
+        );
+    }
+    if facts.wsrep_on {
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_galera_accounts",
+            b"",
+            "",
+            &format!(
+                "wsrep_on is ON, so the temporary account {} for loading the dump, its grant and its removal replicate to every node of the cluster, and the account with its password exists on every node until the job ends.",
+                acct.name
+            ),
+        );
+    }
+    match account::create(&server, &clients, &acct, &names.temp, &facts).await {
+        Ok(()) => {}
+        Err(account::CreateError::Exists) => {
+            let _ = records.update(ctx.job_id(), |r| r.account = None);
+            return Err(give_up(
+                "db_restore_failed",
+                "The server has an account of the name the agent chose for loading the dump; the agent does not use an account it did not make.".into(),
+            )
+            .await);
+        }
+        Err(account::CreateError::Failed(why)) => {
+            return Err(give_up(
+                "db_restore_failed",
+                format!("The account that loads the dump could not be created: {why}"),
+            )
+            .await);
+        }
+    }
+    if let Err(why) = account::verify(&server, &clients, &acct, &names.temp, &facts).await {
+        return Err(give_up(
+            "db_restore_isolation",
+            format!(
+                "The account that loads the dump would have more than the schema {} ({why}).",
+                names.temp
+            ),
+        )
+        .await);
+    }
+    let options = account::options_path(ctx.paths(), ctx.job_id());
+    if let Err(e) = account::write_options(&options, &acct) {
+        return Err(give_up(
+            "db_restore_failed",
+            format!("The agent cannot write the option file of the restore ({e})."),
+        )
+        .await);
+    }
     if ctx.db().hooks.stop_after == Some("restoring") {
         return Err(refuse("agent_stopped", "Stopped by a test hook."));
     }
 
-    let source = files.meta.database.clone();
     let cancel = ctx.cancel_flag();
-    let report = match stream_into_client(ctx, &server, &clients, &source, &names.temp, files).await
-    {
+    let loader = account::load_server(&server, options.clone(), &acct.name);
+    let ended = stream_into_client(ctx, &loader, &clients, &source, &names.temp, files).await;
+    let judged = match &ended {
+        Ok(report) => {
+            judge_objects(
+                &server,
+                &loader,
+                &clients,
+                &names.temp,
+                &acct.name,
+                &report.definers,
+            )
+            .await
+        }
+        Err(_) => Err("the dump was not loaded".to_string()),
+    };
+    let sealed = account::seal(&server, &clients, &acct.name, &names.temp, &facts).await;
+    account::remove_options(&options);
+    let ended = match (ended, sealed) {
+        (Ok(report), Ok(())) => Ok(report),
+        (Ok(_), Err(why)) => Err(LoadError::plain(format!(
+            "The account that loaded the dump could not be sealed ({why})."
+        ))),
+        (Err(why), _) => Err(why),
+    };
+    let report = match ended {
         Ok(report) => report,
         Err(why) => {
-            let removal = clean_up(
-                ctx.paths(),
-                &records,
-                &server,
-                &clients,
-                &names,
-                ctx.job_id(),
-            )
-            .await;
+            let removal = clean_up(ctx, &records, &server, &clients, &names).await;
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut finished = stopped(ctx, JobFinished::default());
                 finished.error_message = format!(
@@ -960,71 +1211,127 @@ pub(crate) async fn replace(
                 );
                 return Err(Box::new(finished));
             }
+            let (code, message) = load_refused(&why, &live).unwrap_or_else(|| {
+                (
+                    "db_restore_failed",
+                    format!("The restore into {} failed: {why}", names.temp),
+                )
+            });
             return Err(refuse(
-                "db_restore_failed",
-                &format!(
-                    "The restore into {} failed: {why} {live} is not touched. {removal}",
-                    names.temp
-                ),
+                code,
+                &format!("{} {live} is not touched. {removal}", acct.hide(&message)),
             ));
         }
     };
-
-    let give_up = async |why: String| {
-        let removal = clean_up(
-            ctx.paths(),
-            &records,
-            &server,
-            &clients,
-            &names,
-            ctx.job_id(),
-        )
-        .await;
-        refuse(
+    if let Err(why) = tables_inside_datadir(&server, &clients, &names.temp).await {
+        return Err(give_up(
             "db_restore_failed",
-            &format!("{why} {live} is not touched. {removal}"),
+            format!(
+                "The restore into {} failed: {}",
+                names.temp,
+                super::sentence(why)
+            ),
         )
+        .await);
+    }
+    let restored = match judged {
+        Ok(catalog) => catalog,
+        Err(why) => {
+            return Err(give_up(
+                "db_definer_not_restored",
+                format!(
+                    "The objects of {} did not get the definers the dump had: {}",
+                    names.temp,
+                    super::sentence(acct.hide(&why))
+                ),
+            )
+            .await);
+        }
     };
+    if window {
+        if let Err(e) = query(&server, &clients, account::trust_off_sql(), QUERY_TIMEOUT).await {
+            return Err(give_up(
+                "db_restore_failed",
+                format!(
+                    "log_bin_trust_function_creators could not be set back to 0: {}",
+                    e.text()
+                ),
+            )
+            .await);
+        }
+        if let Err(e) = records.update(ctx.job_id(), |r| r.trust_orig = None) {
+            tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot note that the trust flag is back");
+        }
+    }
+
     let journal_file = journal_path(ctx.paths(), ctx.job_id());
-    let (live_catalog, restored) = match (
-        read(&server, &clients, &names.db, READ_TIMEOUT).await,
-        read(&server, &clients, &names.temp, READ_TIMEOUT).await,
-    ) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(why), _) | (_, Err(why)) => return Err(give_up(why).await),
+    let live_catalog = match read(&server, &clients, &names.db, READ_TIMEOUT).await {
+        Ok(catalog) => catalog,
+        Err(why) => return Err(give_up("db_restore_failed", why).await),
     };
     let count = |c: &Catalog| c.tables.len() + c.defs.len();
     if count(&live_catalog) + count(&restored) > MAX_OBJECTS {
-        return Err(give_up(format!(
-            "The two schemas hold more than {MAX_OBJECTS} objects together."
-        ))
+        return Err(give_up(
+            "db_restore_failed",
+            format!("The two schemas hold more than {MAX_OBJECTS} objects together."),
+        )
         .await);
+    }
+    if facts.log_bin
+        && !facts.trust
+        && let Err(why) = recreation_problem(&server, &clients, &names.temp, &restored).await
+    {
+        return Err(give_up("db_restore_failed", why).await);
     }
     if !server.mariadb
         && let Err(why) = trigger_collation(&live_catalog, &live, &live)
             .and_then(|_| trigger_collation(&restored, &format!("the snapshot of {live}"), &live))
     {
-        let removal = clean_up(
-            ctx.paths(),
-            &records,
-            &server,
-            &clients,
-            &names,
-            ctx.job_id(),
-        )
-        .await;
+        let removal = clean_up(ctx, &records, &server, &clients, &names).await;
         return Err(refuse("db_restore_failed", &format!("{why} {removal}")));
     }
     if let Some(why) = foreign_charsets(&live_catalog, &restored) {
-        return Err(give_up(why).await);
+        return Err(give_up("db_restore_failed", why).await);
     }
     if let Some(why) = client_command_objects(&live_catalog, &restored, &names) {
-        return Err(give_up(why).await);
+        return Err(give_up("db_restore_failed", why).await);
+    }
+    let wanted = account::definers_of(&report.definers);
+    let made = match account::missing_definers(&server, &clients, &wanted).await {
+        Ok(missing) => account::create_locked_definers(&server, &clients, &missing, &facts).await,
+        Err(why) => Err(why),
+    };
+    let created = match made {
+        Ok(created) => created,
+        Err(why) => {
+            return Err(give_up(
+                "db_definer_not_restored",
+                format!(
+                    "The objects of {} did not get the definers the dump had: {}",
+                    names.temp,
+                    super::sentence(acct.hide(&why))
+                ),
+            )
+            .await);
+        }
+    };
+    let created_total = u32::try_from(created.len()).unwrap_or(u32::MAX);
+    if created_total > 0 {
+        ctx.event(
+            JobEventLevel::Info,
+            "db_roles_created",
+            b"",
+            "",
+            &format!(
+                "Created {created_total} locked accounts that the definers of the dump name and this server lacks, with a random password nobody knows: {}.",
+                created.join(", ")
+            ),
+        );
     }
     if let Err(why) =
         check_definers(&server, &clients, [&live_catalog, &restored], READ_TIMEOUT).await
     {
-        return Err(give_up(why).await);
+        return Err(give_up("db_restore_failed", why).await);
     }
     let finals = (
         props.collation.as_str(),
@@ -1061,9 +1368,10 @@ pub(crate) async fn replace(
             .map_err(|e| e.to_string())
     });
     if let Err(why) = written {
-        return Err(give_up(format!(
-            "The agent cannot write the journal of the replacement ({why})."
-        ))
+        return Err(give_up(
+            "db_restore_failed",
+            format!("The agent cannot write the journal of the replacement ({why})."),
+        )
         .await);
     }
     if ctx.db().hooks.stop_after == Some("moving") {
@@ -1073,15 +1381,7 @@ pub(crate) async fn replace(
     let _critical = match ctx.db().enter_critical() {
         Ok(guard) => guard,
         Err(refused) => {
-            let removal = clean_up(
-                ctx.paths(),
-                &records,
-                &server,
-                &clients,
-                &names,
-                ctx.job_id(),
-            )
-            .await;
+            let removal = clean_up(ctx, &records, &server, &clients, &names).await;
             let mut refused = refused;
             refused.error_message = format!("{} {removal}", refused.error_message);
             return Err(refused);
@@ -1139,6 +1439,45 @@ pub(crate) async fn replace(
             .await);
         }
     }
+    let kept = match account::drop_if_unreferenced(&server, &clients, &acct.name, &facts).await {
+        Ok(Removal::Dropped) => None,
+        Ok(Removal::Referenced(objects)) => {
+            let shown = objects.iter().take(10).cloned().collect::<Vec<_>>();
+            let more = objects.len().saturating_sub(shown.len());
+            Some(format!(
+                "these objects still name it as their definer: {}{}",
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ))
+        }
+        Ok(Removal::Unproven) => Some(
+            "the login of the agent cannot see every object of the server, so it cannot prove that no object names the account as its definer".to_string(),
+        ),
+        Err(why) => Some(format!("it could not be dropped ({why})")),
+    };
+    // Whatever became of the account, the record no longer names it: a repair
+    // would drop it without looking at who still names it.
+    if let Err(e) = records.update(ctx.job_id(), |r| r.account = None) {
+        tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot release the account in the restore record");
+    }
+    if let Some(why) = kept {
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_load_account_kept",
+            b"",
+            "",
+            &format!(
+                "The account {} that loaded the dump was kept: {}. It has no privileges and is locked; drop it with DROP USER '{}'@'localhost' once no object names it as its definer.",
+                acct.name,
+                acct.hide(&why),
+                acct.name
+            ),
+        );
+    }
     if let Err(e) = records.remove(ctx.job_id()) {
         tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
     }
@@ -1148,6 +1487,8 @@ pub(crate) async fn replace(
         database: live,
         replaced: true,
         before_name: names.before,
+        roles_created: created.into_iter().take(REPORTED_ROLES).collect(),
+        roles_created_total: created_total,
         ..Default::default()
     })
 }
@@ -1179,8 +1520,7 @@ async fn undo(
     };
     match rolled {
         Ok(note) => {
-            let removal =
-                clean_up(ctx.paths(), records, server, clients, names, ctx.job_id()).await;
+            let removal = clean_up(ctx, records, server, clients, names).await;
             let code = if busy {
                 "db_target_busy"
             } else {
@@ -1264,6 +1604,9 @@ async fn incomplete(ctx: &JobCtx, records: &Records, names: &Names, why: &str) -
     let mut text = String::new();
     let mut journal = String::new();
     let mut step = String::new();
+    // The objects the account made can only be left in the temporary schema,
+    // which the journal tells to drop.
+    let released = release(ctx, records).await;
     if let Some(record) = records.load(ctx.job_id()) {
         journal = record
             .journal
@@ -1285,6 +1628,11 @@ async fn incomplete(ctx: &JobCtx, records: &Records, names: &Names, why: &str) -
                 );
             }
         }
+    }
+    if let Err(why) = released {
+        text.push_str(&format!(
+            " The temporary account of the load could not be removed ({why})."
+        ));
     }
     let mut finished = *refuse(
         INCOMPLETE,
@@ -1921,6 +2269,17 @@ mod tests {
         };
         let why = client_command_objects(&live, &none, &hostile).unwrap();
         assert!(why.contains("`t_ai`"), "{why}");
+    }
+
+    #[test]
+    fn only_super_lets_an_account_make_functions_under_a_binary_log() {
+        let mut facts = DefinerFacts::default();
+        assert!(lacks_super(&facts));
+        facts.privileges.insert("SET USER".into());
+        facts.privileges.insert("CREATE ROUTINE".into());
+        assert!(lacks_super(&facts));
+        facts.privileges.insert("SUPER".into());
+        assert!(!lacks_super(&facts));
     }
 
     #[test]

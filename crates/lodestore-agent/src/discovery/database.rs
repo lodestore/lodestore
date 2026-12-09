@@ -738,7 +738,7 @@ async fn scan_mysql(
         }
     };
     let file = match &auth {
-        MyAuth::OptionsFile(path) => Some(path.clone()),
+        MyAuth::OptionsFile(path) | MyAuth::Load { options: path, .. } => Some(path.clone()),
         MyAuth::SocketRoot => None,
     };
     if memo.denied_recently(my.inode, file.as_deref()) {
@@ -1345,6 +1345,7 @@ exit 0
             "--protocol=socket",
             &format!("--socket={}", socket.display()),
             "--user=root",
+            "--comments",
             "--skip-force",
             "--skip-reconnect",
             "--local-infile=0",

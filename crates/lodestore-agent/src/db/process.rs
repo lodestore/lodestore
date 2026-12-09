@@ -71,10 +71,10 @@ impl Spec {
     /// A client that reads an option file may print what it read next to an
     /// error; the caller neither chooses the policy nor can weaken it.
     pub(crate) fn excerpt_policy(&self) -> ExcerptPolicy {
-        let reads_option_file = self
-            .args
-            .iter()
-            .any(|a| a.as_encoded_bytes().starts_with(b"--defaults-extra-file="));
+        let reads_option_file = self.args.iter().any(|a| {
+            let a = a.as_encoded_bytes();
+            a.starts_with(b"--defaults-extra-file=") || a.starts_with(b"--defaults-file=")
+        });
         if reads_option_file {
             ExcerptPolicy::ErrorCodesOnly
         } else {
@@ -995,9 +995,11 @@ mod tests {
             "echo 'pasword=abc is not known' >&2; exit 2",
         );
         let plain = spec(program.clone(), &["--no-defaults"]);
-        let with_file = spec(program, &["--defaults-extra-file=/x"]);
+        let with_file = spec(program.clone(), &["--defaults-extra-file=/x"]);
         assert_eq!(plain.excerpt_policy(), ExcerptPolicy::Scrubbed);
         assert_eq!(with_file.excerpt_policy(), ExcerptPolicy::ErrorCodesOnly);
+        let only_file = spec(program, &["--defaults-file=/x"]);
+        assert_eq!(only_file.excerpt_policy(), ExcerptPolicy::ErrorCodesOnly);
 
         let ran = tokio::runtime::Builder::new_current_thread()
             .enable_all()
