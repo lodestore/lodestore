@@ -32,6 +32,22 @@ fn docker(args: &[&str]) -> Output {
         .expect("database tests need Docker: `docker` was not found")
 }
 
+fn pipe_through(mut command: Command, stdin: &[u8]) -> Output {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("run docker exec");
+    let mut pipe = child.stdin.take().expect("client stdin");
+    let script = stdin.to_vec();
+    let feeder = std::thread::spawn(move || {
+        let _ = pipe.write_all(&script);
+    });
+    let out = child.wait_with_output().expect("wait for the client");
+    let _ = feeder.join();
+    out
+}
+
 pub struct Engine {
     container: String,
     mariadb: bool,
@@ -117,19 +133,35 @@ impl Engine {
         let mut command = Command::new("docker");
         command
             .args(["exec", "-i", &self.container, &client, "-uroot"])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().expect("run docker exec");
-        let mut pipe = child.stdin.take().expect("client stdin");
-        let script = stdin.to_vec();
-        let feeder = std::thread::spawn(move || {
-            let _ = pipe.write_all(&script);
-        });
-        let out = child.wait_with_output().expect("wait for the client");
-        let _ = feeder.join();
-        out
+            .args(args);
+        pipe_through(command, stdin)
+    }
+
+    /// The client of the image as `user` over the socket, `stdin` as its
+    /// script. The password goes into an option file made inside the
+    /// container from the first two lines of the input, never into an
+    /// argument of a process of the host; the file is gone when the client is.
+    pub fn client_as(&self, user: &str, password: &str, stdin: &[u8], args: &[&str]) -> Output {
+        let client = self.tool("mysql", "mariadb");
+        let script = "umask 077; f=$(mktemp) || exit 125; IFS= read -r a; IFS= read -r b; printf '%s\\n%s\\n' \"$a\" \"$b\" > \"$f\"; c=$1; shift; \"$c\" --defaults-file=\"$f\" \"$@\"; rc=$?; rm -f \"$f\"; exit $rc";
+        let mut command = Command::new("docker");
+        command
+            .args([
+                "exec",
+                "-i",
+                &self.container,
+                "sh",
+                "-c",
+                script,
+                "sh",
+                &client,
+            ])
+            .arg("--protocol=socket")
+            .arg(format!("--user={user}"))
+            .args(args);
+        let mut input = format!("[client]\npassword={password}\n").into_bytes();
+        input.extend_from_slice(stdin);
+        pipe_through(command, &input)
     }
 
     /// The dump client of the image with `args` after the login.
@@ -172,7 +204,7 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = Command::new("docker")
-            .args(["rm", "-f", &self.container])
+            .args(["rm", "-fv", &self.container])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();

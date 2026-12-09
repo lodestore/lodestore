@@ -3949,8 +3949,11 @@ mod tests {
     mod real_engine {
         use std::collections::BTreeMap;
 
+        use std::time::{Duration, Instant};
+
         use lodestore_testkit::mysql_engine::{Engine, MATRIX};
 
+        use super::super::super::{account, rows as parse_rows};
         use super::*;
 
         const FIXTURE: &str = include_str!("../../../../../scripts/db/fixtures/mysql.sql");
@@ -4148,6 +4151,92 @@ mod tests {
             )
         }
 
+        const THREE: [&str; 3] = [
+            lodestore_testkit::mysql_engine::IMAGE_MYSQL_8_4,
+            lodestore_testkit::mysql_engine::IMAGE_MARIADB_11_4,
+            lodestore_testkit::mysql_engine::IMAGE_MARIADB_11_8,
+        ];
+
+        /// The facts of the server, read with the builders of the agent.
+        fn facts_of(engine: &Engine) -> account::ServerFacts {
+            let read = |sql: String| parse_rows(engine.sql(&sql).as_bytes());
+            let public = if engine.mariadb() {
+                read(account::public_grants_sql())
+            } else {
+                Vec::new()
+            };
+            account::parse_facts(
+                engine.mariadb(),
+                &read(account::facts_sql()),
+                &read(account::visibility_sql()),
+                &public,
+                &read(account::anonymous_rows_sql()),
+            )
+        }
+
+        /// The temporary account of a restore, made by the builders of the
+        /// agent, and the client of the agent as that account.
+        struct Loader {
+            name: String,
+            password: String,
+        }
+
+        impl Loader {
+            fn create(engine: &Engine, schema: &str, facts: &account::ServerFacts) -> Loader {
+                let made = account::LoadAccount::generate().unwrap();
+                let sql = account::create_sql(&made, schema, facts).unwrap();
+                let password = sql
+                    .split("IDENTIFIED BY '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .expect("the password in the script")
+                    .to_string();
+                engine.sql(&sql);
+                let stored = if facts.mariadb || !facts.partial_revokes {
+                    schema
+                        .replace('\\', "\\\\")
+                        .replace('_', "\\_")
+                        .replace('%', "\\%")
+                } else {
+                    schema.to_string()
+                };
+                let rows = parse_rows(engine.sql(&account::grants_sql(&made.name)).as_bytes());
+                account::check_grants(&rows, &stored, facts.lower_case_table_names != 0)
+                    .unwrap_or_else(|why| panic!("{schema}: {why}"));
+                Loader {
+                    name: made.name.clone(),
+                    password,
+                }
+            }
+
+            fn run(&self, engine: &Engine, script: &[u8], args: &[&str]) -> std::process::Output {
+                engine.client_as(&self.name, &self.password, script, args)
+            }
+
+            fn sql(&self, engine: &Engine, script: &str) -> std::process::Output {
+                self.run(
+                    engine,
+                    script.as_bytes(),
+                    &[
+                        "--batch",
+                        "--skip-column-names",
+                        "--default-character-set=utf8mb4",
+                    ],
+                )
+            }
+        }
+
+        /// The number of the error the client printed.
+        fn code(out: &std::process::Output) -> Option<u32> {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let at = text.find("ERROR ")? + 6;
+            text[at..]
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        }
+
         const CLIENT: [&str; 2] = ["--binary-mode", "--default-character-set=utf8mb4"];
 
         /// What the filter said of the dump of `schema` against the server.
@@ -4332,6 +4421,154 @@ mod tests {
                 for line in before.lines() {
                     assert!(after.contains(line), "{image}: {line} changed\n{after}");
                 }
+            }
+        }
+
+        /// The stored name of the schema `a_b%c` must not reach `aXbYc`, and a
+        /// sealed account does not log in.
+        fn one_schema(engine: &Engine, image: &str, schema: &str, lookalike: &str) {
+            engine.sql(&format!(
+                "CREATE DATABASE {}; CREATE DATABASE {}",
+                ident(schema),
+                ident(lookalike)
+            ));
+            let facts = facts_of(engine);
+            assert_eq!(account::isolation_problem(&facts), None, "{image}");
+            let loader = Loader::create(engine, schema, &facts);
+            let own = loader.sql(
+                engine,
+                &format!("CREATE TABLE {}.t (id INT);", ident(schema)),
+            );
+            assert!(
+                own.status.success(),
+                "{image} {schema}: {}",
+                String::from_utf8_lossy(&own.stderr)
+            );
+            let leak = loader.sql(
+                engine,
+                &format!("CREATE TABLE {}.leak (id INT);", ident(lookalike)),
+            );
+            assert_eq!(code(&leak), Some(1142), "{image} {schema}");
+            engine.sql(&account::seal_sql(&loader.name, &facts).unwrap());
+            let locked = loader.sql(engine, "SELECT 1;");
+            let want = if engine.mariadb() { 4151 } else { 3118 };
+            assert_eq!(code(&locked), Some(want), "{image} {schema}");
+            engine.sql(&account::drop_sql(&loader.name, &facts).unwrap());
+            let left = engine.sql(&format!(
+                "SELECT COUNT(*) FROM mysql.user WHERE User = '{}'",
+                loader.name
+            ));
+            assert_eq!(left.trim(), "0", "{image} {schema}");
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn load_account_grants_one_schema() {
+            for image in MATRIX {
+                let engine = start(image, &[]);
+                one_schema(&engine, image, "a_b%c", "aXbYc");
+                one_schema(&engine, image, "q`z\\w_v", "q`z\\wXv");
+                if !engine.mariadb() {
+                    engine.sql("SET GLOBAL partial_revokes = ON");
+                    assert!(facts_of(&engine).partial_revokes, "{image}");
+                    one_schema(&engine, image, "a_b%d", "aXbYd");
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn load_account_takes_one_connection() {
+            for image in THREE {
+                let engine = start(image, &[]);
+                engine.sql("CREATE DATABASE shop_copy");
+                let facts = facts_of(&engine);
+                let loader = Loader::create(&engine, "shop_copy", &facts);
+                std::thread::scope(|scope| {
+                    let first = scope.spawn(|| loader.sql(&engine, "SELECT SLEEP(6);"));
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while engine
+                        .sql(&format!(
+                            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '{}'",
+                            loader.name
+                        ))
+                        .trim()
+                        != "1"
+                    {
+                        assert!(Instant::now() < deadline, "{image}: no first session");
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    let second = loader.sql(&engine, "SELECT 1;");
+                    assert_eq!(
+                        code(&second),
+                        Some(1226),
+                        "{image}: {}",
+                        String::from_utf8_lossy(&second.stderr)
+                    );
+                    let first = first.join().unwrap();
+                    assert!(
+                        first.status.success(),
+                        "{image}: {}",
+                        String::from_utf8_lossy(&first.stderr)
+                    );
+                });
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let again = loader.sql(&engine, "SELECT 1;");
+                    if again.status.success() {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{image}: {}",
+                        String::from_utf8_lossy(&again.stderr)
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn anonymous_rows_reach_the_load_account() {
+            for image in THREE {
+                let engine = start(image, &[]);
+                engine.sql(
+                    "CREATE DATABASE test_x; CREATE TABLE test_x.t (id INT); INSERT INTO test_x.t VALUES (1); CREATE DATABASE shop_copy",
+                );
+                let facts = facts_of(&engine);
+                assert_eq!(account::isolation_problem(&facts), None, "{image}");
+                let loader = Loader::create(&engine, "shop_copy", &facts);
+                let read = || loader.sql(&engine, "SELECT id FROM test_x.t;");
+                let denied = read();
+                assert!(
+                    matches!(code(&denied), Some(1142 | 1044)),
+                    "{image}: {}",
+                    String::from_utf8_lossy(&denied.stderr)
+                );
+                engine.sql("CREATE USER ''@'%'; GRANT SELECT ON `test\\_%`.* TO ''@'%'");
+                let read_now = read();
+                assert!(
+                    read_now.status.success(),
+                    "{image}: the anonymous row does not reach the account: {}",
+                    String::from_utf8_lossy(&read_now.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&read_now.stdout).trim(), "1");
+                let why = account::isolation_problem(&facts_of(&engine))
+                    .unwrap_or_else(|| panic!("{image}: the check does not see the anonymous row"));
+                assert!(why.contains("test"), "{image}: {why}");
+                engine.sql("DROP USER ''@'%'");
+                let closed = read();
+                assert!(
+                    matches!(code(&closed), Some(1142 | 1044)),
+                    "{image}: {}",
+                    String::from_utf8_lossy(&closed.stderr)
+                );
+                assert_eq!(
+                    account::isolation_problem(&facts_of(&engine)),
+                    None,
+                    "{image}"
+                );
             }
         }
 
