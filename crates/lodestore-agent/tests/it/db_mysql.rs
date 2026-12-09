@@ -3123,6 +3123,16 @@ async fn db_mysql_restore_trust_window() {
     ));
     assert_eq!(env.checksum("lite", "t"), env.checksum("lite_copy", "t"));
     assert_eq!(load_accounts(&env), "0");
+
+    env.maria.sql("SET GLOBAL binlog_format = 'ROW'");
+    let done = env.restore(&lite, "lite_row", "restore-5").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "restore-5",
+        "db_function_creators_trusted"
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3515,6 +3525,14 @@ async fn db_mysql_replace_refuses_a_nondeterministic_function_under_binlog() {
         "db_function_creators_trusted"
     ));
     env.maria.sql("SET GLOBAL binlog_format = 'ROW'");
+    let done = env.replace_named(&lite, "lite", "replace-5").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "replace-5",
+        "db_function_creators_trusted"
+    ));
 
     env.maria
         .sql("SET GLOBAL log_bin_trust_function_creators = 1");

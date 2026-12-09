@@ -438,8 +438,9 @@ pub(crate) async fn restore_new(
     }
     let source = files.meta.database.clone();
     let statement = facts.binlog_format.eq_ignore_ascii_case("STATEMENT");
-    let window = facts.log_bin && !facts.trust && !statement;
-    if facts.log_bin && !facts.trust && statement {
+    // The flag is raised only for a dump that makes a function or a trigger.
+    let mut window = false;
+    if facts.log_bin && !facts.trust {
         let client = if server.mariadb {
             Client::Mariadb
         } else {
@@ -453,7 +454,8 @@ pub(crate) async fn restore_new(
                     &format!("The restore into {name} failed: {why}"),
                 )
             })?;
-        if let Some(object) = first {
+        window = first.is_some() && !statement;
+        if let Some(object) = first.filter(|_| statement) {
             return Err(refuse(
                 "db_binlog_statement",
                 &format!(
