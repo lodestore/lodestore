@@ -8,3 +8,13 @@ cc 7f42419857c7c358b0448012c0d55c4baec0b1a5add2e62aa3b8f57833f9d9f0 # shrinks to
 cc 9a142dce551308a29f4d03a0ced6d89e372f1779359fe201a6898b0cccacdbb2 # shrinks to dump = "DELIMITER ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT /*!99999 \n--x'  */; END ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT ; END ;;\nDELIMITER ;\nINSERT INTO `t` VALUES (0, '-- ');\n-- Dump completed\n", mariadb = false, sizes = [1]
 cc f92385272c90cf79a47aae547d6ee108224627c81aab3bea00af2779148eef97 # shrinks to dump = "INSERT INTO `t` VALUES (0, '\n--x' ');\nDELIMITER ;;\n/*!50003 SET sql_mode = 'NO_BACKSLASH_ESCAPES' */ ;;\nDELIMITER ;\nINSERT INTO `t` VALUES (0, ';\n#x' ');\nDELIMITER ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT \"\\\"\"; END ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `a EVENT ``0`() BEGIN SELECT ; END ;;\nDELIMITER ;\n-- Dump completed\n", mariadb = false, sizes = [1]
 cc fdad7e68283cd6a00fbd0d08ff22b6c0ea1d2fcd3ce7788f27aa75b9d011f439 # shrinks to dump = "DELIMITER ;;\n/*!50003 SET sql_mode = 'NO_BACKSLASH_ESCAPES' */ ;;\nCREATE DEFINER=`root`@`localhost` FUNCTION `n0`() RETURNS int BEGIN RETURN '\\''; END ;;\nDELIMITER ;\nDELIMITER ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT ; END ;;\nDELIMITER ;\nINSERT INTO `t` VALUES (0, '-- ');\n-- Dump completed\n", mariadb = false, sizes = [1]
+cc 76f0635d4b0a20252c6fa17e46ef3d35d5c5084ff71d260fc4ba59bbced3e561 # shrinks to dump = "DELIMITER ;;
+CREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT '
+--x' '; END ;;
+DELIMITER ;
+DELIMITER ;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER `n0` AFTER INSERT ON `t` FOR EACH ROW BEGIN SELECT '-- '; END */ ;;
+CREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT ; END ;;
+DELIMITER ;
+-- Dump completed
+", mariadb = false, sizes = [1]
