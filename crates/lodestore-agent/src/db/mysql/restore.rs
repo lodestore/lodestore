@@ -242,6 +242,111 @@ pub(super) async fn dump_creates_functions(
         }))
 }
 
+/// The base tables of `schema` and their options.
+pub(super) fn table_options_sql(schema: &str) -> String {
+    format!(
+        "SELECT TABLE_NAME, CREATE_OPTIONS FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY {} AND TABLE_TYPE = 'BASE TABLE';\n",
+        mysql_text(schema)
+    )
+}
+
+fn names_a_directory(text: &[u8]) -> bool {
+    let upper = text.to_ascii_uppercase();
+    [&b"DATA DIRECTORY"[..], b"INDEX DIRECTORY"]
+        .iter()
+        .any(|words| upper.windows(words.len()).any(|w| w == *words))
+}
+
+fn name_of(row: &[Vec<u8>]) -> String {
+    row.first()
+        .map(|f| {
+            String::from_utf8_lossy(f)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// From the rows of [`table_options_sql`]: the tables whose options put
+/// their files outside the data directory, and the partitioned ones, whose
+/// options do not say where their partitions are.
+pub(super) fn split_options(rows: &[Vec<Vec<u8>>]) -> (Vec<String>, Vec<String>) {
+    let option = |row: &[Vec<u8>]| row.get(1).cloned().unwrap_or_default();
+    let outside = rows
+        .iter()
+        .filter(|r| names_a_directory(&option(r)))
+        .map(|r| name_of(r))
+        .collect();
+    let partitioned = rows
+        .iter()
+        .filter(|r| {
+            option(r)
+                .to_ascii_lowercase()
+                .windows(11)
+                .any(|w| w == b"partitioned")
+        })
+        .map(|r| name_of(r))
+        .collect();
+    (outside, partitioned)
+}
+
+pub(super) fn show_tables_sql(schema: &str, tables: &[String]) -> Result<String, String> {
+    let db = mysql_ident(schema).map_err(|e| e.to_string())?;
+    let mut sql = String::new();
+    for table in tables {
+        let table = mysql_ident(table).map_err(|e| e.to_string())?;
+        sql.push_str(&format!("SHOW CREATE TABLE {db}.{table};\n"));
+    }
+    Ok(sql)
+}
+
+/// From the rows of `SHOW CREATE TABLE`: the tables whose text names a
+/// directory, in a partition or anywhere else.
+pub(super) fn shown_outside(rows: &[Vec<Vec<u8>>]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.get(1).is_some_and(|text| names_a_directory(text)))
+        .map(|r| name_of(r))
+        .collect()
+}
+
+/// Refuses a schema the load left with a table, or a partition of one, whose
+/// files are outside the data directory of the server: MariaDB lets an
+/// account with the rights of the schema do that, and the filter reads the
+/// dump by words, so this looks at what the server made instead.
+pub(super) async fn tables_inside_datadir(
+    server: &MyServer,
+    clients: &MyClients,
+    schema: &str,
+) -> Result<(), String> {
+    let rows = query(server, clients, &table_options_sql(schema), QUERY_TIMEOUT)
+        .await
+        .map_err(|e| format!("cannot read the tables of {schema}: {}", e.text()))?;
+    let (mut outside, partitioned) = split_options(&rows);
+    if !partitioned.is_empty() {
+        let sql = show_tables_sql(schema, &partitioned)?;
+        let rows = query(server, clients, &sql, CREATE_TIMEOUT)
+            .await
+            .map_err(|e| format!("cannot read the tables of {schema}: {}", e.text()))?;
+        outside.extend(shown_outside(&rows));
+    }
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let more = outside.len().saturating_sub(10);
+    outside.truncate(10);
+    Err(format!(
+        "the dump put the files of these tables of {schema} outside the data directory of the server (DATA DIRECTORY or INDEX DIRECTORY): {}{}",
+        outside.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
 /// What the load made, as the server shows it, judged against what the
 /// filter let through; the definers the dump had are put in the definitions.
 /// Runs while the account of the load still has its rights, so that a view
@@ -534,6 +639,14 @@ pub(crate) async fn restore_new(
             return Err(unwind.refused(code, &acct.hide(&message)).await);
         }
     };
+    if let Err(why) = tables_inside_datadir(&server, &clients, &name).await {
+        return Err(unwind
+            .refused(
+                "db_restore_failed",
+                &format!("The restore into {name} failed: {}", super::sentence(why)),
+            )
+            .await);
+    }
 
     let not_restored = |why: String| {
         format!(
@@ -1000,5 +1113,103 @@ mod tests {
         assert!(!safe_property("a b"));
         assert!(!safe_property("a;drop"));
         assert!(!safe_property(&"x".repeat(65)));
+    }
+
+    fn rows(lines: &[&[&str]]) -> Vec<Vec<Vec<u8>>> {
+        lines
+            .iter()
+            .map(|l| l.iter().map(|f| f.as_bytes().to_vec()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_table_outside_the_data_directory_is_found_by_its_options() {
+        let (outside, partitioned) = split_options(&rows(&[
+            &["a", "DATA DIRECTORY='/tmp/a/'"],
+            &["b", "INDEX DIRECTORY='/tmp/b/'"],
+            &["c", "partitioned"],
+            &["d", ""],
+            &["e", "row_format=DYNAMIC"],
+            &["f\nx"],
+        ]));
+        assert_eq!(outside, ["a", "b"]);
+        assert_eq!(partitioned, ["c"]);
+        let sql = show_tables_sql("s`1", &partitioned).unwrap();
+        assert_eq!(sql, "SHOW CREATE TABLE `s``1`.`c`;\n");
+        let shown = shown_outside(&rows(&[
+            &[
+                "c",
+                "CREATE TABLE `c` (\n  `id` int\n) PARTITION BY HASH (`id`)\n(PARTITION `p0` DATA DIRECTORY = '/tmp' ENGINE = InnoDB)",
+            ],
+            &["g", "CREATE TABLE `g` (\n  `id` int\n) ENGINE=InnoDB"],
+        ]));
+        assert_eq!(shown, ["c"]);
+        assert!(table_options_sql("shop").contains("TABLE_SCHEMA = BINARY CONVERT(X'"));
+    }
+
+    /// The tests that need a database server in a container (`docker`).
+    mod real_engine {
+        use lodestore_testkit::mysql_engine::{Engine, IMAGE_MARIADB_11_4};
+
+        use super::super::super::rows as parse_rows;
+        use super::*;
+
+        /// MariaDB lets an account with the rights of one schema put a table
+        /// outside the data directory; the check after the load sees it,
+        /// whatever the filter did, in a plain and in a partitioned table.
+        #[test]
+        #[ignore = "needs docker"]
+        fn a_table_the_load_account_put_outside_the_data_directory_is_seen() {
+            let engine = Engine::start(IMAGE_MARIADB_11_4, &[]);
+            let facts = account::ServerFacts {
+                mariadb: true,
+                ..account::ServerFacts::default()
+            };
+            let schema = "dd_restoring";
+            engine.sql(&format!("CREATE DATABASE {schema}"));
+            let made = LoadAccount::generate().unwrap();
+            let sql = account::create_sql(&made, schema, &facts).unwrap();
+            let password = sql
+                .split("IDENTIFIED BY '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap()
+                .to_string();
+            engine.sql(&sql);
+            let check = |engine: &Engine| {
+                let read = |sql: &str| parse_rows(engine.sql(sql).as_bytes());
+                let (mut outside, partitioned) = split_options(&read(&table_options_sql(schema)));
+                if !partitioned.is_empty() {
+                    outside.extend(shown_outside(&read(
+                        &show_tables_sql(schema, &partitioned).unwrap(),
+                    )));
+                }
+                outside
+            };
+            let plant = |sql: &str| {
+                let out = engine.client_as(
+                    &made.name,
+                    &password,
+                    sql.as_bytes(),
+                    &[&format!("--database={schema}")],
+                );
+                assert!(
+                    out.status.success(),
+                    "{sql}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            plant(
+                "CREATE TABLE inside (id INT) ENGINE=InnoDB; CREATE TABLE parts (id INT) PARTITION BY HASH (id) PARTITIONS 2;",
+            );
+            assert!(check(&engine).is_empty());
+            plant("CREATE TABLE a (id INT) ENGINE=InnoDB DATA DIRECTORY='/tmp';");
+            plant(
+                "CREATE TABLE p (id INT) ENGINE=InnoDB PARTITION BY HASH (id) (PARTITION p0 DATA DIRECTORY = '/tmp', PARTITION p1);",
+            );
+            let mut found = check(&engine);
+            found.sort();
+            assert_eq!(found, ["a", "p"]);
+        }
     }
 }
