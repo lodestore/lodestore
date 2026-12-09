@@ -3627,3 +3627,138 @@ async fn db_mysql_restore_cross_schema_reference() {
         0
     );
 }
+
+/// Every distinct command line of the host seen while `stop` is not set.
+fn collect_cmdlines(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<Vec<String>>> {
+    std::thread::spawn(move || {
+        let mut seen = std::collections::BTreeSet::new();
+        while !stop.load(Ordering::Relaxed) {
+            for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+                    seen.insert(
+                        cmdline
+                            .split(|&b| b == 0)
+                            .map(|a| String::from_utf8_lossy(a).into_owned())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        seen.into_iter().collect()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_load_account_password_never_leaves() {
+    let buf = LogBuf::default();
+    let writer = buf.clone();
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
+    );
+    let env = Env::start(Opts {
+        server: &["--general-log=1", "--general-log-file={dir}/general.log"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(PLAIN);
+    let (done, _) = env.backup("plain", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let general = env.maria._dir.path().join("general.log");
+    let hub = env.hub_with(|h| h.delay_after = Some(("db_load_started", Duration::from_secs(3))));
+
+    let cut_plan = cut(&plan);
+    for (case, plan) in [("whole", &plan), ("cut", &cut_plan)] {
+        let job = format!("restore-{case}");
+        let copy = format!("plain_{case}");
+        let options = env.records().join(format!("{job}.cnf"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = collect_cmdlines(Arc::clone(&stop));
+        let read_options = async {
+            let until = std::time::Instant::now() + Duration::from_secs(120);
+            while !options.exists() {
+                assert!(std::time::Instant::now() < until, "{case}: no option file");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(mode_of(&options), 0o600, "{case}");
+            let text = std::fs::read_to_string(&options).unwrap();
+            text.lines()
+                .find_map(|l| l.strip_prefix("password=").map(str::to_string))
+                .unwrap_or_else(|| panic!("{case}: no password in {text:?}"))
+        };
+        let (done, password) = tokio::join!(
+            restore_into(&env.agent, &hub, &job, &plan, env.target(&plan, &copy)),
+            read_options
+        );
+        stop.store(true, Ordering::Relaxed);
+        let seen = seen.join().unwrap();
+        assert!(password.len() >= 16, "{case}");
+        if case == "whole" {
+            succeeded(&done);
+        } else {
+            assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+        }
+
+        let loads: Vec<_> = seen
+            .iter()
+            .filter(|args| args.iter().any(|a| a.starts_with("--user=lodestore_r_")))
+            .collect();
+        assert!(!loads.is_empty(), "{case}: the load was not seen");
+        for args in loads {
+            assert!(
+                args.iter().any(|a| a.starts_with("--defaults-file=")),
+                "{case}: {args:?}"
+            );
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.starts_with("--password") || (a.starts_with("-p") && a.len() > 2)),
+                "{case}: {args:?}"
+            );
+        }
+        for args in &seen {
+            assert!(
+                !args.iter().any(|a| a.contains(&password)),
+                "{case}: the password was in a command line: {args:?}"
+            );
+        }
+        assert!(!options.exists(), "{case}");
+        let events =
+            std::fs::read_to_string(env.agent.paths.jobs_dir().join(format!("{job}.events")))
+                .unwrap_or_default();
+        let record =
+            std::fs::read_to_string(env.records().join(format!("{job}.json"))).unwrap_or_default();
+        let logs = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let general_log = std::fs::read(&general).unwrap();
+        assert!(
+            String::from_utf8_lossy(&general_log).contains("lodestore_r_"),
+            "{case}: the general log did not see the load"
+        );
+        for (what, text) in [
+            ("the result", format!("{done:?}")),
+            ("the events", events),
+            ("the record", record),
+            (
+                "the logs of the agent",
+                String::from_utf8_lossy(&logs).into_owned(),
+            ),
+            (
+                "the general log",
+                String::from_utf8_lossy(&general_log).into_owned(),
+            ),
+        ] {
+            assert!(!text.contains(&password), "{case}: {what}: {text}");
+        }
+        assert_eq!(load_accounts(&env), "0", "{case}");
+    }
+}

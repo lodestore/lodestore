@@ -490,6 +490,11 @@ pub(crate) async fn restore_new(
     if db.hooks.stop_after == Some("restoring") {
         return Err(refuse("agent_stopped", "Stopped by a test hook."));
     }
+    if let Some((step, pause)) = db.hooks.delay_after
+        && step == "db_load_started"
+    {
+        tokio::time::sleep(pause).await;
+    }
 
     let loader = account::load_server(&server, options.clone(), &acct.name);
     let ended = stream_into_client(ctx, &loader, &clients, &source, &name, files).await;
