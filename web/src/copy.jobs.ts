@@ -317,6 +317,12 @@ export const jobs = {
 						? `: ${names.join(", ")}${total > names.length ? ` and ${total - names.length} more` : ""}`
 						: ""
 				}`,
+			lockedAccounts: (total: number, names: string[]) =>
+				`Created ${total} locked ${total === 1 ? "account" : "accounts"} for definers${
+					names.length > 0
+						? `: ${names.join(", ")}${total > names.length ? ` and ${total - names.length} more` : ""}`
+						: ""
+				}`,
 			eventsOff: (n: number, name: string) =>
 				`Turned off ${n} ${n === 1 ? "event" : "events"} in ${name}`,
 			notApplied: (name: string, props: string[]) =>

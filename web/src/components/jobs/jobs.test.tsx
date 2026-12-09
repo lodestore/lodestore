@@ -1736,6 +1736,36 @@ describe("Database restore job page", () => {
 		).toBeVisible();
 	});
 
+	it.each([
+		["mysql", 1, "Created 1 locked account for definers: ghost@localhost"],
+		[
+			"mariadb",
+			3,
+			"Created 3 locked accounts for definers: ghost@localhost and 2 more",
+		],
+	])(
+		"names locked definer accounts of a %s restore",
+		async (engine, total, text) => {
+			mockJob(
+				makeDbRestore(
+					{
+						restore_result: {
+							database: {
+								database: "shop_copy",
+								roles_created: ["ghost@localhost"],
+								roles_created_total: total,
+							},
+						},
+					},
+					{ engine, port: 3306 },
+				),
+			);
+			await openJob();
+			expect(await screen.findByText(text)).toBeVisible();
+			expect(screen.queryByText(/without login/)).toBeNull();
+		},
+	);
+
 	it("names the source host when the dump came from another host", async () => {
 		mockJob(makeDbRestore({}, { cross_host: true, source_hostname: "db0" }));
 		await openJob();

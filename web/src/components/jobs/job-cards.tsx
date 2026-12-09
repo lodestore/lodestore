@@ -928,7 +928,17 @@ function DbResultCard({ job }: { job: JobDetail }) {
 		...(result?.before_name
 			? [{ Icon: Database, label: e.renamed(name, result.before_name) }]
 			: []),
-		...(total > 0 ? [{ Icon: UserPlus, label: e.roles(total, roles) }] : []),
+		...(total > 0
+			? [
+					{
+						Icon: UserPlus,
+						label:
+							info?.engine === "postgres"
+								? e.roles(total, roles)
+								: e.lockedAccounts(total, roles),
+					},
+				]
+			: []),
 		...(events > 0
 			? [{ Icon: CalendarOff, label: e.eventsOff(events, eventsIn) }]
 			: []),
