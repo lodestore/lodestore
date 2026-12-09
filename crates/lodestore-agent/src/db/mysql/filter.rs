@@ -64,6 +64,9 @@ const SET_TARGETS: [&str; 11] = [
     "sql_notes",
     "note_verbosity",
 ];
+/// Storage engines whose table is a link to another server, reached as an
+/// account the table names, the server of the restore itself among them.
+pub(super) const LINK_ENGINES: [&str; 4] = ["FEDERATED", "FEDERATEDX", "CONNECT", "SPIDER"];
 /// Character sets in which no byte of a multibyte character is below 0x80, so a backslash or a quote is always itself.
 pub(super) const SESSION_CHARSETS: [&str; 33] = [
     "armscii8", "ascii", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850", "cp852",
@@ -234,6 +237,8 @@ enum After {
     Location,
     /// `DEFINER`, which `=` makes a definer clause.
     Definer,
+    /// `ENGINE`: the name after it, with or without `=`, is a storage engine.
+    Engine,
 }
 
 enum Judged {
@@ -1556,10 +1561,13 @@ impl<W: Write> RestoreFilter<W> {
         let is = |w: &[u8]| word.eq_ignore_ascii_case(w);
         let version = word.is_empty() || (next == b'!' && is(b"M"));
         let directory = is(b"DIRECTORY");
+        let link = LINK_ENGINES.iter().any(|e| is(e.as_bytes()));
         let after = if is(b"DATA") || is(b"INDEX") {
             After::Location
         } else if is(b"DEFINER") {
             After::Definer
+        } else if is(b"ENGINE") {
+            After::Engine
         } else {
             After::Other
         };
@@ -1570,6 +1578,11 @@ impl<W: Write> RestoreFilter<W> {
         if self.after == After::Location && directory {
             return Err(fail(
                 "a statement of the dump sets DATA DIRECTORY or INDEX DIRECTORY, which puts the files of a table outside the data directory of the server",
+            ));
+        }
+        if self.after == After::Engine && link {
+            return Err(fail(
+                "a statement of the dump uses the storage engine FEDERATED, CONNECT or SPIDER, whose table connects to a server as an account it names, which the rights of the restore do not stop",
             ));
         }
         self.after = after;
@@ -1584,7 +1597,10 @@ impl<W: Write> RestoreFilter<W> {
             self.definer_clauses += 1;
             self.definer_clause_ok()?;
         }
-        if !(is_space(c) || matches!(c, b'/' | b'*' | b'!')) {
+        if !(is_space(c)
+            || matches!(c, b'/' | b'*' | b'!')
+            || (c == b'=' && self.after == After::Engine))
+        {
             self.after = After::Other;
         }
         Ok(())
@@ -1762,6 +1778,11 @@ impl<W: Write> RestoreFilter<W> {
         if !block {
             if matches!(c, b'\'' | b'"' | b'`') {
                 self.word_ends(c)?;
+                if self.after == After::Engine {
+                    return Err(fail(
+                        "a statement of the dump names a storage engine in quotes, which the restore does not read",
+                    ));
+                }
                 self.after = After::Other;
                 self.lex.quote = c;
                 if c == b'`' {
@@ -2753,6 +2774,46 @@ mod tests {
                     None,
                     "{client:?}: {statement:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_that_links_to_a_server_is_refused() {
+        let table = |options: &str| format!("CREATE TABLE `d` (\n  `id` int\n) {options};\n");
+        for statement in [
+            table("ENGINE=FEDERATED CONNECTION='mysql://root@localhost/mysql/user'"),
+            table("engine = federatedx"),
+            table("ENGINE CONNECT"),
+            table("ENGINE=SPIDER"),
+            table("ENGINE /* x */ = /*!50100 SPIDER */"),
+            table("/*!50100 PARTITION BY HASH (`id`) (PARTITION p0 ENGINE = FEDERATED) */"),
+            "ALTER TABLE `d` ENGINE=CONNECT;\n".to_string(),
+        ] {
+            for client in BOTH {
+                let why = refusal(client, &statement).unwrap_or_default();
+                assert!(why.contains("FEDERATED"), "{client:?}: {statement}: {why}");
+            }
+        }
+        for statement in [
+            table("ENGINE='FEDERATED'"),
+            table("ENGINE=`SPIDER`"),
+            table("ENGINE = \"CONNECT\""),
+        ] {
+            for client in BOTH {
+                let why = refusal(client, &statement).unwrap_or_default();
+                assert!(why.contains("in quotes"), "{client:?}: {statement}: {why}");
+            }
+        }
+        for statement in [
+            table("ENGINE=InnoDB COMMENT='FEDERATED'"),
+            table("ENGINE=InnoDB"),
+            "CREATE TABLE `d` (\n  `engine` varchar(9),\n  `spider` int\n) ENGINE=MyISAM;\n"
+                .to_string(),
+            "INSERT INTO `d` VALUES ('ENGINE', 'FEDERATED');\n".to_string(),
+        ] {
+            for client in BOTH {
+                assert_eq!(refusal(client, &statement), None, "{client:?}: {statement}");
             }
         }
     }
@@ -4481,13 +4542,15 @@ mod tests {
             } else {
                 Vec::new()
             };
-            account::parse_facts(
+            let mut facts = account::parse_facts(
                 engine.mariadb(),
                 &read(account::facts_sql()),
                 &read(account::visibility_sql()),
                 &public,
                 &read(account::anonymous_rows_sql()),
-            )
+            );
+            facts.link_engines = account::parse_link_engines(&read(account::link_engines_sql()));
+            facts
         }
 
         /// The temporary account of a restore, made by the builders of the
@@ -5365,6 +5428,12 @@ mod tests {
                 "data directory (MariaDB lets it through, the filter refuses it)",
                 On::Both,
                 b"CREATE TABLE `d` (\n  `id` int\n) ENGINE=InnoDB DATA DIRECTORY='/tmp';\n",
+                BY_FILTER,
+            ),
+            form(
+                "a federated table that links back to the server",
+                On::Both,
+                b"CREATE TABLE f (id INT) ENGINE=FEDERATED CONNECTION='mysql://root@localhost/mysql/user';\n",
                 BY_FILTER,
             ),
             form(

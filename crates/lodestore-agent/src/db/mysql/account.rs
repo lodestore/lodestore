@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 
-use super::filter::{Definer, DefinerEntry};
+use super::filter::{Definer, DefinerEntry, LINK_ENGINES};
 use super::{FindError, MyLogin, MyServer, QUERY_TIMEOUT, QueryError, find_server, query, text_of};
 use crate::Paths;
 use crate::db::DbJobs;
@@ -97,10 +97,27 @@ pub(super) struct ServerFacts {
     pub sees_all_objects: bool,
     pub public_grants: Vec<String>,
     pub anonymous_rows: Vec<String>,
+    /// The storage engines of `LINK_ENGINES` the server can make a table of.
+    pub link_engines: Vec<String>,
 }
 
 pub(super) fn facts_sql() -> String {
     "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('log_bin', 'log_bin_trust_function_creators', 'binlog_format', 'partial_revokes', 'mandatory_roles', 'wsrep_on', 'lower_case_table_names');\n".to_string()
+}
+
+/// The storage engines whose table connects to a server, the server itself
+/// among them, that a table of the schema could use.
+pub(super) fn link_engines_sql() -> String {
+    let names: Vec<String> = LINK_ENGINES.iter().map(|e| format!("'{e}'")).collect();
+    format!(
+        "SELECT ENGINE FROM information_schema.ENGINES WHERE UPPER(ENGINE) IN ({}) AND SUPPORT IN ('YES', 'DEFAULT');\n",
+        names.join(", ")
+    )
+}
+
+/// The names in the rows of [`link_engines_sql`].
+pub(super) fn parse_link_engines(rows: &[Vec<Vec<u8>>]) -> Vec<String> {
+    rows.iter().map(|r| field(r, 0)).collect()
 }
 
 pub(super) fn public_grants_sql() -> String {
@@ -217,6 +234,7 @@ pub(super) async fn facts(
     let variables = query(server, clients, &facts_sql(), QUERY_TIMEOUT).await?;
     let visibility = query(server, clients, &visibility_sql(), QUERY_TIMEOUT).await?;
     let anonymous = query(server, clients, &anonymous_rows_sql(), QUERY_TIMEOUT).await?;
+    let engines = query(server, clients, &link_engines_sql(), QUERY_TIMEOUT).await?;
     let public = if server.mariadb {
         query(server, clients, &public_grants_sql(), QUERY_TIMEOUT)
             .await
@@ -224,13 +242,9 @@ pub(super) async fn facts(
     } else {
         Vec::new()
     };
-    Ok(parse_facts(
-        server.mariadb,
-        &variables,
-        &visibility,
-        &public,
-        &anonymous,
-    ))
+    let mut facts = parse_facts(server.mariadb, &variables, &visibility, &public, &anonymous);
+    facts.link_engines = parse_link_engines(&engines);
+    Ok(facts)
 }
 
 /// Why the account of this server would get more than the rights of one
@@ -250,6 +264,12 @@ pub(super) fn isolation_problem(facts: &ServerFacts) -> Option<String> {
     if let Some(grant) = facts.public_grants.iter().find(|g| !usage(g)) {
         return Some(format!(
             "the server gives every account the rights of PUBLIC ({grant}); revoke them or restore by hand"
+        ));
+    }
+    if !facts.link_engines.is_empty() {
+        return Some(format!(
+            "the server has the storage engine {}, whose table connects to a server, this one among them, as an account the table names; uninstall it or restore by hand",
+            facts.link_engines.join(", ")
         ));
     }
     facts.anonymous_rows.first().map(|row| {
@@ -1175,6 +1195,21 @@ mod tests {
         let why = isolation_problem(&parse_facts(true, &[], &[], &wide, &[])).unwrap();
         assert!(why.contains("`other`"), "{why}");
 
+        let mut linked = parse_facts(true, &[], &[], &[], &[]);
+        linked.link_engines = parse_link_engines(&rows(&[&["FEDERATED"], &["SPIDER"]]));
+        let why = isolation_problem(&linked).unwrap();
+        assert!(why.contains("FEDERATED, SPIDER"), "{why}");
+        let sql = link_engines_sql();
+        for name in [
+            "'FEDERATED'",
+            "'FEDERATEDX'",
+            "'CONNECT'",
+            "'SPIDER'",
+            "'YES', 'DEFAULT'",
+        ] {
+            assert!(sql.contains(name), "{sql}");
+        }
+
         let anonymous = rows(&[&["db", "'%'", "test\\_%"]]);
         let why = isolation_problem(&parse_facts(false, &[], &[], &[], &anonymous)).unwrap();
         assert!(
@@ -1311,13 +1346,15 @@ mod tests {
             } else {
                 Vec::new()
             };
-            parse_facts(
+            let mut facts = parse_facts(
                 engine.mariadb(),
                 &read(facts_sql()),
                 &read(visibility_sql()),
                 &public,
                 &read(anonymous_rows_sql()),
-            )
+            );
+            facts.link_engines = parse_link_engines(&read(link_engines_sql()));
+            facts
         }
 
         #[test]
@@ -1332,6 +1369,11 @@ mod tests {
                 assert_eq!(isolation_problem(&clean), None, "{image}");
 
                 if engine.mariadb() {
+                    engine.sql("INSTALL SONAME 'ha_federatedx'");
+                    let why = problem().unwrap_or_else(|| panic!("{image}: FederatedX not seen"));
+                    assert!(why.contains("FEDERATED"), "{image}: {why}");
+                    engine.sql("UNINSTALL SONAME 'ha_federatedx'");
+                    assert_eq!(problem(), None, "{image}");
                     engine.sql("CREATE DATABASE other; GRANT SELECT ON other.* TO PUBLIC");
                     let why = problem().unwrap_or_else(|| panic!("{image}: PUBLIC not seen"));
                     assert!(why.contains("other"), "{image}: {why}");
