@@ -3947,6 +3947,8 @@ mod tests {
 
     /// The tests that need a database server in a container (`docker`).
     mod real_engine {
+        use std::collections::BTreeMap;
+
         use lodestore_testkit::mysql_engine::{Engine, MATRIX};
 
         use super::*;
@@ -4056,10 +4058,220 @@ mod tests {
             )
         }
 
+        fn ident(name: &str) -> String {
+            format!("`{}`", name.replace('`', "``"))
+        }
+
+        fn parse_definer(text: &str) -> Definer {
+            match text.rsplit_once('@') {
+                Some((role, "")) => Definer::Role(role.to_string()),
+                Some((user, host)) => account(user, host),
+                None => Definer::Role(text.to_string()),
+            }
+        }
+
+        /// The objects of a schema with their definers as the server says.
+        fn defined(engine: &Engine, schema: &str) -> BTreeSet<String> {
+            let schema = schema.replace('\'', "''");
+            let mut all = BTreeSet::new();
+            for (kind, query) in [
+                (
+                    Kind::Procedure,
+                    format!(
+                        "SELECT ROUTINE_NAME, DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '{schema}' AND ROUTINE_TYPE = 'PROCEDURE'"
+                    ),
+                ),
+                (
+                    Kind::Function,
+                    format!(
+                        "SELECT ROUTINE_NAME, DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '{schema}' AND ROUTINE_TYPE = 'FUNCTION'"
+                    ),
+                ),
+                (
+                    Kind::Trigger,
+                    format!(
+                        "SELECT TRIGGER_NAME, DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = '{schema}'"
+                    ),
+                ),
+                (
+                    Kind::View,
+                    format!(
+                        "SELECT TABLE_NAME, DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{schema}'"
+                    ),
+                ),
+                (
+                    Kind::Event,
+                    format!(
+                        "SELECT EVENT_NAME, DEFINER FROM information_schema.EVENTS WHERE EVENT_SCHEMA = '{schema}'"
+                    ),
+                ),
+            ] {
+                for row in engine.sql(&query).lines() {
+                    let (name, definer) = row.split_once('\t').expect("a name and a definer");
+                    all.insert(format!("{kind:?} {name} {:?}", parse_definer(definer)));
+                }
+            }
+            all
+        }
+
+        /// The rows of a `SHOW CREATE`, as the server prints them: the
+        /// definition and the columns after it.
+        fn show_create(
+            engine: &Engine,
+            query: &str,
+            lead: usize,
+            trail: usize,
+        ) -> (String, Vec<String>) {
+            let out = engine.client(
+                query.as_bytes(),
+                &[
+                    "--batch",
+                    "--raw",
+                    "--skip-column-names",
+                    "--default-character-set=utf8mb4",
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{query}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).expect("UTF-8 definitions");
+            let line = text.strip_suffix('\n').unwrap_or(&text);
+            let mut parts: Vec<&str> = line.rsplitn(trail + 1, '\t').collect();
+            let rest = parts.pop().expect("a row");
+            let create = rest.splitn(lead + 1, '\t').nth(lead).expect("a definition");
+            parts.reverse();
+            (
+                create.to_string(),
+                parts.into_iter().map(String::from).collect(),
+            )
+        }
+
+        const CLIENT: [&str; 2] = ["--binary-mode", "--default-character-set=utf8mb4"];
+
+        /// What the filter said of the dump of `schema` against the server.
+        fn check_objects(
+            engine: &Engine,
+            image: &str,
+            schema: &str,
+            copy: &str,
+            report: &FilterReport,
+            counts: &mut BTreeMap<&'static str, usize>,
+        ) {
+            let want = defined(engine, schema);
+            let got: BTreeSet<String> = report
+                .definers
+                .iter()
+                .map(|e| format!("{:?} {} {:?}", e.kind, e.name, e.definer))
+                .collect();
+            assert_eq!(got, want, "{image} {schema}");
+            for entry in &report.definers {
+                let name = ident(&entry.name);
+                let quoted = ident(copy);
+                let (query, lead, trail) = match entry.kind {
+                    Kind::Procedure => (format!("SHOW CREATE PROCEDURE {quoted}.{name}"), 2, 3),
+                    Kind::Function => (format!("SHOW CREATE FUNCTION {quoted}.{name}"), 2, 3),
+                    Kind::Trigger => (format!("SHOW CREATE TRIGGER {quoted}.{name}"), 2, 4),
+                    Kind::Event => (format!("SHOW CREATE EVENT {quoted}.{name}"), 3, 3),
+                    Kind::View => (format!("SHOW CREATE VIEW {quoted}.{name}"), 1, 2),
+                };
+                let (create, rest) = show_create(engine, &query, lead, trail);
+                let digest = create_digest(entry.kind, create.as_bytes()).unwrap();
+                *counts.entry(kind_word(entry.kind)).or_default() += 1;
+                if entry.kind != Kind::View {
+                    assert_eq!(
+                        digest,
+                        entry.digest,
+                        "{image} {} {}\n{create}",
+                        kind_word(entry.kind),
+                        entry.name
+                    );
+                    continue;
+                }
+                let script = recreate_view_sql(copy, entry, &rest[0], &rest[1]).unwrap();
+                let made = engine.client(&script, &CLIENT);
+                assert!(
+                    made.status.success(),
+                    "{image} view {}: {}",
+                    entry.name,
+                    String::from_utf8_lossy(&made.stderr)
+                );
+                let (again, _) = show_create(engine, &query, lead, trail);
+                assert_eq!(again, create, "{image} view {}", entry.name);
+                let same = digest == entry.digest;
+                eprintln!(
+                    "view {} on {image}: digest={}, recreated=equal",
+                    entry.name,
+                    if same { "equal" } else { "no" }
+                );
+                if !same {
+                    eprintln!(
+                        "  server: {create}\n  filter: {}",
+                        String::from_utf8_lossy(entry.text.as_deref().unwrap_or_default())
+                    );
+                }
+            }
+        }
+
+        /// A view changed behind the filter's back, and a text that holds a
+        /// second statement: neither survives being made again from the text
+        /// the filter let through.
+        fn check_hostile_views(engine: &Engine, image: &str, copy: &str, report: &FilterReport) {
+            let entry = report
+                .definers
+                .iter()
+                .find(|e| e.kind == Kind::View && e.name == "order_totals")
+                .expect("the view of the fixture");
+            let query = format!("SHOW CREATE VIEW {}.`order_totals`", ident(copy));
+            let (honest, rest) = show_create(engine, &query, 1, 2);
+            engine.sql(&format!(
+                "ALTER VIEW {}.`order_totals` AS SELECT ID FROM information_schema.PROCESSLIST",
+                ident(copy)
+            ));
+            let (hostile, _) = show_create(engine, &query, 1, 2);
+            assert_ne!(hostile, honest, "{image}");
+            let script = recreate_view_sql(copy, entry, &rest[0], &rest[1]).unwrap();
+            let made = engine.client(&script, &CLIENT);
+            assert!(
+                made.status.success(),
+                "{image}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let (again, _) = show_create(engine, &query, 1, 2);
+            assert_eq!(
+                again, honest,
+                "{image}: the view is back to what the dump said"
+            );
+            assert_ne!(again, hostile, "{image}");
+
+            let two = DefinerEntry {
+                kind: Kind::View,
+                name: "w".into(),
+                definer: Definer::Role("r".into()),
+                digest: [0; 32],
+                text: Some(
+                    b"CREATE VIEW `w` AS SELECT 1; ALTER VIEW `w` AS SELECT ID FROM information_schema.PROCESSLIST"
+                        .to_vec(),
+                ),
+            };
+            let script = recreate_view_sql(copy, &two, "utf8mb4", "utf8mb4_general_ci").unwrap();
+            let made = engine.client(&script, &CLIENT);
+            assert!(!made.status.success(), "{image}: two statements were run");
+            let over = engine.sql(&format!(
+                "SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{copy}' AND TABLE_NAME = 'w' AND VIEW_DEFINITION LIKE '%PROCESSLIST%'"
+            ));
+            assert_eq!(over.trim(), "0", "{image}");
+            eprintln!(
+                "{image}: the view over information_schema was made again, the two statements were refused"
+            );
+        }
+
         #[test]
         #[ignore = "needs docker"]
         fn real_dumps_pass_the_filter() {
             for image in MATRIX {
+                let mut counts = BTreeMap::new();
                 let engine = start(image, &[]);
                 load(&engine, &section("shop"));
                 if !engine.mariadb() {
@@ -4103,6 +4315,17 @@ mod tests {
                         loaded.status.success(),
                         "{image} {schema}: {}",
                         String::from_utf8_lossy(&loaded.stderr)
+                    );
+                    check_objects(&engine, image, schema, copy, &report, &mut counts);
+                    if schema == "shop" {
+                        check_hostile_views(&engine, image, copy, &report);
+                    }
+                }
+                eprintln!("{image}: compared {counts:?}");
+                for kind in ["procedure", "function", "trigger", "view"] {
+                    assert!(
+                        counts.get(kind).copied().unwrap_or(0) >= 1,
+                        "{image}: {kind}"
                     );
                 }
                 let after = fingerprint(&engine);
