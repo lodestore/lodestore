@@ -680,6 +680,13 @@ pub(crate) async fn pass_with(
         let stored = match repaired {
             Some(Repair::Done(outcome)) => {
                 tracing::info!(database = %record.database, code = %outcome.code, "a database restore that was interrupted has been dealt with");
+                // A repair that undid a replacement releases its record, and one
+                // that removed the account or the setting says so there.
+                if let Some(fresh) = records.load(&record.job_id) {
+                    record.keep = fresh.keep;
+                    record.account = fresh.account;
+                    record.trust_orig = fresh.trust_orig;
+                }
                 let outcome = if record.mode == "new" && job_state == JobState::Succeeded {
                     // Only the account and the setting were left: the database is complete.
                     record.step = "done".to_string();
@@ -690,13 +697,6 @@ pub(crate) async fn pass_with(
                     outcome
                 };
                 record.outcome = Some(outcome);
-                // A repair that undid a replacement releases its record, and one
-                // that removed the account or the setting says so there.
-                if let Some(fresh) = records.load(&record.job_id) {
-                    record.keep = fresh.keep;
-                    record.account = fresh.account;
-                    record.trust_orig = fresh.trust_orig;
-                }
                 if !record.keep && matches!(job_state, JobState::Finished | JobState::Gone) {
                     records.remove(&record.job_id)
                 } else {
