@@ -529,6 +529,51 @@ pub(super) async fn check_definers(
     judge_definers(version, &objects, &facts)
 }
 
+/// The text of `def` as `build` writes it into the script that creates it in
+/// `schema`: a trigger names the schema it is created in.
+pub(super) fn script_text(def: &Def, schema: &str) -> Result<Vec<u8>, String> {
+    if def.kind == Kind::Trigger {
+        trigger::requalify(&def.stmt, &def.schema, schema, true)
+            .map_err(|why| format!("trigger {} of {}: {why}", def.name, def.schema))
+    } else {
+        Ok(def.stmt.clone())
+    }
+}
+
+/// Refuses a text the `mysql` client could read differently from the server:
+/// a script is run through the client with `--binary-mode`, which still
+/// obeys `\d` and `\C`, and the client does not take `--` and a control byte,
+/// or a byte past ASCII that the object's own charset counts as a space, for
+/// a comment as the server does. Coarse on purpose, with no regard to
+/// quotes or comments; an honest object that trips it is created by hand.
+pub(super) fn refuse_client_commands(stmt: &[u8]) -> Result<(), String> {
+    if stmt
+        .windows(2)
+        .any(|w| w[0] == b'\\' && matches!(w[1], b'd' | b'C'))
+    {
+        return Err("the text has a command of the mysql client (a backslash and d or C)".into());
+    }
+    if stmt
+        .windows(3)
+        .any(|w| w[..2] == *b"--" && (w[2] < 0x20 && !matches!(w[2], 9..=13) || w[2] >= 0x7f))
+    {
+        return Err(
+            "the text has two dashes followed by a control character or a byte past ASCII".into(),
+        );
+    }
+    let blank = |b: &u8| matches!(b, b' ' | 9..=13);
+    for line in stmt.split(|&b| b == b'\n') {
+        let start = line.iter().position(|b| !blank(b)).unwrap_or(line.len());
+        if line[start..]
+            .get(..9)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"delimiter"))
+        {
+            return Err("the text has a line that starts with the word delimiter".into());
+        }
+    }
+    Ok(())
+}
+
 /// A delimiter that is not in the text, and the text ends on a line of its own
 /// before it.
 fn delimiter(stmt: &[u8]) -> Vec<u8> {
@@ -585,12 +630,15 @@ fn build(schema: &str, switch_to: Option<&str>, defs: &[&Def]) -> Result<Vec<u8>
             .as_bytes(),
         );
         // A trigger names its schema before a dot if it was created so.
-        let stmt = if def.kind == Kind::Trigger {
-            trigger::requalify(&def.stmt, &def.schema, schema, true)
-                .map_err(|why| format!("trigger {} of {}: {why}", def.name, def.schema))?
-        } else {
-            def.stmt.clone()
-        };
+        let stmt = script_text(def, schema)?;
+        refuse_client_commands(&stmt).map_err(|e| {
+            format!(
+                "{} {} of {}: {e}",
+                def.kind.show().to_lowercase(),
+                def.name,
+                def.schema
+            )
+        })?;
         let end = delimiter(&stmt);
         out.extend_from_slice(b"DELIMITER ");
         out.extend_from_slice(&end);
@@ -907,6 +955,7 @@ pub(super) fn journal(
                 )
                 .as_bytes(),
             );
+            // Only comment lines: the client skips each whole, commands and all.
             for line in def.stmt.split(|&b| b == b'\n') {
                 out.extend_from_slice(b"--   ");
                 out.extend_from_slice(line);
@@ -965,6 +1014,95 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&script)
             );
+        }
+    }
+
+    #[test]
+    fn refuse_client_commands_catches_each_form() {
+        for stmt in [
+            &b"CREATE PROCEDURE p() SELECT 1 \\d ;"[..],
+            b"CREATE PROCEDURE p() SELECT 1 \\C latin1",
+            b"CREATE PROCEDURE p() SELECT 1 --\x01 x",
+            b"CREATE PROCEDURE p() SELECT 1 --\x1f",
+            b"CREATE PROCEDURE p() SELECT 1 --\xa0 x",
+            b"CREATE PROCEDURE p() SELECT 1 --\xc2\xa0 x",
+            b"CREATE PROCEDURE p() SELECT 1 --\x7f",
+            b"CREATE PROCEDURE p()\nBEGIN\n   DELIMITER //\nEND",
+            b"CREATE PROCEDURE p()\nBEGIN\n\t delimiter //\nEND",
+            b"CREATE PROCEDURE p()\nBEGIN\nDeLiMiTeR //\nEND",
+            b"delimiter",
+        ] {
+            let why = refuse_client_commands(stmt).unwrap_err();
+            assert!(!why.is_empty(), "{}", String::from_utf8_lossy(stmt));
+            assert!(!why.contains('\\') && !why.contains('\x01'), "{why}");
+        }
+    }
+
+    #[test]
+    fn refuse_client_commands_passes_honest_bodies() {
+        for stmt in [
+            &b""[..],
+            b"CREATE PROCEDURE p() SELECT 1",
+            b"CREATE TRIGGER t AFTER INSERT ON `REPLACE_SCHEMA` FOR EACH ROW SET @a = 1",
+            b"CREATE PROCEDURE p()\nBEGIN\n-- a comment\n\tSELECT 1; -- another\nEND",
+            b"CREATE PROCEDURE p() SELECT 'a\tb' -- \tx",
+            b"CREATE PROCEDURE p() SELECT '--' , '-', 'd' , 'C', '\\n'",
+            b"CREATE PROCEDURE p()\nBEGIN\n  SELECT 'delim';\nEND",
+            b"CREATE PROCEDURE p()\nBEGIN\n  SELECT 1 /* delimiter */;\nEND",
+            b"CREATE PROCEDURE p() SELECT 1 --\n--\r\n--\x0b x",
+        ] {
+            assert_eq!(
+                refuse_client_commands(stmt),
+                Ok(()),
+                "{}",
+                String::from_utf8_lossy(stmt)
+            );
+        }
+    }
+
+    #[test]
+    fn build_propagates_the_refusal() {
+        let hostile = def(
+            Kind::Procedure,
+            "s",
+            "evil",
+            b"CREATE PROCEDURE evil() SELECT 1 \\d ;",
+        );
+        let why = recreate("s", "utf8mb4_general_ci", &[&hostile]).unwrap_err();
+        assert!(why.contains("procedure evil of s"), "{why}");
+        let why = recreate_locked("s", &[&hostile]).unwrap_err();
+        assert!(why.contains("procedure evil of s"), "{why}");
+        let honest = def(Kind::Procedure, "s", "p", b"CREATE PROCEDURE p() SELECT 1");
+        assert!(recreate("s", "utf8mb4_general_ci", &[&honest]).is_ok());
+    }
+
+    #[test]
+    fn journal_keeps_the_text_of_an_event_in_comment_lines() {
+        let hostile = Catalog {
+            tables: Vec::new(),
+            defs: vec![def(
+                Kind::Event,
+                "s",
+                "ev",
+                b"CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DO SELECT 'a\nDELIMITER ;\n\\d ;\nb'",
+            )],
+        };
+        let empty = Catalog {
+            tables: Vec::new(),
+            defs: Vec::new(),
+        };
+        let text = journal(
+            "job",
+            ("s", "s_tmp", "s_before"),
+            ("utf8mb4_general_ci", "utf8mb4_general_ci"),
+            &hostile,
+            &empty,
+        )
+        .unwrap();
+        let text = String::from_utf8(text).unwrap();
+        for needle in ["DELIMITER ;", "\\d ;", "b'"] {
+            let line = text.lines().find(|l| l.contains(needle)).unwrap();
+            assert!(line.starts_with("--   "), "{line}");
         }
     }
 
