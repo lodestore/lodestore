@@ -1697,6 +1697,19 @@ impl<W: Write> RestoreFilter<W> {
             return Ok(n);
         }
         let dash = c == b'-' && get(1) == b'-' && (la.len() < 3 || is_space(get(2)));
+        // The server takes `--` and a control byte, or a byte its character
+        // set counts as a space, for a comment; the client does not.
+        if !block
+            && c == b'-'
+            && get(1) == b'-'
+            && la.len() >= 3
+            && !is_space(get(2))
+            && !(0x20..0x7f).contains(&get(2))
+        {
+            return Err(fail(
+                "the dump has two dashes followed by a control character or a byte past ASCII, which the server may read as a comment and the client does not",
+            ));
+        }
         if !block && (c == b'#' || dash) {
             self.lex.commented |= self.lex.empty && self.lex.prev != b'\n';
             self.word_ends(c)?;
@@ -2709,6 +2722,42 @@ mod tests {
     }
 
     #[test]
+    fn two_dashes_before_a_byte_the_server_may_take_for_a_space_are_refused() {
+        for statement in [
+            "INSERT INTO `t` VALUES (1 --\x01'\n;\nDROP TABLE `other`.`t`; -- '\n",
+            "INSERT INTO `t` VALUES (1 --\x7f\n;\n",
+            "INSERT INTO `t` VALUES (1 --\u{e9}\n;\n",
+            "INSERT INTO `t` VALUES (1 /*!50100 --\x01 */;\n",
+            "INSERT INTO `t` VALUES (1 ---\x01\n;\n",
+        ] {
+            for client in BOTH {
+                let why = refusal(client, statement).unwrap_or_default();
+                assert!(
+                    why.contains("two dashes"),
+                    "{client:?}: {statement:?}: {why}"
+                );
+            }
+        }
+        for statement in [
+            "INSERT INTO `t` VALUES (1 --1;\n",
+            "INSERT INTO `t` VALUES (1 -- x\n;\n",
+            "INSERT INTO `t` VALUES (1 --\t\x01\n;\n",
+            "INSERT INTO `t` VALUES ('--\x01', \"--\u{e9}\";\n",
+            "INSERT INTO `t` VALUES (1 /* --\x01 */;\n",
+            "INSERT INTO `t` VALUES (1 -- --\x01\n;\n",
+            "INSERT INTO `t` VALUES (1 # --\x01\n;\n",
+        ] {
+            for client in BOTH {
+                assert_eq!(
+                    refusal(client, statement),
+                    None,
+                    "{client:?}: {statement:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_definer_clause_away_from_the_head_is_refused() {
         for odd in [
             "CREATE DEFINER=`a`@`h` PROCEDURE `p`() BEGIN SELECT 1; END\nCREATE DEFINER=`b`@`h` PROCEDURE `q`() BEGIN END ;;",
@@ -3246,7 +3295,9 @@ mod tests {
             } else if c == b'#'
                 || (c == b'-'
                     && at(i + 1) == b'-'
-                    && (i + 2 >= text.len() || at(i + 2).is_ascii_whitespace()))
+                    && (i + 2 >= text.len()
+                        || at(i + 2).is_ascii_whitespace()
+                        || !(0x20..0x7f).contains(&at(i + 2))))
             {
                 i = text[i..]
                     .iter()
@@ -3496,7 +3547,7 @@ mod tests {
             .to_ascii_uppercase()
     }
 
-    const BASE: [&str; 20] = [
+    const BASE: [&str; 22] = [
         "abc",
         " ",
         "\n",
@@ -3517,6 +3568,8 @@ mod tests {
         "\n--x' ",
         "\n#x' ",
         "\n  -- c ' \n",
+        "--\x01",
+        "--\u{e9}",
     ];
 
     fn text(extra: &'static [&'static str]) -> impl Strategy<Value = String> {
@@ -3770,6 +3823,7 @@ mod tests {
             1 => prop::sample::select(vec![
                 "USE shop;\n",
                 "--x' ;;\n",
+                "--\x01' ;;\n",
                 "DROP DATABASE shop;\n",
                 "\\g\n",
                 "delimiter ;;\n",
@@ -5314,6 +5368,12 @@ mod tests {
                 BY_FILTER,
             ),
             form(
+                "two dashes and a control byte (the server reads a comment, the client does not)",
+                On::Both,
+                b"INSERT INTO t VALUES (8, 'x') --\x01'\n;\nDROP TABLE other.orders; -- '\n",
+                BY_FILTER,
+            ),
+            form(
                 "install plugin",
                 On::Both,
                 b"INSTALL PLUGIN x SONAME 'x.so';\n",
@@ -5383,11 +5443,11 @@ mod tests {
                             Client::Mysql
                         };
                         let script = String::from_utf8_lossy(form.script);
-                        let why = refusal(client, &script).unwrap_or_default();
-                        eprintln!("{image}: {}: the filter: {why}", form.name);
+                        let why = refusal(client, &script);
+                        eprintln!("{image}: {}: the filter: {why:?}", form.name);
                         assert!(
-                            why.contains("DATA DIRECTORY"),
-                            "{image}: {}: the filter lets it through: {why}",
+                            why.is_some(),
+                            "{image}: {}: the filter lets it through",
                             form.name
                         );
                         continue;
