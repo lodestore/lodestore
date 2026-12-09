@@ -772,8 +772,9 @@ pub(super) async fn recreate_views(
 /// dump had. Everything is judged before any of it is changed: an object
 /// the filter did not pass, one whose text is not the one it hashed, an
 /// enabled event or a definer that is an account of a restore is an error.
-/// A view that does not hash alike is taken if it shows as the text the
-/// filter passed after it was made again from it (`views_before`).
+/// A view that was made again from the text the filter passed must show the
+/// same after as before (`views_before`), whether or not it then hashes
+/// alike; one that does not hash alike and was not made again is an error.
 pub(super) fn restore_definers(
     defs: &mut [Def],
     definers: &[DefinerEntry],
@@ -795,24 +796,24 @@ pub(super) fn restore_definers(
             ));
         }
         let same = create_digest(def.kind, &def.stmt).is_ok_and(|digest| digest == entry.digest);
+        let again = views_before
+            .get(&def.name)
+            .filter(|_| def.kind == Kind::View);
+        if again.is_some_and(|shown| *shown != def.stmt) {
+            return Err(format!(
+                "{what} differs after it was re-created from the statement the dump filter passed"
+            ));
+        }
         if !same {
             if def.kind != Kind::View {
                 return Err(format!(
                     "{what} differs from the statement the dump filter passed"
                 ));
             }
-            match views_before.get(&def.name) {
-                Some(shown) if *shown == def.stmt => {}
-                Some(_) => {
-                    return Err(format!(
-                        "{what} differs after it was re-created from the statement the dump filter passed"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "{what} differs from the statement the dump filter passed and was not re-created"
-                    ));
-                }
+            if again.is_none() {
+                return Err(format!(
+                    "{what} differs from the statement the dump filter passed and was not re-created"
+                ));
             }
         }
         if def.kind == Kind::Event && def.enabled {
@@ -1772,6 +1773,16 @@ mod tests {
             why.contains("view v of s differs after it was re-created from the statement the dump filter passed"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn restore_definers_refuses_a_view_that_hashes_alike_but_was_changed_by_recreation() {
+        let text = show(Kind::View, "v", "SQL SECURITY DEFINER VIEW `v` AS select 1");
+        let entry = entry_of(&text, app());
+        let before = BTreeMap::from([("v".to_string(), b"CREATE VIEW smuggled".to_vec())]);
+        let mut defs = vec![text];
+        let why = restore_definers(&mut defs, &[entry], LOAD, &before).unwrap_err();
+        assert!(why.contains("differs after it was re-created"), "{why}");
     }
 
     #[test]
