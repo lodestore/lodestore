@@ -1345,6 +1345,7 @@ exit 0
             "--protocol=socket",
             &format!("--socket={}", socket.display()),
             "--user=root",
+            "--comments",
             "--skip-force",
             "--skip-reconnect",
             "--local-infile=0",
