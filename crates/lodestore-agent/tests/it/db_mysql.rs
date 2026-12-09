@@ -482,7 +482,11 @@ fn succeeded(done: &JobFinished) {
 }
 
 /// Whether `needle` shows up in the command line of any process while `stop` is not set.
-fn watch_cmdlines(needle: &'static str, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<bool> {
+fn watch_cmdlines(
+    needle: impl Into<String>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<bool> {
+    let needle: String = needle.into();
     std::thread::spawn(move || {
         let mut seen = false;
         while !stop.load(Ordering::Relaxed) {
@@ -3093,7 +3097,11 @@ async fn db_mysql_restore_trust_window() {
     };
     let before = users();
     let stop = Arc::new(AtomicBool::new(false));
-    let loader = watch_cmdlines("--user=lodestore_r_", Arc::clone(&stop));
+    // the option file of this agent's restores, so a load of another test running beside it does not count
+    let loader = watch_cmdlines(
+        format!("--defaults-file={}", env.records().display()),
+        Arc::clone(&stop),
+    );
     let done = env.restore(&plan, "shop_statement", "restore-3").await;
     stop.store(true, Ordering::Relaxed);
     assert!(!loader.join().unwrap(), "a client loaded the dump");
@@ -3504,7 +3512,11 @@ async fn db_mysql_replace_refuses_a_nondeterministic_function_under_binlog() {
 
     env.maria.sql("SET GLOBAL binlog_format = 'STATEMENT'");
     let stop = Arc::new(AtomicBool::new(false));
-    let loader = watch_cmdlines("--user=lodestore_r_", Arc::clone(&stop));
+    // the option file of this agent's restores, so a load of another test running beside it does not count
+    let loader = watch_cmdlines(
+        format!("--defaults-file={}", env.records().display()),
+        Arc::clone(&stop),
+    );
     let done = env.replace(&plan, "replace-2").await;
     stop.store(true, Ordering::Relaxed);
     assert!(!loader.join().unwrap(), "a client loaded the dump");
