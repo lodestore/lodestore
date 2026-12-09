@@ -3570,3 +3570,60 @@ async fn db_mysql_replace_keeps_definers() {
         assert_eq!(load_accounts(&env), "0");
     }
 }
+
+const CROSS_SCHEMA: &str = "CREATE DATABASE other; \
+    CREATE TABLE other.parent (id int PRIMARY KEY) ENGINE=InnoDB; \
+    CREATE DATABASE xref; USE xref; \
+    CREATE TABLE child (id int PRIMARY KEY, p int, \
+      FOREIGN KEY (p) REFERENCES other.parent (id)) ENGINE=InnoDB; \
+    CREATE VIEW v AS SELECT id FROM other.parent;";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_cross_schema_reference() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(CROSS_SCHEMA);
+    let (done, _) = env.backup("xref", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let users_before = users();
+
+    let failed = env.restore(&plan, "xref_copy", "restore-1").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_cross_schema_reference", "{failed:?}");
+    for want in ["child", "lode dump", "line "] {
+        assert!(failed.error_message.contains(want), "{failed:?}");
+    }
+    assert!(!env.schemas().contains(&"xref_copy".to_string()));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(users(), users_before);
+
+    let before = my_fingerprint(&env.maria, "xref");
+    let failed = restore_into(
+        &env.agent,
+        &env.hub,
+        "replace-1",
+        &plan,
+        env.replace_target(&plan, "xref"),
+    )
+    .await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_cross_schema_reference", "{failed:?}");
+    assert!(failed.error_message.contains("not touched"), "{failed:?}");
+    same_schema(&my_fingerprint(&env.maria, "xref"), &before, "xref");
+    assert!(
+        env.schemas().iter().all(|s| !s.contains("_restoring_")),
+        "{:?}",
+        env.schemas()
+    );
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(users(), users_before);
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+}

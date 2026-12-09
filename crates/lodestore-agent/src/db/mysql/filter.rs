@@ -153,6 +153,41 @@ struct ObjectLines {
     label: String,
 }
 
+/// Where the objects of the output were, once the filter is gone.
+pub(crate) struct ObjectMap {
+    lines: Vec<ObjectLines>,
+    statement_at: Option<(u64, String)>,
+    out_lines: u64,
+}
+
+impl ObjectMap {
+    pub(crate) fn object_at(&self, line: u64) -> Option<String> {
+        object_at(
+            &self.lines,
+            self.statement_at.as_ref(),
+            self.out_lines,
+            line,
+        )
+    }
+}
+
+fn object_at(
+    lines: &[ObjectLines],
+    statement_at: Option<&(u64, String)>,
+    out_lines: u64,
+    line: u64,
+) -> Option<String> {
+    lines
+        .iter()
+        .find(|object| (object.first..=object.last).contains(&line))
+        .map(|object| object.label.clone())
+        .or_else(|| {
+            statement_at
+                .filter(|(first, _)| (*first..=out_lines + 1).contains(&line))
+                .map(|(_, label)| label.clone())
+        })
+}
+
 /// What `sql_mode` does to the lexing of the client.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Mode {
@@ -1331,17 +1366,12 @@ impl<W: Write> RestoreFilter<W> {
     /// given, by the way the filter read it.
     #[allow(dead_code)]
     pub(crate) fn object_at(&self, line: u64) -> Option<String> {
-        let done = self
-            .lines
-            .iter()
-            .find(|object| (object.first..=object.last).contains(&line))
-            .map(|object| object.label.clone());
-        done.or_else(|| {
-            self.statement_at
-                .as_ref()
-                .filter(|(first, _)| (*first..=self.out_lines + 1).contains(&line))
-                .map(|(_, label)| label.clone())
-        })
+        object_at(
+            &self.lines,
+            self.statement_at.as_ref(),
+            self.out_lines,
+            line,
+        )
     }
 
     fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -1802,15 +1832,27 @@ impl<W: Write> RestoreFilter<W> {
         self.inner.flush()
     }
 
-    pub(crate) fn finish(mut self) -> io::Result<FilterReport> {
-        self.close()?;
-        Ok(FilterReport {
+    pub(crate) fn finish(self) -> io::Result<FilterReport> {
+        self.finish_mapped().0
+    }
+
+    /// `finish`, and where the objects of the output are, kept even when the
+    /// closing write fails.
+    pub(crate) fn finish_mapped(mut self) -> (io::Result<FilterReport>, ObjectMap) {
+        let closed = self.close();
+        let report = closed.map(|()| FilterReport {
             enabled_events: std::mem::take(&mut self.enabled_events),
             completed: self.tail.completed(),
             source_refs: std::mem::take(&mut self.refs),
             source_ref_total: self.ref_total,
             definers: std::mem::take(&mut self.definers),
-        })
+        });
+        let map = ObjectMap {
+            lines: std::mem::take(&mut self.lines),
+            statement_at: self.statement_at.take(),
+            out_lines: self.out_lines,
+        };
+        (report, map)
     }
 }
 

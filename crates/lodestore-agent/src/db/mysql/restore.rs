@@ -2,6 +2,7 @@
 //! `IF NOT EXISTS`, the dump streamed through the filter into the client, and
 //! on any failure the removal of the one schema this job created.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -510,20 +511,21 @@ pub(crate) async fn restore_new(
     account::remove_options(&options);
     let ended = match (ended, sealed) {
         (Ok(report), Ok(())) => Ok(report),
-        (Ok(_), Err(why)) => Err(format!(
+        (Ok(_), Err(why)) => Err(LoadError::plain(format!(
             "The account that loaded the dump could not be sealed ({why})."
-        )),
+        ))),
         (Err(why), _) => Err(why),
     };
     let report = match ended {
         Ok(report) => report,
         Err(failure) => {
-            return Err(unwind
-                .refused(
+            let (code, message) = load_refused(&failure, &name).unwrap_or_else(|| {
+                (
                     "db_restore_failed",
-                    &format!("The restore into {name} failed: {}", acct.hide(&failure)),
+                    format!("The restore into {name} failed: {failure}"),
                 )
-                .await);
+            });
+            return Err(unwind.refused(code, &acct.hide(&message)).await);
         }
     };
 
@@ -719,6 +721,92 @@ pub(crate) async fn restore_new(
     })
 }
 
+/// Why a load did not end well: the text of the job, and what the client
+/// said of the statement it stopped at.
+#[derive(Debug)]
+pub(super) struct LoadError {
+    text: String,
+    code: Option<u32>,
+    line: Option<u64>,
+    /// The object of the statement on `line`, as the filter read the dump.
+    object: Option<String>,
+}
+
+impl LoadError {
+    pub(super) fn plain(text: String) -> LoadError {
+        LoadError {
+            text,
+            code: None,
+            line: None,
+            object: None,
+        }
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// The first error line of a client that read an option file: its excerpt
+/// has the fixed shape `{tool}: error {code} ({state}) at line {n}: ...`.
+fn client_error(stderr: &str) -> Option<(u32, Option<u64>)> {
+    let rest = &stderr[stderr.find(": error ")? + ": error ".len()..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let code = rest[..digits].parse().ok()?;
+    let rest = rest[digits..].strip_prefix(" (")?;
+    let rest = rest.get(6..)?;
+    let line = rest.strip_prefix(" at line ").and_then(|r| {
+        let n = r.bytes().take_while(u8::is_ascii_digit).count();
+        r[..n].parse().ok()
+    });
+    Some((code, line))
+}
+
+const ER_DBACCESS_DENIED: u32 = 1044;
+const ER_TABLEACCESS_DENIED: u32 = 1142;
+const ER_COLUMNACCESS_DENIED: u32 = 1143;
+const ER_ACCESS_DENIED: u32 = 1045;
+const ER_SPECIFIC_ACCESS_DENIED: u32 = 1227;
+const LOGIN_REFUSED: [u32; 5] = [1045, 1698, 3118, 4151, 1226];
+
+/// The refusal a load error stands for, as the code and the text of the job,
+/// when it is one the user can act on: the dump asks for more than the
+/// rights of the load account on `schema`, or that account could not log in.
+pub(super) fn load_refused(err: &LoadError, schema: &str) -> Option<(&'static str, String)> {
+    let code = err.code?;
+    let Some(line) = err.line else {
+        return LOGIN_REFUSED.contains(&code).then(|| {
+            (
+                "db_restore_failed",
+                format!(
+                    "The restore into {schema} failed: the temporary account could not log in (error {code})."
+                ),
+            )
+        });
+    };
+    let at = match &err.object {
+        Some(object) => format!("The statement at line {line} of the dump (looks like {object})"),
+        None => format!("The statement at line {line} of the dump"),
+    };
+    match code {
+        ER_DBACCESS_DENIED | ER_TABLEACCESS_DENIED | ER_COLUMNACCESS_DENIED => Some((
+            "db_cross_schema_reference",
+            format!(
+                "{at} refers to a schema other than {schema} (error {code}); the restore gives the dump rights only on {schema}. Restore such a dump by hand: lode dump ... | mysql, see the guide."
+            ),
+        )),
+        ER_ACCESS_DENIED | ER_SPECIFIC_ACCESS_DENIED => Some((
+            "db_restore_failed",
+            format!(
+                "The restore into {schema} failed: {at} needs rights beyond the schema {schema} (error {code})."
+            ),
+        )),
+        _ => None,
+    }
+}
+
 /// Runs the client and feeds it the dump through the filter; `Ok` only if the
 /// whole dump was written and ended with the line the dump client prints
 /// last, and the client exited with code 0.
@@ -729,7 +817,7 @@ pub(super) async fn stream_into_client(
     source: &str,
     name: &str,
     files: PlanFiles<'_>,
-) -> Result<FilterReport, String> {
+) -> Result<FilterReport, LoadError> {
     let database = format!("--database={name}");
     let spec = client_spec(
         server,
@@ -742,35 +830,57 @@ pub(super) async fn stream_into_client(
         ],
     );
     let cancel = ctx.cancel_flag();
-    let mut writer = ChildWriter::spawn(&spec, cancel.clone(), None)
-        .map_err(|e| format!("{} cannot be started: {e}", clients.client.display()))?;
+    let mut writer = ChildWriter::spawn(&spec, cancel.clone(), None).map_err(|e| {
+        LoadError::plain(format!(
+            "{} cannot be started: {e}",
+            clients.client.display()
+        ))
+    })?;
     let client = if server.mariadb {
         Client::Mariadb
     } else {
         Client::Mysql
     };
-    let mut filter =
-        RestoreFilter::new(&mut writer, source, name, client).map_err(|e| e.to_string())?;
+    let mut filter = RestoreFilter::new(&mut writer, source, name, client)
+        .map_err(|e| LoadError::plain(e.to_string()))?;
     let copied = files.dump.copy_into(&mut filter, &cancel).await;
-    let filtered = filter.finish();
-    verdict(copied, filtered, writer.finish())
+    let (filtered, map) = filter.finish_mapped();
+    let mut ended = verdict(copied, filtered, writer.finish());
+    if let Err(err) = &mut ended {
+        err.object = err.line.and_then(|line| map.object_at(line));
+    }
+    ended
 }
 
 fn verdict(
     copied: Result<u64, Refused>,
     filtered: std::io::Result<FilterReport>,
     ended: Result<(), RunError>,
-) -> Result<FilterReport, String> {
+) -> Result<FilterReport, LoadError> {
+    let fail = |text: String, client: &RunError| {
+        let said = match client {
+            RunError::Exited { stderr, .. } => client_error(stderr),
+            _ => None,
+        };
+        LoadError {
+            text,
+            code: said.map(|(code, _)| code),
+            line: said.and_then(|(_, line)| line),
+            object: None,
+        }
+    };
     match (copied, filtered, ended) {
         (Ok(_), Ok(report), Ok(())) if report.completed => Ok(report),
-        (Ok(_), Ok(_), Ok(())) => Err(
+        (Ok(_), Ok(_), Ok(())) => Err(LoadError::plain(
             "The dump does not end with the line \"-- Dump completed\", so it may be cut short."
                 .to_string(),
-        ),
-        (Err(copy), _, Err(client)) => Err(format!("{}: {client}", copy.error_message)),
-        (Err(copy), _, Ok(())) => Err(copy.error_message),
-        (Ok(_), Err(filter), _) => Err(filter.to_string()),
-        (Ok(_), Ok(_), Err(client)) => Err(client.to_string()),
+        )),
+        (Err(copy), _, Err(client)) => {
+            Err(fail(format!("{}: {client}", copy.error_message), &client))
+        }
+        (Err(copy), _, Ok(())) => Err(LoadError::plain(copy.error_message)),
+        (Ok(_), Err(filter), _) => Err(LoadError::plain(filter.to_string())),
+        (Ok(_), Ok(_), Err(client)) => Err(fail(client.to_string(), &client)),
     }
 }
 
@@ -788,10 +898,14 @@ mod tests {
     #[test]
     fn a_restore_goes_well_only_if_the_dump_arrived_whole_and_the_client_said_zero() {
         assert!(verdict(Ok(4), Ok(report(true)), Ok(())).is_ok());
-        let why = verdict(Ok(4), Ok(report(false)), Ok(())).unwrap_err();
+        let why = verdict(Ok(4), Ok(report(false)), Ok(()))
+            .unwrap_err()
+            .to_string();
         assert!(why.contains("Dump completed"), "{why}");
         let cut = Err(refuse("db_restore_failed", "The dump has 2 bytes, not 4."));
-        let why = verdict(cut, Ok(report(false)), Ok(())).unwrap_err();
+        let why = verdict(cut, Ok(report(false)), Ok(()))
+            .unwrap_err()
+            .to_string();
         assert!(why.contains("2 bytes"), "{why}");
         let why = verdict(
             Ok(4),
@@ -801,8 +915,73 @@ mod tests {
                 stderr: "boom".into(),
             }),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(why.contains("boom"), "{why}");
+    }
+
+    fn exited(stderr: &str) -> RunError {
+        RunError::Exited {
+            code: Some(1),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn loaded(stderr: &str, object: Option<&str>) -> LoadError {
+        let mut err = verdict(Ok(4), Ok(report(true)), Err(exited(stderr))).unwrap_err();
+        err.object = object.map(str::to_string);
+        err
+    }
+
+    #[test]
+    fn load_errors_are_classified() {
+        let denied = loaded(
+            "mysql: error 1142 (42000) at line 57: a table of another schema",
+            Some("table `child`"),
+        );
+        let (code, text) = load_refused(&denied, "xref").unwrap();
+        assert_eq!(code, "db_cross_schema_reference");
+        for want in ["line 57", "looks like table `child`", "1142", "lode dump"] {
+            assert!(text.contains(want), "{text}");
+        }
+        for number in [1143, 1044] {
+            let err = loaded(&format!("mysql: error {number} (42000) at line 9: x"), None);
+            let (code, text) = load_refused(&err, "xref").unwrap();
+            assert_eq!(code, "db_cross_schema_reference");
+            assert!(
+                text.contains("line 9") && !text.contains("looks like"),
+                "{text}"
+            );
+        }
+        for number in [1045, 1698, 3118, 4151, 1226] {
+            let err = loaded(&format!("mysql: error {number} (28000): x"), None);
+            let (code, text) = load_refused(&err, "xref").unwrap();
+            assert_eq!(code, "db_restore_failed");
+            assert!(
+                text.contains("the temporary account could not log in"),
+                "{text}"
+            );
+        }
+        for number in [1045, 1227] {
+            let err = loaded(
+                &format!("mysql: error {number} (42000) at line 12: x"),
+                Some("table `t`"),
+            );
+            let (code, text) = load_refused(&err, "xref").unwrap();
+            assert_eq!(code, "db_restore_failed");
+            assert!(
+                text.contains("line 12") && text.contains("table `t`") && text.contains("beyond"),
+                "{text}"
+            );
+            assert!(!text.contains("could not log in"), "{text}");
+        }
+        assert!(
+            load_refused(&loaded("mysql: error 1064 (42000) at line 3: x", None), "s").is_none()
+        );
+        let cut = verdict(Ok(4), Ok(report(false)), Ok(())).unwrap_err();
+        assert!(load_refused(&cut, "s").is_none());
+        let gone = verdict(Ok(4), Ok(report(true)), Err(RunError::Timeout)).unwrap_err();
+        assert!(load_refused(&gone, "s").is_none());
     }
 
     #[test]

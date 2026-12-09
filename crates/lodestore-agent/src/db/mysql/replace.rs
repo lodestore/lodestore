@@ -25,8 +25,8 @@ use super::objects::{
     script_text, trigger_collation,
 };
 use super::restore::{
-    CREATE_TIMEOUT, create_sql, drop_own, dump_creates_functions, judge_objects, preflight,
-    query_failed, safe_property, stream_into_client,
+    CREATE_TIMEOUT, LoadError, create_sql, drop_own, dump_creates_functions, judge_objects,
+    load_refused, preflight, query_failed, safe_property, stream_into_client,
 };
 use super::{
     FindError, MyServer, QUERY_TIMEOUT, QueryError, client_spec, find_server, mysql_key, query,
@@ -1191,9 +1191,9 @@ pub(crate) async fn replace(
     account::remove_options(&options);
     let ended = match (ended, sealed) {
         (Ok(report), Ok(())) => Ok(report),
-        (Ok(_), Err(why)) => Err(format!(
+        (Ok(_), Err(why)) => Err(LoadError::plain(format!(
             "The account that loaded the dump could not be sealed ({why})."
-        )),
+        ))),
         (Err(why), _) => Err(why),
     };
     let report = match ended {
@@ -1208,13 +1208,15 @@ pub(crate) async fn replace(
                 );
                 return Err(Box::new(finished));
             }
+            let (code, message) = load_refused(&why, &live).unwrap_or_else(|| {
+                (
+                    "db_restore_failed",
+                    format!("The restore into {} failed: {why}", names.temp),
+                )
+            });
             return Err(refuse(
-                "db_restore_failed",
-                &format!(
-                    "The restore into {} failed: {} {live} is not touched. {removal}",
-                    names.temp,
-                    acct.hide(&why)
-                ),
+                code,
+                &format!("{} {live} is not touched. {removal}", acct.hide(&message)),
             ));
         }
     };
