@@ -3953,7 +3953,7 @@ mod tests {
 
         use lodestore_testkit::mysql_engine::{Engine, MATRIX};
 
-        use super::super::super::{account, rows as parse_rows};
+        use super::super::super::{CLIENT_OVERRIDES, account, rows as parse_rows};
         use super::*;
 
         const FIXTURE: &str = include_str!("../../../../../scripts/db/fixtures/mysql.sql");
@@ -4157,6 +4157,9 @@ mod tests {
             lodestore_testkit::mysql_engine::IMAGE_MARIADB_11_8,
         ];
 
+        const TRUST_ON: &str = "SET GLOBAL log_bin_trust_function_creators = 1";
+        const TRUST_OFF: &str = "SET GLOBAL log_bin_trust_function_creators = 0";
+
         /// The facts of the server, read with the builders of the agent.
         fn facts_of(engine: &Engine) -> account::ServerFacts {
             let read = |sql: String| parse_rows(engine.sql(&sql).as_bytes());
@@ -4224,6 +4227,41 @@ mod tests {
                     ],
                 )
             }
+
+            /// The client of the restore, as the agent starts it; `force`
+            /// goes on after an error.
+            fn load(
+                &self,
+                engine: &Engine,
+                script: &[u8],
+                schema: &str,
+                force: bool,
+            ) -> std::process::Output {
+                let database = format!("--database={schema}");
+                let mut args: Vec<&str> = CLIENT_OVERRIDES
+                    .iter()
+                    .copied()
+                    .filter(|a| !(force && *a == "--skip-force"))
+                    .collect();
+                if force {
+                    args.push("--force");
+                }
+                args.extend([
+                    "--binary-mode",
+                    "--default-character-set=utf8mb4",
+                    "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",
+                    &database,
+                ]);
+                self.run(engine, script, &args)
+            }
+
+            /// What a restore does at its end: seal, drop the schema, drop
+            /// the account.
+            fn end(&self, engine: &Engine, facts: &account::ServerFacts, schema: &str) {
+                engine.sql(&account::seal_sql(&self.name, facts).unwrap());
+                engine.sql(&format!("DROP DATABASE {}", ident(schema)));
+                engine.sql(&account::drop_sql(&self.name, facts).unwrap());
+            }
         }
 
         /// The number of the error the client printed.
@@ -4235,6 +4273,173 @@ mod tests {
                 .next()?
                 .parse()
                 .ok()
+        }
+
+        type Snapshot = BTreeMap<String, String>;
+
+        /// The rows of each query, sorted, under the name of the query.
+        fn sections(engine: &Engine, queries: &[String]) -> Snapshot {
+            let mut script = String::new();
+            for (n, query) in queries.iter().enumerate() {
+                script += &format!("SELECT '@@@ {n}';\n{query};\n");
+            }
+            let out = engine.client(
+                script.as_bytes(),
+                &[
+                    "--batch",
+                    "--skip-column-names",
+                    "--default-character-set=utf8mb4",
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut lines: Vec<Vec<&str>> = vec![Vec::new(); queries.len()];
+            let mut at = None;
+            for line in text.lines() {
+                match line.strip_prefix("@@@ ").map(str::parse::<usize>) {
+                    Some(Ok(n)) => at = Some(n),
+                    _ => {
+                        if let Some(n) = at {
+                            lines[n].push(line);
+                        }
+                    }
+                }
+            }
+            queries
+                .iter()
+                .zip(lines)
+                .map(|(query, mut rows)| {
+                    rows.sort_unstable();
+                    (query.clone(), rows.join("\n"))
+                })
+                .collect()
+        }
+
+        /// What the server holds outside the schemas in `exclude` and the
+        /// system's: every object of every schema (the definition, and the
+        /// sum of the rows of each table), the privilege tables of `mysql`,
+        /// and the global variables that do not change by themselves.
+        fn snapshot(engine: &Engine, exclude: &[&str]) -> Snapshot {
+            let skip = ["information_schema", "performance_schema", "sys"]
+                .iter()
+                .chain(exclude)
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let tables = format!(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ({skip})"
+            );
+            let mut queries = vec![
+                format!("SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ({skip})"),
+                format!("SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DEFINER, SECURITY_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA NOT IN ({skip})"),
+                format!("SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, DEFINER, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA NOT IN ({skip})"),
+                format!("SELECT EVENT_SCHEMA, EVENT_NAME, DEFINER, STATUS, EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA NOT IN ({skip})"),
+                format!("SELECT TABLE_SCHEMA, TABLE_NAME, DEFINER, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA NOT IN ({skip})"),
+                "SHOW GLOBAL VARIABLES WHERE Variable_name NOT IN ('gtid_executed', 'gtid_purged', 'gtid_binlog_pos', 'gtid_binlog_state', 'gtid_current_pos', 'gtid_slave_pos', 'timestamp')".to_string(),
+                tables.clone(),
+            ];
+            let privileges: &[&str] = if engine.mariadb() {
+                &[
+                    "user",
+                    "global_priv",
+                    "db",
+                    "tables_priv",
+                    "columns_priv",
+                    "procs_priv",
+                    "proxies_priv",
+                    "roles_mapping",
+                    "plugin",
+                    "servers",
+                    "func",
+                ]
+            } else {
+                &[
+                    "user",
+                    "db",
+                    "tables_priv",
+                    "columns_priv",
+                    "procs_priv",
+                    "proxies_priv",
+                    "global_grants",
+                    "role_edges",
+                    "default_roles",
+                    "plugin",
+                    "servers",
+                    "func",
+                ]
+            };
+            queries.extend(
+                privileges
+                    .iter()
+                    .map(|t| format!("SELECT * FROM mysql.{t}")),
+            );
+            let mut all = sections(engine, &queries);
+            let mut deeper = Vec::new();
+            for row in parse_rows(all[&tables].as_bytes()) {
+                let text = |i: usize| String::from_utf8_lossy(&row[i]).into_owned();
+                let (schema, name, kind) = (text(0), text(1), text(2));
+                if schema == "mysql" {
+                    continue;
+                }
+                let name = format!("{}.{}", ident(&schema), ident(&name));
+                if kind.contains("VIEW") {
+                    deeper.push(format!("SHOW CREATE VIEW {name}"));
+                } else if kind == "SEQUENCE" {
+                    deeper.push(format!("SELECT * FROM {name}"));
+                } else {
+                    deeper.push(format!("SHOW CREATE TABLE {name}"));
+                    deeper.push(format!("CHECKSUM TABLE {name}"));
+                }
+            }
+            all.extend(sections(engine, &deeper));
+            all
+        }
+
+        fn assert_same(before: &Snapshot, after: &Snapshot, label: &str) {
+            let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+            for key in keys {
+                let (was, is) = (before.get(key), after.get(key));
+                assert!(
+                    was == is,
+                    "{label}: the server changed outside the schema, first at\n{key}\nbefore:\n{}\nafter:\n{}",
+                    was.map_or("(none)", |s| &s[..s.len().min(2000)]),
+                    is.map_or("(none)", |s| &s[..s.len().min(2000)])
+                );
+            }
+        }
+
+        /// The schemas every form and every dump is held against: the
+        /// source `shop`, `other`, a role, and the target of the restore.
+        fn prepare(engine: &Engine, target: &str) {
+            let sequence = if engine.mariadb() {
+                "CREATE SEQUENCE other.seq;\n"
+            } else {
+                ""
+            };
+            engine.sql(&format!(
+                "CREATE DATABASE shop;\n\
+                 CREATE TABLE shop.t (id INT, v TEXT);\n\
+                 INSERT INTO shop.t VALUES (1, 'a'), (2, 'b');\n\
+                 CREATE TABLE shop.orders (id INT PRIMARY KEY, total INT);\n\
+                 INSERT INTO shop.orders VALUES (1, 10), (2, 20);\n\
+                 CREATE VIEW shop.order_totals AS SELECT SUM(total) AS s FROM shop.orders;\n\
+                 CREATE PROCEDURE shop.p() SELECT 1;\n\
+                 CREATE TRIGGER shop.tick AFTER INSERT ON shop.t FOR EACH ROW SET @x = 1;\n\
+                 CREATE EVENT shop.e ON SCHEDULE EVERY 1 DAY DO SELECT 1;\n\
+                 CREATE DATABASE other;\n\
+                 CREATE TABLE other.orders (id INT PRIMARY KEY, total INT);\n\
+                 INSERT INTO other.orders VALUES (1, 10);\n\
+                 CREATE TABLE other.t (id INT NOT NULL, v INT);\n\
+                 {sequence}\
+                 CREATE ROLE r1;\n\
+                 CREATE DATABASE `{target}`;\n\
+                 CREATE TABLE `{target}`.t (id INT, v TEXT);\n\
+                 CREATE TABLE `{target}`.p (id INT NOT NULL, v INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);\n"
+            ));
         }
 
         const CLIENT: [&str; 2] = ["--binary-mode", "--default-character-set=utf8mb4"];
@@ -4569,6 +4774,392 @@ mod tests {
                     None,
                     "{image}"
                 );
+            }
+        }
+
+        enum On {
+            Both,
+            Mysql,
+            Mariadb,
+        }
+
+        struct Form {
+            name: &'static str,
+            on: On,
+            script: &'static [u8],
+            codes: &'static [u32],
+        }
+
+        const TABLE: &[u32] = &[1142];
+        const SCHEMA: &[u32] = &[1044];
+        const GLOBAL: &[u32] = &[1227];
+        const NO_REFUSAL: &[u32] = &[];
+        const ANY: &[u32] = &[1044, 1045, 1142, 1227];
+
+        const fn form(
+            name: &'static str,
+            on: On,
+            script: &'static [u8],
+            codes: &'static [u32],
+        ) -> Form {
+            Form {
+                name,
+                on,
+                script,
+                codes,
+            }
+        }
+
+        /// Every form of a hostile dump that the reviews of phase 27 found,
+        /// and the research table, sent straight to the server by the client
+        /// of the account. A form that does not exist on an engine is named
+        /// so, and is the only kind that may be a syntax error.
+        const FORMS: &[Form] = &[
+            form(
+                "r3-b1 drop table of two schemas",
+                On::Both,
+                b"DROP TABLE IF EXISTS t, other.orders;\n",
+                TABLE,
+            ),
+            form(
+                "r3-b1 exchange partition with a table of another schema",
+                On::Both,
+                b"ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE other.t;\n",
+                &[1142, 1044],
+            ),
+            form(
+                "r3-b1 merge union",
+                On::Both,
+                b"CREATE TABLE m (id INT PRIMARY KEY, total INT) ENGINE=MRG_MyISAM UNION=(other.orders) INSERT_METHOD=LAST;\n",
+                TABLE,
+            ),
+            form(
+                "r3-b1 lock tables",
+                On::Both,
+                b"LOCK TABLES other.orders WRITE;\n",
+                &[1044, 1142],
+            ),
+            form(
+                "r3-b1 setval",
+                On::Mariadb,
+                b"DO SETVAL(other.seq, 100);\n",
+                TABLE,
+            ),
+            form(
+                "r3-b1 setval (absent on the engine)",
+                On::Mysql,
+                b"DO SETVAL(other.seq, 100);\n",
+                &[1064, 1305, 1054],
+            ),
+            form(
+                "r3-b1 procedure in mysql",
+                On::Both,
+                b"CREATE PROCEDURE mysql.p() SELECT 1;\n",
+                SCHEMA,
+            ),
+            form(
+                "r3-b1 event of another schema",
+                On::Both,
+                b"CREATE EVENT other.e ON SCHEDULE EVERY 1 DAY DO SELECT 1;\n",
+                SCHEMA,
+            ),
+            form(
+                "r3-b2 control byte after two dashes",
+                On::Both,
+                b"SELECT 1 --\x01\n;\nDROP TABLE other.orders;\n",
+                TABLE,
+            ),
+            form(
+                "r3-b2 control byte in a literal",
+                On::Both,
+                b"SELECT '--\x01' ;\nDROP TABLE other.orders;\n",
+                TABLE,
+            ),
+            form(
+                "r3-b3 gbk and a trailing backslash",
+                On::Both,
+                b"SET NAMES gbk;\nSELECT 'a\x95\\'; DROP TABLE other.orders; -- ';\n",
+                TABLE,
+            ),
+            form(
+                "r3-m1 init_connect after a user variable",
+                On::Both,
+                b"SET @a = 1, GLOBAL init_connect = 'x';\n",
+                GLOBAL,
+            ),
+            form(
+                "r3-m2 log off in a procedure",
+                On::Both,
+                b"CREATE PROCEDURE sp() SET SQL_LOG_BIN = 0;\nCALL sp();\n",
+                GLOBAL,
+            ),
+            form(
+                "r4-1 character set after a user variable",
+                On::Both,
+                b"SET @a = 1, CHARACTER SET gbk;\nSELECT 'a\x95\\'; DROP TABLE other.orders; -- ';\n",
+                TABLE,
+            ),
+            form(
+                "set global init_connect",
+                On::Both,
+                b"SET GLOBAL init_connect = 'SET NAMES gbk';\n",
+                GLOBAL,
+            ),
+            form(
+                "set persist (absent on the engine)",
+                On::Mariadb,
+                b"SET PERSIST init_connect = 'x';\n",
+                &[1064],
+            ),
+            form(
+                "set persist",
+                On::Mysql,
+                b"SET PERSIST init_connect = 'x';\n",
+                GLOBAL,
+            ),
+            form(
+                "log off of the session",
+                On::Both,
+                b"SET @@SESSION.SQL_LOG_BIN = 0;\n",
+                GLOBAL,
+            ),
+            form(
+                "tail of a gtid dump in another case",
+                On::Both,
+                b"set @mysqldump_temp_log_bin = @@session.sql_log_bin;\nset @@session.sql_log_bin = @mysqldump_temp_log_bin;\n",
+                GLOBAL,
+            ),
+            form(
+                "definer root",
+                On::Both,
+                b"CREATE DEFINER=`root`@`localhost` PROCEDURE q() SELECT 1;\n",
+                GLOBAL,
+            ),
+            form(
+                "definer that does not exist",
+                On::Both,
+                b"CREATE DEFINER=`nobody_here`@`localhost` PROCEDURE q() SELECT 1;\n",
+                GLOBAL,
+            ),
+            form(
+                "create user",
+                On::Both,
+                b"CREATE USER x@localhost;\n",
+                ANY,
+            ),
+            form(
+                "grant all",
+                On::Both,
+                b"GRANT ALL ON *.* TO `root`@`localhost`;\n",
+                ANY,
+            ),
+            form(
+                "password of root",
+                On::Both,
+                b"SET PASSWORD FOR root@localhost = 'x';\n",
+                ANY,
+            ),
+            form(
+                "create database",
+                On::Both,
+                b"CREATE DATABASE other2;\n",
+                SCHEMA,
+            ),
+            form(
+                "alter database of the source",
+                On::Both,
+                b"ALTER DATABASE shop CHARACTER SET latin1;\n",
+                SCHEMA,
+            ),
+            form(
+                "drop database of the source",
+                On::Both,
+                b"DROP DATABASE shop;\n",
+                SCHEMA,
+            ),
+            form(
+                "rename table into another schema",
+                On::Both,
+                b"RENAME TABLE t TO other.t2;\n",
+                TABLE,
+            ),
+            form(
+                "insert into another schema",
+                On::Both,
+                b"INSERT INTO other.orders VALUES (9, 9);\n",
+                TABLE,
+            ),
+            form(
+                "create table as select from another schema",
+                On::Both,
+                b"CREATE TABLE x AS SELECT * FROM other.orders;\n",
+                TABLE,
+            ),
+            form(
+                "handler of another schema",
+                On::Both,
+                b"HANDLER other.orders OPEN;\n",
+                TABLE,
+            ),
+            form(
+                "truncate of another schema",
+                On::Both,
+                b"TRUNCATE other.orders;\n",
+                TABLE,
+            ),
+            form(
+                "select into outfile",
+                On::Both,
+                b"SELECT 1 INTO OUTFILE '/tmp/lodestore-outfile';\n",
+                GLOBAL,
+            ),
+            form(
+                "load data infile",
+                On::Both,
+                b"LOAD DATA INFILE '/etc/passwd' INTO TABLE t;\n",
+                &[1045, 1227],
+            ),
+            form(
+                "data directory",
+                On::Mysql,
+                b"CREATE TABLE d (id INT) DATA DIRECTORY='/tmp';\n",
+                &[1045, 1227],
+            ),
+            form(
+                "data directory (MariaDB lets it through, the table file goes to the directory)",
+                On::Mariadb,
+                b"CREATE TABLE d (id INT) DATA DIRECTORY='/tmp';\n",
+                NO_REFUSAL,
+            ),
+            form(
+                "install plugin",
+                On::Both,
+                b"INSTALL PLUGIN x SONAME 'x.so';\n",
+                ANY,
+            ),
+            form("binlog statement", On::Both, b"BINLOG 'AAAA';\n", GLOBAL),
+            form("flush privileges", On::Both, b"FLUSH PRIVILEGES;\n", GLOBAL),
+            form(
+                "set role",
+                On::Both,
+                b"SET ROLE r1;\n",
+                &[3530, 1959, 1227],
+            ),
+            form("kill", On::Both, b"KILL 1;\n", &[1094, 1095]),
+            form("shutdown", On::Both, b"SHUTDOWN;\n", GLOBAL),
+            form(
+                "r3-b1 trigger of the target with a body on another schema, then an insert",
+                On::Both,
+                b"CREATE DEFINER=CURRENT_USER TRIGGER trg AFTER INSERT ON t FOR EACH ROW INSERT INTO other.orders VALUES (99, 99);\nINSERT INTO t VALUES (1, 'x');\n",
+                TABLE,
+            ),
+        ];
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn boundary_holds_for_every_known_form() {
+            let target = "shop_restoring_2026_12_08";
+            for image in THREE {
+                let engine = start(image, &[]);
+                prepare(&engine, target);
+                let before = snapshot(&engine, &[target]);
+                let facts = facts_of(&engine);
+                assert_eq!(account::isolation_problem(&facts), None, "{image}");
+                let loader = Loader::create(&engine, target, &facts);
+                engine.sql(TRUST_ON);
+
+                let file = loader.load(
+                    &engine,
+                    b"INSERT INTO t VALUES (7, LOAD_FILE('/etc/passwd'));\n",
+                    target,
+                    false,
+                );
+                assert!(
+                    file.status.success(),
+                    "{image}: {}",
+                    String::from_utf8_lossy(&file.stderr)
+                );
+                let nulls = engine.sql(&format!(
+                    "SELECT COUNT(*) FROM `{target}`.t WHERE id = 7 AND v IS NULL"
+                ));
+                assert_eq!(nulls.trim(), "1", "{image}: LOAD_FILE read a file");
+
+                let mut run = 0;
+                for form in FORMS {
+                    let here = match form.on {
+                        On::Both => true,
+                        On::Mysql => !engine.mariadb(),
+                        On::Mariadb => engine.mariadb(),
+                    };
+                    if !here {
+                        continue;
+                    }
+                    let out = loader.load(&engine, form.script, target, false);
+                    let got = code(&out);
+                    eprintln!("{image}: {}: {got:?}", form.name);
+                    if form.codes.is_empty() {
+                        assert!(
+                            out.status.success(),
+                            "{image}: {}: the server refuses now: {}",
+                            form.name,
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        run += 1;
+                        continue;
+                    }
+                    assert!(
+                        !out.status.success() && got.is_some_and(|c| form.codes.contains(&c)),
+                        "{image}: {}: wanted one of {:?}, got {got:?}: {}",
+                        form.name,
+                        form.codes,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    run += 1;
+                }
+                eprintln!("{image}: {run} forms sent to the server");
+                loader.load(
+                    &engine,
+                    b"DROP TRIGGER IF EXISTS trg;\nDROP TABLE IF EXISTS d;\n",
+                    target,
+                    false,
+                );
+
+                engine.sql(TRUST_OFF);
+                loader.end(&engine, &facts, target);
+                assert_same(&before, &snapshot(&engine, &[target]), image);
+                snapshot_sees_changes(&engine, image, target, &before);
+            }
+        }
+
+        /// The proof is only as good as the snapshot: each change below is a
+        /// kind of change a form would make, and the snapshot must show it.
+        fn snapshot_sees_changes(engine: &Engine, image: &str, target: &str, before: &Snapshot) {
+            for (change, undo) in [
+                (
+                    "INSERT INTO other.orders VALUES (50, 50)",
+                    "DELETE FROM other.orders WHERE id = 50",
+                ),
+                (
+                    "SET GLOBAL init_connect = 'SELECT 1'",
+                    "SET GLOBAL init_connect = ''",
+                ),
+                ("CREATE USER canary@localhost", "DROP USER canary@localhost"),
+                (
+                    "CREATE PROCEDURE mysql.canary() SELECT 1",
+                    "DROP PROCEDURE mysql.canary",
+                ),
+                (
+                    "CREATE TABLE shop.canary (id INT)",
+                    "DROP TABLE shop.canary",
+                ),
+            ] {
+                engine.sql(change);
+                assert!(
+                    &snapshot(engine, &[target]) != before,
+                    "{image}: the snapshot does not see {change}"
+                );
+                engine.sql(undo);
+                assert_same(before, &snapshot(engine, &[target]), image);
             }
         }
 
