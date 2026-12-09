@@ -92,6 +92,8 @@ jobs:
           sudo apt-get install -yq postgresql mariadb-server
           sudo systemctl disable --now postgresql mariadb
       - name: Run the agent tests against real servers
+        env:
+          LODESTORE_DB_FULL: ${{ github.event_name != 'pull_request' && '1' || '' }}
         run: cargo nextest run --locked -p lodestore-agent --run-ignored only --no-fail-fast -E 'test(/^db_pg::/) | test(/^db_mysql::/) | test(/::real_engine::/)'
 
   e2e:
