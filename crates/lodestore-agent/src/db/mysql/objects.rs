@@ -10,7 +10,7 @@ use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 
 use super::account::{HOST, is_load_account};
-use super::filter::{Definer, DefinerEntry, create_digest, recreate_view_sql};
+use super::filter::{Definer, DefinerEntry, create_digest, recreate_view_sql, session_charset_ok};
 use super::restore::safe_property;
 use super::trigger;
 use super::{MyServer, QueryError, query, query_raw};
@@ -784,6 +784,12 @@ pub(super) fn restore_definers(
     let mut given = Vec::with_capacity(defs.len());
     for def in defs.iter() {
         let what = what_of(def);
+        if !session_charset_ok(&def.cs_client) {
+            return Err(format!(
+                "{what} was created in the character set {}, which the restore cannot run it in (big5, cp932, gbk, sjis, gb18030 or one it does not know)",
+                def.cs_client
+            ));
+        }
         let entry = entry_for(def, definers)
             .ok_or_else(|| format!("{what} is not one the dump filter passed"))?;
         let name = match &entry.definer {
@@ -1731,6 +1737,21 @@ mod tests {
         let mut defs = vec![ev];
         let why = restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).unwrap_err();
         assert!(why.contains("event e of s is enabled"), "{why}");
+    }
+
+    #[test]
+    fn restore_definers_refuses_an_object_made_in_a_foreign_charset() {
+        for charset in ["gbk", "sjis", "nonesuch"] {
+            let mut p = routine("p");
+            p.cs_client = charset.into();
+            let entries = [entry_of(&p, app())];
+            let mut defs = vec![p];
+            let why = restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).unwrap_err();
+            assert!(
+                why.contains("procedure p of s") && why.contains(charset),
+                "{why}"
+            );
+        }
     }
 
     #[test]
