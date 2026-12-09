@@ -3,6 +3,7 @@
 //! on any failure the removal of the one schema this job created.
 
 use std::fmt;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -850,6 +851,9 @@ pub(super) async fn stream_into_client(
         .map_err(|e| LoadError::plain(e.to_string()))?;
     let copied = files.dump.copy_into(&mut filter, &cancel).await;
     let (filtered, map) = filter.finish_mapped();
+    if let (Some(sql), Ok(_)) = (&ctx.db().hooks.sql_past_filter, &filtered) {
+        let _ = writer.write_all(format!("\n{sql}\n").as_bytes());
+    }
     let mut ended = verdict(copied, filtered, writer.finish());
     if let Err(err) = &mut ended {
         err.object = err.line.and_then(|line| map.object_at(line));

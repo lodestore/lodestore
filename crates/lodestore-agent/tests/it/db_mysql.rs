@@ -3762,3 +3762,258 @@ async fn db_mysql_load_account_password_never_leaves() {
         assert_eq!(load_accounts(&env), "0", "{case}");
     }
 }
+
+const SMUGGLE: &str = "CREATE DATABASE other; \
+    CREATE TABLE other.orders (id int) ENGINE=InnoDB; \
+    CREATE USER app@localhost; \
+    GRANT ALL ON victim.* TO app@localhost; \
+    GRANT ALL ON victim_copy.* TO app@localhost; \
+    CREATE DATABASE victim; USE victim; \
+    CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB; \
+    CREATE TABLE trail (n int) ENGINE=InnoDB; \
+    INSERT INTO t VALUES (1); \
+    DELIMITER ;;
+    CREATE DEFINER=`root`@`localhost` PROCEDURE p() SQL SECURITY DEFINER INSERT INTO trail VALUES (-1);;
+    CREATE DEFINER=`root`@`localhost` PROCEDURE q() SQL SECURITY INVOKER INSERT INTO trail VALUES (-2);;
+    CREATE DEFINER=`root`@`localhost` TRIGGER tr BEFORE INSERT ON t FOR EACH ROW INSERT INTO trail VALUES (NEW.id);;
+    CREATE DEFINER=`root`@`localhost` EVENT dba_event ON SCHEDULE EVERY 1 HOUR ENABLE DO INSERT INTO trail VALUES (-9);;
+    DELIMITER ;
+    CREATE DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW v AS SELECT id FROM t;";
+
+const SMUGGLED: [(&str, &str); 8] = [
+    (
+        "a procedure made again",
+        "DROP PROCEDURE p; CREATE PROCEDURE p() SQL SECURITY DEFINER INSERT INTO other.orders VALUES (666);",
+    ),
+    (
+        "an event with another body",
+        "ALTER EVENT dba_event DO INSERT INTO other.orders VALUES (666);",
+    ),
+    (
+        "a procedure made to run as its definer",
+        "ALTER PROCEDURE q SQL SECURITY DEFINER;",
+    ),
+    (
+        "a trigger made again",
+        "DROP TRIGGER tr; CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW INSERT INTO other.orders VALUES (666);",
+    ),
+    ("an event enabled", "ALTER EVENT dba_event ENABLE;"),
+    (
+        "one more procedure",
+        "CREATE PROCEDURE extra() INSERT INTO other.orders VALUES (666);",
+    ),
+    (
+        "a view over the process list",
+        "ALTER VIEW v AS SELECT ID FROM information_schema.PROCESSLIST;",
+    ),
+    (
+        "a view with another body over its own schema",
+        "ALTER VIEW v AS SELECT COUNT(*) AS n FROM t;",
+    ),
+];
+
+impl TempMaria {
+    fn try_sql_as(&self, user: &str, sql: &str) -> Result<String, String> {
+        let out = self
+            .client()
+            .arg(format!("--user={user}"))
+            .args(["-e", sql])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+}
+
+/// What a server holds outside the schemas in `skip`: every other schema,
+/// the privilege tables and the global variables.
+fn outside(env: &Env, skip: &[&str]) -> Vec<String> {
+    let mut all: Vec<String> = env
+        .schemas()
+        .into_iter()
+        .filter(|s| !skip.contains(&s.as_str()))
+        .map(|s| format!("{s}: {:?}", my_fingerprint(&env.maria, &s)))
+        .collect();
+    let skipped = skip.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ");
+    for (table, filter) in [
+        ("global_priv", String::new()),
+        ("proxies_priv", String::new()),
+        ("roles_mapping", String::new()),
+        ("db", format!("WHERE Db NOT IN ({skipped})")),
+        ("tables_priv", format!("WHERE Db NOT IN ({skipped})")),
+        ("columns_priv", format!("WHERE Db NOT IN ({skipped})")),
+        ("procs_priv", format!("WHERE Db NOT IN ({skipped})")),
+    ] {
+        all.push(format!(
+            "{table}: {:?}",
+            env.maria.rows(&format!(
+                "SELECT * FROM mysql.{table} {filter} ORDER BY 1, 2, 3"
+            ))
+        ));
+    }
+    all.push(format!(
+        "variables: {:?}",
+        env.maria.rows(
+            "SHOW GLOBAL VARIABLES WHERE Variable_name NOT LIKE 'gtid%' \
+             AND Variable_name NOT IN ('timestamp', 'server_uuid')"
+        )
+    ));
+    all
+}
+
+/// The text the general log got after `from`, with the quotes of names gone.
+fn logged_since(general: &Path, from: u64) -> String {
+    let bytes = std::fs::read(general).unwrap();
+    String::from_utf8_lossy(&bytes[usize::try_from(from).unwrap()..])
+        .replace(['`', '\''], "")
+        .to_uppercase()
+}
+
+const ROOT_DEFINER: &str = "DEFINER=ROOT@LOCALHOST";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_smuggled_sql_never_gets_a_definer() {
+    let env = Env::start(Opts {
+        server: &["--general-log=1", "--general-log-file={dir}/general.log"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(SMUGGLE);
+    let (done, _) = env.backup("victim", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let general = env.maria._dir.path().join("general.log");
+    let size = || std::fs::metadata(&general).unwrap().len();
+    let hub = |sql: &str| env.hub_with(|h| h.sql_past_filter = Some(sql.to_string()));
+
+    for (i, (what, sql)) in SMUGGLED.iter().enumerate() {
+        let before = outside(&env, &["victim_copy"]);
+        let from = size();
+        let done = restore_into(
+            &env.agent,
+            &hub(sql),
+            &format!("new-{i}"),
+            &plan,
+            env.target(&plan, "victim_copy"),
+        )
+        .await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{what}: {done:?}");
+        assert_eq!(
+            done.error_code, "db_definer_not_restored",
+            "{what}: {done:?}"
+        );
+        assert!(
+            !env.schemas().contains(&"victim_copy".to_string()),
+            "{what}"
+        );
+        assert_eq!(load_accounts(&env), "0", "{what}");
+        let logged = logged_since(&general, from);
+        assert!(!logged.contains(ROOT_DEFINER), "{what}");
+        assert_eq!(outside(&env, &["victim_copy"]), before, "{what}");
+    }
+
+    for (i, (what, sql)) in SMUGGLED.iter().take(2).enumerate() {
+        let before = outside(&env, &["victim"]);
+        let live = my_fingerprint(&env.maria, "victim");
+        let from = size();
+        let done = restore_into(
+            &env.agent,
+            &hub(sql),
+            &format!("replace-{i}"),
+            &plan,
+            env.replace_target(&plan, "victim"),
+        )
+        .await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{what}: {done:?}");
+        assert_eq!(
+            done.error_code, "db_definer_not_restored",
+            "{what}: {done:?}"
+        );
+        same_schema(&my_fingerprint(&env.maria, "victim"), &live, what);
+        assert!(
+            env.schemas().iter().all(|s| !s.contains("_restoring_")),
+            "{what}: {:?}",
+            env.schemas()
+        );
+        assert_eq!(load_accounts(&env), "0", "{what}");
+        assert!(
+            !logged_since(&general, from).contains(ROOT_DEFINER),
+            "{what}"
+        );
+        assert_eq!(outside(&env, &["victim"]), before, "{what}");
+    }
+
+    let harmless = "INSERT INTO t VALUES (2);";
+    let source_definers = definers_in(&env, "victim");
+    let wait_ok = |done: &JobFinished| succeeded(done);
+    for (path, schema) in [("new", "victim_copy"), ("replace", "victim")] {
+        let before = outside(&env, &[schema]);
+        let from = size();
+        let target = if path == "new" {
+            env.target(&plan, schema)
+        } else {
+            env.replace_target(&plan, schema)
+        };
+        let done = restore_into(
+            &env.agent,
+            &hub(harmless),
+            &format!("{path}-ok"),
+            &plan,
+            target,
+        )
+        .await;
+        wait_ok(&done);
+        assert_eq!(
+            env.maria
+                .sql(&format!("SELECT GROUP_CONCAT(id) FROM {schema}.t")),
+            "1,2",
+            "{path}: the smuggled statement did not reach the server"
+        );
+        assert_eq!(definers_in(&env, schema), source_definers, "{path}");
+        assert!(
+            logged_since(&general, from).contains(ROOT_DEFINER),
+            "{path}"
+        );
+        let status = env.maria.sql(&format!(
+            "SELECT STATUS FROM information_schema.EVENTS WHERE EVENT_SCHEMA = {}",
+            lit(schema)
+        ));
+        assert_eq!(
+            status,
+            if path == "new" { "DISABLED" } else { "ENABLED" },
+            "{path}"
+        );
+
+        let app = |sql: &str| {
+            env.maria
+                .try_sql_as("app", sql)
+                .unwrap_or_else(|e| panic!("{path}: app: {sql}: {e}"))
+        };
+        app(&format!("CALL {schema}.p()"));
+        app(&format!("CALL {schema}.q()"));
+        app(&format!("INSERT INTO {schema}.t VALUES (5)"));
+        app(&format!("SELECT * FROM {schema}.v"));
+        assert_eq!(
+            env.maria.sql(&format!(
+                "SELECT GROUP_CONCAT(n ORDER BY n) FROM {schema}.trail"
+            )),
+            "-2,-1,2,5",
+            "{path}"
+        );
+        assert_eq!(load_accounts(&env), "0", "{path}");
+        let kept = env
+            .schemas()
+            .into_iter()
+            .find(|s| s.starts_with("victim_before_restore"));
+        assert_eq!(kept.is_some(), path == "replace", "{path}");
+        let skip: Vec<&str> = [Some(schema), kept.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(outside(&env, &skip), before, "{path}");
+    }
+}

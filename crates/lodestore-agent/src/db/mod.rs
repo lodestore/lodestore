@@ -67,6 +67,9 @@ pub struct DbHooks {
     /// after it sent the batch that drops the triggers, and leaves the client
     /// of the batch running.
     pub kill_in_trigger_drop: Option<Duration>,
+    /// SQL a MySQL restore writes to the client of the load after the filter
+    /// is done: bytes that reach the server past the filter.
+    pub sql_past_filter: Option<String>,
     pub step_timeout: Option<Duration>,
     pub delay_after: Option<(&'static str, Duration)>,
     pub swap_attempts: Option<u32>,
