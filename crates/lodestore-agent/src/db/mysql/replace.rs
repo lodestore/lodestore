@@ -185,17 +185,14 @@ fn foreign_charsets(live: &Catalog, restored: &Catalog) -> Option<String> {
     ))
 }
 
-/// The objects whose text `build` and `journal` would refuse for a command of
-/// the `mysql` client, named, for the refusal before anything changes. It
-/// reads the bytes `build` writes: the schema each object is created in, the
-/// trigger after `requalify`.
+/// The objects whose text `build` would refuse for a command of the `mysql`
+/// client, named, for the refusal before anything changes. It reads the bytes
+/// `build` writes: the schema each object is created in, the trigger after
+/// `requalify`. Events move by rename and reach the journal only as comments.
 fn client_command_objects(live: &Catalog, restored: &Catalog, names: &Names) -> Option<String> {
     let offends = |def: &Def, schema: &str| {
-        if def.kind == Kind::Event {
-            refuse_client_commands(&def.stmt).is_err()
-        } else {
-            script_text(def, schema).is_ok_and(|text| refuse_client_commands(&text).is_err())
-        }
+        def.kind != Kind::Event
+            && script_text(def, schema).is_ok_and(|text| refuse_client_commands(&text).is_err())
     };
     let found: Vec<String> = [
         (live, names.before.as_str(), ""),
@@ -1891,9 +1888,9 @@ mod tests {
             "CREATE VIEW evil_view AS SELECT 1 --\x01 x",
         ));
         let why = client_command_objects(&live, &restored, &names()).unwrap();
-        assert!(why.starts_with("3 objects"), "{why}");
+        assert!(why.starts_with("2 objects"), "{why}");
         assert!(why.contains("`evil`,"), "{why}");
-        assert!(why.contains("`evil_event`"), "{why}");
+        assert!(!why.contains("evil_event"), "{why}");
         assert!(why.contains("`evil_view` in the snapshot"), "{why}");
         assert!(!why.contains("fine") && !why.contains("`ok`"), "{why}");
         assert!(why.contains("stops before anything changes"), "{why}");

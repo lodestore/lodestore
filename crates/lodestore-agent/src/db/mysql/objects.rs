@@ -955,8 +955,7 @@ pub(super) fn journal(
                 )
                 .as_bytes(),
             );
-            refuse_client_commands(&def.stmt)
-                .map_err(|e| format!("event {} of {}: {e}", def.name, def.schema))?;
+            // Only comment lines: the client skips each whole, commands and all.
             for line in def.stmt.split(|&b| b == b'\n') {
                 out.extend_from_slice(b"--   ");
                 out.extend_from_slice(line);
@@ -1078,31 +1077,33 @@ mod tests {
     }
 
     #[test]
-    fn journal_refuses_an_event_with_client_commands() {
-        let catalog = |stmt: &[u8]| Catalog {
+    fn journal_keeps_the_text_of_an_event_in_comment_lines() {
+        let hostile = Catalog {
             tables: Vec::new(),
-            defs: vec![def(Kind::Event, "s", "ev", stmt)],
+            defs: vec![def(
+                Kind::Event,
+                "s",
+                "ev",
+                b"CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DO SELECT 'a\nDELIMITER ;\n\\d ;\nb'",
+            )],
         };
         let empty = Catalog {
             tables: Vec::new(),
             defs: Vec::new(),
         };
-        let write = |live: &Catalog, restored: &Catalog| {
-            journal(
-                "job",
-                ("s", "s_tmp", "s_before"),
-                ("utf8mb4_general_ci", "utf8mb4_general_ci"),
-                live,
-                restored,
-            )
-        };
-        let hostile = catalog(b"CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DO SELECT 1 \\d ;");
-        let honest = catalog(b"CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DO SELECT 1");
-        let why = write(&hostile, &empty).unwrap_err();
-        assert!(why.contains("event ev of s"), "{why}");
-        let why = write(&empty, &hostile).unwrap_err();
-        assert!(why.contains("event ev of s"), "{why}");
-        assert!(write(&honest, &honest).is_ok());
+        let text = journal(
+            "job",
+            ("s", "s_tmp", "s_before"),
+            ("utf8mb4_general_ci", "utf8mb4_general_ci"),
+            &hostile,
+            &empty,
+        )
+        .unwrap();
+        let text = String::from_utf8(text).unwrap();
+        for needle in ["DELIMITER ;", "\\d ;", "b'"] {
+            let line = text.lines().find(|l| l.contains(needle)).unwrap();
+            assert!(line.starts_with("--   "), "{line}");
+        }
     }
 
     #[test]
