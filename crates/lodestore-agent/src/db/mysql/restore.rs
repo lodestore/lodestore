@@ -3,6 +3,7 @@
 //! on any failure the removal of the one schema this job created.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use lodestore_format::db::DbEngine;
@@ -11,8 +12,12 @@ use lodestore_proto::agent::v1::{
 };
 
 use super::account::{self, LoadAccount, Removal, ServerFacts};
-use super::filter::{Client, FilterReport, RestoreFilter};
-use super::{MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query};
+use super::filter::{Client, DefinerEntry, FilterReport, RestoreFilter};
+use super::objects::{self, Kind, SCRIPT_OPTIONS};
+use super::{
+    MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query,
+    query_raw, text_of,
+};
 use crate::db::clients::{MyClients, mysql_clients};
 use crate::db::process::{ChildWriter, RunError};
 use crate::db::quote::{mysql_ident, mysql_text};
@@ -120,6 +125,9 @@ struct Unwind<'a> {
     options: PathBuf,
     /// The temporary account, once the record names it as the job's own.
     account: Option<&'a str>,
+    /// `Some(false)` while the agent has `log_bin_trust_function_creators`
+    /// raised: the value to put back.
+    trust_orig: Option<bool>,
 }
 
 impl Unwind<'_> {
@@ -135,14 +143,30 @@ impl Unwind<'_> {
                     &self.options,
                     account,
                     self.name,
-                    None,
+                    self.trust_orig,
                     self.facts,
                 )
                 .await
             }
             None => {
                 account::remove_options(&self.options);
-                Ok(())
+                match self.trust_orig {
+                    Some(false) => query(
+                        self.server,
+                        self.clients,
+                        account::trust_off_sql(),
+                        QUERY_TIMEOUT,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| {
+                        format!(
+                            "log_bin_trust_function_creators could not be set back to 0 ({})",
+                            e.text()
+                        )
+                    }),
+                    _ => Ok(()),
+                }
             }
         };
         let name = self.name;
@@ -182,11 +206,95 @@ impl Unwind<'_> {
     }
 }
 
+/// The first trigger or function of the dump, as the filter sees it, read
+/// through the filter into nothing. The dump is read once more, and only
+/// where a load could not be allowed to start before this is known.
+pub(super) async fn dump_creates_functions(
+    files: &mut PlanFiles<'_>,
+    source: &str,
+    name: &str,
+    client: Client,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let mut filter =
+        RestoreFilter::new(std::io::sink(), source, name, client).map_err(|e| e.to_string())?;
+    let read = files.dump.read_into(&mut filter, cancel, false).await;
+    let filtered = filter.finish();
+    if let Err(copy) = read {
+        return Err(copy.error_message);
+    }
+    let report = filtered.map_err(|e| e.to_string())?;
+    Ok(report
+        .definers
+        .iter()
+        .find(|e| matches!(e.kind, Kind::Trigger | Kind::Function))
+        .map(|e| {
+            let name: String = e
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            format!("{} {name}", e.kind.show().to_lowercase())
+        }))
+}
+
+/// What the load made, as the server shows it, judged against what the
+/// filter let through; the definers the dump had are put in the definitions.
+/// Runs while the account of the load still has its rights, so that a view
+/// the server prints other than the filter passed it is made again by that
+/// account and compared in the state it was read in. Nothing here changes
+/// an object but a view, and only under the account of the load.
+async fn judge_objects(
+    server: &MyServer,
+    load_server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+    load: &str,
+    definers: &[DefinerEntry],
+) -> Result<objects::Catalog, String> {
+    let views_before =
+        objects::recreate_views(server, load_server, clients, name, definers).await?;
+    let mut catalog = objects::read(server, clients, name, CREATE_TIMEOUT).await?;
+    objects::restore_definers(&mut catalog.defs, definers, load, &views_before)?;
+    Ok(catalog)
+}
+
+/// Makes the objects of the schema again, by the login of the agent, with
+/// the definers `judge_objects` put in them.
+async fn redefine_objects(
+    server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+    catalog: &objects::Catalog,
+) -> Result<(), String> {
+    let sql = format!(
+        "SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY {};\n",
+        mysql_text(name)
+    );
+    let rows = query(server, clients, &sql, QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    let collation = rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|f| text_of(f))
+        .filter(|c| safe_property(c))
+        .ok_or_else(|| "the server did not name the collation of the schema".to_string())?;
+    let defs: Vec<&objects::Def> = catalog.defs.iter().collect();
+    let script = objects::redefine(name, collation, &defs)?;
+    query_raw(server, clients, &script, &SCRIPT_OPTIONS, CREATE_TIMEOUT)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.text())
+}
+
 pub(crate) async fn restore_new(
     ctx: &JobCtx,
     target: &DatabaseTarget,
     files: PlanFiles<'_>,
 ) -> Result<DatabaseRestoreResult, Refused> {
+    let mut files = files;
     let db = ctx.db();
     let name = target.database.clone();
     let create = create_sql(&name, &files)?;
@@ -219,6 +327,32 @@ pub(crate) async fn restore_new(
                 "The server would give the account that loads the dump more than the schema {name}: {why}. Nothing was restored."
             ),
         ));
+    }
+    let source = files.meta.database.clone();
+    let statement = facts.binlog_format.eq_ignore_ascii_case("STATEMENT");
+    let window = facts.log_bin && !facts.trust && !statement;
+    if facts.log_bin && !facts.trust && statement {
+        let client = if server.mariadb {
+            Client::Mariadb
+        } else {
+            Client::Mysql
+        };
+        let first = dump_creates_functions(&mut files, &source, &name, client, &ctx.cancel_flag())
+            .await
+            .map_err(|why| {
+                refuse(
+                    "db_restore_failed",
+                    &format!("The restore into {name} failed: {why}"),
+                )
+            })?;
+        if let Some(object) = first {
+            return Err(refuse(
+                "db_binlog_statement",
+                &format!(
+                    "The dump creates the {object}, and this server writes a binary log with binlog_format STATEMENT and log_bin_trust_function_creators 0, so the account that loads the dump cannot create it and the agent does not raise the flag in this mode. Set binlog_format to ROW or MIXED, or load the dump by hand (#recovery-by-hand). Nothing was restored."
+                ),
+            ));
+        }
     }
     let acct = LoadAccount::generate().map_err(|e| refuse("db_restore_failed", &e))?;
     query(&server, &clients, &create, CREATE_TIMEOUT)
@@ -265,7 +399,41 @@ pub(crate) async fn restore_new(
         facts: &facts,
         options: options.clone(),
         account: Some(&acct.name),
+        trust_orig: None,
     };
+    if window {
+        // The record names the value to put back before the server changes.
+        record.trust_orig = Some(false);
+        if let Err(e) = records.write(&mut record) {
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    &format!("The agent cannot record the restore on this host ({e}), so it did not start it."),
+                )
+                .await);
+        }
+        unwind.trust_orig = Some(false);
+        if let Err(e) = query(&server, &clients, account::trust_on_sql(), QUERY_TIMEOUT).await {
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    &format!(
+                        "log_bin_trust_function_creators could not be raised for the load: {}",
+                        e.text()
+                    ),
+                )
+                .await);
+        }
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_function_creators_trusted",
+            b"",
+            "",
+            &format!(
+                "binary logging is on, so the agent set log_bin_trust_function_creators to 1 for the load and the re-creation of the objects of {name} and sets it back to 0 after; while it is 1, accounts without SUPER may create functions and triggers on this server."
+            ),
+        );
+    }
     if facts.wsrep_on {
         ctx.event(
             JobEventLevel::Warning,
@@ -321,9 +489,22 @@ pub(crate) async fn restore_new(
         return Err(refuse("agent_stopped", "Stopped by a test hook."));
     }
 
-    let source = files.meta.database.clone();
     let loader = account::load_server(&server, options.clone(), &acct.name);
     let ended = stream_into_client(ctx, &loader, &clients, &source, &name, files).await;
+    let judged = match &ended {
+        Ok(report) => {
+            judge_objects(
+                &server,
+                &loader,
+                &clients,
+                &name,
+                &acct.name,
+                &report.definers,
+            )
+            .await
+        }
+        Err(_) => Err("the dump was not loaded".to_string()),
+    };
     let sealed = account::seal(&server, &clients, &acct.name, &name, &facts).await;
     account::remove_options(&options);
     let ended = match (ended, sealed) {
@@ -344,6 +525,26 @@ pub(crate) async fn restore_new(
                 .await);
         }
     };
+
+    let not_restored = |why: String| {
+        format!(
+            "The objects of {name} did not get the definers the dump had: {}",
+            acct.hide(&why)
+        )
+    };
+    let catalog = match judged {
+        Ok(catalog) => catalog,
+        Err(why) => {
+            return Err(unwind
+                .refused("db_definer_not_restored", &not_restored(why))
+                .await);
+        }
+    };
+    if let Err(why) = redefine_objects(&server, &clients, &name, &catalog).await {
+        return Err(unwind
+            .refused("db_definer_not_restored", &not_restored(why))
+            .await);
+    }
 
     let removal = account::drop_if_unreferenced(&server, &clients, &acct.name, &facts).await;
     let kept = match removal {
@@ -383,6 +584,26 @@ pub(crate) async fn restore_new(
                 acct.hide(&why)
             ),
         );
+    }
+
+    if unwind.trust_orig.is_some() {
+        match query(&server, &clients, account::trust_off_sql(), QUERY_TIMEOUT).await {
+            Ok(_) => {
+                unwind.trust_orig = None;
+                record.trust_orig = None;
+            }
+            Err(e) => {
+                return Err(unwind
+                    .refused(
+                        "db_restore_failed",
+                        &format!(
+                            "log_bin_trust_function_creators could not be set back to 0: {}",
+                            e.text()
+                        ),
+                    )
+                    .await);
+            }
+        }
     }
 
     // The dump went in whole. The record says so before it goes, so that an

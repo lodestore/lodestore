@@ -3,23 +3,27 @@
 //! that create them again. Definitions are bytes: an object keeps the text it
 //! was created with in the character set of the session that created it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 
+use super::account::{HOST, is_load_account};
+use super::filter::{Definer, DefinerEntry, create_digest, recreate_view_sql};
 use super::restore::safe_property;
 use super::trigger;
 use super::{MyServer, QueryError, query, query_raw};
 use crate::db::clients::MyClients;
-use crate::db::quote::{mysql_ident, mysql_text};
+use crate::db::quote::{mysql_account, mysql_ident, mysql_text};
 
 pub(super) const MAX_OBJECTS: usize = 10_000;
 pub(super) const MAX_JOURNAL_BYTES: usize = 16 << 20;
 const OBJECTS_VERSION: u32 = 1;
 const BATCH: usize = 20;
 const MAX_SQL_MODE: usize = 1024;
+const RECREATE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const SCRIPT_OPTIONS: [&str; 2] = ["--default-character-set=utf8mb4", "--binary-mode"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
@@ -31,7 +35,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn show(self) -> &'static str {
+    pub(super) fn show(self) -> &'static str {
         match self {
             Kind::Trigger => "TRIGGER",
             Kind::View => "VIEW",
@@ -335,10 +339,10 @@ fn quoted_end(text: &[u8]) -> Option<usize> {
     None
 }
 
-/// The definer a definition names, as the text of it: `` `user`@`host` ``
-/// or, for a role of MariaDB, `` `role` ``. The text is taken from what the
-/// server printed and nothing else.
-fn definer_text(stmt: &[u8]) -> Option<&str> {
+/// Where the definer a definition names stands in it: `` `user`@`host` `` or,
+/// for a role of MariaDB, `` `role` ``. Taken from what the server printed
+/// and nothing else.
+fn definer_span(stmt: &[u8]) -> Option<std::ops::Range<usize>> {
     let mut rest = stmt.strip_prefix(b"CREATE ")?;
     if let Some(after) = rest.strip_prefix(b"ALGORITHM=") {
         let word = after.iter().position(|&b| b == b' ')?;
@@ -351,7 +355,13 @@ fn definer_text(stmt: &[u8]) -> Option<&str> {
         Some(b' ') => user,
         _ => return None,
     };
-    std::str::from_utf8(&rest[..end]).ok()
+    let start = stmt.len() - rest.len();
+    Some(start..start + end)
+}
+
+/// The definer a definition names, as the text of it.
+fn definer_text(stmt: &[u8]) -> Option<&str> {
+    std::str::from_utf8(&stmt[definer_span(stmt)?]).ok()
 }
 
 /// `DEFINER = \`user\`@\`host\` ` for a definition that names its definer,
@@ -603,6 +613,21 @@ pub(super) fn recreate_locked(schema: &str, defs: &[&Def]) -> Result<Vec<u8>, St
 }
 
 fn build(schema: &str, switch_to: Option<&str>, defs: &[&Def]) -> Result<Vec<u8>, String> {
+    // A trigger names its schema before a dot if it was created so.
+    build_with(schema, switch_to, defs, &|def| {
+        Ok(vec![script_text(def, schema)?])
+    })
+}
+
+type Statements = Vec<Vec<u8>>;
+
+/// `build` with the statements each object is made by given by `shape`.
+fn build_with(
+    schema: &str,
+    switch_to: Option<&str>,
+    defs: &[&Def],
+    shape: &dyn Fn(&Def) -> Result<Statements, String>,
+) -> Result<Vec<u8>, String> {
     let final_coll = switch_to.unwrap_or_default();
     let ident = mysql_ident(schema).map_err(|e| e.to_string())?;
     let mut out = format!("SET @lodestore_mode = @@SESSION.sql_mode;\nUSE {ident};\n").into_bytes();
@@ -629,30 +654,218 @@ fn build(schema: &str, switch_to: Option<&str>, defs: &[&Def]) -> Result<Vec<u8>
             )
             .as_bytes(),
         );
-        // A trigger names its schema before a dot if it was created so.
-        let stmt = script_text(def, schema)?;
-        refuse_client_commands(&stmt).map_err(|e| {
-            format!(
-                "{} {} of {}: {e}",
-                def.kind.show().to_lowercase(),
-                def.name,
-                def.schema
-            )
-        })?;
-        let end = delimiter(&stmt);
-        out.extend_from_slice(b"DELIMITER ");
-        out.extend_from_slice(&end);
-        out.push(b'\n');
-        out.extend_from_slice(&stmt);
-        out.push(b'\n');
-        out.extend_from_slice(&end);
-        out.extend_from_slice(
-            b"\nDELIMITER ;\nSET NAMES utf8mb4;\nSET SESSION sql_mode = @lodestore_mode;\n",
-        );
+        for stmt in shape(def)? {
+            push_statement(&mut out, def, &stmt)?;
+        }
+        out.extend_from_slice(b"SET NAMES utf8mb4;\nSET SESSION sql_mode = @lodestore_mode;\n");
     }
     if switch_to.is_some() && current != final_coll {
         out.extend_from_slice(format!("ALTER DATABASE {ident} COLLATE {final_coll};\n").as_bytes());
     }
+    Ok(out)
+}
+
+/// One statement of a script under a delimiter that is not in it. The only
+/// place a text reaches the `mysql` client of a script: it goes through
+/// `refuse_client_commands` first.
+fn push_statement(out: &mut Vec<u8>, def: &Def, stmt: &[u8]) -> Result<(), String> {
+    refuse_client_commands(stmt).map_err(|e| {
+        format!(
+            "{} {} of {}: {e}",
+            def.kind.show().to_lowercase(),
+            def.name,
+            def.schema
+        )
+    })?;
+    let end = delimiter(stmt);
+    out.extend_from_slice(b"DELIMITER ");
+    out.extend_from_slice(&end);
+    out.push(b'\n');
+    out.extend_from_slice(stmt);
+    out.push(b'\n');
+    out.extend_from_slice(&end);
+    out.extend_from_slice(b"\nDELIMITER ;\n");
+    Ok(())
+}
+
+/// `stmt` with the definer the dump had in place of the account that loaded
+/// it. The new definer is built from the filter's report, never from bytes of
+/// the statement; the old one must be the account of the load.
+pub(super) fn with_definer(stmt: &[u8], load: &str, definer: &Definer) -> Result<Vec<u8>, String> {
+    let span = definer_span(stmt)
+        .ok_or_else(|| "the definer of an object is not in a form the agent knows".to_string())?;
+    let own = mysql_account(load, HOST).map_err(|e| e.to_string())?;
+    if stmt[span.clone()] != *own.as_bytes() {
+        return Err("the definer of the object is not the account that loaded the dump".into());
+    }
+    let new = match definer {
+        Definer::Account { user, host } => mysql_account(user, host),
+        Definer::Role(role) => mysql_ident(role),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut out = stmt[..span.start].to_vec();
+    out.extend_from_slice(new.as_bytes());
+    out.extend_from_slice(&stmt[span.end..]);
+    Ok(out)
+}
+
+/// What the dump filter recorded of `def`: the name as it stands, or, if no
+/// entry has it, the one entry that has it but for ASCII case.
+fn entry_for<'a>(def: &Def, definers: &'a [DefinerEntry]) -> Option<&'a DefinerEntry> {
+    let of_kind = || definers.iter().filter(|e| e.kind == def.kind);
+    if let Some(exact) = of_kind().find(|e| e.name == def.name) {
+        return Some(exact);
+    }
+    let mut same = of_kind().filter(|e| e.name.eq_ignore_ascii_case(&def.name));
+    let first = same.next()?;
+    same.next().is_none().then_some(first)
+}
+
+fn what_of(def: &Def) -> String {
+    format!(
+        "{} {} of {}",
+        def.kind.show().to_lowercase(),
+        def.name,
+        def.schema
+    )
+}
+
+/// Makes the views of `schema` whose `SHOW CREATE VIEW` does not hash like
+/// the statement the filter passed again from that statement, under the
+/// account that loaded the dump (D-19). Returns what each of them showed
+/// before. Root never runs this text.
+pub(super) async fn recreate_views(
+    server: &MyServer,
+    load: &MyServer,
+    clients: &MyClients,
+    schema: &str,
+    definers: &[DefinerEntry],
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut before = BTreeMap::new();
+    if !definers.iter().any(|e| e.kind == Kind::View) {
+        return Ok(before);
+    }
+    let catalog = read(server, clients, schema, RECREATE_TIMEOUT).await?;
+    for def in catalog.of(Kind::View) {
+        let Some(entry) = entry_for(def, definers) else {
+            continue;
+        };
+        if create_digest(def.kind, &def.stmt).is_ok_and(|digest| digest == entry.digest) {
+            continue;
+        }
+        let sql = recreate_view_sql(schema, entry, &def.cs_client, &def.coll_conn)?;
+        query_raw(load, clients, &sql, &SCRIPT_OPTIONS, RECREATE_TIMEOUT)
+            .await
+            .map_err(|e| {
+                format!(
+                    "view {} could not be re-created from the statement the dump filter passed: {}",
+                    def.name,
+                    e.text()
+                )
+            })?;
+        before.insert(def.name.clone(), def.stmt.clone());
+    }
+    Ok(before)
+}
+
+/// Gives `defs`, as the server shows them after the load, the definers the
+/// dump had. Everything is judged before any of it is changed: an object
+/// the filter did not pass, one whose text is not the one it hashed, an
+/// enabled event or a definer that is an account of a restore is an error.
+/// A view that does not hash alike is taken if it shows as the text the
+/// filter passed after it was made again from it (`views_before`).
+pub(super) fn restore_definers(
+    defs: &mut [Def],
+    definers: &[DefinerEntry],
+    load: &str,
+    views_before: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let mut given = Vec::with_capacity(defs.len());
+    for def in defs.iter() {
+        let what = what_of(def);
+        let entry = entry_for(def, definers)
+            .ok_or_else(|| format!("{what} is not one the dump filter passed"))?;
+        let name = match &entry.definer {
+            Definer::Account { user, .. } => user,
+            Definer::Role(role) => role,
+        };
+        if is_load_account(name) {
+            return Err(format!(
+                "{what} names an account that loads a restore as its definer"
+            ));
+        }
+        let same = create_digest(def.kind, &def.stmt).is_ok_and(|digest| digest == entry.digest);
+        if !same {
+            if def.kind != Kind::View {
+                return Err(format!(
+                    "{what} differs from the statement the dump filter passed"
+                ));
+            }
+            match views_before.get(&def.name) {
+                Some(shown) if *shown == def.stmt => {}
+                Some(_) => {
+                    return Err(format!(
+                        "{what} differs after it was re-created from the statement the dump filter passed"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{what} differs from the statement the dump filter passed and was not re-created"
+                    ));
+                }
+            }
+        }
+        if def.kind == Kind::Event && def.enabled {
+            return Err(format!(
+                "{what} is enabled; the dump filter makes events disabled"
+            ));
+        }
+        given.push(
+            with_definer(&def.stmt, load, &entry.definer).map_err(|e| format!("{what}: {e}"))?,
+        );
+    }
+    for (def, stmt) in defs.iter_mut().zip(given) {
+        def.stmt = stmt;
+    }
+    Ok(())
+}
+
+/// The script that makes `defs` of a restored schema again with the
+/// definers they now name. Views are replaced, routines are dropped and made,
+/// triggers are all dropped before any is made, and an event only gets its
+/// definer and stays disabled: its body does not go through the client.
+pub(super) fn redefine(schema: &str, final_coll: &str, defs: &[&Def]) -> Result<Vec<u8>, String> {
+    let ident = mysql_ident(schema).map_err(|e| e.to_string())?;
+    let name_of = |def: &Def| mysql_ident(&def.name).map_err(|e| e.to_string());
+    let mut out = Vec::new();
+    for def in defs.iter().filter(|d| d.kind == Kind::Trigger) {
+        let drop = format!("DROP TRIGGER {ident}.{};", name_of(def)?);
+        push_statement(&mut out, def, drop.as_bytes())?;
+    }
+    let made = build_with(schema, Some(final_coll), defs, &|def| {
+        let word = def.kind.show();
+        Ok(match def.kind {
+            Kind::View => {
+                let mut stmt = b"CREATE OR REPLACE ".to_vec();
+                stmt.extend_from_slice(&def.stmt["CREATE ".len()..]);
+                vec![stmt]
+            }
+            Kind::Procedure | Kind::Function => vec![
+                format!("DROP {word} {ident}.{};", name_of(def)?).into_bytes(),
+                def.stmt.clone(),
+            ],
+            Kind::Trigger => vec![script_text(def, schema)?],
+            Kind::Event => vec![
+                format!(
+                    "ALTER {}EVENT {ident}.{} DISABLE;",
+                    definer_clause(&def.stmt)?,
+                    name_of(def)?
+                )
+                .into_bytes(),
+            ],
+        })
+    })?;
+    out.extend_from_slice(&made);
     Ok(out)
 }
 
@@ -1369,5 +1582,295 @@ mod tests {
         ] {
             assert!(text.contains(needle), "{needle} in {text}");
         }
+    }
+
+    const LOAD: &str = "lodestore_r_0123456789abcdef0123";
+
+    fn show(kind: Kind, name: &str, rest: &str) -> Def {
+        let head = match kind {
+            Kind::View => "CREATE ALGORITHM=UNDEFINED DEFINER=",
+            _ => "CREATE DEFINER=",
+        };
+        let mut d = def(
+            kind,
+            "s",
+            name,
+            format!("{head}`{LOAD}`@`localhost` {rest}").as_bytes(),
+        );
+        d.enabled = false;
+        d
+    }
+
+    fn routine(name: &str) -> Def {
+        show(
+            Kind::Procedure,
+            name,
+            &format!("PROCEDURE `{name}`() SELECT 1"),
+        )
+    }
+
+    fn entry_of(def: &Def, definer: Definer) -> DefinerEntry {
+        DefinerEntry {
+            kind: def.kind,
+            name: def.name.clone(),
+            definer,
+            digest: create_digest(def.kind, &def.stmt).unwrap(),
+            text: None,
+        }
+    }
+
+    fn app() -> Definer {
+        Definer::Account {
+            user: "app".into(),
+            host: "%".into(),
+        }
+    }
+
+    #[test]
+    fn with_definer_puts_the_definer_of_the_dump_in_the_same_place() {
+        let p = routine("p");
+        let out = with_definer(&p.stmt, LOAD, &app()).unwrap();
+        assert_eq!(out, b"CREATE DEFINER=`app`@`%` PROCEDURE `p`() SELECT 1");
+        let v = show(Kind::View, "v", "SQL SECURITY DEFINER VIEW `v` AS select 1");
+        let out = with_definer(&v.stmt, LOAD, &app()).unwrap();
+        assert_eq!(
+            out,
+            b"CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1"
+        );
+        let out = with_definer(&p.stmt, LOAD, &Definer::Role("app_role".into())).unwrap();
+        assert_eq!(out, b"CREATE DEFINER=`app_role` PROCEDURE `p`() SELECT 1");
+    }
+
+    #[test]
+    fn with_definer_takes_only_the_account_of_the_load() {
+        let other = b"CREATE DEFINER=`root`@`localhost` PROCEDURE `p`() SELECT 1";
+        assert!(with_definer(other, LOAD, &app()).is_err());
+        let other = b"CREATE PROCEDURE `p`() SELECT 1";
+        assert!(with_definer(other, LOAD, &app()).is_err());
+        let p = routine("p");
+        let odd = Definer::Account {
+            user: "a`b".into(),
+            host: "h".into(),
+        };
+        let out = with_definer(&p.stmt, LOAD, &odd).unwrap();
+        assert!(out.starts_with(b"CREATE DEFINER=`a``b`@`h` PROCEDURE"));
+    }
+
+    #[test]
+    fn restore_definers_gives_every_object_its_definer() {
+        let mut defs = vec![routine("p"), routine("q")];
+        let entries: Vec<_> = defs.iter().map(|d| entry_of(d, app())).collect();
+        restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).unwrap();
+        assert!(
+            defs.iter()
+                .all(|d| d.stmt.starts_with(b"CREATE DEFINER=`app`@`%` "))
+        );
+    }
+
+    #[test]
+    fn restore_definers_matches_a_name_by_case_only_when_one_entry_has_it() {
+        let mut defs = vec![routine("Pp")];
+        let mut entry = entry_of(&defs[0], app());
+        entry.name = "pp".into();
+        restore_definers(
+            &mut defs,
+            std::slice::from_ref(&entry),
+            LOAD,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut defs = vec![routine("Pp")];
+        let mut second = entry.clone();
+        second.name = "pP".into();
+        let why =
+            restore_definers(&mut defs, &[entry, second], LOAD, &BTreeMap::new()).unwrap_err();
+        assert!(why.contains("procedure Pp of s"), "{why}");
+    }
+
+    #[test]
+    fn restore_definers_refuses_an_object_the_filter_did_not_pass() {
+        let mut defs = vec![routine("p")];
+        let why = restore_definers(&mut defs, &[], LOAD, &BTreeMap::new()).unwrap_err();
+        assert!(why.contains("procedure p of s"), "{why}");
+    }
+
+    #[test]
+    fn restore_definers_refuses_the_account_of_a_restore_as_a_definer() {
+        let mut defs = vec![routine("p")];
+        let hidden = Definer::Account {
+            user: "lodestore_r_ffffffffffffffffffff".into(),
+            host: "localhost".into(),
+        };
+        let entries = [entry_of(&defs[0], hidden)];
+        let why = restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).unwrap_err();
+        assert!(why.contains("procedure p of s"), "{why}");
+    }
+
+    #[test]
+    fn restore_definers_refuses_a_changed_body() {
+        let mut defs = vec![routine("p")];
+        let entries = [entry_of(&defs[0], app())];
+        defs[0].stmt = b"CREATE DEFINER=`lodestore_r_0123456789abcdef0123`@`localhost` PROCEDURE `p`() SELECT 2".to_vec();
+        let why = restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).unwrap_err();
+        assert!(
+            why.contains("procedure p of s differs from the statement the dump filter passed"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn restore_definers_refuses_an_enabled_event() {
+        let mut ev = show(
+            Kind::Event,
+            "e",
+            "EVENT `e` ON SCHEDULE EVERY 1 DAY ON COMPLETION NOT PRESERVE DISABLE DO SELECT 1",
+        );
+        let entries = [entry_of(&ev, app())];
+        ev.enabled = true;
+        let mut defs = vec![ev];
+        let why = restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).unwrap_err();
+        assert!(why.contains("event e of s is enabled"), "{why}");
+    }
+
+    #[test]
+    fn restore_definers_changes_nothing_on_refusal() {
+        let mut defs = vec![routine("p"), routine("q")];
+        let entries = [entry_of(&defs[0], app())];
+        let before = defs.clone();
+        assert!(restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).is_err());
+        assert_eq!(defs, before);
+    }
+
+    fn view_pair() -> (Def, DefinerEntry) {
+        let text = show(Kind::View, "v", "SQL SECURITY DEFINER VIEW `v` AS select 1");
+        let mut entry = entry_of(&text, app());
+        // The server prints the view with the schema before its tables.
+        entry.digest = create_digest(Kind::View, b"CREATE ALGORITHM=UNDEFINED DEFINER=CURRENT_USER SQL SECURITY DEFINER VIEW `v` AS select 2").unwrap();
+        (text, entry)
+    }
+
+    #[test]
+    fn restore_definers_takes_a_view_equal_after_recreation() {
+        let (view, entry) = view_pair();
+        let before = BTreeMap::from([("v".to_string(), view.stmt.clone())]);
+        let mut defs = vec![view];
+        restore_definers(&mut defs, &[entry], LOAD, &before).unwrap();
+        assert!(
+            defs[0]
+                .stmt
+                .starts_with(b"CREATE ALGORITHM=UNDEFINED DEFINER=`app`@`%` ")
+        );
+    }
+
+    #[test]
+    fn restore_definers_refuses_a_view_changed_by_recreation() {
+        let (view, entry) = view_pair();
+        let before = BTreeMap::from([("v".to_string(), b"CREATE VIEW other".to_vec())]);
+        let mut defs = vec![view];
+        let why = restore_definers(&mut defs, &[entry], LOAD, &before).unwrap_err();
+        assert!(
+            why.contains("view v of s differs after it was re-created from the statement the dump filter passed"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn restore_definers_refuses_a_view_not_recreated() {
+        let (view, entry) = view_pair();
+        let mut defs = vec![view];
+        let why = restore_definers(&mut defs, &[entry], LOAD, &BTreeMap::new()).unwrap_err();
+        assert!(why.contains("view v of s"), "{why}");
+    }
+
+    fn given(kind: Kind, name: &str, rest: &str) -> Def {
+        let mut d = show(kind, name, rest);
+        d.stmt = with_definer(&d.stmt, LOAD, &app()).unwrap();
+        d
+    }
+
+    #[test]
+    fn redefine_makes_each_kind_by_its_own_statements() {
+        let view = given(Kind::View, "v", "SQL SECURITY DEFINER VIEW `v` AS select 1");
+        let func = given(Kind::Function, "f", "FUNCTION `f`() RETURNS int RETURN 1");
+        let event = given(
+            Kind::Event,
+            "e",
+            "EVENT `e` ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1",
+        );
+        let mut t1 = given(
+            Kind::Trigger,
+            "t1",
+            "TRIGGER `t1` BEFORE INSERT ON `t` FOR EACH ROW SET @a = 1",
+        );
+        t1.table = "t".into();
+        let mut t2 = given(
+            Kind::Trigger,
+            "t2",
+            "TRIGGER `t2` BEFORE INSERT ON `t` FOR EACH ROW SET @a = 2",
+        );
+        t2.table = "t".into();
+        let text = String::from_utf8(
+            redefine("s", "utf8mb4_general_ci", &[&t1, &t2, &view, &func, &event]).unwrap(),
+        )
+        .unwrap();
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+        assert!(at("DROP TRIGGER `s`.`t2`;") < at("CREATE DEFINER=`app`@`%` TRIGGER `t1`"));
+        assert!(at("DROP TRIGGER `s`.`t1`;") < at("CREATE DEFINER=`app`@`%` TRIGGER `t1`"));
+        assert!(
+            at("CREATE DEFINER=`app`@`%` TRIGGER `t1`")
+                < at("CREATE DEFINER=`app`@`%` TRIGGER `t2`")
+        );
+        assert!(text.contains(
+            "CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`app`@`%` SQL SECURITY DEFINER VIEW `v`"
+        ));
+        assert!(at("DROP FUNCTION `s`.`f`;") < at("CREATE DEFINER=`app`@`%` FUNCTION `f`"));
+        assert!(text.contains("ALTER DEFINER = `app`@`%` EVENT `s`.`e` DISABLE;"));
+        assert!(
+            !text.contains("ON SCHEDULE"),
+            "the body of an event does not go in: {text}"
+        );
+    }
+
+    #[test]
+    fn redefine_refuses_client_commands() {
+        let forms = [
+            "SELECT 'a\\d'",
+            "SELECT 'a\\C x'",
+            "SELECT 'a--\u{1}'",
+            "SELECT '\ndelimiter //\n'",
+        ];
+        for form in forms {
+            let rest = format!("PROCEDURE `p`() {form}");
+            let p = given(Kind::Procedure, "p", &rest);
+            let guard = refuse_client_commands(&p.stmt).unwrap_err();
+            let why = redefine("s", "utf8mb4_general_ci", &[&p]).unwrap_err();
+            assert!(
+                why.contains("procedure p of s") && why.contains(&guard),
+                "{form}: {why}"
+            );
+        }
+        let view = given(
+            Kind::View,
+            "v",
+            "SQL SECURITY DEFINER VIEW `v` AS select 'a\\d'",
+        );
+        assert!(redefine("s", "utf8mb4_general_ci", &[&view]).is_err());
+        let trigger = given(
+            Kind::Trigger,
+            "t",
+            "TRIGGER `t` BEFORE INSERT ON `t` FOR EACH ROW SET @a = 'a\\d'",
+        );
+        assert!(redefine("s", "utf8mb4_general_ci", &[&trigger]).is_err());
+        let honest = given(Kind::Procedure, "p", "PROCEDURE `p`() SELECT 'a'");
+        assert!(redefine("s", "utf8mb4_general_ci", &[&honest]).is_ok());
+        let event = given(
+            Kind::Event,
+            "e",
+            "EVENT `e` ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT '\nDELIMITER ;\n\\d'",
+        );
+        assert!(redefine("s", "utf8mb4_general_ci", &[&event]).is_ok());
     }
 }

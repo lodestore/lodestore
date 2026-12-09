@@ -15,7 +15,7 @@ use crate::db::credentials::MyAuth;
 use crate::db::quote::{mysql_account, mysql_grant_db, mysql_text};
 
 const PREFIX: &str = "lodestore_r_";
-const HOST: &str = "localhost";
+pub(super) const HOST: &str = "localhost";
 const PASSWORD_LEN: usize = 40;
 const PASSWORD_ALPHABET: &[u8; 63] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
@@ -395,10 +395,6 @@ pub(super) fn references_sql(name: &str) -> String {
     )
 }
 
-#[expect(
-    dead_code,
-    reason = "the window of the flag is opened by the load of objects"
-)]
 pub(super) fn trust_on_sql() -> &'static str {
     "SET GLOBAL log_bin_trust_function_creators = 1;\n"
 }
