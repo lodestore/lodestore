@@ -3123,6 +3123,16 @@ async fn db_mysql_restore_trust_window() {
     ));
     assert_eq!(env.checksum("lite", "t"), env.checksum("lite_copy", "t"));
     assert_eq!(load_accounts(&env), "0");
+
+    env.maria.sql("SET GLOBAL binlog_format = 'ROW'");
+    let done = env.restore(&lite, "lite_row", "restore-5").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "restore-5",
+        "db_function_creators_trusted"
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3515,6 +3525,14 @@ async fn db_mysql_replace_refuses_a_nondeterministic_function_under_binlog() {
         "db_function_creators_trusted"
     ));
     env.maria.sql("SET GLOBAL binlog_format = 'ROW'");
+    let done = env.replace_named(&lite, "lite", "replace-5").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "replace-5",
+        "db_function_creators_trusted"
+    ));
 
     env.maria
         .sql("SET GLOBAL log_bin_trust_function_creators = 1");
@@ -3873,6 +3891,62 @@ fn logged_since(general: &Path, from: u64) -> String {
 }
 
 const ROOT_DEFINER: &str = "DEFINER=ROOT@LOCALHOST";
+
+/// A table that the load account puts outside the data directory, past the
+/// filter, is seen after the load, in a restore into a new schema and in a
+/// replace, whatever the filter read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_a_table_outside_the_data_directory_stops_the_restore() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(SMUGGLE);
+    let place = env.maria._dir.path().join("outside");
+    std::fs::create_dir(&place).unwrap();
+    let probe = format!(
+        "CREATE TABLE victim.dd_probe (id int) ENGINE=InnoDB DATA DIRECTORY='{}'",
+        place.display()
+    );
+    if env.maria.try_sql_as("app", &probe).is_err() {
+        eprintln!("this MariaDB does not let an account of one schema use DATA DIRECTORY");
+        return;
+    }
+    env.maria.sql("DROP TABLE victim.dd_probe");
+    let (done, _) = env.backup("victim", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let sql = format!(
+        "CREATE TABLE dd (id int) ENGINE=InnoDB DATA DIRECTORY='{}';",
+        place.display()
+    );
+    let hub = env.hub_with(|h| h.sql_past_filter = Some(sql));
+    let live = my_fingerprint(&env.maria, "victim");
+    for (path, schema) in [("new", "victim_copy"), ("replace", "victim")] {
+        let before = outside(&env, &[schema]);
+        let target = if path == "new" {
+            env.target(&plan, schema)
+        } else {
+            env.replace_target(&plan, schema)
+        };
+        let done = restore_into(&env.agent, &hub, &format!("{path}-dd"), &plan, target).await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{path}: {done:?}");
+        assert_eq!(done.error_code, "db_restore_failed", "{path}: {done:?}");
+        assert!(
+            done.error_message.contains("outside the data directory")
+                && done.error_message.contains("dd"),
+            "{path}: {done:?}"
+        );
+        assert!(
+            env.schemas()
+                .iter()
+                .all(|s| s != "victim_copy" && !s.contains("_restoring_")),
+            "{path}: {:?}",
+            env.schemas()
+        );
+        assert_eq!(load_accounts(&env), "0", "{path}");
+        assert_eq!(outside(&env, &[schema]), before, "{path}");
+    }
+    same_schema(&my_fingerprint(&env.maria, "victim"), &live, "replace");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]

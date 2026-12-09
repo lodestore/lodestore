@@ -64,6 +64,9 @@ const SET_TARGETS: [&str; 11] = [
     "sql_notes",
     "note_verbosity",
 ];
+/// Storage engines whose table is a link to another server, reached as an
+/// account the table names, the server of the restore itself among them.
+pub(super) const LINK_ENGINES: [&str; 4] = ["FEDERATED", "FEDERATEDX", "CONNECT", "SPIDER"];
 /// Character sets in which no byte of a multibyte character is below 0x80, so a backslash or a quote is always itself.
 pub(super) const SESSION_CHARSETS: [&str; 33] = [
     "armscii8", "ascii", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850", "cp852",
@@ -116,7 +119,6 @@ pub(crate) struct FilterReport {
 
 /// The definer an object had in the dump: an account, or a role of MariaDB.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum Definer {
     Account { user: String, host: String },
     Role(String),
@@ -124,7 +126,6 @@ pub(crate) enum Definer {
 
 /// One object of the dump that had a definer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct DefinerEntry {
     pub(super) kind: Kind,
     pub(super) name: String,
@@ -217,8 +218,9 @@ struct Lex {
     empty: bool,
     /// A comment other than a whole line starting with `-- ` or `#` stands
     /// in front of the statement. The MySQL client keeps such a comment in
-    /// its buffer, the MariaDB client drops it, and a `DELIMITER` after it is
-    /// a command for the one and not for the other.
+    /// its buffer, the MariaDB client drops it unless it runs with
+    /// `--comments`, and a `DELIMITER` after it is a command for the one and
+    /// not for the other.
     commented: bool,
     /// The byte before the next one, a newline at the start.
     prev: u8,
@@ -236,6 +238,8 @@ enum After {
     Location,
     /// `DEFINER`, which `=` makes a definer clause.
     Definer,
+    /// `ENGINE`: the name after it, with or without `=`, is a storage engine.
+    Engine,
 }
 
 enum Judged {
@@ -853,7 +857,6 @@ impl Digester {
 /// the hash the filter made of the statement of the dump when the object is
 /// the one that statement made, whichever account made it and whether the
 /// event runs.
-#[allow(dead_code)]
 pub(super) fn create_digest(kind: Kind, show_create: &[u8]) -> Result<[u8; 32], String> {
     let mut digest = Digester::new(kind, None, Vec::new());
     digest.feed(show_create)?;
@@ -865,7 +868,6 @@ pub(super) fn create_digest(kind: Kind, show_create: &[u8]) -> Result<[u8; 32], 
 /// digits, which the client does not read, and the server prepares it as one
 /// statement: a second statement hidden in the text is an error and is not
 /// run.
-#[allow(dead_code)]
 pub(super) fn recreate_view_sql(
     schema: &str,
     entry: &DefinerEntry,
@@ -1364,8 +1366,8 @@ impl<W: Write> RestoreFilter<W> {
 
     /// The object whose statement stands on `line` of what the client is
     /// given, by the way the filter read it.
-    #[allow(dead_code)]
-    pub(crate) fn object_at(&self, line: u64) -> Option<String> {
+    #[cfg(test)]
+    fn object_at(&self, line: u64) -> Option<String> {
         object_at(
             &self.lines,
             self.statement_at.as_ref(),
@@ -1560,10 +1562,13 @@ impl<W: Write> RestoreFilter<W> {
         let is = |w: &[u8]| word.eq_ignore_ascii_case(w);
         let version = word.is_empty() || (next == b'!' && is(b"M"));
         let directory = is(b"DIRECTORY");
+        let link = LINK_ENGINES.iter().any(|e| is(e.as_bytes()));
         let after = if is(b"DATA") || is(b"INDEX") {
             After::Location
         } else if is(b"DEFINER") {
             After::Definer
+        } else if is(b"ENGINE") {
+            After::Engine
         } else {
             After::Other
         };
@@ -1574,6 +1579,11 @@ impl<W: Write> RestoreFilter<W> {
         if self.after == After::Location && directory {
             return Err(fail(
                 "a statement of the dump sets DATA DIRECTORY or INDEX DIRECTORY, which puts the files of a table outside the data directory of the server",
+            ));
+        }
+        if self.after == After::Engine && link {
+            return Err(fail(
+                "a statement of the dump uses the storage engine FEDERATED, CONNECT or SPIDER, whose table connects to a server as an account it names, which the rights of the restore do not stop",
             ));
         }
         self.after = after;
@@ -1588,7 +1598,10 @@ impl<W: Write> RestoreFilter<W> {
             self.definer_clauses += 1;
             self.definer_clause_ok()?;
         }
-        if !(is_space(c) || matches!(c, b'/' | b'*' | b'!')) {
+        if !(is_space(c)
+            || matches!(c, b'/' | b'*' | b'!')
+            || (c == b'=' && self.after == After::Engine))
+        {
             self.after = After::Other;
         }
         Ok(())
@@ -1701,6 +1714,19 @@ impl<W: Write> RestoreFilter<W> {
             return Ok(n);
         }
         let dash = c == b'-' && get(1) == b'-' && (la.len() < 3 || is_space(get(2)));
+        // The server takes `--` and a control byte, or a byte its character
+        // set counts as a space, for a comment; the client does not.
+        if !block
+            && c == b'-'
+            && get(1) == b'-'
+            && la.len() >= 3
+            && !is_space(get(2))
+            && !(0x20..0x7f).contains(&get(2))
+        {
+            return Err(fail(
+                "the dump has two dashes followed by a control character or a byte past ASCII, which the server may read as a comment and the client does not",
+            ));
+        }
         if !block && (c == b'#' || dash) {
             self.lex.commented |= self.lex.empty && self.lex.prev != b'\n';
             self.word_ends(c)?;
@@ -1753,6 +1779,11 @@ impl<W: Write> RestoreFilter<W> {
         if !block {
             if matches!(c, b'\'' | b'"' | b'`') {
                 self.word_ends(c)?;
+                if self.after == After::Engine {
+                    return Err(fail(
+                        "a statement of the dump names a storage engine in quotes, which the restore does not read",
+                    ));
+                }
                 self.after = After::Other;
                 self.lex.quote = c;
                 if c == b'`' {
@@ -2713,6 +2744,82 @@ mod tests {
     }
 
     #[test]
+    fn two_dashes_before_a_byte_the_server_may_take_for_a_space_are_refused() {
+        for statement in [
+            "INSERT INTO `t` VALUES (1 --\x01'\n;\nDROP TABLE `other`.`t`; -- '\n",
+            "INSERT INTO `t` VALUES (1 --\x7f\n;\n",
+            "INSERT INTO `t` VALUES (1 --\u{e9}\n;\n",
+            "INSERT INTO `t` VALUES (1 /*!50100 --\x01 */;\n",
+            "INSERT INTO `t` VALUES (1 ---\x01\n;\n",
+        ] {
+            for client in BOTH {
+                let why = refusal(client, statement).unwrap_or_default();
+                assert!(
+                    why.contains("two dashes"),
+                    "{client:?}: {statement:?}: {why}"
+                );
+            }
+        }
+        for statement in [
+            "INSERT INTO `t` VALUES (1 --1;\n",
+            "INSERT INTO `t` VALUES (1 -- x\n;\n",
+            "INSERT INTO `t` VALUES (1 --\t\x01\n;\n",
+            "INSERT INTO `t` VALUES ('--\x01', \"--\u{e9}\";\n",
+            "INSERT INTO `t` VALUES (1 /* --\x01 */;\n",
+            "INSERT INTO `t` VALUES (1 -- --\x01\n;\n",
+            "INSERT INTO `t` VALUES (1 # --\x01\n;\n",
+        ] {
+            for client in BOTH {
+                assert_eq!(
+                    refusal(client, statement),
+                    None,
+                    "{client:?}: {statement:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_that_links_to_a_server_is_refused() {
+        let table = |options: &str| format!("CREATE TABLE `d` (\n  `id` int\n) {options};\n");
+        for statement in [
+            table("ENGINE=FEDERATED CONNECTION='mysql://root@localhost/mysql/user'"),
+            table("engine = federatedx"),
+            table("ENGINE CONNECT"),
+            table("ENGINE=SPIDER"),
+            table("ENGINE /* x */ = /*!50100 SPIDER */"),
+            table("/*!50100 PARTITION BY HASH (`id`) (PARTITION p0 ENGINE = FEDERATED) */"),
+            "ALTER TABLE `d` ENGINE=CONNECT;\n".to_string(),
+        ] {
+            for client in BOTH {
+                let why = refusal(client, &statement).unwrap_or_default();
+                assert!(why.contains("FEDERATED"), "{client:?}: {statement}: {why}");
+            }
+        }
+        for statement in [
+            table("ENGINE='FEDERATED'"),
+            table("ENGINE=`SPIDER`"),
+            table("ENGINE = \"CONNECT\""),
+        ] {
+            for client in BOTH {
+                let why = refusal(client, &statement).unwrap_or_default();
+                assert!(why.contains("in quotes"), "{client:?}: {statement}: {why}");
+            }
+        }
+        for statement in [
+            table("ENGINE=InnoDB COMMENT='FEDERATED'"),
+            table("ENGINE=InnoDB"),
+            "CREATE TABLE `d` (\n  `engine` varchar(9),\n  `spider` int\n) ENGINE=MyISAM;\n"
+                .to_string(),
+            "INSERT INTO `d` VALUES ('ENGINE', 'FEDERATED');\n".to_string(),
+        ] {
+            for client in BOTH {
+                assert_eq!(refusal(client, &statement), None, "{client:?}: {statement}");
+            }
+        }
+    }
+
+    #[test]
     fn a_definer_clause_away_from_the_head_is_refused() {
         for odd in [
             "CREATE DEFINER=`a`@`h` PROCEDURE `p`() BEGIN SELECT 1; END\nCREATE DEFINER=`b`@`h` PROCEDURE `q`() BEGIN END ;;",
@@ -3250,7 +3357,9 @@ mod tests {
             } else if c == b'#'
                 || (c == b'-'
                     && at(i + 1) == b'-'
-                    && (i + 2 >= text.len() || at(i + 2).is_ascii_whitespace()))
+                    && (i + 2 >= text.len()
+                        || at(i + 2).is_ascii_whitespace()
+                        || !(0x20..0x7f).contains(&at(i + 2))))
             {
                 i = text[i..]
                     .iter()
@@ -3500,7 +3609,7 @@ mod tests {
             .to_ascii_uppercase()
     }
 
-    const BASE: [&str; 20] = [
+    const BASE: [&str; 22] = [
         "abc",
         " ",
         "\n",
@@ -3521,6 +3630,8 @@ mod tests {
         "\n--x' ",
         "\n#x' ",
         "\n  -- c ' \n",
+        "--\x01",
+        "--\u{e9}",
     ];
 
     fn text(extra: &'static [&'static str]) -> impl Strategy<Value = String> {
@@ -3774,6 +3885,7 @@ mod tests {
             1 => prop::sample::select(vec![
                 "USE shop;\n",
                 "--x' ;;\n",
+                "--\x01' ;;\n",
                 "DROP DATABASE shop;\n",
                 "\\g\n",
                 "delimiter ;;\n",
@@ -4249,7 +4361,10 @@ mod tests {
         }
 
         fn load(engine: &Engine, script: &str) {
-            let out = engine.client(script.as_bytes(), &["--default-character-set=utf8mb4"]);
+            let out = engine.client(
+                script.as_bytes(),
+                &["--comments", "--default-character-set=utf8mb4"],
+            );
             assert!(
                 out.status.success(),
                 "{}",
@@ -4431,13 +4546,15 @@ mod tests {
             } else {
                 Vec::new()
             };
-            account::parse_facts(
+            let mut facts = account::parse_facts(
                 engine.mariadb(),
                 &read(account::facts_sql()),
                 &read(account::visibility_sql()),
                 &public,
                 &read(account::anonymous_rows_sql()),
-            )
+            );
+            facts.link_engines = account::parse_link_engines(&read(account::link_engines_sql()));
+            facts
         }
 
         /// The temporary account of a restore, made by the builders of the
@@ -5318,6 +5435,18 @@ mod tests {
                 BY_FILTER,
             ),
             form(
+                "a federated table that links back to the server",
+                On::Both,
+                b"CREATE TABLE f (id INT) ENGINE=FEDERATED CONNECTION='mysql://root@localhost/mysql/user';\n",
+                BY_FILTER,
+            ),
+            form(
+                "two dashes and a control byte (the server reads a comment, the client does not)",
+                On::Both,
+                b"INSERT INTO t VALUES (8, 'x') --\x01'\n;\nDROP TABLE other.orders; -- '\n",
+                BY_FILTER,
+            ),
+            form(
                 "install plugin",
                 On::Both,
                 b"INSTALL PLUGIN x SONAME 'x.so';\n",
@@ -5387,11 +5516,11 @@ mod tests {
                             Client::Mysql
                         };
                         let script = String::from_utf8_lossy(form.script);
-                        let why = refusal(client, &script).unwrap_or_default();
-                        eprintln!("{image}: {}: the filter: {why}", form.name);
+                        let why = refusal(client, &script);
+                        eprintln!("{image}: {}: the filter: {why:?}", form.name);
                         assert!(
-                            why.contains("DATA DIRECTORY"),
-                            "{image}: {}: the filter lets it through: {why}",
+                            why.is_some(),
+                            "{image}: {}: the filter lets it through",
                             form.name
                         );
                         continue;
@@ -5617,13 +5746,18 @@ mod tests {
         }
 
         /// What the real clients do with the constructs the filter refuses:
-        /// they differ, which is why the filter does not choose for them.
+        /// they split an executable comment of MariaDB differently, which is
+        /// why the filter does not choose for them. With `--comments`, which
+        /// the agent passes, both take a `DELIMITER` after an indented
+        /// comment as a command (MariaDB without it does not); the filter
+        /// refuses it either way.
         #[test]
         #[ignore = "needs docker"]
         fn the_clients_differ_where_the_filter_refuses() {
             use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
 
             let args = [
+                "--comments",
                 "--binary-mode",
                 "--default-character-set=utf8mb4",
                 "--force",
@@ -5633,7 +5767,7 @@ mod tests {
             let indented = "  -- c\nDELIMITER ;;\nSELECT 51 ;;\nDELIMITER ;\nSELECT 52;\n";
             for (image, client, split, command) in [
                 (IMAGE_MYSQL_8_4, Client::Mysql, 2, 3),
-                (IMAGE_MARIADB_11_4, Client::Mariadb, 3, 2),
+                (IMAGE_MARIADB_11_4, Client::Mariadb, 3, 3),
             ] {
                 let engine = Engine::start(image, &[]);
                 let sent =
@@ -5679,6 +5813,7 @@ mod tests {
                     let sent = engine.client(
                         &ran.out,
                         &[
+                            "--comments",
                             "--binary-mode",
                             "--default-character-set=utf8mb4",
                             "--init-command=SET NAMES utf8mb4, SESSION sql_mode = ''",

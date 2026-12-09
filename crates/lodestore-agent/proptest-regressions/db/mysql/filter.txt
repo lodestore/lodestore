@@ -18,3 +18,4 @@ CREATE DEFINER=`root`@`localhost` PROCEDURE `n0`() BEGIN SELECT ; END ;;
 DELIMITER ;
 -- Dump completed
 ", mariadb = false, sizes = [1]
+cc 9e4320274356918d631b686af959f1bfc244219a4bfc135ab8c62b626be6ddba # shrinks to dump = "INSERT INTO `t` VALUES (0, '\n--x' --\u{1}');\nDELIMITER ;;\n/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`localhost`*/ /*!50106 EVENT `n0` ON SCHEDULE EVERY 1 SECOND STARTS '2026-12-02 14:31:17' ON COMPLETION NOT PRESERVE ENABLE DO SELECT '\"' */ ;;\nDELIMITER ;\nINSERT INTO `t` VALUES (0, '\"');\nINSERT INTO `t` VALUES (0, '-- ');\n-- Dump completed\n", mariadb = false, sizes = [1]

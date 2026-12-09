@@ -27,6 +27,7 @@ use super::objects::{
 use super::restore::{
     CREATE_TIMEOUT, LoadError, create_sql, drop_own, dump_creates_functions, judge_objects,
     load_refused, preflight, query_failed, safe_property, stream_into_client,
+    tables_inside_datadir,
 };
 use super::{
     FindError, MyServer, QUERY_TIMEOUT, QueryError, client_spec, find_server, mysql_key, query,
@@ -1014,8 +1015,9 @@ pub(crate) async fn replace(
 
     let source = files.meta.database.clone();
     let statement = facts.binlog_format.eq_ignore_ascii_case("STATEMENT");
-    let window = facts.log_bin && !facts.trust && !statement;
-    if facts.log_bin && !facts.trust && statement {
+    // The flag is raised only for a dump that makes a function or a trigger.
+    let mut window = false;
+    if facts.log_bin && !facts.trust {
         let client = if server.mariadb {
             Client::Mariadb
         } else {
@@ -1033,7 +1035,8 @@ pub(crate) async fn replace(
                         ),
                     )
                 })?;
-        if let Some(object) = first {
+        window = first.is_some() && !statement;
+        if let Some(object) = first.filter(|_| statement) {
             return Err(refuse(
                 "db_binlog_statement",
                 &format!(
@@ -1220,6 +1223,17 @@ pub(crate) async fn replace(
             ));
         }
     };
+    if let Err(why) = tables_inside_datadir(&server, &clients, &names.temp).await {
+        return Err(give_up(
+            "db_restore_failed",
+            format!(
+                "The restore into {} failed: {}",
+                names.temp,
+                super::sentence(why)
+            ),
+        )
+        .await);
+    }
     let restored = match judged {
         Ok(catalog) => catalog,
         Err(why) => {

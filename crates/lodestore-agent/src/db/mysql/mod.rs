@@ -64,7 +64,8 @@ const DUMP_OVERRIDES: [&str; 12] = [
     "--where=1",
 ];
 
-const CLIENT_OVERRIDES: [&str; 4] = [
+const CLIENT_OVERRIDES: [&str; 5] = [
+    "--comments",
     "--skip-force",
     "--skip-reconnect",
     "--local-infile=0",
@@ -432,7 +433,12 @@ mod tests {
         assert_eq!(client[0], "--no-defaults");
         let user = position(&client, "--user=root");
         assert!(position(&client, "--socket=/run/mysqld/mysqld.sock") < user);
-        for wanted in ["--skip-force", "--local-infile=0", "--skip-named-commands"] {
+        for wanted in [
+            "--comments",
+            "--skip-force",
+            "--local-infile=0",
+            "--skip-named-commands",
+        ] {
             assert!(position(&client, wanted) > user, "{wanted}");
         }
         assert!(!client.iter().any(|a| a == "--where=1"));
@@ -452,7 +458,12 @@ mod tests {
         assert_eq!(args[1], "--protocol=socket");
         let user = position(&args, "--user=lodestore_r_0123456789abcdef0123");
         assert!(position(&args, "--socket=/run/mysqld/mysqld.sock") < user);
-        for wanted in ["--skip-force", "--local-infile=0", "--skip-named-commands"] {
+        for wanted in [
+            "--comments",
+            "--skip-force",
+            "--local-infile=0",
+            "--skip-named-commands",
+        ] {
             assert!(position(&args, wanted) > user, "{wanted}");
         }
         assert!(args.iter().all(|a| {
