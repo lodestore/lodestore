@@ -71,6 +71,17 @@ impl DumpStream<'_> {
         w: &mut dyn std::io::Write,
         cancel: &AtomicBool,
     ) -> Result<u64, Refused> {
+        self.read_into(w, cancel, true).await
+    }
+
+    /// `copy_into` that leaves the stream readable again; only a read that
+    /// `count`s moves the progress of the job.
+    pub(crate) async fn read_into(
+        &mut self,
+        w: &mut dyn std::io::Write,
+        cancel: &AtomicBool,
+        count: bool,
+    ) -> Result<u64, Refused> {
         let mut written = 0u64;
         for span in coalesce(&self.locs) {
             if cancel.load(Ordering::Relaxed) {
@@ -89,9 +100,11 @@ impl DumpStream<'_> {
                     )
                 })?;
                 written += plain.len() as u64;
-                self.cell
-                    .bytes_processed
-                    .fetch_add(plain.len() as u64, Ordering::Relaxed);
+                if count {
+                    self.cell
+                        .bytes_processed
+                        .fetch_add(plain.len() as u64, Ordering::Relaxed);
+                }
             }
         }
         if written != self.node.size {
@@ -798,6 +811,27 @@ mod tests {
             chunks: Box::new(Fake(chunks.iter().map(|c| c.to_vec()).collect())),
             cell: Arc::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn read_into_reads_twice() {
+        let never = AtomicBool::new(false);
+        let mut dump = stream(&[b"hello ", b"world"], 11);
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        dump.read_into(&mut first, &never, false)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(dump.cell.bytes_processed.load(Ordering::Relaxed), 0);
+        dump.read_into(&mut second, &never, true)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(
+            (first.as_slice(), second.as_slice()),
+            (b"hello world".as_slice(), b"hello world".as_slice())
+        );
+        assert_eq!(dump.cell.bytes_processed.load(Ordering::Relaxed), 11);
     }
 
     struct Broken;

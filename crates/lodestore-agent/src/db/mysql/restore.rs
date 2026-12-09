@@ -3,6 +3,7 @@
 //! on any failure the removal of the one schema this job created.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use lodestore_format::db::DbEngine;
@@ -12,7 +13,7 @@ use lodestore_proto::agent::v1::{
 
 use super::account::{self, LoadAccount, Removal, ServerFacts};
 use super::filter::{Client, DefinerEntry, FilterReport, RestoreFilter};
-use super::objects::{self, SCRIPT_OPTIONS};
+use super::objects::{self, Kind, SCRIPT_OPTIONS};
 use super::{
     MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query,
     query_raw, text_of,
@@ -205,6 +206,39 @@ impl Unwind<'_> {
     }
 }
 
+/// The first trigger or function of the dump, as the filter sees it, read
+/// through the filter into nothing. The dump is read once more, and only
+/// where a load could not be allowed to start before this is known.
+pub(super) async fn dump_creates_functions(
+    files: &mut PlanFiles<'_>,
+    source: &str,
+    name: &str,
+    client: Client,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let mut filter =
+        RestoreFilter::new(std::io::sink(), source, name, client).map_err(|e| e.to_string())?;
+    let read = files.dump.read_into(&mut filter, cancel, false).await;
+    let filtered = filter.finish();
+    if let Err(copy) = read {
+        return Err(copy.error_message);
+    }
+    let report = filtered.map_err(|e| e.to_string())?;
+    Ok(report
+        .definers
+        .iter()
+        .find(|e| matches!(e.kind, Kind::Trigger | Kind::Function))
+        .map(|e| {
+            let name: String = e
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            format!("{} {name}", e.kind.show().to_lowercase())
+        }))
+}
+
 /// What the load made, as the server shows it, judged against what the
 /// filter let through; the definers the dump had are put in the definitions.
 /// Runs while the account of the load still has its rights, so that a view
@@ -260,6 +294,7 @@ pub(crate) async fn restore_new(
     target: &DatabaseTarget,
     files: PlanFiles<'_>,
 ) -> Result<DatabaseRestoreResult, Refused> {
+    let mut files = files;
     let db = ctx.db();
     let name = target.database.clone();
     let create = create_sql(&name, &files)?;
@@ -294,6 +329,31 @@ pub(crate) async fn restore_new(
         ));
     }
     let source = files.meta.database.clone();
+    let statement = facts.binlog_format.eq_ignore_ascii_case("STATEMENT");
+    let window = facts.log_bin && !facts.trust && !statement;
+    if facts.log_bin && !facts.trust && statement {
+        let client = if server.mariadb {
+            Client::Mariadb
+        } else {
+            Client::Mysql
+        };
+        let first = dump_creates_functions(&mut files, &source, &name, client, &ctx.cancel_flag())
+            .await
+            .map_err(|why| {
+                refuse(
+                    "db_restore_failed",
+                    &format!("The restore into {name} failed: {why}"),
+                )
+            })?;
+        if let Some(object) = first {
+            return Err(refuse(
+                "db_binlog_statement",
+                &format!(
+                    "The dump creates the {object}, and this server writes a binary log with binlog_format STATEMENT and log_bin_trust_function_creators 0, so the account that loads the dump cannot create it and the agent does not raise the flag in this mode. Set binlog_format to ROW or MIXED, or load the dump by hand (#recovery-by-hand). Nothing was restored."
+                ),
+            ));
+        }
+    }
     let acct = LoadAccount::generate().map_err(|e| refuse("db_restore_failed", &e))?;
     query(&server, &clients, &create, CREATE_TIMEOUT)
         .await
@@ -341,6 +401,39 @@ pub(crate) async fn restore_new(
         account: Some(&acct.name),
         trust_orig: None,
     };
+    if window {
+        // The record names the value to put back before the server changes.
+        record.trust_orig = Some(false);
+        if let Err(e) = records.write(&mut record) {
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    &format!("The agent cannot record the restore on this host ({e}), so it did not start it."),
+                )
+                .await);
+        }
+        unwind.trust_orig = Some(false);
+        if let Err(e) = query(&server, &clients, account::trust_on_sql(), QUERY_TIMEOUT).await {
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    &format!(
+                        "log_bin_trust_function_creators could not be raised for the load: {}",
+                        e.text()
+                    ),
+                )
+                .await);
+        }
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_function_creators_trusted",
+            b"",
+            "",
+            &format!(
+                "binary logging is on, so the agent set log_bin_trust_function_creators to 1 for the load and the re-creation of the objects of {name} and sets it back to 0 after; while it is 1, accounts without SUPER may create functions and triggers on this server."
+            ),
+        );
+    }
     if facts.wsrep_on {
         ctx.event(
             JobEventLevel::Warning,
@@ -491,6 +584,26 @@ pub(crate) async fn restore_new(
                 acct.hide(&why)
             ),
         );
+    }
+
+    if unwind.trust_orig.is_some() {
+        match query(&server, &clients, account::trust_off_sql(), QUERY_TIMEOUT).await {
+            Ok(_) => {
+                unwind.trust_orig = None;
+                record.trust_orig = None;
+            }
+            Err(e) => {
+                return Err(unwind
+                    .refused(
+                        "db_restore_failed",
+                        &format!(
+                            "log_bin_trust_function_creators could not be set back to 0: {}",
+                            e.text()
+                        ),
+                    )
+                    .await);
+            }
+        }
     }
 
     // The dump went in whole. The record says so before it goes, so that an

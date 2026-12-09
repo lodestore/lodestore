@@ -2938,6 +2938,138 @@ async fn db_mysql_restore_refuses_isolation_breakers() {
     succeeded(&done);
 }
 
+fn job_events(env: &Env, job: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(env.agent.paths.jobs_dir().join(format!("{job}.events")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn has_event(env: &Env, job: &str, kind: &str) -> bool {
+    job_events(env, job).iter().any(|e| e["kind"] == kind)
+}
+
+fn trust_flag(env: &Env) -> String {
+    env.maria
+        .sql("SELECT @@GLOBAL.log_bin_trust_function_creators")
+}
+
+const FUNCTIONS: &str = "CREATE DATABASE shop; USE shop; \
+    CREATE USER app@localhost; \
+    CREATE TABLE t (id int PRIMARY KEY, n int) ENGINE=InnoDB; \
+    CREATE VIEW v AS SELECT id FROM t; \
+    CREATE PROCEDURE p() SELECT 1; \
+    CREATE DEFINER=app@localhost PROCEDURE pa() SELECT 2; \
+    CREATE FUNCTION f_det() RETURNS int DETERMINISTIC RETURN 1; \
+    CREATE FUNCTION f_plain() RETURNS int RETURN (SELECT COUNT(*) FROM t); \
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.n = f_det(); \
+    CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1;";
+
+const NO_FUNCTIONS: &str = "CREATE DATABASE lite; USE lite; \
+    CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB; INSERT INTO t VALUES (1); \
+    CREATE PROCEDURE p() SELECT 1;";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_trust_window() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    env.maria.script(FUNCTIONS);
+    env.maria.script(NO_FUNCTIONS);
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let (done, _) = env.backup("lite", "backup-2").await;
+    succeeded(&done);
+    let (_, lite, _) = env.latest().await;
+    assert_eq!(trust_flag(&env), "0");
+
+    let done = env.restore(&plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(has_event(&env, "restore-1", "db_function_creators_trusted"));
+    same_schema(
+        &my_fingerprint(&env.maria, "shop_copy"),
+        &my_fingerprint(&env.maria, "shop"),
+        "shop_copy",
+    );
+    assert_eq!(
+        env.maria.sql(
+            "SELECT DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'shop_copy' AND ROUTINE_NAME = 'pa'"
+        ),
+        "app@localhost"
+    );
+    assert_eq!(
+        env.maria
+            .sql("SELECT STATUS FROM information_schema.EVENTS WHERE EVENT_SCHEMA = 'shop_copy'"),
+        "DISABLED"
+    );
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    let done = env.restore(&plan, "shop_trusted", "restore-2").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "1");
+    assert!(!has_event(
+        &env,
+        "restore-2",
+        "db_function_creators_trusted"
+    ));
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+
+    env.maria.sql("SET GLOBAL binlog_format = 'STATEMENT'");
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let before = users();
+    let stop = Arc::new(AtomicBool::new(false));
+    let loader = watch_cmdlines("--user=lodestore_r_", Arc::clone(&stop));
+    let done = env.restore(&plan, "shop_statement", "restore-3").await;
+    stop.store(true, Ordering::Relaxed);
+    assert!(!loader.join().unwrap(), "a client loaded the dump");
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_binlog_statement", "{done:?}");
+    assert!(
+        done.error_message.contains("trigger tr")
+            && done.error_message.contains("binlog_format")
+            && done.error_message.contains("ROW"),
+        "{done:?}"
+    );
+    assert!(!env.maria.sql("SHOW DATABASES").contains("shop_statement"));
+    assert_eq!(users(), before);
+    assert_eq!(trust_flag(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+
+    let done = env.restore(&lite, "lite_copy", "restore-4").await;
+    succeeded(&done);
+    assert_eq!(trust_flag(&env), "0");
+    assert!(!has_event(
+        &env,
+        "restore-4",
+        "db_function_creators_trusted"
+    ));
+    assert_eq!(env.checksum("lite", "t"), env.checksum("lite_copy", "t"));
+    assert_eq!(load_accounts(&env), "0");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]
 async fn db_mysql_restore_refuses_client_commands_in_object_text() {

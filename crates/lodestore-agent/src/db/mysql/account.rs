@@ -395,10 +395,6 @@ pub(super) fn references_sql(name: &str) -> String {
     )
 }
 
-#[expect(
-    dead_code,
-    reason = "the window of the flag is opened by the load of objects"
-)]
 pub(super) fn trust_on_sql() -> &'static str {
     "SET GLOBAL log_bin_trust_function_creators = 1;\n"
 }
