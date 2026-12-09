@@ -3715,7 +3715,7 @@ async fn db_mysql_load_account_password_never_leaves() {
                 .unwrap_or_else(|| panic!("{case}: no password in {text:?}"))
         };
         let (done, password) = tokio::join!(
-            restore_into(&env.agent, &hub, &job, &plan, env.target(&plan, &copy)),
+            restore_into(&env.agent, &hub, &job, plan, env.target(plan, &copy)),
             read_options
         );
         stop.store(true, Ordering::Relaxed);
