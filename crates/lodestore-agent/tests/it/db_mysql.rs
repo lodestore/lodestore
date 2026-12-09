@@ -2892,3 +2892,48 @@ async fn db_mysql_restore_loads_under_a_temporary_account() {
     );
     assert_eq!(users(&env), users_before);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_refuses_isolation_breakers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(PLAIN);
+    let (done, _) = env.backup("plain", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let refused = |done: &JobFinished, name: &str, what: &str| {
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+        assert_eq!(done.error_code, "db_restore_isolation", "{done:?}");
+        assert!(done.error_message.contains(what), "{done:?}");
+        assert!(!env.maria.sql("SHOW DATABASES").contains(name));
+        assert_eq!(load_accounts(&env), "0");
+        assert_eq!(
+            std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+            0
+        );
+    };
+
+    env.maria.sql("CREATE DATABASE other");
+    match env.maria.try_sql("GRANT SELECT ON other.* TO PUBLIC") {
+        Ok(_) => {
+            let done = env.restore(&plan, "public_copy", "restore-1").await;
+            refused(&done, "public_copy", "PUBLIC");
+            env.maria.sql("REVOKE SELECT ON other.* FROM PUBLIC");
+        }
+        Err(why) => eprintln!(
+            "PUBLIC is not supported by MariaDB {}: {why}",
+            env.maria.sql("SELECT VERSION()")
+        ),
+    }
+    let done = env.restore(&plan, "public_copy", "restore-2").await;
+    succeeded(&done);
+
+    env.maria
+        .sql("CREATE USER ''@'localhost'; GRANT SELECT ON `test\\_%`.* TO ''@'localhost'");
+    let done = env.restore(&plan, "anonymous_copy", "restore-3").await;
+    refused(&done, "anonymous_copy", "anonymous");
+    env.maria.sql("DROP USER ''@'localhost'");
+    let done = env.restore(&plan, "anonymous_copy", "restore-4").await;
+    succeeded(&done);
+}

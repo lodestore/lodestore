@@ -455,7 +455,7 @@ pub(super) fn scrub(text: &str, password: &str) -> String {
 }
 
 impl LoadAccount {
-    pub(super) fn scrub(&self, text: &str) -> String {
+    pub(super) fn hide(&self, text: &str) -> String {
         scrub(text, self.password.as_str())
     }
 }
@@ -477,7 +477,7 @@ pub(super) async fn create(
     match query(server, clients, &sql, QUERY_TIMEOUT).await {
         Ok(_) => Ok(()),
         Err(e) if e.code() == Some(ER_CANNOT_USER) => Err(CreateError::Exists),
-        Err(e) => Err(CreateError::Failed(account.scrub(&e.text()))),
+        Err(e) => Err(CreateError::Failed(account.hide(&e.text()))),
     }
 }
 
@@ -885,8 +885,8 @@ mod tests {
             "You have an error near 'IDENTIFIED BY '{}''",
             account.password.as_str()
         );
-        assert!(!account.scrub(&text).contains(account.password.as_str()));
-        assert!(account.scrub(&text).contains("***"));
+        assert!(!account.hide(&text).contains(account.password.as_str()));
+        assert!(account.hide(&text).contains("***"));
         assert_eq!(scrub("nothing", ""), "nothing");
     }
 
@@ -946,5 +946,144 @@ mod tests {
             drop_if_unreferenced(&server, &clients, "lodestore_r_0123456789abcdef0123", &sees)
                 .await;
         assert!(asked.is_err());
+    }
+
+    /// The tests that need a database server in a container (`docker`).
+    mod real_engine {
+        use lodestore_testkit::mysql_engine::{Engine, MATRIX};
+
+        use super::super::super::rows as parse_rows;
+        use super::*;
+
+        fn start(image: &str) -> Engine {
+            let args: &[&str] = if image.starts_with("mariadb") {
+                &["--log-bin=binlog", "--server-id=1"]
+            } else {
+                &["--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
+            };
+            Engine::start(image, args)
+        }
+
+        fn facts_of(engine: &Engine) -> ServerFacts {
+            let read = |sql: String| parse_rows(engine.sql(&sql).as_bytes());
+            let public = if engine.mariadb() {
+                read(public_grants_sql())
+            } else {
+                Vec::new()
+            };
+            parse_facts(
+                engine.mariadb(),
+                &read(facts_sql()),
+                &read(visibility_sql()),
+                &public,
+                &read(anonymous_rows_sql()),
+            )
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn isolation_facts_see_what_every_account_gets() {
+            for image in MATRIX {
+                let engine = start(image);
+                let problem = || isolation_problem(&facts_of(&engine));
+                let clean = facts_of(&engine);
+                assert!(clean.log_bin, "{image}");
+                assert!(clean.sees_all_objects, "{image}");
+                assert_eq!(isolation_problem(&clean), None, "{image}");
+
+                if engine.mariadb() {
+                    engine.sql("CREATE DATABASE other; GRANT SELECT ON other.* TO PUBLIC");
+                    let why = problem().unwrap_or_else(|| panic!("{image}: PUBLIC not seen"));
+                    assert!(why.contains("other"), "{image}: {why}");
+                    engine.sql("REVOKE SELECT ON other.* FROM PUBLIC");
+                } else {
+                    engine.sql("CREATE ROLE r1; SET GLOBAL mandatory_roles = 'r1'");
+                    let why = problem().unwrap_or_else(|| panic!("{image}: roles not seen"));
+                    assert!(why.contains("r1"), "{image}: {why}");
+                    engine.sql("SET GLOBAL mandatory_roles = ''");
+                }
+                assert_eq!(problem(), None, "{image}");
+
+                engine.sql("CREATE USER ''@'%'");
+                assert_eq!(problem(), None, "{image}: USAGE only");
+                engine.sql("GRANT SELECT ON `test\\_%`.* TO ''@'%'");
+                let why = problem().unwrap_or_else(|| panic!("{image}: anonymous row not seen"));
+                assert!(
+                    why.contains("test") && why.contains("host %"),
+                    "{image}: {why}"
+                );
+                engine.sql("DROP USER ''@'%'");
+                assert_eq!(problem(), None, "{image}");
+
+                engine.sql("CREATE USER ''@'10.0.0.%'; GRANT PROCESS ON *.* TO ''@'10.0.0.%'");
+                assert_eq!(problem(), None, "{image}: another host");
+                engine.sql("CREATE USER ''@'localhost'; GRANT PROCESS ON *.* TO ''@'localhost'");
+                let why = problem().unwrap_or_else(|| panic!("{image}: global right not seen"));
+                assert!(why.contains("PROCESS"), "{image}: {why}");
+                engine.sql("DROP USER ''@'localhost'; DROP USER ''@'10.0.0.%'");
+                assert_eq!(problem(), None, "{image}");
+            }
+        }
+
+        const SEER: &str = "Ab3-Seer-Seer-Seer-Seer-Seer-Seer-0";
+        const BLIND: &str = "Ab3-Blind-Blind-Blind-Blind-Blind-0";
+
+        fn as_login(engine: &Engine, user: &str, password: &str, sql: &str) -> Vec<Vec<Vec<u8>>> {
+            let out = engine.client(
+                sql.as_bytes(),
+                &[
+                    "--batch",
+                    "--skip-column-names",
+                    &format!("--user={user}"),
+                    &format!("--password={password}"),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{user}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_rows(&out.stdout)
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn visibility_decides_whether_the_account_is_dropped() {
+            let name = "lodestore_r_0123456789abcdef0123";
+            for image in MATRIX {
+                let engine = start(image);
+                engine.sql(&format!(
+                    "CREATE DATABASE other; CREATE TABLE other.t (a int);\n\
+                     CREATE USER '{name}'@'localhost' IDENTIFIED BY 'Ab3-Load-Load-Load-Load-Load-Load-0';\n\
+                     CREATE DEFINER='{name}'@'localhost' PROCEDURE other.p() SELECT 1;\n\
+                     CREATE DEFINER='{name}'@'localhost' VIEW other.v AS SELECT 1 AS x;\n\
+                     CREATE DEFINER='{name}'@'localhost' TRIGGER other.tr BEFORE INSERT ON other.t FOR EACH ROW SET NEW.a = 1;\n\
+                     CREATE DEFINER='{name}'@'localhost' EVENT other.ev ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;\n\
+                     CREATE USER seer@localhost IDENTIFIED BY '{SEER}';\n\
+                     GRANT SELECT, TRIGGER, EVENT ON *.* TO seer@localhost;\n\
+                     CREATE USER blind@localhost IDENTIFIED BY '{BLIND}';\n\
+                     GRANT SELECT, TRIGGER ON other.* TO blind@localhost;"
+                ));
+                let sees = |rows: Vec<Vec<Vec<u8>>>| parse_facts(false, &[], &rows, &[], &[]);
+
+                let root = parse_rows(engine.sql(&references_sql(name)).as_bytes());
+                assert_eq!(root.len(), 4, "{image}: {root:?}");
+                let kinds: Vec<String> = root.iter().map(|r| field(r, 0)).collect();
+                for kind in ["routine", "trigger", "view", "event"] {
+                    assert!(kinds.iter().any(|k| k == kind), "{image}: {kind}");
+                }
+
+                let seer = as_login(&engine, "seer", SEER, &visibility_sql());
+                assert!(sees(seer).sees_all_objects, "{image}");
+                assert_eq!(
+                    as_login(&engine, "seer", SEER, &references_sql(name)),
+                    root,
+                    "{image}: the login that sees all objects sees fewer"
+                );
+
+                let blind = as_login(&engine, "blind", BLIND, &visibility_sql());
+                assert!(!sees(blind).sees_all_objects, "{image}");
+            }
+        }
     }
 }

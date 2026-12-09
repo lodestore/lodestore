@@ -339,7 +339,7 @@ pub(crate) async fn restore_new(
             return Err(unwind
                 .refused(
                     "db_restore_failed",
-                    &format!("The restore into {name} failed: {}", acct.scrub(&failure)),
+                    &format!("The restore into {name} failed: {}", acct.hide(&failure)),
                 )
                 .await);
         }
@@ -380,7 +380,7 @@ pub(crate) async fn restore_new(
             &format!(
                 "The account {} that loaded the dump was kept: {}. It has no privileges and is locked; drop it with DROP USER once no object names it as its definer.",
                 acct.name,
-                acct.scrub(&why)
+                acct.hide(&why)
             ),
         );
     }
