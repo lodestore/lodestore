@@ -20,7 +20,8 @@ use lodestore_proto::agent::v1::{
 use super::filter::session_charset_ok;
 use super::objects::{
     Catalog, Def, Kind, MAX_OBJECTS, Objects, Side, check_definers, definer_clause, drop_triggers,
-    journal, read, recreate, recreate_locked, trigger_collation,
+    journal, read, recreate, recreate_locked, refuse_client_commands, script_text,
+    trigger_collation,
 };
 use super::restore::{
     CREATE_TIMEOUT, create_sql, drop_own, preflight, query_failed, safe_property,
@@ -181,6 +182,47 @@ fn foreign_charsets(live: &Catalog, restored: &Catalog) -> Option<String> {
     Some(format!(
         "{} objects were created in a character set the replacement cannot run them in (big5, cp932, gbk, sjis, gb18030 or one it does not know): {shown}{more}. The replacement stops before anything changes; recreate them under utf8mb4, or restore into a new schema.",
         foreign.len()
+    ))
+}
+
+/// The objects whose text `build` and `journal` would refuse for a command of
+/// the `mysql` client, named, for the refusal before anything changes. It
+/// reads the bytes `build` writes: the schema each object is created in, the
+/// trigger after `requalify`.
+fn client_command_objects(live: &Catalog, restored: &Catalog, names: &Names) -> Option<String> {
+    let offends = |def: &Def, schema: &str| {
+        if def.kind == Kind::Event {
+            refuse_client_commands(&def.stmt).is_err()
+        } else {
+            script_text(def, schema).is_ok_and(|text| refuse_client_commands(&text).is_err())
+        }
+    };
+    let found: Vec<String> = [
+        (live, names.before.as_str(), ""),
+        (restored, names.db.as_str(), " in the snapshot"),
+    ]
+    .into_iter()
+    .flat_map(|(catalog, schema, place)| {
+        catalog
+            .defs
+            .iter()
+            .filter(move |d| offends(d, schema))
+            .map(move |d| format!("`{}`{place}", d.name))
+    })
+    .collect();
+    if found.is_empty() {
+        return None;
+    }
+    let shown = found[..found.len().min(MAX_NAMED_OBJECTS)].join(", ");
+    let more = found.len().saturating_sub(MAX_NAMED_OBJECTS);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} objects have a command of the mysql client in their text, which the replacement cannot run as root: {shown}{more}. The replacement stops before anything changes; restore into a new schema or recreate these objects by hand (see the by-hand recovery of the MySQL guide).",
+        found.len()
     ))
 }
 
@@ -977,6 +1019,9 @@ pub(crate) async fn replace(
         return Err(refuse("db_restore_failed", &format!("{why} {removal}")));
     }
     if let Some(why) = foreign_charsets(&live_catalog, &restored) {
+        return Err(give_up(why).await);
+    }
+    if let Some(why) = client_command_objects(&live_catalog, &restored, &names) {
         return Err(give_up(why).await);
     }
     if let Err(why) =
@@ -1811,6 +1856,77 @@ mod tests {
     }
 
     #[test]
+    fn client_command_objects_names_the_offenders() {
+        let object = |kind, schema: &str, name: &str, stmt: &str| Def {
+            kind,
+            stmt: stmt.as_bytes().to_vec(),
+            ..trigger(schema, name, "t", DEFAULT)
+        };
+        let mut live = catalog("shop", &["t"], &[("fine", "t", DEFAULT)]);
+        let mut restored = catalog("shop_restoring_x", &["t"], &[("also_fine", "t", DEFAULT)]);
+        live.defs.push(object(
+            Kind::Procedure,
+            "shop",
+            "ok",
+            "CREATE PROCEDURE ok() SELECT 1",
+        ));
+        assert_eq!(client_command_objects(&live, &restored, &names()), None);
+
+        live.defs.push(object(
+            Kind::Procedure,
+            "shop",
+            "evil",
+            "CREATE PROCEDURE evil() SELECT 1 \\d ;",
+        ));
+        live.defs.push(object(
+            Kind::Event,
+            "shop",
+            "evil_event",
+            "CREATE EVENT evil_event ON SCHEDULE EVERY 1 DAY DO SELECT 1 \\C x",
+        ));
+        restored.defs.push(object(
+            Kind::View,
+            "shop_restoring_x",
+            "evil_view",
+            "CREATE VIEW evil_view AS SELECT 1 --\x01 x",
+        ));
+        let why = client_command_objects(&live, &restored, &names()).unwrap();
+        assert!(why.starts_with("3 objects"), "{why}");
+        assert!(why.contains("`evil`,"), "{why}");
+        assert!(why.contains("`evil_event`"), "{why}");
+        assert!(why.contains("`evil_view` in the snapshot"), "{why}");
+        assert!(!why.contains("fine") && !why.contains("`ok`"), "{why}");
+        assert!(why.contains("stops before anything changes"), "{why}");
+    }
+
+    #[test]
+    fn client_command_objects_checks_the_requalified_trigger() {
+        let stmt =
+            "CREATE TRIGGER `shop`.`t_ai` AFTER INSERT ON `shop`.`t` FOR EACH ROW SET @a = 1";
+        let qualified = |schema: &str| Def {
+            stmt: stmt.as_bytes().to_vec(),
+            ..trigger(schema, "t_ai", "t", DEFAULT)
+        };
+        assert_eq!(refuse_client_commands(stmt.as_bytes()), Ok(()));
+        let live = Catalog {
+            tables: vec!["t".into()],
+            defs: vec![qualified("shop")],
+        };
+        let none = Catalog {
+            tables: Vec::new(),
+            defs: Vec::new(),
+        };
+        assert_eq!(client_command_objects(&live, &none, &names()), None);
+
+        let hostile = Names {
+            before: "shop_before\\d".into(),
+            ..names()
+        };
+        let why = client_command_objects(&live, &none, &hostile).unwrap();
+        assert!(why.contains("`t_ai`"), "{why}");
+    }
+
+    #[test]
     fn foreign_charsets_name_the_objects() {
         let mut live = catalog("shop", &["t"], &[]);
         let mut restored = catalog("shop_restoring_x", &["t"], &[]);
@@ -1898,7 +2014,7 @@ mod tests {
     mod real_engine {
         use std::process::Output;
 
-        use lodestore_testkit::mysql_engine::{Engine, IMAGE_MYSQL_8_4};
+        use lodestore_testkit::mysql_engine::{Engine, IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
 
         use super::*;
         use crate::db::mysql::objects::{Listed, parse_row};
@@ -2026,6 +2142,107 @@ mod tests {
                     "SELECT SCHEMA_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE 'shop%' ORDER BY 1"
                 ),
                 before
+            );
+        }
+
+        /// The server reads `--` and a control byte as a comment to the end of
+        /// the line; the client does not, and takes the `\d` for a command.
+        const CLIENT_COMMAND_BODY: &[u8] =
+            b"SELECT 1 --\x01 \\d ;\n--\x01 ; SELECT 2 ;\n--\x01 end";
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02X}")).collect()
+        }
+
+        fn show_create(engine: &Engine, name: &str) -> Def {
+            let shown = engine.client(
+                format!("USE shop;\nSHOW CREATE PROCEDURE `{name}`;\n").as_bytes(),
+                &[
+                    "--batch",
+                    "--skip-column-names",
+                    "--default-character-set=binary",
+                ],
+            );
+            assert!(shown.status.success());
+            let row = rows(&shown.stdout).remove(0);
+            let listed = Listed {
+                name: name.into(),
+                ..Listed::default()
+            };
+            parse_row(Kind::Procedure, "shop", &listed, &row).unwrap()
+        }
+
+        fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+            haystack.windows(needle.len()).any(|w| w == needle)
+        }
+
+        #[test]
+        #[ignore = "needs Docker and the pinned mariadb:11.4 image"]
+        fn an_object_with_client_commands_is_refused_on_mariadb_11_4() {
+            let engine = Engine::start(IMAGE_MARIADB_11_4, &[]);
+            engine.sql("CREATE DATABASE shop; CREATE DATABASE shop_before;");
+            let coll = engine
+                .sql(
+                    "SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'shop_before'",
+                )
+                .trim()
+                .to_string();
+            let mut planted = b"CREATE PROCEDURE shop.p() ".to_vec();
+            planted.extend_from_slice(CLIENT_COMMAND_BODY);
+            engine.sql(&format!(
+                "SET @q = 0x{}; PREPARE s FROM @q; EXECUTE s;",
+                hex(&planted)
+            ));
+            engine.sql("CREATE PROCEDURE shop.q() SELECT 1");
+
+            let hostile = show_create(&engine, "p");
+            assert!(
+                contains(&hostile.stmt, CLIENT_COMMAND_BODY),
+                "{:?}",
+                String::from_utf8_lossy(&hostile.stmt)
+            );
+            let honest = show_create(&engine, "q");
+            let mut options = vec!["--batch", "--skip-column-names"];
+            options.extend(SCRIPT_OPTIONS);
+            options.extend(crate::db::mysql::CLIENT_OVERRIDES);
+            let control = engine.client(
+                &recreate("shop_before", &coll, &[&honest]).unwrap(),
+                &options,
+            );
+            assert!(
+                control.status.success(),
+                "{}",
+                String::from_utf8_lossy(&control.stderr)
+            );
+            assert_eq!(
+                engine.sql(
+                    "SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'shop_before'"
+                ),
+                "q\n"
+            );
+
+            let why = recreate("shop_before", &coll, &[&hostile]).unwrap_err();
+            assert!(why.contains("procedure p of shop"), "{why}");
+            let live = Catalog {
+                tables: Vec::new(),
+                defs: vec![hostile],
+            };
+            let none = Catalog {
+                tables: Vec::new(),
+                defs: Vec::new(),
+            };
+            let named = Names {
+                db: "shop".into(),
+                temp: "shop_restoring_x".into(),
+                before: "shop_before".into(),
+            };
+            let why = client_command_objects(&live, &none, &named).unwrap();
+            assert!(why.contains("`p`"), "{why}");
+            assert_eq!(
+                engine.sql(
+                    "SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'shop_before'"
+                ),
+                "q\n"
             );
         }
     }

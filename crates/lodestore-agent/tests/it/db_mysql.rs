@@ -2129,6 +2129,52 @@ async fn db_mysql_replace_refuses_an_object_in_a_multibyte_charset() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_replace_refuses_a_client_command_object() {
+    let s = setup(Opts::default()).await;
+    let planted: String =
+        b"CREATE PROCEDURE shop.evil_proc() SELECT 1 --\x01 \\d ;\n--\x01 ; SELECT 2 ;\n--\x01 end"
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+    s.env.maria.script(&format!(
+        "SET @q = 0x{planted}; PREPARE s FROM @q; EXECUTE s;"
+    ));
+    let who = || {
+        s.env.maria.sql(
+            "SELECT GRANTEE, PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES \
+             UNION ALL SELECT GRANTEE, CONCAT(TABLE_SCHEMA, PRIVILEGE_TYPE) FROM information_schema.SCHEMA_PRIVILEGES \
+             ORDER BY 1, 2",
+        )
+    };
+    let accounts = s
+        .env
+        .maria
+        .sql("SELECT User, Host FROM mysql.user ORDER BY 1, 2");
+    let (grants, live) = (who(), my_fingerprint(&s.env.maria, "shop"));
+    let done = s.env.replace(&s.plan, "replace-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_restore_failed", "{done:?}");
+    assert!(
+        done.error_message.contains("evil_proc") && done.error_message.contains("not touched"),
+        "{done:?}"
+    );
+    same_schema(&my_fingerprint(&s.env.maria, "shop"), &live, "shop");
+    assert_eq!(s.env.schemas(), ["shop"]);
+    assert_eq!(
+        std::fs::read_dir(s.env.records()).map_or(0, Iterator::count),
+        0
+    );
+    assert_eq!(
+        s.env
+            .maria
+            .sql("SELECT User, Host FROM mysql.user ORDER BY 1, 2"),
+        accounts
+    );
+    assert_eq!(who(), grants);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
 async fn db_mysql_replace_in_place_disabled() {
     let s = setup(Opts {
         in_place: false,
