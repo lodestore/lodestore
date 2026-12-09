@@ -23,6 +23,10 @@ const OBJECTS_VERSION: u32 = 1;
 const BATCH: usize = 20;
 const MAX_SQL_MODE: usize = 1024;
 const RECREATE_TIMEOUT: Duration = Duration::from_secs(120);
+const ER_TOO_MANY_USER_CONNECTIONS: u32 = 1226;
+/// How long the account of the load waits for its one session to be free.
+const BUSY_WAIT: Duration = Duration::from_secs(2);
+const BUSY_STEP: Duration = Duration::from_millis(100);
 pub(super) const SCRIPT_OPTIONS: [&str; 2] = ["--default-character-set=utf8mb4", "--binary-mode"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -754,7 +758,7 @@ pub(super) async fn recreate_views(
             continue;
         }
         let sql = recreate_view_sql(schema, entry, &def.cs_client, &def.coll_conn)?;
-        query_raw(load, clients, &sql, &SCRIPT_OPTIONS, RECREATE_TIMEOUT)
+        while_busy(|| query_raw(load, clients, &sql, &SCRIPT_OPTIONS, RECREATE_TIMEOUT))
             .await
             .map_err(|e| {
                 format!(
@@ -766,6 +770,28 @@ pub(super) async fn recreate_views(
         before.insert(def.name.clone(), def.stmt.clone());
     }
     Ok(before)
+}
+
+/// Runs `attempt` again while the account of the load is at its one session
+/// (`MAX_USER_CONNECTIONS 1`): the session of the client that loaded the
+/// dump may still be closing on the server. Gives up after `BUSY_WAIT`.
+async fn while_busy<T, F, Fut>(mut attempt: F) -> Result<T, QueryError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, QueryError>>,
+{
+    let started = tokio::time::Instant::now();
+    loop {
+        match attempt().await {
+            Err(e)
+                if e.code() == Some(ER_TOO_MANY_USER_CONNECTIONS)
+                    && started.elapsed() < BUSY_WAIT =>
+            {
+                tokio::time::sleep(BUSY_STEP).await;
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Gives `defs`, as the server shows them after the load, the definers the
@@ -1737,6 +1763,49 @@ mod tests {
         let mut defs = vec![ev];
         let why = restore_definers(&mut defs, &entries, LOAD, &BTreeMap::new()).unwrap_err();
         assert!(why.contains("event e of s is enabled"), "{why}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_load_account_waits_briefly_for_its_one_session() {
+        let busy = || QueryError::Failed {
+            code: Some(ER_TOO_MANY_USER_CONNECTIONS),
+            text: "busy".into(),
+        };
+        let tries = std::cell::Cell::new(0);
+        let done = while_busy(|| {
+            tries.set(tries.get() + 1);
+            let n = tries.get();
+            async move { if n < 3 { Err(busy()) } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(done.ok(), Some(3));
+
+        let started = tokio::time::Instant::now();
+        let tries = std::cell::Cell::new(0);
+        let done: Result<(), _> = while_busy(|| {
+            tries.set(tries.get() + 1);
+            async { Err(busy()) }
+        })
+        .await;
+        assert_eq!(
+            done.err().and_then(|e| e.code()),
+            Some(ER_TOO_MANY_USER_CONNECTIONS)
+        );
+        assert!(started.elapsed() >= BUSY_WAIT && started.elapsed() < BUSY_WAIT + BUSY_STEP * 2);
+
+        let tries = std::cell::Cell::new(0);
+        let done: Result<(), _> = while_busy(|| {
+            tries.set(tries.get() + 1);
+            async {
+                Err(QueryError::Failed {
+                    code: Some(1064),
+                    text: "x".into(),
+                })
+            }
+        })
+        .await;
+        assert!(done.is_err());
+        assert_eq!(tries.get(), 1, "only a busy account is tried again");
     }
 
     #[test]
