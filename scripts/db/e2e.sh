@@ -554,12 +554,13 @@ qstr_pg() {
 # schema, CHECKSUM TABLE and the character set; norm leaves out whether events are on, full the
 # character set in which events were created, byhand the collation of the triggers.
 my_fingerprint() {
+  # the lists are read on fd 3: my_sql runs docker exec -i, which would drain them from stdin
   local s=$1 mode=${2:-} q ql out='' t ty type name
   q=$(qid "$s")
   ql=$(qstr "$s")
   out+="schemata: $(my_sql -e "SELECT default_character_set_name, default_collation_name FROM information_schema.schemata WHERE schema_name = $ql")"$'\n'
   out+="columns: $(my_sql -e "SELECT table_name, column_name, column_type, character_set_name, collation_name FROM information_schema.columns WHERE table_schema = $ql ORDER BY 1, 2")"$'\n'
-  while IFS=$'\t' read -r t ty; do
+  while IFS=$'\t' read -r t ty <&3; do
     [ -n "$t" ] || continue
     if [ "$ty" = VIEW ]; then
       out+="view $t: $(my_sql -e "SHOW CREATE VIEW $q.$(qid "$t")")"$'\n'
@@ -567,21 +568,21 @@ my_fingerprint() {
       out+="table $t: $(my_sql -e "SHOW CREATE TABLE $q.$(qid "$t")" | sed -E 's/ CHARACTER SET [a-z0-9_]+ COLLATE / COLLATE /g')"$'\n'
       out+="checksum $t: $(my_sql -e "CHECKSUM TABLE $q.$(qid "$t")" | cut -f 2)"$'\n'
     fi
-  done < <(my_sql -e "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $ql ORDER BY 1")
-  while IFS=$'\t' read -r type name; do
+  done 3< <(my_sql -e "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $ql ORDER BY 1")
+  while IFS=$'\t' read -r type name <&3; do
     [ -n "$type" ] || continue
     out+="$type $name: $(my_sql -e "SHOW CREATE $type $q.$(qid "$name")")"$'\n'
-  done < <(my_sql -e "SELECT routine_type, routine_name FROM information_schema.routines WHERE routine_schema = $ql ORDER BY 1, 2")
-  while IFS=$'\t' read -r name; do
+  done 3< <(my_sql -e "SELECT routine_type, routine_name FROM information_schema.routines WHERE routine_schema = $ql ORDER BY 1, 2")
+  while IFS=$'\t' read -r name <&3; do
     [ -n "$name" ] || continue
     local trg
     trg=$(my_sql -e "SHOW CREATE TRIGGER $q.$(qid "$name")" | sed -E 's/\t[^\t]*$//')
     # a schema loaded by hand has no say in the collation a trigger was created under
     [[ $mode != *byhand* ]] || trg=$(sed -E 's/\t[^\t]*$//' <<<"$trg")
     out+="trigger $name: $trg"$'\n'
-  done < <(my_sql -e "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = $ql ORDER BY 1")
+  done 3< <(my_sql -e "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = $ql ORDER BY 1")
   out+="trigger order: $(my_sql -e "SELECT event_object_table, action_timing, event_manipulation, action_order, trigger_name FROM information_schema.triggers WHERE trigger_schema = $ql ORDER BY 1, 2, 3, 4")"$'\n'
-  while IFS=$'\t' read -r name; do
+  while IFS=$'\t' read -r name <&3; do
     [ -n "$name" ] || continue
     local ev
     ev=$(my_sql -e "SHOW CREATE EVENT $q.$(qid "$name")")
@@ -593,7 +594,7 @@ my_fingerprint() {
       ev=$(sed -E 's/\t[^\t]*\t[^\t]*\t[^\t]*$//' <<<"$ev")
     fi
     out+="event $name: $ev"$'\n'
-  done < <(my_sql -e "SELECT event_name FROM information_schema.events WHERE event_schema = $ql ORDER BY 1")
+  done 3< <(my_sql -e "SELECT event_name FROM information_schema.events WHERE event_schema = $ql ORDER BY 1")
   printf '%s' "${out//"$q."/}"
 }
 
