@@ -26,6 +26,7 @@ use crate::jobs::JobCtx;
 use crate::jobs::db_backup::{commit_dump, write_pending};
 use crate::jobs::db_restore::PlanFiles;
 
+pub(super) mod account;
 pub(crate) mod dump;
 pub(crate) mod filter;
 mod objects;
@@ -84,11 +85,14 @@ impl MyLogin {
         let mut args: Vec<OsString> = vec![match &self.auth {
             MyAuth::OptionsFile(path) => with_value("--defaults-extra-file=", path),
             MyAuth::SocketRoot => "--no-defaults".into(),
+            MyAuth::Load { options, .. } => with_value("--defaults-file=", options),
         }];
         args.push("--protocol=socket".into());
         args.push(with_value("--socket=", &self.socket));
-        if self.auth == MyAuth::SocketRoot {
-            args.push("--user=root".into());
+        match &self.auth {
+            MyAuth::SocketRoot => args.push("--user=root".into()),
+            MyAuth::Load { user, .. } => args.push(format!("--user={user}").into()),
+            MyAuth::OptionsFile(_) => {}
         }
         let overrides: &[&str] = match tool {
             MyTool::Dump => &DUMP_OVERRIDES,
@@ -410,5 +414,28 @@ mod tests {
             assert!(position(&client, wanted) > user, "{wanted}");
         }
         assert!(!client.iter().any(|a| a == "--where=1"));
+
+        let load = MyLogin {
+            socket: PathBuf::from("/run/mysqld/mysqld.sock"),
+            auth: MyAuth::Load {
+                options: PathBuf::from("/var/lib/lodestore/db-restore/j.cnf"),
+                user: "lodestore_r_0123456789abcdef0123".into(),
+            },
+        };
+        let args = load.args(MyTool::Client);
+        assert_eq!(
+            args[0],
+            "--defaults-file=/var/lib/lodestore/db-restore/j.cnf"
+        );
+        assert_eq!(args[1], "--protocol=socket");
+        let user = position(&args, "--user=lodestore_r_0123456789abcdef0123");
+        assert!(position(&args, "--socket=/run/mysqld/mysqld.sock") < user);
+        for wanted in ["--skip-force", "--local-infile=0", "--skip-named-commands"] {
+            assert!(position(&args, wanted) > user, "{wanted}");
+        }
+        assert!(args.iter().all(|a| {
+            let a = a.to_string_lossy();
+            !a.starts_with("--password") && !a.starts_with("-p")
+        }));
     }
 }

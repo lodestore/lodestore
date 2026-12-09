@@ -2,6 +2,7 @@
 //! `IF NOT EXISTS`, the dump streamed through the filter into the client, and
 //! on any failure the removal of the one schema this job created.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lodestore_format::db::DbEngine;
@@ -9,6 +10,7 @@ use lodestore_proto::agent::v1::{
     DatabaseRestoreResult, DatabaseTarget, JobEventLevel, JobFinished,
 };
 
+use super::account::{self, LoadAccount, Removal, ServerFacts};
 use super::filter::{Client, FilterReport, RestoreFilter};
 use super::{MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query};
 use crate::db::clients::{MyClients, mysql_clients};
@@ -106,6 +108,80 @@ pub(super) async fn preflight(
     Ok((server, clients))
 }
 
+/// What a restore into a new schema has made on the server so far, and how
+/// to take it away again.
+struct Unwind<'a> {
+    ctx: &'a JobCtx,
+    server: &'a MyServer,
+    clients: &'a MyClients,
+    records: &'a Records,
+    name: &'a str,
+    facts: &'a ServerFacts,
+    options: PathBuf,
+    /// The temporary account, once the record names it as the job's own.
+    account: Option<&'a str>,
+}
+
+impl Unwind<'_> {
+    /// Removes the schema and the account of the job; the record goes only if
+    /// both are gone. Ends the job with `message` and what was left.
+    async fn refused(&self, code: &str, message: &str) -> Refused {
+        let schema = drop_own(self.server, self.clients, self.name).await;
+        let account = match self.account {
+            Some(account) => {
+                account::clean_up(
+                    self.server,
+                    self.clients,
+                    &self.options,
+                    account,
+                    self.name,
+                    None,
+                    self.facts,
+                )
+                .await
+            }
+            None => {
+                account::remove_options(&self.options);
+                Ok(())
+            }
+        };
+        let name = self.name;
+        let removal = match (&schema, &account) {
+            (Ok(()), Ok(())) => {
+                if let Err(e) = self.records.remove(self.ctx.job_id()) {
+                    tracing::warn!(job_id = self.ctx.job_id(), error = %e, "cannot remove the restore record");
+                }
+                format!("The unfinished schema {name} was removed.")
+            }
+            _ => {
+                let mut text = match &schema {
+                    Ok(()) => format!("The unfinished schema {name} was removed."),
+                    Err(why) => {
+                        format!("The unfinished schema {name} could not be removed ({why}).")
+                    }
+                };
+                if let Err(why) = &account {
+                    text.push_str(&format!(
+                        " The temporary account of the restore could not be removed ({why})."
+                    ));
+                }
+                text.push_str(" The agent keeps a record of it.");
+                text
+            }
+        };
+        if self
+            .ctx
+            .cancel_flag()
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut finished = stopped(self.ctx, JobFinished::default());
+            finished.error_message = format!("{} {removal}", finished.error_message);
+            return Box::new(finished);
+        }
+        refuse(code, &format!("{message} {removal}"))
+    }
+}
+
 pub(crate) async fn restore_new(
     ctx: &JobCtx,
     target: &DatabaseTarget,
@@ -133,6 +209,18 @@ pub(crate) async fn restore_new(
     if taken {
         return Err(exists());
     }
+    let facts = account::facts(&server, &clients)
+        .await
+        .map_err(|e| query_failed(e, "cannot read the settings of the server"))?;
+    if let Some(why) = account::isolation_problem(&facts) {
+        return Err(refuse(
+            "db_restore_isolation",
+            &format!(
+                "The server would give the account that loads the dump more than the schema {name}: {why}. Nothing was restored."
+            ),
+        ));
+    }
+    let acct = LoadAccount::generate().map_err(|e| refuse("db_restore_failed", &e))?;
     query(&server, &clients, &create, CREATE_TIMEOUT)
         .await
         .map_err(|e| {
@@ -153,6 +241,7 @@ pub(crate) async fn restore_new(
     );
     record.socket = Some(server.login.socket.clone());
     record.created = Some(name.clone());
+    record.account = Some(acct.name.clone());
     if let Err(e) = records.write(&mut record) {
         let removed = drop_own(&server, &clients, &name).await;
         return Err(refuse(
@@ -166,120 +255,218 @@ pub(crate) async fn restore_new(
             ),
         ));
     }
+    let options = account::options_path(ctx.paths(), ctx.job_id());
+    let mut unwind = Unwind {
+        ctx,
+        server: &server,
+        clients: &clients,
+        records: &records,
+        name: &name,
+        facts: &facts,
+        options: options.clone(),
+        account: Some(&acct.name),
+    };
+    if facts.wsrep_on {
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_galera_accounts",
+            b"",
+            "",
+            &format!(
+                "wsrep_on is ON, so the temporary account {} for loading the dump, its grant and its removal replicate to every node of the cluster, and the account with its password exists on every node until the job ends.",
+                acct.name
+            ),
+        );
+    }
+    match account::create(&server, &clients, &acct, &name, &facts).await {
+        Ok(()) => {}
+        Err(account::CreateError::Exists) => {
+            let _ = records.update(ctx.job_id(), |r| r.account = None);
+            unwind.account = None;
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    "The server has an account of the name the agent chose for loading the dump; the agent does not use an account it did not make.",
+                )
+                .await);
+        }
+        Err(account::CreateError::Failed(why)) => {
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    &format!("The account that loads the dump could not be created: {why}"),
+                )
+                .await);
+        }
+    }
+    if let Err(why) = account::verify(&server, &clients, &acct, &name, &facts).await {
+        return Err(unwind
+            .refused(
+                "db_restore_isolation",
+                &format!(
+                    "The account that loads the dump would have more than the schema {name} ({why})."
+                ),
+            )
+            .await);
+    }
+    if let Err(e) = account::write_options(&options, &acct) {
+        return Err(unwind
+            .refused(
+                "db_restore_failed",
+                &format!("The agent cannot write the option file of the restore ({e})."),
+            )
+            .await);
+    }
     if db.hooks.stop_after == Some("restoring") {
         return Err(refuse("agent_stopped", "Stopped by a test hook."));
     }
 
-    let cancel = ctx.cancel_flag();
     let source = files.meta.database.clone();
-    let ended = stream_into_client(ctx, &server, &clients, &source, &name, files).await;
-    let failure = match ended {
-        Ok(report) => {
-            // The dump went in whole. The record says so before it goes, so
-            // that an agent that stops now is not taken for one that stopped
-            // in the middle of the load.
-            record.step = "done".to_string();
-            record.outcome = Some(complete(&name));
-            let marked = if db.hooks.records_fail {
-                Err(std::io::Error::other(
-                    "a test hook made the state directory fail",
-                ))
-            } else {
-                records.write(&mut record)
-            };
-            match marked {
-                Ok(()) => {
-                    if db.hooks.stop_after == Some("restored") {
-                        return Err(refuse("agent_stopped", "Stopped by a test hook."));
-                    }
-                    if let Err(e) = records.remove(ctx.job_id()) {
-                        tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
-                    }
-                }
-                Err(e) => {
-                    let removed = if db.hooks.records_fail {
-                        Err(std::io::Error::other(
-                            "a test hook made the state directory fail",
-                        ))
-                    } else {
-                        records.remove(ctx.job_id())
-                    };
-                    if removed.is_err() {
-                        ctx.event(
-                            JobEventLevel::Warning,
-                            "db_restore_unmarked",
-                            b"",
-                            "",
-                            &format!(
-                                "The restore of {name} is complete, but the agent could not mark it on this host ({e}); delete {} by hand. While this agent runs it does not touch {name}.",
-                                records.path_of(ctx.job_id()).display()
-                            ),
-                        );
-                    }
-                }
-            }
-            if !report.source_refs.is_empty() {
-                let more = report
-                    .source_ref_total
-                    .saturating_sub(report.source_refs.len());
-                ctx.event(
-                    JobEventLevel::Warning,
-                    "db_source_referenced",
-                    b"",
-                    "",
+    let loader = account::load_server(&server, options.clone(), &acct.name);
+    let ended = stream_into_client(ctx, &loader, &clients, &source, &name, files).await;
+    let sealed = account::seal(&server, &clients, &acct.name, &name, &facts).await;
+    account::remove_options(&options);
+    let ended = match (ended, sealed) {
+        (Ok(report), Ok(())) => Ok(report),
+        (Ok(_), Err(why)) => Err(format!(
+            "The account that loaded the dump could not be sealed ({why})."
+        )),
+        (Err(why), _) => Err(why),
+    };
+    let report = match ended {
+        Ok(report) => report,
+        Err(failure) => {
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    &format!("The restore into {name} failed: {}", acct.scrub(&failure)),
+                )
+                .await);
+        }
+    };
+
+    let removal = account::drop_if_unreferenced(&server, &clients, &acct.name, &facts).await;
+    let kept = match removal {
+        Ok(Removal::Dropped) => None,
+        Ok(Removal::Referenced(objects)) => {
+            let shown = objects.iter().take(10).cloned().collect::<Vec<_>>();
+            let more = objects.len().saturating_sub(shown.len());
+            return Err(unwind
+                .refused(
+                    "db_definer_not_restored",
                     &format!(
-                        "These objects of {name} name the source schema {source} in their bodies and read or write it when they run: {}{}.",
-                        report.source_refs.join(", "),
+                        "These objects still name the account that loaded the dump as their definer: {}{}.",
+                        shown.join(", "),
                         if more > 0 {
                             format!(" and {more} more")
                         } else {
                             String::new()
                         }
                     ),
-                );
-            }
-            let disabled = report.enabled_events.len();
-            if disabled > 0 {
-                ctx.event(
-                    JobEventLevel::Info,
-                    "db_events_disabled",
-                    b"",
-                    "",
-                    &format!(
-                        "{disabled} event(s) of the restored schema {name} were created disabled, so the restore does not run them beside the live schema. Enable them with ALTER EVENT ... ENABLE when {name} takes over."
-                    ),
-                );
-            }
-            return Ok(DatabaseRestoreResult {
-                database: name,
-                replaced: false,
-                events_disabled: u32::try_from(disabled).unwrap_or(u32::MAX),
-                ..Default::default()
-            });
+                )
+                .await);
         }
-        Err(failure) => failure,
+        Ok(Removal::Unproven) => Some(
+            "the login of the agent cannot see every object of the server, so it cannot prove that no object names the account as its definer".to_string(),
+        ),
+        Err(why) => Some(format!("the account could not be dropped ({why})")),
     };
+    if let Some(why) = kept {
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_load_account_kept",
+            b"",
+            "",
+            &format!(
+                "The account {} that loaded the dump was kept: {}. It has no privileges and is locked; drop it with DROP USER once no object names it as its definer.",
+                acct.name,
+                acct.scrub(&why)
+            ),
+        );
+    }
 
-    let removal = match drop_own(&server, &clients, &name).await {
+    // The dump went in whole. The record says so before it goes, so that an
+    // agent that stops now is not taken for one that stopped in the middle
+    // of the load.
+    record.account = None;
+    record.step = "done".to_string();
+    record.outcome = Some(complete(&name));
+    let marked = if db.hooks.records_fail {
+        Err(std::io::Error::other(
+            "a test hook made the state directory fail",
+        ))
+    } else {
+        records.write(&mut record)
+    };
+    match marked {
         Ok(()) => {
+            if db.hooks.stop_after == Some("restored") {
+                return Err(refuse("agent_stopped", "Stopped by a test hook."));
+            }
             if let Err(e) = records.remove(ctx.job_id()) {
                 tracing::warn!(job_id = ctx.job_id(), error = %e, "cannot remove the restore record");
             }
-            format!("The unfinished schema {name} was removed.")
         }
-        Err(why) => format!(
-            "The unfinished schema {name} could not be removed ({why}); the agent keeps a record of it."
-        ),
-    };
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        let mut finished = stopped(ctx, JobFinished::default());
-        finished.error_message = format!("{} {removal}", finished.error_message);
-        return Err(Box::new(finished));
+        Err(e) => {
+            let removed = if db.hooks.records_fail {
+                Err(std::io::Error::other(
+                    "a test hook made the state directory fail",
+                ))
+            } else {
+                records.remove(ctx.job_id())
+            };
+            if removed.is_err() {
+                ctx.event(
+                    JobEventLevel::Warning,
+                    "db_restore_unmarked",
+                    b"",
+                    "",
+                    &format!(
+                        "The restore of {name} is complete, but the agent could not mark it on this host ({e}); delete {} by hand. While this agent runs it does not touch {name}.",
+                        records.path_of(ctx.job_id()).display()
+                    ),
+                );
+            }
+        }
     }
-    Err(refuse(
-        "db_restore_failed",
-        &format!("The restore into {name} failed: {failure} {removal}"),
-    ))
+    if !report.source_refs.is_empty() {
+        let more = report
+            .source_ref_total
+            .saturating_sub(report.source_refs.len());
+        ctx.event(
+            JobEventLevel::Warning,
+            "db_source_referenced",
+            b"",
+            "",
+            &format!(
+                "These objects of {name} name the source schema {source} in their bodies and read or write it when they run: {}{}.",
+                report.source_refs.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ),
+        );
+    }
+    let disabled = report.enabled_events.len();
+    if disabled > 0 {
+        ctx.event(
+            JobEventLevel::Info,
+            "db_events_disabled",
+            b"",
+            "",
+            &format!(
+                "{disabled} event(s) of the restored schema {name} were created disabled, so the restore does not run them beside the live schema. Enable them with ALTER EVENT ... ENABLE when {name} takes over."
+            ),
+        );
+    }
+    Ok(DatabaseRestoreResult {
+        database: name,
+        replaced: false,
+        events_disabled: u32::try_from(disabled).unwrap_or(u32::MAX),
+        ..Default::default()
+    })
 }
 
 /// Runs the client and feeds it the dump through the filter; `Ok` only if the

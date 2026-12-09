@@ -738,7 +738,7 @@ async fn scan_mysql(
         }
     };
     let file = match &auth {
-        MyAuth::OptionsFile(path) => Some(path.clone()),
+        MyAuth::OptionsFile(path) | MyAuth::Load { options: path, .. } => Some(path.clone()),
         MyAuth::SocketRoot => None,
     };
     if memo.denied_recently(my.inode, file.as_deref()) {
