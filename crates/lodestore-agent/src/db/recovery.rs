@@ -349,6 +349,29 @@ fn rollback_command(record: &Record) -> String {
     format!("ALTER DATABASE {db} WITH ALLOW_CONNECTIONS true;")
 }
 
+/// What a MySQL or MariaDB restore left besides its schema, in sentences that
+/// start with a space, or nothing; `done` is whether the repair undid it.
+fn held_text(record: &Record, done: bool) -> String {
+    let mut text = String::new();
+    if let Some(account) = &record.account {
+        text.push_str(&if done {
+            format!(" The temporary account {account} that loaded the dump was removed.")
+        } else {
+            format!(
+                " The agent removes the temporary account {account} that loaded the dump as soon as it can reach the server."
+            )
+        });
+    }
+    if record.trust_orig.is_some() {
+        text.push_str(if done {
+            " log_bin_trust_function_creators, which the restore raised, was set back."
+        } else {
+            " The agent sets log_bin_trust_function_creators, which the restore raised, back as soon as it can reach the server."
+        });
+    }
+    text
+}
+
 /// What the report of a job says while the repair has not run yet.
 fn pending_text(record: &Record) -> (&'static str, String) {
     let name = record.filled();
@@ -367,7 +390,8 @@ fn pending_text(record: &Record) -> (&'static str, String) {
     if record.step == "restoring" {
         let text = if !record.is_pg() {
             format!(
-                "The agent stopped while restoring into {name}. {name} is not complete; drop it by hand. Record: {path}."
+                "The agent stopped while restoring into {name}. {name} is not complete; drop it by hand.{} Record: {path}.",
+                held_text(record, false)
             )
         } else {
             format!(
@@ -417,7 +441,8 @@ pub(crate) fn unrepaired(record: &Record) -> Outcome {
         return Outcome {
             code: "db_restore_interrupted".into(),
             message: format!(
-                "The agent stopped while restoring into {name}. {name} is not complete and is still on the server; drop it by hand. Record: {path}."
+                "The agent stopped while restoring into {name}. {name} is not complete and is still on the server; drop it by hand.{} Record: {path}.",
+                held_text(record, true)
             ),
             replaced: false,
         };
@@ -550,17 +575,24 @@ pub(crate) fn open_records(paths: &Paths) -> Vec<Record> {
 /// Refuses a restore or a replacement of a database that an open record of
 /// the same server names, before any client starts.
 pub(crate) fn gate(records: &[Record], server: &str, names: &[&str]) -> Option<Refused> {
+    let held = |r: &Record| r.account.is_some() || r.trust_orig.is_some();
     let record = records
         .iter()
-        .find(|r| r.server == server && r.names().any(|n| names.contains(&n)))?;
-    Some(refuse(
-        "db_restore_pending",
-        &format!(
+        .find(|r| r.server == server && (held(r) || r.names().any(|n| names.contains(&n))))?;
+    let text = if held(record) {
+        format!(
+            "An earlier restore of {} on this server has not yet removed its temporary account or put log_bin_trust_function_creators back: {}. The agent does it as soon as it can reach the server; until then no restore runs on this server. The page on the database guide explains how to do it by hand.",
+            record.database,
+            record.path.display()
+        )
+    } else {
+        format!(
             "An earlier restore of {} on this server is not finished: {}. Finish or roll it back first; the page on the database guide explains how.",
             record.database,
             record.path.display()
-        ),
-    ))
+        )
+    };
+    Some(refuse("db_restore_pending", &text))
 }
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -623,9 +655,11 @@ pub(crate) async fn pass_with(
             open += 1;
             continue;
         }
-        if record.mode == "new" && job_state == JobState::Succeeded {
+        let clean = record.account.is_none() && record.trust_orig.is_none();
+        if record.mode == "new" && job_state == JobState::Succeeded && clean {
             // The agent saw the job succeed, so the database is complete,
-            // whatever the record on disk still says: it is never repaired.
+            // whatever the record on disk still says: it is never repaired
+            // unless the record still holds an account or a server setting.
             record.outcome = Some(complete(
                 record.created.as_deref().unwrap_or(&record.database),
             ));
@@ -646,11 +680,23 @@ pub(crate) async fn pass_with(
         let stored = match repaired {
             Some(Repair::Done(outcome)) => {
                 tracing::info!(database = %record.database, code = %outcome.code, "a database restore that was interrupted has been dealt with");
-                record.outcome = Some(outcome);
-                // A repair that undid a replacement releases its record.
+                // A repair that undid a replacement releases its record, and one
+                // that removed the account or the setting says so there.
                 if let Some(fresh) = records.load(&record.job_id) {
                     record.keep = fresh.keep;
+                    record.account = fresh.account;
+                    record.trust_orig = fresh.trust_orig;
                 }
+                let outcome = if record.mode == "new" && job_state == JobState::Succeeded {
+                    // Only the account and the setting were left: the database is complete.
+                    record.step = "done".to_string();
+                    record.account = None;
+                    record.trust_orig = None;
+                    complete(record.created.as_deref().unwrap_or(&record.database))
+                } else {
+                    outcome
+                };
+                record.outcome = Some(outcome);
                 if !record.keep && matches!(job_state, JobState::Finished | JobState::Gone) {
                     records.remove(&record.job_id)
                 } else {
@@ -1145,6 +1191,81 @@ mod tests {
         let loaded = finished_for(&record("job-b", "new", "loaded"), 0);
         assert_eq!(loaded.outcome, JobOutcome::Interrupted as i32);
         assert!(loaded.error_message.contains("opens it"), "{loaded:?}");
+    }
+
+    #[tokio::test]
+    async fn a_succeeded_job_with_a_load_account_is_still_repaired() {
+        let (_dir, paths) = paths();
+        let records = Records::new(&paths);
+        for (id, account, trust) in [
+            (
+                "job-a",
+                Some("lodestore_r_0123456789abcdef0123".to_string()),
+                None,
+            ),
+            ("job-t", None, Some(false)),
+        ] {
+            let mut held = record(id, "new", "done");
+            held.account = account;
+            held.trust_orig = trust;
+            records.write(&mut held).unwrap();
+        }
+        let calls = AtomicUsize::new(0);
+        let pending = |_: Record| -> BoxFuture<Repair> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Repair::Pending("the server is not reachable".into()) })
+        };
+        let open = pass_with(
+            &paths,
+            Duration::from_secs(5),
+            None,
+            &|_| JobState::Succeeded,
+            &pending,
+        )
+        .await;
+        assert_eq!((open, calls.load(Ordering::SeqCst)), (2, 2));
+        assert!(records.load("job-a").unwrap().outcome.is_none());
+
+        let interrupted = |_: Record| -> BoxFuture<Repair> {
+            Box::pin(async {
+                Repair::Done(Outcome {
+                    code: "db_restore_interrupted".into(),
+                    message: "interrupted".into(),
+                    replaced: false,
+                })
+            })
+        };
+        let open = pass_with(
+            &paths,
+            Duration::from_secs(5),
+            None,
+            &|_| JobState::Succeeded,
+            &interrupted,
+        )
+        .await;
+        assert_eq!(open, 0);
+        for id in ["job-a", "job-t"] {
+            let after = records.load(id).unwrap();
+            assert_eq!(after.outcome.unwrap().code, RESTORE_COMPLETE);
+            assert_eq!((after.account, after.trust_orig), (None, None));
+        }
+    }
+
+    #[test]
+    fn gate_refuses_while_a_load_account_is_left() {
+        let server = "7301234567890123456";
+        let mut open = Record::new("job-a", "mariadb", "new", server, "shop_copy");
+        open.account = Some("lodestore_r_0123456789abcdef0123".into());
+        let refused = gate(std::slice::from_ref(&open), server, &["other"]).unwrap();
+        assert_eq!(refused.error_code, "db_restore_pending");
+        assert!(refused.error_message.contains("temporary account"));
+        assert!(gate(std::slice::from_ref(&open), "1", &["other"]).is_none());
+
+        open.account = None;
+        open.trust_orig = Some(false);
+        assert!(gate(std::slice::from_ref(&open), server, &["other"]).is_some());
+        open.trust_orig = None;
+        assert!(gate(std::slice::from_ref(&open), server, &["other"]).is_none());
     }
 
     #[tokio::test]

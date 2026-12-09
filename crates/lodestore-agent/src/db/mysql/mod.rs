@@ -365,9 +365,15 @@ pub(crate) async fn restore(
     }
 }
 
-/// A replacement is repaired as far as the agent can do it alone; a restore
-/// into a new schema only reports what it left behind.
+/// The temporary account and the raised trust flag of a restore go first,
+/// by the record. A replacement is repaired as far as the agent can do it
+/// alone; a restore into a new schema only reports what it left behind.
 pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repair {
+    if (record.account.is_some() || record.trust_orig.is_some())
+        && let Err(repair) = account::repair(paths, db, record).await
+    {
+        return repair;
+    }
     if record.mode == "replace" {
         replace::repair(paths, db, record).await
     } else {

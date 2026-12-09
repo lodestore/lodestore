@@ -19,6 +19,7 @@ use super::{
     query_raw, text_of,
 };
 use crate::db::clients::{MyClients, mysql_clients};
+use crate::db::pg::roles::REPORTED_ROLES;
 use crate::db::process::{ChildWriter, RunError};
 use crate::db::quote::{mysql_ident, mysql_text};
 use crate::db::recovery::{Record, Records, complete};
@@ -540,6 +541,32 @@ pub(crate) async fn restore_new(
                 .await);
         }
     };
+    let wanted = account::definers_of(&report.definers);
+    let made = match account::missing_definers(&server, &clients, &wanted).await {
+        Ok(missing) => account::create_locked_definers(&server, &clients, &missing, &facts).await,
+        Err(why) => Err(why),
+    };
+    let created = match made {
+        Ok(created) => created,
+        Err(why) => {
+            return Err(unwind
+                .refused("db_definer_not_restored", &not_restored(why))
+                .await);
+        }
+    };
+    let created_total = u32::try_from(created.len()).unwrap_or(u32::MAX);
+    if created_total > 0 {
+        ctx.event(
+            JobEventLevel::Info,
+            "db_roles_created",
+            b"",
+            "",
+            &format!(
+                "Created {created_total} locked accounts that the definers of the dump name and this server lacks, with a random password nobody knows: {}.",
+                created.join(", ")
+            ),
+        );
+    }
     if let Err(why) = redefine_objects(&server, &clients, &name, &catalog).await {
         return Err(unwind
             .refused("db_definer_not_restored", &not_restored(why))
@@ -686,6 +713,8 @@ pub(crate) async fn restore_new(
         database: name,
         replaced: false,
         events_disabled: u32::try_from(disabled).unwrap_or(u32::MAX),
+        roles_created: created.into_iter().take(REPORTED_ROLES).collect(),
+        roles_created_total: created_total,
         ..Default::default()
     })
 }

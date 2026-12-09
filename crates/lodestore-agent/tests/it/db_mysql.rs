@@ -2236,6 +2236,8 @@ struct GenSchema {
     latin1: bool,
     tables: Vec<GenTable>,
     events: u8,
+    /// The `DEFINER` values the objects take in turn; none leaves the default.
+    definers: Vec<String>,
 }
 
 const MY_KINDS: [&str; 5] = ["int", "varchar(40)", "blob", "json", "datetime"];
@@ -2321,16 +2323,31 @@ impl GenSchema {
                 ));
             }
         }
-        sql.push_str(
-            "CREATE VIEW v0 AS SELECT id FROM t0;\n\
-             CREATE VIEW v1 AS SELECT COUNT(*) AS n FROM v0;\n\
-             CREATE TRIGGER trg AFTER INSERT ON t0 FOR EACH ROW INSERT INTO log VALUES (NEW.id);\n\
-             CREATE PROCEDURE p0() SELECT COUNT(*) FROM t0;\n\
-             CREATE FUNCTION f0(x int) RETURNS int DETERMINISTIC RETURN x + 1;\n",
-        );
+        let mut next = 0usize;
+        let mut definer = || {
+            let clause = self
+                .definers
+                .get(next % self.definers.len().max(1))
+                .map_or_else(String::new, |d| format!("DEFINER={d} "));
+            next += 1;
+            clause
+        };
+        sql.push_str(&format!(
+            "CREATE {}VIEW v0 AS SELECT id FROM t0;\n\
+             CREATE {}VIEW v1 AS SELECT COUNT(*) AS n FROM v0;\n\
+             CREATE {}TRIGGER trg AFTER INSERT ON t0 FOR EACH ROW INSERT INTO log VALUES (NEW.id);\n\
+             CREATE {}PROCEDURE p0() SELECT COUNT(*) FROM t0;\n\
+             CREATE {}FUNCTION f0(x int) RETURNS int DETERMINISTIC RETURN x + 1;\n",
+            definer(),
+            definer(),
+            definer(),
+            definer(),
+            definer(),
+        ));
         for e in 0..self.events {
             sql.push_str(&format!(
-                "CREATE EVENT e{e} ON SCHEDULE EVERY {} DAY DO INSERT INTO log VALUES (0);\n",
+                "CREATE {}EVENT e{e} ON SCHEDULE EVERY {} DAY DO INSERT INTO log VALUES (0);\n",
+                definer(),
                 e + 1
             ));
         }
@@ -2368,6 +2385,7 @@ fn gen_schema() -> impl Strategy<Value = GenSchema> {
             latin1,
             tables,
             events,
+            definers: Vec::new(),
         })
 }
 
@@ -3103,6 +3121,210 @@ async fn db_mysql_restore_refuses_client_commands_in_object_text() {
             .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2"),
         users
     );
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_crash_mid_load_drops_the_account() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    env.maria.script(FUNCTIONS);
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let hub = env.hub_with(|h| h.stop_after = Some("restoring"));
+    let done = restore_into(
+        &env.agent,
+        &hub,
+        "restore-1",
+        &plan,
+        env.target(&plan, "shop_copy"),
+    )
+    .await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    let options = env.records().join("restore-1.cnf");
+    assert_eq!(load_accounts(&env), "1");
+    assert!(options.exists());
+    assert_eq!(trust_flag(&env), "1");
+    let record = env.record("restore-1");
+    let account = record["account"].as_str().unwrap().to_string();
+    assert!(account.starts_with("lodestore_r_"), "{record}");
+    assert_eq!(record["trust_orig"], false, "{record}");
+
+    crash_as_running(&env.agent, "restore-1");
+    env.repair().await;
+    assert_eq!(load_accounts(&env), "0");
+    assert!(!options.exists());
+    assert_eq!(trust_flag(&env), "0");
+    assert!(env.schemas().contains(&"shop_copy".to_string()));
+    let record = env.record("restore-1");
+    assert_eq!(
+        record["outcome"]["code"], "db_restore_interrupted",
+        "{record}"
+    );
+    assert!(record["account"].is_null() && record["trust_orig"].is_null());
+    let message = record["outcome"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("drop it by hand") && message.contains(&account),
+        "{message}"
+    );
+    assert_eq!(
+        reported_outcome(&env, "restore-1"),
+        JobOutcome::Interrupted as i32
+    );
+
+    let again = env.restore(&plan, "shop_again", "restore-2").await;
+    succeeded(&again);
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(trust_flag(&env), "0");
+}
+
+/// `kind schema.name definer` of every view, routine, trigger and event of `schema`.
+fn definers_in(env: &Env, schema: &str) -> Vec<String> {
+    let at = lit(schema);
+    let mut all: Vec<String> = env
+        .maria
+        .rows(&format!(
+            "SELECT CONCAT('routine ', ROUTINE_TYPE, ' ', ROUTINE_NAME, ' ', DEFINER) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = {at} \
+             UNION ALL SELECT CONCAT('trigger ', TRIGGER_NAME, ' ', DEFINER) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = {at} \
+             UNION ALL SELECT CONCAT('view ', TABLE_NAME, ' ', DEFINER) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = {at} \
+             UNION ALL SELECT CONCAT('event ', EVENT_NAME, ' ', DEFINER) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = {at}"
+        ))
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    all.sort();
+    all
+}
+
+fn account_exists(env: &Env, user: &str, host: &str) -> bool {
+    env.maria.sql(&format!(
+        "SELECT COUNT(*) FROM mysql.user WHERE User = {} AND Host = {}",
+        lit(user),
+        lit(host)
+    )) != "0"
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_keeps_definers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria
+        .script("CREATE USER app@'%'; CREATE ROLE app_role;");
+    let mut cases = runner(8);
+    for case in 0..8 {
+        let mut generated = gen_schema().new_tree(&mut cases).unwrap().current();
+        generated.definers = vec![
+            "`root`@`localhost`".into(),
+            "`app`@`%`".into(),
+            format!("`ghost_{case}`@`localhost`"),
+            "`app_role`".into(),
+        ];
+        let source = format!("gen{case}");
+        let (plan, _) = env
+            .prepared(&generated, &source, &format!("backup-{case}"))
+            .await;
+        let copy = format!("gen{case}_copy");
+        let ghost = format!("ghost_{case}");
+        assert!(!account_exists(&env, &ghost, "localhost"));
+        let done = env.restore(&plan, &copy, &format!("restore-{case}")).await;
+        succeeded(&done);
+        let result = done.restore.unwrap().database.unwrap();
+        let want = definers_in(&env, &source);
+        assert!(
+            want.iter()
+                .any(|d| d.ends_with(&format!(" {ghost}@localhost"))),
+            "{want:?}"
+        );
+        assert_eq!(definers_in(&env, &copy), want, "{generated:#?}");
+        assert!(account_exists(&env, &ghost, "localhost"));
+        assert!(
+            env.maria
+                .sql(&format!("SHOW CREATE USER {ghost}@localhost"))
+                .contains("ACCOUNT LOCK")
+        );
+        assert_eq!(result.roles_created, vec![format!("{ghost}@localhost")]);
+        assert_eq!(result.roles_created_total, 1);
+        assert_eq!(load_accounts(&env), "0");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_creates_locked_definers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(
+        "CREATE USER app@'%'; \
+         CREATE DATABASE dfn; USE dfn; \
+         CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB; \
+         CREATE DEFINER=`ghost`@`localhost` PROCEDURE pg() SELECT 1; \
+         CREATE DEFINER=`app`@`%` PROCEDURE pa() SELECT 2; \
+         CREATE DATABASE hijack; USE hijack; \
+         CREATE DEFINER=`app`@`localhost` PROCEDURE ph() SELECT 3;",
+    );
+    let app_before = env.maria.sql("SHOW CREATE USER app@'%'");
+    let (done, _) = env.backup("dfn", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let (done, _) = env.backup("hijack", "backup-2").await;
+    succeeded(&done);
+    let (_, hijack, _) = env.latest().await;
+    let users = || {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+
+    let done = env.restore(&plan, "dfn_copy", "restore-1").await;
+    succeeded(&done);
+    let result = done.restore.unwrap().database.unwrap();
+    assert_eq!(result.roles_created, vec!["ghost@localhost".to_string()]);
+    assert_eq!(result.roles_created_total, 1);
+    let created = job_events(&env, "restore-1")
+        .into_iter()
+        .find(|e| e["kind"] == "db_roles_created")
+        .unwrap();
+    assert!(
+        created["message"]
+            .as_str()
+            .unwrap()
+            .contains("ghost@localhost"),
+        "{created}"
+    );
+    assert!(
+        env.maria
+            .sql("SHOW CREATE USER ghost@localhost")
+            .contains("ACCOUNT LOCK")
+    );
+    assert_eq!(env.maria.sql("SHOW CREATE USER app@'%'"), app_before);
+    assert_eq!(definers_in(&env, "dfn_copy"), definers_in(&env, "dfn"));
+    assert_eq!(load_accounts(&env), "0");
+
+    let before = users();
+    let done = env.restore(&hijack, "hijack_copy", "restore-2").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_definer_not_restored", "{done:?}");
+    assert!(
+        done.error_message.contains("`app`@`localhost`")
+            && done.error_message.contains("`app`@`%`"),
+        "{done:?}"
+    );
+    assert!(!account_exists(&env, "app", "localhost"));
+    assert_eq!(users(), before);
+    assert!(!env.maria.sql("SHOW DATABASES").contains("hijack_copy"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(env.maria.sql("SHOW CREATE USER app@'%'"), app_before);
     assert_eq!(
         std::fs::read_dir(env.records()).map_or(0, Iterator::count),
         0
