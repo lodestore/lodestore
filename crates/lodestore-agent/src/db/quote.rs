@@ -82,6 +82,27 @@ pub(crate) fn mysql_ident(name: &str) -> Result<String, NameError> {
     Ok(format!("`{}`", name.replace('`', "``")))
 }
 
+/// A schema name for the `ON` clause of a `GRANT`, where `_` and `%` are
+/// patterns unless escaped; `wildcards` is false only where the server reads
+/// the name literally (`partial_revokes=ON`).
+pub(crate) fn mysql_grant_db(name: &str, wildcards: bool) -> Result<String, NameError> {
+    let ident = mysql_ident(name)?;
+    if !wildcards {
+        return Ok(ident);
+    }
+    let inner = &ident[1..ident.len() - 1];
+    let mut out = String::with_capacity(ident.len() + 4);
+    out.push('`');
+    for c in inner.chars() {
+        if matches!(c, '\\' | '_' | '%') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('`');
+    Ok(out)
+}
+
 pub(crate) fn mysql_text(text: &str) -> String {
     format!(
         "CONVERT(X'{}' USING utf8mb4)",
@@ -177,6 +198,21 @@ mod tests {
         assert!(pg_conninfo(Path::new("/s"), 5432, "u", "a\0").is_err());
         let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/s\xff"));
         assert!(pg_conninfo(not_utf8, 5432, "u", "d").is_err());
+    }
+
+    #[test]
+    fn grant_db_escapes_wildcards() {
+        assert_eq!(
+            mysql_grant_db("a_b%c\\d`e", true).unwrap(),
+            "`a\\_b\\%c\\\\d``e`"
+        );
+        assert_eq!(
+            mysql_grant_db("a_b%c\\d`e", false).unwrap(),
+            "`a_b%c\\d``e`"
+        );
+        assert!(mysql_grant_db("", true).is_err());
+        assert!(mysql_grant_db(&"a".repeat(65), true).is_err());
+        assert!(mysql_grant_db("a ", false).is_err());
     }
 
     proptest! {

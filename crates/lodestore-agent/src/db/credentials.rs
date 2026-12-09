@@ -17,6 +17,12 @@ pub(crate) enum PgAuth {
 pub(crate) enum MyAuth {
     SocketRoot,
     OptionsFile(PathBuf),
+    /// The temporary account of a restore, with an option file of the agent
+    /// that holds its password; only this file is read.
+    Load {
+        options: PathBuf,
+        user: String,
+    },
 }
 
 /// Who may own the file and where the chain of trusted directories starts.

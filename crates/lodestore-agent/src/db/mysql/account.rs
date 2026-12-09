@@ -1,0 +1,1089 @@
+//! The temporary account that loads the dump of a restore into a MySQL or
+//! MariaDB schema: it has the rights of one schema and nothing else, so the
+//! server, not a filter, stops a dump from touching anything outside it.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use data_encoding::HEXLOWER;
+use zeroize::Zeroizing;
+
+use super::{MyLogin, MyServer, QUERY_TIMEOUT, QueryError, query, text_of};
+use crate::Paths;
+use crate::db::clients::MyClients;
+use crate::db::credentials::MyAuth;
+use crate::db::quote::{mysql_account, mysql_grant_db, mysql_text};
+
+const PREFIX: &str = "lodestore_r_";
+const HOST: &str = "localhost";
+const PASSWORD_LEN: usize = 40;
+const PASSWORD_ALPHABET: &[u8; 63] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
+const ER_CANNOT_USER: u32 = 1396;
+const ER_NO_SUCH_THREAD: u32 = 1094;
+
+/// What the account may do in its one schema: an explicit list, never `ALL`,
+/// never a global right, never `GRANT OPTION`.
+pub(super) const LOAD_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE VIEW, SHOW VIEW, TRIGGER, CREATE ROUTINE, ALTER ROUTINE, EXECUTE, EVENT, LOCK TABLES";
+
+pub(super) struct LoadAccount {
+    pub name: String,
+    password: Zeroizing<String>,
+}
+
+impl fmt::Debug for LoadAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadAccount")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+fn strong(password: &str) -> bool {
+    password.bytes().any(|b| b.is_ascii_uppercase())
+        && password.bytes().any(|b| b.is_ascii_lowercase())
+        && password.bytes().any(|b| b.is_ascii_digit())
+        && password.contains('-')
+}
+
+impl LoadAccount {
+    pub(super) fn generate() -> Result<LoadAccount, String> {
+        let random = |bytes: &mut [u8]| {
+            getrandom::fill(bytes).map_err(|e| format!("no random bytes for the account: {e}"))
+        };
+        let mut id = [0u8; 10];
+        random(&mut id)?;
+        let name = format!("{PREFIX}{}", HEXLOWER.encode(&id));
+        loop {
+            let mut password = Zeroizing::new(String::with_capacity(PASSWORD_LEN));
+            while password.len() < PASSWORD_LEN {
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                random(bytes.as_mut_slice())?;
+                for &b in bytes.iter().filter(|&&b| b < 252) {
+                    if password.len() < PASSWORD_LEN {
+                        password.push(char::from(PASSWORD_ALPHABET[usize::from(b) % 63]));
+                    }
+                }
+            }
+            if strong(&password) {
+                return Ok(LoadAccount { name, password });
+            }
+        }
+    }
+}
+
+/// The names this agent gives to the accounts it makes.
+pub(super) fn is_load_account(name: &str) -> bool {
+    name.strip_prefix(PREFIX).is_some_and(|hex| {
+        hex.len() == 20 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Everything about the server that decides whether the account gets more
+/// than the rights of its schema, and how the scripts for it are written.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ServerFacts {
+    pub mariadb: bool,
+    pub log_bin: bool,
+    pub binlog_format: String,
+    pub trust: bool,
+    pub partial_revokes: bool,
+    pub mandatory_roles: String,
+    pub wsrep_on: bool,
+    pub lower_case_table_names: u8,
+    pub sees_all_objects: bool,
+    pub public_grants: Vec<String>,
+    pub anonymous_rows: Vec<String>,
+}
+
+pub(super) fn facts_sql() -> String {
+    "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('log_bin', 'log_bin_trust_function_creators', 'binlog_format', 'partial_revokes', 'mandatory_roles', 'wsrep_on', 'lower_case_table_names');\n".to_string()
+}
+
+pub(super) fn public_grants_sql() -> String {
+    "SHOW GRANTS FOR PUBLIC;\n".to_string()
+}
+
+/// Rows of the privilege tables of an anonymous account that apply to a
+/// login from `localhost`: `mysql.db` rows of `User = ''` reach every
+/// account, and so do the table, column and routine ones.
+pub(super) fn anonymous_rows_sql() -> String {
+    let text = |expr: &str| format!("CONVERT({expr} USING utf8mb4)");
+    let mut parts = Vec::new();
+    for (kind, table, what) in [
+        ("db", "db", "Db".to_string()),
+        (
+            "tables_priv",
+            "tables_priv",
+            "CONCAT(Db, '.', Table_name)".to_string(),
+        ),
+        (
+            "columns_priv",
+            "columns_priv",
+            "CONCAT(Db, '.', Table_name, '.', Column_name)".to_string(),
+        ),
+        (
+            "procs_priv",
+            "procs_priv",
+            "CONCAT(Db, '.', Routine_name)".to_string(),
+        ),
+    ] {
+        parts.push(format!(
+            "SELECT '{kind}', {}, {} FROM mysql.{table} WHERE User = '' AND 'localhost' LIKE Host",
+            text("Host"),
+            text(&what)
+        ));
+    }
+    parts.push(format!(
+        "SELECT 'global', {}, {} FROM information_schema.USER_PRIVILEGES WHERE GRANTEE LIKE '''''@%' AND PRIVILEGE_TYPE <> 'USAGE' AND '''localhost''' LIKE SUBSTRING_INDEX(GRANTEE, '@', -1)",
+        text("SUBSTRING_INDEX(GRANTEE, '@', -1)"),
+        text("PRIVILEGE_TYPE"),
+    ));
+    format!("{};\n", parts.join("\nUNION ALL "))
+}
+
+/// The global rights of the login of the agent that it needs to see every
+/// object of every definer.
+pub(super) fn visibility_sql() -> String {
+    "SELECT PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = CONCAT('''', SUBSTRING_INDEX(CURRENT_USER(), '@', 1), '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''') AND PRIVILEGE_TYPE IN ('SELECT', 'TRIGGER', 'EVENT');\n".to_string()
+}
+
+fn field(row: &[Vec<u8>], i: usize) -> String {
+    row.get(i)
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .unwrap_or_default()
+}
+
+fn on(value: &str) -> bool {
+    matches!(value.to_ascii_uppercase().as_str(), "ON" | "1" | "TRUE")
+}
+
+pub(super) fn parse_facts(
+    mariadb: bool,
+    variables: &[Vec<Vec<u8>>],
+    visibility: &[Vec<Vec<u8>>],
+    public: &[Vec<Vec<u8>>],
+    anonymous: &[Vec<Vec<u8>>],
+) -> ServerFacts {
+    let mut facts = ServerFacts {
+        mariadb,
+        binlog_format: "ROW".to_string(),
+        ..ServerFacts::default()
+    };
+    for row in variables {
+        let value = field(row, 1);
+        match field(row, 0).as_str() {
+            "log_bin" => facts.log_bin = on(&value),
+            "log_bin_trust_function_creators" => facts.trust = on(&value),
+            "binlog_format" if !value.is_empty() => {
+                facts.binlog_format = value.to_ascii_uppercase()
+            }
+            "partial_revokes" => facts.partial_revokes = on(&value),
+            "mandatory_roles" => facts.mandatory_roles = value,
+            "wsrep_on" => facts.wsrep_on = on(&value),
+            "lower_case_table_names" => facts.lower_case_table_names = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let seen: Vec<String> = visibility.iter().map(|r| field(r, 0)).collect();
+    facts.sees_all_objects = ["SELECT", "TRIGGER", "EVENT"]
+        .iter()
+        .all(|wanted| seen.iter().any(|s| s == wanted));
+    facts.public_grants = public.iter().map(|r| field(r, 0)).collect();
+    facts.anonymous_rows = anonymous
+        .iter()
+        .map(|r| {
+            format!(
+                "{} of host {} on {}",
+                field(r, 0),
+                field(r, 1).trim_matches('\''),
+                field(r, 2)
+            )
+        })
+        .collect();
+    facts
+}
+
+/// Reads what [`parse_facts`] needs from the server of the job; a server
+/// that cannot answer (the agent's login does not read `mysql.*`) is an
+/// error, not a clean bill.
+pub(super) async fn facts(
+    server: &MyServer,
+    clients: &MyClients,
+) -> Result<ServerFacts, QueryError> {
+    let variables = query(server, clients, &facts_sql(), QUERY_TIMEOUT).await?;
+    let visibility = query(server, clients, &visibility_sql(), QUERY_TIMEOUT).await?;
+    let anonymous = query(server, clients, &anonymous_rows_sql(), QUERY_TIMEOUT).await?;
+    let public = if server.mariadb {
+        query(server, clients, &public_grants_sql(), QUERY_TIMEOUT)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(parse_facts(
+        server.mariadb,
+        &variables,
+        &visibility,
+        &public,
+        &anonymous,
+    ))
+}
+
+/// Why the account of this server would get more than the rights of one
+/// schema, or `None` if it would not.
+pub(super) fn isolation_problem(facts: &ServerFacts) -> Option<String> {
+    if !facts.mandatory_roles.trim().is_empty() {
+        return Some(format!(
+            "the server gives every account the roles of mandatory_roles ({}); empty it or restore by hand",
+            facts.mandatory_roles
+        ));
+    }
+    let usage = |grant: &str| {
+        grant
+            .replace('`', "")
+            .eq_ignore_ascii_case("GRANT USAGE ON *.* TO PUBLIC")
+    };
+    if let Some(grant) = facts.public_grants.iter().find(|g| !usage(g)) {
+        return Some(format!(
+            "the server gives every account the rights of PUBLIC ({grant}); revoke them or restore by hand"
+        ));
+    }
+    facts.anonymous_rows.first().map(|row| {
+        format!(
+            "an anonymous account (User = '') has rights that every account gets ({row}); drop that account or revoke its rights, or restore by hand"
+        )
+    })
+}
+
+fn session_sql(facts: &ServerFacts) -> String {
+    let mut sql = String::new();
+    if facts.log_bin && !facts.wsrep_on {
+        sql.push_str("SET SESSION sql_log_bin = 0;\n");
+    }
+    if facts.mariadb {
+        sql.push_str("SET SESSION sql_log_off = ON;\n");
+    }
+    sql
+}
+
+fn account_of(name: &str) -> Result<String, String> {
+    if !is_load_account(name) {
+        return Err(format!("{name} is not an account the agent makes"));
+    }
+    mysql_account(name, HOST).map_err(|e| e.to_string())
+}
+
+/// The name of the schema the way the server keeps it in a grant: patterns
+/// escaped, unless the server reads it literally.
+fn wildcards(facts: &ServerFacts) -> bool {
+    facts.mariadb || !facts.partial_revokes
+}
+
+fn stored_schema(schema: &str, facts: &ServerFacts) -> String {
+    if !wildcards(facts) {
+        return schema.to_string();
+    }
+    let mut out = String::with_capacity(schema.len() + 4);
+    for c in schema.chars() {
+        if matches!(c, '\\' | '_' | '%') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub(super) fn create_sql(
+    account: &LoadAccount,
+    schema: &str,
+    facts: &ServerFacts,
+) -> Result<String, String> {
+    if !account
+        .password
+        .bytes()
+        .all(|b| PASSWORD_ALPHABET.contains(&b))
+    {
+        return Err("the password of the account has a character that is not allowed".into());
+    }
+    let acct = account_of(&account.name)?;
+    let db = mysql_grant_db(schema, wildcards(facts)).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}CREATE USER {acct} IDENTIFIED BY '{}' WITH MAX_USER_CONNECTIONS 1;\nGRANT {LOAD_PRIVILEGES} ON {db}.* TO {acct};\n",
+        session_sql(facts),
+        account.password.as_str(),
+    ))
+}
+
+/// `(kind, schema-or-object, privilege)` of every right the account has.
+pub(super) fn grants_sql(name: &str) -> String {
+    let who = mysql_text(&format!("'{name}'@'{HOST}'"));
+    format!(
+        "SELECT 'user', '', PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = {who}\n\
+         UNION ALL SELECT 'schema', TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = {who}\n\
+         UNION ALL SELECT 'table', CONCAT(TABLE_SCHEMA, '.', TABLE_NAME), PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE = {who}\n\
+         UNION ALL SELECT 'column', CONCAT(TABLE_SCHEMA, '.', TABLE_NAME, '.', COLUMN_NAME), PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES WHERE GRANTEE = {who};\n"
+    )
+}
+
+/// Ok if the account has `USAGE` and the rights of `expected` (the schema as
+/// the server stores it) and nothing else. `names_ci` is for a server that
+/// folds the names of schemas to lower case.
+pub(super) fn check_grants(
+    rows: &[Vec<Vec<u8>>],
+    expected: &str,
+    names_ci: bool,
+) -> Result<(), String> {
+    for row in rows {
+        let (kind, what, privilege) = (field(row, 0), field(row, 1), field(row, 2));
+        let same = if names_ci {
+            what.to_lowercase() == expected.to_lowercase()
+        } else {
+            what == expected
+        };
+        match kind.as_str() {
+            "user" if privilege == "USAGE" => {}
+            "schema" if same => {}
+            "user" => return Err(format!("the global right {privilege}")),
+            "schema" => return Err(format!("the right {privilege} on the schema {what}")),
+            _ => return Err(format!("the right {privilege} on the {kind} {what}")),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn seal_sql(name: &str, facts: &ServerFacts) -> Result<String, String> {
+    let acct = account_of(name)?;
+    Ok(format!(
+        "{}REVOKE ALL PRIVILEGES, GRANT OPTION FROM {acct};\nALTER USER {acct} ACCOUNT LOCK;\n",
+        session_sql(facts)
+    ))
+}
+
+pub(super) fn sessions_sql(name: &str, schema: &str) -> String {
+    format!(
+        "SELECT ID FROM information_schema.PROCESSLIST WHERE (USER = {} OR DB = {}) AND ID <> CONNECTION_ID();\n",
+        mysql_text(name),
+        mysql_text(schema)
+    )
+}
+
+pub(super) fn kill_sql(ids: &[Vec<Vec<u8>>]) -> Vec<String> {
+    ids.iter()
+        .filter_map(|row| text_of(row.first()?)?.parse::<u64>().ok())
+        .map(|id| format!("KILL CONNECTION {id};\n"))
+        .collect()
+}
+
+pub(super) fn drop_sql(name: &str, facts: &ServerFacts) -> Result<String, String> {
+    Ok(format!(
+        "{}DROP USER IF EXISTS {};\n",
+        session_sql(facts),
+        account_of(name)?
+    ))
+}
+
+/// `(kind, schema, name)` of every object of any schema whose definer is the
+/// account.
+pub(super) fn references_sql(name: &str) -> String {
+    let definer = mysql_text(&format!("{name}@{HOST}"));
+    format!(
+        "SELECT 'routine', ROUTINE_SCHEMA, ROUTINE_NAME FROM information_schema.ROUTINES WHERE DEFINER = {definer}\n\
+         UNION ALL SELECT 'trigger', TRIGGER_SCHEMA, TRIGGER_NAME FROM information_schema.TRIGGERS WHERE DEFINER = {definer}\n\
+         UNION ALL SELECT 'view', TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEWS WHERE DEFINER = {definer}\n\
+         UNION ALL SELECT 'event', EVENT_SCHEMA, EVENT_NAME FROM information_schema.EVENTS WHERE DEFINER = {definer};\n"
+    )
+}
+
+#[expect(
+    dead_code,
+    reason = "the window of the flag is opened by the load of objects"
+)]
+pub(super) fn trust_on_sql() -> &'static str {
+    "SET GLOBAL log_bin_trust_function_creators = 1;\n"
+}
+
+pub(super) fn trust_off_sql() -> &'static str {
+    "SET GLOBAL log_bin_trust_function_creators = 0;\n"
+}
+
+pub(super) fn options_path(paths: &Paths, job_id: &str) -> PathBuf {
+    paths.db_restore_dir().join(format!("{job_id}.cnf"))
+}
+
+pub(super) fn write_options(path: &Path, account: &LoadAccount) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        crate::identity::ensure_dir(dir)?;
+    }
+    let content = Zeroizing::new(format!(
+        "[client]\nuser={}\npassword={}\n",
+        account.name,
+        account.password.as_str()
+    ));
+    crate::identity::write_atomic(path, content.as_bytes(), 0o600)
+}
+
+pub(super) fn remove_options(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), error = %e, "cannot remove the option file of a restore");
+    }
+}
+
+pub(super) fn load_server(server: &MyServer, options: PathBuf, name: &str) -> MyServer {
+    MyServer {
+        login: MyLogin {
+            socket: server.login.socket.clone(),
+            auth: MyAuth::Load {
+                options,
+                user: name.to_string(),
+            },
+        },
+        version: server.version.clone(),
+        mariadb: server.mariadb,
+    }
+}
+
+/// An error text of a script that held the password, without the password.
+pub(super) fn scrub(text: &str, password: &str) -> String {
+    if password.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(password, "***")
+    }
+}
+
+impl LoadAccount {
+    pub(super) fn hide(&self, text: &str) -> String {
+        scrub(text, self.password.as_str())
+    }
+}
+
+pub(super) enum CreateError {
+    /// The server has an account of this name already; it is not ours.
+    Exists,
+    Failed(String),
+}
+
+pub(super) async fn create(
+    server: &MyServer,
+    clients: &MyClients,
+    account: &LoadAccount,
+    schema: &str,
+    facts: &ServerFacts,
+) -> Result<(), CreateError> {
+    let sql = create_sql(account, schema, facts).map_err(CreateError::Failed)?;
+    match query(server, clients, &sql, QUERY_TIMEOUT).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code() == Some(ER_CANNOT_USER) => Err(CreateError::Exists),
+        Err(e) => Err(CreateError::Failed(account.hide(&e.text()))),
+    }
+}
+
+/// What the server says the account has, checked against its one schema.
+pub(super) async fn verify(
+    server: &MyServer,
+    clients: &MyClients,
+    account: &LoadAccount,
+    schema: &str,
+    facts: &ServerFacts,
+) -> Result<(), String> {
+    let rows = query(server, clients, &grants_sql(&account.name), QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    check_grants(
+        &rows,
+        &stored_schema(schema, facts),
+        facts.lower_case_table_names != 0,
+    )
+}
+
+async fn kill_sessions(
+    server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+    schema: &str,
+) -> Result<(), String> {
+    let sessions = query(server, clients, &sessions_sql(name, schema), QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    for kill in kill_sql(&sessions) {
+        match query(server, clients, &kill, QUERY_TIMEOUT).await {
+            Ok(_) => {}
+            Err(e) if e.code() == Some(ER_NO_SUCH_THREAD) => {}
+            Err(e) => return Err(e.text()),
+        }
+    }
+    Ok(())
+}
+
+/// No rights, no login, no session: what an account is after its client has
+/// gone, before it is dropped or left alone.
+pub(super) async fn seal(
+    server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+    schema: &str,
+    facts: &ServerFacts,
+) -> Result<(), String> {
+    let sql = seal_sql(name, facts)?;
+    query(server, clients, &sql, QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    kill_sessions(server, clients, name, schema).await
+}
+
+/// What happened to the account at the end of a successful load.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Removal {
+    Dropped,
+    /// Objects of this `kind schema.name` still have the account as definer.
+    Referenced(Vec<String>),
+    /// The login of the agent cannot see every object, so it cannot tell.
+    Unproven,
+}
+
+pub(super) async fn drop_if_unreferenced(
+    server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+    facts: &ServerFacts,
+) -> Result<Removal, String> {
+    if !facts.sees_all_objects {
+        return Ok(Removal::Unproven);
+    }
+    let rows = query(server, clients, &references_sql(name), QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    if !rows.is_empty() {
+        return Ok(Removal::Referenced(
+            rows.iter()
+                .map(|r| format!("{} {}.{}", field(r, 0), field(r, 1), field(r, 2)))
+                .collect(),
+        ));
+    }
+    let sql = drop_sql(name, facts)?;
+    query(server, clients, &sql, QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    Ok(Removal::Dropped)
+}
+
+/// Removes everything a job left of its account, whatever step it got to:
+/// the sessions, the account, the changed trust flag, the option file. Every
+/// step is tried; `Ok` means the account is gone. It can be run again.
+pub(super) async fn clean_up(
+    server: &MyServer,
+    clients: &MyClients,
+    options: &Path,
+    name: &str,
+    schema: &str,
+    trust_orig: Option<bool>,
+    facts: &ServerFacts,
+) -> Result<(), String> {
+    remove_options(options);
+    let mut left = Vec::new();
+    if let Ok(sql) = seal_sql(name, facts) {
+        let _ = query(server, clients, &sql, QUERY_TIMEOUT).await;
+    }
+    if let Err(why) = kill_sessions(server, clients, name, schema).await {
+        left.push(format!("its sessions could not be ended ({why})"));
+    }
+    match drop_sql(name, facts) {
+        Ok(sql) => {
+            if let Err(e) = query(server, clients, &sql, QUERY_TIMEOUT).await {
+                left.push(format!(
+                    "the account {name} could not be dropped ({})",
+                    e.text()
+                ));
+            }
+        }
+        Err(why) => left.push(why),
+    }
+    if trust_orig == Some(false)
+        && let Err(e) = query(server, clients, trust_off_sql(), QUERY_TIMEOUT).await
+    {
+        left.push(format!(
+            "log_bin_trust_function_creators could not be set back to 0 ({})",
+            e.text()
+        ));
+    }
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(left.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(lines: &[&[&str]]) -> Vec<Vec<Vec<u8>>> {
+        lines
+            .iter()
+            .map(|l| l.iter().map(|f| f.as_bytes().to_vec()).collect())
+            .collect()
+    }
+
+    fn account() -> LoadAccount {
+        LoadAccount::generate().unwrap()
+    }
+
+    fn mysql_facts() -> ServerFacts {
+        ServerFacts {
+            log_bin: true,
+            ..ServerFacts::default()
+        }
+    }
+
+    #[test]
+    fn generated_accounts_are_random_and_keep_their_password_out_of_debug() {
+        let (a, b) = (account(), account());
+        assert_eq!(a.name.len(), 32);
+        assert!(is_load_account(&a.name));
+        assert_ne!(a.name, b.name);
+        assert_ne!(*a.password, *b.password);
+        assert_eq!(a.password.len(), 40);
+        assert!(a.password.bytes().all(|c| PASSWORD_ALPHABET.contains(&c)));
+        assert!(strong(&a.password));
+        let shown = format!("{a:?}");
+        assert!(shown.contains(&a.name));
+        assert!(!shown.contains(a.password.as_str()));
+    }
+
+    #[test]
+    fn only_the_format_of_the_agent_is_a_load_account() {
+        let good = "lodestore_r_0123456789abcdef0123";
+        assert!(is_load_account(good));
+        assert!(!is_load_account("lodestore_r_0123456789abcdef012"));
+        assert!(!is_load_account("lodestore_r_0123456789abcdef01234"));
+        assert!(!is_load_account("lodestore_r_0123456789ABCDEF0123"));
+        assert!(!is_load_account("lodestore_x_0123456789abcdef0123"));
+        assert!(!is_load_account("lodestore_r_0123456789abcdef012g"));
+    }
+
+    #[test]
+    fn create_sql_grants_one_schema_only() {
+        let account = account();
+        let sql = create_sql(&account, "shop_2024", &mysql_facts()).unwrap();
+        let lines: Vec<&str> = sql.lines().collect();
+        assert_eq!(lines[0], "SET SESSION sql_log_bin = 0;");
+        assert!(sql.contains("CREATE USER `lodestore_r_"));
+        assert!(!sql.contains("IF NOT EXISTS"));
+        assert!(sql.contains("@`localhost` IDENTIFIED BY '"));
+        assert!(sql.contains(" WITH MAX_USER_CONNECTIONS 1;"));
+        let grant = lines.last().unwrap();
+        assert_eq!(
+            *grant,
+            format!(
+                "GRANT {LOAD_PRIVILEGES} ON `shop\\_2024`.* TO `{}`@`localhost`;",
+                account.name
+            )
+        );
+        for broad in ["ALL", "*.*", "GRANT OPTION", "SUPER", "SET_ANY_DEFINER"] {
+            assert!(!sql.contains(broad), "{broad}");
+        }
+        assert!(!LOAD_PRIVILEGES.contains("CREATE TEMPORARY TABLES"));
+        assert!(!sql.contains("sql_log_off"));
+    }
+
+    #[test]
+    fn the_session_of_the_script_follows_the_server() {
+        let account = account();
+        let no_binlog = ServerFacts::default();
+        assert!(
+            !create_sql(&account, "s", &no_binlog)
+                .unwrap()
+                .contains("sql_log_bin")
+        );
+        let galera = ServerFacts {
+            log_bin: true,
+            wsrep_on: true,
+            ..ServerFacts::default()
+        };
+        let sql = create_sql(&account, "s", &galera).unwrap();
+        assert!(!sql.contains("sql_log_bin"));
+        let maria = ServerFacts {
+            mariadb: true,
+            log_bin: true,
+            ..ServerFacts::default()
+        };
+        let sql = create_sql(&account, "s", &maria).unwrap();
+        assert!(sql.starts_with("SET SESSION sql_log_bin = 0;\nSET SESSION sql_log_off = ON;\n"));
+        for sql in [
+            seal_sql(&account.name, &maria).unwrap(),
+            drop_sql(&account.name, &maria).unwrap(),
+        ] {
+            assert!(sql.contains("sql_log_bin = 0") && sql.contains("sql_log_off = ON"));
+        }
+    }
+
+    #[test]
+    fn partial_revokes_keeps_the_name_of_the_schema_as_it_is() {
+        let account = account();
+        let on = ServerFacts {
+            partial_revokes: true,
+            ..ServerFacts::default()
+        };
+        assert!(
+            create_sql(&account, "a_b", &on)
+                .unwrap()
+                .contains(" ON `a_b`.* TO ")
+        );
+        assert_eq!(stored_schema("a_b%", &on), "a_b%");
+        let off = ServerFacts::default();
+        assert_eq!(stored_schema("a_b%\\", &off), "a\\_b\\%\\\\");
+        let maria = ServerFacts {
+            mariadb: true,
+            partial_revokes: true,
+            ..ServerFacts::default()
+        };
+        assert_eq!(stored_schema("a_b", &maria), "a\\_b");
+    }
+
+    #[test]
+    fn seal_and_sessions_end_every_way_in() {
+        let name = "lodestore_r_0123456789abcdef0123";
+        let sql = seal_sql(name, &ServerFacts::default()).unwrap();
+        assert_eq!(
+            sql,
+            "REVOKE ALL PRIVILEGES, GRANT OPTION FROM `lodestore_r_0123456789abcdef0123`@`localhost`;\nALTER USER `lodestore_r_0123456789abcdef0123`@`localhost` ACCOUNT LOCK;\n"
+        );
+        let sessions = sessions_sql(name, "shop");
+        assert!(sessions.contains("USER = CONVERT(X'"));
+        assert!(sessions.contains(" OR DB = CONVERT(X'"));
+        assert!(sessions.contains("ID <> CONNECTION_ID()"));
+        let kills = kill_sql(&rows(&[&["12"], &["x; DROP USER y"], &["34"]]));
+        assert_eq!(kills, ["KILL CONNECTION 12;\n", "KILL CONNECTION 34;\n"]);
+    }
+
+    #[test]
+    fn references_name_the_account_as_definer_of_every_kind() {
+        let sql = references_sql("lodestore_r_0123456789abcdef0123");
+        for view in ["ROUTINES", "TRIGGERS", "VIEWS", "EVENTS"] {
+            assert!(
+                sql.contains(&format!("information_schema.{view} WHERE DEFINER = ")),
+                "{view}"
+            );
+        }
+        assert_eq!(sql.matches("DEFINER = CONVERT(X'").count(), 4);
+    }
+
+    #[test]
+    fn facts_come_from_the_variables_with_defaults() {
+        let facts = parse_facts(false, &[], &[], &[], &[]);
+        assert_eq!(facts.binlog_format, "ROW");
+        assert!(!facts.partial_revokes && !facts.wsrep_on && !facts.log_bin);
+        assert_eq!(facts.mandatory_roles, "");
+        assert_eq!(facts.lower_case_table_names, 0);
+        assert!(!facts.sees_all_objects);
+
+        let vars = rows(&[
+            &["log_bin", "ON"],
+            &["binlog_format", "STATEMENT"],
+            &["log_bin_trust_function_creators", "OFF"],
+            &["partial_revokes", "ON"],
+            &["mandatory_roles", "r1@%"],
+            &["wsrep_on", "ON"],
+            &["lower_case_table_names", "2"],
+        ]);
+        let facts = parse_facts(true, &vars, &[], &[], &[]);
+        assert!(facts.mariadb && facts.log_bin && !facts.trust);
+        assert_eq!(facts.binlog_format, "STATEMENT");
+        assert!(facts.partial_revokes && facts.wsrep_on);
+        assert_eq!(facts.mandatory_roles, "r1@%");
+        assert_eq!(facts.lower_case_table_names, 2);
+    }
+
+    #[test]
+    fn the_login_sees_all_objects_only_with_all_three_rights() {
+        let visible = |privileges: &[&str]| {
+            let seen: Vec<Vec<&str>> = privileges.iter().map(|p| vec![*p]).collect();
+            let seen: Vec<&[&str]> = seen.iter().map(Vec::as_slice).collect();
+            parse_facts(false, &[], &rows(&seen), &[], &[]).sees_all_objects
+        };
+        assert!(visible(&["SELECT", "TRIGGER", "EVENT"]));
+        assert!(!visible(&["SELECT", "TRIGGER"]));
+        assert!(!visible(&["EVENT", "TRIGGER"]));
+        assert!(!visible(&[]));
+    }
+
+    #[test]
+    fn the_server_that_widens_the_account_is_refused_with_the_reason() {
+        let clean = parse_facts(true, &[], &[], &[], &[]);
+        assert_eq!(isolation_problem(&clean), None);
+
+        let roles = parse_facts(false, &rows(&[&["mandatory_roles", "r1@%"]]), &[], &[], &[]);
+        assert!(isolation_problem(&roles).unwrap().contains("r1@%"));
+
+        let usage = rows(&[&["GRANT USAGE ON *.* TO `PUBLIC`"]]);
+        assert_eq!(
+            isolation_problem(&parse_facts(true, &[], &[], &usage, &[])),
+            None
+        );
+        let usage = rows(&[&["GRANT USAGE ON *.* TO PUBLIC"]]);
+        assert_eq!(
+            isolation_problem(&parse_facts(true, &[], &[], &usage, &[])),
+            None
+        );
+        let wide = rows(&[
+            &["GRANT USAGE ON *.* TO PUBLIC"],
+            &["GRANT SELECT ON `other`.* TO PUBLIC"],
+        ]);
+        let why = isolation_problem(&parse_facts(true, &[], &[], &wide, &[])).unwrap();
+        assert!(why.contains("`other`"), "{why}");
+
+        let anonymous = rows(&[&["db", "'%'", "test\\_%"]]);
+        let why = isolation_problem(&parse_facts(false, &[], &[], &[], &anonymous)).unwrap();
+        assert!(
+            why.contains("db of host %") && why.contains("test\\_%"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn check_grants_accepts_usage_and_the_one_schema() {
+        let ok = rows(&[
+            &["user", "", "USAGE"],
+            &["schema", "shop\\_2024", "SELECT"],
+            &["schema", "shop\\_2024", "INSERT"],
+        ]);
+        assert!(check_grants(&ok, "shop\\_2024", false).is_ok());
+        let other = rows(&[&["user", "", "USAGE"], &["schema", "other", "SELECT"]]);
+        assert!(
+            check_grants(&other, "shop\\_2024", false)
+                .unwrap_err()
+                .contains("other")
+        );
+        let global = rows(&[&["user", "", "SELECT"]]);
+        assert!(
+            check_grants(&global, "s", false)
+                .unwrap_err()
+                .contains("global")
+        );
+        let table = rows(&[&["table", "s.t", "SELECT"]]);
+        assert!(check_grants(&table, "s", false).is_err());
+        let column = rows(&[&["column", "s.t.c", "SELECT"]]);
+        assert!(check_grants(&column, "s", false).is_err());
+    }
+
+    #[test]
+    fn check_grants_follows_lower_case_table_names() {
+        let stored = rows(&[&["user", "", "USAGE"], &["schema", "shop\\_2024", "SELECT"]]);
+        assert!(check_grants(&stored, "Shop\\_2024", true).is_ok());
+        assert!(check_grants(&stored, "Shop\\_2024", false).is_err());
+        let other = rows(&[&["schema", "other", "SELECT"]]);
+        assert!(check_grants(&other, "Shop\\_2024", true).is_err());
+    }
+
+    #[test]
+    fn a_password_never_stays_in_a_text() {
+        let account = account();
+        let text = format!(
+            "You have an error near 'IDENTIFIED BY '{}''",
+            account.password.as_str()
+        );
+        assert!(!account.hide(&text).contains(account.password.as_str()));
+        assert!(account.hide(&text).contains("***"));
+        assert_eq!(scrub("nothing", ""), "nothing");
+    }
+
+    #[test]
+    fn the_option_file_is_private_and_holds_the_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("state"),
+        };
+        let path = options_path(&paths, "job-1");
+        assert_eq!(path.file_name().unwrap(), "job-1.cnf");
+        let account = account();
+        write_options(&path, &account).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&format!("[client]\nuser={}\npassword=", account.name)));
+        remove_options(&path);
+        assert!(!path.exists());
+        remove_options(&path);
+    }
+
+    #[tokio::test]
+    async fn unproven_visibility_keeps_the_account() {
+        let server = MyServer {
+            login: MyLogin {
+                socket: PathBuf::from("/nonexistent/mysqld.sock"),
+                auth: MyAuth::SocketRoot,
+            },
+            version: "11.4".into(),
+            mariadb: true,
+        };
+        let clients = MyClients {
+            dump: PathBuf::from("/nonexistent/dump"),
+            client: PathBuf::from("/nonexistent/client"),
+            tool: "mariadb",
+            version: "11.4".into(),
+        };
+        let blind = ServerFacts::default();
+        let kept = drop_if_unreferenced(
+            &server,
+            &clients,
+            "lodestore_r_0123456789abcdef0123",
+            &blind,
+        )
+        .await;
+        assert_eq!(kept, Ok(Removal::Unproven));
+        let sees = ServerFacts {
+            sees_all_objects: true,
+            ..ServerFacts::default()
+        };
+        let asked =
+            drop_if_unreferenced(&server, &clients, "lodestore_r_0123456789abcdef0123", &sees)
+                .await;
+        assert!(asked.is_err());
+    }
+
+    /// The tests that need a database server in a container (`docker`).
+    mod real_engine {
+        use lodestore_testkit::mysql_engine::{Engine, MATRIX};
+
+        use super::super::super::rows as parse_rows;
+        use super::*;
+
+        fn start(image: &str) -> Engine {
+            let args: &[&str] = if image.starts_with("mariadb") {
+                &["--log-bin=binlog", "--server-id=1"]
+            } else {
+                &["--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
+            };
+            Engine::start(image, args)
+        }
+
+        fn facts_of(engine: &Engine) -> ServerFacts {
+            let read = |sql: String| parse_rows(engine.sql(&sql).as_bytes());
+            let public = if engine.mariadb() {
+                read(public_grants_sql())
+            } else {
+                Vec::new()
+            };
+            parse_facts(
+                engine.mariadb(),
+                &read(facts_sql()),
+                &read(visibility_sql()),
+                &public,
+                &read(anonymous_rows_sql()),
+            )
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn isolation_facts_see_what_every_account_gets() {
+            for image in MATRIX {
+                let engine = start(image);
+                let problem = || isolation_problem(&facts_of(&engine));
+                let clean = facts_of(&engine);
+                assert!(clean.log_bin, "{image}");
+                assert!(clean.sees_all_objects, "{image}");
+                assert_eq!(isolation_problem(&clean), None, "{image}");
+
+                if engine.mariadb() {
+                    engine.sql("CREATE DATABASE other; GRANT SELECT ON other.* TO PUBLIC");
+                    let why = problem().unwrap_or_else(|| panic!("{image}: PUBLIC not seen"));
+                    assert!(why.contains("other"), "{image}: {why}");
+                    engine.sql("REVOKE SELECT ON other.* FROM PUBLIC");
+                } else {
+                    engine.sql("CREATE ROLE r1; SET GLOBAL mandatory_roles = 'r1'");
+                    let why = problem().unwrap_or_else(|| panic!("{image}: roles not seen"));
+                    assert!(why.contains("r1"), "{image}: {why}");
+                    engine.sql("SET GLOBAL mandatory_roles = ''");
+                }
+                assert_eq!(problem(), None, "{image}");
+
+                engine.sql("CREATE USER ''@'%'");
+                assert_eq!(problem(), None, "{image}: USAGE only");
+                engine.sql("GRANT SELECT ON `test\\_%`.* TO ''@'%'");
+                let why = problem().unwrap_or_else(|| panic!("{image}: anonymous row not seen"));
+                assert!(
+                    why.contains("test") && why.contains("host %"),
+                    "{image}: {why}"
+                );
+                engine.sql("DROP USER ''@'%'");
+                assert_eq!(problem(), None, "{image}");
+
+                engine.sql("CREATE USER ''@'10.0.0.%'; GRANT PROCESS ON *.* TO ''@'10.0.0.%'");
+                assert_eq!(problem(), None, "{image}: another host");
+                engine.sql("CREATE USER ''@'localhost'; GRANT PROCESS ON *.* TO ''@'localhost'");
+                let why = problem().unwrap_or_else(|| panic!("{image}: global right not seen"));
+                assert!(why.contains("PROCESS"), "{image}: {why}");
+                engine.sql("DROP USER ''@'localhost'; DROP USER ''@'10.0.0.%'");
+                assert_eq!(problem(), None, "{image}");
+            }
+        }
+
+        const SEER: &str = "Ab3-Seer-Seer-Seer-Seer-Seer-Seer-0";
+        const BLIND: &str = "Ab3-Blind-Blind-Blind-Blind-Blind-0";
+
+        fn as_login(engine: &Engine, user: &str, password: &str, sql: &str) -> Vec<Vec<Vec<u8>>> {
+            let out = engine.client(
+                sql.as_bytes(),
+                &[
+                    "--batch",
+                    "--skip-column-names",
+                    &format!("--user={user}"),
+                    &format!("--password={password}"),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{user}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_rows(&out.stdout)
+        }
+
+        #[test]
+        #[ignore = "needs docker"]
+        fn visibility_decides_whether_the_account_is_dropped() {
+            let name = "lodestore_r_0123456789abcdef0123";
+            for image in MATRIX {
+                let engine = start(image);
+                engine.sql(&format!(
+                    "CREATE DATABASE other; CREATE TABLE other.t (a int);\n\
+                     CREATE USER '{name}'@'localhost' IDENTIFIED BY 'Ab3-Load-Load-Load-Load-Load-Load-0';\n\
+                     CREATE DEFINER='{name}'@'localhost' PROCEDURE other.p() SELECT 1;\n\
+                     CREATE DEFINER='{name}'@'localhost' VIEW other.v AS SELECT 1 AS x;\n\
+                     CREATE DEFINER='{name}'@'localhost' TRIGGER other.tr BEFORE INSERT ON other.t FOR EACH ROW SET NEW.a = 1;\n\
+                     CREATE DEFINER='{name}'@'localhost' EVENT other.ev ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;\n\
+                     CREATE USER seer@localhost IDENTIFIED BY '{SEER}';\n\
+                     GRANT SELECT, TRIGGER, EVENT ON *.* TO seer@localhost;\n\
+                     CREATE USER blind@localhost IDENTIFIED BY '{BLIND}';\n\
+                     GRANT SELECT, TRIGGER ON other.* TO blind@localhost;"
+                ));
+                let sees = |rows: Vec<Vec<Vec<u8>>>| parse_facts(false, &[], &rows, &[], &[]);
+
+                let root = parse_rows(engine.sql(&references_sql(name)).as_bytes());
+                assert_eq!(root.len(), 4, "{image}: {root:?}");
+                let kinds: Vec<String> = root.iter().map(|r| field(r, 0)).collect();
+                for kind in ["routine", "trigger", "view", "event"] {
+                    assert!(kinds.iter().any(|k| k == kind), "{image}: {kind}");
+                }
+
+                let seer = as_login(&engine, "seer", SEER, &visibility_sql());
+                assert!(sees(seer).sees_all_objects, "{image}");
+                assert_eq!(
+                    as_login(&engine, "seer", SEER, &references_sql(name)),
+                    root,
+                    "{image}: the login that sees all objects sees fewer"
+                );
+
+                let blind = as_login(&engine, "blind", BLIND, &visibility_sql());
+                assert!(!sees(blind).sees_all_objects, "{image}");
+            }
+        }
+    }
+}

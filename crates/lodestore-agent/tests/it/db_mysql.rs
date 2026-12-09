@@ -2805,3 +2805,135 @@ async fn db_mysql_replace_repair_keeps_trigger_order() {
         assert_eq!(fired(&s.env, schema), "ord-m,ord-z,ord-a", "{schema}");
     }
 }
+
+const PLAIN: &str = "CREATE DATABASE plain; USE plain; \
+    CREATE TABLE parents (id int PRIMARY KEY, name text) ENGINE=InnoDB; \
+    CREATE TABLE children (id int AUTO_INCREMENT PRIMARY KEY, parent int NOT NULL, \
+      FOREIGN KEY (parent) REFERENCES parents (id)) ENGINE=InnoDB; \
+    INSERT INTO parents SELECT seq, CONCAT('parent ', seq, ' ✓') FROM seq_1_to_500; \
+    INSERT INTO children (parent) SELECT seq FROM seq_1_to_200; \
+    CREATE DATABASE bystander; \
+    CREATE TABLE bystander.t (x int); INSERT INTO bystander.t VALUES (1), (2);";
+
+fn load_accounts(env: &Env) -> String {
+    env.maria
+        .sql(r"SELECT COUNT(*) FROM mysql.user WHERE User LIKE 'lodestore\_r\_%'")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_loads_under_a_temporary_account() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(PLAIN);
+    let (done, _) = env.backup("plain", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let schemas = |env: &Env| -> Vec<(String, Fingerprint)> {
+        env.schemas()
+            .into_iter()
+            .filter(|s| s != "plain_copy")
+            .map(|s| {
+                let fingerprint = my_fingerprint(&env.maria, &s);
+                (s, fingerprint)
+            })
+            .collect()
+    };
+    let users = |env: &Env| {
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2")
+    };
+    let (schemas_before, users_before) = (schemas(&env), users(&env));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let account = watch_cmdlines("--user=lodestore_r_", Arc::clone(&stop));
+    let file = watch_cmdlines("--defaults-file=", Arc::clone(&stop));
+    let canary = watch_cmdlines(CANARY, Arc::clone(&stop));
+    let done = env.restore(&plan, "plain_copy", "restore-1").await;
+    stop.store(true, Ordering::Relaxed);
+    let (account, file, canary) = (
+        account.join().unwrap(),
+        file.join().unwrap(),
+        canary.join().unwrap(),
+    );
+    succeeded(&done);
+    assert!(account, "the dump was not loaded under a temporary account");
+    assert!(file, "the client of the load did not read its option file");
+    assert!(
+        !canary,
+        "the password of the option file was in a command line"
+    );
+
+    for table in ["parents", "children"] {
+        assert_eq!(
+            env.checksum("plain", table),
+            env.checksum("plain_copy", table),
+            "table {table} differs"
+        );
+    }
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+    assert_eq!(users(&env), users_before);
+    for (schema, before) in schemas_before {
+        same_schema(&my_fingerprint(&env.maria, &schema), &before, &schema);
+    }
+
+    let failed = env.restore(&cut(&plan), "plain_cut", "restore-2").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    assert!(!env.maria.sql("SHOW DATABASES").contains("plain_cut"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+    assert_eq!(users(&env), users_before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_refuses_isolation_breakers() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(PLAIN);
+    let (done, _) = env.backup("plain", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let refused = |done: &JobFinished, name: &str, what: &str| {
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+        assert_eq!(done.error_code, "db_restore_isolation", "{done:?}");
+        assert!(done.error_message.contains(what), "{done:?}");
+        assert!(!env.maria.sql("SHOW DATABASES").contains(name));
+        assert_eq!(load_accounts(&env), "0");
+        assert_eq!(
+            std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+            0
+        );
+    };
+
+    env.maria.sql("CREATE DATABASE other");
+    match env.maria.try_sql("GRANT SELECT ON other.* TO PUBLIC") {
+        Ok(_) => {
+            let done = env.restore(&plan, "public_copy", "restore-1").await;
+            refused(&done, "public_copy", "PUBLIC");
+            env.maria.sql("REVOKE SELECT ON other.* FROM PUBLIC");
+        }
+        Err(why) => eprintln!(
+            "PUBLIC is not supported by MariaDB {}: {why}",
+            env.maria.sql("SELECT VERSION()")
+        ),
+    }
+    let done = env.restore(&plan, "public_copy", "restore-2").await;
+    succeeded(&done);
+
+    env.maria
+        .sql("CREATE USER ''@'localhost'; GRANT SELECT ON `test\\_%`.* TO ''@'localhost'");
+    let done = env.restore(&plan, "anonymous_copy", "restore-3").await;
+    refused(&done, "anonymous_copy", "anonymous");
+    env.maria.sql("DROP USER ''@'localhost'");
+    let done = env.restore(&plan, "anonymous_copy", "restore-4").await;
+    succeeded(&done);
+}

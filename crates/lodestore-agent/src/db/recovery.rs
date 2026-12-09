@@ -94,6 +94,14 @@ pub(crate) struct Record {
     /// replacement of a MySQL schema.
     #[serde(default)]
     pub keep: bool,
+    /// The temporary account (`lodestore_r_…`@`localhost`) that loads the
+    /// dump of a MySQL or MariaDB restore; written before it is created.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// The value `log_bin_trust_function_creators` had before the restore
+    /// changed it, written before the change.
+    #[serde(default)]
+    pub trust_orig: Option<bool>,
     #[serde(default)]
     pub attempts: u32,
     /// What the last repair said, only through `stderr_excerpt`.
@@ -135,6 +143,8 @@ impl Record {
             step: "restoring".to_string(),
             journal: None,
             keep: false,
+            account: None,
+            trust_orig: None,
             attempts: 0,
             last_error: None,
             outcome: None,
@@ -807,6 +817,20 @@ mod tests {
         assert!(records.load_all().is_empty());
         assert!(paths.db_restore_dir().join("job-1.sql").exists());
         assert!(paths.db_restore_dir().join("job-1.objects").exists());
+
+        let mut with_account = record("job-2", "new", "restoring");
+        with_account.account = Some("lodestore_r_0123456789abcdef0123".into());
+        with_account.trust_orig = Some(false);
+        records.write(&mut with_account).unwrap();
+        assert_eq!(records.load("job-2").unwrap(), with_account);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&with_account.path).unwrap()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("account");
+        object.remove("trust_orig");
+        std::fs::write(&with_account.path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let old = records.load("job-2").unwrap();
+        assert_eq!((old.account, old.trust_orig), (None, None));
     }
 
     #[test]
