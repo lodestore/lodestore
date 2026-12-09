@@ -242,10 +242,11 @@ pub(super) async fn dump_creates_functions(
         }))
 }
 
-/// The base tables of `schema` and their options.
+/// The tables of `schema` and their options: every type but a view, so a
+/// system-versioned table or a sequence of MariaDB is read too.
 pub(super) fn table_options_sql(schema: &str) -> String {
     format!(
-        "SELECT TABLE_NAME, CREATE_OPTIONS FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY {} AND TABLE_TYPE = 'BASE TABLE';\n",
+        "SELECT TABLE_NAME, CREATE_OPTIONS FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY {} AND TABLE_TYPE <> 'VIEW';\n",
         mysql_text(schema)
     )
 }
@@ -1158,7 +1159,7 @@ mod tests {
 
         /// MariaDB lets an account with the rights of one schema put a table
         /// outside the data directory; the check after the load sees it,
-        /// whatever the filter did, in a plain and in a partitioned table.
+        /// whatever the filter did, in a plain, a partitioned and a system-versioned table.
         #[test]
         #[ignore = "needs docker"]
         fn a_table_the_load_account_put_outside_the_data_directory_is_seen() {
@@ -1209,9 +1210,12 @@ mod tests {
             plant(
                 "CREATE TABLE p (id INT) ENGINE=InnoDB PARTITION BY HASH (id) (PARTITION p0 DATA DIRECTORY = '/tmp', PARTITION p1);",
             );
+            plant(
+                "CREATE TABLE v (id INT) ENGINE=InnoDB WITH SYSTEM VERSIONING DATA DIRECTORY='/tmp';",
+            );
             let mut found = check(&engine);
             found.sort();
-            assert_eq!(found, ["a", "p"]);
+            assert_eq!(found, ["a", "p", "v"]);
         }
     }
 }
