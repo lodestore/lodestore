@@ -2605,6 +2605,35 @@ mod tests {
     }
 
     #[test]
+    fn the_digest_of_a_statement_longer_than_the_head_is_the_same() {
+        let body = "x".repeat(3 * HEAD_CAP);
+        let (_, report) = filtered(&dump_of(&format!(
+            "CREATE DEFINER=`a`@`h` PROCEDURE `big`() BEGIN SELECT '{body}'; END ;;"
+        )));
+        assert_eq!(
+            report.definers[0].digest,
+            digest_of(
+                Kind::Procedure,
+                &format!(
+                    "CREATE DEFINER=`z`@`localhost` PROCEDURE `big`() BEGIN SELECT '{body}'; END"
+                )
+            )
+        );
+        let (_, report) = filtered(&dump_of(&format!(
+            "/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`h`*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `u` FOR EACH ROW SET @a = '{body}' */;;"
+        )));
+        assert_eq!(
+            report.definers[0].digest,
+            digest_of(
+                Kind::Trigger,
+                &format!(
+                    "CREATE DEFINER=`z`@`localhost` TRIGGER `t` BEFORE INSERT ON `u` FOR EACH ROW SET @a = '{body}'"
+                )
+            )
+        );
+    }
+
+    #[test]
     fn the_digest_of_mariadb_forms_and_markers_is_the_same() {
         let maria = "/*M!100100 CREATE*/ /*M!100100 DEFINER=`a``b`@`h`*/ /*M!100100 TRIGGER `t1` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.x = 1 \n*/;;";
         let (out, report) = filtered_by(Client::Mariadb, &dump_of(maria));
@@ -2662,6 +2691,54 @@ mod tests {
             "x".repeat(MAX_JOURNAL_BYTES + 1)
         );
         assert!(refused(&big));
+    }
+
+    #[test]
+    fn the_tail_of_the_binary_log_lines_goes_only_with_the_header_line() {
+        let tail = "SET @@SESSION.SQL_LOG_BIN = @MYSQLDUMP_TEMP_LOG_BIN;";
+        let without = MYSQL_HEAD.replacen("SET @@SESSION.SQL_LOG_BIN= 0;\n", "", 1);
+        let (out, _) = filtered(&without);
+        assert!(out.contains(tail), "{out}");
+        for odd in [
+            "SET @@session.sql_log_bin = @MYSQLDUMP_TEMP_LOG_BIN;",
+            "SET @@SESSION.SQL_LOG_BIN=@MYSQLDUMP_TEMP_LOG_BIN;",
+            "SET @@SESSION.SQL_LOG_BIN = @MYSQLDUMP_TEMP_LOG_BIN ;",
+            "SET @@SESSION.SQL_LOG_BIN = 1;",
+        ] {
+            let (out, _) = filtered(&MYSQL_HEAD.replace(tail, odd));
+            assert!(out.contains(odd), "{odd}\n{out}");
+        }
+    }
+
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("the client is gone"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_line_of_the_output_names_the_object_on_it() {
+        let input = format!(
+            "-- 1\n-- 2\n-- 3\n-- 4\nCREATE TABLE `a` (\n  `x` int,\n  `y` int,\n  `z` int\n);\n\nDELIMITER ;;\nCREATE DEFINER=`root`@`localhost` PROCEDURE `p`()\nBEGIN\nSELECT 1;\nEND ;;\nDELIMITER ;\n-- {}\n",
+            "-".repeat(100)
+        );
+        let mut filter = RestoreFilter::new(Broken, "shop", "shop_copy", Client::Mysql).unwrap();
+        assert!(filter.write_all(input.as_bytes()).is_err());
+        assert_eq!(filter.object_at(5).as_deref(), Some("table `a`"));
+        assert_eq!(filter.object_at(7).as_deref(), Some("table `a`"));
+        assert_eq!(filter.object_at(9).as_deref(), Some("table `a`"));
+        assert_eq!(filter.object_at(10), None);
+        assert_eq!(filter.object_at(11), None);
+        assert_eq!(filter.object_at(12).as_deref(), Some("procedure `p`"));
+        assert_eq!(filter.object_at(15).as_deref(), Some("procedure `p`"));
+        assert_eq!(filter.object_at(16), None);
+        assert_eq!(filter.object_at(0), None);
     }
 
     #[test]
@@ -3353,20 +3430,81 @@ mod tests {
         prop_oneof![1 => single, 1 => listed, 4 => pair]
     }
 
+    /// The definers of the forms the dump clients print, as the dump says
+    /// them and as the filter reads them.
+    fn definer() -> impl Strategy<Value = (String, Definer)> {
+        let long = "x".repeat(255);
+        prop::sample::select(vec![
+            (
+                "`root`@`localhost`".to_string(),
+                account("root", "localhost"),
+            ),
+            ("`a``b`@`h``x`".to_string(), account("a`b", "h`x")),
+            ("`app_role`".to_string(), Definer::Role("app_role".into())),
+            (format!("`u`@`{long}`"), account("u", &long)),
+            ("`we ird@`@`%`".to_string(), account("we ird@", "%")),
+            (
+                "`TRIGGER `` EVENT`@`VIEW `".to_string(),
+                account("TRIGGER ` EVENT", "VIEW "),
+            ),
+        ])
+    }
+
+    /// A name that no other of the dump has, some with the words that name a
+    /// kind of object: as the dump says it and as the filter reads it.
+    fn named(n: u32, style: u8) -> (String, String) {
+        let raw = match style {
+            0 => format!("n{n}"),
+            1 => format!("a EVENT `{n}"),
+            2 => format!("VIEW {n}"),
+            _ => format!("TRIGGER ` {n}"),
+        };
+        (format!("`{}`", raw.replace('`', "``")), raw)
+    }
+
+    fn object_id() -> impl Strategy<Value = (u32, u8)> {
+        (0u32..1_000_000, 0u8..4)
+    }
+
     fn statement() -> impl Strategy<Value = String> {
         prop_oneof![
-            4 => (0u32..30, prop::collection::vec(atom(), 0..4)).prop_map(|(n, atoms)| format!(
-                "CREATE DEFINER=`root`@`localhost` PROCEDURE `p{n}`() BEGIN SELECT {}; END ;;\n",
-                atoms.concat()
-            )),
-            2 => (0u32..30, any::<bool>(), prop::collection::vec(atom(), 0..3)).prop_map(
-                |(n, qualified, atoms)| {
+            4 => (object_id(), definer(), prop::collection::vec(atom(), 0..4)).prop_map(
+                |((n, style), (def, _), atoms)| format!(
+                    "CREATE DEFINER={def} PROCEDURE {}() BEGIN SELECT {}; END ;;\n",
+                    named(n, style).0,
+                    atoms.concat()
+                )
+            ),
+            1 => (object_id(), definer(), prop::collection::vec(atom(), 0..4)).prop_map(
+                |((n, style), (def, _), atoms)| format!(
+                    "CREATE DEFINER={def} FUNCTION {}() RETURNS int BEGIN RETURN {}; END ;;\n",
+                    named(n, style).0,
+                    atoms.concat()
+                )
+            ),
+            2 => (object_id(), definer(), any::<bool>(), prop::collection::vec(atom(), 0..3)).prop_map(
+                |((n, style), (def, _), qualified, atoms)| {
                     let schema = if qualified { "`shop`." } else { "" };
                     format!(
-                        "/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER {schema}`g{n}` AFTER INSERT ON {schema}`t` FOR EACH ROW BEGIN SELECT {}; END */ ;;\n",
+                        "/*!50003 CREATE*/ /*!50017 DEFINER={def}*/ /*!50003 TRIGGER {schema}{} AFTER INSERT ON {schema}`t` FOR EACH ROW BEGIN SELECT {}; END */ ;;\n",
+                        named(n, style).0,
                         atoms.concat()
                     )
                 }
+            ),
+            1 => (object_id(), definer(), prop::collection::vec(atom(), 0..3)).prop_map(
+                |((n, style), (def, _), atoms)| format!(
+                    "/*!50106 CREATE*/ /*!50117 DEFINER={def}*/ /*!50106 EVENT {} ON SCHEDULE EVERY 1 SECOND STARTS '2026-12-02 14:31:17' ON COMPLETION NOT PRESERVE ENABLE DO SELECT {} */ ;;\n",
+                    named(n, style).0,
+                    atoms.concat()
+                )
+            ),
+            1 => (object_id(), definer(), prop::collection::vec(atom(), 0..3)).prop_map(
+                |((n, style), (def, _), atoms)| format!(
+                    "/*!50001 CREATE ALGORITHM=UNDEFINED */\n/*!50013 DEFINER={def} SQL SECURITY DEFINER */\n/*!50001 VIEW {} AS select {} */ ;;\n",
+                    named(n, style).0,
+                    atoms.concat()
+                )
             ),
             2 => Just(format!("{SWITCH} ;;\n")),
             2 => prop::sample::select(vec![
@@ -3418,6 +3556,8 @@ mod tests {
         out: Vec<u8>,
         splits: Vec<Vec<u8>>,
         max_head: usize,
+        definers: Vec<DefinerEntry>,
+        lines: Vec<(u64, u64, String)>,
     }
 
     /// The dump through the filter in pieces of `sizes` (in one if empty).
@@ -3439,11 +3579,30 @@ mod tests {
         }
         filter.close()?;
         let (splits, max_head) = (std::mem::take(&mut filter.splits), filter.max_head);
+        let definers = std::mem::take(&mut filter.definers);
+        let lines = std::mem::take(&mut filter.lines)
+            .into_iter()
+            .map(|o| (o.first, o.last, o.label))
+            .collect();
         drop(filter);
         Ok(Ran {
             out,
             splits,
             max_head,
+            definers,
+            lines,
+        })
+    }
+
+    /// Every `DEFINER =` the server would read in `sent` is followed by
+    /// `CURRENT_USER`.
+    fn only_current_user(sent: &[u8], client: Client) -> bool {
+        let toks = tokens(sent, client, false, false);
+        toks.windows(3).all(|w| match w {
+            [Tok::Word(word), Tok::Op('='), next] if word == "definer" => {
+                *next == Tok::Word("current_user".into())
+            }
+            _ => true,
         })
     }
 
@@ -3454,6 +3613,8 @@ mod tests {
             (Ok(a), Ok(b)) => {
                 prop_assert_eq!(&a.out, &b.out);
                 prop_assert_eq!(&a.splits, &b.splits);
+                prop_assert_eq!(&a.definers, &b.definers);
+                prop_assert_eq!(&a.lines, &b.lines);
             }
             (Err(a), Err(b)) => prop_assert_eq!(a.to_string(), b.to_string()),
             _ => prop_assert!(false, "the size of the pieces changed the verdict"),
@@ -3475,6 +3636,18 @@ mod tests {
         );
         for sent in &model.sent {
             prop_assert!(!touches_source(sent), "{}", String::from_utf8_lossy(sent));
+            prop_assert!(
+                only_current_user(sent, client),
+                "{}",
+                String::from_utf8_lossy(sent)
+            );
+        }
+        let output = String::from_utf8_lossy(&ran.out);
+        let rows: Vec<&str> = output.split('\n').collect();
+        for (first, last, label) in &ran.lines {
+            prop_assert!(first <= last);
+            let named = rows[*first as usize - 1..*last as usize].join("\n");
+            prop_assert!(named.contains("CREATE"), "{label}: {named}");
         }
         let want: Vec<String> = ran.splits.iter().map(|s| key(s, client)).collect();
         let got: Vec<String> = model.sent.iter().map(|s| key(s, client)).collect();
@@ -3493,6 +3666,230 @@ mod tests {
         ) {
             let client = if mariadb { Client::Mariadb } else { Client::Mysql };
             property(client, &dump, &sizes)?;
+        }
+    }
+
+    /// One object of a generated dump: what the filter must report for it and
+    /// the statement that makes it.
+    type Made = (Kind, String, Definer, String);
+
+    fn made() -> impl Strategy<Value = Made> {
+        let body = prop::collection::vec(
+            prop::sample::select(vec!["1", "x", " ", "'a;b'", "-- c\n", "`q`"]),
+            0..4,
+        )
+        .prop_map(|v| v.concat());
+        (
+            0usize..5,
+            object_id(),
+            definer(),
+            body,
+            prop::sample::select(vec!["ENABLE", "DISABLE", "DISABLE ON SLAVE"]),
+        )
+            .prop_map(|(form, (n, style), (def, parsed), body, status)| {
+                let (quoted, raw) = named(n, style);
+                let (kind, text) = match form {
+                    0 => (
+                        Kind::Procedure,
+                        format!("CREATE DEFINER={def} PROCEDURE {quoted}() BEGIN SELECT {body}; END ;;"),
+                    ),
+                    1 => (
+                        Kind::Function,
+                        format!("CREATE DEFINER={def} FUNCTION {quoted}() RETURNS int RETURN {body} ;;"),
+                    ),
+                    2 => (
+                        Kind::Trigger,
+                        format!("/*!50003 CREATE*/ /*!50017 DEFINER={def}*/ /*!50003 TRIGGER {quoted} AFTER INSERT ON `t` FOR EACH ROW SET @a = {body} */;;"),
+                    ),
+                    3 => (
+                        Kind::Event,
+                        format!("/*!50106 CREATE*/ /*!50117 DEFINER={def}*/ /*!50106 EVENT {quoted} ON SCHEDULE EVERY 1 SECOND ON COMPLETION PRESERVE {status} DO SELECT {body} */ ;;"),
+                    ),
+                    _ => (
+                        Kind::View,
+                        format!("/*!50001 CREATE ALGORITHM=UNDEFINED */\n/*!50013 DEFINER={def} SQL SECURITY DEFINER */\n/*!50001 VIEW {quoted} AS select {body} */ ;;"),
+                    ),
+                };
+                (kind, raw, parsed, text)
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn definers_reach_the_server_only_as_current_user(
+            objects in prop::collection::vec(made(), 1..8),
+            mariadb in any::<bool>(),
+            sizes in prop::collection::vec(1usize..90, 1..20),
+        ) {
+            let client = if mariadb { Client::Mariadb } else { Client::Mysql };
+            let mut seen = BTreeSet::new();
+            let objects: Vec<Made> = objects
+                .into_iter()
+                .filter(|(kind, name, _, _)| seen.insert((*kind, name.to_ascii_lowercase())))
+                .collect();
+            let statements: Vec<&str> = objects.iter().map(|o| o.3.as_str()).collect();
+            let dump = format!("DELIMITER ;;\n{}\nDELIMITER ;\n-- Dump completed\n", statements.join("\n"));
+            let ran = run(client, dump.as_bytes(), &sizes);
+            let ran = match ran {
+                Ok(ran) => ran,
+                Err(why) => return Err(TestCaseError::fail(format!("{why}\n{dump}"))),
+            };
+            let seen: Vec<(Kind, &str, &Definer)> = ran
+                .definers
+                .iter()
+                .map(|e| (e.kind, e.name.as_str(), &e.definer))
+                .collect();
+            let want: Vec<(Kind, &str, &Definer)> =
+                objects.iter().map(|o| (o.0, o.1.as_str(), &o.2)).collect();
+            prop_assert_eq!(seen, want);
+            let model = Model::read(&ran.out, client);
+            let mut sent = 0;
+            for statement in &model.sent {
+                prop_assert!(only_current_user(statement, client), "{}", String::from_utf8_lossy(statement));
+                sent += usize::from(
+                    tokens(statement, client, false, false)
+                        .windows(2)
+                        .any(|w| matches!(w, [Tok::Word(d), Tok::Op('=')] if d == "definer")),
+                );
+            }
+            prop_assert_eq!(sent, objects.len());
+        }
+    }
+
+    /// What `SHOW CREATE` prints of an object, in the parts the hash reads
+    /// and the two it leaves out.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Span {
+        Read,
+        Definer,
+        Status,
+    }
+
+    const SERVER_DEFINERS: [&str; 4] = [
+        "DEFINER=`lodestore_r_1`@`localhost` ",
+        "DEFINER=CURRENT_USER ",
+        "DEFINER=`app_role` ",
+        "DEFINER=`x``y`@`h` ",
+    ];
+    const STATUSES: [&str; 4] = [
+        "ENABLE ",
+        "DISABLE ",
+        "DISABLE ON SLAVE ",
+        "DISABLE ON REPLICA ",
+    ];
+
+    fn show_create(
+        form: usize,
+        body: &str,
+        definer: usize,
+        status: usize,
+    ) -> (Kind, Vec<(Span, String)>) {
+        let read = |s: &str| (Span::Read, s.to_string());
+        let definer = (Span::Definer, SERVER_DEFINERS[definer].to_string());
+        match form {
+            0 => (
+                Kind::Procedure,
+                vec![
+                    read("CREATE "),
+                    definer,
+                    read(&format!("PROCEDURE `p`() BEGIN {body} END")),
+                ],
+            ),
+            1 => (
+                Kind::Trigger,
+                vec![
+                    read("CREATE "),
+                    definer,
+                    read(&format!(
+                        "TRIGGER `t` BEFORE INSERT ON `u` FOR EACH ROW {body}"
+                    )),
+                ],
+            ),
+            2 => (
+                Kind::Event,
+                vec![
+                    read("CREATE "),
+                    definer,
+                    read("EVENT `e` ON SCHEDULE EVERY 1 HOUR ON COMPLETION PRESERVE "),
+                    (Span::Status, STATUSES[status].to_string()),
+                    read(&format!("DO {body}")),
+                ],
+            ),
+            _ => (
+                Kind::View,
+                vec![
+                    read("CREATE ALGORITHM=UNDEFINED "),
+                    definer,
+                    read(&format!("SQL SECURITY DEFINER VIEW `v` AS select {body}")),
+                ],
+            ),
+        }
+    }
+
+    fn joined(parts: &[(Span, String)]) -> Vec<u8> {
+        parts.iter().flat_map(|(_, s)| s.bytes()).collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn digest_sees_every_body_byte(
+            form in 0usize..4,
+            body in "[ -~\n]{0,60}",
+            (def_a, def_b, st_a, st_b) in (0usize..4, 0usize..4, 0usize..4, 0usize..4),
+            at in any::<prop::sample::Index>(),
+            edit in 0u8..3,
+            byte in any::<u8>(),
+        ) {
+            let (kind, base) = show_create(form, &body, def_a, st_a);
+            let want = create_digest(kind, &joined(&base)).unwrap();
+            let (_, other) = show_create(form, &body, def_b, st_b);
+            prop_assert_eq!(create_digest(kind, &joined(&other)).unwrap(), want);
+            let read: Vec<usize> = base
+                .iter()
+                .scan(0, |offset, (span, text)| {
+                    let at = *offset;
+                    *offset += text.len();
+                    Some((at, *span, text.len()))
+                })
+                .filter(|(_, span, _)| *span == Span::Read)
+                .flat_map(|(from, _, len)| from..from + len)
+                .collect();
+            let mut text = joined(&base);
+            let place = read[at.index(read.len())];
+            match edit {
+                0 => text[place] = if byte == text[place] { byte ^ 1 } else { byte },
+                1 => text.insert(place, byte),
+                _ => {
+                    text.remove(place);
+                }
+            }
+            prop_assert!(create_digest(kind, &text).is_ok_and(|d| d != want) || create_digest(kind, &text).is_err());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn object_lines_name_the_statement(
+            dump in hostile_dump(),
+            sizes in prop::collection::vec(1usize..90, 1..20),
+        ) {
+            let Ok(ran) = run(Client::Mysql, dump.as_bytes(), &sizes) else {
+                return Ok(());
+            };
+            let output = String::from_utf8_lossy(&ran.out);
+            let rows: Vec<&str> = output.split('\n').collect();
+            for (first, last, label) in &ran.lines {
+                prop_assert!(first <= last);
+                let start = rows[*first as usize - 1];
+                prop_assert!(start.contains("CREATE"), "{label}: {start}");
+                prop_assert!(*last as usize <= rows.len(), "{label}");
+            }
         }
     }
 
@@ -3519,9 +3916,10 @@ mod tests {
 
     fn fixture() -> String {
         format!(
-            "{MYSQL_HEAD}INSERT INTO `t` VALUES ('{}');\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\n/*!50003 SET @saved_cs_client = @@character_set_client */ ;;\n/*!50003 SET character_set_client = latin1 */ ;;\nSET @saved_cs_client = 'gbk' ;;\n/*!50003 SET character_set_client = @saved_cs_client */ ;;\nDELIMITER ;\n-- Dump completed\n",
+            "{MYSQL_HEAD}INSERT INTO `t` VALUES ('{}');\nINSERT INTO `t` VALUES ({});\n{SWITCH} ;\nDELIMITER ;;\n{SWITCH} ;;\n{EVENT}\nCREATE DEFINER=`root`@`localhost` PROCEDURE `big`() BEGIN SELECT '{}'; END ;;\n{TRIGGER}\n{FUNCTION}\n/*!50003 SET @saved_cs_client = @@character_set_client */ ;;\n/*!50003 SET character_set_client = latin1 */ ;;\nSET @saved_cs_client = 'gbk' ;;\n/*!50003 SET character_set_client = @saved_cs_client */ ;;\nDELIMITER ;\n-- Dump completed\n",
             "x".repeat(5000),
-            "1,".repeat(3000)
+            "1,".repeat(3000),
+            "y".repeat(20000)
         )
     }
 
