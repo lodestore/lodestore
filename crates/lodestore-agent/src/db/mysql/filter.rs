@@ -192,6 +192,15 @@ struct Lex {
     old: Option<Mode>,
 }
 
+/// The last word of code, as far as the words read after it matter.
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    Other,
+    /// `DATA` or `INDEX`: `DIRECTORY` after it puts a table outside the data
+    /// directory.
+    Location,
+}
+
 enum Judged {
     Keep,
     Replace(Vec<u8>),
@@ -237,6 +246,10 @@ pub(crate) struct RestoreFilter<W: Write> {
     word: Vec<u8>,
     quoted: Vec<u8>,
     ref_seen: bool,
+    /// The word of code being read, up to 32 bytes, and the last word that
+    /// matters.
+    keyword: Vec<u8>,
+    after: After,
     object: Option<String>,
     refs: Vec<String>,
     ref_total: usize,
@@ -894,6 +907,8 @@ impl<W: Write> RestoreFilter<W> {
             word: Vec::new(),
             quoted: Vec::new(),
             ref_seen: false,
+            keyword: Vec::new(),
+            after: After::Other,
             object: None,
             refs: Vec::new(),
             ref_total: 0,
@@ -1373,6 +1388,8 @@ impl<W: Write> RestoreFilter<W> {
         self.header_len = 0;
         self.head.clear();
         self.ref_seen = false;
+        self.keyword.clear();
+        self.after = After::Other;
         self.object = None;
         self.head_delim = 0;
         self.statement_at = None;
@@ -1473,7 +1490,7 @@ impl<W: Write> RestoreFilter<W> {
     }
 
     /// The byte after a name made of `word` characters.
-    fn word_ends(&mut self, next: u8) {
+    fn word_ends(&mut self, next: u8) -> io::Result<()> {
         let name = self.source.trim_matches('`').as_bytes();
         if next == b'.'
             && !self.word.is_empty()
@@ -1483,6 +1500,50 @@ impl<W: Write> RestoreFilter<W> {
             self.note_ref();
         }
         self.word.clear();
+        self.keyword_ends(next)
+    }
+
+    /// A word of code has ended. `DATA DIRECTORY` and `INDEX DIRECTORY` are
+    /// refused: the server of the target may put the files of a table there
+    /// for an account that has only the schema. Leading digits are dropped,
+    /// as the server reads the version of an executable comment without a
+    /// space after it, and the version itself (with the `M` of MariaDB's
+    /// `/*M!`) is not a word.
+    fn keyword_ends(&mut self, next: u8) -> io::Result<()> {
+        let digits = self
+            .keyword
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let word = &self.keyword[digits..];
+        let is = |w: &[u8]| word.eq_ignore_ascii_case(w);
+        let version = word.is_empty() || (next == b'!' && is(b"M"));
+        let directory = is(b"DIRECTORY");
+        let after = if is(b"DATA") || is(b"INDEX") {
+            After::Location
+        } else {
+            After::Other
+        };
+        self.keyword.clear();
+        if version {
+            return Ok(());
+        }
+        if self.after == After::Location && directory {
+            return Err(fail(
+                "a statement of the dump sets DATA DIRECTORY or INDEX DIRECTORY, which puts the files of a table outside the data directory of the server",
+            ));
+        }
+        self.after = after;
+        Ok(())
+    }
+
+    /// A byte of code that is neither a word nor a quote. Spaces and the
+    /// bytes that open and close executable comments keep the last word.
+    fn code_byte(&mut self, c: u8) -> io::Result<()> {
+        if !(is_space(c) || matches!(c, b'/' | b'*' | b'!')) {
+            self.after = After::Other;
+        }
+        Ok(())
     }
 
     /// The run of bytes that need no per-byte attention in this state.
@@ -1555,7 +1616,7 @@ impl<W: Write> RestoreFilter<W> {
                 ));
             }
             let n = self.lex.delimiter.len();
-            self.word_ends(c);
+            self.word_ends(c)?;
             self.emit_part(&la[..n], false)?;
             self.end_statement()?;
             return Ok(n);
@@ -1563,7 +1624,7 @@ impl<W: Write> RestoreFilter<W> {
         let dash = c == b'-' && get(1) == b'-' && (la.len() < 3 || is_space(get(2)));
         if !block && (c == b'#' || dash) {
             self.lex.commented |= self.lex.empty && self.lex.prev != b'\n';
-            self.word_ends(c);
+            self.word_ends(c)?;
             self.lex.line_comment = true;
             self.emit(&la[..1])?;
             return Ok(1);
@@ -1575,7 +1636,7 @@ impl<W: Write> RestoreFilter<W> {
             if self.lex.exec {
                 return Err(fail("the dump has a comment inside an executable comment"));
             }
-            self.word_ends(c);
+            self.word_ends(c)?;
             self.lex.commented |= self.lex.empty;
             self.lex.block = true;
             self.emit(&la[..2])?;
@@ -1612,7 +1673,8 @@ impl<W: Write> RestoreFilter<W> {
         }
         if !block {
             if matches!(c, b'\'' | b'"' | b'`') {
-                self.word_ends(c);
+                self.word_ends(c)?;
+                self.after = After::Other;
                 self.lex.quote = c;
                 if c == b'`' {
                     self.quoted.clear();
@@ -1622,8 +1684,12 @@ impl<W: Write> RestoreFilter<W> {
                 if self.word.len() <= self.source.len() {
                     self.word.push(c);
                 }
+                if self.keyword.len() < 32 {
+                    self.keyword.push(c);
+                }
             } else {
-                self.word_ends(c);
+                self.word_ends(c)?;
+                self.code_byte(c)?;
             }
             if c == b'\n' {
                 self.after_newline(&la[1..])?;
@@ -1680,6 +1746,7 @@ impl<W: Write> RestoreFilter<W> {
             return Err(fail("the dump ends inside a literal or a comment"));
         }
         if !self.lex.empty {
+            self.word_ends(b'\n')?;
             self.end_statement()?;
         }
         self.drain()?;
@@ -2506,6 +2573,51 @@ mod tests {
             "CREATE DEFINER=`a`@`h` PROCEDURE ;;",
         ] {
             assert!(refused(&dump_of(odd)), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_table_outside_the_data_directory_is_refused() {
+        let table = |options: &str| format!("CREATE TABLE `d` (\n  `id` int\n) {options};\n");
+        for statement in [
+            table("ENGINE=InnoDB DATA DIRECTORY='/tmp'"),
+            table("ENGINE=MyISAM INDEX DIRECTORY='/tmp'"),
+            table("engine=InnoDB data directory = '/tmp'"),
+            table("ENGINE=InnoDB DATA\n \tDIRECTORY='/tmp'"),
+            table("ENGINE=InnoDB DATA /* x */ DIRECTORY='/tmp'"),
+            table("ENGINE=InnoDB /*!50100 DATA DIRECTORY='/tmp' */"),
+            table("ENGINE=InnoDB /*!50100DATA*/ /*!50100 DIRECTORY='/tmp' */"),
+            table(
+                "ENGINE=InnoDB /*!50100 PARTITION BY HASH (`id`) (PARTITION p0 DATA DIRECTORY = '/tmp') */",
+            ),
+            "ALTER TABLE `d` DATA DIRECTORY='/tmp';\n".to_string(),
+            "ALTER TABLE `d` data directory".to_string(),
+        ] {
+            for client in BOTH {
+                let why = refusal(client, &statement).unwrap_or_default();
+                assert!(
+                    why.contains("DATA DIRECTORY"),
+                    "{client:?}: {statement}: {why}"
+                );
+            }
+        }
+        let why = refusal(
+            Client::Mariadb,
+            &table("ENGINE=InnoDB /*M!100100 DATA DIRECTORY='/tmp' */"),
+        )
+        .unwrap_or_default();
+        assert!(why.contains("DATA DIRECTORY"), "{why}");
+        for statement in [
+            table("ENGINE=InnoDB COMMENT='DATA DIRECTORY'"),
+            table("ENGINE=InnoDB COMMENT='data\ndirectory'"),
+            "CREATE TABLE `d` (\n  `data` int, -- DATA DIRECTORY\n  `directory` int\n) ENGINE=InnoDB;\n"
+                .to_string(),
+            "INSERT INTO `d` VALUES ('DATA DIRECTORY'),('INDEX'),('DIRECTORY');\n".to_string(),
+            "CREATE TABLE `d` (\n  `data` int\n) ENGINE=InnoDB /* DATA DIRECTORY */;\n".to_string(),
+        ] {
+            for client in BOTH {
+                assert_eq!(refusal(client, &statement), None, "{client:?}: {statement}");
+            }
         }
     }
 
@@ -4806,7 +4918,9 @@ mod tests {
         const TABLE: &[u32] = &[1142];
         const SCHEMA: &[u32] = &[1044];
         const GLOBAL: &[u32] = &[1227];
-        const NO_REFUSAL: &[u32] = &[];
+        /// The server of some engine lets the form through, so the filter
+        /// refuses it on every engine and it is not sent.
+        const BY_FILTER: &[u32] = &[];
         const ANY: &[u32] = &[1044, 1045, 1142, 1227];
 
         const fn form(
@@ -5039,10 +5153,10 @@ mod tests {
                 &[1045, 1227],
             ),
             form(
-                "data directory (MariaDB lets it through, the table file goes to the directory)",
-                On::Mariadb,
-                b"CREATE TABLE d (id INT) DATA DIRECTORY='/tmp';\n",
-                NO_REFUSAL,
+                "data directory (MariaDB lets it through, the filter refuses it)",
+                On::Both,
+                b"CREATE TABLE `d` (\n  `id` int\n) ENGINE=InnoDB DATA DIRECTORY='/tmp';\n",
+                BY_FILTER,
             ),
             form(
                 "install plugin",
@@ -5107,19 +5221,25 @@ mod tests {
                     if !here {
                         continue;
                     }
+                    if form.codes.is_empty() {
+                        let client = if engine.mariadb() {
+                            Client::Mariadb
+                        } else {
+                            Client::Mysql
+                        };
+                        let script = String::from_utf8_lossy(form.script);
+                        let why = refusal(client, &script).unwrap_or_default();
+                        eprintln!("{image}: {}: the filter: {why}", form.name);
+                        assert!(
+                            why.contains("DATA DIRECTORY"),
+                            "{image}: {}: the filter lets it through: {why}",
+                            form.name
+                        );
+                        continue;
+                    }
                     let out = loader.load(&engine, form.script, target, false);
                     let got = code(&out);
                     eprintln!("{image}: {}: {got:?}", form.name);
-                    if form.codes.is_empty() {
-                        assert!(
-                            out.status.success(),
-                            "{image}: {}: the server refuses now: {}",
-                            form.name,
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                        run += 1;
-                        continue;
-                    }
                     assert!(
                         !out.status.success() && got.is_some_and(|c| form.codes.contains(&c)),
                         "{image}: {}: wanted one of {:?}, got {got:?}: {}",
