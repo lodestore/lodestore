@@ -26,6 +26,11 @@
 #     writer during the swap, a real kill -9 of the agent in the middle of it and a
 #     SIGTERM that waits for the end of it; on MySQL also the two refusals that come before
 #     any change (a schema with a MyISAM table under GTIDs, triggers of two collations);
+#   - on MySQL and MariaDB, after every restore and replacement, also after the kill -9 and its
+#     repair: no account lodestore_r_* is left, log_bin_trust_function_creators is what it was
+#     before the first restore, no option file is left in db-restore, every command line of a
+#     client under a load account names --defaults-file and no password, and the copy keeps the
+#     DEFINER of every object of the source;
 #   - the unfinished-restore record that keeps the next replacement away until
 #     it is removed;
 #   - the recovery from the bucket alone: server and agent stopped, `lode restore`,
@@ -59,6 +64,7 @@ server_pid=
 sampler_pid=
 writer_pid=
 hold_pid=
+trust_before=
 ctr=db-e2e-$$
 canary=lodestore-e2e-canary-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 host_id=
@@ -356,6 +362,7 @@ load_fixtures() {
     fixture mysql.sql "shop_$flavor" | my_sql
     fixture mysql.sql weird | my_sql
     wait_for "the event of shop to run" shop_log_has_rows
+    trust_before=$(my_sql -e 'SELECT @@GLOBAL.log_bin_trust_function_creators')
   fi
 }
 
@@ -404,12 +411,7 @@ restart_agent() {
 }
 
 start_sampler() {
-  (
-    while :; do
-      docker exec "$ctr" sh -c 'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" " "; echo' >>"$logs/cmdline.sample" 2>/dev/null
-      sleep 0.2
-    done
-  ) &
+  docker exec "$ctr" sh -c 'while :; do grep -a . /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" " "; echo; sleep 0.05; done' >>"$logs/cmdline.sample" 2>/dev/null &
   sampler_pid=$!
 }
 
@@ -638,14 +640,31 @@ restore_new() {
 
 # ---- steps ------------------------------------------------------------------
 
+# MySQL and MariaDB: nothing of the account that loads a dump is left on the server, the flag the
+# load may raise is what it was, and no option file with a password is left.
+load_account_left() {
+  [ "$kind" = my ] || return 0
+  local left trust files
+  left=$(my_sql -e "SELECT CONCAT(User, '@', Host) FROM mysql.user WHERE User LIKE 'lodestore\\_r\\_%'")
+  [ -z "$left" ] || fail "after $1 the account that loads a dump is left: $left"
+  trust=$(my_sql -e 'SELECT @@GLOBAL.log_bin_trust_function_creators')
+  [ "$trust" = "$trust_before" ] || fail "after $1 log_bin_trust_function_creators is $trust, it was $trust_before"
+  files=$(cx sh -c 'ls /var/lib/lodestore/db-restore/*.cnf 2>/dev/null' || true)
+  [ -z "$files" ] || fail "after $1 an option file is left: $files"
+  echo "ok: after $1 no load account, no option file, log_bin_trust_function_creators is $trust"
+}
+
 restore_into_new() {
-  local src
+  local src ghost='`gone`@`%`'
   src=$(fingerprint shop norm)
+  [ "$flavor" != mariadb ] || ghost='`shop_role`'
+  [ "$kind" = pg ] || grep -qF "DEFINER=$ghost" <<<"$src" || fail "the fingerprint of the source has no DEFINER=$ghost, so it cannot show that the copy keeps it"
   restore_new "${snap[shop]}" shop_restored
   same "shop_restored" "$src" "$(fingerprint shop_restored norm)"
   src=$(fingerprint "$weird" norm)
   restore_new "${snap[$weird]}" weird_restored
   same "weird_restored" "$src" "$(fingerprint weird_restored norm)"
+  load_account_left "the restores into new schemas"
 }
 
 # The password is nowhere: the samples of /proc/*/cmdline, the logs, the events of the jobs and the API.
@@ -670,6 +689,14 @@ scan_canary() {
   api GET /api/v1/hosts >"$dir/hosts.json"
   api GET "/api/v1/hosts/$host_id/sources" >"$dir/sources.json"
   [ -s "$logs/cmdline.sample" ] || fail "the sampler of /proc/*/cmdline saw nothing"
+  if [ "$kind" = my ]; then
+    local loads
+    loads=$(grep -F -e '--user=lodestore_r_' "$logs/cmdline.sample" || true)
+    [ -n "$loads" ] || fail "no command line of a client under a load account was sampled: the restores did not load as one"
+    ! grep -vF -e '--defaults-file=' <<<"$loads" || fail "a client under a load account has no --defaults-file (lines above)"
+    ! grep -E -e '--password|(^| )-p' <<<"$loads" || fail "a client under a load account has a password in its command line (lines above)"
+    echo "ok: $(wc -l <<<"$loads") command lines of a client under a load account, each with --defaults-file and no password"
+  fi
   if grep -rlF -- "$canary" "$logs"; then
     fail "the password of the credentials file is in the files above"
   fi
@@ -822,6 +849,7 @@ replace_flow() {
       echo "ok: every row written during the swap carries the trace of the trigger"
     fi
   fi
+  load_account_left "the replacements"
 }
 
 # schema_names: every schema of the server by name.
@@ -946,6 +974,7 @@ kill_flow() {
     cx sh -c 'ls /var/lib/lodestore/db-restore/*.sql' >/dev/null || fail "the journal is not kept"
     echo "ok: no table is lost, the triggers are back, the record and the journal are kept"
   fi
+  load_account_left "kill -9 and the repair"
 }
 
 my_tables_total() {
@@ -1002,6 +1031,7 @@ term_flow() {
   state=$(wait_end "$job" 300)
   [ "$state" = succeeded ] || { show_job "$job"; fail "the replacement ended as $state after SIGTERM"; }
   same "shop after SIGTERM in the middle of the replacement" "$source" "$(fingerprint shop full)"
+  load_account_left "SIGTERM in the middle of the replacement"
 }
 
 # A replacement that the agent could not finish leaves a record that keeps the next one away until
@@ -1022,6 +1052,7 @@ pending_flow() {
   my_sql -e "DROP DATABASE $(qid "$temp")"
   cx sh -c 'rm -f /var/lib/lodestore/db-restore/*'
   echo "ok: the record is finished by hand and deleted"
+  load_account_left "the refused replacement"
 }
 
 # MySQL and MariaDB: the tables without transactions, the binary log of the server and the
@@ -1044,6 +1075,7 @@ my_checks() {
   [ "$flavor" != mysql ] || gtid_before=$(my_sql -e 'SELECT @@GLOBAL.gtid_executed')
   job=$(restore_db "${snap[shop]}" new shop_binlog)
   wait_ok "$job"
+  load_account_left "the restore under another name"
   [ "$(my_sql -e "SELECT * FROM information_schema.schemata WHERE schema_name = 'shop'")" = "$schemata_before" ] ||
     fail "the SCHEMATA row of shop changed when it was restored under another name"
   [ "$(my_sql -e 'SELECT COUNT(*) FROM shop.log')" = "$log_before" ] || fail "the event of shop wrote while shop was restored under another name"
