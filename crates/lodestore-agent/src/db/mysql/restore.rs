@@ -11,8 +11,12 @@ use lodestore_proto::agent::v1::{
 };
 
 use super::account::{self, LoadAccount, Removal, ServerFacts};
-use super::filter::{Client, FilterReport, RestoreFilter};
-use super::{MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query};
+use super::filter::{Client, DefinerEntry, FilterReport, RestoreFilter};
+use super::objects::{self, SCRIPT_OPTIONS};
+use super::{
+    MyServer, QUERY_TIMEOUT, QueryError, client_refused, client_spec, find_server, query,
+    query_raw, text_of,
+};
 use crate::db::clients::{MyClients, mysql_clients};
 use crate::db::process::{ChildWriter, RunError};
 use crate::db::quote::{mysql_ident, mysql_text};
@@ -120,6 +124,9 @@ struct Unwind<'a> {
     options: PathBuf,
     /// The temporary account, once the record names it as the job's own.
     account: Option<&'a str>,
+    /// `Some(false)` while the agent has `log_bin_trust_function_creators`
+    /// raised: the value to put back.
+    trust_orig: Option<bool>,
 }
 
 impl Unwind<'_> {
@@ -135,14 +142,30 @@ impl Unwind<'_> {
                     &self.options,
                     account,
                     self.name,
-                    None,
+                    self.trust_orig,
                     self.facts,
                 )
                 .await
             }
             None => {
                 account::remove_options(&self.options);
-                Ok(())
+                match self.trust_orig {
+                    Some(false) => query(
+                        self.server,
+                        self.clients,
+                        account::trust_off_sql(),
+                        QUERY_TIMEOUT,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| {
+                        format!(
+                            "log_bin_trust_function_creators could not be set back to 0 ({})",
+                            e.text()
+                        )
+                    }),
+                    _ => Ok(()),
+                }
             }
         };
         let name = self.name;
@@ -180,6 +203,56 @@ impl Unwind<'_> {
         }
         refuse(code, &format!("{message} {removal}"))
     }
+}
+
+/// What the load made, as the server shows it, judged against what the
+/// filter let through; the definers the dump had are put in the definitions.
+/// Runs while the account of the load still has its rights, so that a view
+/// the server prints other than the filter passed it is made again by that
+/// account and compared in the state it was read in. Nothing here changes
+/// an object but a view, and only under the account of the load.
+async fn judge_objects(
+    server: &MyServer,
+    load_server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+    load: &str,
+    definers: &[DefinerEntry],
+) -> Result<objects::Catalog, String> {
+    let views_before =
+        objects::recreate_views(server, load_server, clients, name, definers).await?;
+    let mut catalog = objects::read(server, clients, name, CREATE_TIMEOUT).await?;
+    objects::restore_definers(&mut catalog.defs, definers, load, &views_before)?;
+    Ok(catalog)
+}
+
+/// Makes the objects of the schema again, by the login of the agent, with
+/// the definers `judge_objects` put in them.
+async fn redefine_objects(
+    server: &MyServer,
+    clients: &MyClients,
+    name: &str,
+    catalog: &objects::Catalog,
+) -> Result<(), String> {
+    let sql = format!(
+        "SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY {};\n",
+        mysql_text(name)
+    );
+    let rows = query(server, clients, &sql, QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    let collation = rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|f| text_of(f))
+        .filter(|c| safe_property(c))
+        .ok_or_else(|| "the server did not name the collation of the schema".to_string())?;
+    let defs: Vec<&objects::Def> = catalog.defs.iter().collect();
+    let script = objects::redefine(name, collation, &defs)?;
+    query_raw(server, clients, &script, &SCRIPT_OPTIONS, CREATE_TIMEOUT)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.text())
 }
 
 pub(crate) async fn restore_new(
@@ -220,6 +293,7 @@ pub(crate) async fn restore_new(
             ),
         ));
     }
+    let source = files.meta.database.clone();
     let acct = LoadAccount::generate().map_err(|e| refuse("db_restore_failed", &e))?;
     query(&server, &clients, &create, CREATE_TIMEOUT)
         .await
@@ -265,6 +339,7 @@ pub(crate) async fn restore_new(
         facts: &facts,
         options: options.clone(),
         account: Some(&acct.name),
+        trust_orig: None,
     };
     if facts.wsrep_on {
         ctx.event(
@@ -321,9 +396,22 @@ pub(crate) async fn restore_new(
         return Err(refuse("agent_stopped", "Stopped by a test hook."));
     }
 
-    let source = files.meta.database.clone();
     let loader = account::load_server(&server, options.clone(), &acct.name);
     let ended = stream_into_client(ctx, &loader, &clients, &source, &name, files).await;
+    let judged = match &ended {
+        Ok(report) => {
+            judge_objects(
+                &server,
+                &loader,
+                &clients,
+                &name,
+                &acct.name,
+                &report.definers,
+            )
+            .await
+        }
+        Err(_) => Err("the dump was not loaded".to_string()),
+    };
     let sealed = account::seal(&server, &clients, &acct.name, &name, &facts).await;
     account::remove_options(&options);
     let ended = match (ended, sealed) {
@@ -344,6 +432,26 @@ pub(crate) async fn restore_new(
                 .await);
         }
     };
+
+    let not_restored = |why: String| {
+        format!(
+            "The objects of {name} did not get the definers the dump had: {}",
+            acct.hide(&why)
+        )
+    };
+    let catalog = match judged {
+        Ok(catalog) => catalog,
+        Err(why) => {
+            return Err(unwind
+                .refused("db_definer_not_restored", &not_restored(why))
+                .await);
+        }
+    };
+    if let Err(why) = redefine_objects(&server, &clients, &name, &catalog).await {
+        return Err(unwind
+            .refused("db_definer_not_restored", &not_restored(why))
+            .await);
+    }
 
     let removal = account::drop_if_unreferenced(&server, &clients, &acct.name, &facts).await;
     let kept = match removal {

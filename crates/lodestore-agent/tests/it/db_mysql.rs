@@ -2937,3 +2937,42 @@ async fn db_mysql_restore_refuses_isolation_breakers() {
     let done = env.restore(&plan, "anonymous_copy", "restore-4").await;
     succeeded(&done);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_refuses_client_commands_in_object_text() {
+    let env = Env::start(Opts::default()).await;
+    env.maria.script(
+        "CREATE DATABASE cmd; USE cmd; \
+         CREATE TABLE t (id int PRIMARY KEY) ENGINE=InnoDB;\n\
+         DELIMITER //\n\
+         CREATE PROCEDURE pd() BEGIN SELECT 'a\\\\d'; END//\n\
+         DELIMITER ;\n",
+    );
+    let (done, _) = env.backup("cmd", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let users = env
+        .maria
+        .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2");
+
+    let done = env.restore(&plan, "cmd_copy", "restore-1").await;
+    assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+    assert_eq!(done.error_code, "db_definer_not_restored", "{done:?}");
+    assert!(
+        done.error_message.contains("procedure pd of cmd_copy")
+            && done.error_message.contains("mysql client"),
+        "{done:?}"
+    );
+    assert!(!env.maria.sql("SHOW DATABASES").contains("cmd_copy"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(
+        env.maria
+            .rows("SELECT User, Host FROM mysql.user ORDER BY 1, 2"),
+        users
+    );
+    assert_eq!(
+        std::fs::read_dir(env.records()).map_or(0, Iterator::count),
+        0
+    );
+}
