@@ -457,7 +457,7 @@ fn judge_definers(
     ))
 }
 
-async fn definer_facts(
+pub(super) async fn definer_facts(
     server: &MyServer,
     clients: &MyClients,
     timeout: Duration,

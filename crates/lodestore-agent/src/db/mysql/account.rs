@@ -621,7 +621,11 @@ pub(super) async fn clean_up(
 /// record no longer names it; the objects the account may still define stay
 /// in the unfinished schema, which its report tells the operator to drop.
 pub(super) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Result<(), Repair> {
-    let schema = record.created.as_deref().unwrap_or(&record.database);
+    let schema = record
+        .created
+        .as_deref()
+        .or(record.temp.as_deref())
+        .unwrap_or(&record.database);
     let by_hand = |why: &str| {
         let account = record
             .account
