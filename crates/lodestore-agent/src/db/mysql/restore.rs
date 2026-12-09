@@ -538,7 +538,7 @@ pub(crate) async fn restore_new(
     let not_restored = |why: String| {
         format!(
             "The objects of {name} did not get the definers the dump had: {}",
-            acct.hide(&why)
+            super::sentence(acct.hide(&why))
         )
     };
     let catalog = match judged {

@@ -381,8 +381,24 @@ pub(crate) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Repai
     }
 }
 
+/// `text` as a sentence: with a full stop unless it already ends one.
+pub(super) fn sentence(text: String) -> String {
+    if text.ends_with(['.', '!', '?']) {
+        text
+    } else {
+        text + "."
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sentence_ends_with_one_full_stop() {
+        assert_eq!(super::sentence("no stop".into()), "no stop.");
+        assert_eq!(super::sentence("a stop.".into()), "a stop.");
+        assert_eq!(super::sentence("why?".into()), "why?");
+    }
+
     use super::*;
 
     fn position(args: &[OsString], wanted: &str) -> usize {

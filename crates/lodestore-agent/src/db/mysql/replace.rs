@@ -1228,7 +1228,7 @@ pub(crate) async fn replace(
                 format!(
                     "The objects of {} did not get the definers the dump had: {}",
                     names.temp,
-                    acct.hide(&why)
+                    super::sentence(acct.hide(&why))
                 ),
             )
             .await);
@@ -1295,7 +1295,7 @@ pub(crate) async fn replace(
                 format!(
                     "The objects of {} did not get the definers the dump had: {}",
                     names.temp,
-                    acct.hide(&why)
+                    super::sentence(acct.hide(&why))
                 ),
             )
             .await);
