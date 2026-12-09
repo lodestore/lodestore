@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 
-use super::{MyLogin, MyServer, QUERY_TIMEOUT, QueryError, query, text_of};
+use super::{FindError, MyLogin, MyServer, QUERY_TIMEOUT, QueryError, find_server, query, text_of};
 use crate::Paths;
-use crate::db::clients::MyClients;
+use crate::db::DbJobs;
+use crate::db::clients::{MyClients, mysql_clients};
 use crate::db::credentials::MyAuth;
 use crate::db::quote::{mysql_account, mysql_grant_db, mysql_text};
+use crate::db::recovery::{Outcome, Record, Records, Repair};
 
 const PREFIX: &str = "lodestore_r_";
 pub(super) const HOST: &str = "localhost";
@@ -610,6 +612,95 @@ pub(super) async fn clean_up(
     } else {
         Err(left.join("; "))
     }
+}
+
+/// Takes away what a restore that stopped left by its record: the sessions
+/// and the temporary account, the option file and a raised
+/// `log_bin_trust_function_creators`. `Ok` means all of it is gone and the
+/// record no longer names it; the objects the account may still define stay
+/// in the unfinished schema, which its report tells the operator to drop.
+pub(super) async fn repair(paths: &Paths, db: &DbJobs, record: &Record) -> Result<(), Repair> {
+    let schema = record.created.as_deref().unwrap_or(&record.database);
+    let by_hand = |why: &str| {
+        let account = record
+            .account
+            .as_deref()
+            .map_or_else(String::new, |name| format!(" DROP USER '{name}'@'{HOST}';"));
+        let trust = if record.trust_orig.is_some() {
+            " SET GLOBAL log_bin_trust_function_creators = 0;"
+        } else {
+            ""
+        };
+        format!(
+            "The temporary account or the changed setting of the restore into {schema} is still on the server ({why}). Remove it by hand:{account}{trust} Record: {}.",
+            record.path.display()
+        )
+    };
+    if let Some(name) = &record.account
+        && !is_load_account(name)
+    {
+        return Err(Repair::Done(Outcome {
+            code: "db_restore_interrupted".into(),
+            message: format!(
+                "The record names the account {name}, which is not one this agent makes, so the agent did not touch it. Check the account and log_bin_trust_function_creators by hand; {schema} is not complete, drop it by hand. Record: {}.",
+                record.path.display()
+            ),
+            replaced: false,
+        }));
+    }
+    let server = match find_server(paths, db, &record.server).await {
+        Ok(server) => server,
+        Err(FindError::NotFound) => {
+            return Err(Repair::Pending(by_hand("the server is not reachable")));
+        }
+        Err(FindError::Denied) => {
+            return Err(Repair::Pending(by_hand(
+                "the server did not let the agent in",
+            )));
+        }
+        Err(FindError::Refused(refused)) => {
+            return Err(Repair::Pending(by_hand(&refused.error_message)));
+        }
+    };
+    let clients = mysql_clients(&db.clients, server.mariadb, &server.version)
+        .await
+        .map_err(|e| Repair::Pending(by_hand(&e.to_string())))?;
+    let facts = facts(&server, &clients)
+        .await
+        .map_err(|e| Repair::Pending(by_hand(&e.text())))?;
+    let options = options_path(paths, &record.job_id);
+    let removed = match &record.account {
+        Some(name) => {
+            clean_up(
+                &server,
+                &clients,
+                &options,
+                name,
+                schema,
+                record.trust_orig,
+                &facts,
+            )
+            .await
+        }
+        None => {
+            remove_options(&options);
+            match record.trust_orig {
+                Some(false) => query(&server, &clients, trust_off_sql(), QUERY_TIMEOUT)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.text()),
+                _ => Ok(()),
+            }
+        }
+    };
+    removed.map_err(|why| Repair::Pending(by_hand(&why)))?;
+    Records::new(paths)
+        .update(&record.job_id, |r| {
+            r.account = None;
+            r.trust_orig = None;
+        })
+        .map_err(|e| Repair::Pending(by_hand(&format!("the record cannot be stored: {e}"))))?;
+    Ok(())
 }
 
 #[cfg(test)]

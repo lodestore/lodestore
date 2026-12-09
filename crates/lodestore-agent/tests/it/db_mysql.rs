@@ -3108,3 +3108,67 @@ async fn db_mysql_restore_refuses_client_commands_in_object_text() {
         0
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_crash_mid_load_drops_the_account() {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 1");
+    env.maria.script(FUNCTIONS);
+    env.maria
+        .sql("SET GLOBAL log_bin_trust_function_creators = 0");
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+
+    let hub = env.hub_with(|h| h.stop_after = Some("restoring"));
+    let done = restore_into(
+        &env.agent,
+        &hub,
+        "restore-1",
+        &plan,
+        env.target(&plan, "shop_copy"),
+    )
+    .await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    let options = env.records().join("restore-1.cnf");
+    assert_eq!(load_accounts(&env), "1");
+    assert!(options.exists());
+    assert_eq!(trust_flag(&env), "1");
+    let record = env.record("restore-1");
+    let account = record["account"].as_str().unwrap().to_string();
+    assert!(account.starts_with("lodestore_r_"), "{record}");
+    assert_eq!(record["trust_orig"], false, "{record}");
+
+    crash_as_running(&env.agent, "restore-1");
+    env.repair().await;
+    assert_eq!(load_accounts(&env), "0");
+    assert!(!options.exists());
+    assert_eq!(trust_flag(&env), "0");
+    assert!(env.schemas().contains(&"shop_copy".to_string()));
+    let record = env.record("restore-1");
+    assert_eq!(
+        record["outcome"]["code"], "db_restore_interrupted",
+        "{record}"
+    );
+    assert!(record["account"].is_null() && record["trust_orig"].is_null());
+    let message = record["outcome"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("drop it by hand") && message.contains(&account),
+        "{message}"
+    );
+    assert_eq!(
+        reported_outcome(&env, "restore-1"),
+        JobOutcome::Interrupted as i32
+    );
+
+    let again = env.restore(&plan, "shop_again", "restore-2").await;
+    succeeded(&again);
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(trust_flag(&env), "0");
+}
