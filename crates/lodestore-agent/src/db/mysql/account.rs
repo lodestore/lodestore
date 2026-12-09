@@ -24,6 +24,10 @@ const PASSWORD_ALPHABET: &[u8; 63] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
 const ER_CANNOT_USER: u32 = 1396;
 const ER_NO_SUCH_THREAD: u32 = 1094;
+const ER_SPECIFIC_ACCESS_DENIED: u32 = 1227;
+/// What `SHOW GRANTS FOR PUBLIC` gets from a server without `PUBLIC`: a
+/// syntax error, or no grant for a user of that name.
+const NO_PUBLIC: [u32; 2] = [1064, 1141];
 
 /// What the account may do in its one schema: an explicit list, never `ALL`,
 /// never a global right, never `GRANT OPTION`.
@@ -94,6 +98,9 @@ pub(super) struct ServerFacts {
     pub mandatory_roles: String,
     pub wsrep_on: bool,
     pub lower_case_table_names: u8,
+    /// MySQL writes statements to the general log as they came, passwords
+    /// and all, and the general log is on.
+    pub raw_general_log: bool,
     pub sees_all_objects: bool,
     pub public_grants: Vec<String>,
     pub anonymous_rows: Vec<String>,
@@ -102,7 +109,7 @@ pub(super) struct ServerFacts {
 }
 
 pub(super) fn facts_sql() -> String {
-    "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('log_bin', 'log_bin_trust_function_creators', 'binlog_format', 'partial_revokes', 'mandatory_roles', 'wsrep_on', 'lower_case_table_names');\n".to_string()
+    "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('log_bin', 'log_bin_trust_function_creators', 'binlog_format', 'partial_revokes', 'mandatory_roles', 'wsrep_on', 'lower_case_table_names', 'log_raw', 'general_log');\n".to_string()
 }
 
 /// The storage engines whose table connects to a server, the server itself
@@ -190,6 +197,7 @@ pub(super) fn parse_facts(
         binlog_format: "ROW".to_string(),
         ..ServerFacts::default()
     };
+    let (mut log_raw, mut general_log) = (false, false);
     for row in variables {
         let value = field(row, 1);
         match field(row, 0).as_str() {
@@ -202,9 +210,12 @@ pub(super) fn parse_facts(
             "mandatory_roles" => facts.mandatory_roles = value,
             "wsrep_on" => facts.wsrep_on = on(&value),
             "lower_case_table_names" => facts.lower_case_table_names = value.parse().unwrap_or(0),
+            "log_raw" => log_raw = on(&value),
+            "general_log" => general_log = on(&value),
             _ => {}
         }
     }
+    facts.raw_general_log = !mariadb && log_raw && general_log;
     let seen: Vec<String> = visibility.iter().map(|r| field(r, 0)).collect();
     facts.sees_all_objects = ["SELECT", "TRIGGER", "EVENT"]
         .iter()
@@ -236,15 +247,24 @@ pub(super) async fn facts(
     let anonymous = query(server, clients, &anonymous_rows_sql(), QUERY_TIMEOUT).await?;
     let engines = query(server, clients, &link_engines_sql(), QUERY_TIMEOUT).await?;
     let public = if server.mariadb {
-        query(server, clients, &public_grants_sql(), QUERY_TIMEOUT)
-            .await
-            .unwrap_or_default()
+        public_or_none(query(server, clients, &public_grants_sql(), QUERY_TIMEOUT).await)?
     } else {
         Vec::new()
     };
     let mut facts = parse_facts(server.mariadb, &variables, &visibility, &public, &anonymous);
     facts.link_engines = parse_link_engines(&engines);
     Ok(facts)
+}
+
+/// The grants of `PUBLIC`, none on a server that has no `PUBLIC`; any other
+/// error is not a clean bill.
+fn public_or_none(
+    read: Result<Vec<Vec<Vec<u8>>>, QueryError>,
+) -> Result<Vec<Vec<Vec<u8>>>, QueryError> {
+    match read {
+        Err(e) if e.code().is_some_and(|c| NO_PUBLIC.contains(&c)) => Ok(Vec::new()),
+        other => other,
+    }
 }
 
 /// Why the account of this server would get more than the rights of one
@@ -279,14 +299,26 @@ pub(super) fn isolation_problem(facts: &ServerFacts) -> Option<String> {
     })
 }
 
+/// Keeps the statements of a script that holds a password out of the logs
+/// that would keep its text: on MariaDB the general and the slow log, on
+/// MySQL the general log when it is written raw (MySQL hides passwords in
+/// the others).
+fn log_off_sql(facts: &ServerFacts) -> &'static str {
+    if facts.mariadb {
+        "SET SESSION sql_log_off = ON;\nSET SESSION log_slow_query = OFF;\n"
+    } else if facts.raw_general_log {
+        "SET SESSION sql_log_off = ON;\n"
+    } else {
+        ""
+    }
+}
+
 fn session_sql(facts: &ServerFacts) -> String {
     let mut sql = String::new();
     if facts.log_bin && !facts.wsrep_on {
         sql.push_str("SET SESSION sql_log_bin = 0;\n");
     }
-    if facts.mariadb {
-        sql.push_str("SET SESSION sql_log_off = ON;\n");
-    }
+    sql.push_str(log_off_sql(facts));
     sql
 }
 
@@ -338,20 +370,21 @@ pub(super) fn create_sql(
     ))
 }
 
-/// `(kind, schema-or-object, privilege)` of every right the account has.
+/// `(kind, schema-or-object, privilege, grantable)` of every right the
+/// account has.
 pub(super) fn grants_sql(name: &str) -> String {
     let who = mysql_text(&format!("'{name}'@'{HOST}'"));
     format!(
-        "SELECT 'user', '', PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = {who}\n\
-         UNION ALL SELECT 'schema', TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = {who}\n\
-         UNION ALL SELECT 'table', CONCAT(TABLE_SCHEMA, '.', TABLE_NAME), PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE = {who}\n\
-         UNION ALL SELECT 'column', CONCAT(TABLE_SCHEMA, '.', TABLE_NAME, '.', COLUMN_NAME), PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES WHERE GRANTEE = {who};\n"
+        "SELECT 'user', '', PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = {who}\n\
+         UNION ALL SELECT 'schema', TABLE_SCHEMA, PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = {who}\n\
+         UNION ALL SELECT 'table', CONCAT(TABLE_SCHEMA, '.', TABLE_NAME), PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE = {who}\n\
+         UNION ALL SELECT 'column', CONCAT(TABLE_SCHEMA, '.', TABLE_NAME, '.', COLUMN_NAME), PRIVILEGE_TYPE, IS_GRANTABLE FROM information_schema.COLUMN_PRIVILEGES WHERE GRANTEE = {who};\n"
     )
 }
 
 /// Ok if the account has `USAGE` and the rights of `expected` (the schema as
-/// the server stores it) and nothing else. `names_ci` is for a server that
-/// folds the names of schemas to lower case.
+/// the server stores it), none of them to give away, and nothing else.
+/// `names_ci` is for a server that folds the names of schemas to lower case.
 pub(super) fn check_grants(
     rows: &[Vec<Vec<u8>>],
     expected: &str,
@@ -359,6 +392,11 @@ pub(super) fn check_grants(
 ) -> Result<(), String> {
     for row in rows {
         let (kind, what, privilege) = (field(row, 0), field(row, 1), field(row, 2));
+        if field(row, 3).eq_ignore_ascii_case("YES") {
+            return Err(format!(
+                "the right {privilege} on the {kind} {what} with GRANT OPTION"
+            ));
+        }
         let same = if names_ci {
             what.to_lowercase() == expected.to_lowercase()
         } else {
@@ -496,7 +534,20 @@ pub(super) async fn create(
     match query(server, clients, &sql, QUERY_TIMEOUT).await {
         Ok(_) => Ok(()),
         Err(e) if e.code() == Some(ER_CANNOT_USER) => Err(CreateError::Exists),
-        Err(e) => Err(CreateError::Failed(account.hide(&e.text()))),
+        Err(e) => Err(CreateError::Failed(create_failed(&e, facts))),
+    }
+}
+
+/// Why the script that makes the account failed, by the number of the error
+/// only: the text the server quotes back may hold part of the password.
+fn create_failed(e: &QueryError, facts: &ServerFacts) -> String {
+    match (e, e.code()) {
+        (_, Some(ER_SPECIFIC_ACCESS_DENIED)) if facts.raw_general_log => format!(
+            "the server writes the general log raw (log_raw is ON), and the login of the agent may not set sql_log_off to keep the password of the account out of it (error {ER_SPECIFIC_ACCESS_DENIED}); turn log_raw or general_log off, or restore by hand"
+        ),
+        (_, Some(code)) => format!("the server refused it (error {code})"),
+        (QueryError::Denied, None) => e.text(),
+        (QueryError::Failed { .. }, None) => "the client failed without an error number".into(),
     }
 }
 
@@ -827,11 +878,7 @@ fn create_definer_sql(
     password: &str,
     facts: &ServerFacts,
 ) -> Result<String, String> {
-    let log_off = if facts.mariadb {
-        "SET SESSION sql_log_off = ON;\n"
-    } else {
-        ""
-    };
+    let log_off = log_off_sql(facts);
     match definer {
         Definer::Account { user, host } => {
             if !password.bytes().all(|b| PASSWORD_ALPHABET.contains(&b)) {
@@ -978,7 +1025,7 @@ mod tests {
             create_definer_sql(&account_definer("ghost", "localhost"), "Pw-1", &maria).unwrap();
         assert_eq!(
             sql,
-            "SET SESSION sql_log_off = ON;\nCREATE USER `ghost`@`localhost` IDENTIFIED BY 'Pw-1' ACCOUNT LOCK;\n"
+            "SET SESSION sql_log_off = ON;\nSET SESSION log_slow_query = OFF;\nCREATE USER `ghost`@`localhost` IDENTIFIED BY 'Pw-1' ACCOUNT LOCK;\n"
         );
         let mysql = ServerFacts {
             log_bin: true,
@@ -993,7 +1040,7 @@ mod tests {
         let sql = create_definer_sql(&Definer::Role("app_role".into()), "", &maria).unwrap();
         assert_eq!(
             sql,
-            "SET SESSION sql_log_off = ON;\nCREATE ROLE `app_role`;\n"
+            "SET SESSION sql_log_off = ON;\nSET SESSION log_slow_query = OFF;\nCREATE ROLE `app_role`;\n"
         );
         assert!(create_definer_sql(&account_definer("a", "b"), "x'y", &mysql).is_err());
     }
@@ -1071,7 +1118,34 @@ mod tests {
             ..ServerFacts::default()
         };
         let sql = create_sql(&account, "s", &maria).unwrap();
-        assert!(sql.starts_with("SET SESSION sql_log_bin = 0;\nSET SESSION sql_log_off = ON;\n"));
+        assert!(sql.starts_with(
+            "SET SESSION sql_log_bin = 0;\nSET SESSION sql_log_off = ON;\nSET SESSION log_slow_query = OFF;\nCREATE USER "
+        ));
+        let raw = parse_facts(
+            false,
+            &rows(&[&["log_raw", "ON"], &["general_log", "ON"]]),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(raw.raw_general_log);
+        let sql = create_sql(&account, "s", &raw).unwrap();
+        assert!(
+            sql.starts_with("SET SESSION sql_log_off = ON;\nCREATE USER "),
+            "{sql}"
+        );
+        for (log_raw, general_log) in [("ON", "OFF"), ("OFF", "ON")] {
+            let vars = rows(&[&["log_raw", log_raw], &["general_log", general_log]]);
+            let facts = parse_facts(false, &vars, &[], &[], &[]);
+            assert!(!facts.raw_general_log);
+            assert!(
+                !create_sql(&account, "s", &facts)
+                    .unwrap()
+                    .contains("sql_log_off")
+            );
+        }
+        let vars = rows(&[&["log_raw", "ON"], &["general_log", "ON"]]);
+        assert!(!parse_facts(true, &vars, &[], &[], &[]).raw_general_log);
         for sql in [
             seal_sql(&account.name, &maria).unwrap(),
             drop_sql(&account.name, &maria).unwrap(),
@@ -1242,6 +1316,24 @@ mod tests {
         assert!(check_grants(&table, "s", false).is_err());
         let column = rows(&[&["column", "s.t.c", "SELECT"]]);
         assert!(check_grants(&column, "s", false).is_err());
+        let ok = rows(&[
+            &["user", "", "USAGE", "NO"],
+            &["schema", "s", "SELECT", "NO"],
+        ]);
+        assert!(check_grants(&ok, "s", false).is_ok());
+        for grantable in [
+            rows(&[&["user", "", "USAGE", "YES"]]),
+            rows(&[&["schema", "s", "SELECT", "YES"]]),
+        ] {
+            let why = check_grants(&grantable, "s", false).unwrap_err();
+            assert!(why.contains("GRANT OPTION"), "{why}");
+        }
+        assert!(
+            grants_sql("lodestore_r_0123456789abcdef0123")
+                .matches("IS_GRANTABLE")
+                .count()
+                == 4
+        );
     }
 
     #[test]
@@ -1251,6 +1343,57 @@ mod tests {
         assert!(check_grants(&stored, "Shop\\_2024", false).is_err());
         let other = rows(&[&["schema", "other", "SELECT"]]);
         assert!(check_grants(&other, "Shop\\_2024", true).is_err());
+    }
+
+    #[test]
+    fn only_a_server_without_public_has_no_public_grants() {
+        let failed = |code| QueryError::Failed {
+            code,
+            text: "x".into(),
+        };
+        for code in [1064, 1141] {
+            assert_eq!(
+                public_or_none(Err(failed(Some(code)))).ok().unwrap(),
+                Vec::<Vec<Vec<u8>>>::new()
+            );
+        }
+        for err in [
+            failed(Some(1227)),
+            failed(Some(2013)),
+            failed(None),
+            QueryError::Denied,
+        ] {
+            assert!(public_or_none(Err(err)).is_err());
+        }
+        let grants = rows(&[&["GRANT SELECT ON `o`.* TO PUBLIC"]]);
+        assert_eq!(public_or_none(Ok(grants.clone())).ok().unwrap(), grants);
+    }
+
+    #[test]
+    fn a_failed_create_user_is_told_by_its_number_only() {
+        let account = account();
+        let text = format!(
+            "ERROR 1064 (42000) at line 1: near '{}' WITH MAX_USER_CONNECTIONS 1",
+            &account.password.as_str()[..20]
+        );
+        let failed = |code| QueryError::Failed {
+            code,
+            text: text.clone(),
+        };
+        let why = create_failed(&failed(Some(1064)), &mysql_facts());
+        assert_eq!(why, "the server refused it (error 1064)");
+        let why = create_failed(&failed(None), &mysql_facts());
+        assert!(!why.contains("near"), "{why}");
+        let raw = ServerFacts {
+            raw_general_log: true,
+            ..ServerFacts::default()
+        };
+        let why = create_failed(&failed(Some(1227)), &raw);
+        assert!(why.contains("log_raw") && why.contains("1227"), "{why}");
+        assert_eq!(
+            create_failed(&failed(Some(1227)), &mysql_facts()),
+            "the server refused it (error 1227)"
+        );
     }
 
     #[test]
@@ -1426,6 +1569,77 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             parse_rows(&out.stdout)
+        }
+
+        /// The script that makes the account keeps its password out of the
+        /// general log that MySQL writes raw and out of the general and slow
+        /// logs of MariaDB; a `CREATE USER` without it lands in each.
+        #[test]
+        #[ignore = "needs docker"]
+        fn the_password_of_the_account_stays_out_of_the_logs() {
+            use lodestore_testkit::mysql_engine::{IMAGE_MARIADB_11_4, IMAGE_MYSQL_8_4};
+
+            for (image, args, logs) in [
+                (
+                    IMAGE_MYSQL_8_4,
+                    &["--log-output=TABLE", "--general-log=ON", "--log-raw=ON"][..],
+                    &["mysql.general_log WHERE LOCATE"][..],
+                ),
+                (
+                    IMAGE_MARIADB_11_4,
+                    &[
+                        "--log-output=TABLE",
+                        "--general-log=ON",
+                        "--slow-query-log=ON",
+                        "--long-query-time=0",
+                    ],
+                    &[
+                        "mysql.general_log WHERE LOCATE",
+                        "mysql.slow_log WHERE LOCATE",
+                    ],
+                ),
+            ] {
+                let engine = Engine::start(image, args);
+                let facts = facts_of(&engine);
+                assert_eq!(facts.raw_general_log, !engine.mariadb(), "{image}");
+                let column = |log: &str| {
+                    if log.contains("slow_log") {
+                        "sql_text"
+                    } else {
+                        "argument"
+                    }
+                };
+                let seen = |secret: &str| {
+                    let hex = data_encoding::HEXUPPER.encode(secret.as_bytes());
+                    logs.iter()
+                        .map(|log| {
+                            let (table, filter) = log.split_once(" WHERE ").unwrap();
+                            engine
+                                .sql(&format!(
+                                    "SELECT COUNT(*) FROM {table} WHERE {filter}(UNHEX('{hex}'), {}) > 0",
+                                    column(log)
+                                ))
+                                .trim()
+                                .parse::<u32>()
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let made = account();
+                engine.sql(&create_sql(&made, "shop", &facts).unwrap());
+                assert!(
+                    seen(made.password.as_str()).iter().all(|n| *n == 0),
+                    "{image}: the password is in a log"
+                );
+                let canary = "Canary-Pass-0123456789";
+                engine.sql(&format!(
+                    "CREATE USER canary@localhost IDENTIFIED BY '{canary}'"
+                ));
+                assert!(
+                    seen(canary).iter().all(|n| *n > 0),
+                    "{image}: the logs do not show a plain CREATE USER"
+                );
+            }
         }
 
         #[test]
