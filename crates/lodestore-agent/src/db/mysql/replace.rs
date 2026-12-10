@@ -1143,6 +1143,14 @@ pub(crate) async fn replace(
             )
             .await);
         }
+        Err(account::CreateError::NotMade(why)) => {
+            let _ = records.update(ctx.job_id(), |r| r.account = None);
+            return Err(give_up(
+                "db_restore_failed",
+                format!("The account that loads the dump could not be created: {why}"),
+            )
+            .await);
+        }
         Err(account::CreateError::Failed(why)) => {
             return Err(give_up(
                 "db_restore_failed",

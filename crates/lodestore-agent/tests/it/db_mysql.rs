@@ -3461,6 +3461,127 @@ async fn db_mysql_replace_loads_under_a_temporary_account() {
     );
 }
 
+/// The login of the option file gets exactly the list of the guide for a
+/// restore on MariaDB, with or without `SUPER`.
+fn grant_the_guide(env: &Env, with_super: bool) {
+    env.maria.script(
+        "REVOKE ALL PRIVILEGES, GRANT OPTION FROM backup@localhost; \
+         GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE VIEW, \
+         SHOW VIEW, TRIGGER, CREATE ROUTINE, ALTER ROUTINE, EXECUTE, EVENT, LOCK TABLES \
+         ON *.* TO backup@localhost WITH GRANT OPTION; \
+         GRANT CREATE USER, BINLOG ADMIN, CONNECTION ADMIN, SET USER ON *.* TO backup@localhost;",
+    );
+    if with_super {
+        env.maria.script("GRANT SUPER ON *.* TO backup@localhost;");
+    }
+}
+
+fn record_count(env: &Env) -> usize {
+    std::fs::read_dir(env.records()).map_or(0, Iterator::count)
+}
+
+/// A snapshot of `TABLES_ONLY` taken with the full login, on a server that
+/// writes a binary log.
+async fn tables_only_snapshot() -> (Env, Plan, Fingerprint) {
+    let env = Env::start(Opts {
+        server: &["--log-bin={dir}/binlog"],
+        ..Opts::default()
+    })
+    .await;
+    env.maria.script(TABLES_ONLY);
+    let (done, _) = env.backup("shop", "backup-1").await;
+    succeeded(&done);
+    let (_, plan, _) = env.latest().await;
+    let at_snapshot = my_fingerprint(&env.maria, "shop");
+    (env, plan, at_snapshot)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_under_the_login_of_the_guide() {
+    let (env, plan, at_snapshot) = tables_only_snapshot().await;
+    grant_the_guide(&env, true);
+
+    let done = env.restore(&plan, "shop_copy", "restore-1").await;
+    succeeded(&done);
+    same_schema(
+        &my_fingerprint(&env.maria, "shop_copy"),
+        &at_snapshot,
+        "shop_copy",
+    );
+    assert!(!has_event(&env, "restore-1", "db_load_account_kept"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(record_count(&env), 0);
+
+    env.maria
+        .script("USE shop; INSERT INTO customers VALUES (3, 'carol');");
+    let done = env.replace(&plan, "replace-1").await;
+    succeeded(&done);
+    same_schema(
+        &my_fingerprint(&env.maria, "shop"),
+        &at_snapshot,
+        "shop after the replacement",
+    );
+    assert!(!has_event(&env, "replace-1", "db_load_account_kept"));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(record_count(&env), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MariaDB server binaries"]
+async fn db_mysql_restore_without_super_leaves_nothing_pending() {
+    let (env, plan, _) = tables_only_snapshot().await;
+    grant_the_guide(&env, false);
+
+    let failed = env.restore(&plan, "shop_copy", "restore-1").await;
+    assert_eq!(failed.outcome, JobOutcome::Failed as i32, "{failed:?}");
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    assert!(failed.error_message.contains("1227"), "{failed:?}");
+    assert!(!env.schemas().contains(&"shop_copy".to_string()));
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(record_count(&env), 0);
+
+    let failed = env.replace(&plan, "replace-1").await;
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    assert!(failed.error_message.contains("not touched"), "{failed:?}");
+    assert!(
+        env.schemas().iter().all(|s| !s.contains("_restoring_")),
+        "{:?}",
+        env.schemas()
+    );
+    assert_eq!(load_accounts(&env), "0");
+    assert_eq!(record_count(&env), 0);
+
+    env.maria.script("GRANT SUPER ON *.* TO backup@localhost;");
+    let done = env.restore(&plan, "shop_copy", "restore-2").await;
+    succeeded(&done);
+    assert_eq!(load_accounts(&env), "0");
+
+    // An account left by a stopped agent goes with a login that has no SUPER.
+    let hub = env.hub_with(|h| h.stop_after = Some("restoring"));
+    let done = restore_into(
+        &env.agent,
+        &hub,
+        "restore-3",
+        &plan,
+        env.target(&plan, "shop_stopped"),
+    )
+    .await;
+    assert_eq!(done.error_code, "agent_stopped", "{done:?}");
+    assert_eq!(load_accounts(&env), "1");
+    env.maria
+        .script("REVOKE SUPER ON *.* FROM backup@localhost;");
+    crash_as_running(&env.agent, "restore-3");
+    env.repair().await;
+    assert_eq!(load_accounts(&env), "0");
+    let record = env.record("restore-3");
+    assert!(record["account"].is_null(), "{record}");
+
+    let failed = env.restore(&plan, "shop_next", "restore-4").await;
+    assert_eq!(failed.error_code, "db_restore_failed", "{failed:?}");
+    assert_eq!(load_accounts(&env), "0");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MariaDB server binaries"]
 async fn db_mysql_replace_refuses_a_nondeterministic_function_under_binlog() {

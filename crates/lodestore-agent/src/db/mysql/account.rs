@@ -313,13 +313,18 @@ fn log_off_sql(facts: &ServerFacts) -> &'static str {
     }
 }
 
-fn session_sql(facts: &ServerFacts) -> String {
-    let mut sql = String::new();
+/// Keeps a script about the account out of the binary log. The scripts that
+/// hold no password stop at this: on MariaDB `sql_log_off` takes `SUPER`.
+fn binlog_off_sql(facts: &ServerFacts) -> &'static str {
     if facts.log_bin && !facts.wsrep_on {
-        sql.push_str("SET SESSION sql_log_bin = 0;\n");
+        "SET SESSION sql_log_bin = 0;\n"
+    } else {
+        ""
     }
-    sql.push_str(log_off_sql(facts));
-    sql
+}
+
+fn session_sql(facts: &ServerFacts) -> String {
+    format!("{}{}", binlog_off_sql(facts), log_off_sql(facts))
 }
 
 fn account_of(name: &str) -> Result<String, String> {
@@ -417,7 +422,7 @@ pub(super) fn seal_sql(name: &str, facts: &ServerFacts) -> Result<String, String
     let acct = account_of(name)?;
     Ok(format!(
         "{}REVOKE ALL PRIVILEGES, GRANT OPTION FROM {acct};\nALTER USER {acct} ACCOUNT LOCK;\n",
-        session_sql(facts)
+        binlog_off_sql(facts)
     ))
 }
 
@@ -439,7 +444,7 @@ pub(super) fn kill_sql(ids: &[Vec<Vec<u8>>]) -> Vec<String> {
 pub(super) fn drop_sql(name: &str, facts: &ServerFacts) -> Result<String, String> {
     Ok(format!(
         "{}DROP USER IF EXISTS {};\n",
-        session_sql(facts),
+        binlog_off_sql(facts),
         account_of(name)?
     ))
 }
@@ -520,6 +525,10 @@ impl LoadAccount {
 pub(super) enum CreateError {
     /// The server has an account of this name already; it is not ours.
     Exists,
+    /// The server refused the script and has no account of the name: there
+    /// is nothing to remove.
+    NotMade(String),
+    /// The account may exist.
     Failed(String),
 }
 
@@ -534,8 +543,45 @@ pub(super) async fn create(
     match query(server, clients, &sql, QUERY_TIMEOUT).await {
         Ok(_) => Ok(()),
         Err(e) if e.code() == Some(ER_CANNOT_USER) => Err(CreateError::Exists),
-        Err(e) => Err(CreateError::Failed(create_failed(&e, facts))),
+        Err(e) => {
+            let why = create_failed(&e, facts);
+            // Only an error of the server ends the script for sure; a client
+            // that timed out may leave it running.
+            if e.code().is_some() && exists(server, clients, &account.name).await == Ok(false) {
+                Err(CreateError::NotMade(why))
+            } else {
+                Err(CreateError::Failed(why))
+            }
+        }
     }
+}
+
+/// How many rows of `mysql.user` (accounts and roles, any host) have the
+/// user name `name`.
+fn exists_sql(name: &str) -> String {
+    format!(
+        "SELECT COUNT(*) FROM mysql.user WHERE LOWER(HEX(User)) = '{}';\n",
+        HEXLOWER.encode(name.as_bytes())
+    )
+}
+
+fn parse_exists(rows: &[Vec<Vec<u8>>]) -> Result<bool, String> {
+    let count = match rows {
+        [row] if row.len() == 1 => text_of(&row[0]).and_then(|t| t.parse::<u64>().ok()),
+        _ => None,
+    };
+    count.map(|n| n > 0).ok_or_else(|| {
+        "the server answered the count of accounts in a form the agent does not know".into()
+    })
+}
+
+/// Whether the server has an account of the name; an error when the login
+/// cannot tell.
+async fn exists(server: &MyServer, clients: &MyClients, name: &str) -> Result<bool, String> {
+    let rows = query(server, clients, &exists_sql(name), QUERY_TIMEOUT)
+        .await
+        .map_err(|e| e.text())?;
+    parse_exists(&rows)
 }
 
 /// Why the script that makes the account failed, by the number of the error
@@ -1146,11 +1192,46 @@ mod tests {
         }
         let vars = rows(&[&["log_raw", "ON"], &["general_log", "ON"]]);
         assert!(!parse_facts(true, &vars, &[], &[], &[]).raw_general_log);
-        for sql in [
-            seal_sql(&account.name, &maria).unwrap(),
-            drop_sql(&account.name, &maria).unwrap(),
+        // No password in them, so no sql_log_off, which takes SUPER on MariaDB.
+        for facts in [&maria, &raw] {
+            for sql in [
+                seal_sql(&account.name, facts).unwrap(),
+                drop_sql(&account.name, facts).unwrap(),
+            ] {
+                assert_eq!(
+                    sql.contains("sql_log_bin = 0"),
+                    facts.log_bin && !facts.wsrep_on,
+                    "{sql}"
+                );
+                assert!(
+                    !sql.contains("sql_log_off") && !sql.contains("log_slow_query"),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_account_exists_only_by_a_count_the_agent_reads() {
+        let sql = exists_sql("lodestore_r_0123456789abcdef0123");
+        assert_eq!(
+            sql,
+            format!(
+                "SELECT COUNT(*) FROM mysql.user WHERE LOWER(HEX(User)) = '{}';\n",
+                HEXLOWER.encode(b"lodestore_r_0123456789abcdef0123")
+            )
+        );
+        assert_eq!(parse_exists(&rows(&[&["0"]])), Ok(false));
+        assert_eq!(parse_exists(&rows(&[&["1"]])), Ok(true));
+        assert_eq!(parse_exists(&rows(&[&["2"]])), Ok(true));
+        for odd in [
+            rows(&[]),
+            rows(&[&["0"], &["0"]]),
+            rows(&[&["0", "0"]]),
+            rows(&[&["none"]]),
+            rows(&[&["-1"]]),
         ] {
-            assert!(sql.contains("sql_log_bin = 0") && sql.contains("sql_log_off = ON"));
+            assert!(parse_exists(&odd).is_err(), "{odd:?}");
         }
     }
 

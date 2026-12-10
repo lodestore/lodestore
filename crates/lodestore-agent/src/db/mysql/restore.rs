@@ -569,6 +569,16 @@ pub(crate) async fn restore_new(
                 )
                 .await);
         }
+        Err(account::CreateError::NotMade(why)) => {
+            let _ = records.update(ctx.job_id(), |r| r.account = None);
+            unwind.account = None;
+            return Err(unwind
+                .refused(
+                    "db_restore_failed",
+                    &format!("The account that loads the dump could not be created: {why}"),
+                )
+                .await);
+        }
         Err(account::CreateError::Failed(why)) => {
             return Err(unwind
                 .refused(
