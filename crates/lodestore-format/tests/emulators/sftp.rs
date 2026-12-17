@@ -305,6 +305,10 @@ async fn sftp_list_returns_nested_pack_keys_with_sizes() {
     assert!(server.list("snapshots/").await.unwrap().is_empty());
     assert_eq!(server.object_size("index/one").await.unwrap(), Some(3));
     assert_eq!(server.object_size("index/none").await.unwrap(), None);
+    let meta = server.stat("index/one").await.unwrap().unwrap();
+    assert_eq!(meta.size, 3);
+    assert!(meta.modified_ms.is_some());
+    assert_eq!(server.stat("index/none").await.unwrap(), None);
 }
 
 #[tokio::test]

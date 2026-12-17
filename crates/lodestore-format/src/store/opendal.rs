@@ -13,8 +13,8 @@ use reqsign_core::{Context, ProvideCredential, ProvideCredentialChain};
 use zeroize::Zeroizing;
 
 use super::purge::{BlobPurge, PurgeOutcome, deleted_keys_op, purge_op, rewritten_keys_op};
-use super::s3::{check_key, get_range_op, layered, list_op, map_err, modified_op, presign_op};
-use super::{BlobDelete, BlobError, BlobStore, ListEntry, Presigned};
+use super::s3::{check_key, get_range_op, layered, list_op, map_err, modified_op, presign_op, stat_op};
+use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta, Presigned};
 use crate::error::{Error, Result};
 
 /// An OpenDAL service opened by scheme name at run time: Azure Blob and GCS.
@@ -158,6 +158,10 @@ impl BlobStore for OpendalStore {
 
     async fn list(&self, prefix: &str) -> std::result::Result<Vec<ListEntry>, BlobError> {
         list_op(&self.op, prefix).await
+    }
+
+    async fn stat(&self, key: &str) -> std::result::Result<Option<ObjectMeta>, BlobError> {
+        stat_op(&self.op, key).await
     }
 
     fn publishes_atomically(&self) -> bool {
