@@ -2421,6 +2421,155 @@ async fn attest_verify_limit_keeps_what_was_checked() {
     }
 }
 
+impl Env {
+    async fn repository(&self, name: &str) -> (String, LocalFsStore) {
+        let id = self.ts.create_local_repository(name).await;
+        ensure_upgraded(self.ts.state(), &id).await.unwrap();
+        (id, LocalFsStore::new(self.ts.local_repo_root(name)))
+    }
+
+    async fn job_in(
+        &self,
+        store: &LocalFsStore,
+        host: &str,
+        job: &str,
+        key: Option<&str>,
+        meta: Option<&str>,
+    ) {
+        let snapshot = self
+            .snapshot_in(store, host, job, key.and_then(claim), None)
+            .await;
+        self.job_on(host, job, &snapshot, key.unwrap_or(""), meta)
+            .await;
+    }
+}
+
+/// A cleanup holding back one repository does not hold back the verifications of another, and
+/// takes none of the slots while it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_parallel_other_repository_runs_during_a_sweep() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.max_concurrent = 3).await;
+        env.more_hosts().await;
+        env.upgrade().await;
+        let (repo_b, store_b) = env.repository("second").await;
+        let hosts_b = ["b1", "b2", "b3"];
+        for host in hosts_b {
+            env.host_in(host, &repo_b).await;
+        }
+        let jobs_a: Vec<String> = (0..3).map(|n| format!("a-{n}")).collect();
+        for (n, job) in jobs_a.iter().enumerate() {
+            env.files_job(HOSTS[n], job).await;
+        }
+        let guest_meta = Some(r#"{"vmid":"101"}"#);
+        let mut jobs_b = Vec::new();
+        for (n, (host, key, meta)) in [
+            ("b1", None, None),
+            ("b1", Some(PG_A), None),
+            ("b2", None, None),
+            ("b2", Some(GUEST_A), guest_meta),
+            ("b3", Some(PG_A), None),
+            ("b3", Some(GUEST_A), guest_meta),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let job = format!("b-{n}");
+            env.job_in(&store_b, host, &job, key, meta).await;
+            jobs_b.push(job);
+        }
+        let state = env.ts.state().clone();
+
+        let locks = repo_locks(&env.repo);
+        let sweeping = locks.sweep.write().await;
+        let tasks_a: Vec<_> = jobs_a
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+        let started = wait_until(WAIT, || async {
+            for job in &jobs_a {
+                if env.verify_state(job).await.as_deref() != Some("running") {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        assert!(started, "{}: the first repository's checks", backend.name());
+        let tasks_b: Vec<_> = jobs_b
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+
+        let done = wait_until(WAIT, || env.all_verified(&jobs_b)).await;
+        assert!(
+            done,
+            "[{}] the second repository waited for the first one's sweep",
+            backend.name()
+        );
+        for job in &jobs_a {
+            assert_eq!(env.verify_state(job).await.as_deref(), Some("running"));
+        }
+
+        drop(sweeping);
+        assert!(
+            wait_until(WAIT, || env.all_verified(&jobs_a)).await,
+            "{}",
+            backend.name()
+        );
+        for task in tasks_a.into_iter().chain(tasks_b) {
+            task.await.unwrap();
+        }
+        env.ts.stop().await;
+    }
+}
+
+/// Without a sweep in the way, a verification waits only for the memory budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_parallel_waits_only_for_memory() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.more_hosts().await;
+        env.upgrade().await;
+        let jobs: Vec<String> = (0..4).map(|n| format!("mem-{n}")).collect();
+        for (n, job) in jobs.iter().enumerate() {
+            env.files_job(HOSTS[n], job).await;
+        }
+        let state = env.ts.state().clone();
+        let all = u32::try_from(state.verify_memory.available_permits()).unwrap();
+        let held = state
+            .verify_memory
+            .clone()
+            .acquire_many_owned(all)
+            .await
+            .unwrap();
+
+        let tasks: Vec<_> = jobs
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for job in &jobs {
+            assert_ne!(
+                env.verify_state(job).await.as_deref(),
+                Some("verified"),
+                "{job}"
+            );
+        }
+
+        drop(held);
+        assert!(
+            wait_until(WAIT, || env.all_verified(&jobs)).await,
+            "{}",
+            backend.name()
+        );
+        for task in tasks {
+            task.await.unwrap();
+        }
+        env.ts.stop().await;
+    }
+}
+
 /// A cleanup that deletes packs takes their cached frames with them; the cached frames of
 /// the packs that stay are left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
