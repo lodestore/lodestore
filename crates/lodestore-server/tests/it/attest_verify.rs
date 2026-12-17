@@ -37,7 +37,8 @@ use lodestore_server::maintenance::attest::verify::{
     Verdict, repo_locks, verify_now, verify_then_retain,
 };
 use lodestore_server::maintenance::attest::{
-    ensure_upgraded, record_verified, resume_interrupted, tick_once,
+    consolidate_due, consolidate_repository, ensure_upgraded, record_distrusted, record_verified,
+    resume_interrupted, tick_once,
 };
 use lodestore_server::maintenance::gc::cycle::{StepOutcome, step};
 use lodestore_server::maintenance::gc::{GcOrigin, GcSettings, GcState, db as gc_db, start_cycle};
@@ -2729,6 +2730,570 @@ async fn attest_verify_gc_forgets_swept_packs() {
             "[{}] rows of kept packs went: {rows:?}",
             backend.name()
         );
+        env.ts.stop().await;
+    }
+}
+
+impl Env {
+    async fn attest_count(&self) -> usize {
+        BlobStore::list(&self.store, ATTEST_PREFIX)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    /// Backs up and verifies one snapshot per label; returns their ids. The policy goes first:
+    /// its retention would forget all but the newest snapshot.
+    async fn verified(&self, labels: &[&str]) -> Vec<String> {
+        sqlx::query("DELETE FROM policies WHERE id = $1")
+            .bind(POLICY)
+            .execute(self.pool())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for label in labels {
+            let (snapshot_id, _) = self.snapshot(label, Plant::None).await;
+            let job = format!("job-{label}");
+            self.job(&job, &snapshot_id, "pending").await;
+            self.verify(&job).await;
+            assert_eq!(
+                self.column(&job, "verify_state").await.as_deref(),
+                Some("verified"),
+                "{:?}",
+                self.column(&job, "error_message").await
+            );
+            ids.push(snapshot_id);
+        }
+        ids
+    }
+
+    async fn refs_of(&self, snapshot_id: &str) -> Vec<BlobId> {
+        let keys = self.server_keys().await;
+        snapshot_index_refs(&self.store, &keys, &parse_hex32(snapshot_id).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn has_provenance(&self, snapshot_id: &str) -> bool {
+        let keys = self.server_keys().await;
+        let set = read_attestations(&self.store, &keys).await.unwrap();
+        ProvenanceSet::from_attested(&set, &keys)
+            .get(&parse_hex32(snapshot_id).unwrap())
+            .is_some()
+    }
+
+    async fn repository_column(&self, column: &str) -> Option<i64> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {column} FROM repositories WHERE id = $1"
+        )))
+        .bind(&self.repo)
+        .fetch_one(self.pool())
+        .await
+        .unwrap()
+        .try_get(column)
+        .unwrap()
+    }
+
+    async fn set_repository_column(&self, column: &str, value: Option<i64>) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE repositories SET {column} = $1 WHERE id = $2"
+        )))
+        .bind(value)
+        .bind(&self.repo)
+        .execute(self.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn consolidate_due(&self) {
+        consolidate_due(self.ts.state(), now_ms(), 1, 0)
+            .await
+            .unwrap();
+    }
+
+    async fn distrusted_rows(&self, shard: &BlobId) -> i64 {
+        sqlx::query(
+            "SELECT COUNT(*) AS n FROM distrusted_shards WHERE repository_id = $1 AND shard_id = $2",
+        )
+        .bind(&self.repo)
+        .bind(hex32(shard))
+        .fetch_one(self.pool())
+        .await
+        .unwrap()
+        .get("n")
+    }
+}
+
+/// Stops the first write of an attestation object until the test lets it go.
+struct Gated<S> {
+    inner: S,
+    armed: std::sync::atomic::AtomicBool,
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl<S> Gated<S> {
+    fn new(inner: S) -> Self {
+        Gated {
+            inner,
+            armed: true.into(),
+            entered: Default::default(),
+            release: Default::default(),
+        }
+    }
+}
+
+impl<S: BlobStore> BlobStore for Gated<S> {
+    async fn put_if_absent(&self, key: &str, data: bytes::Bytes) -> Result<(), BlobError> {
+        if key.starts_with(ATTEST_PREFIX)
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.put_if_absent(key, data).await
+    }
+
+    async fn get(&self, key: &str) -> Result<bytes::Bytes, BlobError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<bytes::Bytes, BlobError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ListEntry>, BlobError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn object_size(&self, key: &str) -> Result<Option<u64>, BlobError> {
+        self.inner.object_size(key).await
+    }
+
+    async fn stat(
+        &self,
+        key: &str,
+    ) -> Result<Option<lodestore_format::store::ObjectMeta>, BlobError> {
+        self.inner.stat(key).await
+    }
+
+    fn publishes_atomically(&self) -> bool {
+        self.inner.publishes_atomically()
+    }
+}
+
+impl<S: lodestore_format::store::BlobDelete> lodestore_format::store::BlobDelete for Gated<S> {
+    async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.inner.delete(key).await
+    }
+}
+
+impl<S: lodestore_format::store::BlobPurge> lodestore_format::store::BlobPurge for Gated<S> {
+    async fn purge(&self, key: &str) -> lodestore_format::store::PurgeOutcome {
+        self.inner.purge(key).await
+    }
+
+    async fn deleted_keys(
+        &self,
+        prefix: &str,
+        older_than_ms: i64,
+    ) -> Result<Vec<String>, BlobError> {
+        self.inner.deleted_keys(prefix, older_than_ms).await
+    }
+
+    async fn rewritten_keys(&self, prefix: &str) -> Result<Vec<String>, BlobError> {
+        self.inner.rewritten_keys(prefix).await
+    }
+}
+
+/// A store that refuses every delete as locked; with `list_fails` its first
+/// listing under `locks/` times out.
+struct KeepsDeleted<S> {
+    inner: S,
+    list_fails: std::sync::atomic::AtomicBool,
+}
+
+impl<S> KeepsDeleted<S> {
+    fn new(inner: S, list_fails: bool) -> Self {
+        KeepsDeleted {
+            inner,
+            list_fails: list_fails.into(),
+        }
+    }
+}
+
+impl<S: BlobStore> BlobStore for KeepsDeleted<S> {
+    async fn put_if_absent(&self, key: &str, data: bytes::Bytes) -> Result<(), BlobError> {
+        self.inner.put_if_absent(key, data).await
+    }
+
+    async fn get(&self, key: &str) -> Result<bytes::Bytes, BlobError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<bytes::Bytes, BlobError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ListEntry>, BlobError> {
+        if prefix.starts_with("locks/")
+            && self
+                .list_fails
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BlobError::backend("timeout"));
+        }
+        self.inner.list(prefix).await
+    }
+
+    async fn object_size(&self, key: &str) -> Result<Option<u64>, BlobError> {
+        self.inner.object_size(key).await
+    }
+
+    async fn stat(
+        &self,
+        key: &str,
+    ) -> Result<Option<lodestore_format::store::ObjectMeta>, BlobError> {
+        self.inner.stat(key).await
+    }
+
+    fn publishes_atomically(&self) -> bool {
+        self.inner.publishes_atomically()
+    }
+}
+
+impl<S: Send + Sync> lodestore_format::store::BlobDelete for KeepsDeleted<S> {
+    async fn delete(&self, _key: &str) -> Result<(), BlobError> {
+        Err(BlobError::Denied {
+            message: "object is locked".into(),
+        })
+    }
+}
+
+impl<S: lodestore_format::store::BlobPurge> lodestore_format::store::BlobPurge for KeepsDeleted<S> {
+    async fn purge(&self, key: &str) -> lodestore_format::store::PurgeOutcome {
+        self.inner.purge(key).await
+    }
+
+    async fn deleted_keys(
+        &self,
+        prefix: &str,
+        older_than_ms: i64,
+    ) -> Result<Vec<String>, BlobError> {
+        self.inner.deleted_keys(prefix, older_than_ms).await
+    }
+
+    async fn rewritten_keys(&self, prefix: &str) -> Result<Vec<String>, BlobError> {
+        self.inner.rewritten_keys(prefix).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_consolidation_drops_revoked_and_keeps_provenance() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let ids = env.verified(&["one", "two", "three"]).await;
+        let revoked = env.refs_of(&ids[0]).await[0];
+        assert!(env.attested().await.contains(&revoked));
+        record_distrusted(env.ts.state(), &env.repo, &revoked, "test")
+            .await
+            .unwrap();
+        let before = env.attest_count().await;
+
+        env.consolidate_due().await;
+
+        let attested = env.attested().await;
+        assert!(!attested.contains(&revoked), "{}", backend.name());
+        for id in &ids {
+            for shard in env.refs_of(id).await {
+                assert!(
+                    shard == revoked || attested.contains(&shard),
+                    "[{}] {id}",
+                    backend.name()
+                );
+            }
+            assert!(env.has_provenance(id).await, "[{}] {id}", backend.name());
+        }
+        let after = env.attest_count().await;
+        assert!(after < before, "{after} of {before}");
+        let stamped = env.repository_column("attest_consolidated_at").await;
+        assert!(stamped.is_some());
+
+        // Nothing verified since the last attempt: a repeat reads nothing.
+        let at = stamped.unwrap();
+        consolidate_due(env.ts.state(), at, 1, 0).await.unwrap();
+        assert_eq!(env.attest_count().await, after);
+        assert_eq!(
+            env.repository_column("attest_consolidated_at").await,
+            Some(at)
+        );
+
+        // A repository that was not upgraded is left alone.
+        env.set_repository_column("attest_upgraded_at", None).await;
+        env.set_repository_column("attest_consolidated_at", None)
+            .await;
+        env.consolidate_due().await;
+        assert_eq!(env.repository_column("attest_consolidated_at").await, None);
+        env.set_repository_column("attest_upgraded_at", Some(1))
+            .await;
+
+        // A repository that cannot be opened is logged and not retried until the interval passes.
+        let root = env.ts.local_repo_root("main");
+        let aside = root.with_extension("aside");
+        std::fs::rename(&root, &aside).unwrap();
+        env.consolidate_due().await;
+        std::fs::rename(&aside, &root).unwrap();
+        assert!(
+            env.repository_column("attest_consolidated_at")
+                .await
+                .is_some(),
+            "{}",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_consolidation_skips_a_held_repository() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.verified(&["one", "two"]).await;
+        let before = env.attest_count().await;
+        assert!(before >= 2);
+
+        let locks = repo_locks(&env.repo);
+        let held = locks.attest.lock().await;
+        env.consolidate_due().await;
+        assert_eq!(env.attest_count().await, before, "{}", backend.name());
+        assert_eq!(env.repository_column("attest_consolidated_at").await, None);
+        let keys = env.server_keys().await;
+        let skipped = consolidate_repository(env.ts.state(), &env.repo, &env.store, &keys)
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+        drop(held);
+
+        env.consolidate_due().await;
+        assert!(env.attest_count().await < before, "{}", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+/// A shard revoked while a consolidation is between loading the revoked set
+/// and deleting what it read waits for it, and the next consolidation leaves
+/// it out of the summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_consolidation_holds_back_a_revocation() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let ids = env.verified(&["one", "two", "three"]).await;
+        let shard = env.refs_of(&ids[0]).await[0];
+        assert!(env.attested().await.contains(&shard));
+
+        let gated = Gated::new(LocalFsStore::new(env.ts.local_repo_root("main")));
+        let (entered, release) = (gated.entered.clone(), gated.release.clone());
+        let keys = env.server_keys().await;
+        let state = env.ts.state().clone();
+        let consolidation = tokio::spawn({
+            let (state, repo) = (state.clone(), env.repo.clone());
+            async move { consolidate_repository(&state, &repo, &gated, &keys).await }
+        });
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .expect("the consolidation never reached the summary");
+
+        let revocation = tokio::spawn({
+            let (state, repo) = (state.clone(), env.repo.clone());
+            async move { record_distrusted(&state, &repo, &shard, "test").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!revocation.is_finished(), "{}", backend.name());
+        assert_eq!(env.distrusted_rows(&shard).await, 0, "{}", backend.name());
+
+        release.notify_one();
+        let outcome = consolidation.await.unwrap().unwrap().unwrap();
+        assert!(outcome.deleted >= 1);
+        revocation.await.unwrap().unwrap();
+        assert_eq!(env.distrusted_rows(&shard).await, 1);
+        assert!(env.attested().await.contains(&shard));
+
+        let keys = env.server_keys().await;
+        let second = consolidate_repository(&state, &env.repo, &env.store, &keys)
+            .await
+            .unwrap();
+        assert!(second.is_some());
+        assert!(!env.attested().await.contains(&shard), "{}", backend.name());
+        for id in &ids {
+            assert!(env.has_provenance(id).await, "[{}] {id}", backend.name());
+        }
+        env.ts.stop().await;
+    }
+}
+
+/// Consolidation of the tick runs next to verifications, revocations and a
+/// GC cycle: no attestation of a verified snapshot is lost and no revoked
+/// shard comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_consolidation_interleaves_with_verifications_and_gc() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.enable_gc().await;
+        let (gone, _) = env.snapshot("gone", Plant::None).await;
+        let ids = env.verified(&["first", "second"]).await;
+        let (r1, r2) = (env.refs_of(&ids[0]).await[0], env.refs_of(&ids[1]).await[0]);
+        env.forget_and_age(&gone);
+
+        let mut fresh = Vec::new();
+        for n in 0..4 {
+            let host = format!("host-{n}");
+            env.host_named(&host).await;
+            let snapshot_id = env
+                .snapshot_on(&host, &format!("fresh-{n}"), None, None)
+                .await;
+            env.job_row(&host, &format!("fresh-{n}"), &snapshot_id, "pending")
+                .await;
+            fresh.push((format!("fresh-{n}"), snapshot_id));
+        }
+        sqlx::query("UPDATE agents SET capabilities_json = '[\"gc_v1\"]'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        record_distrusted(env.ts.state(), &env.repo, &r1, "test")
+            .await
+            .unwrap();
+        let (cycle, later) = env.gc_marked().await;
+
+        let state = env.ts.state().clone();
+        let verifications: Vec<_> = fresh
+            .iter()
+            .map(|(job, _)| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+        let consolidations = async {
+            for _ in 0..5 {
+                env.consolidate_due().await;
+                env.set_repository_column("attest_consolidated_at", None)
+                    .await;
+            }
+        };
+        let revocation = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            record_distrusted(&state, &env.repo, &r2, "test")
+                .await
+                .unwrap();
+        };
+        tokio::join!(
+            gc_finish(state.clone(), cycle, later),
+            consolidations,
+            revocation
+        );
+        for verification in verifications {
+            verification.await.unwrap();
+        }
+
+        for (job, _) in &fresh {
+            assert_eq!(
+                env.column(job, "verify_state").await.as_deref(),
+                Some("verified"),
+                "[{}] {job}: {:?}",
+                backend.name(),
+                env.column(job, "error_message").await
+            );
+        }
+        env.set_repository_column("attest_consolidated_at", None)
+            .await;
+        env.set_repository_column("attest_tick_paused_at", None)
+            .await;
+        env.consolidate_due().await;
+        let attested = env.attested().await;
+        assert!(!attested.contains(&r1), "{}", backend.name());
+        assert!(!attested.contains(&r2), "{}", backend.name());
+        for (_, id) in &fresh {
+            assert!(env.has_provenance(id).await, "[{}] {id}", backend.name());
+        }
+        let listed = BlobStore::list(&env.store, "index/").await.unwrap();
+        assert!(!listed.is_empty());
+        for entry in listed {
+            let shard = parse_hex32(entry.key.strip_prefix("index/").unwrap()).unwrap();
+            assert!(
+                attested.contains(&shard) || shard == r1 || shard == r2,
+                "[{}] the shard {} is listed but not attested",
+                backend.name(),
+                hex32(&shard)
+            );
+        }
+        env.ts.stop().await;
+    }
+}
+
+/// A store that refuses deletes keeps every object the tick read: the tick
+/// writes one summary, then leaves the repository to the GC cycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_consolidation_pauses_when_deletes_are_refused() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.verified(&["one", "two", "three"]).await;
+        let before = env.attest_count().await;
+        assert!(before >= 2);
+        let keys = env.server_keys().await;
+        let root = env.ts.local_repo_root("main");
+
+        let flaky = KeepsDeleted::new(LocalFsStore::new(root.clone()), true);
+        let failed = consolidate_repository(env.ts.state(), &env.repo, &flaky, &keys).await;
+        assert!(failed.is_err(), "{}", backend.name());
+        assert_eq!(env.repository_column("attest_tick_paused_at").await, None);
+        assert_eq!(env.attest_count().await, before);
+
+        let refusing = KeepsDeleted::new(LocalFsStore::new(root), false);
+        let mut results = Vec::new();
+        for _ in 0..5 {
+            results.push(consolidate_repository(env.ts.state(), &env.repo, &refusing, &keys).await);
+            env.set_repository_column("attest_consolidated_at", None)
+                .await;
+        }
+        let first = results.remove(0).expect_err("the delete was refused");
+        let cause = first.downcast_ref::<lodestore_format::Error>().unwrap();
+        assert!(
+            lodestore_format::attest::kept_after_summary(cause),
+            "{first:#}"
+        );
+        assert!(
+            results.iter().all(|r| matches!(r, Ok(None))),
+            "[{}] {results:?}",
+            backend.name()
+        );
+        assert!(
+            env.repository_column("attest_tick_paused_at")
+                .await
+                .is_some()
+        );
+        assert!(env.attest_count().await <= before + 1, "{}", backend.name());
+
+        let held = env.attest_count().await;
+        env.consolidate_due().await;
+        assert_eq!(env.attest_count().await, held);
+        assert_eq!(env.repository_column("attest_consolidated_at").await, None);
+
+        env.set_repository_column("attest_tick_paused_at", None)
+            .await;
+        let merged = consolidate_repository(env.ts.state(), &env.repo, &env.store, &keys)
+            .await
+            .unwrap();
+        assert!(merged.is_some_and(|m| m.deleted >= 1));
+        assert!(env.attest_count().await < held, "{}", backend.name());
         env.ts.stop().await;
     }
 }
