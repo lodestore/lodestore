@@ -50,6 +50,7 @@ mod source;
 mod stream;
 mod tree_cache;
 mod vectors;
+mod verify_props;
 mod verify_snapshot;
 mod vm;
 mod vm_binding;

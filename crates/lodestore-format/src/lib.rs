@@ -27,6 +27,9 @@ pub mod source;
 pub mod store;
 pub mod tree;
 pub mod tree_cache;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod verify_diff;
 pub mod verify_snapshot;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
