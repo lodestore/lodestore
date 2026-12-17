@@ -155,7 +155,19 @@ impl Env {
     }
 
     async fn snapshot(&self, label: &str, plant: Plant) -> (String, Option<BlobId>) {
+        self.snapshot_with(label, plant, 0).await
+    }
+
+    async fn snapshot_with(
+        &self,
+        label: &str,
+        plant: Plant,
+        extra: usize,
+    ) -> (String, Option<BlobId>) {
         let (dir, content) = self.source(label);
+        if extra > 0 {
+            std::fs::write(dir.join("big.bin"), noise(extra, label.len() as u64)).unwrap();
+        }
         let (repo, keys) = self.writer_keys().await;
         let mut planted = None;
         if plant != Plant::None {
@@ -301,6 +313,18 @@ impl Env {
         );
         assert_eq!(snapshot["job_id"], job);
     }
+}
+
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03);
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
 }
 
 async fn writer_keys_in(store: &LocalFsStore) -> (Repository, lodestore_format::keys::WriteKeys) {
@@ -3295,5 +3319,95 @@ async fn attest_verify_consolidation_pauses_when_deletes_are_refused() {
         assert!(merged.is_some_and(|m| m.deleted >= 1));
         assert!(env.attest_count().await < held, "{}", backend.name());
         env.ts.stop().await;
+    }
+}
+
+const JUNK: usize = 8;
+const MIB: usize = 1 << 20;
+
+impl Env {
+    fn plant_junk(&self, count: usize, size: usize) -> Vec<PathBuf> {
+        let root = self.ts.local_repo_root("main");
+        std::fs::create_dir_all(root.join("locks")).unwrap();
+        (0..count)
+            .map(|n| {
+                let name = format!(
+                    "{ATTEST_PREFIX}{:032x}",
+                    0xA000 + n as u128 + now_ms() as u128
+                );
+                let path = root.join(name);
+                std::fs::write(&path, noise(size, n as u64 + 1)).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn repo_bytes(&self) -> u64 {
+        walk(&self.ts.local_repo_root("main"))
+            .iter()
+            .map(|p| std::fs::metadata(p).unwrap().len())
+            .sum()
+    }
+
+    async fn rejected_at(&self) -> Option<i64> {
+        sqlx::query("SELECT attest_rejected_at FROM repositories WHERE id = $1")
+            .bind(&self.repo)
+            .fetch_one(self.pool())
+            .await
+            .unwrap()
+            .try_get("attest_rejected_at")
+            .unwrap()
+    }
+}
+
+fn age(paths: &[PathBuf], minutes: u64) {
+    let old = SystemTime::now() - Duration::from_secs(minutes * 60);
+    for path in paths {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+}
+
+/// Objects planted in `locks/` spend their own ceiling, never the budget of an honest job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_junk_attestations_do_not_fail_an_honest_job() {
+    for backend in backends() {
+        let probe = Env::new(&backend).await;
+        probe.upgrade().await;
+        probe
+            .snapshot_with("junk-probe", Plant::None, 2 * MIB)
+            .await;
+        let honest = probe.repo_bytes();
+        probe.ts.stop().await;
+
+        let junk = honest as usize / JUNK + 1;
+        let limit = honest + honest / 2;
+        assert!(junk * JUNK < 2 * honest as usize);
+        for planted in [false, true] {
+            let env = Env::new_with(&backend, |c| c.verify.max_read_bytes = limit).await;
+            env.upgrade().await;
+            let (snapshot_id, _) = env.snapshot_with("junk", Plant::None, 2 * MIB).await;
+            env.job("j1", &snapshot_id, "pending").await;
+            if planted {
+                env.plant_junk(JUNK, junk);
+            }
+
+            env.verify("j1").await;
+
+            assert_eq!(
+                env.column("j1", "verify_state").await.as_deref(),
+                Some("verified"),
+                "{} planted={planted}",
+                backend.name()
+            );
+            assert!(env.events("j1", "verification_read_limit").await.is_empty());
+            assert!(env.events("j1", "verification_failed").await.is_empty());
+            assert_eq!(env.rejected_at().await.is_some(), planted);
+            env.ts.stop().await;
+        }
     }
 }
