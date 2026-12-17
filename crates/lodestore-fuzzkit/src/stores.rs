@@ -8,14 +8,18 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
+use lodestore_format::check::is_data_error;
 use lodestore_format::crypto::{BlobId, seal_index_shard};
+use lodestore_format::error::Error;
 use lodestore_format::index::index_object_key;
 use lodestore_format::keys::ReadKeys;
 use lodestore_format::pb;
 use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::{open_snapshot, seal_snapshot, snapshot_object_key};
-use lodestore_format::store::{BlobError, BlobStore, ListEntry, LocalFsStore};
-use lodestore_format::verify_snapshot::{check_snapshot_resolves, verify_shard as verify};
+use lodestore_format::store::{BlobError, BlobStore, ListEntry, LocalFsStore, ObjectMeta};
+use lodestore_format::verify_snapshot::{
+    MemoryMemo, ShardCheck, check_snapshot_resolves, verify_shard as verify, verify_shard_with,
+};
 use prost::Message;
 use tokio::runtime::{Builder, Runtime};
 
@@ -29,6 +33,8 @@ struct Golden {
     shard_keys: Vec<String>,
     packs: Vec<String>,
     snapshots: Vec<(BlobId, pb::Snapshot)>,
+    /// The frames of the honest shards, opened once, as a warm server has them.
+    memo: MemoryMemo,
 }
 
 fn golden() -> &'static Golden {
@@ -74,8 +80,15 @@ fn golden() -> &'static Golden {
                 (id, snapshot)
             })
             .collect();
+        let shards: Vec<BlobId> = shard_keys.iter().map(|k| id_of(k)).collect();
+        let memo = MemoryMemo::default();
+        for shard in &shards {
+            rt.block_on(verify_shard_with(&store, repo.read_keys(), shard, &memo))
+                .expect("a golden shard verifies");
+        }
         Golden {
-            shards: shard_keys.iter().map(|k| id_of(k)).collect(),
+            shards,
+            memo,
             packs: keys_of("packs/"),
             shard_keys,
             snapshots,
@@ -155,6 +168,17 @@ impl BlobStore for Overlay<'_> {
         Ok(out)
     }
 
+    async fn stat(&self, key: &str) -> Result<Option<ObjectMeta>, BlobError> {
+        match self.laid(key) {
+            Some(bytes) => Ok(Some(ObjectMeta {
+                size: bytes.len() as u64,
+                modified_ms: None,
+                etag: None,
+            })),
+            None => self.base.stat(key).await,
+        }
+    }
+
     fn publishes_atomically(&self) -> bool {
         true
     }
@@ -179,6 +203,29 @@ fn sealed_snapshot(keys: &ReadKeys, snapshot: &pb::Snapshot) -> Option<(BlobId, 
     .ok()
 }
 
+/// What a verification of a shard came to, as a class: found, not there, the
+/// shard lies, or the store failed.
+fn verdict(result: &Result<Option<ShardCheck>, Error>) -> u8 {
+    match result {
+        Ok(Some(_)) => 0,
+        Ok(None) => 1,
+        Err(e) if is_data_error(e) => 2,
+        Err(_) => 3,
+    }
+}
+
+/// The verification with the warm cache says what the one without says.
+async fn same_verdict(g: &Golden, store: &Overlay<'_>, shard: &BlobId) {
+    let keys = g.repo.read_keys();
+    let plain = verify(store, keys, shard).await;
+    let cached = verify_shard_with(store, keys, shard, &g.memo).await;
+    assert_eq!(
+        verdict(&plain),
+        verdict(&cached),
+        "the cached verification of shard {shard:?} differs: {plain:?} against {cached:?}"
+    );
+}
+
 pub fn verify_shard(data: &[u8]) {
     let g = golden();
     let keys = g.repo.read_keys();
@@ -195,7 +242,7 @@ pub fn verify_shard(data: &[u8]) {
             };
             let store = Overlay::new(&g.store).with(pack.clone(), body.to_vec());
             for shard in &g.shards {
-                let _ = g.rt.block_on(verify(&store, keys, shard));
+                g.rt.block_on(same_verdict(g, &store, shard));
             }
         }
         1 => {
@@ -203,7 +250,7 @@ pub fn verify_shard(data: &[u8]) {
                 return;
             };
             let store = Overlay::new(&g.store).with(index_object_key(&id), sealed);
-            let _ = g.rt.block_on(verify(&store, keys, &id));
+            g.rt.block_on(same_verdict(g, &store, &id));
         }
         _ => {
             let Some((&at, body)) = rest.split_first() else {
@@ -213,7 +260,7 @@ pub fn verify_shard(data: &[u8]) {
                 return;
             };
             let store = Overlay::new(&g.store).with(key.clone(), body.to_vec());
-            let _ = g.rt.block_on(verify(&store, keys, id));
+            g.rt.block_on(same_verdict(g, &store, id));
         }
     }
 }
