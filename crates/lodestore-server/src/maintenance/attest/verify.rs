@@ -21,17 +21,13 @@ use lodestore_format::source::{self, Meta, SourceKey};
 use lodestore_format::store::{
     BlobError, BlobStore, Metered, READ_BUDGET_REACHED, ReadBudget, read_bounded,
 };
-use lodestore_format::verify_snapshot::{
-    check_snapshot_resolves, snapshot_index_refs, verify_shard,
-};
+use lodestore_format::verify_snapshot::{snapshot_index_refs, verify_pass};
 use lodestore_policy::format_size;
 use sqlx::Row;
 use tokio::sync::RwLock;
 
-use super::{
-    MAX_LIES_PER_PASS, ensure_provenance_backfilled, ensure_upgraded, load_verified,
-    record_distrusted, record_verified,
-};
+use super::memo::DbMemo;
+use super::{ensure_provenance_backfilled, ensure_upgraded, record_distrusted};
 use crate::catalog::retention::{after_backup, append_event};
 use crate::catalog::{self, JobLink, open_repository};
 use crate::db::now_ms;
@@ -428,38 +424,19 @@ async fn verify_job(
         Ok(refs) => refs,
         Err(error) => return Ok(classify(&error)),
     };
-    let mut verified = load_verified(state, repository).await?;
+    let memo = DbMemo::new(state, repository);
+    let pass = match verify_pass(store, keys, &snapshot, &refs, &memo, &attested).await {
+        Ok(pass) => pass,
+        Err(error) => return Ok(classify(&error)),
+    };
     // Every lying shard of this pass is recorded, so a hint naming many costs one backup.
-    let mut lies = Vec::new();
-    let mut seen = HashSet::new();
-    for shard in &refs {
-        if verified.contains(shard) || !seen.insert(*shard) {
-            continue;
-        }
-        if lies.len() >= MAX_LIES_PER_PASS {
-            break;
-        }
-        match verify_shard(store, keys, shard).await {
-            Ok(Some(_)) => {
-                record_verified(state, repository, &[*shard]).await?;
-                verified.insert(*shard);
-            }
-            Ok(None) => {}
-            Err(error) if is_data_error(&error) => lies.push((*shard, error.to_string())),
-            Err(error) if lies.is_empty() => return Ok(classify(&error)),
-            Err(_) => break,
-        }
-    }
-    if let Some((_, reason)) = lies.first() {
-        for (shard, reason) in &lies {
+    if let Some((_, reason)) = pass.lies.first() {
+        for (shard, reason) in &pass.lies {
             distrust(state, job_id, repository, shard, reason).await;
         }
         return Ok(Verdict::Failed(reason.clone()));
     }
-    let check = match check_snapshot_resolves(store, keys, &snapshot, &verified, &attested).await {
-        Ok(check) => check,
-        Err(error) => return Ok(classify(&error)),
-    };
+    let check = pass.check.unwrap_or_default();
     for shard in &check.lying {
         distrust(
             state,
@@ -470,8 +447,7 @@ async fn verify_job(
         )
         .await;
     }
-    record_verified(state, repository, &check.newly_verified).await?;
-    verified.extend(check.newly_verified.iter().copied());
+    let verified = &pass.verified;
 
     let candidates: HashSet<BlobId> = refs
         .iter()

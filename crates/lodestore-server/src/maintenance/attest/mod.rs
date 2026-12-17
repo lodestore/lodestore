@@ -3,6 +3,7 @@
 //! only a cache, so losing the database never makes the server trust shards
 //! planted after the first upgrade.
 
+pub mod memo;
 pub mod verify;
 
 use std::collections::HashSet;
@@ -401,8 +402,6 @@ pub async fn record_verified(
 }
 
 pub const MAX_DISTRUSTED_SENT: usize = 65_536;
-
-pub const MAX_LIES_PER_PASS: usize = 64;
 
 pub async fn record_distrusted(
     state: &AppState,
