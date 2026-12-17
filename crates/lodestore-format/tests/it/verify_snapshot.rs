@@ -20,8 +20,8 @@ use gc_support::Fx;
 use lodestore_format::Error;
 use lodestore_format::check::is_data_error;
 use lodestore_format::chunker::blob_id;
-use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId};
-use lodestore_format::pack::{ENTRY_LEN, pack_object_key, parse_entries};
+use lodestore_format::crypto::{BLOB_TYPE_DATA, BLOB_TYPE_TREE, BlobId};
+use lodestore_format::pack::{ENTRY_LEN, PACK_MAX_SIZE, pack_object_key, parse_entries};
 use lodestore_format::pb;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::{
@@ -29,8 +29,9 @@ use lodestore_format::store::{
 };
 use lodestore_format::tree::encode_tree;
 use lodestore_format::verify_snapshot::{
-    KnownShards, MemoryMemo, PackFrames, VerifyMemo, check_snapshot_resolves, pack_key_digest,
-    snapshot_index_refs, verify_shard, verify_shard_with,
+    KnownShards, MemoryMemo, PackFrames, SnapshotCheck, VerifyMemo, check_snapshot_resolves,
+    check_snapshot_resolves_with, pack_key_digest, snapshot_index_refs, verify_shard,
+    verify_shard_with,
 };
 
 const FILE: &[(&str, u8, usize)] = &[("f", 1, 1000)];
@@ -440,6 +441,17 @@ impl<'a> Spy<'a> {
             .filter(|c| matches!(c, Call::Stat(k) if k == key))
             .count()
     }
+
+    fn longest_get(&self) -> u64 {
+        self.calls()
+            .iter()
+            .filter_map(|c| match c {
+                Call::Get(_, r) => Some(r.end.saturating_sub(r.start)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 impl BlobStore for Spy<'_> {
@@ -509,6 +521,31 @@ impl VerifyMemo for FailingMemo {
 
     async fn add_pack_frames(&self, _: &BlobId, _: PackFrames) -> Result<(), Error> {
         Ok(())
+    }
+}
+
+/// A memo that counts the questions it is asked about shards.
+struct CountingMemo {
+    inner: MemoryMemo,
+    asked: Mutex<Vec<usize>>,
+}
+
+impl VerifyMemo for CountingMemo {
+    async fn verified_among(&self, ids: &[BlobId]) -> Result<HashSet<BlobId>, Error> {
+        self.asked.lock().unwrap().push(ids.len());
+        self.inner.verified_among(ids).await
+    }
+
+    async fn record_verified(&self, ids: &[BlobId]) -> Result<(), Error> {
+        self.inner.record_verified(ids).await
+    }
+
+    async fn pack_frames(&self, pack: &BlobId) -> Result<Option<PackFrames>, Error> {
+        self.inner.pack_frames(pack).await
+    }
+
+    async fn add_pack_frames(&self, pack: &BlobId, frames: PackFrames) -> Result<(), Error> {
+        self.inner.add_pack_frames(pack, frames).await
     }
 }
 
@@ -874,4 +911,202 @@ fn verify_cache_key_digest_binds_repository_and_lengths() {
     assert_ne!(a, pack_key_digest(&[2; 16], b"ab", b"c"));
     assert_ne!(a, pack_key_digest(&[1; 16], b"a", b"bc"));
     assert_eq!(a, pack_key_digest(&[1; 16], b"ab", b"c"));
+}
+
+/// Both ways of asking give the same answer; returns the one with the full set.
+async fn same_verdict(
+    fx: &Fx,
+    snapshot: &BlobId,
+    verified: HashSet<BlobId>,
+    attested: &HashSet<BlobId>,
+) -> Result<SnapshotCheck, Error> {
+    let full = resolves(fx, snapshot, &verified, attested).await;
+    let memo = MemoryMemo::new(verified);
+    let with =
+        check_snapshot_resolves_with(&fx.store, fx.repo.read_keys(), snapshot, &memo, attested)
+            .await;
+    match (&full, &with) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b),
+        (Err(a), Err(b)) => {
+            assert_eq!(is_data_error(a), is_data_error(b));
+            assert_eq!(a.to_string(), b.to_string());
+        }
+        (a, b) => panic!("the full set says {a:?}, the memo says {b:?}"),
+    }
+    full
+}
+
+#[tokio::test]
+async fn verify_cache_resolver_asks_in_batches() {
+    let fx = Fx::new().await;
+    fx.backup("a", &[("a", 1, 1000)]).await;
+    fx.backup("b", &[("b", 2, 3000)]).await;
+    let out = fx.backup("c", &[("c", 3, 5000)]).await;
+    let named = refs(&fx, &out.snapshot_id).await;
+    assert!(!named.is_empty());
+    let memo = CountingMemo {
+        inner: MemoryMemo::new(set(named.clone())),
+        asked: Mutex::default(),
+    };
+    check_snapshot_resolves_with(
+        &fx.store,
+        fx.repo.read_keys(),
+        &out.snapshot_id,
+        &memo,
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*memo.asked.lock().unwrap(), vec![named.len()]);
+}
+
+#[tokio::test]
+async fn verify_cache_resolver_matches_full_set() {
+    let fx = Fx::new().await;
+    let out = fx.backup("a", FILE).await;
+    let named = refs(&fx, &out.snapshot_id).await;
+    let got = same_verdict(&fx, &out.snapshot_id, set(named), &HashSet::new())
+        .await
+        .unwrap();
+    assert!(got.trees >= 1 && got.data_blobs >= 1);
+
+    let fx = Fx::new().await;
+    let (raw, named, shard_a) = snapshot_over_earlier_shards(&fx).await;
+    let got = same_verdict(&fx, &raw, set(named), &set(shard_a.clone()))
+        .await
+        .unwrap();
+    assert_eq!(set(got.newly_verified), set(shard_a));
+
+    let fx = Fx::new().await;
+    let (snapshot, forged) = snapshot_over_forged_shard(&fx).await;
+    let own = set(refs(&fx, &snapshot)
+        .await
+        .into_iter()
+        .filter(|s| *s != forged));
+    let err = same_verdict(&fx, &snapshot, own.clone(), &set([forged]))
+        .await
+        .unwrap_err();
+    assert!(is_data_error(&err), "{err}");
+    let err = same_verdict(&fx, &snapshot, own, &HashSet::new())
+        .await
+        .unwrap_err();
+    assert!(is_data_error(&err), "{err}");
+    same_verdict(
+        &fx,
+        &snapshot,
+        set(refs(&fx, &snapshot).await),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
+
+    let fx = Fx::new().await;
+    let (_, shard) = honest_shard(&fx).await;
+    let snapshot = fx.sources.borrow().keys().next().copied().unwrap();
+    let forged = plant_shard(
+        &fx.store,
+        &attacker_keys(&fx.repo),
+        shard.packs.iter().map(forge_offsets).collect(),
+        Vec::new(),
+    )
+    .await;
+    let err = same_verdict(&fx, &snapshot, set([forged]), &HashSet::new())
+        .await
+        .unwrap_err();
+    assert!(is_data_error(&err), "{err}");
+}
+
+/// Bytes of a pack request that read the whole object, as a shard check does.
+fn whole_pack_reads(fx: &Fx, spy: &Spy<'_>) -> usize {
+    spy.calls()
+        .iter()
+        .filter(|c| match c {
+            Call::Get(key, range) if key.starts_with("packs/") => {
+                let size = fs::metadata(fx.tmp.path().join("repo").join(key))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                range.start == 0 && range.end == size + 1
+            }
+            _ => false,
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn verify_cache_attested_shard_uses_frames_cache() {
+    let fx = Fx::new().await;
+    let (raw, named, shard_a) = snapshot_over_earlier_shards(&fx).await;
+    let keys = fx.repo.read_keys();
+    let attested = set(shard_a.clone());
+
+    let cold = MemoryMemo::new(set(named.clone()));
+    let spy = Spy::new(&fx.store);
+    check_snapshot_resolves_with(&spy, keys, &raw, &cold, &attested)
+        .await
+        .unwrap();
+    assert!(
+        whole_pack_reads(&fx, &spy) > 0,
+        "a cold memo reads the packs"
+    );
+
+    let warm = MemoryMemo::new(set(named));
+    for shard in &shard_a {
+        verify_shard_with(&fx.store, keys, shard, &warm)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let spy = Spy::new(&fx.store);
+    let got = check_snapshot_resolves_with(&spy, keys, &raw, &warm, &attested)
+        .await
+        .unwrap();
+    assert_eq!(set(got.newly_verified), attested);
+    assert_eq!(whole_pack_reads(&fx, &spy), 0);
+}
+
+#[tokio::test]
+async fn verify_cache_frame_longer_than_a_pack_is_corrupt() {
+    let fx = Fx::new().await;
+    let (_, shard) = honest_shard(&fx).await;
+    let snapshot = fx.sources.borrow().keys().next().copied().unwrap();
+    let mut records = shard.packs.clone();
+    let mut changed = 0;
+    for record in &mut records {
+        for r in record.entries.as_chunks_mut::<ENTRY_LEN>().0.iter_mut() {
+            if r[32] == BLOB_TYPE_TREE {
+                r[37..41].copy_from_slice(&(PACK_MAX_SIZE as u32 + 1).to_le_bytes());
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed > 0);
+    let forged = plant_shard(&fx.store, &attacker_keys(&fx.repo), records, Vec::new()).await;
+    let spy = Spy::new(&fx.store);
+    let memo = MemoryMemo::new(set([forged]));
+    let err =
+        check_snapshot_resolves_with(&spy, fx.repo.read_keys(), &snapshot, &memo, &HashSet::new())
+            .await
+            .unwrap_err();
+    assert!(is_data_error(&err), "{err}");
+    assert!(spy.longest_get() <= PACK_MAX_SIZE as u64 + 1);
+}
+
+#[tokio::test]
+async fn verify_cache_snapshot_read_does_not_list() {
+    let fx = Fx::new().await;
+    let out = fx.backup("a", FILE).await;
+    let named = refs(&fx, &out.snapshot_id).await;
+    let spy = Spy::new(&fx.store);
+    let memo = MemoryMemo::new(set(named));
+    check_snapshot_resolves_with(
+        &spy,
+        fx.repo.read_keys(),
+        &out.snapshot_id,
+        &memo,
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spy.lists_under("snapshots/"), 0);
+    assert_eq!(spy.stats_of(&snapshot_object_key(&out.snapshot_id)), 1);
 }
