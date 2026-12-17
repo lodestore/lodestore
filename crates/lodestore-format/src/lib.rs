@@ -28,6 +28,9 @@ pub mod store;
 pub mod tree;
 pub mod tree_cache;
 pub mod verify_snapshot;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod verify_snapshot_reference;
 pub mod vm;
 pub mod vm_binding;
 pub mod vm_run;
