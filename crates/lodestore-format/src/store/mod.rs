@@ -1,6 +1,7 @@
 pub mod azure_sas;
 mod local;
 pub mod location;
+pub mod metered;
 pub mod opendal;
 pub mod policy;
 pub mod probe;
@@ -20,6 +21,7 @@ use crate::error::{Error, Result};
 
 pub use local::LocalFsStore;
 pub use location::RepoLocation;
+pub use metered::{Metered, READ_BUDGET_REACHED, ReadBudget};
 pub use opendal::OpendalStore;
 pub use purge::{BlobPurge, PurgeOutcome, RetainedVersion};
 pub use s3::{S3Options, S3Provider, S3Store, S3Url, StaticCredentials};
@@ -73,6 +75,16 @@ pub struct ListEntry {
     pub modified_ms: Option<i64>,
 }
 
+/// What one point query learns about an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub size: u64,
+    /// The store's last-modified time in unix milliseconds; `None` when the
+    /// backend does not report it.
+    pub modified_ms: Option<i64>,
+    pub etag: Option<String>,
+}
+
 /// Create-only object storage. There is deliberately no unconditional write
 /// and no delete here: every object is written once under a name derived from
 /// its content, and a second write of the same key reports `AlreadyExists`.
@@ -114,6 +126,26 @@ pub trait BlobStore: Send + Sync {
         async move {
             let listed = self.list(key).await?;
             Ok(listed.into_iter().find(|e| e.key == key).map(|e| e.size))
+        }
+    }
+
+    /// Size, time and ETag of one object, `None` when it is not there. The
+    /// default asks the listing for the exact key; a store that can ask for one
+    /// key overrides it, so a check never lists a directory for one object.
+    fn stat(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = std::result::Result<Option<ObjectMeta>, BlobError>> + Send {
+        async move {
+            let listed = self.list(key).await?;
+            Ok(listed
+                .into_iter()
+                .find(|e| e.key == key)
+                .map(|e| ObjectMeta {
+                    size: e.size,
+                    modified_ms: e.modified_ms,
+                    etag: None,
+                }))
         }
     }
 
@@ -258,6 +290,13 @@ impl<T: BlobStore> BlobStore for &T {
         key: &str,
     ) -> impl Future<Output = std::result::Result<Option<u64>, BlobError>> + Send {
         (**self).object_size(key)
+    }
+
+    fn stat(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = std::result::Result<Option<ObjectMeta>, BlobError>> + Send {
+        (**self).stat(key)
     }
 
     fn publishes_atomically(&self) -> bool {
@@ -454,6 +493,15 @@ impl BlobStore for Store {
             Store::S3(s) => s.object_size(key).await,
             Store::Opendal(s) => s.object_size(key).await,
             Store::Sftp(s) => s.object_size(key).await,
+        }
+    }
+
+    async fn stat(&self, key: &str) -> std::result::Result<Option<ObjectMeta>, BlobError> {
+        match self {
+            Store::Local(s) => s.stat(key).await,
+            Store::S3(s) => s.stat(key).await,
+            Store::Opendal(s) => s.stat(key).await,
+            Store::Sftp(s) => s.stat(key).await,
         }
     }
 
