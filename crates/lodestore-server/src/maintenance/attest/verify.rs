@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
-use lodestore_format::attest::{put_attestation, read_attestations, seal_provenance};
+use lodestore_format::attest::{put_attestation, read_attestations_complete, seal_provenance};
 use lodestore_format::check::is_data_error;
 use lodestore_format::crypto::{BlobId, Entropy};
 use lodestore_format::index::{
@@ -53,6 +53,10 @@ pub struct RepoLocks {
     /// first; a sweep in between would remove shards whose replacements that set does not know
     /// yet. Entries are never removed: two holders of one repository must share one lock.
     pub sweep: RwLock<()>,
+    /// Held by a consolidation of the attestations from loading the revoked shards until the
+    /// objects it read are deleted, and by every write of a distrusted shard: a shard revoked
+    /// in between would be written back into the summary. A holder never waits for `sweep`.
+    pub attest: tokio::sync::Mutex<()>,
 }
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<RepoLocks>>>> = LazyLock::new(Mutex::default);
@@ -426,12 +430,7 @@ async fn verify_job(
         Err(error) => return Ok(classify(&error)),
     }
 
-    let attested = match read_attestations(store, keys).await {
-        Ok(set) if set.incomplete => {
-            return Ok(Verdict::Retry(
-                "the attestations changed while they were read".into(),
-            ));
-        }
+    let attested = match read_attestations_complete(store, keys).await {
         Ok(set) => {
             for (key, reason) in &set.rejected {
                 tracing::warn!(

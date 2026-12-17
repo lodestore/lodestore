@@ -807,6 +807,8 @@ async fn verifying(state: &AppState, cycle: &CycleRow) -> anyhow::Result<StepOut
     )
     .await?;
 
+    let locks = repo_locks(&cycle.repository_id);
+    let attest = locks.attest.lock().await;
     let revoked: HashSet<BlobId> = load_all_distrusted(state, &cycle.repository_id)
         .await
         .context("loading the distrusted shards")?
@@ -843,6 +845,16 @@ async fn verifying(state: &AppState, cycle: &CycleRow) -> anyhow::Result<StepOut
         consolidated.deleted
     );
     event(state, &cycle.id, "info", "attestations", &message).await;
+    sqlx::query(
+        "UPDATE repositories SET attest_consolidated_at = $1, attest_tick_paused_at = NULL \
+         WHERE id = $2",
+    )
+    .bind(now_ms())
+    .bind(&cycle.repository_id)
+    .execute(&state.db.pool)
+    .await
+    .context("recording the consolidation")?;
+    drop(attest);
     remove_rejected_attestations(state, cycle, &source).await?;
 
     refuse_old_agents(state, &cycle.repository_id).await?;

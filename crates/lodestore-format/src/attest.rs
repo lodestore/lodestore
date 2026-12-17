@@ -499,6 +499,15 @@ pub async fn consolidate_attestations<S: BlobStore + BlobDelete + BlobPurge>(
     .await
 }
 
+const DELETE_REFUSED: &str = "could not delete ";
+
+/// True for the error of a consolidation that wrote its summary and then could not delete
+/// the objects it had read: a repeat would add one more full summary.
+#[must_use]
+pub fn kept_after_summary(error: &Error) -> bool {
+    matches!(error, Error::InvalidInput(message) if message.starts_with(DELETE_REFUSED))
+}
+
 async fn consolidate<S: BlobStore + BlobDelete + BlobPurge>(
     store: &S,
     keys: &ReadKeys,
@@ -554,7 +563,7 @@ async fn consolidate<S: BlobStore + BlobDelete + BlobPurge>(
     }
     if let Some((key, reason)) = failed.into_iter().next() {
         return Err(Error::InvalidInput(format!(
-            "could not delete {key}: {reason}"
+            "{DELETE_REFUSED}{key}: {reason}"
         )));
     }
     Ok(out)
@@ -569,6 +578,18 @@ mod tests {
     use crate::index::hex32;
     use crate::keys::MasterKey;
     use crate::store::LocalFsStore;
+
+    #[test]
+    fn attest_kept_after_summary_matches_only_the_refused_delete() {
+        let refused = Error::InvalidInput(format!("{DELETE_REFUSED}locks/attest-x: locked"));
+        assert!(kept_after_summary(&refused));
+        assert!(!kept_after_summary(&Error::Store(BlobError::backend(
+            "timeout"
+        ))));
+        assert!(!kept_after_summary(&Error::InvalidInput(
+            ATTESTATIONS_CHANGING.into()
+        )));
+    }
 
     #[test]
     fn attest_provenance_parts_respect_both_limits() {
