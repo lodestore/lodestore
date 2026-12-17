@@ -739,3 +739,34 @@ async fn attest_consolidate_drops_provenance_of_gone_snapshots() {
     let record = lodestore_format::attest::open_provenance(&keys, &set.sealed_provenance[0]);
     assert_eq!(record.unwrap().snapshot_id, snapshot_id(1).to_vec());
 }
+
+/// A reader that cannot read every attestation (a consolidation deletes them as it goes) asks
+/// again for the next shard it loads; that must not trip over the shards it holds already.
+#[tokio::test]
+async fn attest_reader_survives_an_incomplete_attestation_read() {
+    let fx = Fx::new().await;
+    let keys = fx.repo.read_keys();
+    ensure_upgraded(&fx.store, keys, &mut Entropy::os())
+        .await
+        .unwrap();
+    fx.backup("a", &[("one", 1, 50 << 10)]).await;
+    let second = fx
+        .backup("b", &[("one", 1, 50 << 10), ("two", 2, 50 << 10)])
+        .await;
+    let vanishing = put(&fx.store, keys, &[], &[]).await;
+    let mut hooked = Hooked::new(&fx.store);
+    hooked.hide_get = Some(vanishing);
+
+    let mut reader = Reader::open(&hooked, keys.duplicate(), fx.repo.config()).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let report = reader
+        .restore(
+            &second.snapshot_id,
+            target.path(),
+            &RestoreOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
