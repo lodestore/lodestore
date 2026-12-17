@@ -293,6 +293,16 @@ impl DiffEnv {
         }
     }
 
+    async fn rejected_at(&self) -> Option<i64> {
+        sqlx::query("SELECT attest_rejected_at FROM repositories WHERE id = $1")
+            .bind(&self.repo)
+            .fetch_one(self.pool())
+            .await
+            .unwrap()
+            .try_get("attest_rejected_at")
+            .unwrap()
+    }
+
     /// One snapshot through the frozen path and the server's.
     async fn compare(
         &mut self,
@@ -316,8 +326,19 @@ impl DiffEnv {
         let context = format!("{context}, budget {limit:?} of {}", reference.bytes());
         // A verified outcome is never excused by a budget; a refused one is
         // held to the rules for an exhausted run.
-        let exhausted = limit.is_some() && matches!(subject.class, Class::Limit | Class::Failed);
-        assert_agrees(&oracle, &subject, exhausted, &context);
+        // Planted attestations beyond the ceiling of their own end the check as a retry, with
+        // the repository marked for cleanup; the sets hold to the rules of an exhausted run.
+        let ceiling = limit.is_some() && subject.class == Class::Retry;
+        if ceiling {
+            assert!(self.rejected_at().await.is_some(), "{context}");
+        }
+        let exhausted =
+            limit.is_some() && matches!(subject.class, Class::Limit | Class::Failed) || ceiling;
+        let judged = Outcome {
+            class: if ceiling { Class::Limit } else { subject.class },
+            ..subject.clone()
+        };
+        assert_agrees(&oracle, &judged, exhausted, &context);
         if subject.class == Class::Limit {
             Counters::bump(&counters.exhausted);
         }
