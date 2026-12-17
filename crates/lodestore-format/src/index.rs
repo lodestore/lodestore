@@ -298,6 +298,13 @@ impl Index {
         self.trust = trust;
     }
 
+    /// Changes whose `supersedes` count for the shards added from now on; those added already
+    /// keep what they were given. For a reader that could not read every attestation and reads
+    /// them again before the next shard.
+    pub fn replace_supersedes_trust(&mut self, trust: SupersedesTrust) {
+        self.trust = trust;
+    }
+
     /// `(object key, reason)` of every shard [`Index::load_all`] or
     /// [`Index::load_refs`] could not use. Losing one costs deduplication and
     /// the packs it described are found again by a rebuild.

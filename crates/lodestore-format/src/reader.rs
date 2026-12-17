@@ -500,7 +500,7 @@ impl<S: BlobStore> Reader<S> {
             .index
             .write()
             .await
-            .set_supersedes_trust(SupersedesTrust::Only(attested.clone()));
+            .replace_supersedes_trust(SupersedesTrust::Only(attested.clone()));
         match read {
             Ok(set) if !set.incomplete => Ok(attested),
             _ => Err(attested),
