@@ -1,6 +1,7 @@
 pub mod azure_sas;
 mod local;
 pub mod location;
+pub mod metered;
 pub mod opendal;
 pub mod policy;
 pub mod probe;
@@ -20,6 +21,7 @@ use crate::error::{Error, Result};
 
 pub use local::LocalFsStore;
 pub use location::RepoLocation;
+pub use metered::{Metered, READ_BUDGET_REACHED, ReadBudget};
 pub use opendal::OpendalStore;
 pub use purge::{BlobPurge, PurgeOutcome, RetainedVersion};
 pub use s3::{S3Options, S3Provider, S3Store, S3Url, StaticCredentials};
@@ -136,11 +138,14 @@ pub trait BlobStore: Send + Sync {
     ) -> impl Future<Output = std::result::Result<Option<ObjectMeta>, BlobError>> + Send {
         async move {
             let listed = self.list(key).await?;
-            Ok(listed.into_iter().find(|e| e.key == key).map(|e| ObjectMeta {
-                size: e.size,
-                modified_ms: e.modified_ms,
-                etag: None,
-            }))
+            Ok(listed
+                .into_iter()
+                .find(|e| e.key == key)
+                .map(|e| ObjectMeta {
+                    size: e.size,
+                    modified_ms: e.modified_ms,
+                    etag: None,
+                }))
         }
     }
 
