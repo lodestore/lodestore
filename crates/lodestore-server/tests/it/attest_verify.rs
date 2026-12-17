@@ -34,7 +34,7 @@ use lodestore_server::config::Config;
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::memo::DbMemo;
 use lodestore_server::maintenance::attest::verify::{
-    SWEEP, Verdict, verify_now, verify_then_retain,
+    Verdict, repo_locks, verify_now, verify_then_retain,
 };
 use lodestore_server::maintenance::attest::{
     ensure_upgraded, record_verified, resume_interrupted, tick_once,
@@ -92,13 +92,17 @@ impl Env {
     }
 
     async fn host_named(&self, id: &str) {
+        self.host_in(id, &self.repo).await;
+    }
+
+    async fn host_in(&self, id: &str, repository_id: &str) {
         sqlx::query(
             "INSERT INTO agents (id, hostname, repository_id, labels_json, os, arch, version, \
              status, enrolled_at, cert_serial, cert_issued_at, cert_not_after, last_seen_at) \
              VALUES ($1, $1, $2, '[]', 'linux', 'x86_64', '0.1.0', 'active', $3, 'serial', $3, $4, $3)",
         )
         .bind(id)
-        .bind(&self.repo)
+        .bind(repository_id)
         .bind(now_ms() - 3_600_000)
         .bind(now_ms() + 86_400_000_000)
         .execute(self.pool())
@@ -138,9 +142,7 @@ impl Env {
     }
 
     async fn writer_keys(&self) -> (Repository, lodestore_format::keys::WriteKeys) {
-        let repo = Repository::open(&self.store, PASSWORD).await.unwrap();
-        let keys = repo.read_keys().write_keys(repo.config_hash());
-        (repo, keys)
+        writer_keys_in(&self.store).await
     }
 
     fn source(&self, label: &str) -> (PathBuf, Vec<u8>) {
@@ -277,6 +279,12 @@ impl Env {
         );
         assert_eq!(snapshot["job_id"], job);
     }
+}
+
+async fn writer_keys_in(store: &LocalFsStore) -> (Repository, lodestore_format::keys::WriteKeys) {
+    let repo = Repository::open(store, PASSWORD).await.unwrap();
+    let keys = repo.read_keys().write_keys(repo.config_hash());
+    (repo, keys)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -789,7 +797,8 @@ async fn attest_verify_gc_sweep_waits_for_running_verification() {
         let (cycle, later) = env.gc_marked().await;
         let index = env.ts.local_repo_root("main").join("index");
 
-        let reading = SWEEP.read().await;
+        let locks = repo_locks(&env.repo);
+        let reading = locks.sweep.read().await;
         let before = walk(&index);
         let mut finish = tokio::spawn(gc_finish(env.ts.state().clone(), cycle.clone(), later));
         let deciding = wait_until(WAIT, || async {
@@ -980,9 +989,21 @@ impl Env {
         source: Option<pb::Source>,
         time: Option<pb::Timestamp>,
     ) -> String {
+        self.snapshot_in(&self.store, host, label, source, time)
+            .await
+    }
+
+    async fn snapshot_in(
+        &self,
+        store: &LocalFsStore,
+        host: &str,
+        label: &str,
+        source: Option<pb::Source>,
+        time: Option<pb::Timestamp>,
+    ) -> String {
         let (dir, _) = self.source(label);
-        let (_, keys) = self.writer_keys().await;
-        let mut writer = Writer::connect(&self.store, keys).await.unwrap();
+        let (_, keys) = writer_keys_in(store).await;
+        let mut writer = Writer::connect(store, keys).await.unwrap();
         let out = writer
             .backup(
                 &[dir],
@@ -2397,5 +2418,54 @@ async fn attest_verify_limit_keeps_what_was_checked() {
             "{}: no budget stopped after the first pack",
             backend.name()
         );
+    }
+}
+
+/// A cleanup that deletes packs takes their cached frames with them; the cached frames of
+/// the packs that stay are left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_gc_forgets_swept_packs() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.enable_gc().await;
+        let (gone, _) = env.snapshot("gone", Plant::None).await;
+        env.job("j-gone", &gone, "pending").await;
+        env.verify("j-gone").await;
+        let doomed: Vec<String> = env.pack_rows().await.into_iter().map(|r| r.0).collect();
+        assert!(!doomed.is_empty(), "{}", backend.name());
+        env.forget_and_age(&gone);
+        let (kept, _) = env.snapshot("kept", Plant::None).await;
+        env.job("j-kept", &kept, "pending").await;
+        env.verify("j-kept").await;
+        let staying: Vec<String> = env
+            .pack_rows()
+            .await
+            .into_iter()
+            .map(|r| r.0)
+            .filter(|id| !doomed.contains(id))
+            .collect();
+        assert!(!staying.is_empty(), "{}", backend.name());
+
+        let (cycle, later) = env.gc_marked().await;
+        gc_finish(env.ts.state().clone(), cycle, later).await;
+
+        let root = env.ts.local_repo_root("main");
+        for id in &doomed {
+            let key = pack_object_key(&parse_hex32(id).unwrap());
+            assert!(!root.join(key).exists(), "[{}] {id} stayed", backend.name());
+        }
+        let rows: Vec<String> = env.pack_rows().await.into_iter().map(|r| r.0).collect();
+        assert!(
+            rows.iter().all(|id| !doomed.contains(id)),
+            "[{}] rows of deleted packs remain: {rows:?}",
+            backend.name()
+        );
+        assert!(
+            staying.iter().all(|id| rows.contains(id)),
+            "[{}] rows of kept packs went: {rows:?}",
+            backend.name()
+        );
+        env.ts.stop().await;
     }
 }

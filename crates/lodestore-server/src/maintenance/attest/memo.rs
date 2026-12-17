@@ -151,3 +151,26 @@ impl VerifyMemo for DbMemo<'_> {
         Ok(())
     }
 }
+
+/// Drops the cached frames of packs a cleanup is about to delete.
+pub async fn forget_verified_packs(
+    state: &AppState,
+    repository_id: &str,
+    packs: &HashSet<BlobId>,
+) -> anyhow::Result<()> {
+    let ids: Vec<String> = packs.iter().map(hex32).collect();
+    for chunk in ids.chunks(BATCH) {
+        let marks = (2..chunk.len() + 2)
+            .map(|n| format!("${n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql =
+            format!("DELETE FROM verified_packs WHERE repository_id = $1 AND pack_id IN ({marks})");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(repository_id);
+        for id in chunk {
+            query = query.bind(id);
+        }
+        query.execute(&state.db.pool).await?;
+    }
+    Ok(())
+}
