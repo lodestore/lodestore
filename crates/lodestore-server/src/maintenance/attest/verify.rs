@@ -39,6 +39,12 @@ pub const VERIFICATION_READ_LIMIT: &str = "verification_read_limit";
 const UNCLAIMED: &str = "the snapshot does not name the host that reported it";
 const SOURCE_MISMATCH: &str = "the snapshot names another source than its job";
 pub const VERIFY_RETRY_WINDOW: Duration = Duration::from_secs(3600);
+pub const VERIFY_BACKOFF_MIN: Duration = Duration::from_secs(15);
+pub const VERIFY_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+fn backoff_ms(pause: Duration) -> i64 {
+    i64::try_from(pause.as_millis()).unwrap_or(i64::MAX)
+}
 
 #[derive(Default)]
 pub struct RepoLocks {
@@ -598,7 +604,23 @@ async fn retry_or_give_up(
     let started = first.unwrap_or_else(now_ms);
     if now_ms() - started < window_ms {
         tracing::warn!(%job_id, %error, "verification will be retried");
-        return set_verify_state(state, job_id, Some("pending")).await;
+        let now = now_ms();
+        let pause = (now - started).clamp(
+            backoff_ms(VERIFY_BACKOFF_MIN),
+            backoff_ms(VERIFY_BACKOFF_MAX),
+        );
+        let next = now
+            .saturating_add(pause)
+            .min(started.saturating_add(window_ms));
+        sqlx::query(
+            "UPDATE jobs SET verify_state = 'pending', verify_next_at = $1 \
+             WHERE id = $2 AND verify_state = 'running'",
+        )
+        .bind(next)
+        .bind(job_id)
+        .execute(&state.db.pool)
+        .await?;
+        return Ok(());
     }
     let _ = ensure_catalog_row(state, job_id, target).await;
     fail_verification(

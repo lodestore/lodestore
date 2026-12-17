@@ -227,6 +227,27 @@ impl Env {
         .unwrap()
     }
 
+    async fn verify_next_at(&self, job: &str) -> Option<i64> {
+        sqlx::query("SELECT verify_next_at FROM jobs WHERE id = $1")
+            .bind(job)
+            .fetch_one(self.pool())
+            .await
+            .unwrap()
+            .try_get("verify_next_at")
+            .unwrap()
+    }
+
+    async fn shift_retry_log(&self, job: &str, back_ms: i64) {
+        sqlx::query(
+            "UPDATE job_events SET at = at - $1 WHERE job_id = $2 AND kind = 'verification_retry'",
+        )
+        .bind(back_ms)
+        .bind(job)
+        .execute(self.pool())
+        .await
+        .unwrap();
+    }
+
     async fn events(&self, job: &str, kind: &str) -> Vec<String> {
         sqlx::query("SELECT message FROM job_events WHERE job_id = $1 AND kind = $2")
             .bind(job)
@@ -516,7 +537,11 @@ async fn attest_verify_resumes_after_restart() {
         assert_eq!(env.column("j1", "verify_state").await.unwrap(), "pending");
         tick_once(env.ts.state()).await.unwrap();
 
-        assert_eq!(env.column("j1", "verify_state").await.unwrap(), "verified");
+        let verified = wait_until(WAIT, || async {
+            env.column("j1", "verify_state").await.as_deref() == Some("verified")
+        })
+        .await;
+        assert!(verified, "{}", backend.name());
         let attested = env.attested().await;
         assert!(
             refs.iter().all(|r| attested.contains(r)),
@@ -667,6 +692,95 @@ async fn attest_verify_gives_up_after_retry_window() {
             message.contains("refusing to sign its shards again"),
             "{message}"
         );
+        env.ts.stop().await;
+    }
+}
+
+/// A job whose store keeps failing is tried again after a pause that grows
+/// but stays inside the one-hour window, and fails when the window ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_retry_backs_off_within_the_window() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let keys = env.server_keys().await;
+        put_attestation(&env.store, &keys, &[], &[], Vec::new(), &mut Entropy::os())
+            .await
+            .unwrap();
+        let (snapshot_id, _) = env.snapshot("backoff", Plant::None).await;
+        env.job("j1", &snapshot_id, "pending").await;
+
+        env.verify("j1").await;
+        let first = env.verify_next_at("j1").await.unwrap();
+        let wait = first - now_ms();
+        assert!((14_000..=16_000).contains(&wait), "{wait}");
+        assert_eq!(env.column("j1", "verify_state").await.unwrap(), "pending");
+
+        tick_once(env.ts.state()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(env.verify_next_at("j1").await, Some(first));
+
+        sqlx::query("UPDATE jobs SET verify_next_at = 0 WHERE id = 'j1'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        tick_once(env.ts.state()).await.unwrap();
+        let again = wait_until(WAIT, || async {
+            env.verify_next_at("j1").await.is_some_and(|at| at > 0)
+        })
+        .await;
+        assert!(again, "{}", backend.name());
+
+        env.shift_retry_log("j1", 20 * 60_000).await;
+        env.verify("j1").await;
+        let wait = env.verify_next_at("j1").await.unwrap() - now_ms();
+        assert!((599_000..=601_000).contains(&wait), "{wait}");
+
+        env.shift_retry_log("j1", 38 * 60_000).await;
+        env.verify("j1").await;
+        let started: i64 = sqlx::query(
+            "SELECT MIN(at) AS first_at FROM job_events \
+             WHERE job_id = 'j1' AND kind = 'verification_retry'",
+        )
+        .fetch_one(env.pool())
+        .await
+        .unwrap()
+        .get("first_at");
+        let last = env.verify_next_at("j1").await.unwrap();
+        assert!((last - (started + 3_600_000)).abs() <= 1000, "{last}");
+
+        env.shift_retry_log("j1", 3_600_000).await;
+        env.verify("j1").await;
+        env.assert_failed("j1", &snapshot_id).await;
+        env.ts.stop().await;
+    }
+}
+
+/// The tick starts verifications and goes on: a long check holds neither the
+/// tick nor the checks of other jobs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_tick_does_not_wait_for_a_verification() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let (snapshot_id, _) = env.snapshot("tick", Plant::None).await;
+        env.job("j1", &snapshot_id, "pending").await;
+
+        let locks = repo_locks(&env.repo);
+        let sweep = locks.sweep.write().await;
+        let ticked = tokio::time::timeout(Duration::from_secs(2), tick_once(env.ts.state())).await;
+        assert!(matches!(ticked, Ok(Ok(()))), "{}", backend.name());
+        let running = wait_until(WAIT, || async {
+            env.column("j1", "verify_state").await.as_deref() == Some("running")
+        })
+        .await;
+        assert!(running, "{}", backend.name());
+
+        drop(sweep);
+        let verified = wait_until(WAIT, || async {
+            env.column("j1", "verify_state").await.as_deref() == Some("verified")
+        })
+        .await;
+        assert!(verified, "{}", backend.name());
         env.ts.stop().await;
     }
 }

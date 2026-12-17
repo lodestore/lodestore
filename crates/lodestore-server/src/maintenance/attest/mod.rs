@@ -489,12 +489,17 @@ pub async fn tick_once(state: &AppState) -> anyhow::Result<()> {
         }
     }
     let pending = sqlx::query(
-        "SELECT id FROM jobs WHERE verify_state = 'pending' ORDER BY finished_at LIMIT 32",
+        "SELECT id FROM jobs WHERE verify_state = 'pending' \
+         AND (verify_next_at IS NULL OR verify_next_at <= $1) ORDER BY finished_at LIMIT 32",
     )
+    .bind(now_ms())
     .fetch_all(&state.db.pool)
     .await?;
     for row in pending {
-        verify::verify_then_retain(state.clone(), row.try_get("id")?).await;
+        tokio::spawn(verify::verify_then_retain(
+            state.clone(),
+            row.try_get("id")?,
+        ));
     }
     crate::catalog::vm::retry_deferred_ingests(state).await?;
     Ok(())
