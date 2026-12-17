@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use adv_support::{attacker_keys, plant_blobs};
 use common::{AgentEnv, TestServer, WAIT, backends, wait_until};
-use lodestore_format::attest::{ATTEST_PREFIX, put_attestation, read_attestations};
+use lodestore_format::attest::{
+    ATTEST_PREFIX, MARKER_LEGACY_SHARDS, put_attestation, read_attestations,
+};
 use lodestore_format::chunker::blob_id;
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId, Entropy};
 use lodestore_format::index::{hex32, index_object_key, open_shard, parse_hex32};
@@ -38,7 +40,7 @@ use lodestore_server::maintenance::attest::verify::{
 };
 use lodestore_server::maintenance::attest::{
     consolidate_due, consolidate_repository, ensure_upgraded, record_distrusted, record_verified,
-    resume_interrupted, tick_once,
+    remove_rejected_due, remove_rejected_repository, resume_interrupted, tick_once,
 };
 use lodestore_server::maintenance::gc::cycle::{StepOutcome, step};
 use lodestore_server::maintenance::gc::{GcOrigin, GcSettings, GcState, db as gc_db, start_cycle};
@@ -3409,5 +3411,308 @@ async fn attest_verify_junk_attestations_do_not_fail_an_honest_job() {
             assert_eq!(env.rejected_at().await.is_some(), planted);
             env.ts.stop().await;
         }
+    }
+}
+
+/// Past the ceiling the check is tried again, not failed; the tick removes what is old enough
+/// and leaves what is young.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_junk_beyond_the_ceiling_retries_and_the_tick_removes_it() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.max_read_bytes = 4 << 20).await;
+        env.upgrade().await;
+        let (snapshot_id, _) = env.snapshot("junk-ceiling", Plant::None).await;
+        env.job("j1", &snapshot_id, "pending").await;
+        let honest = env.attest_count().await;
+        let junk = env.plant_junk(JUNK, MIB);
+
+        env.verify("j1").await;
+
+        assert_eq!(env.column("j1", "verify_state").await.unwrap(), "pending");
+        assert_eq!(env.events("j1", "verification_retry").await.len(), 1);
+        assert!(env.events("j1", "verification_read_limit").await.is_empty());
+        assert!(env.events("j1", "verification_failed").await.is_empty());
+        assert!(env.rejected_at().await.is_some());
+
+        remove_rejected_due(env.ts.state()).await.unwrap();
+        assert!(junk.iter().all(|p| p.exists()), "{}", backend.name());
+        assert!(env.rejected_at().await.is_some());
+
+        age(&junk, 11);
+        remove_rejected_due(env.ts.state()).await.unwrap();
+        assert!(junk.iter().all(|p| !p.exists()), "{}", backend.name());
+        assert_eq!(env.attest_count().await, honest);
+        assert_eq!(env.rejected_at().await, None);
+
+        sqlx::query("UPDATE jobs SET verify_next_at = 0 WHERE id = 'j1'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        tick_once(env.ts.state()).await.unwrap();
+        let verified = wait_until(WAIT, || async {
+            env.column("j1", "verify_state").await.as_deref() == Some("verified")
+        })
+        .await;
+        assert!(verified, "{}", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+/// Publishes in the open, like an SFTP store in `direct` mode: the first attestation write
+/// shows half of its bytes under the final name until the test lets it finish.
+struct Torn<S> {
+    inner: S,
+    root: PathBuf,
+    atomic: bool,
+    armed: std::sync::atomic::AtomicBool,
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl<S> Torn<S> {
+    fn new(inner: S, root: PathBuf, atomic: bool) -> Self {
+        Torn {
+            inner,
+            root,
+            atomic,
+            armed: true.into(),
+            entered: Default::default(),
+            release: Default::default(),
+        }
+    }
+}
+
+impl<S: BlobStore> BlobStore for Torn<S> {
+    async fn put_if_absent(&self, key: &str, data: bytes::Bytes) -> Result<(), BlobError> {
+        if key.starts_with(ATTEST_PREFIX)
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let path = self.root.join(key);
+            std::fs::write(&path, &data[..data.len() / 2]).unwrap();
+            self.entered.notify_one();
+            self.release.notified().await;
+            std::fs::write(&path, &data).unwrap();
+            return Ok(());
+        }
+        self.inner.put_if_absent(key, data).await
+    }
+
+    async fn get(&self, key: &str) -> Result<bytes::Bytes, BlobError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<bytes::Bytes, BlobError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ListEntry>, BlobError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn object_size(&self, key: &str) -> Result<Option<u64>, BlobError> {
+        self.inner.object_size(key).await
+    }
+
+    async fn stat(
+        &self,
+        key: &str,
+    ) -> Result<Option<lodestore_format::store::ObjectMeta>, BlobError> {
+        self.inner.stat(key).await
+    }
+
+    fn publishes_atomically(&self) -> bool {
+        self.atomic
+    }
+}
+
+impl<S: lodestore_format::store::BlobDelete> lodestore_format::store::BlobDelete for Torn<S> {
+    async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.inner.delete(key).await
+    }
+}
+
+impl<S: lodestore_format::store::BlobPurge> lodestore_format::store::BlobPurge for Torn<S> {
+    async fn purge(&self, key: &str) -> lodestore_format::store::PurgeOutcome {
+        self.inner.purge(key).await
+    }
+
+    async fn deleted_keys(
+        &self,
+        prefix: &str,
+        older_than_ms: i64,
+    ) -> Result<Vec<String>, BlobError> {
+        self.inner.deleted_keys(prefix, older_than_ms).await
+    }
+
+    async fn rewritten_keys(&self, prefix: &str) -> Result<Vec<String>, BlobError> {
+        self.inner.rewritten_keys(prefix).await
+    }
+}
+
+/// An attestation or a summary that is still being written does not verify yet, but it is not
+/// forged: the cleanup must leave it, whatever the store and whoever else holds the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_junk_removal_spares_objects_being_written() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let keys = env.server_keys().await;
+        let root = env.ts.local_repo_root("main");
+        let state = env.ts.state();
+
+        // A store without atomic publication: the tick never cleans it.
+        let torn = Torn::new(LocalFsStore::new(root.clone()), root.clone(), false);
+        let mut entropy = Entropy::os();
+        let write = put_attestation(&torn, &keys, &[[1; 32]], &[], Vec::new(), &mut entropy);
+        let check = async {
+            torn.entered.notified().await;
+            let half = read_attestations(&env.store, &keys).await.unwrap();
+            assert_eq!(half.rejected.len(), 1, "{}", backend.name());
+            let key = half.rejected[0].0.clone();
+            let skipped = remove_rejected_repository(state, &env.repo, &torn, &keys).await;
+            assert!(matches!(skipped, Ok(None)), "{}", backend.name());
+            assert!(root.join(&key).exists());
+            torn.release.notify_one();
+        };
+        let (written, ()) = tokio::join!(write, check);
+        written.unwrap();
+        let set = read_attestations(&env.store, &keys).await.unwrap();
+        assert!(set.rejected.is_empty(), "{}", backend.name());
+        assert!(set.shards.contains(&[1; 32]));
+
+        // An atomic store: the fresh half stays for its age, old junk next to it goes.
+        let old = env.plant_junk(1, 4096);
+        age(&old, 11);
+        let torn = Torn::new(LocalFsStore::new(root.clone()), root.clone(), true);
+        let mut entropy = Entropy::os();
+        let write = put_attestation(&torn, &keys, &[[2; 32]], &[], Vec::new(), &mut entropy);
+        let check = async {
+            torn.entered.notified().await;
+            let outcome = remove_rejected_repository(state, &env.repo, &torn, &keys)
+                .await
+                .unwrap()
+                .expect("the store publishes atomically and nobody holds the mutex");
+            assert!(outcome.kept_young >= 1, "{}", backend.name());
+            assert_eq!(outcome.removed.len(), 1);
+            assert!(!old[0].exists());
+            let half = read_attestations(&env.store, &keys).await.unwrap();
+            assert_eq!(half.rejected.len(), 1);
+            assert!(root.join(&half.rejected[0].0).exists());
+            torn.release.notify_one();
+        };
+        let (written, ()) = tokio::join!(write, check);
+        written.unwrap();
+        let set = read_attestations(&env.store, &keys).await.unwrap();
+        assert!(set.rejected.is_empty(), "{}", backend.name());
+        assert!(set.shards.contains(&[2; 32]));
+        env.ts.stop().await;
+
+        spares_a_summary_being_written(&backend).await;
+    }
+}
+
+/// A consolidation holds the mutex of the repository while its summary is half written: the
+/// cleanup of the tick stays out, the half summary stays, and nothing the summary replaces is
+/// lost once it is whole.
+async fn spares_a_summary_being_written(backend: &common::Backend) {
+    {
+        let env = Env::new(backend).await;
+        env.upgrade().await;
+        let ids = env.verified(&["one", "two"]).await;
+        let keys = env.server_keys().await;
+        let root = env.ts.local_repo_root("main");
+        let state = env.ts.state();
+
+        let torn = Torn::new(LocalFsStore::new(root.clone()), root.clone(), false);
+        let consolidation = consolidate_repository(state, &env.repo, &torn, &keys);
+        let check = async {
+            torn.entered.notified().await;
+            let half = read_attestations(&env.store, &keys).await.unwrap();
+            assert_eq!(half.rejected.len(), 1, "{}", backend.name());
+            let skipped = remove_rejected_repository(state, &env.repo, &env.store, &keys).await;
+            assert!(matches!(skipped, Ok(None)), "{}", backend.name());
+            assert!(root.join(&half.rejected[0].0).exists());
+            torn.release.notify_one();
+        };
+        let (consolidated, ()) = tokio::join!(consolidation, check);
+        assert!(consolidated.unwrap().is_some());
+
+        let set = read_attestations(&env.store, &keys).await.unwrap();
+        assert!(set.rejected.is_empty(), "{}", backend.name());
+        assert!(set.markers.contains(&MARKER_LEGACY_SHARDS));
+        for id in &ids {
+            assert!(env.has_provenance(id).await, "[{}] {id}", backend.name());
+        }
+        env.ts.stop().await;
+    }
+}
+
+/// Old planted objects are removed while verifications, consolidations and further cleanups
+/// run: no honest attestation is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_junk_removal_interleaves_with_verifications() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.verified(&["base"]).await;
+        let junk = env.plant_junk(6, 4096);
+        age(&junk, 11);
+        env.set_repository_column("attest_rejected_at", Some(now_ms()))
+            .await;
+
+        let mut fresh = Vec::new();
+        for n in 0..4 {
+            let host = format!("host-{n}");
+            env.host_named(&host).await;
+            let snapshot_id = env
+                .snapshot_on(&host, &format!("fresh-{n}"), None, None)
+                .await;
+            env.job_row(&host, &format!("fresh-{n}"), &snapshot_id, "pending")
+                .await;
+            fresh.push((format!("fresh-{n}"), snapshot_id));
+        }
+        let state = env.ts.state().clone();
+        let verifications: Vec<_> = fresh
+            .iter()
+            .map(|(job, _)| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+        let consolidations = async {
+            for _ in 0..2 {
+                env.consolidate_due().await;
+                env.set_repository_column("attest_consolidated_at", None)
+                    .await;
+            }
+        };
+        let cleanups = async {
+            for _ in 0..3 {
+                remove_rejected_due(&state).await.unwrap();
+            }
+        };
+        tokio::join!(consolidations, cleanups);
+        for verification in verifications {
+            verification.await.unwrap();
+        }
+        remove_rejected_due(&state).await.unwrap();
+
+        for (job, id) in &fresh {
+            assert_eq!(
+                env.column(job, "verify_state").await.as_deref(),
+                Some("verified"),
+                "[{}] {job}: {:?}",
+                backend.name(),
+                env.column(job, "error_message").await
+            );
+            assert!(env.has_provenance(id).await, "[{}] {id}", backend.name());
+        }
+        assert!(junk.iter().all(|p| !p.exists()), "{}", backend.name());
+        let set = read_attestations(&env.store, &env.server_keys().await)
+            .await
+            .unwrap();
+        assert!(set.rejected.is_empty(), "{}", backend.name());
+        env.ts.stop().await;
     }
 }

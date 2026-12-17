@@ -1991,7 +1991,8 @@ async fn gc_cycle_reports_packs_it_could_not_repack() {
 }
 
 /// An attestation a writer key planted fails the MAC: the cycle reports it
-/// and removes it, and keeps what a valid one says.
+/// and removes it once it is older than the margin, and keeps what a valid
+/// one says and a rejected object written in the last minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_cycle_removes_forged_attestations() {
     for backend in backends() {
@@ -2020,7 +2021,18 @@ async fn gc_cycle_removes_forged_attestations() {
                 ..Default::default()
             },
         );
-        put_named(&store, &forged_key, forged).await.unwrap();
+        put_named(&store, &forged_key, forged.clone())
+            .await
+            .unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(11 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(ts.local_repo_root("main").join(&forged_key))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let young_key = lodestore_format::attest::attest_key(&new_lock_id(&mut Entropy::os()));
+        put_named(&store, &young_key, forged).await.unwrap();
         put_attestation(&store, keys, &[], &[99], Vec::new(), &mut Entropy::os())
             .await
             .unwrap();
@@ -2030,7 +2042,7 @@ async fn gc_cycle_removes_forged_attestations() {
                 .unwrap()
                 .rejected
                 .len(),
-            1
+            2
         );
 
         let id = run_cycle(&api, &repo).await;
@@ -2043,11 +2055,15 @@ async fn gc_cycle_removes_forged_attestations() {
         );
 
         let after = read_attestations(&store, keys).await.unwrap();
-        assert!(
-            after.rejected.is_empty(),
-            "[{}] {:?}",
-            backend.name(),
-            after.rejected
+        assert_eq!(
+            after
+                .rejected
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            [young_key.as_str()],
+            "[{}]",
+            backend.name()
         );
         assert!(!ts.local_repo_root("main").join(&forged_key).exists());
         assert!(
