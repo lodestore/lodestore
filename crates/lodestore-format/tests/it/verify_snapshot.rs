@@ -28,12 +28,12 @@ use lodestore_format::store::{
     BlobError, BlobStore, ListEntry, LocalFsStore, ObjectMeta, put_named,
 };
 use lodestore_format::tree::encode_tree;
+use lodestore_format::verify_diff::reference_pass;
 use lodestore_format::verify_snapshot::{
     KnownShards, MAX_LIES_PER_PASS, MemoryMemo, PackFrames, SnapshotCheck, VerifyMemo, VerifyPass,
     check_snapshot_resolves, check_snapshot_resolves_with, pack_key_digest, snapshot_index_refs,
     verify_pass, verify_shard, verify_shard_with,
 };
-use lodestore_format::verify_snapshot_reference as old;
 
 const FILE: &[(&str, u8, usize)] = &[("f", 1, 1000)];
 
@@ -1112,56 +1112,6 @@ async fn verify_cache_snapshot_read_does_not_list() {
     assert_eq!(spy.stats_of(&snapshot_object_key(&out.snapshot_id)), 1);
 }
 
-/// What the loop of `verify_job` at 318f1e80 decided, over the frozen module.
-struct OldPass {
-    verified: HashSet<BlobId>,
-    lies: Vec<(BlobId, String)>,
-    check: Option<(u64, u64, Vec<BlobId>, Vec<BlobId>)>,
-}
-
-async fn old_pass<S: BlobStore>(
-    store: &S,
-    keys: &lodestore_format::keys::ReadKeys,
-    snapshot: &BlobId,
-    refs: &[BlobId],
-    mut verified: HashSet<BlobId>,
-    attested: &HashSet<BlobId>,
-) -> Result<OldPass, Error> {
-    let mut lies = Vec::new();
-    let mut seen = HashSet::new();
-    for shard in refs {
-        if verified.contains(shard) || !seen.insert(*shard) {
-            continue;
-        }
-        if lies.len() >= MAX_LIES_PER_PASS {
-            break;
-        }
-        match old::verify_shard(store, keys, shard).await {
-            Ok(Some(_)) => {
-                verified.insert(*shard);
-            }
-            Ok(None) => {}
-            Err(error) if is_data_error(&error) => lies.push((*shard, error.to_string())),
-            Err(error) if lies.is_empty() => return Err(error),
-            Err(_) => break,
-        }
-    }
-    if !lies.is_empty() {
-        return Ok(OldPass {
-            verified,
-            lies,
-            check: None,
-        });
-    }
-    let c = old::check_snapshot_resolves(store, keys, snapshot, &verified, attested).await?;
-    verified.extend(c.newly_verified.iter().copied());
-    Ok(OldPass {
-        verified,
-        lies,
-        check: Some((c.trees, c.data_blobs, c.newly_verified, c.lying)),
-    })
-}
-
 /// `verify_pass` and the old loop agree; returns the new pass.
 async fn same_pass<S: BlobStore>(
     fx: &Fx,
@@ -1171,7 +1121,8 @@ async fn same_pass<S: BlobStore>(
     attested: &HashSet<BlobId>,
 ) -> Result<VerifyPass, Error> {
     let keys = fx.repo.read_keys();
-    let old = old_pass(store, keys, snapshot, refs, HashSet::new(), attested).await;
+    let mut old_verified = HashSet::new();
+    let old = reference_pass(store, keys, snapshot, refs, &mut old_verified, attested).await;
     let memo = MemoryMemo::new(HashSet::new());
     let new = verify_pass(store, keys, snapshot, refs, &memo, attested).await;
     match (old, &new) {
@@ -1186,8 +1137,8 @@ async fn same_pass<S: BlobStore>(
                 )
             });
             assert_eq!(o.check, got);
-            assert_eq!(memo.verified(), o.verified);
-            assert!(n.verified.is_subset(&o.verified));
+            assert_eq!(memo.verified(), old_verified);
+            assert!(n.verified.is_subset(&old_verified));
         }
         (Err(o), Err(n)) => {
             assert_eq!(is_data_error(&o), is_data_error(n));
