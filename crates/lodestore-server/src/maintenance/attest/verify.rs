@@ -4,6 +4,7 @@
 //! sat in the bucket at the time).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -17,17 +18,16 @@ use lodestore_format::keys::ReadKeys;
 use lodestore_format::pb;
 use lodestore_format::snapshot::{MAX_SNAPSHOT_SIZE, open_snapshot, snapshot_object_key};
 use lodestore_format::source::{self, Meta, SourceKey};
-use lodestore_format::store::{BlobError, BlobStore, read_bounded};
-use lodestore_format::verify_snapshot::{
-    check_snapshot_resolves, snapshot_index_refs, verify_shard,
+use lodestore_format::store::{
+    BlobError, BlobStore, Metered, READ_BUDGET_REACHED, ReadBudget, read_bounded,
 };
+use lodestore_format::verify_snapshot::{snapshot_index_refs, verify_pass};
+use lodestore_policy::format_size;
 use sqlx::Row;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::RwLock;
 
-use super::{
-    MAX_LIES_PER_PASS, ensure_provenance_backfilled, ensure_upgraded, load_verified,
-    record_distrusted, record_verified,
-};
+use super::memo::DbMemo;
+use super::{ensure_provenance_backfilled, ensure_upgraded, record_distrusted};
 use crate::catalog::retention::{after_backup, append_event};
 use crate::catalog::{self, JobLink, open_repository};
 use crate::db::now_ms;
@@ -35,12 +35,10 @@ use crate::grpc::dispatch::messages::clip;
 use crate::state::AppState;
 
 pub const VERIFICATION_FAILED: &str = "verification_failed";
+pub const VERIFICATION_READ_LIMIT: &str = "verification_read_limit";
 const UNCLAIMED: &str = "the snapshot does not name the host that reported it";
 const SOURCE_MISMATCH: &str = "the snapshot names another source than its job";
 pub const VERIFY_RETRY_WINDOW: Duration = Duration::from_secs(3600);
-const VERIFY_CONCURRENCY: usize = 2;
-
-static PERMITS: Semaphore = Semaphore::const_new(VERIFY_CONCURRENCY);
 
 /// Held shared by a verification and exclusively by a cleanup while it
 /// deletes shards and packs. A verification resolves through the verified
@@ -74,9 +72,6 @@ fn classify(error: &lodestore_format::Error) -> Verdict {
 }
 
 pub async fn verify_then_retain(state: AppState, job_id: String) {
-    let Ok(_permit) = PERMITS.acquire().await else {
-        return;
-    };
     if let Err(error) = run_one(&state, &job_id).await {
         tracing::warn!(%job_id, error = %format!("{error:#}"), "verifying a backup failed");
     }
@@ -84,7 +79,8 @@ pub async fn verify_then_retain(state: AppState, job_id: String) {
 
 /// Waits for or runs the verification of the snapshot of `job_id` and answers
 /// with its outcome. A verification already running is waited for, not repeated.
-/// `Retry` when the deadline passes first or the check has to be tried again.
+/// `Retry` when the deadline passes first or the check has to be tried again. A check this
+/// call started runs to its end after the deadline; dropping it would leave the job `running`.
 pub async fn verify_now(state: &AppState, job_id: &str, deadline: Duration) -> Verdict {
     let end = tokio::time::Instant::now() + deadline;
     let mut ran = false;
@@ -97,13 +93,15 @@ pub async fn verify_now(state: &AppState, job_id: &str, deadline: Duration) -> V
             Some("verified") => return Verdict::Verified,
             Some("failed") => return Verdict::Failed(VERIFICATION_FAILED.into()),
             Some("pending") if !ran => {
-                let Ok(Ok(_permit)) = tokio::time::timeout_at(end, PERMITS.acquire()).await else {
-                    return Verdict::Retry("the verification queue is busy".into());
-                };
                 ran = true;
-                match tokio::time::timeout_at(end, run_one(state, job_id)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => return Verdict::Retry(format!("{error:#}")),
+                let handle = tokio::spawn({
+                    let (state, job_id) = (state.clone(), job_id.to_owned());
+                    async move { run_one(&state, &job_id).await }
+                });
+                match tokio::time::timeout_at(end, handle).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(error))) => return Verdict::Retry(format!("{error:#}")),
+                    Ok(Err(error)) => return Verdict::Retry(error.to_string()),
                     Err(_) => {
                         return Verdict::Retry("the verification did not finish in time".into());
                     }
@@ -171,10 +169,35 @@ async fn run_one(state: &AppState, job_id: &str) -> anyhow::Result<()> {
         set_verify_state(state, job_id, None).await?;
         return Ok(());
     };
-    let verdict = {
+    let budget = Arc::new(ReadBudget::new(state.config.verify.max_read_bytes));
+    let (verdict, slot) = {
         let _sweep = SWEEP.read().await;
-        verify_job(state, job_id, &target).await
+        let slot = state
+            .verify_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .context("the verification slots are closed")?;
+        (verify_job(state, job_id, &target, &budget).await, slot)
     };
+    if budget.exceeded() && !matches!(verdict, Ok(Verdict::Failed(_))) {
+        let message = format!(
+            "The server stopped verifying this backup after reading {} of the {} that \
+             verify.max_read_gb in server.yaml allows. Its snapshot is not verified and may \
+             not restore. Raise verify.max_read_gb if a backup is that large, then run the \
+             backup again.",
+            format_size(budget.used()),
+            format_size(budget.limit()),
+        );
+        return fail_with(
+            state,
+            job_id,
+            &target.snapshot_id,
+            VERIFICATION_READ_LIMIT,
+            &message,
+        )
+        .await;
+    }
     match verdict {
         Ok(Verdict::Verified) => {
             // The snapshot first: a job left `running` is checked again after a restart.
@@ -188,6 +211,7 @@ async fn run_one(state: &AppState, job_id: &str) -> anyhow::Result<()> {
             .await?;
             record_vm_disks(state, job_id, &target).await?;
             set_verify_state(state, job_id, Some("verified")).await?;
+            drop(slot);
             after_backup(state, job_id).await
         }
         Ok(Verdict::Failed(reason)) => {
@@ -312,7 +336,12 @@ async fn ensure_catalog_row(
     }
 }
 
-async fn verify_job(state: &AppState, job_id: &str, target: &Target) -> anyhow::Result<Verdict> {
+async fn verify_job(
+    state: &AppState,
+    job_id: &str,
+    target: &Target,
+    budget: &Arc<ReadBudget>,
+) -> anyhow::Result<Verdict> {
     if let Some(verdict) = ensure_catalog_row(state, job_id, target).await? {
         return Ok(verdict);
     }
@@ -337,7 +366,13 @@ async fn verify_job(state: &AppState, job_id: &str, target: &Target) -> anyhow::
         .await
         .context("opening the repository")?;
     let snapshot: BlobId = parse_hex32(&target.snapshot_id).context("malformed snapshot id")?;
-    let (store, keys) = (&source.store, &source.keys);
+    let metered = Metered::new(
+        &source.store,
+        budget.clone(),
+        state.verify_memory.clone(),
+        state.config.verify.memory_bytes,
+    );
+    let (store, keys) = (&metered, &source.keys);
 
     let key = snapshot_object_key(&snapshot);
     let manifest = match read_bounded(store, &key, None, MAX_SNAPSHOT_SIZE, "snapshot").await {
@@ -395,38 +430,19 @@ async fn verify_job(state: &AppState, job_id: &str, target: &Target) -> anyhow::
         Ok(refs) => refs,
         Err(error) => return Ok(classify(&error)),
     };
-    let mut verified = load_verified(state, repository).await?;
+    let memo = DbMemo::new(state, repository);
+    let pass = match verify_pass(store, keys, &snapshot, &refs, &memo, &attested).await {
+        Ok(pass) => pass,
+        Err(error) => return Ok(classify(&error)),
+    };
     // Every lying shard of this pass is recorded, so a hint naming many costs one backup.
-    let mut lies = Vec::new();
-    let mut seen = HashSet::new();
-    for shard in &refs {
-        if verified.contains(shard) || !seen.insert(*shard) {
-            continue;
-        }
-        if lies.len() >= MAX_LIES_PER_PASS {
-            break;
-        }
-        match verify_shard(store, keys, shard).await {
-            Ok(Some(_)) => {
-                record_verified(state, repository, &[*shard]).await?;
-                verified.insert(*shard);
-            }
-            Ok(None) => {}
-            Err(error) if is_data_error(&error) => lies.push((*shard, error.to_string())),
-            Err(error) if lies.is_empty() => return Ok(classify(&error)),
-            Err(_) => break,
-        }
-    }
-    if let Some((_, reason)) = lies.first() {
-        for (shard, reason) in &lies {
+    if let Some((_, reason)) = pass.lies.first() {
+        for (shard, reason) in &pass.lies {
             distrust(state, job_id, repository, shard, reason).await;
         }
         return Ok(Verdict::Failed(reason.clone()));
     }
-    let check = match check_snapshot_resolves(store, keys, &snapshot, &verified, &attested).await {
-        Ok(check) => check,
-        Err(error) => return Ok(classify(&error)),
-    };
+    let check = pass.check.unwrap_or_default();
     for shard in &check.lying {
         distrust(
             state,
@@ -437,8 +453,7 @@ async fn verify_job(state: &AppState, job_id: &str, target: &Target) -> anyhow::
         )
         .await;
     }
-    record_verified(state, repository, &check.newly_verified).await?;
-    verified.extend(check.newly_verified.iter().copied());
+    let verified = &pass.verified;
 
     let candidates: HashSet<BlobId> = refs
         .iter()
@@ -459,6 +474,9 @@ async fn verify_job(state: &AppState, job_id: &str, target: &Target) -> anyhow::
             ),
             Err(error) => return Ok(classify(&error)),
         }
+    }
+    if budget.exceeded() {
+        return Ok(Verdict::Retry(READ_BUDGET_REACHED.into()));
     }
     let mut entropy = Entropy::os();
     let record =
@@ -506,25 +524,35 @@ pub async fn fail_verification(
          restore. Run the backup again; if it fails again, check the repository.",
         clip(reason)
     );
+    fail_with(state, job_id, snapshot_id, VERIFICATION_FAILED, &message).await
+}
+
+pub async fn fail_with(
+    state: &AppState,
+    job_id: &str,
+    snapshot_id: &str,
+    code: &str,
+    message: &str,
+) -> anyhow::Result<()> {
     let mut tx = state.db.pool.begin().await?;
     sqlx::query(
         "UPDATE jobs SET state = 'failed', verify_state = 'failed', error_code = $1, \
          error_message = $2 WHERE id = $3",
     )
-    .bind(VERIFICATION_FAILED)
-    .bind(&message)
+    .bind(code)
+    .bind(message)
     .bind(job_id)
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE snapshots SET unverified_reason = $1 WHERE id = $2 AND job_id = $3")
-        .bind(&message)
+        .bind(message)
         .bind(snapshot_id)
         .bind(job_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    tracing::error!(%job_id, %snapshot_id, %reason, "backup verification failed");
-    if let Err(error) = append_event(state, job_id, "error", VERIFICATION_FAILED, &message).await {
+    tracing::error!(%job_id, %snapshot_id, code, message, "backup verification failed");
+    if let Err(error) = append_event(state, job_id, "error", code, message).await {
         tracing::warn!(%error, job_id, "writing a verification log entry failed");
     }
     Ok(())

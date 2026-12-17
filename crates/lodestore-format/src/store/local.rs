@@ -258,6 +258,9 @@ impl BlobStore for LocalFsStore {
             .await
             .map_err(io_err)?
         {
+            Ok(meta) if !meta.is_file() => {
+                Err(BlobError::backend(format!("{key} is not a regular file")))
+            }
             Ok(meta) => Ok(Some(ObjectMeta {
                 size: meta.len(),
                 modified_ms: mtime_ms(&meta),
@@ -507,5 +510,6 @@ mod tests {
         assert_eq!(meta.etag, None);
         assert_eq!(store.stat("packs/ab/missing").await.unwrap(), None);
         assert!(store.stat("packs/ab/object/child").await.is_err());
+        assert!(store.stat("packs/ab").await.is_err());
     }
 }

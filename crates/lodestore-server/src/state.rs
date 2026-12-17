@@ -27,5 +27,7 @@ pub struct AppState {
     pub gc: GcRuns,
     pub checks: CheckGate,
     pub find: FindSessions,
+    pub verify_memory: Arc<tokio::sync::Semaphore>,
+    pub verify_slots: Arc<tokio::sync::Semaphore>,
     pub started_at_ms: i64,
 }
