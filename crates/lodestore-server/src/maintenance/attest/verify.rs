@@ -3,8 +3,8 @@
 //! opened itself; being attested never skips that (an upgrade signs whatever
 //! sat in the bucket at the time).
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -40,13 +40,25 @@ const UNCLAIMED: &str = "the snapshot does not name the host that reported it";
 const SOURCE_MISMATCH: &str = "the snapshot names another source than its job";
 pub const VERIFY_RETRY_WINDOW: Duration = Duration::from_secs(3600);
 
-/// Held shared by a verification and exclusively by a cleanup while it
-/// deletes shards and packs. A verification resolves through the verified
-/// shards it loaded first; a sweep in between would remove shards whose
-/// replacements that set does not know yet.
-// shortcut: one lock for every repository, so a sweep in one holds back verifications in all;
-// key it by repository if many repositories share a server.
-pub static SWEEP: RwLock<()> = RwLock::const_new(());
+#[derive(Default)]
+pub struct RepoLocks {
+    /// Held shared by a verification and exclusively by a cleanup while it deletes shards and
+    /// packs of this repository. A verification resolves through the verified shards it loaded
+    /// first; a sweep in between would remove shards whose replacements that set does not know
+    /// yet. Entries are never removed: two holders of one repository must share one lock.
+    pub sweep: RwLock<()>,
+}
+
+static LOCKS: LazyLock<Mutex<HashMap<String, Arc<RepoLocks>>>> = LazyLock::new(Mutex::default);
+
+pub fn repo_locks(repository_id: &str) -> Arc<RepoLocks> {
+    LOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(repository_id.to_owned())
+        .or_default()
+        .clone()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -171,7 +183,8 @@ async fn run_one(state: &AppState, job_id: &str) -> anyhow::Result<()> {
     };
     let budget = Arc::new(ReadBudget::new(state.config.verify.max_read_bytes));
     let (verdict, slot) = {
-        let _sweep = SWEEP.read().await;
+        let locks = repo_locks(&target.repository_id);
+        let _sweep = locks.sweep.read().await;
         let slot = state
             .verify_slots
             .clone()

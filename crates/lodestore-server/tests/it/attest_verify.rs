@@ -34,7 +34,7 @@ use lodestore_server::config::Config;
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::memo::DbMemo;
 use lodestore_server::maintenance::attest::verify::{
-    SWEEP, Verdict, verify_now, verify_then_retain,
+    Verdict, repo_locks, verify_now, verify_then_retain,
 };
 use lodestore_server::maintenance::attest::{
     ensure_upgraded, record_verified, resume_interrupted, tick_once,
@@ -92,13 +92,17 @@ impl Env {
     }
 
     async fn host_named(&self, id: &str) {
+        self.host_in(id, &self.repo).await;
+    }
+
+    async fn host_in(&self, id: &str, repository_id: &str) {
         sqlx::query(
             "INSERT INTO agents (id, hostname, repository_id, labels_json, os, arch, version, \
              status, enrolled_at, cert_serial, cert_issued_at, cert_not_after, last_seen_at) \
              VALUES ($1, $1, $2, '[]', 'linux', 'x86_64', '0.1.0', 'active', $3, 'serial', $3, $4, $3)",
         )
         .bind(id)
-        .bind(&self.repo)
+        .bind(repository_id)
         .bind(now_ms() - 3_600_000)
         .bind(now_ms() + 86_400_000_000)
         .execute(self.pool())
@@ -138,9 +142,7 @@ impl Env {
     }
 
     async fn writer_keys(&self) -> (Repository, lodestore_format::keys::WriteKeys) {
-        let repo = Repository::open(&self.store, PASSWORD).await.unwrap();
-        let keys = repo.read_keys().write_keys(repo.config_hash());
-        (repo, keys)
+        writer_keys_in(&self.store).await
     }
 
     fn source(&self, label: &str) -> (PathBuf, Vec<u8>) {
@@ -277,6 +279,12 @@ impl Env {
         );
         assert_eq!(snapshot["job_id"], job);
     }
+}
+
+async fn writer_keys_in(store: &LocalFsStore) -> (Repository, lodestore_format::keys::WriteKeys) {
+    let repo = Repository::open(store, PASSWORD).await.unwrap();
+    let keys = repo.read_keys().write_keys(repo.config_hash());
+    (repo, keys)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -789,7 +797,8 @@ async fn attest_verify_gc_sweep_waits_for_running_verification() {
         let (cycle, later) = env.gc_marked().await;
         let index = env.ts.local_repo_root("main").join("index");
 
-        let reading = SWEEP.read().await;
+        let locks = repo_locks(&env.repo);
+        let reading = locks.sweep.read().await;
         let before = walk(&index);
         let mut finish = tokio::spawn(gc_finish(env.ts.state().clone(), cycle.clone(), later));
         let deciding = wait_until(WAIT, || async {
@@ -980,9 +989,21 @@ impl Env {
         source: Option<pb::Source>,
         time: Option<pb::Timestamp>,
     ) -> String {
+        self.snapshot_in(&self.store, host, label, source, time)
+            .await
+    }
+
+    async fn snapshot_in(
+        &self,
+        store: &LocalFsStore,
+        host: &str,
+        label: &str,
+        source: Option<pb::Source>,
+        time: Option<pb::Timestamp>,
+    ) -> String {
         let (dir, _) = self.source(label);
-        let (_, keys) = self.writer_keys().await;
-        let mut writer = Writer::connect(&self.store, keys).await.unwrap();
+        let (_, keys) = writer_keys_in(store).await;
+        let mut writer = Writer::connect(store, keys).await.unwrap();
         let out = writer
             .backup(
                 &[dir],
@@ -2397,5 +2418,203 @@ async fn attest_verify_limit_keeps_what_was_checked() {
             "{}: no budget stopped after the first pack",
             backend.name()
         );
+    }
+}
+
+impl Env {
+    async fn repository(&self, name: &str) -> (String, LocalFsStore) {
+        let id = self.ts.create_local_repository(name).await;
+        ensure_upgraded(self.ts.state(), &id).await.unwrap();
+        (id, LocalFsStore::new(self.ts.local_repo_root(name)))
+    }
+
+    async fn job_in(
+        &self,
+        store: &LocalFsStore,
+        host: &str,
+        job: &str,
+        key: Option<&str>,
+        meta: Option<&str>,
+    ) {
+        let snapshot = self
+            .snapshot_in(store, host, job, key.and_then(claim), None)
+            .await;
+        self.job_on(host, job, &snapshot, key.unwrap_or(""), meta)
+            .await;
+    }
+}
+
+/// A cleanup holding back one repository does not hold back the verifications of another, and
+/// takes none of the slots while it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_parallel_other_repository_runs_during_a_sweep() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.max_concurrent = 3).await;
+        env.more_hosts().await;
+        env.upgrade().await;
+        let (repo_b, store_b) = env.repository("second").await;
+        let hosts_b = ["b1", "b2", "b3"];
+        for host in hosts_b {
+            env.host_in(host, &repo_b).await;
+        }
+        let jobs_a: Vec<String> = (0..3).map(|n| format!("a-{n}")).collect();
+        for (n, job) in jobs_a.iter().enumerate() {
+            env.files_job(HOSTS[n], job).await;
+        }
+        let guest_meta = Some(r#"{"vmid":"101"}"#);
+        let mut jobs_b = Vec::new();
+        for (n, (host, key, meta)) in [
+            ("b1", None, None),
+            ("b1", Some(PG_A), None),
+            ("b2", None, None),
+            ("b2", Some(GUEST_A), guest_meta),
+            ("b3", Some(PG_A), None),
+            ("b3", Some(GUEST_A), guest_meta),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let job = format!("b-{n}");
+            env.job_in(&store_b, host, &job, key, meta).await;
+            jobs_b.push(job);
+        }
+        let state = env.ts.state().clone();
+
+        let locks = repo_locks(&env.repo);
+        let sweeping = locks.sweep.write().await;
+        let tasks_a: Vec<_> = jobs_a
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+        let started = wait_until(WAIT, || async {
+            for job in &jobs_a {
+                if env.verify_state(job).await.as_deref() != Some("running") {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        assert!(started, "{}: the first repository's checks", backend.name());
+        let tasks_b: Vec<_> = jobs_b
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+
+        let done = wait_until(WAIT, || env.all_verified(&jobs_b)).await;
+        assert!(
+            done,
+            "[{}] the second repository waited for the first one's sweep",
+            backend.name()
+        );
+        for job in &jobs_a {
+            assert_eq!(env.verify_state(job).await.as_deref(), Some("running"));
+        }
+
+        drop(sweeping);
+        assert!(
+            wait_until(WAIT, || env.all_verified(&jobs_a)).await,
+            "{}",
+            backend.name()
+        );
+        for task in tasks_a.into_iter().chain(tasks_b) {
+            task.await.unwrap();
+        }
+        env.ts.stop().await;
+    }
+}
+
+/// Without a sweep in the way, a verification waits only for the memory budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_parallel_waits_only_for_memory() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.more_hosts().await;
+        env.upgrade().await;
+        let jobs: Vec<String> = (0..4).map(|n| format!("mem-{n}")).collect();
+        for (n, job) in jobs.iter().enumerate() {
+            env.files_job(HOSTS[n], job).await;
+        }
+        let state = env.ts.state().clone();
+        let all = u32::try_from(state.verify_memory.available_permits()).unwrap();
+        let held = state
+            .verify_memory
+            .clone()
+            .acquire_many_owned(all)
+            .await
+            .unwrap();
+
+        let tasks: Vec<_> = jobs
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(state.clone(), job.clone())))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for job in &jobs {
+            assert_ne!(
+                env.verify_state(job).await.as_deref(),
+                Some("verified"),
+                "{job}"
+            );
+        }
+
+        drop(held);
+        assert!(
+            wait_until(WAIT, || env.all_verified(&jobs)).await,
+            "{}",
+            backend.name()
+        );
+        for task in tasks {
+            task.await.unwrap();
+        }
+        env.ts.stop().await;
+    }
+}
+
+/// A cleanup that deletes packs takes their cached frames with them; the cached frames of
+/// the packs that stay are left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_gc_forgets_swept_packs() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.enable_gc().await;
+        let (gone, _) = env.snapshot("gone", Plant::None).await;
+        env.job("j-gone", &gone, "pending").await;
+        env.verify("j-gone").await;
+        let doomed: Vec<String> = env.pack_rows().await.into_iter().map(|r| r.0).collect();
+        assert!(!doomed.is_empty(), "{}", backend.name());
+        env.forget_and_age(&gone);
+        let (kept, _) = env.snapshot("kept", Plant::None).await;
+        env.job("j-kept", &kept, "pending").await;
+        env.verify("j-kept").await;
+        let staying: Vec<String> = env
+            .pack_rows()
+            .await
+            .into_iter()
+            .map(|r| r.0)
+            .filter(|id| !doomed.contains(id))
+            .collect();
+        assert!(!staying.is_empty(), "{}", backend.name());
+
+        let (cycle, later) = env.gc_marked().await;
+        gc_finish(env.ts.state().clone(), cycle, later).await;
+
+        let root = env.ts.local_repo_root("main");
+        for id in &doomed {
+            let key = pack_object_key(&parse_hex32(id).unwrap());
+            assert!(!root.join(key).exists(), "[{}] {id} stayed", backend.name());
+        }
+        let rows: Vec<String> = env.pack_rows().await.into_iter().map(|r| r.0).collect();
+        assert!(
+            rows.iter().all(|id| !doomed.contains(id)),
+            "[{}] rows of deleted packs remain: {rows:?}",
+            backend.name()
+        );
+        assert!(
+            staying.iter().all(|id| rows.contains(id)),
+            "[{}] rows of kept packs went: {rows:?}",
+            backend.name()
+        );
+        env.ts.stop().await;
     }
 }
