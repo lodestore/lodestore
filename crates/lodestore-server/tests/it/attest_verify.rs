@@ -29,8 +29,11 @@ use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::alerts::inputs::gather;
 use lodestore_server::catalog::retention::{after_backup, plan_policy};
 use lodestore_server::catalog::{open_repository, sync_repository};
+use lodestore_server::config::Config;
 use lodestore_server::db::now_ms;
-use lodestore_server::maintenance::attest::verify::{SWEEP, verify_then_retain};
+use lodestore_server::maintenance::attest::verify::{
+    SWEEP, Verdict, verify_now, verify_then_retain,
+};
 use lodestore_server::maintenance::attest::{
     ensure_upgraded, record_verified, resume_interrupted, tick_once,
 };
@@ -61,7 +64,15 @@ enum Plant {
 
 impl Env {
     async fn new(backend: &common::Backend) -> Env {
-        let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
+        Env::new_with(backend, |_| {}).await
+    }
+
+    async fn new_with(backend: &common::Backend, tweak: impl FnOnce(&mut Config)) -> Env {
+        let ts = TestServer::start_with(backend, |c| {
+            c.schedule_tick_secs = 0;
+            tweak(c);
+        })
+        .await;
         let repo = ts.create_local_repository("main").await;
         let store = LocalFsStore::new(ts.local_repo_root("main"));
         let env = Env { ts, repo, store };
@@ -1896,6 +1907,136 @@ async fn attest_verify_refuses_a_job_with_malformed_meta() {
                 assert!(env.signed_source(&snapshot_id).await.is_none(), "{at}");
             }
         }
+        env.ts.stop().await;
+    }
+}
+
+fn state_with(state: &AppState, tweak: impl FnOnce(&mut Config)) -> AppState {
+    let mut config = (*state.config).clone();
+    tweak(&mut config);
+    let mut state = state.clone();
+    state.config = std::sync::Arc::new(config);
+    state
+}
+
+impl Env {
+    async fn count(&self, sql: &'static str, binds: &[&str]) -> i64 {
+        let mut query = sqlx::query(sql);
+        for bind in binds {
+            query = query.bind(*bind);
+        }
+        query
+            .fetch_one(self.pool())
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap()
+    }
+
+    async fn distrusted(&self, shard: &BlobId) -> bool {
+        self.count(
+            "SELECT COUNT(*) AS n FROM distrusted_shards WHERE repository_id = $1 AND shard_id = $2",
+            &[&self.repo, &hex32(shard)],
+        )
+        .await
+            > 0
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_limit_fails_without_signing() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.max_read_bytes = 1).await;
+        env.upgrade().await;
+        let (snapshot_id, _) = env.snapshot("limit", Plant::None).await;
+        env.job("j1", &snapshot_id, "pending").await;
+
+        env.verify("j1").await;
+
+        assert_eq!(env.column("j1", "state").await.unwrap(), "failed");
+        assert_eq!(env.column("j1", "verify_state").await.unwrap(), "failed");
+        assert_eq!(
+            env.column("j1", "error_code").await.unwrap(),
+            "verification_read_limit"
+        );
+        let message = env.column("j1", "error_message").await.unwrap();
+        assert!(message.contains("verify.max_read_gb"), "{message}");
+        let snapshot = env.snapshot_json(&snapshot_id).await;
+        let reason = snapshot["unverified_reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("verify.max_read_gb"), "{reason}");
+        assert_eq!(env.events("j1", "verification_read_limit").await.len(), 1);
+        assert!(env.events("j1", "verification_retry").await.is_empty());
+        assert!(env.events("j1", "verification_failed").await.is_empty());
+        assert_eq!(
+            env.count(
+                "SELECT COUNT(*) AS n FROM distrusted_shards WHERE repository_id = $1",
+                &[&env.repo]
+            )
+            .await,
+            0
+        );
+        assert_unsigned_and_out_of_retention(&env, &snapshot_id).await;
+        let inputs = gather(env.ts.state(), now_ms()).await.unwrap();
+        assert!(
+            inputs
+                .hosts
+                .iter()
+                .flat_map(|h| &h.pairs)
+                .find(|p| p.policy == POLICY)
+                .and_then(|p| p.last_failure.as_ref())
+                .is_some()
+        );
+
+        env.verify("j1").await;
+        assert_eq!(env.events("j1", "verification_read_limit").await.len(), 1);
+
+        let (second, _) = env.snapshot("limit-second", Plant::None).await;
+        env.job("j2", &second, "pending").await;
+        let verdict = verify_now(env.ts.state(), "j2", Duration::from_secs(1)).await;
+        assert!(matches!(verdict, Verdict::Failed(_)), "{verdict:?}");
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_limit_yields_to_a_lie() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let mut seen_lie = false;
+        let mut limit = 4096u64;
+        let mut round = 0;
+        while limit <= 64 << 20 {
+            let state = state_with(env.ts.state(), |c| c.verify.max_read_bytes = limit);
+            let (snapshot_id, planted) = env
+                .snapshot(&format!("lie-{round}"), Plant::AfterUpgrade)
+                .await;
+            let planted = planted.unwrap();
+            let job = format!("j{round}");
+            env.job(&job, &snapshot_id, "pending").await;
+
+            verify_then_retain(state, job.clone()).await;
+
+            assert_ne!(
+                env.column(&job, "verify_state").await.unwrap(),
+                "verified",
+                "limit {limit}"
+            );
+            match env.column(&job, "error_code").await.unwrap().as_str() {
+                "verification_read_limit" => {
+                    assert!(!seen_lie, "limit {limit}: read limit after a lie");
+                    assert!(!env.distrusted(&planted).await, "limit {limit}");
+                }
+                "verification_failed" => {
+                    seen_lie = true;
+                    assert!(env.distrusted(&planted).await, "limit {limit}");
+                }
+                other => panic!("limit {limit}: {other}"),
+            }
+            limit *= 4;
+            round += 1;
+        }
+        assert!(seen_lie, "the planted shard was never found");
         env.ts.stop().await;
     }
 }
