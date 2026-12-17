@@ -95,7 +95,13 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
         );
     }
     let started_at_ms = db::now_ms();
+    let verify_memory = Arc::new(tokio::sync::Semaphore::new(usize::try_from(
+        config.verify.memory_bytes,
+    )?));
+    let verify_slots = Arc::new(tokio::sync::Semaphore::new(config.verify.max_concurrent));
     let state = AppState {
+        verify_memory,
+        verify_slots,
         started_at_ms,
         db,
         config: Arc::new(config),

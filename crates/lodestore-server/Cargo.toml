@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [features]
 embed-ui = ["dep:rust-embed"]
+test-hooks = []
 
 [dependencies]
 lodestore-format = { path = "../lodestore-format" }
@@ -71,6 +72,7 @@ zstd = "0.14.3"
 rust-embed = { version = "8.13.0", optional = true }
 
 [dev-dependencies]
+lodestore-server = { path = ".", features = ["test-hooks"] }
 lodestore-format = { path = "../lodestore-format", features = ["test-hooks"] }
 tempfile = "3.27.0"
 proptest = "1.12.0"

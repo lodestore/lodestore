@@ -8,7 +8,7 @@ use opendal::{ErrorKind, Operator, services};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::purge::{BlobPurge, PurgeOutcome, deleted_keys_op, purge_op, rewritten_keys_op};
-use super::{BlobDelete, BlobError, BlobStore, ListEntry, Presigned};
+use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta, Presigned};
 use crate::error::{Error, Result};
 
 pub(crate) const DEFAULT_REGION: &str = "us-east-1";
@@ -347,6 +347,22 @@ pub(super) async fn modified_op(
     Ok(meta.last_modified().map(timestamp_ms))
 }
 
+pub(super) async fn stat_op(
+    op: &Operator,
+    key: &str,
+) -> std::result::Result<Option<ObjectMeta>, BlobError> {
+    check_key(key)?;
+    match op.stat(key).await {
+        Ok(meta) => Ok(Some(ObjectMeta {
+            size: meta.content_length(),
+            modified_ms: meta.last_modified().map(timestamp_ms),
+            etag: meta.etag().map(str::to_owned),
+        })),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(map_err(e)),
+    }
+}
+
 /// Lists by directory-like prefix; the rest of `prefix` is a plain string
 /// filter, which matches what the local store does.
 pub(super) async fn list_op(
@@ -512,6 +528,10 @@ impl BlobStore for S3Store {
 
     async fn list(&self, prefix: &str) -> std::result::Result<Vec<ListEntry>, BlobError> {
         list_op(&self.op, prefix).await
+    }
+
+    async fn stat(&self, key: &str) -> std::result::Result<Option<ObjectMeta>, BlobError> {
+        stat_op(&self.op, key).await
     }
 
     fn publishes_atomically(&self) -> bool {

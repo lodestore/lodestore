@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use common::{TestServer, backends, seed_agent, seed_backup_job};
+use lodestore_format::attest::{ATTEST_PREFIX, put_attestation};
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::{KdfCost, MasterKey};
@@ -19,6 +20,9 @@ use lodestore_format::store::{
 };
 use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::catalog::sync_repository;
+use lodestore_server::db::now_ms;
+use lodestore_server::maintenance::attest::verify::mark_verified;
+use lodestore_server::maintenance::attest::{consolidate_due, ensure_upgraded};
 use lodestore_server::maintenance::gc::cycle::{StepOutcome, step};
 use lodestore_server::maintenance::gc::preflight::run_preflight;
 use lodestore_server::maintenance::gc::{
@@ -29,6 +33,7 @@ use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRu
 use lodestore_testkit::minio::MinioServer;
 use opendal::{Operator, services};
 use serde_json::Value;
+use sqlx::Row;
 
 const PASSWORD: &[u8] = b"test-password";
 const BUCKET: &str = "repo";
@@ -984,4 +989,60 @@ async fn settle(ts: &TestServer, id: &str, now: i64) -> StepOutcome {
             other => return other,
         }
     }
+}
+
+/// On a bucket with Object Lock a consolidation of the tick adds at most one summary and
+/// never pauses: a delete there puts a marker, which is a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_tick_consolidation_under_object_lock() {
+    on_each_backend(Bucket::Compliance, async |cloud, ts, repo| {
+        let first = cloud.backup("a", 21).await;
+        let _second = cloud.backup("b", 22).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        ensure_upgraded(ts.state(), repo).await.unwrap();
+        let keys = Repository::open(&cloud.server_store, PASSWORD)
+            .await
+            .unwrap()
+            .read_keys()
+            .duplicate();
+        for _ in 0..2 {
+            put_attestation(
+                &cloud.server_store,
+                &keys,
+                &[],
+                &[],
+                Vec::new(),
+                &mut Entropy::os(),
+            )
+            .await
+            .unwrap();
+        }
+        mark_verified(ts.state(), &first.id, repo, now_ms(), "server")
+            .await
+            .unwrap();
+        let count = async || cloud.server_store.list(ATTEST_PREFIX).await.unwrap().len();
+        let before = count().await;
+        assert!(before >= 2, "{before}");
+
+        for _ in 0..5 {
+            consolidate_due(ts.state(), now_ms(), 1, 0).await.unwrap();
+            assert!(count().await <= before + 1);
+            sqlx::query("UPDATE repositories SET attest_consolidated_at = NULL WHERE id = $1")
+                .bind(repo)
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+        }
+        assert!(count().await < before);
+        let paused: Option<i64> =
+            sqlx::query("SELECT attest_tick_paused_at FROM repositories WHERE id = $1")
+                .bind(repo)
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap()
+                .try_get("attest_tick_paused_at")
+                .unwrap();
+        assert_eq!(paused, None);
+    })
+    .await;
 }

@@ -130,6 +130,23 @@ async fn s3_roundtrip_minio() {
 }
 
 #[tokio::test]
+async fn s3_stat_reads_one_key() {
+    let minio = MinioServer::start().await;
+    minio.create_bucket("stat").await;
+    let store = open_store(minio.endpoint(), "stat", creds(&minio));
+    store
+        .put_if_absent("packs/ab/object", Bytes::from_static(b"first"))
+        .await
+        .unwrap();
+
+    let meta = store.stat("packs/ab/object").await.unwrap().unwrap();
+    assert_eq!(meta.size, 5);
+    assert!(meta.modified_ms.is_some());
+    assert!(meta.etag.is_some());
+    assert_eq!(store.stat("packs/ab/missing").await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn s3_presign_read_returns_signed_url() {
     let minio = MinioServer::start().await;
     minio.create_bucket("presign").await;

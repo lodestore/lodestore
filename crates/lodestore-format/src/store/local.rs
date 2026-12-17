@@ -8,7 +8,7 @@ use bytes::Bytes;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
 use super::purge::{BlobPurge, PurgeOutcome};
-use super::{BlobDelete, BlobError, BlobStore, ListEntry};
+use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta};
 
 const TMP_PREFIX: &str = ".lode-tmp-";
 
@@ -252,6 +252,25 @@ impl BlobStore for LocalFsStore {
         }
     }
 
+    async fn stat(&self, key: &str) -> Result<Option<ObjectMeta>, BlobError> {
+        let path = self.path_of(key)?;
+        match tokio::task::spawn_blocking(move || std::fs::metadata(path))
+            .await
+            .map_err(io_err)?
+        {
+            Ok(meta) if !meta.is_file() => {
+                Err(BlobError::backend(format!("{key} is not a regular file")))
+            }
+            Ok(meta) => Ok(Some(ObjectMeta {
+                size: meta.len(),
+                modified_ms: mtime_ms(&meta),
+                etag: None,
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
     async fn ensure_prefixes(&self, prefixes: &[&str]) -> Result<(), BlobError> {
         for p in prefixes {
             let path = self.path_of(p.trim_end_matches('/'))?;
@@ -468,5 +487,29 @@ mod tests {
         assert_eq!(store.object_size("packs/ab/object").await.unwrap(), Some(5));
         assert_eq!(store.object_size("packs/ab/missing").await.unwrap(), None);
         assert!(store.object_size("packs/ab/object/child").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stat_reads_one_key_without_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalFsStore::new(dir.path().join("repo"));
+        for i in 0..2000 {
+            store
+                .put_if_absent(&format!("packs/ab/other{i}"), Bytes::from_static(b"x"))
+                .await
+                .unwrap();
+        }
+        store
+            .put_if_absent("packs/ab/object", Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+
+        let meta = store.stat("packs/ab/object").await.unwrap().unwrap();
+        assert_eq!(meta.size, 5);
+        assert!(meta.modified_ms.is_some());
+        assert_eq!(meta.etag, None);
+        assert_eq!(store.stat("packs/ab/missing").await.unwrap(), None);
+        assert!(store.stat("packs/ab/object/child").await.is_err());
+        assert!(store.stat("packs/ab").await.is_err());
     }
 }

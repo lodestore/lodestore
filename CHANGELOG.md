@@ -77,6 +77,7 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - A **Guarantee** column in the repository list with the measured level and the time of the last check (a warning after 48 hours, when never checked, and below the accepted level), and a card **What a host can do to backups** on the repository page with **Check now**.
 - **Limit agent rights** on the repository page: the panel shows the commands of the wizard, asks for your password, checks the new key and switches the agents to it (`PUT …/agent-key` for S3 and Backblaze B2, `PUT …/agent-options` for Google Cloud Storage, SFTP and an Azure SAS). The dialog that revokes a host says whether the host can still write and offers **Replace agent key** where that closes its access.
 - A page for each storage in the documentation has a section "In the web interface" that says which tile to choose, what to enter and what the Agent rights step shows.
+- A `verify` section in `server.yaml` with `max_read_gb` (1024 by default), `memory_mb` (1024 by default, at least 65) and `max_concurrent` (8 by default, at most 1024). One verification of a new backup stops reading when it has read `max_read_gb`, plus the last read of at most 64 MiB. The job then becomes `failed` with the error code `verification_read_limit`, the snapshot stays unsigned, there is no retry and the alert is the same as for `verification_failed`; a lying shard found before the limit still ends as `verification_failed` and is revoked.
 
 ### Changed
 
@@ -119,6 +120,10 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - The unit of the agent has `KillMode=mixed` and `TimeoutStopSec=12min`, so stopping the service waits up to 11 minutes for a database replace that is past its point of no return instead of killing it. A host installed before this version keeps its old unit: run the install command again, without `--force`, which rewrites the unit.
 - A job of a database policy waits for a fresh list of the databases of the host, as a job of containers does, and fails with `source_unknown` after 30 minutes. The server accepts up to 32 capabilities from an agent (it was 16).
 - Discovery lists MariaDB with the MySQL servers, and no longer leaves it out; the schema `mysql` is not listed.
+- Verifications of new backups run in parallel, up to `verify.max_concurrent` at a time, with one memory pool of `verify.memory_mb`; before, two ran at a time. The server remembers the frames it has opened in each pack, so a pack is downloaded once, and it compares the size, the modification time and the ETag of a pack with one metadata request before it relies on that memory.
+- When the storage fails during a verification, the server retries with a pause that grows from 15 seconds to 10 minutes, for at most one hour from the first failure, then the job fails with `verification_failed`. The tick no longer waits for the verifications it starts.
+- The server merges `locks/attest-*` objects itself, when at least 128 backups have been verified since the last merge and an hour has passed, not only in a cleanup cycle. When the storage refuses to delete after a merge, the server stops merging that repository until a cleanup cycle has merged it.
+- Attestation objects that fail the signature check no longer count against the read limit of a verification. A read of them past a ceiling of the same size is retried; the server removes them after a verification has seen them, when they are older than 10 minutes, and on a storage without atomic publication (SFTP with the `direct` publish mode) only a cleanup cycle removes them.
 
 ### Fixed
 

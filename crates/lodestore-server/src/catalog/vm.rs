@@ -63,12 +63,45 @@ async fn job_role(state: &AppState, job_id: Option<&str>) -> anyhow::Result<&'st
 /// Reads the snapshot with the keys of the server and records its disks.
 /// `false` when it does not open as a virtual machine; no rows are written then.
 /// Running it again refreshes the rows and keeps what later checks marked.
+#[cfg(feature = "test-hooks")]
+static INGEST_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "test-hooks")]
+static INGEST_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "test-hooks")]
+struct IngestGuard;
+
+#[cfg(feature = "test-hooks")]
+impl IngestGuard {
+    fn enter() -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = INGEST_IN_FLIGHT.fetch_add(1, SeqCst) + 1;
+        INGEST_PEAK.fetch_max(now, SeqCst);
+        IngestGuard
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for IngestGuard {
+    fn drop(&mut self) {
+        INGEST_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn ingest_peak() -> usize {
+    INGEST_PEAK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub async fn ingest_vm_snapshot(
     state: &AppState,
     repository_id: &str,
     snapshot_id: &str,
     job_id: Option<&str>,
 ) -> anyhow::Result<bool> {
+    #[cfg(feature = "test-hooks")]
+    let _in_flight = IngestGuard::enter();
     let id = parse_hex32(snapshot_id).context("snapshot id must be 64 hex characters")?;
     let snapshot = hex32(&id);
     let role = job_role(state, job_id).await?;

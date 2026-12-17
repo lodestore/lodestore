@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::purge::{BlobPurge, PurgeOutcome};
 use super::s3::check_key;
-use super::{BlobDelete, BlobError, BlobStore, ListEntry};
+use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta};
 use crate::error::{Error, Result};
 
 const DEFAULT_PORT: u16 = 22;
@@ -1330,6 +1330,36 @@ impl BlobStore for SftpStore {
         let mut out = found;
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+
+    async fn stat(&self, key: &str) -> std::result::Result<Option<ObjectMeta>, BlobError> {
+        check_key(key)?;
+        let path = self.path(key);
+        let seen = self
+            .run(|conn| {
+                let path = path.clone();
+                async move {
+                    match conn.sftp.metadata(path).await {
+                        Ok(meta) => Ok(Some((meta.size, mtime_ms(&meta)))),
+                        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                            Ok(None)
+                        }
+                        Err(e) => Err(e.into()),
+                    }
+                }
+            })
+            .await?;
+        match seen {
+            None => Ok(None),
+            Some((Some(size), modified_ms)) => Ok(Some(ObjectMeta {
+                size,
+                modified_ms,
+                etag: None,
+            })),
+            Some((None, _)) => Err(BlobError::backend(format!(
+                "the SFTP server did not report the size of {key}"
+            ))),
+        }
     }
 
     async fn object_size(&self, key: &str) -> std::result::Result<Option<u64>, BlobError> {

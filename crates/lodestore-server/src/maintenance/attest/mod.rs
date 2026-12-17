@@ -3,6 +3,7 @@
 //! only a cache, so losing the database never makes the server trust shards
 //! planted after the first upgrade.
 
+pub mod memo;
 pub mod verify;
 
 use std::collections::HashSet;
@@ -10,15 +11,18 @@ use std::time::Duration;
 
 use anyhow::Context;
 use lodestore_format::attest::{
-    MAX_ATTEST_PROVENANCE, put_attestation, read_attestations, seal_provenance,
+    ConsolidateOutcome, MAX_ATTEST_PROVENANCE, consolidate_attestations, kept_after_summary,
+    put_attestation, read_attestations, seal_provenance,
 };
 use lodestore_format::crypto::{BlobId, Entropy};
+use lodestore_format::gc::sweep::sweep_object;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::ReadKeys;
+use lodestore_format::locks::LOCKS_PREFIX;
 use lodestore_format::pb;
 use lodestore_format::provenance::{ProvenanceSet, Signer};
 use lodestore_format::source::{self, SourceKey, SourceType};
-use lodestore_format::store::BlobStore;
+use lodestore_format::store::{BlobDelete, BlobPurge, BlobStore};
 use sqlx::Row;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -402,7 +406,246 @@ pub async fn record_verified(
 
 pub const MAX_DISTRUSTED_SENT: usize = 65_536;
 
-pub const MAX_LIES_PER_PASS: usize = 64;
+/// Verified snapshots of a repository since its last consolidation that make the tick
+/// consolidate again: each consolidation writes a full summary, locked for the retention
+/// period on a bucket with Object Lock.
+pub const CONSOLIDATE_AFTER_VERIFIED: i64 = 128;
+pub const CONSOLIDATE_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Merges the attestations of a repository outside a GC cycle, under the repository's `attest`
+/// mutex: the revoked shards are loaded after it is taken, so a shard revoked earlier is left
+/// out of the summary and one revoked meanwhile waits for the end. `None` when another
+/// consolidation holds the mutex or the tick is paused for this repository after a store that
+/// refuses deletes (only a consolidation of the GC cycle lifts that).
+pub async fn consolidate_repository<S: BlobStore + BlobDelete + BlobPurge>(
+    state: &AppState,
+    repository_id: &str,
+    store: &S,
+    keys: &ReadKeys,
+) -> anyhow::Result<Option<ConsolidateOutcome>> {
+    let locks = verify::repo_locks(repository_id);
+    let Ok(_attest) = locks.attest.try_lock() else {
+        return Ok(None);
+    };
+    let paused: Option<i64> =
+        sqlx::query("SELECT attest_tick_paused_at FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .fetch_optional(&state.db.pool)
+            .await?
+            .map(|row| row.try_get("attest_tick_paused_at"))
+            .transpose()?
+            .flatten();
+    if paused.is_some() {
+        return Ok(None);
+    }
+    let revoked: HashSet<BlobId> = load_all_distrusted(state, repository_id)
+        .await
+        .context("loading the distrusted shards")?
+        .into_iter()
+        .collect();
+    match consolidate_attestations(store, keys, false, &revoked, &mut Entropy::os()).await {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(error) => {
+            if kept_after_summary(&error) {
+                sqlx::query("UPDATE repositories SET attest_tick_paused_at = $1 WHERE id = $2")
+                    .bind(now_ms())
+                    .bind(repository_id)
+                    .execute(&state.db.pool)
+                    .await?;
+                tracing::warn!(
+                    repository = repository_id,
+                    %error,
+                    "the store refused to delete consolidated attestations; \
+                     the tick stops consolidating this repository until a GC cycle does"
+                );
+            }
+            Err(anyhow::Error::new(error).context("consolidating the server attestations"))
+        }
+    }
+}
+
+/// An object that does not verify is removed only when it is older than this. A store that does
+/// not publish atomically shows an attestation under its final name while it is still being
+/// written; it does not verify yet, but its modification time is fresh. Longer than any write of
+/// an object of at most 16 MiB, shorter than the retry window of a verification.
+pub const REJECTED_MIN_AGE: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Default)]
+pub struct RejectedOutcome {
+    /// Every `locks/attest-*` object that did not verify, with the reason.
+    pub rejected: Vec<(String, String)>,
+    pub removed: Vec<String>,
+    /// Rejected objects left alone: too young, or the store reports no modification time.
+    pub kept_young: usize,
+}
+
+/// Deletes the `locks/attest-*` objects whose MAC does not verify under the server key and that
+/// are older than [`REJECTED_MIN_AGE`]; only a writer key planted them and every reader ignores
+/// them. Classification reads first, then only the classified objects are deleted. A store that
+/// refuses the delete (Object Lock) keeps the object. Takes no lock: the caller holds the
+/// repository's `attest` mutex.
+pub async fn remove_rejected<S: BlobStore + BlobDelete + BlobPurge>(
+    store: &S,
+    keys: &ReadKeys,
+    now_ms: i64,
+) -> anyhow::Result<RejectedOutcome> {
+    let set = read_attestations(store, keys)
+        .await
+        .context("reading the server attestations")?;
+    let mut out = RejectedOutcome::default();
+    if set.rejected.is_empty() {
+        return Ok(out);
+    }
+    // Listed after the read: an object torn during the read has been touched since.
+    let modified: std::collections::HashMap<String, Option<i64>> = store
+        .list(LOCKS_PREFIX)
+        .await
+        .context("listing the locks")?
+        .into_iter()
+        .map(|entry| (entry.key, entry.modified_ms))
+        .collect();
+    let newest = now_ms.saturating_sub(i64::try_from(REJECTED_MIN_AGE.as_millis()).unwrap_or(0));
+    for (key, reason) in &set.rejected {
+        tracing::warn!(key, reason, "attestation does not verify");
+        match modified.get(key) {
+            Some(Some(at)) if *at <= newest => {}
+            _ => {
+                out.kept_young += 1;
+                continue;
+            }
+        }
+        let swept = sweep_object(store, key, 0).await;
+        match swept.failed.first() {
+            None => out.removed.push(key.clone()),
+            Some((_, error)) => tracing::warn!(key, error, "removing a forged attestation failed"),
+        }
+    }
+    out.rejected = set.rejected;
+    Ok(out)
+}
+
+/// [`remove_rejected`] under the repository's `attest` mutex, so that it never runs next to a
+/// consolidation of the tick or of GC. `None` when the store does not publish atomically (only
+/// GC removes there, with the same age margin) or the mutex is taken.
+pub async fn remove_rejected_repository<S: BlobStore + BlobDelete + BlobPurge>(
+    _state: &AppState,
+    repository_id: &str,
+    store: &S,
+    keys: &ReadKeys,
+) -> anyhow::Result<Option<RejectedOutcome>> {
+    if !store.publishes_atomically() {
+        return Ok(None);
+    }
+    let locks = verify::repo_locks(repository_id);
+    let Ok(_attest) = locks.attest.try_lock() else {
+        return Ok(None);
+    };
+    remove_rejected(store, keys, now_ms()).await.map(Some)
+}
+
+/// Clears what a verification marked: removes the rejected attestations of every marked
+/// repository. The mark goes only when nothing is left that is merely too young, and only when
+/// no check marked the repository again meanwhile.
+pub async fn remove_rejected_due(state: &AppState) -> anyhow::Result<()> {
+    let rows = sqlx::query(
+        "SELECT id, attest_rejected_at FROM repositories WHERE attest_rejected_at IS NOT NULL",
+    )
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let marked: i64 = row.try_get("attest_rejected_at")?;
+        let result = async {
+            let source = open_repository(state, &id).await?;
+            let atomic = source.store.publishes_atomically();
+            let outcome =
+                remove_rejected_repository(state, &id, &source.store, &source.keys).await?;
+            anyhow::Ok((atomic, outcome))
+        }
+        .await;
+        let clear = match result {
+            Ok((_, Some(outcome))) => {
+                tracing::info!(
+                    repository = %id,
+                    rejected = outcome.rejected.len(),
+                    removed = outcome.removed.len(),
+                    kept_young = outcome.kept_young,
+                    "rejected attestations removed"
+                );
+                outcome.kept_young == 0
+            }
+            Ok((atomic, None)) => !atomic,
+            Err(error) => {
+                tracing::warn!(
+                    repository = %id,
+                    error = %format!("{error:#}"),
+                    "removing the rejected attestations failed"
+                );
+                false
+            }
+        };
+        if clear {
+            sqlx::query(
+                "UPDATE repositories SET attest_rejected_at = NULL \
+                 WHERE id = $1 AND attest_rejected_at <= $2",
+            )
+            .bind(&id)
+            .bind(marked)
+            .execute(&state.db.pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Consolidates every upgraded repository that has verified `min_verified` snapshots since its
+/// last attempt, at most once per `min_interval_ms`. The decision reads only the database.
+pub async fn consolidate_due(
+    state: &AppState,
+    now_ms: i64,
+    min_verified: i64,
+    min_interval_ms: i64,
+) -> anyhow::Result<()> {
+    let rows = sqlx::query(
+        "SELECT r.id FROM repositories r WHERE r.attest_upgraded_at IS NOT NULL \
+         AND r.attest_tick_paused_at IS NULL AND COALESCE(r.attest_consolidated_at, 0) <= $1 \
+         AND (SELECT COUNT(*) FROM snapshots s WHERE s.repository_id = r.id \
+              AND s.verified_at > COALESCE(r.attest_consolidated_at, 0)) >= $2",
+    )
+    .bind(now_ms.saturating_sub(min_interval_ms))
+    .bind(min_verified)
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let result = async {
+            let source = open_repository(state, &id).await?;
+            consolidate_repository(state, &id, &source.store, &source.keys).await
+        }
+        .await;
+        match result {
+            Ok(None) => continue,
+            Ok(Some(outcome)) => tracing::info!(
+                repository = %id,
+                read = outcome.read,
+                written = outcome.written.len(),
+                deleted = outcome.deleted,
+                "attestations consolidated"
+            ),
+            Err(error) => tracing::warn!(
+                repository = %id,
+                error = %format!("{error:#}"),
+                "consolidating the attestations failed"
+            ),
+        }
+        sqlx::query("UPDATE repositories SET attest_consolidated_at = $1 WHERE id = $2")
+            .bind(now_ms)
+            .bind(&id)
+            .execute(&state.db.pool)
+            .await?;
+    }
+    Ok(())
+}
 
 pub async fn record_distrusted(
     state: &AppState,
@@ -410,6 +653,8 @@ pub async fn record_distrusted(
     shard: &BlobId,
     reason: &str,
 ) -> anyhow::Result<()> {
+    let locks = verify::repo_locks(repository_id);
+    let _attest = locks.attest.lock().await;
     sqlx::query(
         "INSERT INTO distrusted_shards (repository_id, shard_id, at, reason) \
          VALUES ($1, $2, $3, $4) \
@@ -490,13 +735,32 @@ pub async fn tick_once(state: &AppState) -> anyhow::Result<()> {
         }
     }
     let pending = sqlx::query(
-        "SELECT id FROM jobs WHERE verify_state = 'pending' ORDER BY finished_at LIMIT 32",
+        "SELECT id FROM jobs WHERE verify_state = 'pending' \
+         AND (verify_next_at IS NULL OR verify_next_at <= $1) ORDER BY finished_at LIMIT 32",
     )
+    .bind(now_ms())
     .fetch_all(&state.db.pool)
     .await?;
     for row in pending {
-        verify::verify_then_retain(state.clone(), row.try_get("id")?).await;
+        tokio::spawn(verify::verify_then_retain(
+            state.clone(),
+            row.try_get("id")?,
+        ));
     }
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            let interval = i64::try_from(CONSOLIDATE_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+            if let Err(error) =
+                consolidate_due(&state, now_ms(), CONSOLIDATE_AFTER_VERIFIED, interval).await
+            {
+                tracing::warn!(error = %format!("{error:#}"), "attestation consolidation failed");
+            }
+            if let Err(error) = remove_rejected_due(&state).await {
+                tracing::warn!(error = %format!("{error:#}"), "removing rejected attestations failed");
+            }
+        }
+    });
     crate::catalog::vm::retry_deferred_ingests(state).await?;
     Ok(())
 }

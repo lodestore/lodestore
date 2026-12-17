@@ -2679,6 +2679,7 @@ dependencies = [
  "lodestore-format",
  "lodestore-policy",
  "lodestore-proto",
+ "lodestore-server",
  "lodestore-testkit",
  "opendal",
  "proptest",

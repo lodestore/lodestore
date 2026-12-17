@@ -148,6 +148,8 @@ pub struct AttestedSet {
     /// `locks/attest-*` objects that did not verify, with the reason. They are
     /// ignored; a planted one must not stop the server.
     pub rejected: Vec<(String, String)>,
+    /// The sizes of the objects in `objects`, summed.
+    pub accepted_bytes: u64,
     /// An object vanished between the listing and its read.
     pub incomplete: bool,
 }
@@ -199,6 +201,7 @@ pub async fn read_attestations<S: BlobStore>(store: &S, keys: &ReadKeys) -> Resu
                     out.upgrade_parts += 1;
                 }
                 out.sealed_provenance.extend(attestation.sealed_provenance);
+                out.accepted_bytes += bytes.len() as u64;
                 out.objects.push(entry.key);
             }
             Err(e @ (Error::Corrupt { .. } | Error::UnsupportedVersion { .. })) => {
@@ -499,6 +502,15 @@ pub async fn consolidate_attestations<S: BlobStore + BlobDelete + BlobPurge>(
     .await
 }
 
+const DELETE_REFUSED: &str = "could not delete ";
+
+/// True for the error of a consolidation that wrote its summary and then could not delete
+/// the objects it had read: a repeat would add one more full summary.
+#[must_use]
+pub fn kept_after_summary(error: &Error) -> bool {
+    matches!(error, Error::InvalidInput(message) if message.starts_with(DELETE_REFUSED))
+}
+
 async fn consolidate<S: BlobStore + BlobDelete + BlobPurge>(
     store: &S,
     keys: &ReadKeys,
@@ -554,7 +566,7 @@ async fn consolidate<S: BlobStore + BlobDelete + BlobPurge>(
     }
     if let Some((key, reason)) = failed.into_iter().next() {
         return Err(Error::InvalidInput(format!(
-            "could not delete {key}: {reason}"
+            "{DELETE_REFUSED}{key}: {reason}"
         )));
     }
     Ok(out)
@@ -571,6 +583,18 @@ mod tests {
     use crate::store::LocalFsStore;
 
     #[test]
+    fn attest_kept_after_summary_matches_only_the_refused_delete() {
+        let refused = Error::InvalidInput(format!("{DELETE_REFUSED}locks/attest-x: locked"));
+        assert!(kept_after_summary(&refused));
+        assert!(!kept_after_summary(&Error::Store(BlobError::backend(
+            "timeout"
+        ))));
+        assert!(!kept_after_summary(&Error::InvalidInput(
+            ATTESTATIONS_CHANGING.into()
+        )));
+    }
+
+    #[test]
     fn attest_provenance_parts_respect_both_limits() {
         let tiny = vec![vec![0u8; 1]; MAX_ATTEST_PROVENANCE + 1];
         let parts = provenance_parts(tiny, MAX_ATTEST_PROVENANCE);
@@ -583,6 +607,31 @@ mod tests {
         let parts = provenance_parts(big, MAX_ATTEST_PROVENANCE);
         assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1]);
         assert!(provenance_parts(Vec::new(), 3).is_empty());
+    }
+
+    #[tokio::test]
+    async fn attest_read_counts_only_the_bytes_whose_mac_verifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalFsStore::new(tmp.path().join("repo"));
+        let keys = ReadKeys::derive(MasterKey::from_bytes([1u8; 32]), [2u8; 16]);
+        let mut entropy = Entropy::from_rng(ChaCha20Rng::from_seed([7u8; 32]));
+        let mut honest = 0;
+        for n in 1u8..=2 {
+            let key = put_attestation(&store, &keys, &[[n; 32]], &[], Vec::new(), &mut entropy)
+                .await
+                .unwrap();
+            honest += store.stat(&key).await.unwrap().unwrap().size;
+        }
+        store
+            .put_if_absent(
+                &format!("{ATTEST_PREFIX}{}", "ab".repeat(16)),
+                bytes::Bytes::from(vec![9u8; 4096]),
+            )
+            .await
+            .unwrap();
+        let set = read_attestations(&store, &keys).await.unwrap();
+        assert_eq!((set.objects.len(), set.rejected.len()), (2, 1));
+        assert_eq!(set.accepted_bytes, honest);
     }
 
     #[tokio::test]

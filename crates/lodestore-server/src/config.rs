@@ -78,6 +78,8 @@ pub struct Config {
     #[serde(skip)]
     pub find: FindConfig,
     #[serde(skip)]
+    pub verify: VerifyConfig,
+    #[serde(skip)]
     pub agent_updates: AgentUpdateConfig,
     #[serde(skip)]
     pub grpc_public_address_defaulted: bool,
@@ -113,6 +115,23 @@ impl Default for FindConfig {
             max_matches: 1000,
             timeout: Duration::from_secs(600),
             cache_max_bytes: 1 << 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyConfig {
+    pub max_read_bytes: u64,
+    pub memory_bytes: u64,
+    pub max_concurrent: usize,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        VerifyConfig {
+            max_read_bytes: 1 << 40,
+            memory_bytes: 1 << 30,
+            max_concurrent: 8,
         }
     }
 }
@@ -263,6 +282,7 @@ impl Default for Config {
             demo_mode: false,
             demo: DemoConfig::default(),
             find: FindConfig::default(),
+            verify: VerifyConfig::default(),
             agent_updates: AgentUpdateConfig::default(),
             grpc_public_address_defaulted: true,
             notifications: NotificationsConfig::default(),
@@ -345,6 +365,7 @@ struct FileConfig {
     demo_mode: Option<bool>,
     notifications: FileNotifications,
     find: FileFind,
+    verify: FileVerify,
     agent_updates: FileAgentUpdates,
 }
 
@@ -363,6 +384,14 @@ struct FileFind {
     max_matches: Option<i64>,
     timeout_secs: Option<i64>,
     cache_max_mb: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileVerify {
+    max_read_gb: Option<i64>,
+    memory_mb: Option<i64>,
+    max_concurrent: Option<i64>,
 }
 
 fn positive_in(section: &str, key: &str, value: i64) -> anyhow::Result<u64> {
@@ -417,6 +446,32 @@ fn resolve_find(file: FileFind) -> anyhow::Result<FindConfig> {
             .context("find.cache_max_mb is too large")?;
     }
     Ok(find)
+}
+
+fn resolve_verify(file: FileVerify) -> anyhow::Result<VerifyConfig> {
+    let mut verify = VerifyConfig::default();
+    if let Some(v) = file.max_read_gb {
+        verify.max_read_bytes = positive_in("verify", "max_read_gb", v)?
+            .checked_mul(1 << 30)
+            .context("verify.max_read_gb is too large")?;
+    }
+    if let Some(v) = file.memory_mb {
+        let mb = positive_in("verify", "memory_mb", v)?;
+        anyhow::ensure!(
+            mb >= 65,
+            "verify.memory_mb must be at least 65, the largest object a verification reads"
+        );
+        verify.memory_bytes = mb
+            .checked_mul(1 << 20)
+            .filter(|bytes| *bytes <= tokio::sync::Semaphore::MAX_PERMITS as u64)
+            .context("verify.memory_mb is too large")?;
+    }
+    if let Some(v) = file.max_concurrent {
+        let n = positive_in("verify", "max_concurrent", v)?;
+        anyhow::ensure!(n <= 1024, "verify.max_concurrent must be at most 1024");
+        verify.max_concurrent = usize::try_from(n)?;
+    }
+    Ok(verify)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -686,6 +741,7 @@ impl Config {
         c.metrics_listen = args.metrics_listen.or(file.metrics_listen);
         c.demo_mode = args.demo_mode.or(file.demo_mode).unwrap_or(false);
         c.find = resolve_find(file.find)?;
+        c.verify = resolve_verify(file.verify)?;
         c.agent_updates = resolve_agent_updates(file.agent_updates)?;
         c.notifications.allow_private_targets = file.notifications.allow_private_targets;
         c.notifications.proxy = file.notifications.proxy.take();
@@ -984,6 +1040,41 @@ mod tests {
                 assert!(err.contains(key), "{key}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn verify_section_parses_and_rejects_bad_values() {
+        let defaults = load("", &[]).unwrap().verify;
+        assert_eq!(defaults.max_read_bytes, 1 << 40);
+        assert_eq!(defaults.memory_bytes, 1 << 30);
+        assert_eq!(defaults.max_concurrent, 8);
+
+        let c = load(
+            "verify:\n  max_read_gb: 2\n  memory_mb: 65\n  max_concurrent: 3",
+            &[],
+        )
+        .unwrap()
+        .verify;
+        assert_eq!(c.max_read_bytes, 2 << 30);
+        assert_eq!(c.memory_bytes, 65 << 20);
+        assert_eq!(c.max_concurrent, 3);
+
+        for key in ["max_read_gb", "memory_mb", "max_concurrent"] {
+            for value in ["0", "-1"] {
+                let err = chain(load(&format!("verify:\n  {key}: {value}"), &[]));
+                assert!(err.contains(key), "{key}: {err}");
+            }
+        }
+        for (key, value) in [
+            ("memory_mb", "64"),
+            ("max_concurrent", "1025"),
+            ("max_read_gb", "9223372036854775807"),
+            ("memory_mb", "9223372036854775807"),
+        ] {
+            let err = chain(load(&format!("verify:\n  {key}: {value}"), &[]));
+            assert!(err.contains(key), "{key}: {err}");
+        }
+        assert!(load("verify:\n  nope: 1", &[]).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use lodestore_format::attest::{consolidate_attestations, put_attestation, read_attestations};
+use lodestore_format::attest::{consolidate_attestations, put_attestation};
 use lodestore_format::check::is_data_error;
 use lodestore_format::crypto::{BlobId, Entropy};
 use lodestore_format::gc::compact::{compact_plan, write_compacted};
@@ -40,9 +40,10 @@ use crate::db::now_ms;
 use crate::grpc::registry::{CAP_GC, CAP_SHARD_LIMIT};
 use crate::jobs::ACTIVE_STATES;
 use crate::jobs::restore::RestoreRecord;
-use crate::maintenance::attest::verify::SWEEP;
+use crate::maintenance::attest::memo::forget_verified_packs;
+use crate::maintenance::attest::verify::repo_locks;
 use crate::maintenance::attest::{
-    ensure_upgraded, load_all_distrusted, load_verified, record_verified,
+    ensure_upgraded, load_all_distrusted, load_verified, record_verified, remove_rejected,
 };
 use crate::state::AppState;
 
@@ -806,6 +807,8 @@ async fn verifying(state: &AppState, cycle: &CycleRow) -> anyhow::Result<StepOut
     )
     .await?;
 
+    let locks = repo_locks(&cycle.repository_id);
+    let attest = locks.attest.lock().await;
     let revoked: HashSet<BlobId> = load_all_distrusted(state, &cycle.repository_id)
         .await
         .context("loading the distrusted shards")?
@@ -842,7 +845,17 @@ async fn verifying(state: &AppState, cycle: &CycleRow) -> anyhow::Result<StepOut
         consolidated.deleted
     );
     event(state, &cycle.id, "info", "attestations", &message).await;
+    sqlx::query(
+        "UPDATE repositories SET attest_consolidated_at = $1, attest_tick_paused_at = NULL \
+         WHERE id = $2",
+    )
+    .bind(now_ms())
+    .bind(&cycle.repository_id)
+    .execute(&state.db.pool)
+    .await
+    .context("recording the consolidation")?;
     remove_rejected_attestations(state, cycle, &source).await?;
+    drop(attest);
 
     refuse_old_agents(state, &cycle.repository_id).await?;
     refuse_foreign_marker(state, cycle, &source).await?;
@@ -868,40 +881,36 @@ async fn verifying(state: &AppState, cycle: &CycleRow) -> anyhow::Result<StepOut
 }
 
 /// Reports and deletes the `locks/attest-*` objects whose MAC does not verify
-/// under the server key: only a writer key planted them, and every reader
-/// ignores them. A valid attestation written meanwhile is never among them.
-/// A storage that refuses the delete (Object Lock) keeps the object; it stays
-/// ignored and is reported again next time.
+/// under the server key and that are older than the age margin: only a writer
+/// key planted them, and every reader ignores them. A valid attestation
+/// written meanwhile is never among them. A storage that refuses the delete
+/// (Object Lock) keeps the object; it stays ignored and is reported again next
+/// time. The caller holds the `attest` mutex of the repository.
 async fn remove_rejected_attestations(
     state: &AppState,
     cycle: &CycleRow,
     source: &OpenRepository,
 ) -> anyhow::Result<()> {
-    let set = read_attestations(&source.store, &source.keys)
-        .await
-        .context("reading the server attestations")?;
-    if set.rejected.is_empty() {
+    let outcome = remove_rejected(&source.store, &source.keys, now_ms()).await?;
+    if outcome.rejected.is_empty() {
         return Ok(());
     }
-    let mut removed = Vec::new();
-    for (key, reason) in &set.rejected {
-        tracing::warn!(cycle_id = %cycle.id, key, reason, "attestation does not verify");
-        let swept = sweep_object(&source.store, key, 0).await;
-        match swept.failed.first() {
-            None => removed.push(key.as_str()),
-            Some((_, error)) => tracing::warn!(key, error, "removing a forged attestation failed"),
-        }
-    }
-    let message = format!(
+    let mut message = format!(
         "{} attestation object(s) did not verify under the server key and were ignored; \
          removed: {}.",
-        set.rejected.len(),
-        if removed.is_empty() {
+        outcome.rejected.len(),
+        if outcome.removed.is_empty() {
             "none".to_string()
         } else {
-            removed.join(", ")
+            outcome.removed.join(", ")
         }
     );
+    if outcome.kept_young > 0 {
+        message.push_str(&format!(
+            " Kept for now: {} written in the last 10 minutes.",
+            outcome.kept_young
+        ));
+    }
     event(
         state,
         &cycle.id,
@@ -1167,7 +1176,8 @@ async fn sweeping(state: &AppState, cycle: &CycleRow, now_ms: i64) -> anyhow::Re
 
     let marker = own_marker(&source, &gc_id).await?;
     if let Some(marker) = &marker {
-        let _verifications = SWEEP.write().await;
+        let locks = repo_locks(&cycle.repository_id);
+        let _verifications = locks.sweep.write().await;
         let resurrected: HashSet<String> = cycle.resurrected.iter().cloned().collect();
         let doomed: HashSet<BlobId> = marker
             .candidate_packs
@@ -1197,6 +1207,9 @@ async fn sweeping(state: &AppState, cycle: &CycleRow, now_ms: i64) -> anyhow::Re
             .await
             .context("checking that no index names a pack that is going")?;
         refuse_old_shard_readers(state, &cycle.repository_id, &doomed, &unchecked).await?;
+        forget_verified_packs(state, &cycle.repository_id, &doomed)
+            .await
+            .context("forgetting the verified packs that are going")?;
         let packs = pack_sizes(store, &doomed).await?;
         let out = sweep_packs(store, &packs).await;
         check(&out)?;
