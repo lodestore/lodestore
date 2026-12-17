@@ -53,7 +53,7 @@ The agent's bucket policy already lets it read under `locks/` (it reads the clea
 
 ### What each side checks
 
-The server and `lode`, holding the master key, read every `locks/attest-*` object, drop those whose MAC does not verify (they are reported and ignored, because a planted object must not stop the server; a cleanup cycle then deletes them), and use the rest. The agent cannot verify a MAC. For the agent an attestation is a hint for deduplication; the boundary of trust is the server-side check and the collector, described in the threat model.
+The server and `lode`, holding the master key, read every `locks/attest-*` object, drop those whose MAC does not verify (they are reported and ignored, because a planted object must not stop the server; the server deletes them after a check has seen them, once they are older than 10 minutes, and a cleanup cycle deletes them too), and use the rest. The agent cannot verify a MAC. For the agent an attestation is a hint for deduplication; the boundary of trust is the server-side check and the collector, described in the threat model.
 
 On a local-folder repository the agent can write into `locks/`. The MAC stops it from forging an attestation, but it does not stop deletion of attestations or re-planting of old ones. The consequences, and the server's refusal to sign again a repository that has attestations without marker `1`, are described in the threat model.
 
@@ -66,7 +66,7 @@ On a local-folder repository the agent can write into `locks/`. The MAC stops it
 - Only a holder of the master key writes and verifies attestations; a writer-keys holder can add objects under `locks/attest-` but they never verify.
 - The format of the attestation is part of the repository format from this version on; the context strings and the frame layout are fixed forever.
 - A repository that is never upgraded has no attestations, and the 0.1 behaviour is unchanged.
-- The cost is one small object per upgrade or consolidation step, listed with the other lock objects.
+- The cost is one small object per upgrade or consolidation step, listed with the other lock objects. The server consolidates by itself once at least 128 backups have been verified since the last merge and an hour has passed, and a cleanup cycle consolidates too. When the storage refuses the deletion after a merge, the server stops merging that repository until a cleanup cycle has merged it. On a versioned bucket with Object Lock a merge hides the merged objects behind delete markers, and the versions, summaries included, are kept for the whole lock period.
 
 ## Alternatives considered
 
