@@ -29,10 +29,11 @@ use lodestore_format::store::{
 };
 use lodestore_format::tree::encode_tree;
 use lodestore_format::verify_snapshot::{
-    KnownShards, MemoryMemo, PackFrames, SnapshotCheck, VerifyMemo, check_snapshot_resolves,
-    check_snapshot_resolves_with, pack_key_digest, snapshot_index_refs, verify_shard,
-    verify_shard_with,
+    KnownShards, MAX_LIES_PER_PASS, MemoryMemo, PackFrames, SnapshotCheck, VerifyMemo, VerifyPass,
+    check_snapshot_resolves, check_snapshot_resolves_with, pack_key_digest, snapshot_index_refs,
+    verify_pass, verify_shard, verify_shard_with,
 };
+use lodestore_format::verify_snapshot_reference as old;
 
 const FILE: &[(&str, u8, usize)] = &[("f", 1, 1000)];
 
@@ -1109,4 +1110,232 @@ async fn verify_cache_snapshot_read_does_not_list() {
     .unwrap();
     assert_eq!(spy.lists_under("snapshots/"), 0);
     assert_eq!(spy.stats_of(&snapshot_object_key(&out.snapshot_id)), 1);
+}
+
+/// What the loop of `verify_job` at 318f1e80 decided, over the frozen module.
+struct OldPass {
+    verified: HashSet<BlobId>,
+    lies: Vec<(BlobId, String)>,
+    check: Option<(u64, u64, Vec<BlobId>, Vec<BlobId>)>,
+}
+
+async fn old_pass<S: BlobStore>(
+    store: &S,
+    keys: &lodestore_format::keys::ReadKeys,
+    snapshot: &BlobId,
+    refs: &[BlobId],
+    mut verified: HashSet<BlobId>,
+    attested: &HashSet<BlobId>,
+) -> Result<OldPass, Error> {
+    let mut lies = Vec::new();
+    let mut seen = HashSet::new();
+    for shard in refs {
+        if verified.contains(shard) || !seen.insert(*shard) {
+            continue;
+        }
+        if lies.len() >= MAX_LIES_PER_PASS {
+            break;
+        }
+        match old::verify_shard(store, keys, shard).await {
+            Ok(Some(_)) => {
+                verified.insert(*shard);
+            }
+            Ok(None) => {}
+            Err(error) if is_data_error(&error) => lies.push((*shard, error.to_string())),
+            Err(error) if lies.is_empty() => return Err(error),
+            Err(_) => break,
+        }
+    }
+    if !lies.is_empty() {
+        return Ok(OldPass {
+            verified,
+            lies,
+            check: None,
+        });
+    }
+    let c = old::check_snapshot_resolves(store, keys, snapshot, &verified, attested).await?;
+    verified.extend(c.newly_verified.iter().copied());
+    Ok(OldPass {
+        verified,
+        lies,
+        check: Some((c.trees, c.data_blobs, c.newly_verified, c.lying)),
+    })
+}
+
+/// `verify_pass` and the old loop agree; returns the new pass.
+async fn same_pass<S: BlobStore>(
+    fx: &Fx,
+    store: &S,
+    snapshot: &BlobId,
+    refs: &[BlobId],
+    attested: &HashSet<BlobId>,
+) -> Result<VerifyPass, Error> {
+    let keys = fx.repo.read_keys();
+    let old = old_pass(store, keys, snapshot, refs, HashSet::new(), attested).await;
+    let memo = MemoryMemo::new(HashSet::new());
+    let new = verify_pass(store, keys, snapshot, refs, &memo, attested).await;
+    match (old, &new) {
+        (Ok(o), Ok(n)) => {
+            assert_eq!(o.lies, n.lies);
+            let got = n.check.as_ref().map(|c| {
+                (
+                    c.trees,
+                    c.data_blobs,
+                    c.newly_verified.clone(),
+                    c.lying.clone(),
+                )
+            });
+            assert_eq!(o.check, got);
+            assert_eq!(memo.verified(), o.verified);
+            assert!(n.verified.is_subset(&o.verified));
+        }
+        (Err(o), Err(n)) => {
+            assert_eq!(is_data_error(&o), is_data_error(n));
+            assert_eq!(o.to_string(), n.to_string());
+        }
+        (o, n) => panic!(
+            "the old loop says {:?}, verify_pass says {n:?}",
+            o.map(|_| ())
+        ),
+    }
+    new
+}
+
+/// A shard that names a pack which is not in the bucket.
+async fn lying_shard(fx: &Fx, shard: &pb::IndexShard) -> BlobId {
+    let mut record = shard.packs[0].clone();
+    record.pack_id = vec![7; 32];
+    plant_shard(
+        &fx.store,
+        &attacker_keys(&fx.repo),
+        vec![record],
+        Vec::new(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn verify_pass_matches_the_old_loop() {
+    let fx = Fx::new().await;
+    let out = fx.backup("a", FILE).await;
+    let named = refs(&fx, &out.snapshot_id).await;
+    let pass = same_pass(&fx, &fx.store, &out.snapshot_id, &named, &HashSet::new())
+        .await
+        .unwrap();
+    assert!(pass.lies.is_empty());
+    assert!(pass.check.is_some());
+    assert!(named.iter().all(|s| pass.verified.contains(s)));
+
+    let fx = Fx::new().await;
+    let (raw, named, shard_a) = snapshot_over_earlier_shards(&fx).await;
+    let pass = same_pass(&fx, &fx.store, &raw, &named, &set(shard_a.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        set(pass.check.unwrap().newly_verified),
+        set(shard_a.clone())
+    );
+    assert!(shard_a.iter().all(|s| pass.verified.contains(s)));
+
+    let fx = Fx::new().await;
+    let (snapshot, forged) = snapshot_over_forged_shard(&fx).await;
+    let named = refs(&fx, &snapshot).await;
+    let pass = same_pass(&fx, &fx.store, &snapshot, &named, &HashSet::new())
+        .await
+        .unwrap();
+    assert!(pass.lies.iter().any(|(id, _)| *id == forged));
+    assert!(pass.check.is_none());
+}
+
+#[tokio::test]
+async fn verify_pass_skips_repeats_and_collects_every_liar() {
+    let fx = Fx::new().await;
+    let (id, shard) = honest_shard(&fx).await;
+    let snapshot = fx.sources.borrow().keys().next().copied().unwrap();
+    let bad = lying_shard(&fx, &shard).await;
+    let worse = lying_shard(&fx, &shard).await;
+    assert_ne!(bad, worse);
+
+    let pass = same_pass(&fx, &fx.store, &snapshot, &[id, id], &HashSet::new())
+        .await
+        .unwrap();
+    assert!(pass.lies.is_empty() && pass.check.is_some());
+
+    let pass = same_pass(
+        &fx,
+        &fx.store,
+        &snapshot,
+        &[bad, bad, id, worse],
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
+    let liars: Vec<BlobId> = pass.lies.iter().map(|(id, _)| *id).collect();
+    assert_eq!(liars, vec![bad, worse]);
+    assert!(pass.check.is_none());
+    assert!(pass.verified.contains(&id));
+}
+
+#[tokio::test]
+async fn verify_pass_stops_collecting_at_the_limit() {
+    let fx = Fx::new().await;
+    let (_, shard) = honest_shard(&fx).await;
+    let snapshot = fx.sources.borrow().keys().next().copied().unwrap();
+    let mut liars = Vec::new();
+    for _ in 0..MAX_LIES_PER_PASS + 6 {
+        liars.push(lying_shard(&fx, &shard).await);
+    }
+    let pass = same_pass(&fx, &fx.store, &snapshot, &liars, &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(pass.lies.len(), MAX_LIES_PER_PASS);
+    assert!(pass.check.is_none());
+}
+
+#[tokio::test]
+async fn verify_pass_store_error_stops_the_loop() {
+    let fx = Fx::new().await;
+    let (id, shard) = honest_shard(&fx).await;
+    let snapshot = fx.sources.borrow().keys().next().copied().unwrap();
+    let pack: BlobId = shard.packs[0].pack_id.as_slice().try_into().unwrap();
+    let store = Refusing {
+        inner: &fx.store,
+        key: pack_object_key(&pack),
+    };
+
+    let err = same_pass(&fx, &store, &snapshot, &[id], &HashSet::new())
+        .await
+        .unwrap_err();
+    assert!(!is_data_error(&err), "{err}");
+
+    let bad = lying_shard(&fx, &shard).await;
+    let pass = same_pass(&fx, &store, &snapshot, &[bad, id], &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(pass.lies.len(), 1);
+    assert!(pass.check.is_none());
+}
+
+#[tokio::test]
+async fn verify_pass_records_what_it_verified() {
+    let fx = Fx::new().await;
+    let (raw, named, shard_a) = snapshot_over_earlier_shards(&fx).await;
+    let memo = MemoryMemo::new(HashSet::new());
+    let pass = verify_pass(
+        &fx.store,
+        fx.repo.read_keys(),
+        &raw,
+        &named,
+        &memo,
+        &set(shard_a.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(memo.verified(), pass.verified);
+    assert!(
+        named
+            .iter()
+            .chain(&shard_a)
+            .all(|s| memo.verified().contains(s))
+    );
 }
