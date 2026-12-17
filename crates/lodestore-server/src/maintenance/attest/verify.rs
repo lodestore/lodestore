@@ -430,7 +430,28 @@ async fn verify_job(
         Err(error) => return Ok(classify(&error)),
     }
 
-    let attested = match read_attestations_complete(store, keys).await {
+    // Objects planted in `locks/` are read in full before their MAC is checked; they spend this
+    // ceiling, not the budget of the job, and only the bytes of honest attestations are charged.
+    let attest_budget = Arc::new(ReadBudget::new(state.config.verify.max_read_bytes));
+    let attest_store = Metered::new(
+        &source.store,
+        attest_budget.clone(),
+        state.verify_memory.clone(),
+        state.config.verify.memory_bytes,
+    );
+    let read = read_attestations_complete(&attest_store, keys).await;
+    let rejected = read.as_ref().is_ok_and(|set| !set.rejected.is_empty());
+    if rejected || attest_budget.exceeded() {
+        mark_rejected(state, repository).await;
+    }
+    if attest_budget.exceeded() {
+        return Ok(Verdict::Retry(
+            "attestation objects in locks/ that do not verify under the server key exceed \
+             verify.max_read_gb; the server removes them and tries again"
+                .into(),
+        ));
+    }
+    let attested = match read {
         Ok(set) => {
             for (key, reason) in &set.rejected {
                 tracing::warn!(
@@ -440,6 +461,7 @@ async fn verify_job(
                     "ignoring an attestation that does not verify"
                 );
             }
+            budget.charge(set.accepted_bytes);
             set.shards
         }
         Err(error) => return Ok(classify(&error)),
@@ -507,6 +529,18 @@ async fn verify_job(
         return Ok(Verdict::Retry(error.to_string()));
     }
     Ok(Verdict::Verified)
+}
+
+/// Best effort: the verdict stands when the database refuses the row; the next check marks again.
+async fn mark_rejected(state: &AppState, repository: &str) {
+    let marked = sqlx::query("UPDATE repositories SET attest_rejected_at = $1 WHERE id = $2")
+        .bind(now_ms())
+        .bind(repository)
+        .execute(&state.db.pool)
+        .await;
+    if let Err(error) = marked {
+        tracing::warn!(repository, %error, "marking a repository with rejected attestations failed");
+    }
 }
 
 /// Best effort: the verdict stands even when the database refuses the row,
