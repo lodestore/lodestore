@@ -79,7 +79,8 @@ pub async fn verify_then_retain(state: AppState, job_id: String) {
 
 /// Waits for or runs the verification of the snapshot of `job_id` and answers
 /// with its outcome. A verification already running is waited for, not repeated.
-/// `Retry` when the deadline passes first or the check has to be tried again.
+/// `Retry` when the deadline passes first or the check has to be tried again. A check this
+/// call started runs to its end after the deadline; dropping it would leave the job `running`.
 pub async fn verify_now(state: &AppState, job_id: &str, deadline: Duration) -> Verdict {
     let end = tokio::time::Instant::now() + deadline;
     let mut ran = false;
@@ -93,9 +94,14 @@ pub async fn verify_now(state: &AppState, job_id: &str, deadline: Duration) -> V
             Some("failed") => return Verdict::Failed(VERIFICATION_FAILED.into()),
             Some("pending") if !ran => {
                 ran = true;
-                match tokio::time::timeout_at(end, run_one(state, job_id)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => return Verdict::Retry(format!("{error:#}")),
+                let handle = tokio::spawn({
+                    let (state, job_id) = (state.clone(), job_id.to_owned());
+                    async move { run_one(&state, &job_id).await }
+                });
+                match tokio::time::timeout_at(end, handle).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(error))) => return Verdict::Retry(format!("{error:#}")),
+                    Ok(Err(error)) => return Verdict::Retry(error.to_string()),
                     Err(_) => {
                         return Verdict::Retry("the verification did not finish in time".into());
                     }

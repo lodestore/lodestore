@@ -25,12 +25,14 @@ use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::source::{self, Meta, SourceKey};
 use lodestore_format::store::{BlobError, BlobStore, ListEntry, LocalFsStore, put_named};
 use lodestore_format::verify_snapshot::snapshot_index_refs;
+use lodestore_format::verify_snapshot::{PackFrames, VerifyMemo};
 use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::alerts::inputs::gather;
 use lodestore_server::catalog::retention::{after_backup, plan_policy};
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::config::Config;
 use lodestore_server::db::now_ms;
+use lodestore_server::maintenance::attest::memo::DbMemo;
 use lodestore_server::maintenance::attest::verify::{
     SWEEP, Verdict, verify_now, verify_then_retain,
 };
@@ -86,12 +88,16 @@ impl Env {
     }
 
     async fn host(&self) {
+        self.host_named(HOST).await;
+    }
+
+    async fn host_named(&self, id: &str) {
         sqlx::query(
             "INSERT INTO agents (id, hostname, repository_id, labels_json, os, arch, version, \
              status, enrolled_at, cert_serial, cert_issued_at, cert_not_after, last_seen_at) \
              VALUES ($1, $1, $2, '[]', 'linux', 'x86_64', '0.1.0', 'active', $3, 'serial', $3, $4, $3)",
         )
-        .bind(HOST)
+        .bind(id)
         .bind(&self.repo)
         .bind(now_ms() - 3_600_000)
         .bind(now_ms() + 86_400_000_000)
@@ -2038,5 +2044,358 @@ async fn attest_verify_limit_yields_to_a_lie() {
         }
         assert!(seen_lie, "the planted shard was never found");
         env.ts.stop().await;
+    }
+}
+
+const HOSTS: [&str; 4] = ["h1", "h2", "h3", "h4"];
+
+impl Env {
+    async fn more_hosts(&self) {
+        for host in &HOSTS[1..] {
+            self.host_named(host).await;
+        }
+    }
+
+    async fn files_job(&self, host: &str, job: &str) {
+        let snapshot = self.snapshot_on(host, job, None, None).await;
+        self.job_row(host, job, &snapshot, "pending").await;
+    }
+
+    async fn guest_job(&self, host: &str, job: &str, n: usize) {
+        let key = format!("proxmox-vm/pve1/{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111");
+        let snapshot = self.snapshot_on(host, job, claim(&key), None).await;
+        let meta = format!(r#"{{"vmid":"{}"}}"#, 100 + n);
+        self.job_on(host, job, &snapshot, &key, Some(&meta)).await;
+    }
+
+    async fn verify_state(&self, job: &str) -> Option<String> {
+        self.column(job, "verify_state").await
+    }
+
+    async fn all_verified(&self, jobs: &[String]) -> bool {
+        for job in jobs {
+            if self.verify_state(job).await.as_deref() != Some("verified") {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn pack_rows(&self) -> Vec<(String, i64, i64, Option<String>, Vec<u8>)> {
+        sqlx::query(
+            "SELECT pack_id, pack_size, modified_ms, etag, frames FROM verified_packs \
+             WHERE repository_id = $1 ORDER BY pack_id",
+        )
+        .bind(&self.repo)
+        .fetch_all(self.pool())
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.try_get("pack_id").unwrap(),
+                r.try_get("pack_size").unwrap(),
+                r.try_get("modified_ms").unwrap(),
+                r.try_get("etag").unwrap(),
+                r.try_get("frames").unwrap(),
+            )
+        })
+        .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_parent_wait_does_not_cancel_the_check() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let (snapshot_id, _) = env.snapshot("parent", Plant::None).await;
+        env.job("j1", &snapshot_id, "pending").await;
+
+        let verdict = verify_now(env.ts.state(), "j1", Duration::from_millis(1)).await;
+        assert!(matches!(verdict, Verdict::Retry(_)), "{verdict:?}");
+
+        assert!(
+            wait_until(WAIT, || async {
+                env.verify_state("j1").await.as_deref() == Some("verified")
+            })
+            .await,
+            "{}",
+            backend.name()
+        );
+        let verdict = verify_now(env.ts.state(), "j1", Duration::from_secs(10)).await;
+        assert_eq!(verdict, Verdict::Verified);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pool_of_one_pack_serves_many() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.memory_bytes = 65 << 20).await;
+        env.more_hosts().await;
+        env.upgrade().await;
+        let mut jobs = Vec::new();
+        for (n, host) in HOSTS.iter().enumerate() {
+            let files = format!("files-{n}");
+            env.files_job(host, &files).await;
+            let guest = format!("guest-{n}");
+            env.guest_job(host, &guest, n + 1).await;
+            jobs.extend([files, guest]);
+        }
+        let tasks: Vec<_> = jobs
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(env.ts.state().clone(), job.clone())))
+            .collect();
+        for task in tasks {
+            tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        }
+        assert!(env.all_verified(&jobs).await, "{}", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_cache_records_opened_packs() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let (snapshot_id, _) = env.snapshot("cache", Plant::None).await;
+        env.job("j1", &snapshot_id, "pending").await;
+
+        env.verify("j1").await;
+
+        assert_eq!(env.verify_state("j1").await.as_deref(), Some("verified"));
+        let keys = env.server_keys().await;
+        let snapshot = parse_hex32(&snapshot_id).unwrap();
+        let mut packs = BTreeSet::new();
+        for shard in snapshot_index_refs(&env.store, &keys, &snapshot)
+            .await
+            .unwrap()
+        {
+            let bytes = BlobStore::get(&env.store, &index_object_key(&shard))
+                .await
+                .unwrap();
+            let shard = open_shard(keys.k_idx(), keys.repo_id(), &shard, &bytes).unwrap();
+            packs.extend(
+                shard
+                    .packs
+                    .iter()
+                    .map(|p| hex32(&p.pack_id.as_slice().try_into().unwrap())),
+            );
+        }
+        let rows = env.pack_rows().await;
+        assert_eq!(
+            rows.iter().map(|r| r.0.clone()).collect::<BTreeSet<_>>(),
+            packs,
+            "{}",
+            backend.name()
+        );
+        for (pack, size, modified_ms, etag, frames) in &rows {
+            let meta = env
+                .store
+                .stat(&pack_object_key(&parse_hex32(pack).unwrap()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(u64::try_from(*size).unwrap(), meta.size);
+            assert_eq!(Some(*modified_ms), meta.modified_ms);
+            assert_eq!(*etag, None);
+            assert!(!frames.is_empty() && frames.len() % 45 == 0);
+        }
+
+        let (again, _) = env.snapshot("cache", Plant::None).await;
+        env.job("j2", &again, "pending").await;
+        env.verify("j2").await;
+        assert_eq!(env.verify_state("j2").await.as_deref(), Some("verified"));
+        let after = env.pack_rows().await;
+        assert!(
+            rows.iter().all(|row| after.contains(row)),
+            "{}",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_cache_memo_answers_in_batches() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let state = env.ts.state();
+        let memo = DbMemo::new(state, &env.repo);
+        let ids: Vec<BlobId> = (0..1200u32)
+            .map(|i| {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_le_bytes());
+                id
+            })
+            .collect();
+        let known = [ids[3], ids[600], ids[1199]];
+        record_verified(state, &env.repo, &known).await.unwrap();
+        let answered = memo.verified_among(&ids).await.unwrap();
+        assert_eq!(answered, known.iter().copied().collect::<HashSet<_>>());
+
+        let pack = [9u8; 32];
+        memo.add_pack_frames(
+            &pack,
+            PackFrames {
+                pack_size: 77,
+                key_digest: [5; 32],
+                modified_ms: 1234,
+                etag: Some("x".into()),
+                entries: vec![[1; 45], [2; 45]],
+            },
+        )
+        .await
+        .unwrap();
+        let back = memo.pack_frames(&pack).await.unwrap().unwrap();
+        assert_eq!(back.etag.as_deref(), Some("x"));
+        assert_eq!((back.pack_size, back.modified_ms), (77, 1234));
+        sqlx::query("UPDATE verified_packs SET frames = $1 WHERE pack_id = $2")
+            .bind(vec![0u8; 44])
+            .bind(hex32(&pack))
+            .execute(env.pool())
+            .await
+            .unwrap();
+        assert_eq!(memo.pack_frames(&pack).await.unwrap(), None);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_cache_last_write_wins_without_false_hits() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let memo = DbMemo::new(env.ts.state(), &env.repo);
+        let pack = [7u8; 32];
+        let frames = |entries: Vec<[u8; 45]>| PackFrames {
+            pack_size: 10,
+            key_digest: [1; 32],
+            modified_ms: 5,
+            etag: None,
+            entries,
+        };
+        memo.add_pack_frames(&pack, frames(vec![[1; 45], [2; 45]]))
+            .await
+            .unwrap();
+        memo.add_pack_frames(&pack, frames(vec![[3; 45], [4; 45]]))
+            .await
+            .unwrap();
+
+        let stored = memo.pack_frames(&pack).await.unwrap().unwrap();
+        assert_eq!(stored.entries, vec![[3; 45], [4; 45]]);
+        assert!(!stored.contains_all(&[[1u8; 45], [2u8; 45]].concat()));
+        assert!(stored.contains_all(&[[3u8; 45], [4u8; 45]].concat()));
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_slots_bound_concurrent_verifications() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.max_concurrent = 2).await;
+        env.more_hosts().await;
+        env.upgrade().await;
+        let jobs: Vec<String> = (0..6).map(|n| format!("slot-{n}")).collect();
+        for (n, job) in jobs.iter().enumerate() {
+            env.files_job(HOSTS[n % 3], job).await;
+        }
+        let state = env.ts.state().clone();
+        let held = state
+            .verify_slots
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for job in &jobs[..4] {
+            tasks.push(tokio::spawn(verify_then_retain(state.clone(), job.clone())));
+        }
+        for job in &jobs[4..] {
+            let verdict = verify_now(&state, job, Duration::from_millis(300)).await;
+            assert!(matches!(verdict, Verdict::Retry(_)), "{verdict:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for job in &jobs {
+            assert_eq!(
+                env.verify_state(job).await.as_deref(),
+                Some("running"),
+                "{job}"
+            );
+        }
+        assert_eq!(
+            state.verify_memory.available_permits() as u64,
+            state.config.verify.memory_bytes
+        );
+
+        drop(held);
+        assert!(
+            wait_until(WAIT, || env.all_verified(&jobs)).await,
+            "{}",
+            backend.name()
+        );
+        for task in tasks {
+            task.await.unwrap();
+        }
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_slots_cover_vm_disk_records() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.max_concurrent = 1).await;
+        env.more_hosts().await;
+        env.upgrade().await;
+        let mut jobs = Vec::new();
+        for (n, host) in HOSTS.iter().enumerate() {
+            let job = format!("vm-{n}");
+            env.guest_job(host, &job, n + 1).await;
+            jobs.push(job);
+        }
+        let tasks: Vec<_> = jobs
+            .iter()
+            .map(|job| tokio::spawn(verify_then_retain(env.ts.state().clone(), job.clone())))
+            .collect();
+        for task in tasks {
+            tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        }
+        assert!(env.all_verified(&jobs).await, "{}", backend.name());
+        assert_eq!(lodestore_server::catalog::vm::ingest_peak(), 1);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_limit_keeps_what_was_checked() {
+    for backend in backends() {
+        let mut limit = 8192u64;
+        let mut kept = false;
+        while limit <= 8 << 20 && !kept {
+            let env = Env::new(&backend).await;
+            env.upgrade().await;
+            let (snapshot_id, _) = env.snapshot("kept", Plant::None).await;
+            env.job("j1", &snapshot_id, "pending").await;
+            let state = state_with(env.ts.state(), |c| c.verify.max_read_bytes = limit);
+
+            verify_then_retain(state, "j1".into()).await;
+
+            let code = env.column("j1", "error_code").await;
+            if code.as_deref() == Some("verification_read_limit") {
+                kept = !env.pack_rows().await.is_empty();
+                assert_unsigned_and_out_of_retention(&env, &snapshot_id).await;
+            } else {
+                assert_eq!(env.verify_state("j1").await.as_deref(), Some("verified"));
+            }
+            env.ts.stop().await;
+            limit *= 2;
+        }
+        assert!(
+            kept,
+            "{}: no budget stopped after the first pack",
+            backend.name()
+        );
     }
 }
