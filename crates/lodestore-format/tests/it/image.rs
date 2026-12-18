@@ -1073,7 +1073,7 @@ fn image_source_keys() {
         assert!(SourceKey::parse(text).is_err(), "{text}");
     }
     assert_eq!(SourceType::parse("image").unwrap(), SourceType::Image);
-    assert_eq!(SourceType::ALL.len(), 7);
+    assert_eq!(SourceType::ALL.len(), 8);
     assert_eq!(SourceType::ALL.last(), Some(&SourceType::Image));
     assert_eq!(SourceType::Image.as_str(), "image");
 }
