@@ -15,7 +15,7 @@
 //! what an agent wrote into a bucket, so every parser takes bytes, never
 //! panics, and refuses what it does not know.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::error::{Error, Result};
@@ -308,4 +308,416 @@ pub fn check_segment_header(
         return Err(HeaderMismatch::Sysid);
     }
     Ok(())
+}
+
+fn dec_u32(text: &str) -> Option<u32> {
+    let canonical = !text.is_empty()
+        && text.bytes().all(|c| c.is_ascii_digit())
+        && (text.len() == 1 || !text.starts_with('0'));
+    if canonical { text.parse().ok() } else { None }
+}
+
+fn dec_digits(digits: &[u8]) -> Option<i64> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    digits.iter().try_fold(0i64, |acc, &c| {
+        acc.checked_mul(10)?.checked_add(i64::from(c - b'0'))
+    })
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.ffffff] ZONE` as PostgreSQL prints the times of a
+/// backup, in milliseconds since the Unix epoch. The zone is `UTC`, `GMT` or
+/// a numeric offset (`+03`, `-0530`); a zone by name (`CET`) cannot be told
+/// from the text alone, and gives `None`.
+pub fn parse_pg_time(text: &str) -> Option<i64> {
+    let mut parts = text.split(' ');
+    let (date, time, zone) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let date = date.as_bytes();
+    if date.len() != 10 || date.get(4) != Some(&b'-') || date.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year = dec_digits(date.get(..4)?)?;
+    let month = dec_digits(date.get(5..7)?)?;
+    let day = dec_digits(date.get(8..)?)?;
+    if year < 1 || !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    let time = time.as_bytes();
+    if time.get(2) != Some(&b':') || time.get(5) != Some(&b':') {
+        return None;
+    }
+    let hour = dec_digits(time.get(..2)?)?;
+    let minute = dec_digits(time.get(3..5)?)?;
+    let second = dec_digits(time.get(6..8)?)?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let millis = match time.get(8..)? {
+        [] => 0,
+        [b'.', fraction @ ..] if (1..=6).contains(&fraction.len()) => {
+            dec_digits(fraction)?;
+            (0..3).try_fold(0i64, |acc, i| {
+                let digit = fraction.get(i).map_or(Some(0), |c| dec_digits(&[*c]))?;
+                Some(acc * 10 + digit)
+            })?
+        }
+        _ => return None,
+    };
+    let offset = match zone.as_bytes() {
+        b"UTC" | b"GMT" => 0,
+        [sign @ (b'+' | b'-'), digits @ ..] => {
+            let (hours, minutes) = match digits.len() {
+                2 => (dec_digits(digits)?, 0),
+                4 => (dec_digits(digits.get(..2)?)?, dec_digits(digits.get(2..)?)?),
+                _ => return None,
+            };
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let seconds = hours * 3600 + minutes * 60;
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
+    Some((seconds - offset) * 1000 + millis)
+}
+
+const LABEL_KEYS: [&str; 12] = [
+    "START WAL LOCATION",
+    "STOP WAL LOCATION",
+    "CHECKPOINT LOCATION",
+    "BACKUP METHOD",
+    "BACKUP FROM",
+    "START TIME",
+    "LABEL",
+    "START TIMELINE",
+    "STOP TIME",
+    "STOP TIMELINE",
+    "INCREMENTAL FROM LSN",
+    "INCREMENTAL FROM TLI",
+];
+const STOP_KEYS: [&str; 3] = ["STOP WAL LOCATION", "STOP TIME", "STOP TIMELINE"];
+
+/// The fields of a `backup_label`, as `pg_backup_stop` returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupLabel {
+    pub start_lsn: Lsn,
+    pub start_file: String,
+    pub start_tli: u32,
+    pub checkpoint_lsn: Lsn,
+    pub method: String,
+    pub from_primary: bool,
+    pub start_time_ms: Option<i64>,
+    pub label: String,
+}
+
+/// A `.backup` file: the label of the backup and where it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFile {
+    pub label: BackupLabel,
+    pub stop_lsn: Lsn,
+    pub stop_file: String,
+    pub stop_tli: u32,
+    pub stop_time_ms: Option<i64>,
+}
+
+type Fields<'a> = BTreeMap<&'a str, &'a str>;
+
+fn key_values<'a>(object: &'static str, bytes: &'a [u8], max: usize) -> Result<Fields<'a>> {
+    if bytes.len() > max {
+        return Err(bad(object, format!("larger than {max} bytes")));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| bad(object, "not UTF-8"))?;
+    let body = text
+        .strip_suffix('\n')
+        .ok_or_else(|| bad(object, "the last line is not terminated"))?;
+    let mut fields = Fields::new();
+    for line in body.split('\n') {
+        let (key, value) = line
+            .split_once(": ")
+            .ok_or_else(|| bad(object, "a line is not `KEY: value`"))?;
+        if !LABEL_KEYS.contains(&key) {
+            return Err(bad(object, format!("unknown key `{key}`")));
+        }
+        if fields.insert(key, value).is_some() {
+            return Err(bad(object, format!("`{key}` is given twice")));
+        }
+    }
+    Ok(fields)
+}
+
+fn field<'a>(object: &'static str, fields: &Fields<'a>, key: &str) -> Result<&'a str> {
+    fields
+        .get(key)
+        .copied()
+        .ok_or_else(|| bad(object, format!("`{key}` is missing")))
+}
+
+fn timeline(object: &'static str, text: &str) -> Result<u32> {
+    dec_u32(text)
+        .filter(|tli| *tli != 0)
+        .ok_or_else(|| bad(object, "a timeline is not a number from 1"))
+}
+
+/// `X/X (file NAME)`; the file has to be the segment of the position on the
+/// timeline, when the size of the segments is known.
+fn location(
+    object: &'static str,
+    text: &str,
+    tli: u32,
+    seg_size: Option<u64>,
+) -> Result<(Lsn, String)> {
+    let (lsn, file) = text
+        .split_once(' ')
+        .and_then(|(lsn, rest)| Some((Lsn::parse(lsn)?, rest.strip_prefix("(file ")?)))
+        .and_then(|(lsn, rest)| Some((lsn, rest.strip_suffix(')')?)))
+        .ok_or_else(|| bad(object, "a location is not `X/X (file NAME)`"))?;
+    let fits = match seg_size {
+        Some(size) => valid_seg_size(size) && file == walfile_name(tli, segno_of(lsn, size), size),
+        None => {
+            file.len() == 24
+                && file.bytes().all(|c| hex_digit(c).is_some())
+                && hex_u32(file.as_bytes().get(..8).unwrap_or_default()) == Some(tli)
+        }
+    };
+    if !fits {
+        return Err(bad(object, "the file of a location is not its segment"));
+    }
+    Ok((lsn, file.to_owned()))
+}
+
+fn label_of(
+    object: &'static str,
+    fields: &Fields<'_>,
+    seg_size: Option<u64>,
+) -> Result<BackupLabel> {
+    if fields.contains_key("INCREMENTAL FROM LSN") || fields.contains_key("INCREMENTAL FROM TLI") {
+        return Err(bad(object, "an incremental backup is not supported"));
+    }
+    let from_primary = match field(object, fields, "BACKUP FROM")? {
+        "primary" => true,
+        "standby" => return Err(bad(object, "a backup from a standby is not supported")),
+        _ => return Err(bad(object, "`BACKUP FROM` is not primary")),
+    };
+    let method = field(object, fields, "BACKUP METHOD")?;
+    if method != "streamed" {
+        return Err(bad(object, "`BACKUP METHOD` is not streamed"));
+    }
+    let start_tli = timeline(object, field(object, fields, "START TIMELINE")?)?;
+    let (start_lsn, start_file) = location(
+        object,
+        field(object, fields, "START WAL LOCATION")?,
+        start_tli,
+        seg_size,
+    )?;
+    let checkpoint_lsn = Lsn::parse(field(object, fields, "CHECKPOINT LOCATION")?)
+        .ok_or_else(|| bad(object, "`CHECKPOINT LOCATION` is not a position"))?;
+    Ok(BackupLabel {
+        start_lsn,
+        start_file,
+        start_tli,
+        checkpoint_lsn,
+        method: method.to_owned(),
+        from_primary,
+        start_time_ms: parse_pg_time(field(object, fields, "START TIME")?),
+        label: field(object, fields, "LABEL")?.to_owned(),
+    })
+}
+
+/// Reads a `backup_label` of PostgreSQL 15 to 18. With `seg_size` the file
+/// named in `START WAL LOCATION` is checked against the position.
+pub fn parse_backup_label(bytes: &[u8], seg_size: Option<u64>) -> Result<BackupLabel> {
+    const OBJECT: &str = "backup_label";
+    let fields = key_values(OBJECT, bytes, MAX_LABEL_SIZE)?;
+    if STOP_KEYS.iter().any(|key| fields.contains_key(key)) {
+        return Err(bad(
+            OBJECT,
+            "a backup_label does not say where the backup ended",
+        ));
+    }
+    label_of(OBJECT, &fields, seg_size)
+}
+
+/// Reads the `.backup` file PostgreSQL archives when a backup ends.
+pub fn parse_backup_file(bytes: &[u8], seg_size: Option<u64>) -> Result<BackupFile> {
+    const OBJECT: &str = "backup history file";
+    let fields = key_values(OBJECT, bytes, MAX_BACKUP_FILE_SIZE)?;
+    let label = label_of(OBJECT, &fields, seg_size)?;
+    let stop_tli = timeline(OBJECT, field(OBJECT, &fields, "STOP TIMELINE")?)?;
+    let (stop_lsn, stop_file) = location(
+        OBJECT,
+        field(OBJECT, &fields, "STOP WAL LOCATION")?,
+        stop_tli,
+        seg_size,
+    )?;
+    if stop_lsn < label.start_lsn {
+        return Err(bad(OBJECT, "the backup ends before it starts"));
+    }
+    Ok(BackupFile {
+        stop_time_ms: parse_pg_time(field(OBJECT, &fields, "STOP TIME")?),
+        label,
+        stop_lsn,
+        stop_file,
+        stop_tli,
+    })
+}
+
+/// One line of a `.history` file: the timeline `parent_tli` ended at
+/// `switch_lsn`, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub parent_tli: u32,
+    pub switch_lsn: Lsn,
+    pub reason: String,
+}
+
+/// Reads the `.history` file of timeline `tli`: at least one and at most
+/// [`MAX_HISTORY_ENTRIES`] lines `parent<TAB>position<TAB>reason`, parents
+/// rising and below `tli`, switch points never going back. Blank lines and
+/// `#` comments are skipped.
+pub fn parse_history(bytes: &[u8], tli: u32) -> Result<Vec<HistoryEntry>> {
+    const OBJECT: &str = "timeline history";
+    if bytes.len() > MAX_HISTORY_SIZE {
+        return Err(bad(OBJECT, format!("larger than {MAX_HISTORY_SIZE} bytes")));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| bad(OBJECT, "not UTF-8"))?;
+    let mut entries: Vec<HistoryEntry> = Vec::new();
+    for line in text.split('\n') {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if entries.len() >= MAX_HISTORY_ENTRIES {
+            return Err(bad(
+                OBJECT,
+                format!("more than {MAX_HISTORY_ENTRIES} lines"),
+            ));
+        }
+        let mut fields = line.splitn(3, '\t');
+        let parent_tli = fields.next().and_then(dec_u32).filter(|t| *t != 0);
+        let switch_lsn = fields.next().and_then(Lsn::parse);
+        let (Some(parent_tli), Some(switch_lsn)) = (parent_tli, switch_lsn) else {
+            return Err(bad(
+                OBJECT,
+                "a line is not `timeline<TAB>position<TAB>reason`",
+            ));
+        };
+        if parent_tli >= tli {
+            return Err(bad(
+                OBJECT,
+                "a parent is not below the timeline of the file",
+            ));
+        }
+        if let Some(last) = entries.last()
+            && (parent_tli <= last.parent_tli || switch_lsn < last.switch_lsn)
+        {
+            return Err(bad(OBJECT, "parents do not rise or switch points go back"));
+        }
+        entries.push(HistoryEntry {
+            parent_tli,
+            switch_lsn,
+            reason: fields.next().unwrap_or_default().to_owned(),
+        });
+    }
+    if entries.is_empty() {
+        return Err(bad(OBJECT, "the file names no parent"));
+    }
+    Ok(entries)
+}
+
+/// The longest line of a `tablespace_map` PostgreSQL reads whole.
+const MAX_TABLESPACE_LINE: usize = 1023;
+
+/// Reads a `tablespace_map` the way PostgreSQL does: lines `oid path`, a
+/// backslash makes the next byte part of the path. Oids are canonical, above
+/// zero and unique, paths not empty.
+pub fn parse_tablespace_map(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
+    const OBJECT: &str = "tablespace_map";
+    if bytes.len() > MAX_TABLESPACE_MAP_SIZE {
+        return Err(bad(
+            OBJECT,
+            format!("larger than {MAX_TABLESPACE_MAP_SIZE} bytes"),
+        ));
+    }
+    let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut line: Vec<u8> = Vec::new();
+    let mut escaped = false;
+    for &byte in bytes {
+        if byte == 0 || (!escaped && byte == b'\r') {
+            return Err(bad(OBJECT, "a NUL or an unescaped carriage return"));
+        }
+        if !escaped && byte == b'\n' {
+            let (oid, path) =
+                split_space(&line).ok_or_else(|| bad(OBJECT, "a line is not `oid path`"))?;
+            let oid = std::str::from_utf8(oid)
+                .ok()
+                .and_then(dec_u32)
+                .filter(|oid| *oid != 0 && seen.insert(*oid))
+                .ok_or_else(|| bad(OBJECT, "an oid is not canonical, is zero or is repeated"))?;
+            if path.is_empty() {
+                return Err(bad(OBJECT, "a path is empty"));
+            }
+            out.push((oid, path.to_vec()));
+            line.clear();
+        } else if !escaped && byte == b'\\' {
+            escaped = true;
+        } else {
+            if line.len() >= MAX_TABLESPACE_LINE {
+                return Err(bad(OBJECT, "a line is too long"));
+            }
+            line.push(byte);
+            escaped = false;
+        }
+    }
+    if !line.is_empty() || escaped {
+        return Err(bad(OBJECT, "the last line is not terminated"));
+    }
+    Ok(out)
+}
+
+fn split_space(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = line.iter().position(|&b| b == b' ')?;
+    Some((line.get(..at)?, line.get(at.checked_add(1)?..)?))
+}
+
+/// The `tablespace_map` text for `entries`: what [`parse_tablespace_map`]
+/// reads back.
+pub fn render_tablespace_map(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (oid, path) in entries {
+        out.extend(format!("{oid} ").bytes());
+        for &byte in path {
+            if matches!(byte, b'\n' | b'\r' | b'\\') {
+                out.push(b'\\');
+            }
+            out.push(byte);
+        }
+        out.push(b'\n');
+    }
+    out
 }

@@ -2,6 +2,10 @@
 //! what hostile bytes from a bucket do to them.
 
 use lodestore_format::pg_physical::{
+    BackupFile, BackupLabel, HistoryEntry, MAX_HISTORY_ENTRIES, MAX_LABEL_SIZE, parse_backup_file,
+    parse_backup_label, parse_history, parse_pg_time, parse_tablespace_map, render_tablespace_map,
+};
+use lodestore_format::pg_physical::{
     HeaderMismatch, LongPageHeader, Lsn, WalName, XLP_LONG_HEADER, backup_file_name,
     check_segment_header, end_segment, parse_long_page_header, parse_wal_name, seg_start, segno_of,
     valid_seg_size, walfile_name,
@@ -338,5 +342,402 @@ proptest! {
             _ => { h.sysid = sysid.wrapping_add(1); HeaderMismatch::Sysid }
         };
         prop_assert_eq!(check_segment_header(&h, &name, sysid, MIB16), Err(expect));
+    }
+}
+
+const SPIKE_LABEL: &str = "START WAL LOCATION: 0/13000028 (file 000000010000000000000013)\n\
+CHECKPOINT LOCATION: 0/13000080\n\
+BACKUP METHOD: streamed\n\
+BACKUP FROM: primary\n\
+START TIME: 2026-12-17 23:40:05 UTC\n\
+LABEL: lodestore-spike\n\
+START TIMELINE: 1\n";
+
+const SPIKE_BACKUP: &str = "START WAL LOCATION: 0/D000028 (file 00000001000000000000000D)\n\
+STOP WAL LOCATION: 0/D012838 (file 00000001000000000000000D)\n\
+CHECKPOINT LOCATION: 0/D000080\n\
+BACKUP METHOD: streamed\n\
+BACKUP FROM: primary\n\
+START TIME: 2026-12-17 23:38:20 UTC\n\
+LABEL: lodestore-spike\n\
+START TIMELINE: 1\n\
+STOP TIME: 2026-12-17 23:38:28 UTC\n\
+STOP TIMELINE: 1\n";
+
+fn label(text: &str) -> Result<BackupLabel, lodestore_format::Error> {
+    parse_backup_label(text.as_bytes(), Some(MIB16))
+}
+
+#[test]
+fn the_label_of_the_spike_parses() {
+    let parsed = label(SPIKE_LABEL).expect("the spike label");
+    assert_eq!(
+        parsed,
+        BackupLabel {
+            start_lsn: Lsn(0x1300_0028),
+            start_file: "000000010000000000000013".to_owned(),
+            start_tli: 1,
+            checkpoint_lsn: Lsn(0x1300_0080),
+            method: "streamed".to_owned(),
+            from_primary: true,
+            start_time_ms: Some(1_797_550_805_000),
+            label: "lodestore-spike".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_backup_label(SPIKE_LABEL.as_bytes(), None).ok(),
+        Some(parsed)
+    );
+}
+
+#[test]
+fn the_backup_file_of_the_spike_parses() {
+    let parsed = parse_backup_file(SPIKE_BACKUP.as_bytes(), Some(MIB16)).expect("the spike file");
+    let BackupFile {
+        label,
+        stop_lsn,
+        stop_file,
+        stop_tli,
+        stop_time_ms,
+    } = parsed;
+    assert_eq!(label.start_lsn, Lsn(0xD00_0028));
+    assert_eq!(stop_lsn, Lsn(0xD01_2838));
+    assert_eq!(stop_file, "00000001000000000000000D");
+    assert_eq!(stop_tli, 1);
+    assert_eq!(stop_time_ms, Some(1_797_550_708_000));
+    assert!(parse_backup_file(SPIKE_BACKUP.as_bytes(), None).is_ok());
+}
+
+#[test]
+fn a_label_that_is_not_a_plain_primary_label_is_refused() {
+    let with = |from: &str, to: &str| SPIKE_LABEL.replace(from, to);
+    let cases = [
+        with("BACKUP FROM: primary", "BACKUP FROM: standby"),
+        with("BACKUP METHOD: streamed", "BACKUP METHOD: pg_start_backup"),
+        format!("{SPIKE_LABEL}INCREMENTAL FROM LSN: 0/1000000\nINCREMENTAL FROM TLI: 1\n"),
+        format!("{SPIKE_LABEL}EXTRA: 1\n"),
+        format!("{SPIKE_LABEL}LABEL: again\n"),
+        format!("{SPIKE_LABEL}STOP TIMELINE: 1\n"),
+        with("START TIMELINE: 1", "START TIMELINE: 0"),
+        with("START TIMELINE: 1", "START TIMELINE: 01"),
+        with(
+            "(file 000000010000000000000013)",
+            "(file 000000010000000000000014)",
+        ),
+        with(
+            "(file 000000010000000000000013)",
+            "(file 000000020000000000000013)",
+        ),
+        with(
+            "(file 000000010000000000000013)",
+            "(file 00000001000000000000001)",
+        ),
+        with("0/13000028", "0/13000028 "),
+        with("CHECKPOINT LOCATION: 0/13000080\n", ""),
+        with("LABEL: lodestore-spike\n", ""),
+        SPIKE_LABEL.trim_end().to_owned(),
+        SPIKE_LABEL.replace('\n', "\r\n"),
+        String::new(),
+        "\n".to_owned(),
+    ];
+    for text in cases {
+        assert!(label(&text).is_err(), "{text:?}");
+    }
+    assert!(parse_backup_label(&[0xff, 0xfe], None).is_err());
+    assert!(parse_backup_label(&vec![b'a'; MAX_LABEL_SIZE + 1], None).is_err());
+    assert!(parse_backup_label(SPIKE_LABEL.as_bytes(), Some(3)).is_err());
+}
+
+#[test]
+fn a_backup_file_that_ends_before_it_starts_or_misses_its_end_is_refused() {
+    let with = |from: &str, to: &str| SPIKE_BACKUP.replace(from, to);
+    let cases = [
+        with(
+            "STOP WAL LOCATION: 0/D012838",
+            "STOP WAL LOCATION: 0/D000027",
+        ),
+        with("STOP TIMELINE: 1\n", ""),
+        with("STOP TIME: 2026-12-17 23:38:28 UTC\n", ""),
+        with(
+            "STOP WAL LOCATION: 0/D012838 (file 00000001000000000000000D)\n",
+            "",
+        ),
+        with(
+            "(file 00000001000000000000000D)\nCHECK",
+            "(file 00000001000000000000000E)\nCHECK",
+        ),
+        with("STOP TIMELINE: 1", "STOP TIMELINE: x"),
+    ];
+    for text in cases {
+        assert!(
+            parse_backup_file(text.as_bytes(), Some(MIB16)).is_err(),
+            "{text:?}"
+        );
+    }
+    assert!(parse_backup_file(SPIKE_LABEL.as_bytes(), Some(MIB16)).is_err());
+    assert!(parse_backup_label(SPIKE_BACKUP.as_bytes(), Some(MIB16)).is_err());
+}
+
+#[test]
+fn a_stop_exactly_on_a_segment_boundary_names_the_next_segment_in_the_file() {
+    let text = SPIKE_BACKUP.replace(
+        "STOP WAL LOCATION: 0/D012838 (file 00000001000000000000000D)",
+        "STOP WAL LOCATION: 0/E000000 (file 00000001000000000000000E)",
+    );
+    let parsed = parse_backup_file(text.as_bytes(), Some(MIB16)).expect("PostgreSQL's own text");
+    assert_eq!(parsed.stop_file, "00000001000000000000000E");
+    assert_eq!(end_segment(parsed.stop_lsn, MIB16), Some(13));
+}
+
+#[test]
+fn the_time_of_a_label_is_exact_for_utc_gmt_and_offsets_and_unknown_otherwise() {
+    assert_eq!(parse_pg_time("1970-01-01 00:00:00 UTC"), Some(0));
+    assert_eq!(
+        parse_pg_time("2026-12-17 23:40:05 UTC"),
+        Some(1_797_550_805_000)
+    );
+    assert_eq!(
+        parse_pg_time("2026-12-17 23:40:05 GMT"),
+        Some(1_797_550_805_000)
+    );
+    assert_eq!(
+        parse_pg_time("2026-12-18 02:40:05 +03"),
+        Some(1_797_550_805_000)
+    );
+    assert_eq!(
+        parse_pg_time("2026-12-17 18:10:05 -0530"),
+        Some(1_797_550_805_000)
+    );
+    assert_eq!(
+        parse_pg_time("2026-12-17 23:40:05.123456 UTC"),
+        Some(1_797_550_805_123)
+    );
+    assert_eq!(
+        parse_pg_time("2026-12-17 23:40:05.5 UTC"),
+        Some(1_797_550_805_500)
+    );
+    assert_eq!(
+        parse_pg_time("2024-02-29 12:00:00 UTC"),
+        Some(1_709_208_000_000)
+    );
+    for text in [
+        "2026-12-17 23:40:05 CET",
+        "2026-12-17 23:40:05",
+        "2026-12-17 23:40:05 UTC ",
+        "2026-02-29 12:00:00 UTC",
+        "2026-13-01 12:00:00 UTC",
+        "2026-12-17 24:00:00 UTC",
+        "2026-12-17 23:40:05.1234567 UTC",
+        "2026-12-17 23:40:05. UTC",
+        "2026-12-17 23:40:05 +3",
+        "2026-12-17 23:40:05 +24",
+        "2026-12-17 23:40:05 +0560",
+        "26-12-17 23:40:05 UTC",
+        "0000-12-17 23:40:05 UTC",
+        "",
+    ] {
+        assert_eq!(parse_pg_time(text), None, "{text:?}");
+    }
+    let named = SPIKE_LABEL.replace("23:40:05 UTC", "23:40:05 CET");
+    assert_eq!(label(&named).expect("parses").start_time_ms, None);
+}
+
+#[test]
+fn a_history_file_lists_the_parents_of_its_timeline() {
+    let parsed = parse_history(b"1\t0/14005210\tbefore 2026-12-17 23:40:08.35983+00\n", 2)
+        .expect("the spike history");
+    assert_eq!(
+        parsed,
+        vec![HistoryEntry {
+            parent_tli: 1,
+            switch_lsn: Lsn(0x1400_5210),
+            reason: "before 2026-12-17 23:40:08.35983+00".to_owned(),
+        }]
+    );
+    let text = "# comment\n\n1\t0/1000000\tno recovery target specified\n  \n2\t0/2000000\t\n";
+    let parsed = parse_history(text.as_bytes(), 3).expect("comments and blanks");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[1].reason, "");
+}
+
+#[test]
+fn a_history_file_that_breaks_the_order_of_timelines_is_refused() {
+    let cases: [(&str, u32); 12] = [
+        ("2\t0/1000000\tx\n", 2),
+        ("3\t0/1000000\tx\n", 2),
+        ("2\t0/1000000\tx\n1\t0/2000000\tx\n", 3),
+        ("1\t0/1000000\tx\n1\t0/2000000\tx\n", 3),
+        ("1\t0/2000000\tx\n2\t0/1000000\tx\n", 3),
+        ("0\t0/1000000\tx\n", 2),
+        ("1\t0/1000000x\tx\n", 2),
+        ("1 0/1000000 x\n", 2),
+        ("1\n", 2),
+        (" 1\t0/1000000\tx\n", 2),
+        ("", 2),
+        ("# nothing\n\n", 2),
+    ];
+    for (text, tli) in cases {
+        assert!(parse_history(text.as_bytes(), tli).is_err(), "{text:?}");
+    }
+    assert!(parse_history(&[0xff], 2).is_err());
+    assert!(parse_history(&vec![b'#'; (1 << 20) + 1], 2).is_err());
+    assert!(parse_history(b"1\t0/1000000\tx\n", 0).is_err());
+}
+
+#[test]
+fn a_history_file_has_at_most_1024_lines_of_data() {
+    let lines = |n: u32| -> String { (1..=n).map(|i| format!("{i}\t0/{i:X}\tr\n")).collect() };
+    let at_limit = lines(MAX_HISTORY_ENTRIES as u32);
+    assert_eq!(
+        parse_history(at_limit.as_bytes(), 5000)
+            .map(|v| v.len())
+            .ok(),
+        Some(MAX_HISTORY_ENTRIES)
+    );
+    let over = lines(MAX_HISTORY_ENTRIES as u32 + 1);
+    assert!(parse_history(over.as_bytes(), 5000).is_err());
+    let padded = format!("{at_limit}{}", "# c\n".repeat(4000));
+    assert!(parse_history(padded.as_bytes(), 5000).is_ok());
+}
+
+#[test]
+fn a_tablespace_map_reads_like_postgresql_reads_it() {
+    assert_eq!(
+        parse_tablespace_map(b"16392 /tsdir/ts1\n").ok(),
+        Some(vec![(16392, b"/tsdir/ts1".to_vec())])
+    );
+    assert_eq!(
+        parse_tablespace_map(b"16392 /a b\\\nc\\\\d\n16393  /lead\n").ok(),
+        Some(vec![
+            (16392, b"/a b\nc\\d".to_vec()),
+            (16393, b" /lead".to_vec()),
+        ])
+    );
+    assert_eq!(parse_tablespace_map(b"").ok(), Some(Vec::new()));
+    for text in [
+        &b"16392 /x"[..],
+        b"16392 /x\\",
+        b"16392\n",
+        b"16392 \n",
+        b"0 /x\n",
+        b"016392 /x\n",
+        b"+1 /x\n",
+        b"4294967296 /x\n",
+        b"1 /x\n1 /y\n",
+        b"\n1 /x\n",
+        b"1 /x\r\n",
+        b"1 /x\0\n",
+        b"a /x\n",
+        b" /x\n",
+    ] {
+        assert!(
+            parse_tablespace_map(text).is_err(),
+            "{:?}",
+            String::from_utf8_lossy(text)
+        );
+    }
+    let long = format!("1 /{}\n", "a".repeat(1100));
+    assert!(parse_tablespace_map(long.as_bytes()).is_err());
+    assert!(parse_tablespace_map(&vec![b'a'; (1 << 20) + 1]).is_err());
+}
+
+fn path_bytes() -> impl Strategy<Value = Vec<u8>> {
+    proptest::collection::vec(
+        prop_oneof![Just(b'\n'), Just(b'\r'), Just(b'\\'), Just(b' '), 1u8..=255,],
+        1..200,
+    )
+}
+
+proptest! {
+    #[test]
+    fn a_tablespace_map_renders_to_what_parses_back(
+        entries in proptest::collection::btree_map(1u32..=u32::MAX, path_bytes(), 0..8)
+    ) {
+        let entries: Vec<(u32, Vec<u8>)> = entries.into_iter().collect();
+        let text = render_tablespace_map(&entries);
+        prop_assert_eq!(parse_tablespace_map(&text).ok(), Some(entries));
+    }
+
+    #[test]
+    fn any_bytes_are_a_tablespace_map_that_renders_back_or_nothing(
+        bytes in proptest::collection::vec(prop_oneof![Just(b'\n'), Just(b'\\'), Just(b' '), Just(b'1'), any::<u8>()], 0..80)
+    ) {
+        if let Ok(entries) = parse_tablespace_map(&bytes) {
+            let again = render_tablespace_map(&entries);
+            prop_assert_eq!(parse_tablespace_map(&again).ok(), Some(entries));
+        }
+    }
+
+    #[test]
+    fn a_rendered_label_and_backup_file_parse_to_their_fields(
+        tli in 1u32..1000,
+        seg_shift in 20u32..=30,
+        start_segno in 0u64..100_000,
+        start_in in 0u64..(1 << 20),
+        length in 0u64..(1 << 28),
+        text in "[a-z0-9 :_-]{0,30}",
+        hours in 0u32..24,
+    ) {
+        let seg_size = 1u64 << seg_shift;
+        let start = Lsn(start_segno * seg_size + start_in);
+        let stop = Lsn(start.0 + length);
+        let checkpoint = Lsn(start.0.saturating_sub(7));
+        let start_file = walfile_name(tli, segno_of(start, seg_size), seg_size);
+        let stop_file = walfile_name(tli, segno_of(stop, seg_size), seg_size);
+        let time = format!("2026-12-17 {hours:02}:40:05 UTC");
+        let head = format!("START WAL LOCATION: {start} (file {start_file})\n");
+        let tail = format!(
+            "CHECKPOINT LOCATION: {checkpoint}\nBACKUP METHOD: streamed\nBACKUP FROM: primary\nSTART TIME: {time}\nLABEL: {text}\nSTART TIMELINE: {tli}\n"
+        );
+        let parsed = parse_backup_label(format!("{head}{tail}").as_bytes(), Some(seg_size))
+            .expect("a rendered label");
+        prop_assert_eq!(parsed.start_lsn, start);
+        prop_assert_eq!(&parsed.start_file, &start_file);
+        prop_assert_eq!(parsed.start_tli, tli);
+        prop_assert_eq!(parsed.checkpoint_lsn, checkpoint);
+        prop_assert_eq!(&parsed.label, &text);
+        prop_assert_eq!(parsed.start_time_ms, parse_pg_time(&time));
+        let file = format!(
+            "{head}STOP WAL LOCATION: {stop} (file {stop_file})\n{tail}STOP TIME: {time}\nSTOP TIMELINE: {tli}\n"
+        );
+        let parsed = parse_backup_file(file.as_bytes(), Some(seg_size)).expect("a rendered file");
+        prop_assert_eq!(parsed.stop_lsn, stop);
+        prop_assert_eq!(&parsed.stop_file, &stop_file);
+        prop_assert_eq!(parsed.stop_tli, tli);
+        prop_assert_eq!(parsed.label.start_lsn, start);
+        // One byte off in the position is a different file name or a refusal.
+        let moved = file.replacen(&format!("{stop} (file"), &format!("{} (file", Lsn(stop.0 + seg_size)), 1);
+        prop_assert!(parse_backup_file(moved.as_bytes(), Some(seg_size)).is_err());
+    }
+
+    #[test]
+    fn a_rendered_history_parses_to_its_lines(
+        tli in 2u32..2000,
+        parents in proptest::collection::btree_set(1u32..1000, 1..20),
+        gaps in proptest::collection::vec(0u64..1_000_000, 20),
+        reason in "[ -~]{0,40}",
+    ) {
+        let parents: Vec<u32> = parents.into_iter().filter(|p| *p < tli).collect();
+        prop_assume!(!parents.is_empty());
+        let mut at = 0u64;
+        let lines: Vec<(u32, Lsn)> = parents.iter().zip(&gaps).map(|(p, g)| { at += g; (*p, Lsn(at)) }).collect();
+        let text: String = lines.iter().map(|(p, l)| format!("{p}\t{l}\t{reason}\n")).collect();
+        let parsed = parse_history(text.as_bytes(), tli).expect("a rendered history");
+        let got: Vec<(u32, Lsn)> = parsed.iter().map(|e| (e.parent_tli, e.switch_lsn)).collect();
+        prop_assert_eq!(got, lines);
+        prop_assert!(parsed.iter().all(|e| e.reason == reason));
+    }
+
+    #[test]
+    fn any_text_is_a_label_or_a_refusal_and_never_a_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..300),
+        size in prop_oneof![Just(None), Just(Some(MIB16))],
+    ) {
+        let _ = parse_backup_label(&bytes, size);
+        let _ = parse_backup_file(&bytes, size);
+        let _ = parse_history(&bytes, 7);
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let _ = parse_pg_time(text);
+        }
     }
 }
