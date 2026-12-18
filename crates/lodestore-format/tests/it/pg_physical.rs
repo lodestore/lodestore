@@ -1,6 +1,12 @@
 //! Physical PostgreSQL backups: strict names, headers and text files, and
 //! what hostile bytes from a bucket do to them.
 
+use lodestore_format::pb;
+use lodestore_format::pg_physical::{
+    BACKUP_LABEL, BaseTop, MAX_BATCH_BYTES, MAX_BATCH_FILES, PgdataEntry, check_base_top,
+    check_tablespaces, check_wal_batch, check_wal_batch_root, find_backup_label, pgdata_entry,
+    wal_content_digest,
+};
 use lodestore_format::pg_physical::{
     BackupFile, BackupLabel, HistoryEntry, MAX_HISTORY_ENTRIES, MAX_LABEL_SIZE, parse_backup_file,
     parse_backup_label, parse_history, parse_pg_time, parse_tablespace_map, render_tablespace_map,
@@ -738,6 +744,447 @@ proptest! {
         let _ = parse_history(&bytes, 7);
         if let Ok(text) = std::str::from_utf8(&bytes) {
             let _ = parse_pg_time(text);
+        }
+    }
+}
+
+fn node(name: &[u8], kind: pb::NodeType, size: u64) -> pb::Node {
+    pb::Node {
+        name: name.to_vec(),
+        r#type: kind as i32,
+        mode: 0o600,
+        size,
+        content: vec![vec![7u8; 32]],
+        ..Default::default()
+    }
+}
+
+fn file(name: &[u8], size: u64) -> pb::Node {
+    node(name, pb::NodeType::File, size)
+}
+
+fn dir(name: &[u8]) -> pb::Node {
+    pb::Node {
+        content: Vec::new(),
+        ..node(name, pb::NodeType::Dir, 0)
+    }
+}
+
+fn batch(segnos: &[u64]) -> Vec<pb::Node> {
+    segnos
+        .iter()
+        .map(|segno| file(walfile_name(1, *segno, MIB16).as_bytes(), MIB16))
+        .collect()
+}
+
+#[test]
+fn the_pgdata_entries_a_base_backup_leaves_out() {
+    use PgdataEntry::{EmptyDir, Keep, Skip};
+    let cases: [(&[u8], bool, PgdataEntry); 40] = [
+        (b"backup_label", false, Skip),
+        (b"tablespace_map", false, Skip),
+        (b"base/1/backup_label", false, Keep),
+        (b"postmaster.pid", false, Skip),
+        (b"postmaster.opts", false, Skip),
+        (b"backup_label.old", false, Skip),
+        (b"recovery.signal", false, Skip),
+        (b"standby.signal", false, Skip),
+        (b"postgresql.auto.conf.tmp", false, Skip),
+        (b"postgresql.auto.conf", false, Keep),
+        (b"postgresql.conf", false, Keep),
+        (b"global/pg_control", false, Keep),
+        (b"base/1/1259", false, Keep),
+        (b"base/1/pg_internal.init", false, Skip),
+        (b"global/pg_internal.init", false, Skip),
+        (b"base/1/pg_internal.init.1234", false, Skip),
+        (b"base/1/pgsql_tmp123.0", false, Skip),
+        (b"base/pgsql_tmp", true, Skip),
+        (b"pg_wal", true, EmptyDir),
+        (b"pg_wal", false, EmptyDir),
+        (b"pg_wal/000000010000000000000001", false, Skip),
+        (b"pg_wal/archive_status", true, Skip),
+        (b"pg_tblspc", true, EmptyDir),
+        (b"pg_tblspc/16392", false, Skip),
+        (b"pg_dynshmem", true, EmptyDir),
+        (b"pg_notify", true, EmptyDir),
+        (b"pg_replslot", true, EmptyDir),
+        (b"pg_serial", true, EmptyDir),
+        (b"pg_snapshots", true, EmptyDir),
+        (b"pg_stat_tmp", true, EmptyDir),
+        (b"pg_subtrans", true, EmptyDir),
+        (b"pg_multixact", true, Keep),
+        (b"base/1/t3_16384", false, Skip),
+        (b"base/1/t3_16384_fsm", false, Skip),
+        (b"base/1/t3_16384.1", false, Skip),
+        (b"base/1/t3_16384_vm.1", false, Skip),
+        (b"base/1/t3_", false, Keep),
+        (b"base/1/t3_16384x", false, Keep),
+        (b"conf.d/t3_16384", false, Keep),
+        (b"PG_16_202307071/16385/t5_1", false, Skip),
+    ];
+    for (rel, is_dir, want) in cases {
+        assert_eq!(
+            pgdata_entry(rel, is_dir),
+            want,
+            "{}",
+            String::from_utf8_lossy(rel)
+        );
+    }
+    assert_eq!(pgdata_entry(b"", true), Keep);
+}
+
+#[test]
+fn a_batch_of_two_segments_checks_out() {
+    let nodes = batch(&[13, 14]);
+    let files = check_wal_batch(&nodes, None).expect("a valid batch");
+    assert_eq!(files.seg_size, Some(MIB16));
+    assert_eq!(files.files.len(), 2);
+    assert_eq!(files.files[0].0, WalName::Segment { tli: 1, segno: 13 });
+    assert!(check_wal_batch(&nodes, Some(MIB16)).is_ok());
+    assert!(check_wal_batch(&nodes, Some(32 << 20)).is_err());
+}
+
+#[test]
+fn a_batch_may_carry_history_backup_and_partial_files() {
+    let mut nodes = batch(&[13]);
+    nodes.push(file(b"00000002.history", 80));
+    nodes.push(file(b"00000001000000000000000D.00000028.backup", 300));
+    nodes.push(file(b"00000002000000000000000E.partial", MIB16));
+    let files = check_wal_batch(&nodes, None).expect("mixed batch");
+    assert_eq!(files.files.len(), 4);
+    let alone = vec![file(b"00000002.history", 80)];
+    assert_eq!(
+        check_wal_batch(&alone, None)
+            .expect("history alone")
+            .seg_size,
+        None
+    );
+    let backup = vec![file(b"00000001000000000000000D.00000028.backup", 300)];
+    assert!(check_wal_batch(&backup, None).is_err());
+    assert_eq!(
+        check_wal_batch(&backup, Some(MIB16))
+            .expect("with the hint")
+            .seg_size,
+        Some(MIB16)
+    );
+}
+
+#[test]
+fn a_batch_that_is_not_flat_plain_files_of_one_size_is_refused() {
+    let seg = |segno: u64| file(walfile_name(1, segno, MIB16).as_bytes(), MIB16);
+    let mut cases: Vec<(&str, Vec<pb::Node>)> = vec![("empty", Vec::new())];
+    cases.push(("duplicate", vec![seg(1), seg(1)]));
+    cases.push(("directory", vec![seg(1), dir(b"sub")]));
+    cases.push((
+        "symlink",
+        vec![node(b"00000001000000000000000D", pb::NodeType::Symlink, 0)],
+    ));
+    cases.push((
+        "fifo",
+        vec![node(b"00000001000000000000000D", pb::NodeType::Fifo, 0)],
+    ));
+    cases.push(("alien name", vec![seg(1), file(b"README", 10)]));
+    cases.push(("lower case", vec![file(b"00000001000000000000000d", MIB16)]));
+    cases.push((
+        "sizes differ",
+        vec![
+            seg(1),
+            file(walfile_name(1, 2, MIB16).as_bytes(), MIB16 / 2),
+        ],
+    ));
+    cases.push((
+        "size not a power of two",
+        vec![file(b"000000010000000000000001", 3 << 20)],
+    ));
+    cases.push((
+        "size too small",
+        vec![file(b"000000010000000000000001", 1 << 19)],
+    ));
+    cases.push((
+        "history too large",
+        vec![seg(1), file(b"00000002.history", (1 << 20) + 1)],
+    ));
+    cases.push((
+        "backup too large",
+        vec![
+            seg(1),
+            file(b"00000001000000000000000D.00000028.backup", (64 << 10) + 1),
+        ],
+    ));
+    let mut sparse = seg(1);
+    sparse.sparse_extents = vec![pb::Extent {
+        offset: 0,
+        length: 4096,
+    }];
+    cases.push(("sparse extents", vec![sparse]));
+    let mut link = seg(1);
+    link.link_target = b"/etc/passwd".to_vec();
+    cases.push(("link target", vec![link]));
+    let mut sub = seg(1);
+    sub.subtrees = vec![vec![1u8; 32]];
+    cases.push(("subtrees", vec![sub]));
+    let mut xattr = seg(1);
+    xattr.xattrs = vec![pb::Xattr {
+        name: b"user.x".to_vec(),
+        value: b"1".to_vec(),
+    }];
+    cases.push(("xattrs", vec![xattr]));
+    let mut linked = seg(1);
+    linked.hardlink_group = 3;
+    cases.push(("hardlink group", vec![linked]));
+    cases.push((
+        "too many files",
+        batch(&(0..=MAX_BATCH_FILES as u64).collect::<Vec<_>>()),
+    ));
+    for (what, nodes) in cases {
+        assert!(check_wal_batch(&nodes, None).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn a_batch_has_at_most_256_files_and_4_gib() {
+    let at_limit = batch(&(0..MAX_BATCH_FILES as u64).collect::<Vec<_>>());
+    assert!(check_wal_batch(&at_limit, None).is_ok());
+    let big = |segno: u64, size: u64| file(walfile_name(1, segno, 1 << 30).as_bytes(), size);
+    let four = vec![
+        big(1, 1 << 30),
+        big(2, 1 << 30),
+        big(3, 1 << 30),
+        big(4, 1 << 30),
+    ];
+    assert_eq!(MAX_BATCH_BYTES, 4 << 30);
+    assert!(check_wal_batch(&four, None).is_ok());
+    let mut five = four;
+    five.push(big(5, 1 << 30));
+    assert!(check_wal_batch(&five, None).is_err());
+    let overflow = vec![
+        file(b"00000002.history", u64::MAX),
+        file(b"00000003.history", 2),
+    ];
+    assert!(check_wal_batch(&overflow, None).is_err());
+}
+
+#[test]
+fn the_root_of_a_batch_is_wal_alone() {
+    let root = [dir(b"wal")];
+    assert!(check_wal_batch_root(&root).is_ok());
+    assert!(check_wal_batch_root(&[]).is_err());
+    assert!(check_wal_batch_root(&[dir(b"wal"), dir(b"x")]).is_err());
+    assert!(check_wal_batch_root(&[dir(b"other")]).is_err());
+    assert!(check_wal_batch_root(&[file(b"wal", 1)]).is_err());
+}
+
+#[test]
+fn the_digest_tells_content_size_and_holes_apart() {
+    let a = file(b"a", 100);
+    let mut renamed = a.clone();
+    renamed.name = b"b".to_vec();
+    renamed.mtime = Some(pb::Timestamp {
+        seconds: 5,
+        nanos: 0,
+    });
+    assert_eq!(wal_content_digest(&a), wal_content_digest(&renamed));
+    let mut longer = a.clone();
+    longer.size = 101;
+    assert_ne!(wal_content_digest(&a), wal_content_digest(&longer));
+    let mut holey = a.clone();
+    holey.sparse_extents = vec![pb::Extent {
+        offset: 0,
+        length: 10,
+    }];
+    assert_ne!(wal_content_digest(&a), wal_content_digest(&holey));
+    let mut other = a.clone();
+    other.content = vec![vec![8u8; 32]];
+    assert_ne!(wal_content_digest(&a), wal_content_digest(&other));
+    let mut split = a.clone();
+    split.content = vec![vec![7u8; 16], vec![7u8; 16]];
+    assert_ne!(wal_content_digest(&a), wal_content_digest(&split));
+}
+
+#[test]
+fn the_root_of_a_base_has_data_and_a_few_known_entries() {
+    let root = [
+        dir(b"data"),
+        dir(b"tablespaces"),
+        file(b"tablespace_map", 40),
+        dir(b"config"),
+    ];
+    let BaseTop {
+        data,
+        tablespaces,
+        tablespace_map,
+        config,
+    } = check_base_top(&root).expect("a base");
+    assert_eq!(data.name, b"data");
+    assert!(tablespaces.is_some() && tablespace_map.is_some() && config.is_some());
+    assert!(check_base_top(&[dir(b"data")]).is_ok());
+    for bad in [
+        vec![],
+        vec![dir(b"tablespaces")],
+        vec![dir(b"data"), dir(b"data")],
+        vec![dir(b"data"), dir(b"extra")],
+        vec![file(b"data", 1)],
+        vec![dir(b"data"), dir(b"tablespace_map")],
+        vec![dir(b"data"), file(b"config", 1)],
+        vec![dir(b"data"), file(b"tablespace_map", (1 << 20) + 1)],
+        vec![
+            dir(b"data"),
+            node(b"tablespace_map", pb::NodeType::Symlink, 0),
+        ],
+    ] {
+        assert!(check_base_top(&bad).is_err());
+    }
+}
+
+#[test]
+fn the_tablespaces_of_a_base_are_directories_named_by_their_oid() {
+    let ok = [dir(b"16392"), dir(b"16393")];
+    let found = check_tablespaces(&ok).expect("tablespaces");
+    assert_eq!(
+        found.iter().map(|(oid, _)| *oid).collect::<Vec<_>>(),
+        [16392, 16393]
+    );
+    assert!(check_tablespaces(&[]).expect("none").is_empty());
+    for bad in [
+        vec![dir(b"0")],
+        vec![dir(b"016392")],
+        vec![dir(b"x")],
+        vec![dir(b"-1")],
+        vec![dir(b"4294967296")],
+        vec![dir(b"1"), dir(b"1")],
+        vec![file(b"1", 1)],
+        vec![dir(b"")],
+    ] {
+        assert!(check_tablespaces(&bad).is_err());
+    }
+}
+
+#[test]
+fn the_backup_label_of_a_base_is_one_small_plain_file() {
+    let data = [dir(b"base"), file(BACKUP_LABEL, 300)];
+    assert!(find_backup_label(&data).is_ok());
+    assert!(find_backup_label(&[dir(b"base")]).is_err());
+    assert!(find_backup_label(&[file(BACKUP_LABEL, 1), file(BACKUP_LABEL, 1)]).is_err());
+    assert!(find_backup_label(&[file(BACKUP_LABEL, (64 << 10) + 1)]).is_err());
+    assert!(find_backup_label(&[dir(BACKUP_LABEL)]).is_err());
+    let mut sparse = file(BACKUP_LABEL, 10);
+    sparse.sparse_extents = vec![pb::Extent {
+        offset: 0,
+        length: 1,
+    }];
+    assert!(find_backup_label(&[sparse]).is_err());
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Mutation {
+    Duplicate,
+    Subdir,
+    Symlink,
+    Sparse,
+    LinkTarget,
+    Subtrees,
+    Xattr,
+    Hardlink,
+    OtherSize,
+    BadName,
+    TooMany,
+}
+
+fn mutations() -> impl Strategy<Value = Mutation> {
+    prop_oneof![
+        Just(Mutation::Duplicate),
+        Just(Mutation::Subdir),
+        Just(Mutation::Symlink),
+        Just(Mutation::Sparse),
+        Just(Mutation::LinkTarget),
+        Just(Mutation::Subtrees),
+        Just(Mutation::Xattr),
+        Just(Mutation::Hardlink),
+        Just(Mutation::OtherSize),
+        Just(Mutation::BadName),
+        Just(Mutation::TooMany),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn a_valid_batch_is_accepted_and_every_single_mutation_is_refused(
+        start in 0u64..100_000,
+        count in 1usize..20,
+        with_history in any::<bool>(),
+        mutation in mutations(),
+        victim in any::<prop::sample::Index>(),
+    ) {
+        let segnos: Vec<u64> = (start..start + count as u64).collect();
+        let mut nodes = batch(&segnos);
+        if with_history {
+            nodes.push(file(b"00000002.history", 90));
+        }
+        let ok = check_wal_batch(&nodes, None).expect("a valid batch");
+        prop_assert_eq!(ok.files.len(), nodes.len());
+        prop_assert_eq!(ok.seg_size, Some(MIB16));
+        let at = victim.index(nodes.len());
+        match mutation {
+            Mutation::Duplicate => nodes.push(nodes[at].clone()),
+            Mutation::Subdir => nodes.push(dir(b"sub")),
+            Mutation::Symlink => nodes[at].r#type = pb::NodeType::Symlink as i32,
+            Mutation::Sparse => nodes[at].sparse_extents = vec![pb::Extent { offset: 0, length: 1 }],
+            Mutation::LinkTarget => nodes[at].link_target = b"x".to_vec(),
+            Mutation::Subtrees => nodes[at].subtrees = vec![vec![0u8; 32]],
+            Mutation::Xattr => nodes[at].xattrs = vec![pb::Xattr { name: b"a".to_vec(), value: Vec::new() }],
+            Mutation::Hardlink => nodes[at].hardlink_group = 1,
+            Mutation::OtherSize => {
+                let seg = nodes.iter().position(|n| n.name.len() == 24).expect("a segment");
+                nodes[seg].size += 1;
+                if nodes.iter().filter(|n| n.name.len() == 24).count() < 2 {
+                    nodes.push(file(walfile_name(1, start + 1000, MIB16).as_bytes(), MIB16));
+                }
+            }
+            Mutation::BadName => nodes[at].name = b"junk".to_vec(),
+            Mutation::TooMany => {
+                for i in 0..=MAX_BATCH_FILES as u64 {
+                    nodes.push(file(walfile_name(2, i, MIB16).as_bytes(), MIB16));
+                }
+            }
+        }
+        prop_assert!(check_wal_batch(&nodes, None).is_err());
+    }
+
+    #[test]
+    fn the_digest_is_a_function_of_size_extents_and_chunks_only(
+        size in any::<u64>(),
+        extents in proptest::collection::vec((any::<u64>(), any::<u64>()), 0..4),
+        ids in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 32), 0..5),
+        name in proptest::collection::vec(any::<u8>(), 0..10),
+        mode in any::<u32>(),
+    ) {
+        let make = |name: &[u8], mode: u32| pb::Node {
+            name: name.to_vec(),
+            r#type: pb::NodeType::File as i32,
+            mode,
+            size,
+            content: ids.clone(),
+            sparse_extents: extents.iter().map(|(offset, length)| pb::Extent { offset: *offset, length: *length }).collect(),
+            ..Default::default()
+        };
+        let a = make(b"x", 0);
+        prop_assert_eq!(wal_content_digest(&a), wal_content_digest(&make(&name, mode)));
+        let mut bigger = a.clone();
+        bigger.size = size.wrapping_add(1);
+        prop_assert_ne!(wal_content_digest(&a), wal_content_digest(&bigger));
+        let mut holed = a.clone();
+        holed.sparse_extents.push(pb::Extent { offset: 1, length: 1 });
+        prop_assert_ne!(wal_content_digest(&a), wal_content_digest(&holed));
+    }
+
+    #[test]
+    fn a_pgdata_path_is_decided_without_panic_and_pg_wal_never_keeps_content(
+        rel in proptest::collection::vec(prop_oneof![Just(b'/'), Just(b'.'), Just(b't'), Just(b'_'), any::<u8>()], 0..40),
+        is_dir in any::<bool>(),
+    ) {
+        let decided = pgdata_entry(&rel, is_dir);
+        if rel.starts_with(b"pg_wal/") && rel.get(7).is_some_and(|c| *c != b'/') {
+            prop_assert_eq!(decided, PgdataEntry::Skip);
         }
     }
 }

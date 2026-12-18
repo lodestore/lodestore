@@ -4,6 +4,7 @@
 //! any input; equality assertions exist only where they are written down.
 
 pub mod image_plan;
+pub mod pg;
 pub mod restore_plan;
 pub mod seeds;
 pub mod stores;
@@ -1048,6 +1049,7 @@ pub fn sftp_listing(data: &[u8]) {
 }
 
 pub use image_plan::image_plan;
+pub use pg::{pg_history, pg_label, pg_layout, pg_names};
 pub use restore_plan::restore_plan;
 pub use stores::{snapshot_resolves, verify_shard};
 
@@ -1070,6 +1072,10 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("image_layout", image_layout),
     ("ct_layout", ct_layout),
     ("db_layout", db_layout),
+    ("pg_names", pg_names),
+    ("pg_label", pg_label),
+    ("pg_history", pg_history),
+    ("pg_layout", pg_layout),
     ("vm_layout", vm_layout),
     ("vm_record", vm_record),
     ("guest_config", guest_config),

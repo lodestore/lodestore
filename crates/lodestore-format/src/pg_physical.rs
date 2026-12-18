@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::error::{Error, Result};
+use crate::pb;
 
 pub const META_PG_LAYOUT: &str = "pg_layout";
 pub const PG_LAYOUT_VERSION: &str = "1";
@@ -720,4 +721,327 @@ pub fn render_tablespace_map(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+/// What a base backup does with one entry of PGDATA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgdataEntry {
+    Keep,
+    Skip,
+    /// The directory is stored, empty: PostgreSQL needs it, and rebuilds or
+    /// refills what is in it.
+    EmptyDir,
+}
+
+/// Files of the PGDATA root that belong to a running server or to the backup
+/// it was started from. The first two are the label and map of this backup,
+/// which are stored as `/data/backup_label` and `/tablespace_map`.
+const ROOT_SKIP: [&[u8]; 11] = [
+    b"backup_label",
+    b"tablespace_map",
+    b"backup_label.old",
+    b"backup_manifest",
+    b"backup_manifest.tmp",
+    b"postmaster.pid",
+    b"postmaster.opts",
+    b"recovery.signal",
+    b"standby.signal",
+    b"postgresql.auto.conf.tmp",
+    b"current_logfiles.tmp",
+];
+const ROOT_EMPTY: [&[u8]; 9] = [
+    b"pg_wal",
+    b"pg_tblspc",
+    b"pg_dynshmem",
+    b"pg_notify",
+    b"pg_replslot",
+    b"pg_serial",
+    b"pg_snapshots",
+    b"pg_stat_tmp",
+    b"pg_subtrans",
+];
+
+/// `t<backend>_<relation>[_fsm|_vm|_init][.<segment>]`: a temporary relation.
+fn is_temp_relation(name: &[u8]) -> bool {
+    let Some(rest) = name.strip_prefix(b"t") else {
+        return false;
+    };
+    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    let backend = digits(rest);
+    let Some(rest) = rest.get(backend..).and_then(|r| r.strip_prefix(b"_")) else {
+        return false;
+    };
+    let relation = digits(rest);
+    let Some(mut rest) = rest.get(relation..) else {
+        return false;
+    };
+    for fork in [&b"_fsm"[..], b"_vm", b"_init"] {
+        if let Some(after) = rest.strip_prefix(fork) {
+            rest = after;
+            break;
+        }
+    }
+    if let Some(segment) = rest.strip_prefix(b".") {
+        return backend > 0
+            && relation > 0
+            && !segment.is_empty()
+            && segment.iter().all(u8::is_ascii_digit);
+    }
+    backend > 0 && relation > 0 && rest.is_empty()
+}
+
+/// Whether the walker of a base backup keeps the entry at `rel`, a path
+/// below PGDATA (or below the location of a tablespace), without a leading
+/// slash. The list is that of PostgreSQL's own `BASE_BACKUP`, and files of a
+/// restore that must not come back (`recovery.signal`).
+pub fn pgdata_entry(rel: &[u8], is_dir: bool) -> PgdataEntry {
+    let parts: Vec<&[u8]> = rel
+        .split(|&b| b == b'/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return PgdataEntry::Keep;
+    };
+    if parts.iter().any(|p| p.starts_with(b"pgsql_tmp")) {
+        return PgdataEntry::Skip;
+    }
+    if parts.len() == 1 {
+        if ROOT_SKIP.contains(first) {
+            return PgdataEntry::Skip;
+        }
+        if ROOT_EMPTY.contains(first) {
+            return PgdataEntry::EmptyDir;
+        }
+    } else if ROOT_EMPTY.contains(first) {
+        return PgdataEntry::Skip;
+    }
+    if !is_dir && last.starts_with(b"pg_internal.init") {
+        return PgdataEntry::Skip;
+    }
+    if !is_dir && is_temp_relation(last) && in_database_dir(&parts) {
+        return PgdataEntry::Skip;
+    }
+    PgdataEntry::Keep
+}
+
+/// `base/<oid>/<file>` or `PG_<version>/<oid>/<file>`.
+fn in_database_dir(parts: &[&[u8]]) -> bool {
+    let [top, db, _] = parts else {
+        return false;
+    };
+    (*top == b"base" || top.starts_with(b"PG_"))
+        && !db.is_empty()
+        && db.iter().all(u8::is_ascii_digit)
+}
+
+/// A plain file of a batch or of the base: no extents, links, subtrees,
+/// attributes or hard-link group, which the digest and the restore of an
+/// archive file do not account for.
+fn check_plain_file(object: &'static str, node: &pb::Node) -> Result<()> {
+    let plain = node.r#type == pb::NodeType::File as i32
+        && node.sparse_extents.is_empty()
+        && node.link_target.is_empty()
+        && node.subtrees.is_empty()
+        && node.xattrs.is_empty()
+        && node.hardlink_group == 0;
+    if plain {
+        Ok(())
+    } else {
+        Err(bad(object, "an entry is not a plain regular file"))
+    }
+}
+
+fn check_dir(object: &'static str, node: &pb::Node) -> Result<()> {
+    let plain = node.r#type == pb::NodeType::Dir as i32
+        && node.content.is_empty()
+        && node.sparse_extents.is_empty()
+        && node.link_target.is_empty();
+    if plain {
+        Ok(())
+    } else {
+        Err(bad(object, "an entry is not a directory"))
+    }
+}
+
+/// The root of a WAL batch is `wal/`, a directory, and nothing else.
+pub fn check_wal_batch_root(root: &[pb::Node]) -> Result<&pb::Node> {
+    const OBJECT: &str = "WAL batch";
+    let [wal] = root else {
+        return Err(bad(OBJECT, "the root is not the directory `wal` alone"));
+    };
+    if wal.name != WAL_DIR {
+        return Err(bad(OBJECT, "the root is not the directory `wal` alone"));
+    }
+    check_dir(OBJECT, wal)?;
+    Ok(wal)
+}
+
+/// The files of a checked batch, in the order of the tree.
+#[derive(Debug)]
+pub struct WalBatchFiles<'a> {
+    /// The size of the segments in the batch, or the hint when it has none.
+    pub seg_size: Option<u64>,
+    pub files: Vec<(WalName, &'a pb::Node)>,
+}
+
+fn segment_shaped(name: &[u8]) -> bool {
+    let stem = name.strip_suffix(b".partial").unwrap_or(name);
+    stem.len() == 24 && stem.iter().all(|&c| hex_digit(c).is_some())
+}
+
+/// Checks the children of `wal/`: one to [`MAX_BATCH_FILES`] flat plain
+/// files with archive names, no name twice, segments and `.partial` files all
+/// of one size (that of `seg_size_hint`, when it is given) from 1 MiB to
+/// 1 GiB, `.history` up to [`MAX_HISTORY_SIZE`], `.backup` up to
+/// [`MAX_BACKUP_FILE_SIZE`], [`MAX_BATCH_BYTES`] in all. A `.backup` name
+/// cannot be told from an offset without a size, so a batch of `.backup` and
+/// `.history` files alone needs the hint.
+pub fn check_wal_batch<'a>(
+    wal: &'a [pb::Node],
+    seg_size_hint: Option<u64>,
+) -> Result<WalBatchFiles<'a>> {
+    const OBJECT: &str = "WAL batch";
+    if wal.is_empty() || wal.len() > MAX_BATCH_FILES {
+        return Err(bad(
+            OBJECT,
+            format!("not from 1 to {MAX_BATCH_FILES} files"),
+        ));
+    }
+    if seg_size_hint.is_some_and(|size| !valid_seg_size(size)) {
+        return Err(bad(OBJECT, "the segment size is not valid"));
+    }
+    let mut seg_size = seg_size_hint;
+    let mut total = 0u64;
+    for node in wal {
+        check_plain_file(OBJECT, node)?;
+        total = total
+            .checked_add(node.size)
+            .filter(|total| *total <= MAX_BATCH_BYTES)
+            .ok_or_else(|| bad(OBJECT, format!("more than {MAX_BATCH_BYTES} bytes")))?;
+        if segment_shaped(&node.name) && *seg_size.get_or_insert(node.size) != node.size {
+            return Err(bad(OBJECT, "a segment is not of the size of the others"));
+        }
+    }
+    if seg_size.is_some_and(|size| !valid_seg_size(size)) {
+        return Err(bad(OBJECT, "the size of the segments is not valid"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut files = Vec::with_capacity(wal.len());
+    for node in wal {
+        let name = parse_wal_name(&node.name, seg_size.unwrap_or(0))
+            .ok_or_else(|| bad(OBJECT, "a file name is not an archive name"))?;
+        if !seen.insert(&node.name) {
+            return Err(bad(OBJECT, "a name is in the batch twice"));
+        }
+        let limit = match name {
+            WalName::History { .. } => MAX_HISTORY_SIZE as u64,
+            WalName::Backup { .. } => MAX_BACKUP_FILE_SIZE as u64,
+            WalName::Segment { .. } | WalName::Partial { .. } => u64::MAX,
+        };
+        if node.size > limit {
+            return Err(bad(OBJECT, "a history or backup file is too large"));
+        }
+        files.push((name, node));
+    }
+    Ok(WalBatchFiles { seg_size, files })
+}
+
+/// Identifies what a file holds: BLAKE3 of the size, the sparse extents and
+/// the chunk ids, each part with its count or length in front. Two files with
+/// the same bytes have the same digest, and a different size or a hole with
+/// the same chunks does not.
+pub fn wal_content_digest(node: &pb::Node) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&node.size.to_le_bytes());
+    hasher.update(&(node.sparse_extents.len() as u64).to_le_bytes());
+    for extent in &node.sparse_extents {
+        hasher.update(&extent.offset.to_le_bytes());
+        hasher.update(&extent.length.to_le_bytes());
+    }
+    hasher.update(&(node.content.len() as u64).to_le_bytes());
+    for id in &node.content {
+        hasher.update(&(id.len() as u64).to_le_bytes());
+        hasher.update(id);
+    }
+    hasher.finalize().into()
+}
+
+/// The root of a base backup, by its parts.
+#[derive(Debug)]
+pub struct BaseTop<'a> {
+    pub data: &'a pb::Node,
+    pub tablespaces: Option<&'a pb::Node>,
+    pub tablespace_map: Option<&'a pb::Node>,
+    pub config: Option<&'a pb::Node>,
+}
+
+/// Checks the root of a base backup: `data` (a directory, required),
+/// `tablespaces`, `config` (directories), `tablespace_map` (a file up to
+/// [`MAX_TABLESPACE_MAP_SIZE`]), each at most once, and nothing else.
+pub fn check_base_top(root: &[pb::Node]) -> Result<BaseTop<'_>> {
+    const OBJECT: &str = "base backup";
+    let (mut data, mut tablespaces, mut tablespace_map, mut config) = (None, None, None, None);
+    for node in root {
+        let slot = match node.name.as_slice() {
+            n if n == DATA_DIR => &mut data,
+            n if n == TABLESPACES_DIR => &mut tablespaces,
+            n if n == TABLESPACE_MAP => &mut tablespace_map,
+            n if n == CONFIG_DIR => &mut config,
+            _ => return Err(bad(OBJECT, "the root holds an entry that is not of a base")),
+        };
+        if slot.replace(node).is_some() {
+            return Err(bad(OBJECT, "an entry of the root is there twice"));
+        }
+        if node.name == TABLESPACE_MAP {
+            check_plain_file(OBJECT, node)?;
+            if node.size > MAX_TABLESPACE_MAP_SIZE as u64 {
+                return Err(bad(OBJECT, "the tablespace map is too large"));
+            }
+        } else {
+            check_dir(OBJECT, node)?;
+        }
+    }
+    let data = data.ok_or_else(|| bad(OBJECT, "the root has no `data`"))?;
+    Ok(BaseTop {
+        data,
+        tablespaces,
+        tablespace_map,
+        config,
+    })
+}
+
+/// The children of `tablespaces`: directories named by a canonical oid above
+/// zero, each once.
+pub fn check_tablespaces(nodes: &[pb::Node]) -> Result<Vec<(u32, &pb::Node)>> {
+    const OBJECT: &str = "base backup";
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let oid = std::str::from_utf8(&node.name)
+            .ok()
+            .and_then(dec_u32)
+            .filter(|oid| *oid != 0 && seen.insert(*oid))
+            .ok_or_else(|| bad(OBJECT, "a tablespace is not named by its oid, or twice"))?;
+        check_dir(OBJECT, node)?;
+        out.push((oid, node));
+    }
+    Ok(out)
+}
+
+/// The `backup_label` among the children of `data`: one plain file up to
+/// [`MAX_LABEL_SIZE`].
+pub fn find_backup_label(data: &[pb::Node]) -> Result<&pb::Node> {
+    const OBJECT: &str = "base backup";
+    let mut found = data.iter().filter(|node| node.name == BACKUP_LABEL);
+    let node = found
+        .next()
+        .ok_or_else(|| bad(OBJECT, "`data` holds no backup_label"))?;
+    if found.next().is_some() {
+        return Err(bad(OBJECT, "`data` holds two backup_label"));
+    }
+    check_plain_file(OBJECT, node)?;
+    if node.size > MAX_LABEL_SIZE as u64 {
+        return Err(bad(OBJECT, "the backup_label is too large"));
+    }
+    Ok(node)
 }
