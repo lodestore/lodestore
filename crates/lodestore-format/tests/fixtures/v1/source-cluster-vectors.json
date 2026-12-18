@@ -1,0 +1,34 @@
+{
+  "keys": [
+    {
+      "input": "postgres_cluster(7300000000000000001)",
+      "key": "postgres-cluster/7300000000000000001"
+    },
+    {
+      "input": "postgres_cluster(18446744073709551615)",
+      "key": "postgres-cluster/18446744073709551615"
+    }
+  ],
+  "labels": [
+    {
+      "key": "postgres-cluster/7300000000000000001",
+      "label": "PostgreSQL 16 cluster",
+      "meta": {
+        "server_version": "16.4"
+      }
+    },
+    {
+      "key": "postgres-cluster/7300000000000000001",
+      "label": "PostgreSQL cluster",
+      "meta": {}
+    }
+  ],
+  "rejected": {
+    "postgres-cluster": "invalid input: source: wrong number of segments for the source type",
+    "postgres-cluster/%2B1": "invalid input: source: number must be decimal, non-zero, without leading zeros",
+    "postgres-cluster/0": "invalid input: source: number must be decimal, non-zero, without leading zeros",
+    "postgres-cluster/01": "invalid input: source: number must be decimal, non-zero, without leading zeros",
+    "postgres-cluster/1/2": "invalid input: source: wrong number of segments for the source type",
+    "postgres-cluster/18446744073709551616": "invalid input: source: number is out of range"
+  }
+}

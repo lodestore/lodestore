@@ -36,6 +36,7 @@ An instance key is a readable canonical string. `files` is the empty key; every 
 proxmox-vm/<cluster>/<vm uuid>
 proxmox-ct/<cluster>/<container uuid>
 postgres/<system_identifier>/<database oid>
+postgres-cluster/<system_identifier>
 postgres-wal/<system_identifier>
 mysql/<server uuid>/<schema>
 image/{name}
@@ -48,7 +49,7 @@ The type is the prefix. A reader that does not know a prefix treats the record a
 Identity by type:
 
 - `proxmox-vm` and `proxmox-ct` are (cluster, canonical lower-case UUID). A guest is never told apart by its VMID, so a reused VMID or CTID is a new instance. The cluster segment is the corosync cluster name, or the node name on a node outside a cluster. A node that joins a cluster later gives its guests keys with the cluster name: they become new instances, as after a migration (below). The agent of the node generates the UUID of a container and stores it (below); a key built from the container id alone is refused. From pve-manager 9.2.33 a container also carries a `meta uid` of Proxmox VE, which decides when a new instance begins ([ADR 0008](/docs/adr/0008-proxmox-integration/#identity)).
-- `postgres` is (cluster `system_identifier`, database OID); a recreated database has a new OID. `postgres-wal` is the cluster alone.
+- `postgres` is (cluster `system_identifier`, database OID); a recreated database has a new OID. `postgres-cluster` is the cluster alone: a physical base backup of the whole cluster, and `postgres-wal` of the same identifier is its WAL stream. They are two retention groups of one policy, never one instance. The prefix `postgres` is not reused for the cluster key: a `lode` that predates `postgres-cluster` rejects the key as an unknown type instead of reading it as a database.
 - `mysql` is (server UUID, schema).
 - `image` is the name given to `lode backup --image` with `--name`; without `--name` it is the file name of the source (`disk.raw`, `sdb`). The name is 1 to 200 bytes of UTF-8, has no `/`, no byte below 0x20 or 0x7F, and is not `.` or `..`. It is one segment of the key, so the rule also caps its percent-encoded length at 506 bytes (each byte outside `A-Z a-z 0-9 - . _ ~` counts as three), which keeps `image/{name}` within `MAX_KEY_LEN`: every name the rule accepts builds its key, and a longer one is refused before anything is read. The identity is the name and not the device, because the path of a device (`/dev/sdX`) changes between boots and between hosts, and one disk can be reached by several paths. The instance is (host, key), as for the other types, so two different disks backed up under one name on one host are one instance with one retention history and one `latest@image/{name}`. The server policy does not accept the type `image`: no agent runs such a backup, `lode` does.
 
@@ -159,9 +160,26 @@ The decision between a full and an incremental read is made once, before the fir
 
 When the parent is refused, the run is a full read in the strict sense: it reuses no chunk of any parent without reading it, and the bitmaps the export offers serve only to record the binding for the next run.
 
+### Physical base backups
+
+A `postgres-cluster` snapshot is a tree of `pg_layout = 1`:
+
+- `/data/...` is PGDATA with no exclusions, except that the `backup_label` and `tablespace_map` files at the root of PGDATA are not copied.
+- `/data/backup_label` is the label returned by `pg_backup_stop`, written as a regular file.
+- `/data/pg_wal/` and `/data/pg_tblspc/` are empty directories, even when `pg_wal` is a symlink in the source.
+- `/tablespaces/<oid>/...` holds each tablespace, `/tablespace_map` the map returned by `pg_backup_stop`, and `/config/` optionally the configuration files that live outside PGDATA.
+
+The server decides from the `data/backup_label` it has read itself. The meta (`pg_layout`, `server_version`, `start_lsn`, `stop_lsn`, `timeline`, `spool_same_fs`) is the claim of the agent and is for display only; it decides nothing.
+
 ### WAL batches
 
-A `postgres-wal` instance is keyed by the cluster. WAL batches have their own pool. The server reads `backup_label` of the base backup and forgets WAL before that anchor; `.history` files are never forgotten.
+A `postgres-wal` instance is keyed by the cluster. WAL batches have their own pool. A batch is exactly the directory `wal/` holding flat regular files (segments, `.partial`, `.history` and `.backup` files). A node of a batch has no `sparse_extents`, no `link_target`, no `subtrees`, no extended attributes and no `hardlink_group`.
+
+The retention of phase 29 is:
+
+- No rule forgets a WAL batch until phase 30. Neither a base backup nor a retention count of `postgres-cluster` removes WAL; `.history` files are never forgotten.
+- A base backup the server does not consider restorable is never forgotten and takes no slot of the retention count.
+- The newest restorable base backup is never forgotten.
 
 ## Provisional and deferred
 
