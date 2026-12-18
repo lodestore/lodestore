@@ -25,6 +25,8 @@ const VERIFY_EVERY_RULE: &str = "Verify every is a number of runs from 1 to 100.
 const VERIFY_VM_ONLY_RULE: &str = "Verification reads apply to virtual machines only.";
 const DATABASE_RULE: &str = "Use a name of 1 to 64 bytes without control characters.";
 const NON_TRANSACTIONAL_MYSQL_ONLY: &str = "nonTransactional applies only to a mysql source.";
+pub const PHYSICAL_WHOLE_CLUSTER_RULE: &str = "mode physical backs up the whole cluster; leave out databases, excludeDatabases and nonTransactional.";
+pub const MODE_POSTGRES_ONLY: &str = "mode applies only to a postgres source.";
 
 /// The `type` selects the variant and the other fields of the block sit next to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +82,38 @@ pub struct DatabaseSource {
     pub exclude_databases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_transactional: Option<NonTransactional>,
+    /// `dump` backs up logical dumps per database, `physical` a base backup of the whole cluster; `dump` when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PgMode>,
+}
+
+impl DatabaseSource {
+    pub fn mode_or_default(&self) -> PgMode {
+        self.mode.unwrap_or_default()
+    }
+
+    pub fn is_physical(&self) -> bool {
+        self.mode_or_default() == PgMode::Physical
+    }
+}
+
+/// How a postgres source is backed up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum PgMode {
+    #[default]
+    Dump,
+    Physical,
+}
+
+impl PgMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PgMode::Dump => "dump",
+            PgMode::Physical => "physical",
+        }
+    }
 }
 
 /// What a MySQL backup does with tables that cannot be dumped in one consistent transaction.
@@ -125,12 +159,18 @@ pub fn normalized(source: &Option<Source>) -> Option<&Source> {
 }
 
 /// Whether two sources back up the same instances and databases: `non_transactional`
-/// changes how a dump runs, not what it holds.
+/// changes how a dump runs, not what it holds, while `mode` changes the instances
+/// (databases or the whole cluster).
 pub fn same_instances(a: Option<&Source>, b: Option<&Source>) -> bool {
     fn bare(source: Option<&Source>) -> Option<Source> {
         let mut source = source.cloned()?;
-        if let Source::Postgres(d) | Source::Mysql(d) = &mut source {
-            d.non_transactional = None;
+        match &mut source {
+            Source::Postgres(d) => {
+                d.non_transactional = None;
+                d.mode = Some(d.mode_or_default());
+            }
+            Source::Mysql(d) => d.non_transactional = None,
+            _ => {}
         }
         Some(source)
     }
@@ -190,8 +230,20 @@ pub(crate) fn validate_source(spec: &PolicySpec, out: &mut Vec<Problem>) {
                     NON_TRANSACTIONAL_MYSQL_ONLY,
                 ));
             }
+            if d.is_physical()
+                && (!d.databases.is_empty()
+                    || !d.exclude_databases.is_empty()
+                    || d.non_transactional.is_some())
+            {
+                out.push(Problem::at("spec.source.mode", PHYSICAL_WHOLE_CLUSTER_RULE));
+            }
         }
-        Source::Mysql(d) => validate_databases(d, out),
+        Source::Mysql(d) => {
+            validate_databases(d, out);
+            if d.mode.is_some() {
+                out.push(Problem::at("spec.source.mode", MODE_POSTGRES_ONLY));
+            }
+        }
     }
 }
 

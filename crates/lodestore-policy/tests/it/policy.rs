@@ -1,6 +1,7 @@
+use lodestore_policy::source::same_instances;
 use lodestore_policy::{
-    BackupPolicy, IoniceClass, Problem, ProxmoxGuests, Selector, Source, parse_yaml, to_yaml,
-    validate,
+    BackupPolicy, IoniceClass, PgMode, Problem, ProxmoxGuests, Selector, Source, parse_yaml,
+    to_yaml, validate,
 };
 
 const QUICKSTART: &str = r#"apiVersion: lodestore.io/v1alpha1
@@ -770,6 +771,58 @@ fn non_transactional_yaml_roundtrip() {
 
     let without = parse_yaml(&sourced("    type: mysql\n    databases: [app]\n")).unwrap();
     assert!(!to_yaml(&without).contains("nonTransactional"));
+}
+
+#[test]
+fn postgres_mode_physical() {
+    let db = |lines: &str| sourced(&format!("    type: postgres\n{lines}"));
+    let physical = parse_yaml(&db("    mode: physical\n")).unwrap();
+    let Some(Source::Postgres(d)) = &physical.spec.source else {
+        panic!("not a postgres source");
+    };
+    assert_eq!(d.mode, Some(PgMode::Physical));
+    assert!(d.is_physical());
+    assert!(to_yaml(&physical).contains("mode: physical"));
+
+    let dump = parse_yaml(&db("    databases: [app]\n")).unwrap();
+    assert!(!to_yaml(&dump).contains("mode"));
+    assert!(parse_yaml(&db("    mode: dump\n    databases: [app]\n")).is_ok());
+
+    for extra in ["    databases: [app]\n", "    excludeDatabases: [app]\n"] {
+        one_problem(
+            &db(&format!("    mode: physical\n{extra}")),
+            "spec.source.mode",
+            "whole cluster",
+        );
+    }
+    let both = found(&db("    mode: physical\n    nonTransactional: lock\n"));
+    assert!(
+        both.iter().any(|(path, _)| path == "spec.source.mode"),
+        "{both:?}"
+    );
+
+    one_problem(
+        &sourced("    type: mysql\n    mode: dump\n"),
+        "spec.source.mode",
+        "only to a postgres source",
+    );
+    assert!(parse_yaml(&db("    mode: Physical\n")).is_err());
+}
+
+#[test]
+fn mode_changes_the_instances() {
+    let source = |lines: &str| {
+        parse_yaml(&sourced(&format!("    type: postgres\n{lines}")))
+            .unwrap()
+            .spec
+            .source
+    };
+    let bare = source("");
+    let dump = source("    mode: dump\n");
+    let physical = source("    mode: physical\n");
+    assert!(same_instances(bare.as_ref(), dump.as_ref()));
+    assert!(!same_instances(dump.as_ref(), physical.as_ref()));
+    assert!(!same_instances(bare.as_ref(), physical.as_ref()));
 }
 
 #[test]
