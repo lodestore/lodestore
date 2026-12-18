@@ -327,12 +327,14 @@ mod tests {
             databases: vec!["app".into()],
             exclude_databases: Vec::new(),
             non_transactional: None,
+            mode: None,
         });
         assert_eq!(databases(&named, DbType::Postgres), ["app"]);
         let except = Source::Postgres(DatabaseSource {
             databases: Vec::new(),
             exclude_databases: vec!["scratch".into()],
             non_transactional: None,
+            mode: None,
         });
         assert_eq!(databases(&except, DbType::Postgres), ["app", "billing"]);
     }
@@ -483,6 +485,7 @@ mod tests {
                     databases: vec!["x".into()],
                     exclude_databases: Vec::new(),
                     non_transactional: None,
+                    mode: None,
                 }),
                 Some(&pg),
                 NOW

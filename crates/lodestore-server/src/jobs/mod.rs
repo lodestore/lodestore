@@ -513,6 +513,7 @@ pub(crate) fn source_of(spec: &JobSpec) -> Result<Option<Source>, UnknownSource>
         databases: selector.databases.clone(),
         exclude_databases: selector.exclude_databases.clone(),
         non_transactional,
+        mode: None,
     };
     match selector.r#type.as_str() {
         "proxmox-vm" => Ok(Some(Source::ProxmoxVm(guests()))),

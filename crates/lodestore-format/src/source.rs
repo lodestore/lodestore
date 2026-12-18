@@ -12,6 +12,7 @@
 //! proxmox-vm/<cluster>/<vm uuid>
 //! proxmox-ct/<cluster>/<container uuid>
 //! postgres/<system_identifier>/<database oid>
+//! postgres-cluster/<system_identifier>
 //! postgres-wal/<system_identifier>
 //! mysql/<server uuid>/<schema>
 //! image/<name>
@@ -59,17 +60,19 @@ pub enum SourceType {
     ProxmoxVm,
     ProxmoxCt,
     Postgres,
+    PostgresCluster,
     PostgresWal,
     Mysql,
     Image,
 }
 
 impl SourceType {
-    pub const ALL: [SourceType; 7] = [
+    pub const ALL: [SourceType; 8] = [
         SourceType::Files,
         SourceType::ProxmoxVm,
         SourceType::ProxmoxCt,
         SourceType::Postgres,
+        SourceType::PostgresCluster,
         SourceType::PostgresWal,
         SourceType::Mysql,
         SourceType::Image,
@@ -81,6 +84,7 @@ impl SourceType {
             SourceType::ProxmoxVm => "proxmox-vm",
             SourceType::ProxmoxCt => "proxmox-ct",
             SourceType::Postgres => "postgres",
+            SourceType::PostgresCluster => "postgres-cluster",
             SourceType::PostgresWal => "postgres-wal",
             SourceType::Mysql => "mysql",
             SourceType::Image => "image",
@@ -130,6 +134,13 @@ impl SourceKey {
         )
     }
 
+    pub fn postgres_cluster(system_identifier: u64) -> Result<Self> {
+        Self::build(
+            SourceType::PostgresCluster,
+            &[&system_identifier.to_string()],
+        )
+    }
+
     pub fn postgres_wal(system_identifier: u64) -> Result<Self> {
         Self::build(SourceType::PostgresWal, &[&system_identifier.to_string()])
     }
@@ -171,7 +182,7 @@ impl SourceKey {
                 number::<u64>(id)?;
                 number::<u32>(oid)?;
             }
-            (SourceType::PostgresWal, [id]) => {
+            (SourceType::PostgresCluster | SourceType::PostgresWal, [id]) => {
                 number::<u64>(id)?;
             }
             (SourceType::Mysql, [server, _]) if is_uuid(server) => {}
@@ -370,6 +381,10 @@ pub fn label(key: &SourceKey, meta: &Meta) -> Option<String> {
         SourceType::ProxmoxVm => guest("VM"),
         SourceType::ProxmoxCt => guest("CT"),
         SourceType::Postgres => Some(database(get("database")?.to_owned(), "PostgreSQL")),
+        SourceType::PostgresCluster => Some(match major() {
+            Some(v) => format!("PostgreSQL {v} cluster"),
+            None => "PostgreSQL cluster".to_owned(),
+        }),
         SourceType::Mysql => {
             let product = if get("engine") == Some("mariadb") {
                 "MariaDB"

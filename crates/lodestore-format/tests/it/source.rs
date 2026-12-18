@@ -40,6 +40,7 @@ enum Id {
     Vm(String, [u8; 16]),
     Ct(String, [u8; 16]),
     Pg(u64, u32),
+    Cluster(u64),
     Wal(u64),
     My([u8; 16], String),
 }
@@ -50,6 +51,7 @@ fn build(id: &Id) -> SourceKey {
         Id::Vm(c, u) => SourceKey::proxmox_vm(c, &uuid(*u)).unwrap(),
         Id::Ct(c, u) => SourceKey::proxmox_ct(c, &uuid(*u)).unwrap(),
         Id::Pg(s, o) => SourceKey::postgres(*s, *o).unwrap(),
+        Id::Cluster(s) => SourceKey::postgres_cluster(*s).unwrap(),
         Id::Wal(s) => SourceKey::postgres_wal(*s).unwrap(),
         Id::My(u, s) => SourceKey::mysql(&uuid(*u), s).unwrap(),
     }
@@ -76,6 +78,7 @@ fn ids() -> impl Strategy<Value = Id> {
         (text(), small_uuid()).prop_map(|(c, u)| Id::Vm(c, u)),
         (text(), small_uuid()).prop_map(|(c, u)| Id::Ct(c, u)),
         (small_num(), 1u32..4).prop_map(|(s, o)| Id::Pg(s, o)),
+        small_num().prop_map(Id::Cluster),
         small_num().prop_map(Id::Wal),
         (small_uuid(), text()).prop_map(|(u, s)| Id::My(u, s)),
     ]
@@ -149,6 +152,12 @@ fn source_parse_rejects_non_canonical() {
         "postgres/%31/1",
         "postgres/%2B1/1",
         "postgres/1/%2B1",
+        "postgres-cluster",
+        "postgres-cluster/0",
+        "postgres-cluster/01",
+        "postgres-cluster/%2B1",
+        "postgres-cluster/1/2",
+        "postgres-cluster/18446744073709551616",
         "postgres-wal/%2B1",
         "postgres-wal/0",
         "postgres-wal/1/2",
@@ -217,6 +226,15 @@ fn source_keys_have_one_spelling_per_identity() {
         SourceKey::postgres(7, 1).unwrap(),
         SourceKey::postgres_wal(7).unwrap()
     );
+    assert_ne!(
+        SourceKey::postgres_cluster(7).unwrap(),
+        SourceKey::postgres_wal(7).unwrap()
+    );
+    let cluster = SourceKey::postgres_cluster(7_300_000_000_000_000_001).unwrap();
+    assert_eq!(cluster.as_str(), "postgres-cluster/7300000000000000001");
+    assert_eq!(cluster.kind(), SourceType::PostgresCluster);
+    assert!(!cluster.kind().is_wal_batch());
+    assert!(SourceKey::postgres_cluster(0).is_err());
     assert!(SourceKey::postgres_wal(7).unwrap().kind().is_wal_batch());
     assert!(SourceKey::proxmox_ct("pve1", "105").is_err());
     assert!(SourceKey::proxmox_vm("pve1", &UUID_A.to_uppercase()).is_err());
@@ -341,6 +359,15 @@ fn source_labels() {
     );
     assert_eq!(label(&my, &Meta::new()).as_deref(), Some("shop"));
     assert_eq!(label(&SourceKey::files(), &meta(&[("vmid", "1")])), None);
+    let cluster = SourceKey::postgres_cluster(7).unwrap();
+    assert_eq!(
+        label(&cluster, &meta(&[("server_version", "16.4")])).as_deref(),
+        Some("PostgreSQL 16 cluster")
+    );
+    assert_eq!(
+        label(&cluster, &Meta::new()).as_deref(),
+        Some("PostgreSQL cluster")
+    );
     assert_eq!(
         label(
             &SourceKey::postgres_wal(7).unwrap(),
