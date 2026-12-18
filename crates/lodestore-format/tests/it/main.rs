@@ -34,6 +34,7 @@ mod index_props;
 mod init_race;
 mod list_independence;
 mod no_plaintext;
+mod pg_physical;
 mod probe;
 mod provenance;
 mod put_named_size;
