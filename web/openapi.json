@@ -2102,7 +2102,7 @@
           {
             "name": "source_type",
             "in": "query",
-            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-wal, mysql or image.",
+            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql or image.",
             "required": false,
             "schema": {
               "type": "string"
@@ -6035,7 +6035,7 @@
           {
             "name": "source_type",
             "in": "query",
-            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-wal, mysql or image.",
+            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql or image.",
             "required": false,
             "schema": {
               "type": "string"
@@ -9979,6 +9979,17 @@
             "items": {
               "type": "string"
             }
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgMode",
+                "description": "`dump` backs up logical dumps per database, `physical` a base backup of the whole cluster; `dump` when left out."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "nonTransactional": {
             "oneOf": [
@@ -14291,6 +14302,14 @@
           }
         }
       },
+      "PgMode": {
+        "type": "string",
+        "description": "How a postgres source is backed up.",
+        "enum": [
+          "dump",
+          "physical"
+        ]
+      },
       "PolicyChange": {
         "type": "object",
         "required": [
@@ -16465,7 +16484,7 @@
           },
           "source_type": {
             "type": "string",
-            "description": "What the snapshot backs up: `files`, `proxmox-vm`, `proxmox-ct`, `postgres`, `postgres-wal`, `mysql` or `image`."
+            "description": "What the snapshot backs up: `files`, `proxmox-vm`, `proxmox-ct`, `postgres`, `postgres-cluster`, `postgres-wal`, `mysql` or `image`."
           },
           "stats": {
             "$ref": "#/components/schemas/SnapshotStatsDto"
@@ -16563,7 +16582,7 @@
             "items": {
               "$ref": "#/components/schemas/SourceCount"
             },
-            "description": "Snapshot counts of the host by source type, in the order files, proxmox-vm, proxmox-ct, postgres, postgres-wal, mysql, image; only types the host has. Not narrowed by `source_type`."
+            "description": "Snapshot counts of the host by source type, in the order files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql, image; only types the host has. Not narrowed by `source_type`."
           },
           "total": {
             "type": "integer",

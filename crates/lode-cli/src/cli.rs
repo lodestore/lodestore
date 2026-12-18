@@ -95,7 +95,7 @@ pub enum Command {
     /// List snapshots, oldest first
     Snapshots {
         /// Only snapshots of this signed source type: files, proxmox-vm,
-        /// proxmox-ct, postgres, postgres-wal, mysql or image
+        /// proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql or image
         #[arg(long, value_name = "TYPE")]
         source_type: Option<String>,
     },
@@ -347,7 +347,7 @@ pub enum ServerSnapshotsCommand {
         /// Stop after this many snapshots
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
-        /// Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-wal, mysql or image.
+        /// Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql or image.
         #[arg(long, value_name = "TYPE")]
         source_type: Option<String>,
         /// Only snapshots of this source instance (a canonical source key).
