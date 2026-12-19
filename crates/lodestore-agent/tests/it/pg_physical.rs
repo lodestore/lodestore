@@ -35,25 +35,36 @@ mod real_engine {
         }
 
         fn start_with(settings: &[&str], encoding: Option<&str>) -> Rig {
-            Rig::build(settings, encoding, false, &[])
+            Rig::build(settings, encoding, false, &[], false)
         }
 
         /// The archive command is the helper of the agent, which talks to a
         /// listener the test starts in `dir()`.
         fn start_archiving(settings: &[&str]) -> Rig {
-            Rig::build(settings, None, true, &[])
+            Rig::build(settings, None, true, &[], false)
+        }
+
+        /// As `start_archiving`, with `pg_wal` a link made by `initdb --waldir`.
+        fn start_archiving_waldir() -> Rig {
+            Rig::build(&[], None, true, &[], true)
         }
 
         /// With `hba` rules in front of the ones of the cluster.
         fn start_archiving_with_hba(hba: &[&str]) -> Rig {
-            Rig::build(&[], None, true, hba)
+            Rig::build(&[], None, true, hba, false)
         }
 
         fn dir(&self) -> &Path {
             self._dir.path()
         }
 
-        fn build(settings: &[&str], encoding: Option<&str>, helper: bool, hba: &[&str]) -> Rig {
+        fn build(
+            settings: &[&str],
+            encoding: Option<&str>,
+            helper: bool,
+            hba: &[&str],
+            waldir: bool,
+        ) -> Rig {
             let dir = tempfile::Builder::new()
                 .prefix("lsphys")
                 .tempdir_in("/tmp")
@@ -81,7 +92,7 @@ mod real_engine {
                 settings: all,
                 encoding: encoding.map(ToString::to_string),
                 hba_rules: hba.iter().map(ToString::to_string).collect(),
-                ..PgOptions::default()
+                waldir,
             });
             let agent = TestAgent {
                 paths: Paths {
@@ -401,9 +412,11 @@ mod real_engine {
     impl Listener {
         async fn start(dir: &Path) -> Listener {
             let stop = CancellationToken::new();
-            let mut hooks = Hooks::default();
-            hooks.postgres_group = Arc::new(|| Some(account_gid()));
-            hooks.free_space = Arc::new(|_| Ok((100 << 30, 100 << 30)));
+            let hooks = Hooks {
+                postgres_group: Arc::new(|| Some(account_gid())),
+                free_space: Arc::new(|_| Ok((100 << 30, 100 << 30))),
+                ..Hooks::default()
+            };
             let socket = dir.join("wal.sock");
             let handle = lodestore_agent::wal::serve_with(
                 WalSettings {
@@ -664,5 +677,496 @@ mod real_engine {
         assert_eq!(facts.expected_archive_command, want);
         assert!(facts.pg_wal_bytes > 0);
         assert_eq!(facts.spool_limit_bytes, 0, "no spool fact without a spool");
+    }
+
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    use lodestore_agent::db::DbHooks;
+    use lodestore_agent::jobs::JobHub;
+    use lodestore_agent::wal::batch::WalBatcher;
+    use lodestore_format::crypto::BlobId;
+    use lodestore_format::pg_physical::{
+        backup_file_name, check_base_top, check_tablespaces, end_segment, find_backup_label,
+        parse_backup_label, parse_tablespace_map, walfile_name,
+    };
+    use lodestore_format::reader::Reader;
+    use lodestore_format::repo::Repository;
+    use lodestore_format::source::{self, Meta};
+    use lodestore_format::store::LocalFsStore;
+    use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
+    use lodestore_proto::agent::v1::server_message::Body as ServerBody;
+    use lodestore_proto::agent::v1::{
+        AgentMessage, JobAssign, JobCancel, JobFinished, JobFinishedAck, JobOutcome, JobSpec,
+        Limits, SourceInstance, SourceSelector,
+    };
+
+    use crate::common::{local_agent, snapshots};
+
+    const SEG: u64 = 16 << 20;
+
+    /// An agent over a cluster that archives through its helper: the hub, the
+    /// batcher and a pump that answers every WAL batch the way the server
+    /// does once it has linked the snapshot, and keeps what the agent sent.
+    struct Stack {
+        rig: Rig,
+        agent: TestAgent,
+        listener: Listener,
+        hub: Arc<JobHub>,
+        log: Arc<Mutex<Vec<AgentMessage>>>,
+        stop: CancellationToken,
+    }
+
+    impl Stack {
+        async fn start(rig: Rig) -> Stack {
+            let jobs = rig.pg.jobs();
+            Stack::start_with(rig, jobs, |_| {}).await
+        }
+
+        async fn start_with(rig: Rig, mut jobs: DbJobs, tune: impl FnOnce(&mut DbHooks)) -> Stack {
+            let listener = Listener::start(rig.dir()).await;
+            let agent = local_agent(&rig.dir().join("agent")).await;
+            jobs.hooks.wal_batch_age = Some(Duration::from_secs(1));
+            jobs.hooks.wal_min_interval = Some(Duration::from_secs(1));
+            jobs.hooks.pg_archive_command = Some(rig.command.clone());
+            tune(&mut jobs.hooks);
+            let hub =
+                JobHub::open_with_tick(&agent.paths, &agent.agent_id, Duration::from_millis(20))
+                    .unwrap();
+            hub.set_db(jobs);
+            let stop = CancellationToken::new();
+            WalBatcher::spawn(Arc::clone(&hub), Arc::clone(&listener.spool), stop.clone());
+            let log: Arc<Mutex<Vec<AgentMessage>>> = Arc::default();
+            tokio::spawn({
+                let (hub, log, stop) = (Arc::clone(&hub), Arc::clone(&log), stop.clone());
+                async move {
+                    let mut batches = HashSet::new();
+                    while !stop.is_cancelled() {
+                        for message in hub.outbound() {
+                            match &message.body {
+                                Some(AgentBody::JobCreated(c)) => {
+                                    batches.insert(c.job_id.clone());
+                                }
+                                Some(AgentBody::JobFinished(f)) if batches.contains(&f.job_id) => {
+                                    hub.handle(ServerBody::JobFinishedAck(JobFinishedAck {
+                                        job_id: f.job_id.clone(),
+                                    }));
+                                }
+                                _ => {}
+                            }
+                            log.lock().unwrap().push(message);
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            });
+            Stack {
+                rig,
+                agent,
+                listener,
+                hub,
+                log,
+                stop,
+            }
+        }
+
+        fn assign(&self, id: &str, tune: impl FnOnce(&mut JobSpec)) {
+            let mut spec = JobSpec {
+                policy_name: "pitr".into(),
+                source: Some(SourceSelector {
+                    r#type: "postgres".into(),
+                    mode: "physical".into(),
+                    ..Default::default()
+                }),
+                instance: Some(SourceInstance {
+                    key: format!("postgres-cluster/{}", self.rig.pg.sysid()),
+                    vmid: 0,
+                }),
+                max_runtime_s: 600,
+                ..Default::default()
+            };
+            tune(&mut spec);
+            self.hub.handle(ServerBody::JobAssign(JobAssign {
+                job_id: id.into(),
+                spec: Some(spec),
+                restore: None,
+            }));
+        }
+
+        fn messages(&self) -> Vec<AgentMessage> {
+            self.log.lock().unwrap().clone()
+        }
+
+        async fn finished(&self, id: &str) -> JobFinished {
+            for _ in 0..2400 {
+                let found = self.messages().iter().find_map(|m| match &m.body {
+                    Some(AgentBody::JobFinished(f)) if f.job_id == id => Some(f.clone()),
+                    _ => None,
+                });
+                if let Some(done) = found {
+                    return done;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{id} did not finish in 240 s");
+        }
+
+        async fn reader(&self) -> Reader<LocalFsStore> {
+            let store = LocalFsStore::new(self.agent.repo_root.clone());
+            let repo = Repository::open(&store, self.agent.password.as_bytes())
+                .await
+                .unwrap();
+            Reader::open(store, repo.read_keys().duplicate(), repo.config()).unwrap()
+        }
+
+        /// `(id, key, meta)` of every snapshot in the repository.
+        async fn catalog(&self) -> Vec<(BlobId, String, Meta)> {
+            snapshots(&self.agent)
+                .await
+                .into_iter()
+                .map(|e| {
+                    let (key, meta) = source::decode(e.snapshot.source.as_ref()).unwrap();
+                    (e.id, key.as_str().to_string(), meta)
+                })
+                .collect()
+        }
+
+        async fn bases(&self) -> Vec<(BlobId, Meta)> {
+            let key = format!("postgres-cluster/{}", self.rig.pg.sysid());
+            let mut found: Vec<_> = self
+                .catalog()
+                .await
+                .into_iter()
+                .filter(|(_, k, _)| *k == key)
+                .map(|(id, _, meta)| (id, meta))
+                .collect();
+            found.sort_by_key(|(_, meta)| Lsn::parse(&meta["start_lsn"]));
+            found
+        }
+
+        /// Whether a WAL batch in the repository holds a file of this name.
+        async fn archived(&self, name: &str) -> bool {
+            let wal = format!("postgres-wal/{}", self.rig.pg.sysid());
+            let mut reader = self.reader().await;
+            for (id, key, _) in self.catalog().await {
+                if key == wal
+                    && reader
+                        .list_dir(&id, b"/wal")
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|n| n.name == name.as_bytes())
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        async fn has_file(&self, id: &BlobId, path: &str) -> bool {
+            let mut sink = Vec::new();
+            self.reader()
+                .await
+                .dump_file(id, path.as_bytes(), &mut sink)
+                .await
+                .is_ok()
+        }
+
+        fn lodestore_sessions(&self) -> String {
+            self.rig.pg.psql(
+                "postgres",
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lodestore'",
+            )
+        }
+
+        async fn no_backup_session(&self) {
+            for _ in 0..100 {
+                if self.lodestore_sessions() == "0" {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("the backup session of the agent is still open");
+        }
+    }
+
+    impl Drop for Stack {
+        fn drop(&mut self) {
+            self.stop.cancel();
+        }
+    }
+
+    fn position(log: &[AgentMessage], find: impl Fn(&AgentBody) -> bool) -> Vec<usize> {
+        log.iter()
+            .enumerate()
+            .filter(|(_, m)| m.body.as_ref().is_some_and(&find))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    fn is_base_job(body: &AgentBody, id: &str) -> Option<&'static str> {
+        match body {
+            AgentBody::JobAccepted(a) if a.job_id == id => Some("accepted"),
+            AgentBody::JobFinished(f) if f.job_id == id => Some("finished"),
+            _ => None,
+        }
+    }
+
+    fn event_kinds(log: &[AgentMessage]) -> Vec<String> {
+        log.iter()
+            .filter_map(|m| match &m.body {
+                Some(AgentBody::JobEvents(e)) => Some(e.events.clone()),
+                _ => None,
+            })
+            .flatten()
+            .map(|e| e.kind)
+            .collect()
+    }
+
+    async fn read_file(reader: &mut Reader<LocalFsStore>, id: &BlobId, path: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        reader
+            .dump_file(id, path.as_bytes(), &mut bytes)
+            .await
+            .unwrap();
+        bytes
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_base_backup_is_written_after_its_wal_is_in_the_repository() {
+        let rig = Rig::start_archiving_waldir();
+        let space = rig.pg.tablespace_dir("ts1");
+        rig.pg.psql(
+            "postgres",
+            &format!("CREATE TABLESPACE ts1 LOCATION '{}'", space.display()),
+        );
+        rig.pg.psql(
+            "postgres",
+            "CREATE TABLE shop (id int, body text) TABLESPACE ts1; INSERT INTO shop SELECT g, md5(g::text) FROM generate_series(1, 5000) g",
+        );
+        let ts_oid = oid_of(&rig.pg, "ts1");
+        let stack = Stack::start(rig).await;
+        registered(&stack.rig, &stack.listener).await;
+
+        stack.assign("base-1", |_| {});
+        let done = stack.finished("base-1").await;
+        assert!(
+            done.outcome == JobOutcome::Succeeded as i32
+                || done.outcome == JobOutcome::Warnings as i32,
+            "{done:?}"
+        );
+        assert!(done.error_code.is_empty(), "{done:?}");
+        assert!(!done.snapshot_id.is_empty());
+
+        let log = stack.messages();
+        assert!(
+            position(&log, |b| matches!(b, AgentBody::JobRejected(_))).is_empty(),
+            "no job was turned away as busy"
+        );
+        let accepted = position(&log, |b| is_base_job(b, "base-1") == Some("accepted"))[0];
+        let ended = position(&log, |b| is_base_job(b, "base-1") == Some("finished"))[0];
+        let wal_jobs = position(&log, |b| match b {
+            AgentBody::JobCreated(c) => c.job_id != "base-1",
+            _ => false,
+        });
+        let wal_ends = position(&log, |b| match b {
+            AgentBody::JobFinished(f) => f.job_id != "base-1",
+            _ => false,
+        });
+        assert!(
+            wal_jobs
+                .iter()
+                .any(|created| *created > accepted && *created < ended),
+            "a WAL batch was created while the base was running: {accepted} {wal_jobs:?} {ended}"
+        );
+        assert!(
+            wal_ends.iter().any(|end| *end > accepted && *end < ended),
+            "a WAL batch ended while the base was running: {accepted} {wal_ends:?} {ended}"
+        );
+        assert!(
+            event_kinds(&log).contains(&"pg_spool_same_fs".to_string()),
+            "the spool shares /tmp with pg_wal"
+        );
+
+        let bases = stack.bases().await;
+        assert_eq!(bases.len(), 1);
+        let (id, meta) = &bases[0];
+        assert_eq!(meta.get("pg_layout").map(String::as_str), Some("1"));
+        assert_eq!(meta.get("spool_same_fs").map(String::as_str), Some("true"));
+        let mut reader = stack.reader().await;
+        let top = reader.list_dir(id, b"/").await.unwrap();
+        let checked = check_base_top(&top).unwrap();
+        assert!(checked.tablespace_map.is_some() && checked.tablespaces.is_some());
+        for empty in ["/data/pg_wal", "/data/pg_tblspc"] {
+            assert!(
+                reader
+                    .list_dir(id, empty.as_bytes())
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{empty} is stored empty"
+            );
+        }
+        let data = reader.list_dir(id, b"/data").await.unwrap();
+        find_backup_label(&data).unwrap();
+        let wal = data.iter().find(|n| n.name == b"pg_wal").unwrap();
+        assert!(wal.link_target.is_empty(), "the waldir link is not stored");
+        let spaces = reader.list_dir(id, b"/tablespaces").await.unwrap();
+        let listed: Vec<u32> = check_tablespaces(&spaces)
+            .unwrap()
+            .into_iter()
+            .map(|(oid, _)| oid)
+            .collect();
+        assert_eq!(listed, vec![ts_oid]);
+        let map = read_file(&mut reader, id, "/tablespace_map").await;
+        assert_eq!(
+            parse_tablespace_map(&map)
+                .unwrap()
+                .into_iter()
+                .map(|(oid, _)| oid)
+                .collect::<Vec<_>>(),
+            vec![ts_oid]
+        );
+
+        let label = read_file(&mut reader, id, "/data/backup_label").await;
+        let label = parse_backup_label(&label, Some(SEG)).unwrap();
+        assert_eq!(meta["start_lsn"], label.start_lsn.to_string());
+        let backup_file = backup_file_name(label.start_tli, label.start_lsn, SEG);
+        let stop = Lsn::parse(&meta["stop_lsn"]).unwrap();
+        let tli: u32 = meta["timeline"].parse().unwrap();
+        let end_file = walfile_name(tli, end_segment(stop, SEG).unwrap(), SEG);
+        assert!(stack.archived(&end_file).await, "{end_file} is in a batch");
+        assert!(
+            stack.archived(&backup_file).await,
+            "{backup_file} is in a batch"
+        );
+        stack.no_backup_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_base_whose_wal_never_arrives_leaves_no_snapshot() {
+        let rig = Rig::start_archiving(&[]);
+        let jobs = rig.pg.jobs();
+        let stack = Stack::start_with(rig, jobs, |hooks| {
+            hooks.pg_archive_wait = Some(Duration::from_secs(4));
+        })
+        .await;
+        registered(&stack.rig, &stack.listener).await;
+        stack.listener.stop().await;
+        touch_wal(&stack.rig.pg, "after_stop");
+
+        stack.assign("base-1", |_| {});
+        let done = stack.finished("base-1").await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+        assert_eq!(done.error_code, "pg_base_wal_not_archived", "{done:?}");
+        assert!(stack.bases().await.is_empty(), "no snapshot of the base");
+        stack.no_backup_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_link_in_the_data_directory_makes_the_base_incomplete() {
+        let rig = Rig::start_archiving(&[]);
+        let planted = rig.pg.data_dir().join("base/1/planted_link");
+        std::os::unix::fs::symlink("/etc", &planted).unwrap();
+        let stack = Stack::start(rig).await;
+        registered(&stack.rig, &stack.listener).await;
+
+        stack.assign("base-1", |_| {});
+        let done = stack.finished("base-1").await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+        assert_eq!(done.error_code, "pg_base_incomplete", "{done:?}");
+        assert!(done.error_message.contains("planted_link"), "{done:?}");
+        assert!(stack.bases().await.is_empty());
+        stack.no_backup_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_cancelled_base_closes_its_session_and_writes_no_snapshot() {
+        let rig = Rig::start_archiving(&[]);
+        rig.pg.psql(
+            "postgres",
+            "CREATE TABLE bulk AS SELECT g, md5(g::text) || md5((g + 1)::text) AS filler FROM generate_series(1, 800000) g",
+        );
+        let stack = Stack::start(rig).await;
+        registered(&stack.rig, &stack.listener).await;
+
+        stack.assign("base-1", |spec| {
+            spec.limits = Some(Limits {
+                upload_rate_bps: 1 << 20,
+                ..Default::default()
+            });
+        });
+        until("the backup session", || stack.lodestore_sessions() != "0").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stack.hub.handle(ServerBody::JobCancel(JobCancel {
+            job_id: "base-1".into(),
+        }));
+        let done = stack.finished("base-1").await;
+        assert_eq!(done.outcome, JobOutcome::Cancelled as i32, "{done:?}");
+        assert!(stack.bases().await.is_empty());
+        stack.no_backup_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn two_bases_in_a_row_each_have_their_own_backup_file() {
+        let rig = Rig::start_archiving(&[]);
+        let stack = Stack::start(rig).await;
+        registered(&stack.rig, &stack.listener).await;
+
+        stack.assign("base-1", |_| {});
+        let first = stack.finished("base-1").await;
+        assert!(first.error_code.is_empty(), "{first:?}");
+        stack.rig.pg.psql(
+            "postgres",
+            "CREATE TABLE later AS SELECT generate_series(1, 2000) AS n",
+        );
+        let file = stack
+            .rig
+            .pg
+            .psql("postgres", "SELECT pg_relation_filepath('later')");
+        stack.assign("base-2", |_| {});
+        let second = stack.finished("base-2").await;
+        assert!(second.error_code.is_empty(), "{second:?}");
+
+        let bases = stack.bases().await;
+        assert_eq!(bases.len(), 2);
+        let mut reader = stack.reader().await;
+        let mut starts = Vec::new();
+        for (id, meta) in &bases {
+            let label = read_file(&mut reader, id, "/data/backup_label").await;
+            let label = parse_backup_label(&label, Some(SEG)).unwrap();
+            starts.push(label.start_lsn);
+            let name = backup_file_name(label.start_tli, label.start_lsn, SEG);
+            assert!(stack.archived(&name).await, "{name} is in a batch");
+            assert_eq!(meta["start_lsn"], label.start_lsn.to_string());
+        }
+        assert!(starts[0] < starts[1]);
+        let path = format!("/data/{file}");
+        let has = |id: BlobId| {
+            let (stack, path) = (&stack, path.clone());
+            async move { stack.has_file(&id, &path).await }
+        };
+        assert!(!has(bases[0].0).await, "the first base predates the table");
+        assert!(has(bases[1].0).await, "the second base holds the table");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_standby_is_refused_before_anything_is_walked() {
+        let rig = Rig::start_archiving(&[]);
+        touch_wal(&rig.pg, "seed");
+        let standby = rig.pg.standby();
+        let stack = Stack::start_with(rig, standby.jobs(), |_| {}).await;
+
+        stack.assign("base-1", |_| {});
+        let done = stack.finished("base-1").await;
+        assert_eq!(done.outcome, JobOutcome::Failed as i32, "{done:?}");
+        assert_eq!(done.error_code, "pg_standby_not_supported", "{done:?}");
+        assert!(stack.bases().await.is_empty());
     }
 }
