@@ -92,6 +92,8 @@ pub(crate) struct PgOptions {
     pub settings: Vec<String>,
     /// Lines placed before the first rule of `pg_hba.conf`.
     pub hba_rules: Vec<String>,
+    /// The encoding `initdb` is given; UTF8 when empty.
+    pub encoding: Option<String>,
 }
 
 fn spawn_postgres(
@@ -192,7 +194,7 @@ impl TempPg {
                 "-U",
                 &account,
                 "-E",
-                "UTF8",
+                options.encoding.as_deref().unwrap_or("UTF8"),
             ],
         )
         .stdout(Stdio::null())

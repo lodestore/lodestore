@@ -14,7 +14,7 @@ use crate::jobs::failed;
 pub(crate) mod clients;
 pub(crate) mod credentials;
 pub(crate) mod mysql;
-pub(crate) mod pg;
+pub mod pg;
 pub(crate) mod process;
 pub(crate) mod quote;
 pub(crate) mod recovery;

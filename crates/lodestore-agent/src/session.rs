@@ -19,6 +19,7 @@ use tonic::transport::Channel;
 use crate::config::AgentSettings;
 use crate::connect::channel;
 use crate::db::DbJobs;
+use crate::db::pg::archive_facts::ArchiveFacts;
 use crate::discovery::{self, Discovery};
 use crate::identity::{AgentConfig, Identity, Paths, load_pair, replace_pair, write_json_file};
 use crate::jobs::JobHub;
@@ -143,6 +144,7 @@ pub async fn run_with(
     runtime: UpdateRuntime,
     discovery: discovery::Config,
 ) -> Result<(), AgentError> {
+    crate::db::pg::physical::set_agent_exe(&runtime.exe);
     let first = load_identity(&args.paths)?;
     let (paths, started) = (args.paths.clone(), runtime.clone());
     let start = tokio::task::spawn_blocking(move || guard::on_start(&paths, &started, now_ms()))
@@ -219,9 +221,18 @@ pub async fn run_with(
             tracing::warn!(spool = %settings.wal.spool_dir.display(), %error, "cannot open the WAL spool; PostgreSQL WAL archiving is off");
         }
     }
+    let archive = crate::db::pg::archive_facts::spawn(
+        args.paths.clone(),
+        DbJobs {
+            discovery: discovery.clone(),
+            ..hub.db().clone()
+        },
+        hub.wal().map(|wal| Arc::clone(&wal.spool)),
+        args.shutdown.clone(),
+    );
     let discovery = Discovery::spawn(discovery, args.paths.clone(), args.shutdown.clone());
     hub.set_discovery(discovery.clone());
-    let result = run_sessions(&args, &hub, &runtime, &discovery).await;
+    let result = run_sessions(&args, &hub, &runtime, &discovery, &archive).await;
     socket_stop.cancel();
     hub.shutdown();
     hub.wait_idle(JOBS_DRAIN, crate::db::CRITICAL_DRAIN).await;
@@ -233,6 +244,7 @@ async fn run_sessions(
     hub: &Arc<JobHub>,
     runtime: &UpdateRuntime,
     discovery: &Discovery,
+    archive: &ArchiveFacts,
 ) -> Result<(), AgentError> {
     let config = AgentConfig::load(&args.paths)?.ok_or_else(|| {
         AgentError::NotEnrolled(format!("{} is missing", args.paths.agent_json().display()))
@@ -255,6 +267,7 @@ async fn run_sessions(
             hub,
             runtime,
             discovery,
+            archive,
             &done_tx,
             &mut done_rx,
         );
@@ -525,6 +538,7 @@ async fn session_once(
     hub: &Arc<JobHub>,
     runtime: &UpdateRuntime,
     discovery: &Discovery,
+    archive: &ArchiveFacts,
     done_tx: &mpsc::Sender<UpdateDone>,
     done_rx: &mut mpsc::Receiver<UpdateDone>,
 ) -> Result<Outcome, AgentError> {
@@ -618,6 +632,7 @@ async fn session_once(
                 heartbeat.hook_facts = Some(facts::hook_facts(paths));
                 heartbeat.restore_facts = Some(facts::restore_facts(paths));
                 heartbeat.source_facts = discovery.current();
+                heartbeat.pg_archive = archive.current();
                 let message = AgentMessage { body: Some(AgentBody::Heartbeat(heartbeat)) };
                 if tx.send(message).await.is_err() {
                     return Ok(Outcome::Closed { lived: started.elapsed() });

@@ -12,6 +12,7 @@ mod distrusted;
 mod hooks;
 mod jobs;
 mod limits;
+mod pg_physical;
 mod pve_qmp;
 mod pve_socket;
 mod restore;
