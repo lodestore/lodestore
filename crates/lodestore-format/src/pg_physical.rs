@@ -18,6 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Error, Result};
 use crate::pb;
 
@@ -79,7 +81,7 @@ fn hex_u32(digits: &[u8]) -> Option<u32> {
 }
 
 /// A write-ahead log position, as `X/X` in PostgreSQL's text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Lsn(pub u64);
 
 impl Lsn {
@@ -590,7 +592,7 @@ pub fn parse_backup_file(bytes: &[u8], seg_size: Option<u64>) -> Result<BackupFi
 
 /// One line of a `.history` file: the timeline `parent_tli` ended at
 /// `switch_lsn`, and why.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub parent_tli: u32,
     pub switch_lsn: Lsn,
