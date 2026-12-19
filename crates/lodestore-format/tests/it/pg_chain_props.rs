@@ -1,0 +1,1093 @@
+//! The recovery window of a PostgreSQL stream against an independent
+//! simulation of how PostgreSQL finds its files and checks its timelines, on
+//! hostile chains. The subject is `pg_chain::window`; the oracle is
+//! `pg_chain::oracle`, which shares with it only names and position
+//! arithmetic.
+//!
+//! The comparison is at the level of segments: a record longer than a segment
+//! is not modelled, and the times of a window are the closing times of
+//! segments, not of commits. 29.2 extends this to "an accepted target is
+//! restored by a real PostgreSQL".
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use lodestore_format::pg_chain::oracle::{
+    Hostile, Reached, SegFlags, chain_from_seed, files_of, histories_of, reaches_consistency,
+    reaches_lsn,
+};
+use lodestore_format::pg_chain::{
+    BackupEndFact, BaseFact, BaseStateKind, BatchFact, ChainFacts, GapReason, HistoryFact,
+    SegmentFact, Window, window,
+};
+use lodestore_format::pg_physical::{
+    HistoryEntry, Lsn, MAX_TIMELINES, backup_file_name, end_segment, seg_start, walfile_name,
+};
+use proptest::prelude::*;
+use proptest::test_runner::{Config, FileFailurePersistence, RngAlgorithm, TestRng, TestRunner};
+
+enum EndLookup<'a> {
+    Missing,
+    Conflict,
+    One(&'a BackupEndFact),
+}
+
+fn end_of<'a>(facts: &'a ChainFacts, base: &BaseFact) -> EndLookup<'a> {
+    let found: Vec<&BackupEndFact> = facts
+        .backup_ends
+        .iter()
+        .filter(|e| e.start_lsn == base.start_lsn && e.start_tli == base.start_tli)
+        .collect();
+    match found.first() {
+        None => EndLookup::Missing,
+        Some(first)
+            if found.iter().all(|e| {
+                e.digest == first.digest
+                    && e.stop_lsn == first.stop_lsn
+                    && e.stop_tli == first.stop_tli
+            }) =>
+        {
+            EndLookup::One(first)
+        }
+        Some(_) => EndLookup::Conflict,
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    cases: AtomicUsize,
+    restorable: AtomicUsize,
+    waiting: AtomicUsize,
+    broken: AtomicUsize,
+    incomplete: AtomicUsize,
+    gap_missing: AtomicUsize,
+    gap_conflict: AtomicUsize,
+    unusable_tli: AtomicUsize,
+    multi_tli: AtomicUsize,
+    ambiguous: AtomicUsize,
+    zone_probes: AtomicUsize,
+    zone_reached: AtomicUsize,
+    future_labels: AtomicUsize,
+    hollow: AtomicUsize,
+    target_probes: AtomicUsize,
+    gap_probes: AtomicUsize,
+    no_end: AtomicUsize,
+}
+
+fn bump(counter: &AtomicUsize) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+fn get(counter: &AtomicUsize) -> usize {
+    counter.load(Ordering::Relaxed)
+}
+
+impl Tally {
+    fn line(&self) -> String {
+        format!(
+            "pg_chain_props counters: cases={} restorable={} waiting={} broken={} incomplete={} \
+             gap_missing={} gap_conflict={} unusable_tli={} multi_tli={} ambiguous={} \
+             zone_probes={} zone_reached={} future_labels={} hollow={} target_probes={} \
+             gap_probes={} no_end={}",
+            get(&self.cases),
+            get(&self.restorable),
+            get(&self.waiting),
+            get(&self.broken),
+            get(&self.incomplete),
+            get(&self.gap_missing),
+            get(&self.gap_conflict),
+            get(&self.unusable_tli),
+            get(&self.multi_tli),
+            get(&self.ambiguous),
+            get(&self.zone_probes),
+            get(&self.zone_reached),
+            get(&self.future_labels),
+            get(&self.hollow),
+            get(&self.target_probes),
+            get(&self.gap_probes),
+            get(&self.no_end),
+        )
+    }
+}
+
+fn all_tlis(facts: &ChainFacts) -> BTreeSet<u32> {
+    let mut set: BTreeSet<u32> = BTreeSet::from([1]);
+    set.extend(facts.segments.iter().map(|s| s.tli));
+    set.extend(facts.histories.iter().map(|h| h.tli));
+    set.extend(facts.bases.iter().map(|b| b.start_tli));
+    set
+}
+
+fn max_end(w: &Window) -> Option<Lsn> {
+    w.intervals.iter().map(|i| i.end_lsn).max()
+}
+
+struct Subject<'a> {
+    h: &'a Hostile,
+    files: Vec<lodestore_format::pg_chain::oracle::OracleFile>,
+    histories: Vec<(u32, Vec<HistoryEntry>)>,
+}
+
+impl Subject<'_> {
+    fn consistency(&self, base: &BaseFact, end: &BackupEndFact, tli: u32) -> Reached {
+        reaches_consistency(
+            self.h.facts.seg_size,
+            &self.files,
+            &self.histories,
+            base,
+            end,
+            tli,
+        )
+    }
+
+    fn lsn(&self, base: &BaseFact, end: &BackupEndFact, tli: u32, lsn: Lsn) -> Reached {
+        reaches_lsn(
+            self.h.facts.seg_size,
+            &self.files,
+            &self.histories,
+            base,
+            end,
+            tli,
+            lsn,
+        )
+    }
+
+    fn base(&self, id: u32) -> &BaseFact {
+        self.h
+            .facts
+            .bases
+            .iter()
+            .find(|b| b.id == id)
+            .expect("an interval names a base of the facts")
+    }
+}
+
+fn check_window_shape(ctx: &str, w: &Window, max_cap: i64) {
+    let mut last_end: Option<(u32, Lsn)> = None;
+    for iv in &w.intervals {
+        assert!(iv.start_lsn <= iv.end_lsn, "{ctx}: start after end {iv:?}");
+        assert!(iv.max_target_lsn < iv.end_lsn, "{ctx}: max target {iv:?}");
+        assert!(iv.start_time_ms <= iv.end_time_ms, "{ctx}: time {iv:?}");
+        assert!(
+            iv.end_time_ms <= max_cap,
+            "{ctx}: a time beyond every verification: {iv:?}"
+        );
+        if let Some((tli, end)) = last_end
+            && tli == iv.tli
+        {
+            assert!(end <= iv.start_lsn, "{ctx}: intervals overlap");
+        }
+        last_end = Some((iv.tli, iv.end_lsn));
+    }
+    for g in &w.gaps {
+        assert!(g.after_lsn < g.before_lsn, "{ctx}: gap {g:?}");
+        assert!(g.from_time_ms <= g.to_time_ms, "{ctx}: gap time {g:?}");
+    }
+    let json = serde_json::to_string(w).expect("a window serializes");
+    let back: Window = serde_json::from_str(&json).expect("a window parses back");
+    assert_eq!(&back, w, "{ctx}: serde round trip");
+}
+
+fn check_seed(seed: u64, tally: &Tally) {
+    let ctx = format!("seed {seed}");
+    let h = chain_from_seed(seed);
+    let facts = &h.facts;
+    let subject = Subject {
+        files: files_of(&h),
+        histories: histories_of(&h),
+        h: &h,
+    };
+    let max_cap = facts
+        .batches
+        .iter()
+        .map(|b| b.time_cap_ms)
+        .max()
+        .unwrap_or(0);
+    bump(&tally.cases);
+    for s in &facts.segments {
+        let cap = facts
+            .batches
+            .iter()
+            .find(|b| b.id == s.batch)
+            .map_or(0, |b| b.time_cap_ms);
+        if s.mtime_ms > cap {
+            bump(&tally.future_labels);
+        }
+    }
+
+    let tlis = all_tlis(facts);
+    let none = window(facts, None);
+    let by_tli: Vec<(u32, Window)> = tlis.iter().map(|&t| (t, window(facts, Some(t)))).collect();
+    check_window_shape(&ctx, &none, max_cap);
+    for (t, w) in &by_tli {
+        check_window_shape(&format!("{ctx}, timeline {t}"), w, max_cap);
+        assert_eq!(w.timeline, Some(*t), "{ctx}");
+    }
+    if none.timelines.len() >= 2 {
+        bump(&tally.multi_tli);
+    }
+    for _ in none.timelines.iter().filter(|t| !t.usable) {
+        bump(&tally.unusable_tli);
+    }
+    if none.ambiguous_timeline {
+        bump(&tally.ambiguous);
+    }
+
+    // Assertions (1) and (2): what the model calls restorable, the oracle
+    // reaches on the timeline named, and what it does not, the oracle reaches
+    // on no timeline, however many files the stream has.
+    assert_eq!(none.bases.len(), facts.bases.len(), "{ctx}");
+    for state in &none.bases {
+        let base = subject.base(state.base);
+        let end = end_of(facts, base);
+        match state.state {
+            BaseStateKind::Restorable => {
+                bump(&tally.restorable);
+                let EndLookup::One(end) = end else {
+                    panic!("{ctx}: restorable without a single .backup");
+                };
+                let tli = state.timeline.expect("restorable names a timeline");
+                assert_eq!(
+                    subject.consistency(base, end, tli),
+                    Reached::Yes,
+                    "{ctx}: base {} is restorable on {tli} but the oracle does not reach consistency",
+                    base.id
+                );
+            }
+            kind => {
+                if kind == BaseStateKind::WaitingWal {
+                    bump(&tally.waiting);
+                } else {
+                    bump(&tally.broken);
+                    if !base.complete {
+                        bump(&tally.incomplete);
+                    }
+                }
+                match end {
+                    EndLookup::One(end) if base.complete => {
+                        for &t in &tlis {
+                            assert_eq!(
+                                subject.consistency(base, end, t),
+                                Reached::No,
+                                "{ctx}: base {} is {kind:?} but the oracle reaches consistency on {t}",
+                                base.id
+                            );
+                        }
+                    }
+                    EndLookup::Missing => bump(&tally.no_end),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Assertions (3) and (4), on the window of every timeline and on the
+    // one `None` picks.
+    let windows = by_tli.iter().map(|(_, w)| w).chain(std::iter::once(&none));
+    for w in windows {
+        for g in &w.gaps {
+            match g.reason {
+                GapReason::MissingSegment => bump(&tally.gap_missing),
+                GapReason::Conflict => bump(&tally.gap_conflict),
+            }
+            let before = w
+                .intervals
+                .iter()
+                .find(|iv| iv.tli == g.tli && iv.end_lsn == g.after_lsn)
+                .unwrap_or_else(|| panic!("{ctx}: a gap with no interval before it: {g:?}"));
+            let base = subject.base(before.base);
+            let EndLookup::One(end) = end_of(facts, base) else {
+                panic!("{ctx}: an interval of a base without one .backup");
+            };
+            let seg = facts.seg_size;
+            for x in [
+                g.after_lsn,
+                Lsn(g.after_lsn.0 + 8),
+                Lsn(g.after_lsn.0 + seg - 8),
+                Lsn(g.after_lsn.0 + seg),
+                Lsn(g.after_lsn.0 + 3 * seg + 40),
+            ] {
+                bump(&tally.gap_probes);
+                assert_eq!(
+                    subject.lsn(base, end, g.tli, x),
+                    Reached::No,
+                    "{ctx}: {x} is in or after the missing {} but the oracle reaches it",
+                    g.name
+                );
+            }
+        }
+        for iv in &w.intervals {
+            let base = subject.base(iv.base);
+            let EndLookup::One(end) = end_of(facts, base) else {
+                panic!("{ctx}: an interval of a base without one .backup");
+            };
+            assert_eq!(
+                subject.consistency(base, end, iv.tli),
+                Reached::Yes,
+                "{ctx}: {iv:?}"
+            );
+            if iv.max_target_lsn < iv.start_lsn {
+                bump(&tally.hollow);
+                assert_eq!(
+                    subject.lsn(base, end, iv.tli, iv.start_lsn),
+                    Reached::No,
+                    "{ctx}: a hollow interval {iv:?}"
+                );
+                continue;
+            }
+            let span = iv.max_target_lsn.0 - iv.start_lsn.0;
+            for x in [
+                iv.start_lsn.0,
+                iv.start_lsn.0 + span / 4,
+                iv.start_lsn.0 + span / 2,
+                iv.start_lsn.0 + span / 4 * 3,
+                iv.max_target_lsn.0,
+            ] {
+                bump(&tally.target_probes);
+                assert_eq!(
+                    subject.lsn(base, end, iv.tli, Lsn(x)),
+                    Reached::Yes,
+                    "{ctx}: {x:#x} is promised by {iv:?} but the oracle does not reach it"
+                );
+            }
+            let zone = iv.end_lsn.0 - iv.max_target_lsn.0;
+            for x in [
+                iv.max_target_lsn.0 + 8,
+                iv.max_target_lsn.0 + zone / 2,
+                iv.end_lsn.0 - 8,
+            ] {
+                if x > iv.max_target_lsn.0 && x < iv.end_lsn.0 {
+                    bump(&tally.zone_probes);
+                    if subject.lsn(base, end, iv.tli, Lsn(x)) == Reached::Yes {
+                        bump(&tally.zone_reached);
+                    }
+                }
+            }
+        }
+    }
+
+    // Assertion (5): without a timeline the window is the one that reaches
+    // furthest, or says it cannot tell.
+    let best = by_tli.iter().filter_map(|(_, w)| max_end(w)).max();
+    assert_eq!(
+        max_end(&none),
+        best,
+        "{ctx}: window(None) did not reach furthest"
+    );
+    if none.ambiguous_timeline {
+        assert!(none.leaves.len() >= 2, "{ctx}");
+        let mut expected = Vec::new();
+        for leaf in &none.leaves {
+            let w = by_tli.iter().find(|(t, _)| t == leaf).map(|(_, w)| w);
+            expected.extend(
+                w.expect("a leaf is a timeline of the facts")
+                    .intervals
+                    .clone(),
+            );
+        }
+        assert_eq!(none.intervals, expected, "{ctx}: leaves");
+    } else {
+        assert!(none.leaves.len() <= 1, "{ctx}");
+        if let Some(t) = none.timeline {
+            let on = by_tli.iter().find(|(x, _)| *x == t).map(|(_, w)| w);
+            assert_eq!(
+                Some(&none.intervals),
+                on.map(|w| &w.intervals),
+                "{ctx}: the picked timeline"
+            );
+        }
+    }
+}
+
+fn runner() -> TestRunner {
+    TestRunner::new_with_rng(
+        Config {
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                "tests/proptest-regressions/pg_chain_props.txt",
+            ))),
+            ..Config::with_cases(256)
+        },
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    )
+}
+
+#[test]
+/// The window of a hostile chain against the oracle: a restorable base
+/// reaches consistency, an unrestorable one does not on any timeline, every
+/// position promised is reached from the base of its interval, nothing in or
+/// after a hole is, and without a timeline the one that reaches furthest is
+/// picked or the window says it is ambiguous.
+fn pg_chain_window_agrees_with_recovery_oracle() {
+    let tally = Tally::default();
+    runner()
+        .run(&any::<u64>(), |seed| {
+            check_seed(seed, &tally);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    println!("{}", tally.line());
+    let floors = [
+        ("restorable", &tally.restorable, 200),
+        ("waiting", &tally.waiting, 20),
+        ("broken", &tally.broken, 20),
+        ("incomplete", &tally.incomplete, 5),
+        ("gap_missing", &tally.gap_missing, 50),
+        ("gap_conflict", &tally.gap_conflict, 20),
+        ("unusable_tli", &tally.unusable_tli, 10),
+        ("multi_tli", &tally.multi_tli, 50),
+        ("ambiguous", &tally.ambiguous, 10),
+        ("zone_probes", &tally.zone_probes, 100),
+        ("future_labels", &tally.future_labels, 20),
+        ("hollow", &tally.hollow, 5),
+        ("target_probes", &tally.target_probes, 500),
+        ("gap_probes", &tally.gap_probes, 250),
+    ];
+    for (name, counter, floor) in floors {
+        assert!(
+            get(counter) >= floor,
+            "the generator stopped producing `{name}`: {}",
+            tally.line()
+        );
+    }
+    assert!(
+        get(&tally.zone_reached) > 0 && get(&tally.zone_reached) < get(&tally.zone_probes),
+        "the conservative zone must hold both outcomes: {}",
+        tally.line()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fixed cases
+
+const SEG: u64 = 16 << 20;
+
+fn at(segno: u64, offset: u64) -> Lsn {
+    Lsn(seg_start(segno, SEG).expect("small").0 + offset)
+}
+
+fn digest(tli: u32, segno: u64, version: u8) -> [u8; 32] {
+    let mut d = [0u8; 32];
+    d[..4].copy_from_slice(&tli.to_le_bytes());
+    d[4..12].copy_from_slice(&segno.to_le_bytes());
+    d[12] = version;
+    d
+}
+
+struct Fx {
+    h: Hostile,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        Fx {
+            h: Hostile {
+                facts: ChainFacts {
+                    seg_size: SEG,
+                    batches: vec![
+                        BatchFact {
+                            id: 0,
+                            time_cap_ms: 1_000_000,
+                        },
+                        BatchFact {
+                            id: 1,
+                            time_cap_ms: 2_000_000,
+                        },
+                    ],
+                    ..ChainFacts::default()
+                },
+                flags: Default::default(),
+            },
+        }
+    }
+
+    fn seg(&mut self, tli: u32, segno: u64, version: u8, batch: u32, mtime_ms: i64) -> &mut Fx {
+        self.h.facts.segments.push(SegmentFact {
+            tli,
+            segno,
+            digest: digest(tli, segno, version),
+            mtime_ms,
+            batch,
+        });
+        self
+    }
+
+    fn segs(&mut self, tli: u32, range: std::ops::RangeInclusive<u64>) -> &mut Fx {
+        for segno in range {
+            self.seg(tli, segno, 0, 0, i64::try_from(segno).unwrap_or(0) * 1000);
+        }
+        self
+    }
+
+    fn hist(&mut self, tli: u32, parents: &[(u32, Lsn)], version: u8) -> &mut Fx {
+        let entries = parents
+            .iter()
+            .map(|&(parent_tli, switch_lsn)| HistoryEntry {
+                parent_tli,
+                switch_lsn,
+                reason: "no recovery target specified".into(),
+            })
+            .collect();
+        self.h.facts.histories.push(HistoryFact {
+            tli,
+            digest: digest(tli, 0, version),
+            entries,
+            batch: 0,
+        });
+        self
+    }
+
+    fn flag(&mut self, tli: u32, segno: u64, flags: SegFlags) -> &mut Fx {
+        self.h.flags.insert((tli, segno), flags);
+        self
+    }
+
+    fn base(&mut self, id: u32, tli: u32, start: Lsn, stop: Lsn) -> &mut Fx {
+        self.h.facts.bases.push(BaseFact {
+            id,
+            start_lsn: start,
+            start_tli: tli,
+            checkpoint_lsn: start,
+            time_ms: 10,
+            complete: true,
+        });
+        self.backup(tli, start, stop, 0)
+    }
+
+    fn backup(&mut self, tli: u32, start: Lsn, stop: Lsn, version: u8) -> &mut Fx {
+        self.h.facts.backup_ends.push(BackupEndFact {
+            name: backup_file_name(tli, start, SEG),
+            digest: digest(tli, start.0, 100 + version),
+            start_lsn: start,
+            start_tli: tli,
+            stop_lsn: stop,
+            stop_tli: tli,
+            stop_time_ms: None,
+            batch: 0,
+        });
+        self
+    }
+
+    fn window(&self, tli: Option<u32>) -> Window {
+        window(&self.h.facts, tli)
+    }
+
+    fn oracle(&self, base: u32, tli: u32, lsn: Option<Lsn>) -> Reached {
+        let files = files_of(&self.h);
+        let histories = histories_of(&self.h);
+        let b = self.h.facts.bases.iter().find(|b| b.id == base).unwrap();
+        let EndLookup::One(end) = end_of(&self.h.facts, b) else {
+            panic!("no single .backup");
+        };
+        match lsn {
+            None => reaches_consistency(SEG, &files, &histories, b, end, tli),
+            Some(x) => reaches_lsn(SEG, &files, &histories, b, end, tli, x),
+        }
+    }
+}
+
+fn state(w: &Window, base: u32) -> (BaseStateKind, Option<u32>) {
+    let s = w.bases.iter().find(|s| s.base == base).unwrap();
+    (s.state, s.timeline)
+}
+
+#[test]
+fn pg_chain_fixed_cases() {
+    // 1. One timeline, no hole: the interval runs from the stop of the base to
+    // the end of the last segment and promises positions up to its start.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20).base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    assert_eq!(w.timeline, Some(1));
+    assert!(!w.ambiguous_timeline);
+    assert_eq!(w.leaves, vec![1]);
+    assert_eq!(state(&w, 0), (BaseStateKind::Restorable, Some(1)));
+    assert_eq!(w.intervals.len(), 1);
+    let iv = &w.intervals[0];
+    assert_eq!(
+        (iv.start_lsn, iv.end_lsn, iv.max_target_lsn, iv.base),
+        (at(11, 200), at(21, 0), at(20, 0), 0)
+    );
+    assert!(w.gaps.is_empty());
+    assert_eq!(
+        w.last_segment.as_ref().map(|l| l.0.clone()),
+        Some(walfile_name(1, 20, SEG))
+    );
+    assert_eq!(fx.oracle(0, 1, None), Reached::Yes);
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 0))), Reached::Yes);
+
+    // 2. A segment missing in the middle: the interval ends before it, a gap
+    // names it, and the oracle stops there.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14)
+        .segs(1, 16..=20)
+        .base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    let iv = &w.intervals[0];
+    assert_eq!((iv.end_lsn, iv.max_target_lsn), (at(15, 0), at(14, 0)));
+    assert_eq!(w.gaps.len(), 1);
+    let g = &w.gaps[0];
+    assert_eq!(g.reason, GapReason::MissingSegment);
+    assert_eq!(g.name, walfile_name(1, 15, SEG));
+    assert_eq!((g.after_lsn, g.before_lsn), (at(15, 0), at(16, 0)));
+    assert_eq!(fx.oracle(0, 1, Some(at(14, 0))), Reached::Yes);
+    assert_eq!(fx.oracle(0, 1, Some(at(15, 0))), Reached::No);
+    assert_eq!(fx.oracle(0, 1, Some(at(18, 0))), Reached::No);
+
+    // 3. The first segment of the base missing: waiting, no window.
+    let mut fx = Fx::new();
+    fx.segs(1, 11..=20).base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    assert_eq!(state(&w, 0), (BaseStateKind::WaitingWal, Some(1)));
+    assert!(w.intervals.is_empty());
+    assert_eq!(fx.oracle(0, 1, None), Reached::No);
+
+    // 4. A `.backup` given twice with two digests: broken. An incomplete
+    // base: broken. No `.backup` yet: waiting.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .backup(1, at(10, 100), at(11, 200), 1)
+        .base(1, 1, at(10, 300), at(11, 400));
+    fx.h.facts.bases[1].complete = false;
+    fx.h.facts.bases.push(BaseFact {
+        id: 2,
+        start_lsn: at(10, 500),
+        start_tli: 1,
+        checkpoint_lsn: at(10, 500),
+        time_ms: 10,
+        complete: true,
+    });
+    let w = fx.window(None);
+    assert_eq!(state(&w, 0).0, BaseStateKind::Broken);
+    assert_eq!(state(&w, 1).0, BaseStateKind::Broken);
+    assert_eq!(state(&w, 2).0, BaseStateKind::WaitingWal);
+    assert_eq!(w.bases[2].stop_lsn, None);
+    assert!(w.intervals.is_empty());
+
+    // 5. A stop exactly on a segment boundary: the last segment is the one
+    // before it. With no segment after it the interval promises no position
+    // and the oracle agrees; with the next segment it promises the stop.
+    assert_eq!(end_segment(at(12, 0), SEG), Some(11));
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=11).base(0, 1, at(10, 100), at(12, 0));
+    let w = fx.window(None);
+    assert_eq!(state(&w, 0), (BaseStateKind::Restorable, Some(1)));
+    let iv = &w.intervals[0];
+    assert_eq!((iv.start_lsn, iv.end_lsn), (at(12, 0), at(12, 0)));
+    assert!(iv.max_target_lsn < iv.start_lsn);
+    assert_eq!(fx.oracle(0, 1, None), Reached::Yes);
+    assert_eq!(fx.oracle(0, 1, Some(at(12, 0))), Reached::No);
+    fx.segs(1, 12..=12);
+    let w = fx.window(None);
+    let iv = &w.intervals[0];
+    assert_eq!(iv.max_target_lsn, at(12, 0));
+    assert_eq!(fx.oracle(0, 1, Some(at(12, 0))), Reached::Yes);
+
+    // 6. A phantom newest timeline: its history is archived, none of its
+    // files are, and the line that continues is picked.
+    let fork = at(15, 512);
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .hist(2, &[(1, fork)], 0)
+        .base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    assert_eq!(w.timeline, Some(1));
+    assert!(!w.ambiguous_timeline);
+    assert_eq!(w.leaves, vec![1]);
+    assert!(w.timelines.iter().any(|t| t.tli == 2 && t.usable));
+    assert_eq!(w.intervals[0].end_lsn, at(21, 0));
+
+    // 7. The child's first segment missing is a hole even when the parent has
+    // that file: PostgreSQL would take the parent's, which has diverged.
+    let w2 = fx.window(Some(2));
+    assert_eq!(w2.timeline, Some(2));
+    assert_eq!(w2.intervals[0].end_lsn, at(15, 0));
+    assert_eq!(w2.gaps.len(), 0, "no data after the hole, so no gap yet");
+    fx.segs(2, 16..=18);
+    let w2 = fx.window(Some(2));
+    assert_eq!(w2.gaps.len(), 1);
+    assert_eq!(w2.gaps[0].name, walfile_name(2, 15, SEG));
+    assert_eq!(w2.gaps[0].reason, GapReason::MissingSegment);
+    assert_eq!(fx.oracle(0, 2, Some(at(15, 0))), Reached::No);
+    assert_eq!(fx.oracle(0, 2, Some(at(14, 0))), Reached::Yes);
+
+    // 8. Two lines with files of their own after the fork: ambiguous, both
+    // intervals.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .segs(2, 15..=20)
+        .hist(2, &[(1, fork)], 0)
+        .base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    assert!(w.ambiguous_timeline);
+    assert_eq!(w.leaves, vec![1, 2]);
+    let tlis: BTreeSet<u32> = w.intervals.iter().map(|i| i.tli).collect();
+    assert_eq!(tlis, BTreeSet::from([1, 2]));
+    assert_eq!(state(&w, 0).0, BaseStateKind::Restorable);
+
+    // 9. The child has only the copy of the segment of the fork: not
+    // ambiguous, and the line that reaches further is picked.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .segs(2, 15..=15)
+        .hist(2, &[(1, fork)], 0)
+        .base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    assert!(!w.ambiguous_timeline);
+    assert_eq!(w.timeline, Some(1));
+
+    // 10. A stop at the fork is accepted on the child, a stop eight bytes
+    // later is not, and the base is then restored on the parent.
+    let fork = at(15, 4096);
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=15)
+        .segs(2, 15..=18)
+        .hist(2, &[(1, fork)], 0)
+        .base(0, 1, at(12, 0), fork)
+        .base(1, 1, at(12, 64), Lsn(fork.0 + 8));
+    let w = fx.window(Some(2));
+    assert_eq!(state(&w, 0), (BaseStateKind::Restorable, Some(2)));
+    assert_eq!(state(&w, 1), (BaseStateKind::Restorable, Some(1)));
+    assert_eq!(fx.oracle(0, 2, None), Reached::Yes);
+    assert_eq!(fx.oracle(1, 2, None), Reached::No);
+    assert_eq!(fx.oracle(1, 1, None), Reached::Yes);
+    assert!(w.intervals.iter().all(|i| i.base != 1));
+
+    // 11. A history given twice with two digests, a malformed one and a
+    // missing one make the timeline unusable; its bases are broken.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=12)
+        .segs(2, 12..=14)
+        .segs(3, 12..=14)
+        .segs(4, 12..=14)
+        .hist(2, &[(1, at(12, 0))], 0)
+        .hist(2, &[(1, at(12, 0))], 1)
+        .hist(3, &[(3, at(12, 0))], 0)
+        .base(0, 2, at(12, 100), at(12, 200));
+    let w = fx.window(None);
+    let usable = |t: u32| w.timelines.iter().find(|i| i.tli == t).unwrap().usable;
+    assert!(usable(1));
+    assert!(!usable(2) && !usable(3) && !usable(4));
+    assert_eq!(state(&w, 0).0, BaseStateKind::Broken);
+    assert!(fx.window(Some(2)).intervals.is_empty());
+
+    // 12. A segment in two batches with one digest is one file; with two
+    // digests it is no file, and the hole says why.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .seg(1, 12, 0, 1, 12_000)
+        .seg(1, 15, 1, 1, 15_000)
+        .base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    assert_eq!(w.intervals[0].end_lsn, at(15, 0));
+    assert_eq!(w.gaps[0].reason, GapReason::Conflict);
+    assert_eq!(w.gaps[0].name, walfile_name(1, 15, SEG));
+    assert_eq!(fx.oracle(0, 1, Some(at(15, 0))), Reached::No);
+
+    // 13. The end of the window is the start of the last segment: a position
+    // in the zero tail after a segment switch, or past the start of a record
+    // that crosses into the next segment, is reached only with that segment.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .flag(
+            1,
+            20,
+            SegFlags {
+                ends_mid_record_at: None,
+                switch_tail_at: Some(1000),
+            },
+        );
+    let w = fx.window(None);
+    assert_eq!(w.intervals[0].max_target_lsn, at(20, 0));
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 0))), Reached::Yes);
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 1000))), Reached::Yes);
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 1008))), Reached::No);
+    fx.h.flags.clear();
+    fx.flag(
+        1,
+        20,
+        SegFlags {
+            ends_mid_record_at: Some(2000),
+            switch_tail_at: None,
+        },
+    );
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 1999))), Reached::Yes);
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 2000))), Reached::No);
+    fx.segs(1, 21..=21);
+    let w = fx.window(None);
+    assert_eq!(w.intervals[0].max_target_lsn, at(21, 0));
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 2000))), Reached::Yes);
+
+    // 14. Times are marks: a modification time after the verification of its
+    // batch is cut to it, and the mark of a segment never goes back.
+    let mut fx = Fx::new();
+    fx.seg(1, 10, 0, 0, 500)
+        .seg(1, 11, 0, 0, 900)
+        .seg(1, 12, 0, 0, 5_000_000)
+        .seg(1, 13, 0, 0, 100)
+        .base(0, 1, at(10, 100), at(11, 200));
+    let w = fx.window(None);
+    let iv = &w.intervals[0];
+    assert_eq!((iv.start_time_ms, iv.end_time_ms), (10, 1_000_000));
+    assert_eq!(w.last_segment, Some((walfile_name(1, 13, SEG), 1_000_000)));
+
+    // 15. A base whose checkpoint is not on the timeline its label names is
+    // broken.
+    let fork = at(12, 0);
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=12)
+        .segs(2, 12..=14)
+        .hist(2, &[(1, fork)], 0)
+        .base(0, 2, at(10, 100), at(12, 200));
+    let w = fx.window(None);
+    assert_eq!(state(&w, 0).0, BaseStateKind::Broken);
+    for t in [1, 2] {
+        assert_eq!(fx.oracle(0, t, None), Reached::No);
+    }
+
+    // 16. A timeline that does not exist, an empty stream and a segment size
+    // that is none give empty windows, not panics.
+    let fx = Fx::new();
+    let w = fx.window(Some(9));
+    assert_eq!(w.timeline, Some(9));
+    assert!(w.intervals.is_empty() && w.gaps.is_empty());
+    assert!(window(&ChainFacts::default(), None).intervals.is_empty());
+}
+
+#[test]
+fn window_survives_hostile_facts() {
+    let mut fx = Fx::new();
+    fx.h.facts.segments.push(SegmentFact {
+        tli: 1,
+        segno: u64::MAX,
+        digest: [0; 32],
+        mtime_ms: i64::MIN,
+        batch: 77,
+    });
+    fx.h.facts.segments.push(SegmentFact {
+        tli: 0,
+        segno: 0,
+        digest: [1; 32],
+        mtime_ms: i64::MAX,
+        batch: 0,
+    });
+    fx.h.facts.histories.push(HistoryFact {
+        tli: 2,
+        digest: [0; 32],
+        entries: Vec::new(),
+        batch: 0,
+    });
+    fx.h.facts.bases.push(BaseFact {
+        id: 0,
+        start_lsn: Lsn(u64::MAX),
+        start_tli: u32::MAX,
+        checkpoint_lsn: Lsn(0),
+        time_ms: i64::MAX,
+        complete: true,
+    });
+    fx.h.facts.backup_ends.push(BackupEndFact {
+        name: String::new(),
+        digest: [0; 32],
+        start_lsn: Lsn(u64::MAX),
+        start_tli: u32::MAX,
+        stop_lsn: Lsn(0),
+        stop_tli: 0,
+        stop_time_ms: Some(i64::MIN),
+        batch: 9,
+    });
+    for size in [0, 1, SEG, u64::MAX] {
+        fx.h.facts.seg_size = size;
+        let _ = window(&fx.h.facts, None);
+        let _ = window(&fx.h.facts, Some(u32::MAX));
+    }
+
+    let mut many = Fx::new();
+    for tli in 1..=u32::try_from(MAX_TIMELINES + 100).unwrap() {
+        many.seg(tli, 5, 0, 0, 0);
+    }
+    let w = many.window(None);
+    assert!(w.timelines.len() <= MAX_TIMELINES);
+}
+
+fn junk_facts() -> impl Strategy<Value = ChainFacts> {
+    let lsn = prop_oneof![Just(0u64), any::<u64>(), 0u64..(64 << 20)].prop_map(Lsn);
+    let tli = prop_oneof![Just(0u32), 1u32..5, any::<u32>()];
+    let segno = prop_oneof![0u64..40, any::<u64>()];
+    let segment = (tli.clone(), segno, 0u8..3, 0u32..3, any::<i64>()).prop_map(
+        |(tli, segno, d, batch, mtime_ms)| SegmentFact {
+            tli,
+            segno,
+            digest: digest(tli, segno, d),
+            mtime_ms,
+            batch,
+        },
+    );
+    let entry = (0u32..6, lsn.clone()).prop_map(|(parent_tli, switch_lsn)| HistoryEntry {
+        parent_tli,
+        switch_lsn,
+        reason: String::new(),
+    });
+    let history = (
+        tli.clone(),
+        0u8..2,
+        prop::collection::vec(entry, 0..4),
+        0u32..3,
+    )
+        .prop_map(|(tli, d, entries, batch)| HistoryFact {
+            tli,
+            digest: digest(tli, 0, d),
+            entries,
+            batch,
+        });
+    let end = (tli.clone(), lsn.clone(), lsn.clone(), tli.clone(), 0u8..2).prop_map(
+        |(start_tli, start_lsn, stop_lsn, stop_tli, d)| BackupEndFact {
+            name: String::new(),
+            digest: digest(start_tli, start_lsn.0, d),
+            start_lsn,
+            start_tli,
+            stop_lsn,
+            stop_tli,
+            stop_time_ms: Some(0),
+            batch: 0,
+        },
+    );
+    let base = (0u32..4, tli, lsn.clone(), lsn, any::<bool>()).prop_map(
+        |(id, start_tli, start_lsn, checkpoint_lsn, complete)| BaseFact {
+            id,
+            start_lsn,
+            start_tli,
+            checkpoint_lsn,
+            time_ms: 0,
+            complete,
+        },
+    );
+    (
+        prop_oneof![Just(SEG), Just(1u64 << 20), Just(0u64), any::<u64>()],
+        prop::collection::vec(segment, 0..40),
+        prop::collection::vec(history, 0..6),
+        prop::collection::vec(end, 0..6),
+        prop::collection::vec(base, 0..6),
+    )
+        .prop_map(
+            |(seg_size, segments, histories, backup_ends, bases)| ChainFacts {
+                seg_size,
+                batches: vec![BatchFact {
+                    id: 0,
+                    time_cap_ms: 1000,
+                }],
+                segments,
+                histories,
+                backup_ends,
+                bases,
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn window_never_panics_on_arbitrary_facts(facts in junk_facts(), tli in prop::option::of(0u32..6)) {
+        let w = window(&facts, tli);
+        prop_assert_eq!(w.bases.len(), facts.bases.len());
+        let json = serde_json::to_string(&w).unwrap();
+        prop_assert_eq!(serde_json::from_str::<Window>(&json).unwrap(), w);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resource bound
+
+fn million(count: u64) -> (ChainFacts, Lsn) {
+    let fork_a = count * 2 / 5;
+    let fork_b = count * 7 / 10;
+    let mut facts = ChainFacts {
+        seg_size: SEG,
+        batches: vec![BatchFact {
+            id: 0,
+            time_cap_ms: i64::MAX / 2,
+        }],
+        ..ChainFacts::default()
+    };
+    let seg = |tli: u32, segno: u64| SegmentFact {
+        tli,
+        segno,
+        digest: digest(tli, segno, 0),
+        mtime_ms: i64::try_from(segno).unwrap_or(0),
+        batch: 0,
+    };
+    facts.segments.extend((0..fork_a).map(|n| seg(1, n)));
+    facts.segments.extend((fork_a..fork_b).map(|n| seg(2, n)));
+    facts.segments.extend((fork_b..count).map(|n| seg(3, n)));
+    let entry = |parent_tli: u32, segno: u64| HistoryEntry {
+        parent_tli,
+        switch_lsn: at(segno, 0),
+        reason: String::new(),
+    };
+    for (tli, entries) in [
+        (2u32, vec![entry(1, fork_a)]),
+        (3, vec![entry(1, fork_a), entry(2, fork_b)]),
+    ] {
+        facts.histories.push(HistoryFact {
+            tli,
+            digest: digest(tli, 0, 9),
+            entries,
+            batch: 0,
+        });
+    }
+    for id in 0..1000u32 {
+        let segno = u64::from(id) * fork_a / 1000;
+        let start = at(segno, 64);
+        let stop = at(segno, 4096);
+        facts.bases.push(BaseFact {
+            id,
+            start_lsn: start,
+            start_tli: 1,
+            checkpoint_lsn: start,
+            time_ms: 1,
+            complete: true,
+        });
+        facts.backup_ends.push(BackupEndFact {
+            name: backup_file_name(1, start, SEG),
+            digest: digest(1, start.0, 100),
+            start_lsn: start,
+            start_tli: 1,
+            stop_lsn: stop,
+            stop_tli: 1,
+            stop_time_ms: None,
+            batch: 0,
+        });
+    }
+    (facts, at(count, 0))
+}
+
+fn timed(count: u64) -> Duration {
+    let (facts, end) = million(count);
+    let started = Instant::now();
+    let w = window(&facts, None);
+    let took = started.elapsed();
+    assert_eq!(w.timeline, Some(3));
+    assert!(!w.ambiguous_timeline);
+    assert_eq!(w.intervals.len(), 1);
+    assert_eq!(w.intervals[0].end_lsn, end);
+    assert!(w.gaps.is_empty());
+    assert!(w.bases.iter().all(|b| b.state == BaseStateKind::Restorable));
+    took
+}
+
+#[test]
+fn window_scales_to_a_million_segments() {
+    let half = timed(500_000);
+    let full = timed(1_000_000);
+    println!("pg_chain_props scale: 500k={half:?} 1M={full:?}");
+    assert!(
+        full <= Duration::from_secs(10),
+        "a million segments took {full:?}"
+    );
+    assert!(
+        full <= half * 3 + Duration::from_millis(300),
+        "doubling the input took {full:?} against {half:?}"
+    );
+}
