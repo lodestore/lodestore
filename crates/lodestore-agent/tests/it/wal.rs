@@ -226,7 +226,10 @@ async fn segment_goes_from_helper_to_spool() {
     assert_eq!(pending[0].size, SEG);
     let source = std::fs::metadata(rig.data.join("pg_wal").join(&name)).unwrap();
     use std::os::unix::fs::MetadataExt;
-    assert_eq!(pending[0].mtime_ms, source.mtime() * 1000 + source.mtime_nsec() / 1_000_000);
+    assert_eq!(
+        pending[0].mtime_ms,
+        source.mtime() * 1000 + source.mtime_nsec() / 1_000_000
+    );
 }
 
 #[tokio::test]
@@ -493,14 +496,49 @@ async fn hostile_input_is_refused_and_leaves_nothing_behind() {
     let size = usize::try_from(SEG).unwrap();
     let good = segment(SYSID, 1, 4, SEG);
     let cases: Vec<(&str, Value, Vec<u8>, &str)> = vec![
-        ("lower case", header(&name.to_lowercase().replace("00000001", "0000000a"), size), good.clone(), "bad_name"),
-        ("a path", header(&format!("../{name}"), size), good.clone(), "bad_name"),
-        ("a directory in the name", header(&format!("a/{name}"), size), good.clone(), "bad_name"),
+        (
+            "lower case",
+            header(&name.to_lowercase().replace("00000001", "0000000a"), size),
+            good.clone(),
+            "bad_name",
+        ),
+        (
+            "a path",
+            header(&format!("../{name}"), size),
+            good.clone(),
+            "bad_name",
+        ),
+        (
+            "a directory in the name",
+            header(&format!("a/{name}"), size),
+            good.clone(),
+            "bad_name",
+        ),
         ("an empty name", header("", size), good.clone(), "bad_name"),
-        ("a name with a suffix", header(&format!("{name}.tmp"), size), good.clone(), "bad_name"),
-        ("another segment size", header(&name, size * 2), good.clone(), "bad_size"),
-        ("a history over 1 MiB", header("00000002.history", (1 << 20) + 1), vec![b'1'; 64], "bad_size"),
-        ("an empty history", header("00000002.history", 0), vec![], "bad_size"),
+        (
+            "a name with a suffix",
+            header(&format!("{name}.tmp"), size),
+            good.clone(),
+            "bad_name",
+        ),
+        (
+            "another segment size",
+            header(&name, size * 2),
+            good.clone(),
+            "bad_size",
+        ),
+        (
+            "a history over 1 MiB",
+            header("00000002.history", (1 << 20) + 1),
+            vec![b'1'; 64],
+            "bad_size",
+        ),
+        (
+            "an empty history",
+            header("00000002.history", 0),
+            vec![],
+            "bad_size",
+        ),
         (
             "a backup file over 64 KiB",
             header("000000010000000000000003.00000028.backup", (64 << 10) + 1),
@@ -537,15 +575,30 @@ async fn hostile_input_is_refused_and_leaves_nothing_behind() {
             segment_with(|b| b[2..4].copy_from_slice(&0u16.to_le_bytes())),
             "bad_header",
         ),
-        ("a body that stops short", header(&name, size), good[..1000].to_vec(), "io"),
+        (
+            "a body that stops short",
+            header(&name, size),
+            good[..1000].to_vec(),
+            "io",
+        ),
         (
             "a field of someone's own",
             json!({"v": 1, "op": "wal_archive", "name": name, "size": size, "mtime_ms": 0, "sysid": SYSID}),
             good.clone(),
             "io",
         ),
-        ("another version", json!({"v": 2, "op": "wal_archive", "name": name, "size": size, "mtime_ms": 0}), good.clone(), "version"),
-        ("another operation", json!({"v": 1, "op": "backup_stdin", "name": name, "size": size, "mtime_ms": 0}), good.clone(), "version"),
+        (
+            "another version",
+            json!({"v": 2, "op": "wal_archive", "name": name, "size": size, "mtime_ms": 0}),
+            good.clone(),
+            "version",
+        ),
+        (
+            "another operation",
+            json!({"v": 1, "op": "backup_stdin", "name": name, "size": size, "mtime_ms": 0}),
+            good.clone(),
+            "version",
+        ),
     ];
     let refused = cases.len() as u64;
     for (what, head, body, code) in cases {
@@ -555,11 +608,19 @@ async fn hostile_input_is_refused_and_leaves_nothing_behind() {
 
     assert_eq!(
         listing(&rig.cluster_dir()),
-        vec![".tmp".to_string(), "000000010000000000000003".to_string(), "cluster.json".to_string()]
+        vec![
+            ".tmp".to_string(),
+            "000000010000000000000003".to_string(),
+            "cluster.json".to_string()
+        ]
     );
     assert!(listing(&rig.cluster_dir().join(".tmp")).is_empty());
     let stats = rig.spool.refusals(SYSID);
-    assert_eq!(stats.total, refused - 3, "the three refusals before the cluster is read are not counted");
+    assert_eq!(
+        stats.total,
+        refused - 3,
+        "the three refusals before the cluster is read are not counted"
+    );
     assert!(stats.last_accept_ms.is_some());
     assert_eq!(stats.last_code.as_deref(), Some("io"));
     assert_eq!(rig.put_segment(1, 4).await, json!({"ok": true}));
@@ -624,24 +685,48 @@ async fn the_spool_refuses_what_it_cannot_hold() {
     let spool = open_spool(&root, 3 * SEG);
     for segno in 3..6 {
         let body = segment(SYSID, 1, segno, SEG);
-        assert_eq!(put(&spool, SYSID, 1, segno, &body).await, Ok(PutOutcome::Stored));
+        assert_eq!(
+            put(&spool, SYSID, 1, segno, &body).await,
+            Ok(PutOutcome::Stored)
+        );
     }
     let body = segment(SYSID, 1, 6, SEG);
-    assert_eq!(put(&spool, SYSID, 1, 6, &body).await, Err("spool_full".into()));
+    assert_eq!(
+        put(&spool, SYSID, 1, 6, &body).await,
+        Err("spool_full".into())
+    );
     assert!(!root.join(SYSID.to_string()).join(seg_name(1, 6)).exists());
     assert_eq!(spool.stats(SYSID).bytes, 3 * SEG);
     assert_eq!(spool.stats(SYSID).limit, 3 * SEG);
     assert!(spool.stats(SYSID).oldest_pending_age_s.is_some());
 
     let hash = *blake3::hash(&segment(SYSID, 1, 3, SEG)).as_bytes();
-    spool.mark_committed(SYSID, &[(seg_name(1, 3), hash)]).unwrap();
+    spool
+        .mark_committed(SYSID, &[(seg_name(1, 3), hash)])
+        .unwrap();
     assert_eq!(spool.stats(SYSID).bytes, 2 * SEG);
-    assert_eq!(put(&spool, SYSID, 1, 6, &body).await, Ok(PutOutcome::Stored));
+    assert_eq!(
+        put(&spool, SYSID, 1, 6, &body).await,
+        Ok(PutOutcome::Stored)
+    );
 
-    for (free, total) in [(1u64 << 30, 100u64 << 30), (10 << 30, 100 << 30), (2 << 30, 8 << 30)] {
-        let tight = Spool::open_with(&dir.path().join("tight"), 1 << 40, Arc::new(move |_| Ok((free, total)))).unwrap();
+    for (free, total) in [
+        (1u64 << 30, 100u64 << 30),
+        (10 << 30, 100 << 30),
+        (2 << 30, 8 << 30),
+    ] {
+        let tight = Spool::open_with(
+            &dir.path().join("tight"),
+            1 << 40,
+            Arc::new(move |_| Ok((free, total))),
+        )
+        .unwrap();
         let what = format!("{free} free of {total}");
-        assert_eq!(put(&tight, SYSID, 1, 3, &segment(SYSID, 1, 3, SEG)).await, Err("spool_full".into()), "{what}");
+        assert_eq!(
+            put(&tight, SYSID, 1, 3, &segment(SYSID, 1, 3, SEG)).await,
+            Err("spool_full".into()),
+            "{what}"
+        );
     }
     let roomy = Spool::open_with(
         &dir.path().join("roomy"),
@@ -649,7 +734,10 @@ async fn the_spool_refuses_what_it_cannot_hold() {
         Arc::new(|_| Ok((13 << 30, 100 << 30))),
     )
     .unwrap();
-    assert_eq!(put(&roomy, SYSID, 1, 3, &segment(SYSID, 1, 3, SEG)).await, Ok(PutOutcome::Stored));
+    assert_eq!(
+        put(&roomy, SYSID, 1, 3, &segment(SYSID, 1, 3, SEG)).await,
+        Ok(PutOutcome::Stored)
+    );
 }
 
 #[tokio::test]
@@ -659,7 +747,10 @@ async fn strangers_in_the_spool_are_a_refusal() {
     let spool = open_spool(&root, 1 << 30);
     let cluster = root.join(SYSID.to_string());
     let body = segment(SYSID, 1, 3, SEG);
-    assert_eq!(put(&spool, SYSID, 1, 3, &body).await, Ok(PutOutcome::Stored));
+    assert_eq!(
+        put(&spool, SYSID, 1, 3, &body).await,
+        Ok(PutOutcome::Stored)
+    );
 
     let next = segment(SYSID, 1, 4, SEG);
     std::fs::write(cluster.join("evil"), b"x").unwrap();
@@ -668,19 +759,31 @@ async fn strangers_in_the_spool_are_a_refusal() {
 
     std::os::unix::fs::symlink("/etc/hosts", cluster.join(seg_name(1, 9))).unwrap();
     assert_eq!(put(&spool, SYSID, 1, 4, &next).await, Err("io".into()));
-    assert!(spool.pending(SYSID).is_empty(), "a listing refuses what it cannot trust");
+    assert!(
+        spool.pending(SYSID).is_empty(),
+        "a listing refuses what it cannot trust"
+    );
     std::fs::remove_file(cluster.join(seg_name(1, 9))).unwrap();
 
     std::fs::write(cluster.join(".tmp-not"), b"x").unwrap();
     assert_eq!(put(&spool, SYSID, 1, 4, &next).await, Err("io".into()));
     std::fs::remove_file(cluster.join(".tmp-not")).unwrap();
-    assert_eq!(put(&spool, SYSID, 1, 4, &next).await, Ok(PutOutcome::Stored));
+    assert_eq!(
+        put(&spool, SYSID, 1, 4, &next).await,
+        Ok(PutOutcome::Stored)
+    );
 
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, root.join("42")).unwrap();
-    assert_eq!(put(&spool, 42, 1, 3, &segment(42, 1, 3, SEG)).await, Err("io".into()));
-    assert!(listing(&elsewhere).is_empty(), "nothing is written through a link");
+    assert_eq!(
+        put(&spool, 42, 1, 3, &segment(42, 1, 3, SEG)).await,
+        Err("io".into())
+    );
+    assert!(
+        listing(&elsewhere).is_empty(),
+        "nothing is written through a link"
+    );
 
     std::fs::remove_dir_all(cluster.join(".tmp")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, cluster.join(".tmp")).unwrap();
@@ -711,7 +814,10 @@ async fn the_commit_journal_stays_bounded() {
     let root = dir.path().join("spool");
     let spool = open_spool(&root, 1 << 30);
     let first = segment(SYSID, 1, 0, SEG);
-    assert_eq!(put(&spool, SYSID, 1, 0, &first).await, Ok(PutOutcome::Stored));
+    assert_eq!(
+        put(&spool, SYSID, 1, 0, &first).await,
+        Ok(PutOutcome::Stored)
+    );
 
     commit_many(&spool, 10_000, 100).await;
 
@@ -719,8 +825,15 @@ async fn the_commit_journal_stays_bounded() {
     assert!(spool.committed_in_memory(SYSID) <= 4096);
     assert!(spool.is_committed(SYSID, &seg_name(1, 9_999)));
     assert!(!spool.is_committed(SYSID, &seg_name(1, 0)));
-    assert!(spool.pending(SYSID).is_empty(), "the committed file left the spool");
-    assert_eq!(put(&spool, SYSID, 1, 0, &first).await, Ok(PutOutcome::Stored), "older than the horizon: a new file");
+    assert!(
+        spool.pending(SYSID).is_empty(),
+        "the committed file left the spool"
+    );
+    assert_eq!(
+        put(&spool, SYSID, 1, 0, &first).await,
+        Ok(PutOutcome::Stored),
+        "older than the horizon: a new file"
+    );
 
     let again = open_spool(&root, 1 << 30);
     assert!(again.is_committed(SYSID, &seg_name(1, 9_999)));
@@ -733,7 +846,10 @@ async fn an_interrupted_journal_rewrite_loses_nothing() {
     let root = dir.path().join("spool");
     let spool = open_spool(&root, 1 << 30);
     let first = segment(SYSID, 1, 0, SEG);
-    assert_eq!(put(&spool, SYSID, 1, 0, &first).await, Ok(PutOutcome::Stored));
+    assert_eq!(
+        put(&spool, SYSID, 1, 0, &first).await,
+        Ok(PutOutcome::Stored)
+    );
 
     spool.fail_next_journal_rewrites(true);
     commit_many(&spool, 9_000, 100).await;
@@ -768,7 +884,14 @@ async fn the_agent_remembers_its_clusters_and_their_refusals() {
     let name = WalName::Segment { tli: 1, segno: 3 };
     let body = segment(SYSID, 1, 3, SEG);
     spool
-        .put(&peer_cluster_at(SYSID, &data), &name, &seg_name(1, 3), body.as_slice(), SEG, 0)
+        .put(
+            &peer_cluster_at(SYSID, &data),
+            &name,
+            &seg_name(1, 3),
+            body.as_slice(),
+            SEG,
+            0,
+        )
         .await
         .unwrap();
     spool.note_accept(SYSID);
@@ -797,7 +920,14 @@ async fn the_spool_knows_whether_it_shares_a_filesystem_with_pg_wal() {
     assert_eq!(spool.same_fs(SYSID), None, "no cluster yet");
     let body = segment(SYSID, 1, 3, SEG);
     spool
-        .put(&peer_cluster_at(SYSID, &data), &WalName::Segment { tli: 1, segno: 3 }, &seg_name(1, 3), body.as_slice(), SEG, 0)
+        .put(
+            &peer_cluster_at(SYSID, &data),
+            &WalName::Segment { tli: 1, segno: 3 },
+            &seg_name(1, 3),
+            body.as_slice(),
+            SEG,
+            0,
+        )
         .await
         .unwrap();
     assert_eq!(spool.same_fs(SYSID), Some(true));
@@ -841,7 +971,10 @@ async fn the_socket_is_bound_again_when_it_can_be() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(UnixStream::connect(&socket).is_ok(), "bound after the account appeared");
+    assert!(
+        UnixStream::connect(&socket).is_ok(),
+        "bound after the account appeared"
+    );
 
     std::fs::remove_file(&socket).unwrap();
     for _ in 0..40 {
@@ -850,6 +983,256 @@ async fn the_socket_is_bound_again_when_it_can_be() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(UnixStream::connect(&socket).is_ok(), "bound again after the file was removed");
+    assert!(
+        UnixStream::connect(&socket).is_ok(),
+        "bound again after the file was removed"
+    );
     stop.cancel();
+}
+
+#[cfg(target_os = "linux")]
+fn account_gid() -> u32 {
+    if rustix::process::geteuid().is_root() {
+        65534
+    } else {
+        rustix::process::getegid().as_raw()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "needs root"]
+async fn the_socket_belongs_to_the_group_and_a_foreign_uid_is_refused() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+
+    if !rustix::process::geteuid().is_root() {
+        return;
+    }
+    const OTHER: u32 = 65533;
+    let dir = short_socket_dir();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = make_pgdata(dir.path(), SYSID);
+    let mut hooks = Hooks::default();
+    hooks.postgres_group = Arc::new(|| Some(OTHER));
+    hooks.free_space = generous();
+    let rig = Rig::start_in(dir, data, hooks, 1 << 30).await;
+
+    let meta = std::fs::metadata(&rig.socket).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o660);
+    assert_eq!((meta.uid(), meta.gid()), (0, OTHER));
+
+    let name = seg_name(1, 3);
+    let source = rig.data.join("pg_wal").join(&name);
+    std::fs::write(&source, segment(SYSID, 1, 3, SEG)).unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let run = |data: PathBuf| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lodestore-agent"));
+        cmd.args(["wal-archive", "--socket"])
+            .arg(&rig.socket)
+            .arg(format!("pg_wal/{name}"))
+            .arg(&name)
+            .current_dir(data)
+            .uid(OTHER)
+            .gid(OTHER);
+        cmd
+    };
+
+    let refused = run(rig.data.clone()).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("working directory"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(!rig.cluster_dir().exists());
+
+    std::os::unix::fs::chown(&rig.data, Some(OTHER), Some(OTHER)).unwrap();
+    let accepted = run(rig.data.clone()).output().unwrap();
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(rig.cluster_dir().join(&name).is_file());
+}
+
+#[cfg(target_os = "linux")]
+mod real_engine {
+    use super::*;
+    use crate::db_pg::{PgOptions, TempPg};
+
+    const BIN: &str = env!("CARGO_BIN_EXE_lodestore-agent");
+
+    struct Listener {
+        spool: Arc<Spool>,
+        stop: CancellationToken,
+    }
+
+    impl Listener {
+        fn start(dir: &Path) -> Listener {
+            let stop = CancellationToken::new();
+            let mut hooks = Hooks::default();
+            hooks.postgres_group = Arc::new(|| Some(account_gid()));
+            hooks.free_space = generous();
+            let handle = lodestore_agent::wal::serve_with(
+                WalSettings {
+                    spool_dir: dir.join("spool"),
+                    spool_max_bytes: 1 << 30,
+                },
+                dir.join("wal.sock"),
+                Duration::from_millis(200),
+                stop.clone(),
+                hooks,
+            )
+            .unwrap();
+            Listener {
+                spool: handle.spool,
+                stop,
+            }
+        }
+
+        async fn stop(self, dir: &Path) {
+            self.stop.cancel();
+            until("the socket to go", || !dir.join("wal.sock").exists()).await;
+        }
+    }
+
+    fn open_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = short_socket_dir();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn archiving(dir: &Path, hba: &[&str]) -> PgOptions {
+        PgOptions {
+            settings: vec![
+                "archive_mode=on".to_string(),
+                format!(
+                    "archive_command={BIN} wal-archive --socket {} %p %f",
+                    dir.join("wal.sock").display()
+                ),
+            ],
+            hba_rules: hba.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{what} did not happen in 60 s");
+    }
+
+    fn switch(pg: &TempPg, table: &str) {
+        pg.psql(
+            "postgres",
+            &format!("CREATE TABLE {table} AS SELECT generate_series(1, 1000) AS n"),
+        );
+        pg.psql("postgres", "SELECT pg_switch_wal()");
+    }
+
+    fn failed(pg: &TempPg) -> u64 {
+        pg.psql("postgres", "SELECT failed_count FROM pg_stat_archiver")
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn archive_command_spools_segments() {
+        let dir = open_dir();
+        let listener = Listener::start(dir.path());
+        let pg = TempPg::start_with(archiving(dir.path(), &[]));
+        let sysid: u64 = pg.sysid().parse().unwrap();
+
+        switch(&pg, "first");
+        until("a segment in the spool", || {
+            !listener.spool.pending(sysid).is_empty()
+        })
+        .await;
+
+        let pending = listener.spool.pending(sysid);
+        assert!(pending.iter().all(|p| p.size == 16 << 20), "{pending:?}");
+        let clusters = listener.spool.clusters();
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].sysid, sysid);
+        assert_eq!(
+            std::fs::canonicalize(&clusters[0].data_dir).unwrap(),
+            std::fs::canonicalize(pg.data_dir()).unwrap()
+        );
+        until("the archiver to count the files", || {
+            pg.psql("postgres", "SELECT archived_count FROM pg_stat_archiver") != "0"
+        })
+        .await;
+        assert_eq!(failed(&pg), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn archives_without_sql_login() {
+        let dir = open_dir();
+        let pg = TempPg::start_with(archiving(dir.path(), &["local all lodestore_agent reject"]));
+        let sysid: u64 = pg.sysid().parse().unwrap();
+        let first = Listener::start(dir.path());
+        until("the socket", || dir.path().join("wal.sock").exists()).await;
+        switch(&pg, "one");
+        until("the first segment", || {
+            !first.spool.pending(sysid).is_empty()
+        })
+        .await;
+        first.stop(dir.path()).await;
+
+        let second = Listener::start(dir.path());
+        assert_eq!(
+            second.spool.clusters().len(),
+            1,
+            "the registry survives the restart"
+        );
+        until("the socket again", || dir.path().join("wal.sock").exists()).await;
+        switch(&pg, "two");
+        until("the second segment", || {
+            second.spool.pending(sysid).len() >= 2
+        })
+        .await;
+        assert_eq!(failed(&pg), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_stopped_listener_keeps_the_wal_in_pg_wal() {
+        let dir = open_dir();
+        let pg = TempPg::start_with(archiving(dir.path(), &[]));
+        let sysid: u64 = pg.sysid().parse().unwrap();
+        switch(&pg, "kept");
+        until("a failed archive attempt", || failed(&pg) > 0).await;
+        assert_eq!(
+            pg.psql("postgres", "SELECT count(*) FROM kept"),
+            "1000",
+            "the server runs on"
+        );
+        let status = pg.data_dir().join("pg_wal/archive_status");
+        let ready = |dir: &Path| {
+            listing(dir)
+                .into_iter()
+                .filter(|n| n.ends_with(".ready"))
+                .collect::<Vec<_>>()
+        };
+        let waiting = ready(&status);
+        assert!(!waiting.is_empty());
+        for name in &waiting {
+            let segment = name.trim_end_matches(".ready");
+            assert!(pg.data_dir().join("pg_wal").join(segment).is_file());
+        }
+
+        let listener = Listener::start(dir.path());
+        until("the kept segment in the spool", || {
+            !listener.spool.pending(sysid).is_empty()
+        })
+        .await;
+    }
 }

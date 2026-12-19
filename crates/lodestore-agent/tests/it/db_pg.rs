@@ -82,6 +82,16 @@ pub(crate) struct TempPg {
     data: PathBuf,
     child: Option<Child>,
     ids: Option<(u32, u32)>,
+    settings: Vec<String>,
+}
+
+/// What a cluster needs beyond the defaults of `TempPg::start`.
+#[derive(Default)]
+pub(crate) struct PgOptions {
+    /// `key=value` server settings, each passed as `-c`.
+    pub settings: Vec<String>,
+    /// Lines placed before the first rule of `pg_hba.conf`.
+    pub hba_rules: Vec<String>,
 }
 
 fn spawn_postgres(
@@ -90,6 +100,7 @@ fn spawn_postgres(
     socket_dir: &Path,
     port: u16,
     ids: Option<(u32, u32)>,
+    settings: &[String],
 ) -> Child {
     let mut cmd = Command::new(bin.join("postgres"));
     cmd.args(["-D"])
@@ -99,6 +110,7 @@ fn spawn_postgres(
         .args(["-p", &port.to_string()])
         .args(["-c", "listen_addresses=", "-c", "fsync=off"])
         .args(["-c", "max_prepared_transactions=5"])
+        .args(settings.iter().flat_map(|s| ["-c", s.as_str()]))
         .env_clear()
         .env("LC_ALL", "C")
         .env("PATH", "/usr/bin:/bin")
@@ -132,6 +144,10 @@ fn newest_bin() -> PathBuf {
 
 impl TempPg {
     pub fn start() -> TempPg {
+        TempPg::start_with(PgOptions::default())
+    }
+
+    pub fn start_with(options: PgOptions) -> TempPg {
         let bin = newest_bin();
         let dir = tempfile::Builder::new()
             .prefix("lspg")
@@ -185,16 +201,19 @@ impl TempPg {
         assert!(status.success(), "initdb failed");
         let hba = data.join("pg_hba.conf");
         let rules = std::fs::read_to_string(&hba).unwrap();
+        let extra: String = options.hba_rules.iter().map(|r| format!("{r}\n")).collect();
         std::fs::write(
             &hba,
-            format!("local all backup scram-sha-256\nlocal all limited scram-sha-256\n{rules}"),
+            format!(
+                "{extra}local all backup scram-sha-256\nlocal all limited scram-sha-256\n{rules}"
+            ),
         )
         .unwrap();
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
-        let child = spawn_postgres(&bin, &data, &socket_dir, port, ids);
+        let child = spawn_postgres(&bin, &data, &socket_dir, port, ids, &options.settings);
         let pg = TempPg {
             _dir: dir,
             socket_dir,
@@ -204,6 +223,7 @@ impl TempPg {
             data,
             child: Some(child),
             ids,
+            settings: options.settings,
         };
         pg.wait_ready();
         pg
@@ -239,8 +259,18 @@ impl TempPg {
             &self.socket_dir,
             self.port,
             self.ids,
+            &self.settings,
         ));
         self.wait_ready();
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data
+    }
+
+    /// The uid and gid the server runs as; `None` when it runs as the caller.
+    pub fn account_ids(&self) -> Option<(u32, u32)> {
+        self.ids
     }
 
     /// `psql` that keeps running after this call; the caller kills it.
@@ -3300,7 +3330,7 @@ impl TempPg {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
-        let child = spawn_postgres(&self.bin, &data, &socket_dir, port, self.ids);
+        let child = spawn_postgres(&self.bin, &data, &socket_dir, port, self.ids, &[]);
         let pg = TempPg {
             _dir: dir,
             socket_dir,
@@ -3310,6 +3340,7 @@ impl TempPg {
             data,
             child: Some(child),
             ids: self.ids,
+            settings: Vec::new(),
         };
         pg.wait_ready();
         pg

@@ -198,6 +198,21 @@ The file belongs to root and must not be writable by group or others; otherwise 
 
 The same file names the credentials of database servers, for hosts where the agent cannot sign in over the socket without a password: `databases.postgres` (a `.pgpass` file for each cluster) and `databases.mysql` (an option file for each socket). The files must be owned by root, have mode `0600` and sit below directories that only root can write. See [PostgreSQL](/docs/guides/postgresql/#credentials) and [MySQL and MariaDB](/docs/guides/mysql/#credentials).
 
+The same file says where the agent keeps the WAL files of PostgreSQL clusters until they are uploaded (see [the WAL archive socket](/docs/reference/local-socket/#wal-archive-socket)):
+
+```yaml
+wal:
+  spool_dir: /var/lib/lodestore/wal-spool
+  spool_max_bytes: 8589934592
+```
+
+| Key | Meaning |
+|-----|---------|
+| `wal.spool_dir` | Absolute path, without `..`, `.` or a trailing `/`. Default `/var/lib/lodestore/wal-spool`. The agent creates it with mode `0700`; nobody but root can read it. Give it a filesystem of its own, not the one of `pg_wal`: on a shared filesystem a full spool also stops the database from writing WAL |
+| `wal.spool_max_bytes` | How many bytes the spool may hold before the agent refuses more files, from `268435456` (256 MiB) to `1099511627776` (1 TiB). Default `8589934592` (8 GiB). The agent also refuses when its filesystem would be left with less than the larger of 10 % and 2 GiB free. A refused file stays in `pg_wal`, and PostgreSQL retries it |
+
+An `agent.yaml` with a `wal` value outside these rules is ignored as a whole, with a warning, like a wrong `databases` entry.
+
 To allow restores in place when installing a host, add `--allow-in-place-restore` to the install command:
 
 ```sh
