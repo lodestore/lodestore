@@ -5,9 +5,18 @@ mod real_engine {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use std::sync::Arc;
+
     use lodestore_agent::Paths;
+    use lodestore_agent::config::WalSettings;
+    use lodestore_agent::db::DbJobs;
+    use lodestore_agent::db::pg::archive_facts::{self, ArchiveFacts, Timing};
     use lodestore_agent::db::pg::physical::{self, BackupSession, Preflight, StopResult};
+    use lodestore_agent::wal::Hooks;
+    use lodestore_agent::wal::spool::Spool;
     use lodestore_format::pg_physical::Lsn;
+    use lodestore_proto::agent::v1::PgArchiveFacts;
+    use tokio_util::sync::CancellationToken;
 
     use crate::common::TestAgent;
     use crate::db_pg::{PgOptions, TempPg};
@@ -26,6 +35,25 @@ mod real_engine {
         }
 
         fn start_with(settings: &[&str], encoding: Option<&str>) -> Rig {
+            Rig::build(settings, encoding, false, &[])
+        }
+
+        /// The archive command is the helper of the agent, which talks to a
+        /// listener the test starts in `dir()`.
+        fn start_archiving(settings: &[&str]) -> Rig {
+            Rig::build(settings, None, true, &[])
+        }
+
+        /// With `hba` rules in front of the ones of the cluster.
+        fn start_archiving_with_hba(hba: &[&str]) -> Rig {
+            Rig::build(&[], None, true, hba)
+        }
+
+        fn dir(&self) -> &Path {
+            self._dir.path()
+        }
+
+        fn build(settings: &[&str], encoding: Option<&str>, helper: bool, hba: &[&str]) -> Rig {
             let dir = tempfile::Builder::new()
                 .prefix("lsphys")
                 .tempdir_in("/tmp")
@@ -34,7 +62,15 @@ mod real_engine {
             let archive = dir.path().join("archive");
             std::fs::create_dir_all(&archive).unwrap();
             std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o777)).unwrap();
-            let command = format!("test ! -f {a}/%f && cp %p {a}/%f", a = archive.display());
+            let command = if helper {
+                format!(
+                    "{} wal-archive --socket {} %p %f",
+                    crate::common::agent_bin_in(dir.path()).display(),
+                    dir.path().join("wal.sock").display()
+                )
+            } else {
+                format!("test ! -f {a}/%f && cp %p {a}/%f", a = archive.display())
+            };
             let mut all = vec![
                 "archive_mode=on".to_string(),
                 format!("archive_command={command}"),
@@ -44,6 +80,7 @@ mod real_engine {
             let pg = TempPg::start_with(PgOptions {
                 settings: all,
                 encoding: encoding.map(ToString::to_string),
+                hba_rules: hba.iter().map(ToString::to_string).collect(),
                 ..PgOptions::default()
             });
             let agent = TestAgent {
@@ -345,5 +382,287 @@ mod real_engine {
             rig.archived(&stop.end_file)
         })
         .await;
+    }
+
+    fn account_gid() -> u32 {
+        if rustix::process::geteuid().is_root() {
+            65534
+        } else {
+            rustix::process::getegid().as_raw()
+        }
+    }
+
+    struct Listener {
+        spool: Arc<Spool>,
+        stop: CancellationToken,
+        socket: PathBuf,
+    }
+
+    impl Listener {
+        async fn start(dir: &Path) -> Listener {
+            let stop = CancellationToken::new();
+            let mut hooks = Hooks::default();
+            hooks.postgres_group = Arc::new(|| Some(account_gid()));
+            hooks.free_space = Arc::new(|_| Ok((100 << 30, 100 << 30)));
+            let socket = dir.join("wal.sock");
+            let handle = lodestore_agent::wal::serve_with(
+                WalSettings {
+                    spool_dir: dir.join("spool"),
+                    spool_max_bytes: 1 << 30,
+                },
+                socket.clone(),
+                Duration::from_millis(200),
+                stop.clone(),
+                hooks,
+            )
+            .unwrap();
+            let listener = Listener {
+                spool: handle.spool,
+                stop,
+                socket,
+            };
+            until("the socket", || listener.socket.exists()).await;
+            listener
+        }
+
+        async fn stop(&self) {
+            self.stop.cancel();
+            until("the socket to go", || !self.socket.exists()).await;
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            self.stop.cancel();
+        }
+    }
+
+    struct Collector {
+        facts: ArchiveFacts,
+        stop: CancellationToken,
+    }
+
+    impl Collector {
+        fn start(
+            rig: &Rig,
+            spool: Option<Arc<Spool>>,
+            jobs: DbJobs,
+            expected: Option<String>,
+        ) -> Collector {
+            let stop = CancellationToken::new();
+            let facts = archive_facts::spawn_with(
+                rig.agent.paths.clone(),
+                jobs,
+                spool,
+                stop.clone(),
+                Timing {
+                    every: Duration::from_secs(1),
+                    discovery_every: Duration::from_secs(1),
+                    query_timeout: Duration::from_secs(10),
+                    expected_command: expected,
+                },
+            );
+            Collector { facts, stop }
+        }
+
+        async fn wait_for(
+            &self,
+            what: &str,
+            done: impl Fn(&PgArchiveFacts) -> bool,
+        ) -> PgArchiveFacts {
+            for _ in 0..900 {
+                if let Some(found) = self.facts.current().into_iter().find(&done) {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{what} did not show in 90 s: {:?}", self.facts.current());
+        }
+    }
+
+    impl Drop for Collector {
+        fn drop(&mut self) {
+            self.stop.cancel();
+        }
+    }
+
+    fn touch_wal(pg: &TempPg, table: &str) {
+        pg.psql(
+            "postgres",
+            &format!("CREATE TABLE {table} AS SELECT generate_series(1, 1000) AS n"),
+        );
+        pg.psql("postgres", "SELECT pg_switch_wal()");
+    }
+
+    async fn registered(rig: &Rig, listener: &Listener) {
+        touch_wal(&rig.pg, "first");
+        until("the cluster in the spool registry", || {
+            !listener.spool.clusters().is_empty()
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn facts_of_an_archiving_cluster() {
+        let rig = Rig::start_archiving(&[]);
+        let listener = Listener::start(rig.dir()).await;
+        registered(&rig, &listener).await;
+        let collector = Collector::start(
+            &rig,
+            Some(Arc::clone(&listener.spool)),
+            rig.pg.jobs(),
+            Some(rig.command.clone()),
+        );
+        let facts = collector
+            .wait_for("measured facts", |f| {
+                f.unavailable_reason.is_empty()
+                    && f.last_archived_age_s >= 0
+                    && f.last_accept_age_s >= 0
+                    && f.ready_count == 0
+            })
+            .await;
+        assert_eq!(facts.server_id, rig.pg.sysid());
+        assert!(facts.archive_mode_on && facts.archive_command_ours);
+        assert!(facts.archive_library_empty && !facts.standby && !facts.restart_pending);
+        assert_eq!(facts.wal_level, "replica");
+        assert_eq!(facts.expected_archive_command, rig.command);
+        assert_eq!(facts.failed_count, 0);
+        assert!(facts.pg_wal_bytes > 0 && facts.pg_wal_fs_total_bytes > 0);
+        assert!(facts.pg_wal_fs_free_bytes <= facts.pg_wal_fs_total_bytes);
+        assert_eq!(facts.spool_limit_bytes, 1 << 30);
+        assert!(facts.spool_same_fs, "the spool and pg_wal share /tmp");
+        assert_eq!(facts.refusals_total, 0);
+        assert_eq!(
+            std::fs::canonicalize(&facts.data_dir).unwrap(),
+            std::fs::canonicalize(rig.pg.data_dir()).unwrap()
+        );
+        assert!(!facts.last_archived_wal.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_stalled_archive_shows_in_the_files() {
+        let rig = Rig::start_archiving(&[]);
+        let listener = Listener::start(rig.dir()).await;
+        registered(&rig, &listener).await;
+        let spool = Arc::clone(&listener.spool);
+        let collector =
+            Collector::start(&rig, Some(spool), rig.pg.jobs(), Some(rig.command.clone()));
+        collector
+            .wait_for("a quiet archive", |f| {
+                f.ready_count == 0 && f.last_archived_age_s >= 0
+            })
+            .await;
+
+        listener.stop().await;
+        touch_wal(&rig.pg, "second");
+        let stalled = collector
+            .wait_for("a waiting file", |f| {
+                f.ready_count >= 1 && f.last_failed_age_s >= 0 && f.oldest_ready_age_s >= 0
+            })
+            .await;
+        let first = stalled.oldest_ready_age_s;
+        let later = collector
+            .wait_for("an older waiting file", |f| {
+                f.ready_count >= 1 && f.oldest_ready_age_s >= first + 2
+            })
+            .await;
+        assert!(later.failed_count > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_refused_login_keeps_the_cluster_and_its_files() {
+        // pg_hba.conf rejects the login the agent is given, as after a change
+        // of the rules; the archive path does not need that login.
+        let rig = Rig::start_archiving_with_hba(&["local all backup reject"]);
+        let listener = Listener::start(rig.dir()).await;
+        registered(&rig, &listener).await;
+        let (policy, _) = rig.pg.password_login(
+            &rig.dir().join("secrets"),
+            &rig.agent,
+            ("backup", ""),
+            "right",
+        );
+        let spool = Arc::clone(&listener.spool);
+        listener.stop().await;
+        touch_wal(&rig.pg, "second");
+
+        let collector = Collector::start(
+            &rig,
+            Some(spool),
+            TempPg::jobs_for(&[&rig.pg], policy),
+            Some(rig.command.clone()),
+        );
+        let facts = collector
+            .wait_for("the cluster with a reason", |f| {
+                !f.unavailable_reason.is_empty() && f.ready_count >= 1
+            })
+            .await;
+        assert_eq!(facts.server_id, rig.pg.sysid());
+        assert!(
+            !facts.unavailable_reason.contains("right"),
+            "no password in the reason"
+        );
+        assert!(facts.oldest_ready_age_s >= 0);
+        assert!(facts.pg_wal_bytes > 0 && facts.pg_wal_fs_total_bytes > 0);
+        assert_eq!(facts.spool_limit_bytes, 1 << 30);
+        assert_eq!(facts.last_archived_age_s, -1, "unmeasured, not zero");
+        assert_eq!(
+            std::fs::canonicalize(&facts.data_dir).unwrap(),
+            std::fs::canonicalize(rig.pg.data_dir()).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_login_without_rights_is_measured_or_says_why() {
+        let rig = Rig::start_archiving(&[]);
+        let listener = Listener::start(rig.dir()).await;
+        registered(&rig, &listener).await;
+        let (policy, _) = rig.pg.password_login(
+            &rig.dir().join("secrets"),
+            &rig.agent,
+            ("limited", ""),
+            "right-pass",
+        );
+        let collector = Collector::start(
+            &rig,
+            Some(Arc::clone(&listener.spool)),
+            TempPg::jobs_for(&[&rig.pg], policy),
+            Some(rig.command.clone()),
+        );
+        let facts = collector
+            .wait_for("the cluster", |f| f.server_id == rig.pg.sysid())
+            .await;
+        if facts.unavailable_reason.is_empty() {
+            assert!(facts.last_archived_age_s >= -1);
+        } else {
+            assert_eq!(facts.last_archived_age_s, -1);
+            assert_eq!(facts.last_failed_age_s, -1);
+            assert!(!facts.unavailable_reason.contains("right-pass"));
+        }
+        assert!(facts.pg_wal_fs_total_bytes > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL server binaries"]
+    async fn a_cluster_without_the_agents_command_is_not_ours() {
+        let rig = Rig::start();
+        physical::set_agent_exe(&crate::common::agent_bin());
+        let want =
+            physical::archive_command_line(physical::agent_exe().unwrap()).unwrap_or_default();
+        let collector = Collector::start(&rig, None, rig.pg.jobs(), None);
+        let facts = collector
+            .wait_for("the cluster", |f| {
+                f.server_id == rig.pg.sysid() && f.unavailable_reason.is_empty()
+            })
+            .await;
+        assert!(facts.archive_mode_on);
+        assert!(!facts.archive_command_ours);
+        assert_eq!(facts.expected_archive_command, want);
+        assert!(facts.pg_wal_bytes > 0);
+        assert_eq!(facts.spool_limit_bytes, 0, "no spool fact without a spool");
     }
 }
