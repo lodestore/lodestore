@@ -304,7 +304,9 @@ async fn read_header(
     let mut line = Vec::new();
     let read = tokio::time::timeout(
         FIRST_LINE_TIMEOUT,
-        (&mut *reader).take(MAX_HEADER + 1).read_until(b'\n', &mut line),
+        (&mut *reader)
+            .take(MAX_HEADER + 1)
+            .read_until(b'\n', &mut line),
     )
     .await;
     match read {

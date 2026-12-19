@@ -45,10 +45,10 @@ pub type FreeSpace = Arc<dyn Fn(BorrowedFd<'_>) -> io::Result<(u64, u64)> + Send
 
 pub fn statvfs_free(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
     let s = rustix::fs::fstatvfs(fd)?;
-    let unit = u64::from(s.f_frsize);
+    let unit = s.f_frsize;
     Ok((
-        u64::from(s.f_bavail).saturating_mul(unit),
-        u64::from(s.f_blocks).saturating_mul(unit),
+        s.f_bavail.saturating_mul(unit),
+        s.f_blocks.saturating_mul(unit),
     ))
 }
 
@@ -125,6 +125,13 @@ struct Inner {
 
 pub struct Spool(Arc<Inner>);
 
+/// Milliseconds of a `stat` time, whatever integer types the platform gives.
+fn millis(sec: impl Into<i64>, nsec: impl Into<i64>) -> i64 {
+    sec.into()
+        .saturating_mul(1000)
+        .saturating_add(nsec.into() / 1_000_000)
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -192,6 +199,9 @@ fn archive_name(name: &str, seg_size: Option<u64>) -> bool {
             .any(|p| parse_wal_name(name.as_bytes(), 1u64 << p).is_some()),
     }
 }
+
+/// The names the journal holds, newest last, and how many lines the file has.
+type Journal = (HashMap<String, [u8; 32]>, VecDeque<String>, usize);
 
 struct Listing {
     files: Vec<(String, rustix::fs::Stat)>,
@@ -489,7 +499,7 @@ impl Inner {
     }
 }
 
-fn load_journal(dir: &OwnedFd) -> io::Result<(HashMap<String, [u8; 32]>, VecDeque<String>, usize)> {
+fn load_journal(dir: &OwnedFd) -> io::Result<Journal> {
     let mut committed = HashMap::new();
     let mut order: VecDeque<String> = VecDeque::new();
     let mut lines = 0;
@@ -884,10 +894,8 @@ impl Spool {
             .map(|(name, st)| PendingFile {
                 name,
                 size: u64::try_from(st.st_size).unwrap_or(0),
-                mtime_ms: i64::from(st.st_mtime).saturating_mul(1000)
-                    + i64::from(st.st_mtime_nsec) / 1_000_000,
-                spooled_ms: i64::from(st.st_ctime).saturating_mul(1000)
-                    + i64::from(st.st_ctime_nsec) / 1_000_000,
+                mtime_ms: millis(st.st_mtime, st.st_mtime_nsec),
+                spooled_ms: millis(st.st_ctime, st.st_ctime_nsec),
             })
             .collect()
     }

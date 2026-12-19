@@ -1,5 +1,5 @@
-use std::io::BufRead;
 use std::ffi::OsString;
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
