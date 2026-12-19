@@ -1249,7 +1249,6 @@ mod real_engine {
     }
 }
 
-
 struct Batching {
     dir: tempfile::TempDir,
     agent: TestAgent,
@@ -1310,7 +1309,11 @@ impl Batching {
     fn restart(self, tune: impl FnOnce(&mut lodestore_agent::db::DbHooks)) -> Batching {
         self.stop.cancel();
         let Batching {
-            dir, agent, spool, hub, ..
+            dir,
+            agent,
+            spool,
+            hub,
+            ..
         } = self;
         drop((spool, hub));
         Batching::open(dir, agent, 1 << 30, tune)
@@ -1423,13 +1426,24 @@ async fn batch_commits_spooled_segments() {
         Some(format!("postgres-wal/{SYSID}").as_str())
     );
     let selector = spec.source.unwrap();
-    assert_eq!((selector.r#type.as_str(), selector.mode.as_str()), ("postgres", "physical"));
+    assert_eq!(
+        (selector.r#type.as_str(), selector.mode.as_str()),
+        ("postgres", "physical")
+    );
     assert!(spec.stdin_name.is_empty() && spec.tags.is_empty() && spec.policy_name.is_empty());
 
     let finished = rig.finished().await;
     assert_eq!(finished.job_id, created.job_id);
-    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32, "{finished:?}");
-    assert_eq!(rig.pending().len(), 3, "the files stay until the server answers");
+    assert_eq!(
+        finished.outcome,
+        JobOutcome::Succeeded as i32,
+        "{finished:?}"
+    );
+    assert_eq!(
+        rig.pending().len(),
+        3,
+        "the files stay until the server answers"
+    );
     assert_eq!(rig.inflight().len(), 1);
     assert_eq!(rig.journal(), "");
 
@@ -1440,7 +1454,10 @@ async fn batch_commits_spooled_segments() {
     let source = manifest.source.unwrap();
     assert_eq!(source.key, format!("postgres-wal/{SYSID}"));
     let top = reader.list_dir(&id, b"/").await.unwrap();
-    assert_eq!(top.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), [b"wal".to_vec()]);
+    assert_eq!(
+        top.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
+        [b"wal".to_vec()]
+    );
     let files = reader.list_dir(&id, b"/wal").await.unwrap();
     assert_eq!(files.len(), 3);
     for (node, want) in files.iter().zip(&wanted) {
@@ -1485,7 +1502,10 @@ async fn link_refused_keeps_spool() {
     assert_ne!(second.job_id, first.job_id);
     settle("the batch on record", || rig.inflight().len() == 1).await;
     let records = rig.spool.load_inflight(SYSID).unwrap();
-    assert_eq!(records[0].names, before, "the same files go in the next batch");
+    assert_eq!(
+        records[0].names, before,
+        "the same files go in the next batch"
+    );
     let again = rig.finished().await;
     assert_eq!(again.job_id, second.job_id);
     rig.ack(&second.job_id);
@@ -1509,7 +1529,11 @@ async fn batch_waits_grow_for_refusals_and_not_for_rate_limits() {
     assert_eq!(rig.batcher.backoff(SYSID), Some(Duration::from_millis(400)));
     let told = std::time::Instant::now();
     let second = rig.created().await;
-    assert!(told.elapsed() >= Duration::from_millis(350), "{:?}", told.elapsed());
+    assert!(
+        told.elapsed() >= Duration::from_millis(350),
+        "{:?}",
+        told.elapsed()
+    );
 
     rig.finished().await;
     answered(&rig, &second.job_id, "wal_rate_limited");
@@ -1528,7 +1552,11 @@ async fn batch_waits_grow_for_refusals_and_not_for_rate_limits() {
     rig.finished().await;
     rig.ack(&fourth.job_id);
     settle("the spool emptied", || rig.pending().is_empty()).await;
-    assert_eq!(rig.batcher.backoff(SYSID), None, "a batch that went through resets the wait");
+    assert_eq!(
+        rig.batcher.backoff(SYSID),
+        None,
+        "a batch that went through resets the wait"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1544,7 +1572,10 @@ async fn batch_rate_stays_bounded_while_wal_pours_in() {
         tokio::spawn(async move {
             for segno in 1..=total {
                 let body = segment(SYSID, 1, segno, SEG);
-                assert_eq!(put(&spool, SYSID, 1, segno, &body).await, Ok(PutOutcome::Stored));
+                assert_eq!(
+                    put(&spool, SYSID, 1, segno, &body).await,
+                    Ok(PutOutcome::Stored)
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -1554,7 +1585,10 @@ async fn batch_rate_stays_bounded_while_wal_pours_in() {
     let mut forgotten = 0;
     let started = std::time::Instant::now();
     while rig.journal().lines().count() < usize::try_from(total).unwrap() {
-        assert!(started.elapsed() < Duration::from_secs(120), "the spool never drained");
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the spool never drained"
+        );
         rig.seen.extend(rig.hub.outbound());
         let mut acks = Vec::new();
         for m in &rig.seen[rig.read..] {
@@ -1567,14 +1601,25 @@ async fn batch_rate_stays_bounded_while_wal_pours_in() {
         }
         rig.read = rig.seen.len();
         for job in acks {
-            sizes.push(rig.spool.load_inflight(SYSID).unwrap().iter().map(|r| r.names.len()).sum::<usize>());
+            sizes.push(
+                rig.spool
+                    .load_inflight(SYSID)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.names.len())
+                    .sum::<usize>(),
+            );
             rig.ack(&job);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     feeder.await.unwrap();
     assert_eq!(forgotten, 0);
-    assert!(stamps.len() <= 12, "{} batches in ~5 s at one per second", stamps.len());
+    assert!(
+        stamps.len() <= 12,
+        "{} batches in ~5 s at one per second",
+        stamps.len()
+    );
     assert!(stamps.len() >= 2, "the batches were not cut at all");
     for pair in stamps.windows(2) {
         assert!(
@@ -1598,12 +1643,21 @@ async fn batch_survives_a_restart_between_finished_and_ack() {
     let mut rig = rig.restart(|h| h.wal_batch_age = Some(Duration::from_secs(1)));
     assert_eq!(rig.pending().len(), 2, "a restart drops nothing");
     let reports = rig.hub.session_reset();
-    assert!(reports.iter().any(|r| r.job_id == created.job_id && r.finished.is_some()));
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.job_id == created.job_id && r.finished.is_some())
+    );
     let again = rig.finished().await;
-    assert_eq!(again.job_id, created.job_id, "the existing synchronisation sends it again");
+    assert_eq!(
+        again.job_id, created.job_id,
+        "the existing synchronisation sends it again"
+    );
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(
-        rig.seen.iter().all(|m| !matches!(&m.body, Some(AgentBody::JobCreated(c)) if c.job_id != created.job_id)),
+        rig.seen.iter().all(
+            |m| !matches!(&m.body, Some(AgentBody::JobCreated(c)) if c.job_id != created.job_id)
+        ),
         "no second batch while the first is unanswered"
     );
 
@@ -1688,7 +1742,9 @@ async fn batch_flush_now_cuts_a_batch_and_wait_committed_sees_the_answer() {
 
     let early = Instant::now() + Duration::from_millis(300);
     assert_eq!(
-        rig.batcher.wait_committed(SYSID, &names, early, &stop).await,
+        rig.batcher
+            .wait_committed(SYSID, &names, early, &stop)
+            .await,
         Err(WaitError::Deadline)
     );
 
@@ -1703,12 +1759,20 @@ async fn batch_flush_now_cuts_a_batch_and_wait_committed_sees_the_answer() {
                 lodestore_format::writer::Deadline::starting_now(Duration::from_secs(600)),
             );
             batcher
-                .wait_committed(SYSID, &names, Instant::now() + Duration::from_secs(30), &stop)
+                .wait_committed(
+                    SYSID,
+                    &names,
+                    Instant::now() + Duration::from_secs(30),
+                    &stop,
+                )
                 .await
         })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!waiter.is_finished(), "nothing is archived before the answer");
+    assert!(
+        !waiter.is_finished(),
+        "nothing is archived before the answer"
+    );
     rig.ack(&created.job_id);
     assert_eq!(waiter.await.unwrap(), Ok(()));
 
@@ -1721,7 +1785,12 @@ async fn batch_flush_now_cuts_a_batch_and_wait_committed_sees_the_answer() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         rig.batcher
-            .wait_committed(SYSID, &[seg_name(1, 9)], Instant::now() + Duration::from_secs(30), &stop)
+            .wait_committed(
+                SYSID,
+                &[seg_name(1, 9)],
+                Instant::now() + Duration::from_secs(30),
+                &stop
+            )
             .await,
         Err(WaitError::Stopped)
     );

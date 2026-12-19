@@ -1195,7 +1195,6 @@ mod writer_and_checker {
     use lodestore_format::pg_physical::Lsn;
     use lodestore_format::source::{self, Meta, SourceKey};
     use lodestore_format::writer::{BackupOptions, PgWalBatch, WalBatchFile};
-    use proptest::prelude::*;
 
     use super::*;
     use crate::ct::{init_repo, reader, writer};
@@ -1379,7 +1378,11 @@ mod writer_and_checker {
             mtime_ms: 1,
         }];
         let err = w
-            .backup_pg_wal_batch(attempt(backup_only, None), BackupOptions::default(), &|_| {})
+            .backup_pg_wal_batch(
+                attempt(backup_only, None),
+                BackupOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not a valid WAL batch"), "{err}");
@@ -1401,7 +1404,10 @@ mod writer_and_checker {
             .backup_pg_wal_batch(shifted, BackupOptions::default(), &|_| {})
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("changed while it was read"), "{err}");
+        assert!(
+            err.to_string().contains("changed while it was read"),
+            "{err}"
+        );
 
         let wrong_key = PgWalBatch {
             key: SourceKey::postgres_cluster(SYS).unwrap(),
