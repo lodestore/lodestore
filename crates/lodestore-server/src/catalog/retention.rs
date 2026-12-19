@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::Context;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::snapshot::snapshot_object_key;
+use lodestore_format::source::SourceType;
 use lodestore_format::store::{BlobDelete, BlobError};
 use lodestore_policy::retention::{Candidate, Decision, Rule, evaluate, newest_first, timezone_of};
 use lodestore_policy::{BackupPolicy, Retention};
@@ -19,11 +20,23 @@ use crate::state::AppState;
 const RUNNING: &str = r#"{"state":"running"}"#;
 const SKIPPED: &str = r#"{"state":"skipped"}"#;
 
+pub const SNAPSHOT_IS_WAL: &str = "snapshot_is_wal";
+const WAL_KEPT: &str = "WAL batches are kept until WAL retention exists; nothing was deleted.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
     Deleted,
-    Blocked { reason: String },
-    Failed { reason: String },
+    Blocked {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+    /// Nothing was written and the storage was not touched.
+    Refused {
+        code: &'static str,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,8 +175,12 @@ fn pair_row(r: &sqlx::any::AnyRow, include_stdin: bool) -> anyhow::Result<Option
     }))
 }
 
+fn is_wal(row: &PairRow) -> bool {
+    row.source_type == SourceType::PostgresWal.as_str()
+}
+
 fn times_unconfirmed(rows: &[&PairRow]) -> bool {
-    rows.iter().any(|r| !r.exact)
+    rows.iter().any(|r| !r.exact && !is_wal(r))
 }
 
 fn decide(policy: &BackupPolicy, rules: &Retention, rows: &[&PairRow]) -> Vec<Decision> {
@@ -178,7 +195,7 @@ fn decide(policy: &BackupPolicy, rules: &Retention, rows: &[&PairRow]) -> Vec<De
     let mut decisions: Vec<Decision> = Vec::new();
     let mut unconfirmed: Vec<Decision> = Vec::new();
     for instance in instances.values() {
-        if times_unconfirmed(instance) {
+        if instance.iter().all(|r| is_wal(r)) || times_unconfirmed(instance) {
             unconfirmed.extend(instance.iter().map(|r| Decision {
                 id: r.candidate.id.clone(),
                 keep: true,
@@ -266,12 +283,20 @@ pub async fn forget_snapshot(
 ) -> anyhow::Result<ForgetOutcome> {
     let id = parse_hex32(snapshot_id).context("snapshot id must be 64 hex characters")?;
     let hex = hex32(&id);
-    sqlx::query("SELECT 1 FROM snapshots WHERE id = $1 AND repository_id = $2")
-        .bind(&hex)
-        .bind(repository_id)
-        .fetch_optional(&state.db.pool)
-        .await?
-        .with_context(|| format!("snapshot {hex} is not in the catalog"))?;
+    let source_type: String =
+        sqlx::query("SELECT source_type FROM snapshots WHERE id = $1 AND repository_id = $2")
+            .bind(&hex)
+            .bind(repository_id)
+            .fetch_optional(&state.db.pool)
+            .await?
+            .with_context(|| format!("snapshot {hex} is not in the catalog"))?
+            .try_get("source_type")?;
+    if source_type == SourceType::PostgresWal.as_str() {
+        return Ok(ForgetOutcome::Refused {
+            code: SNAPSHOT_IS_WAL,
+            reason: WAL_KEPT.to_string(),
+        });
+    }
     let source = open_repository(state, repository_id).await?;
     // Recorded before the delete: on a store that only hides objects, cleanup
     // tells the server's hide markers from anyone else's by this row.
@@ -460,6 +485,16 @@ pub async fn run_for_pair(
             }
             Ok(ForgetOutcome::Failed { reason }) => {
                 tracing::warn!(snapshot = %id, %reason, "deleting a snapshot failed, retrying on the next pass");
+            }
+            Ok(ForgetOutcome::Refused { code, reason }) => {
+                note(
+                    state,
+                    job_id,
+                    "warning",
+                    code,
+                    &format!("Kept snapshot {id}: {reason}"),
+                )
+                .await;
             }
             Err(error) => {
                 tracing::warn!(snapshot = %id, %error, "forgetting a snapshot failed");
