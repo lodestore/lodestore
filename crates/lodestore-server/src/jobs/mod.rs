@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use lodestore_format::locks::DEFAULT_MAX_RUNTIME;
 use lodestore_policy::source::{
-    DatabaseSource, NonTransactional, ProxmoxGuests, Source, normalized,
+    DatabaseSource, NonTransactional, PgMode, ProxmoxGuests, Source, normalized,
 };
 use lodestore_policy::{BackupPolicy, Hook, IoniceClass, Limits, parse_duration, parse_rate};
 use lodestore_proto::agent::v1::{
@@ -490,6 +490,9 @@ pub fn selector_of(source: &Source) -> SourceSelector {
                 .non_transactional
                 .map(|n| n.as_str().to_string())
                 .unwrap_or_default();
+            if d.is_physical() {
+                selector.mode = PgMode::Physical.as_str().to_string();
+            }
         }
     }
     selector
@@ -513,7 +516,7 @@ pub(crate) fn source_of(spec: &JobSpec) -> Result<Option<Source>, UnknownSource>
         databases: selector.databases.clone(),
         exclude_databases: selector.exclude_databases.clone(),
         non_transactional,
-        mode: None,
+        mode: Some(PgMode::Physical).filter(|_| selector.mode == PgMode::Physical.as_str()),
     };
     match selector.r#type.as_str() {
         "proxmox-vm" => Ok(Some(Source::ProxmoxVm(guests()))),
@@ -1321,6 +1324,7 @@ mod tests {
             "  source:\n    type: proxmox-vm\n    vmids: [101, 102]\n    pool: prod\n    tags: [web, db]\n",
             "  source:\n    type: proxmox-ct\n    pool: prod\n",
             "  source:\n    type: postgres\n    databases: [app]\n",
+            "  source:\n    type: postgres\n    mode: physical\n",
             "  source:\n    type: mysql\n    excludeDatabases: [scratch]\n",
             "  source:\n    type: mysql\n    databases: [app]\n    nonTransactional: warn\n",
             "  source:\n    type: mysql\n    databases: [app]\n    nonTransactional: lock\n",
@@ -1333,6 +1337,20 @@ mod tests {
                 .unwrap();
             assert_eq!(Some(&back), policy.spec.source.as_ref(), "{spec}");
         }
+    }
+
+    #[test]
+    fn only_physical_sets_the_selector_mode() {
+        let mode = |spec: &str| selector_of(policy(spec).spec.source.as_ref().unwrap()).mode;
+        assert_eq!(mode("  source:\n    type: postgres\n"), "");
+        assert_eq!(
+            mode("  source:\n    type: postgres\n    mode: dump\n"),
+            ""
+        );
+        assert_eq!(
+            mode("  source:\n    type: postgres\n    mode: physical\n"),
+            "physical"
+        );
     }
 
     #[test]

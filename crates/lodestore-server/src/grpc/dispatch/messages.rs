@@ -175,6 +175,7 @@ async fn reconcile(state: &AppState, agent_id: &str, reports: &[JobReport]) -> a
                 agent_id,
                 ServerBody::JobForget(JobForget {
                     job_id: report.job_id.clone(),
+                    reason: String::new(),
                 }),
             );
         }
@@ -700,6 +701,7 @@ async fn insert_cli_job(
             agent_id,
             ServerBody::JobForget(JobForget {
                 job_id: job_id.to_string(),
+                reason: String::new(),
             }),
         );
         return Ok(false);
@@ -724,6 +726,7 @@ async fn insert_cli_job(
                 agent_id,
                 ServerBody::JobForget(JobForget {
                     job_id: job_id.to_string(),
+                    reason: String::new(),
                 }),
             );
             return Ok(false);
