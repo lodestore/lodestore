@@ -3,7 +3,7 @@
 //! root is opened with `O_NOFOLLOW` and read up to a fixed size. Database
 //! servers are asked over their local sockets (see `database`).
 
-mod database;
+pub(crate) mod database;
 mod mariadb_ids;
 pub(crate) mod proxmox;
 

@@ -34,7 +34,7 @@ use crate::update::control::{
 };
 use crate::update::guard::{self, StartAction};
 use crate::update::{UpdateOutcome, UpdateRuntime, apply, fetch};
-use crate::{AgentError, NetOptions, facts, socket, tls};
+use crate::{AgentError, NetOptions, facts, socket, tls, wal};
 
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -177,7 +177,8 @@ pub async fn run_with(
     ));
     let socket_stop = args.shutdown.child_token();
     let pve = Arc::new(PveSessions::new(ROOT_UID));
-    let socket_path = AgentSettings::load(&args.paths).socket_path();
+    let settings = AgentSettings::load(&args.paths);
+    let socket_path = settings.socket_path();
     hub.set_pve(PveJobs {
         sessions: Arc::clone(&pve),
         commands: PveCommands::default(),
@@ -200,6 +201,17 @@ pub async fn run_with(
         socket_path,
         socket_stop.clone(),
     ));
+    match wal::serve(
+        settings.wal.clone(),
+        PathBuf::from(wal::WAL_SOCKET),
+        discovery::DISCOVERY_EVERY,
+        socket_stop.clone(),
+    ) {
+        Ok(handle) => hub.set_wal(handle),
+        Err(error) => {
+            tracing::warn!(spool = %settings.wal.spool_dir.display(), %error, "cannot open the WAL spool; PostgreSQL WAL archiving is off");
+        }
+    }
     let discovery = Discovery::spawn(discovery, args.paths.clone(), args.shutdown.clone());
     hub.set_discovery(discovery.clone());
     let result = run_sessions(&args, &hub, &runtime, &discovery).await;

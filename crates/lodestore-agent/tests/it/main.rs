@@ -24,3 +24,4 @@ mod update_trust;
 mod vm_backup;
 mod vm_restore;
 mod vm_restore_image;
+mod wal;

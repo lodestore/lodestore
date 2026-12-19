@@ -138,6 +138,7 @@ pub struct JobHub {
     pve: OnceLock<ct_backup::PveJobs>,
     vm_restore: OnceLock<vm_restore::VmRestoreEnv>,
     db: OnceLock<DbJobs>,
+    wal: OnceLock<crate::wal::WalHandle>,
 }
 
 /// What a job executor gets: report phases, events and the final result, and
@@ -350,6 +351,7 @@ impl JobHub {
             pve: OnceLock::new(),
             vm_restore: OnceLock::new(),
             db: OnceLock::new(),
+            wal: OnceLock::new(),
         }))
     }
 
@@ -379,6 +381,15 @@ impl JobHub {
     /// Where database jobs find servers and clients; set once.
     pub fn set_db(&self, db: DbJobs) {
         let _ = self.db.set(db);
+    }
+
+    /// The WAL spool of this agent, once it is open; set once.
+    pub fn set_wal(&self, wal: crate::wal::WalHandle) {
+        let _ = self.wal.set(wal);
+    }
+
+    pub fn wal(&self) -> Option<&crate::wal::WalHandle> {
+        self.wal.get()
     }
 
     pub(crate) fn db(&self) -> &DbJobs {

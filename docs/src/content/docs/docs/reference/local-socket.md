@@ -154,3 +154,70 @@ The first line of a connection must arrive within 5 seconds, like the header of 
 | `restore_volume_timeout` | The restore job did not answer within 60 seconds |
 
 A backup that does not come from Lodestore (the Proxmox VE GUI, Datacenter → Backup, a vzdump started by hand) has no token and fails in the provider with `backups to this storage are started by Lodestore; start this backup from Lodestore`. Deleting backups is refused too: the storage plugin answers `deletion is managed by the Lodestore server`, and the agent has no operation that deletes data.
+
+## WAL archive socket
+
+A second socket carries the write-ahead log files of a PostgreSQL cluster from the database to the agent. PostgreSQL does not talk to it directly: its `archive_command` runs the agent binary in client mode, and that process connects.
+
+```ini
+archive_mode = on
+archive_command = '/usr/local/bin/lodestore-agent wal-archive %p %f'
+```
+
+`lodestore-agent wal-archive` runs as the database account, so it needs no key, no repository password and no access to `/etc/lodestore`. It opens the file it is given (`%p`, no symlink), connects to the socket, sends the file and exits `0` only when the agent answers `{"ok":true}`. Every other outcome, including a missing socket, a refusal, a timeout (60 seconds) or an internal error, exits `1`, so PostgreSQL keeps the file in `pg_wal` and tries again. It never exits with a code above 125 and never dies on a signal of its own making. `--socket <PATH>` is for tests only.
+
+| Setting | Value |
+| --- | --- |
+| Path | `/run/lodestore/wal.sock` |
+| Mode | `0660` |
+| Owner | `root:<primary group of the postgres account>` when the agent runs as root |
+
+The agent binds the socket only when the account `postgres` exists, and tries again on every discovery cycle (5 minutes) when the account is missing or the bind fails. It does not use `agent.sock` for WAL: the group `lodestore` and the account `postgres` stay apart.
+
+### How the agent finds the cluster
+
+The header names no cluster, and the agent would not believe one. The archiver starts `archive_command` in the data directory, so the agent reads the caller's process (`SO_PEERCRED`, then `/proc/<pid>/cwd`) and accepts the directory only if all of this holds:
+
+- The directory is owned by the user id of the caller.
+- `PG_VERSION` and `global/pg_control` in it are regular files (no symlinks are followed).
+- The first eight bytes of `pg_control` are the system identifier of the cluster, and it is not 0.
+
+Anything else is `unknown_cluster`. No SQL login of the agent is involved, so a broken login, a changed password or a restart of the agent does not stop the archive.
+
+### Request
+
+One line of JSON ending in `\n`, at most 1024 bytes, then exactly `size` bytes of the file. Unknown fields are refused.
+
+```json
+{"v":1,"op":"wal_archive","name":"000000010000000000000003","size":16777216,"mtime_ms":1760000000123}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `v` | `1` |
+| `op` | `wal_archive` |
+| `name` | `%f`: a segment (24 upper-case hex digits), a `.partial` segment, `<8 hex>.history` or `<segment>.<8 hex>.backup`. Anything else, including lower case and a `/`, is `bad_name` |
+| `size` | Bytes that follow. A segment and a `.partial` file must be as large as the segment size of the cluster, which the first accepted segment fixes (a power of two from 1 MiB to 1 GiB); a `.history` file is 1 byte to 1 MiB, a `.backup` file 1 byte to 64 KiB |
+| `mtime_ms` | Modification time of the file; the agent keeps it on the spooled copy |
+
+For a segment the agent checks the first page before it writes the rest: the long page header must carry the system identifier of the caller's cluster, the segment size, the address that the name says and a timeline that is not above the name's. A mismatch is `bad_header`.
+
+### Answer
+
+One line: `{"ok":true}` or `{"ok":false,"code":"...","message":"..."}`. The agent says `ok` only after the file is flushed to disk and sits under its name in the spool, and the spool directory is flushed too. A refused sender still gets the answer: the agent reads what it was sent for up to two seconds before it closes.
+
+| Code | Meaning |
+| --- | --- |
+| `spool_full` | The spool holds `wal.spool_max_bytes` already, or the filesystem would be left with less than the larger of 10 % and 2 GiB free. PostgreSQL keeps the file in `pg_wal` |
+| `bad_name` | The name is not a WAL archive name |
+| `bad_size` | The size does not fit the kind of file or the segment size of the cluster |
+| `bad_header` | The first page of a segment does not match the cluster or the name |
+| `conflict` | A file of this name is in the spool, or was uploaded recently, with other contents |
+| `unknown_cluster` | The caller's working directory is not a PostgreSQL data directory of the caller's user |
+| `busy` | Eight connections are open already |
+| `io` | The header or the file did not arrive whole and in time (the file has 120 seconds), a header field is unknown, or the spool holds something it should not |
+| `version` | A protocol version or operation this agent does not know |
+
+### Repeats and conflicts
+
+PostgreSQL may send a file again after a crash or a timeout. The same bytes under the same name are a success, whether the first copy still waits in the spool or has been uploaded. The agent remembers the 4096 most recent uploaded names. Other bytes under a remembered name are a `conflict`: the agent keeps the first copy, counts the conflict and remembers the name. A name older than the 4096 most recent is taken as a new file; the server drops what it already has.
