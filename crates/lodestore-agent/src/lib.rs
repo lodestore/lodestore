@@ -17,6 +17,7 @@ pub mod socket;
 pub mod tls;
 pub mod token;
 pub mod update;
+pub mod wal;
 
 pub use enroll::{EnrollArgs, Enrolled, enroll, enroll_with_previous};
 pub use identity::Paths;

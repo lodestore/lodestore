@@ -1,4 +1,5 @@
 use std::io::BufRead;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -55,6 +56,16 @@ enum Command {
         dirs: DirArgs,
         #[arg(long)]
         exe: PathBuf,
+    },
+    /// The `archive_command` of a PostgreSQL cluster: hands one WAL file to the
+    /// agent.
+    WalArchive {
+        #[arg(long, hide = true)]
+        socket: Option<PathBuf>,
+        /// `%p` of `archive_command`.
+        path: OsString,
+        /// `%f` of `archive_command`.
+        name: OsString,
     },
     /// Proxmox VE node setup.
     Pve {
@@ -187,7 +198,9 @@ async fn execute(command: Command) -> Result<(), AgentError> {
             }
             Ok(())
         }
-        Command::Pve { .. } => unreachable!("handled before the runtime starts"),
+        Command::Pve { .. } | Command::WalArchive { .. } => {
+            unreachable!("handled before the runtime starts")
+        }
         Command::Run { dirs } => {
             let shutdown = CancellationToken::new();
             tokio::spawn(shutdown_on_signal(shutdown.clone()));
@@ -217,10 +230,16 @@ fn finish(runtime: tokio::runtime::Runtime, grace: Duration) {
 }
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // The archive helper runs under the database's account on every segment:
+    // no logger, no configuration, no runtime.
+    if let Command::WalArchive { socket, path, name } = cli.command {
+        let socket = socket.unwrap_or_else(|| PathBuf::from(lodestore_agent::wal::WAL_SOCKET));
+        return lodestore_agent::wal::helper::run(&socket, &path, &name);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let cli = Cli::parse();
     if let Command::Pve { command } = cli.command {
         return pve(command);
     }

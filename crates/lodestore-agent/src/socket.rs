@@ -184,6 +184,12 @@ fn socket_group_id() -> Option<u32> {
 }
 
 fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    bind_group(path, socket_group_id())
+}
+
+/// Binds `path` so that it appears already `0660` and, when running as root,
+/// owned by group `gid`.
+pub(crate) fn bind_group(path: &Path, gid: Option<u32>) -> std::io::Result<UnixListener> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
         std::fs::remove_file(path)?;
     }
@@ -191,17 +197,17 @@ fn bind(path: &Path) -> std::io::Result<UnixListener> {
     let staging = parent.join(format!(".bind-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
-    let result = bind_staged(&staging, path);
+    let result = bind_staged(&staging, path, gid);
     let _ = std::fs::remove_dir_all(&staging);
     result
 }
 
-fn bind_staged(staging: &Path, path: &Path) -> std::io::Result<UnixListener> {
+fn bind_staged(staging: &Path, path: &Path, gid: Option<u32>) -> std::io::Result<UnixListener> {
     let staged = staging.join("s");
     let listener = UnixListener::bind(&staged)?;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o660))?;
     if rustix::process::geteuid().is_root()
-        && let Some(gid) = socket_group_id()
+        && let Some(gid) = gid
     {
         rustix::fs::chown(
             &staged,

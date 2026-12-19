@@ -160,6 +160,53 @@ fn databases<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DatabaseSettings,
     Ok(settings)
 }
 
+pub const DEFAULT_WAL_SPOOL: &str = "/var/lib/lodestore/wal-spool";
+pub const DEFAULT_WAL_SPOOL_MAX: u64 = 8 << 30;
+pub const MIN_WAL_SPOOL_MAX: u64 = 256 << 20;
+pub const MAX_WAL_SPOOL_MAX: u64 = 1 << 40;
+
+/// Where the WAL files of PostgreSQL clusters wait for the upload, and how
+/// much of the disk they may take before the agent refuses more (PostgreSQL
+/// then keeps them in `pg_wal`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WalSettings {
+    pub spool_dir: PathBuf,
+    pub spool_max_bytes: u64,
+}
+
+impl Default for WalSettings {
+    fn default() -> WalSettings {
+        WalSettings {
+            spool_dir: PathBuf::from(DEFAULT_WAL_SPOOL),
+            spool_max_bytes: DEFAULT_WAL_SPOOL_MAX,
+        }
+    }
+}
+
+impl WalSettings {
+    fn validate(&self) -> Result<(), String> {
+        if !is_clean_absolute(&self.spool_dir) {
+            return Err(format!(
+                "wal.spool_dir {} must be an absolute path without \"..\", \".\" or a trailing \"/\"",
+                self.spool_dir.display()
+            ));
+        }
+        if !(MIN_WAL_SPOOL_MAX..=MAX_WAL_SPOOL_MAX).contains(&self.spool_max_bytes) {
+            return Err(format!(
+                "wal.spool_max_bytes must be between {MIN_WAL_SPOOL_MAX} (256 MiB) and {MAX_WAL_SPOOL_MAX} (1 TiB)"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn wal<'de, D: serde::Deserializer<'de>>(d: D) -> Result<WalSettings, D::Error> {
+    let settings = WalSettings::deserialize(d)?;
+    settings.validate().map_err(serde::de::Error::custom)?;
+    Ok(settings)
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PveSettings {
@@ -194,6 +241,8 @@ pub struct AgentSettings {
     pub pve: PveSettings,
     #[serde(deserialize_with = "databases")]
     pub databases: DatabaseSettings,
+    #[serde(deserialize_with = "wal")]
+    pub wal: WalSettings,
     pub socket: Option<PathBuf>,
 }
 
@@ -312,6 +361,32 @@ mod tests {
             "databases:\n  postgres:\n    - {port: 1, password_file: /a, extra: 1}\n",
             "databases:\n  mysql:\n    - {socket: /s, options_file: o}\n",
             "databases:\n  mysql:\n    - {socket: /s, options_file: /a}\n    - {socket: /s, options_file: /b}\n",
+        ] {
+            let (_tmp, _paths, settings) = load(bad);
+            assert_eq!(settings, AgentSettings::default(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wal_settings_default_and_limits() {
+        let (_tmp, _paths, settings) = load("");
+        assert_eq!(settings.wal.spool_dir, PathBuf::from(DEFAULT_WAL_SPOOL));
+        assert_eq!(settings.wal.spool_max_bytes, 8 << 30);
+
+        let (_tmp, _paths, settings) =
+            load("wal:\n  spool_dir: /srv/wal\n  spool_max_bytes: 268435456\n");
+        assert_eq!(settings.wal.spool_dir, PathBuf::from("/srv/wal"));
+        assert_eq!(settings.wal.spool_max_bytes, 256 << 20);
+        let (_tmp, _paths, settings) = load("wal:\n  spool_max_bytes: 1099511627776\n");
+        assert_eq!(settings.wal.spool_max_bytes, 1 << 40);
+
+        for bad in [
+            "wal:\n  spool_dir: relative\n",
+            "wal:\n  spool_dir: /a/../b\n",
+            "wal:\n  spool_dir: /a/\n",
+            "wal:\n  spool_max_bytes: 268435455\n",
+            "wal:\n  spool_max_bytes: 1099511627777\n",
+            "wal:\n  extra: 1\n",
         ] {
             let (_tmp, _paths, settings) = load(bad);
             assert_eq!(settings, AgentSettings::default(), "{bad}");
