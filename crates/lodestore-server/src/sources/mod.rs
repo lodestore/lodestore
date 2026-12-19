@@ -5,6 +5,7 @@
 //! grants nothing.
 
 pub mod api;
+pub mod physical;
 pub mod select;
 
 use std::collections::{HashMap, HashSet};

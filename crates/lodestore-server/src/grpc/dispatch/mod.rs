@@ -26,6 +26,9 @@ use crate::jobs::source_of;
 use crate::maintenance::attest::load_distrusted;
 use crate::maintenance::gc::db as gc_db;
 use crate::repos::db::server_access_checked;
+use crate::sources::physical::{
+    PG_PHYSICAL_CAPABILITY, PHYSICAL_POLICY_CONFLICT, conflict_message, physical_policies,
+};
 use crate::sources::{self, Db, DbServer, Discovery, Guest, is_fresh, select::Selection};
 use crate::state::AppState;
 
@@ -575,8 +578,11 @@ fn instance_noun(source_type: &str) -> &'static str {
     }
 }
 
-fn source_noun(source_type: &str) -> &'static str {
-    match source_type {
+fn source_noun(source: &Source) -> &'static str {
+    if matches!(source, Source::Postgres(d) if d.is_physical()) {
+        return "PostgreSQL clusters";
+    }
+    match source.type_name() {
         "proxmox-vm" => "virtual machines",
         "proxmox-ct" => "containers",
         "postgres" => "PostgreSQL databases",
@@ -589,11 +595,12 @@ fn capability_refusal(
     host_id: &str,
     source: &Source,
 ) -> Option<(&'static str, String)> {
-    (!state
-        .registry
-        .supports(host_id, &sources::capability(source.type_name())))
-    .then(|| {
-        let noun = source_noun(source.type_name());
+    let capability = match source {
+        Source::Postgres(d) if d.is_physical() => PG_PHYSICAL_CAPABILITY.to_string(),
+        _ => sources::capability(source.type_name()),
+    };
+    (!state.registry.supports(host_id, &capability)).then(|| {
+        let noun = source_noun(source);
         (
             "source_agent_outdated",
             format!("The agent on this host does not back up {noun} yet. Update the agent."),
@@ -623,13 +630,19 @@ async fn prepare_instance_job(
     queued_at: i64,
 ) -> anyhow::Result<GuestStep> {
     let source_type = source.type_name();
-    let noun = source_noun(source_type);
+    let noun = source_noun(source);
     let fail = |code: &'static str, message: String| async move {
         fail_job_with_detail(state, job_id, code, &message, source_type).await?;
         Ok::<_, anyhow::Error>(GuestStep::Done)
     };
     if let Some((code, message)) = capability_refusal(state, host_id, source) {
         return fail(code, message).await;
+    }
+    if matches!(source, Source::Postgres(d) if d.is_physical()) {
+        let policies = physical_policies(state, host_id).await?;
+        if policies.len() > 1 {
+            return fail(PHYSICAL_POLICY_CONFLICT, conflict_message(&policies)).await;
+        }
     }
     let now = now_ms();
     let instance = !source_ref.is_empty();
@@ -739,6 +752,16 @@ pub(crate) fn db_meta(server: &DbServer, db: &Db) -> String {
     serde_json::to_string(&meta).unwrap_or_default()
 }
 
+/// The signed provenance record of a cluster says which server and port it was read from.
+fn cluster_meta(server: &DbServer) -> String {
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert("port", server.port.to_string());
+    if let Some(version) = &server.version {
+        meta.insert("server_version", version.clone());
+    }
+    serde_json::to_string(&meta).unwrap_or_default()
+}
+
 /// An instance a selector job expands to, as the stored list describes it.
 struct Planned {
     key: String,
@@ -769,7 +792,17 @@ fn planned_instances(found: &Discovery, keys: &[String]) -> Vec<Planned> {
                 vmid: 0,
             })
     });
-    guests.chain(databases).collect()
+    let clusters = found
+        .servers
+        .iter()
+        .filter_map(|server| Some((server, sources::select::cluster_key(server)?)))
+        .filter(|(_, key)| keys.contains(key))
+        .map(|(server, key)| Planned {
+            key,
+            meta: cluster_meta(server),
+            vmid: 0,
+        });
+    guests.chain(databases).chain(clusters).collect()
 }
 
 /// The selector job becomes the job of the first selected container without an

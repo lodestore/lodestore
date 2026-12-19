@@ -3,9 +3,10 @@
 //! The form hints, the job gate and the dead-man check all ask here, so they
 //! cannot disagree.
 
+use lodestore_format::source::SourceKey;
 use lodestore_policy::source::Source;
 
-use super::{Db, DbType, Discovery, Guest, GuestType, Stored, is_fresh};
+use super::{Db, DbServer, DbType, Discovery, Guest, GuestType, Stored, is_fresh};
 
 /// A guest is selected when any of vmids, pool or tags matches it; tags match
 /// when the guest has any of them. The kind of the source must match too.
@@ -30,8 +31,15 @@ pub fn selects_db(source: &Source, kind: DbType, db: &Db) -> bool {
         (Source::Postgres(d), DbType::Postgres) | (Source::Mysql(d), DbType::Mysql) => d,
         _ => return false,
     };
-    (wanted.databases.is_empty() || wanted.databases.contains(&db.name))
+    !wanted.is_physical()
+        && (wanted.databases.is_empty() || wanted.databases.contains(&db.name))
         && !wanted.exclude_databases.contains(&db.name)
+}
+
+/// The key of a PostgreSQL cluster, from the system identifier the server was discovered with.
+pub fn cluster_key(server: &DbServer) -> Option<String> {
+    let key = SourceKey::postgres_cluster(server.server_id.parse().ok()?).ok()?;
+    Some(key.as_str().to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +62,7 @@ pub fn select(source: &Source, stored: Option<&Stored>, now_ms: i64) -> Selectio
     let found: &Discovery = &stored.discovery;
     let mut keys = Vec::new();
     let mut complete = match source {
+        Source::Postgres(d) if d.is_physical() => true,
         Source::Postgres(_) | Source::Mysql(_) => !found.databases_truncated,
         _ => !found.truncated,
     };
@@ -66,6 +75,14 @@ pub fn select(source: &Source, stored: Option<&Stored>, now_ms: i64) -> Selectio
                     .filter(|g| selects_guest(source, g))
                     .map(|g| g.key.clone()),
             );
+        }
+        Source::Postgres(d) if d.is_physical() => {
+            for server in found.servers.iter().filter(|s| s.kind == DbType::Postgres) {
+                match cluster_key(server).filter(|_| !server.unreachable) {
+                    Some(key) => keys.push(key),
+                    None => complete = false,
+                }
+            }
         }
         Source::Postgres(_) | Source::Mysql(_) => {
             let kind = if matches!(source, Source::Postgres(_)) {
@@ -131,6 +148,15 @@ pub fn db_gap(
         Source::Mysql(d) => (DbType::Mysql, d),
         _ => return None,
     };
+    if wanted.is_physical() {
+        return (!complete).then(|| {
+            (
+                "source_unknown",
+                "Some PostgreSQL clusters may be missing from this run: the agent could not read the system identifier of a server on this host."
+                    .to_owned(),
+            )
+        });
+    }
     let servers = || found.servers.iter().filter(|s| s.kind == kind);
     let ports: Vec<String> = servers()
         .filter(|s| s.databases.is_none())
@@ -431,6 +457,67 @@ mod tests {
                 complete: false
             }
         );
+    }
+
+    #[test]
+    fn physical_selects_a_key_per_cluster() {
+        let physical = Source::Postgres(DatabaseSource {
+            mode: Some(lodestore_policy::source::PgMode::Physical),
+            ..Default::default()
+        });
+        let dump = Source::Postgres(DatabaseSource::default());
+        let cluster = |id: &str| DbServer {
+            server_id: id.into(),
+            ..server(DbType::Postgres, &["app"])
+        };
+        let found = |servers| {
+            stored(
+                Discovery {
+                    servers,
+                    ..Default::default()
+                },
+                0,
+            )
+        };
+        assert_eq!(
+            select(
+                &physical,
+                Some(&found(vec![cluster("7"), cluster("8")])),
+                NOW
+            ),
+            Selection::Some {
+                keys: vec!["postgres-cluster/7".into(), "postgres-cluster/8".into()],
+                complete: true
+            }
+        );
+        assert_eq!(
+            select(&dump, Some(&found(vec![cluster("7")])), NOW),
+            Selection::Some {
+                keys: vec!["db-app".into()],
+                complete: true
+            }
+        );
+        let mut down = cluster("");
+        down.unreachable = true;
+        down.databases = None;
+        assert_eq!(
+            select(&physical, Some(&found(vec![cluster("7"), down])), NOW),
+            Selection::Some {
+                keys: vec!["postgres-cluster/7".into()],
+                complete: false
+            }
+        );
+        assert_eq!(
+            select(&physical, Some(&found(Vec::new())), NOW),
+            Selection::NoSource
+        );
+        let mut only_down = cluster("");
+        only_down.unreachable = true;
+        assert_eq!(
+            select(&physical, Some(&found(vec![only_down])), NOW),
+            Selection::Unknown
+        );
+        assert!(!selects_db(&physical, DbType::Postgres, &db("app")));
     }
 
     #[test]

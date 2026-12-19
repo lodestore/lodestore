@@ -516,7 +516,7 @@ pub(crate) fn source_of(spec: &JobSpec) -> Result<Option<Source>, UnknownSource>
         databases: selector.databases.clone(),
         exclude_databases: selector.exclude_databases.clone(),
         non_transactional,
-        mode: Some(PgMode::Physical).filter(|_| selector.mode == PgMode::Physical.as_str()),
+        mode: (selector.mode == PgMode::Physical.as_str()).then_some(PgMode::Physical),
     };
     match selector.r#type.as_str() {
         "proxmox-vm" => Ok(Some(Source::ProxmoxVm(guests()))),
@@ -1343,10 +1343,7 @@ mod tests {
     fn only_physical_sets_the_selector_mode() {
         let mode = |spec: &str| selector_of(policy(spec).spec.source.as_ref().unwrap()).mode;
         assert_eq!(mode("  source:\n    type: postgres\n"), "");
-        assert_eq!(
-            mode("  source:\n    type: postgres\n    mode: dump\n"),
-            ""
-        );
+        assert_eq!(mode("  source:\n    type: postgres\n    mode: dump\n"), "");
         assert_eq!(
             mode("  source:\n    type: postgres\n    mode: physical\n"),
             "physical"
