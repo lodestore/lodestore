@@ -43,7 +43,7 @@ const STABLE_STREAM: Duration = Duration::from_secs(60);
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_SKEW_SECS: i64 = 300;
 const JOBS_DRAIN: Duration = Duration::from_secs(30);
-pub const CAPABILITIES: [&str; 16] = [
+pub const CAPABILITIES: [&str; 17] = [
     "restore_v1",
     "limits_v1",
     "gc_v1",
@@ -60,6 +60,7 @@ pub const CAPABILITIES: [&str; 16] = [
     "guest_restore_ct_v1",
     "guest_restore_vm_v1",
     "db_restore_v1",
+    "pg_physical_v1",
 ];
 const CAP_UPDATE: &str = "update_v1";
 const QM: &str = "/usr/sbin/qm";
@@ -741,6 +742,11 @@ mod tests {
     #[test]
     fn capabilities_include_sas_refresh() {
         assert!(CAPABILITIES.contains(&"sas_refresh_v1"));
+    }
+
+    #[test]
+    fn capabilities_include_the_physical_postgres_backup() {
+        assert!(CAPABILITIES.contains(&"pg_physical_v1"));
     }
 
     fn paths(dir: &tempfile::TempDir) -> Paths {

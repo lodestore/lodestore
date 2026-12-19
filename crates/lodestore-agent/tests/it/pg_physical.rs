@@ -93,7 +93,6 @@ mod real_engine {
                 encoding: encoding.map(ToString::to_string),
                 hba_rules: hba.iter().map(ToString::to_string).collect(),
                 waldir,
-                ..PgOptions::default()
             });
             let agent = TestAgent {
                 paths: Paths {
@@ -413,9 +412,11 @@ mod real_engine {
     impl Listener {
         async fn start(dir: &Path) -> Listener {
             let stop = CancellationToken::new();
-            let mut hooks = Hooks::default();
-            hooks.postgres_group = Arc::new(|| Some(account_gid()));
-            hooks.free_space = Arc::new(|_| Ok((100 << 30, 100 << 30)));
+            let hooks = Hooks {
+                postgres_group: Arc::new(|| Some(account_gid())),
+                free_space: Arc::new(|_| Ok((100 << 30, 100 << 30))),
+                ..Hooks::default()
+            };
             let socket = dir.join("wal.sock");
             let handle = lodestore_agent::wal::serve_with(
                 WalSettings {
