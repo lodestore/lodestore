@@ -89,6 +89,12 @@ pub struct DbHooks {
     /// The first wait after a refusal that is not about how often; the real
     /// value is 30 s, and the longest wait is twenty times it.
     pub wal_backoff: Option<Duration>,
+    /// How long a base backup waits for its last WAL segment and its `.backup`
+    /// file to reach the repository; the real value follows `archive_timeout`.
+    pub pg_archive_wait: Option<Duration>,
+    /// The `archive_command` a base backup expects the cluster to have; the
+    /// real one is the agent's own, which a test cannot give a cluster.
+    pub pg_archive_command: Option<String>,
 }
 
 /// What database jobs need of the host: where servers and clients are and

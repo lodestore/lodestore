@@ -150,6 +150,11 @@ impl WalBatcher {
         self.wake.notify_one();
     }
 
+    /// Whether the spool is on the filesystem of the cluster's `pg_wal`.
+    pub fn same_fs(&self, sysid: u64) -> Option<bool> {
+        self.spool.same_fs(sysid)
+    }
+
     /// Waits until each of `names` is in the repository, as the journal
     /// of the spool says.
     pub async fn wait_committed(

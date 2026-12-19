@@ -22,6 +22,7 @@ use crate::discovery::{
 };
 
 pub mod archive_facts;
+pub(crate) mod base;
 pub(crate) mod dump;
 pub mod physical;
 pub(crate) mod props;
