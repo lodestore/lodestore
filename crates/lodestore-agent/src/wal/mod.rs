@@ -34,6 +34,7 @@ const MAX_HEADER: u64 = 1024;
 const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longer than the helper's own 60 s, so the agent never gives up first.
 const BODY_DEADLINE: Duration = Duration::from_secs(120);
+const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 const POSTGRES_ACCOUNT: &str = "postgres";
 
 /// The refusal codes of the protocol.
@@ -394,6 +395,15 @@ async fn handle(stream: UnixStream, caller: Caller, spool: &Spool, hooks: &Hooks
         }
     }
     let _ = reply(&mut write, result.as_ref().map(|_| ())).await;
+    if result.is_err() {
+        // A sender still writing the body would lose the answer to a reset.
+        let mut rest = (&mut reader).take(header.size);
+        let _ = tokio::time::timeout(
+            DRAIN_LIMIT,
+            tokio::io::copy(&mut rest, &mut tokio::io::sink()),
+        )
+        .await;
+    }
 }
 
 async fn archive(

@@ -250,13 +250,20 @@ fn write_atomic(
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?;
-    let mut file = std::fs::File::from(fd);
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    if fail {
-        return Err(other("the journal rewrite was interrupted"));
+    let result = (|| {
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if fail {
+            return Err(other("the journal rewrite was interrupted"));
+        }
+        rustix::fs::renameat(tmp, temp.as_str(), dir, name)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = rustix::fs::unlinkat(tmp, temp.as_str(), AtFlags::empty());
     }
-    rustix::fs::renameat(tmp, temp.as_str(), dir, name)?;
+    result?;
     fsync_dir(dir)
 }
 
