@@ -1,8 +1,9 @@
 //! The spool: where WAL files wait, root-only, until the batcher puts them
 //! into the repository. `<root>/<sysid>/<name>` holds a file, `.tmp/` the
-//! file being written, `committed.idx` the recent names that are in the
-//! repository already, `conflicts.log` the names that came twice with
-//! different bytes, and `cluster.json` what the agent knows of the cluster.
+//! file being written, `inflight/` the batch that is on its way to the
+//! repository, `committed.idx` the recent names that are in the repository
+//! already, `conflicts.log` the names that came twice with different bytes,
+//! and `cluster.json` what the agent knows of the cluster.
 //!
 //! Everything in the spool is treated as untrusted input again each time it
 //! is read: directories are entered from a descriptor with `O_NOFOLLOW`, and a
@@ -35,10 +36,12 @@ const MAX_LOG_READ: u64 = 4 << 20;
 const MAX_CONFLICTS_LOG: u64 = 64 << 10;
 const FREE_FLOOR: u64 = 2 << 30;
 const TMP: &str = ".tmp";
+const INFLIGHT: &str = "inflight";
+const MAX_INFLIGHT_RECORDS: usize = 16;
 const JOURNAL: &str = "committed.idx";
 const CONFLICTS: &str = "conflicts.log";
 const META: &str = "cluster.json";
-const RESERVED: [&str; 4] = [TMP, JOURNAL, CONFLICTS, META];
+const RESERVED: [&str; 5] = [TMP, INFLIGHT, JOURNAL, CONFLICTS, META];
 
 /// Free and total bytes of the filesystem a descriptor is on.
 pub type FreeSpace = Arc<dyn Fn(BorrowedFd<'_>) -> io::Result<(u64, u64)> + Send + Sync>;
@@ -86,6 +89,29 @@ pub struct SpoolStats {
     pub bytes: u64,
     pub limit: u64,
     pub oldest_pending_age_s: Option<u64>,
+}
+
+/// The batch that is on its way to the repository: which files it holds and,
+/// once they are uploaded, the BLAKE3 of each (hex), so a restart between the
+/// upload and the acknowledgement loses neither.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inflight {
+    pub job_id: String,
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub digests: Option<Vec<(String, String)>>,
+}
+
+impl Inflight {
+    /// The digests as the journal takes them; `None` until they are recorded
+    /// or when one of them is not a digest.
+    pub fn parsed_digests(&self) -> Option<Vec<(String, [u8; 32])>> {
+        self.digests
+            .as_ref()?
+            .iter()
+            .map(|(name, hex)| Some((name.clone(), parse_hex32(hex)?)))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +247,7 @@ fn list_cluster(dir: &OwnedFd, seg_size: Option<u64>) -> io::Result<Listing> {
         let name = std::str::from_utf8(&raw).map_err(|_| strange())?;
         let (kind, st) = kind_of(dir, &raw)?;
         if RESERVED.contains(&name) {
-            let want_dir = name == TMP;
+            let want_dir = name == TMP || name == INFLIGHT;
             if (want_dir && kind != FileType::Directory)
                 || (!want_dir && kind != FileType::RegularFile)
             {
@@ -1082,5 +1108,143 @@ impl Spool {
             limit: self.0.max_bytes,
             oldest_pending_age_s: oldest,
         }
+    }
+}
+
+fn inflight_name(job_id: &str) -> String {
+    format!("{job_id}.json")
+}
+
+fn valid_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl Inner {
+    fn cluster_fds(&self, sysid: u64) -> io::Result<(Arc<OwnedFd>, Arc<OwnedFd>, Option<u64>)> {
+        let state = self.lock();
+        let c = state
+            .clusters
+            .get(&sysid)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown cluster"))?;
+        Ok((Arc::clone(&c.dir), Arc::clone(&c.tmp), c.meta.seg_size))
+    }
+}
+
+impl Spool {
+    /// Records which files a batch holds, before the job that uploads them
+    /// exists. Written whole or not at all, and synced.
+    pub fn save_inflight(&self, sysid: u64, record: &Inflight) -> io::Result<()> {
+        let (dir, tmp, seg) = self.0.cluster_fds(sysid)?;
+        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_string());
+        if !valid_job_id(&record.job_id) {
+            return Err(bad("not a job id"));
+        }
+        if record.names.iter().any(|n| !archive_name(n, seg)) {
+            return Err(bad("not an archive name"));
+        }
+        let held = open_dir_at(&*dir, INFLIGHT, true)?;
+        write_atomic(
+            &tmp,
+            &held,
+            &inflight_name(&record.job_id),
+            &serde_json::to_vec(record)?,
+            false,
+        )
+    }
+
+    /// The batches on record. A file that is not a record of this spool is
+    /// not one.
+    pub fn load_inflight(&self, sysid: u64) -> io::Result<Vec<Inflight>> {
+        let (dir, _, seg) = self.0.cluster_fds(sysid)?;
+        let held = match open_dir_at(&*dir, INFLIGHT, false) {
+            Ok(held) => held,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for raw in read_names(&held)?.into_iter().take(MAX_INFLIGHT_RECORDS) {
+            let Ok(name) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            let Some(job) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let record = read_capped(&held, name)
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Inflight>(&bytes).ok());
+            let Some(record) = record else {
+                continue;
+            };
+            let sound = record.job_id == job
+                && valid_job_id(job)
+                && record.names.len() <= lodestore_format::pg_physical::MAX_BATCH_FILES
+                && record.names.iter().all(|n| archive_name(n, seg))
+                && record.digests.as_ref().is_none_or(|d| {
+                    d.iter()
+                        .all(|(n, h)| record.names.contains(n) && parse_hex32(h).is_some())
+                });
+            if sound {
+                found.push(record);
+            }
+        }
+        found.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        Ok(found)
+    }
+
+    pub fn remove_inflight(&self, sysid: u64, job_id: &str) {
+        let Ok((dir, _, _)) = self.0.cluster_fds(sysid) else {
+            return;
+        };
+        if !valid_job_id(job_id) {
+            return;
+        }
+        if let Ok(held) = open_dir_at(&*dir, INFLIGHT, false) {
+            let _ = rustix::fs::unlinkat(&held, inflight_name(job_id).as_str(), AtFlags::empty());
+            let _ = fsync_dir(&held);
+        }
+    }
+
+    /// Drops the files that the journal says are in the repository with just
+    /// these bytes, whatever else is known. What the journal does not
+    /// confirm stays. Returns how many went.
+    pub fn reap_committed(&self, sysid: u64, names: &[String]) -> io::Result<usize> {
+        let (dir, _, _) = self.0.cluster_fds(sysid)?;
+        let wanted: Vec<(String, [u8; 32])> = {
+            let state = self.0.lock();
+            let c = state
+                .clusters
+                .get(&sysid)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown cluster"))?;
+            names
+                .iter()
+                .filter_map(|n| Some((n.clone(), *c.committed.get(n)?)))
+                .collect()
+        };
+        let mut confirmed = Vec::new();
+        for (name, want) in wanted {
+            if let Ok((len, got)) = hash_file(&dir, &name)
+                && got == want
+            {
+                confirmed.push((name, len));
+            }
+        }
+        let mut gone = 0;
+        let mut state = self.0.lock();
+        let Some(c) = state.clusters.get_mut(&sysid) else {
+            return Ok(0);
+        };
+        for (name, len) in confirmed {
+            if rustix::fs::unlinkat(&*c.dir, name.as_str(), AtFlags::empty()).is_ok() {
+                c.bytes = c.bytes.saturating_sub(len);
+                gone += 1;
+            }
+        }
+        let _ = fsync_dir(&c.dir);
+        Ok(gone)
     }
 }

@@ -207,7 +207,14 @@ pub async fn run_with(
         discovery::DISCOVERY_EVERY,
         socket_stop.clone(),
     ) {
-        Ok(handle) => hub.set_wal(handle),
+        Ok(handle) => {
+            wal::batch::WalBatcher::spawn(
+                Arc::clone(&hub),
+                Arc::clone(&handle.spool),
+                socket_stop.clone(),
+            );
+            hub.set_wal(handle);
+        }
         Err(error) => {
             tracing::warn!(spool = %settings.wal.spool_dir.display(), %error, "cannot open the WAL spool; PostgreSQL WAL archiving is off");
         }

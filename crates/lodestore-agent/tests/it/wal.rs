@@ -1,4 +1,4 @@
-use crate::common::short_socket_dir;
+use crate::common::{TestAgent, local_agent, short_socket_dir};
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -6,12 +6,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lodestore_agent::config::WalSettings;
+use lodestore_agent::db::DbJobs;
+use lodestore_agent::jobs::JobHub;
+use lodestore_agent::wal::batch::{WaitError, WalBatcher};
 use lodestore_agent::wal::spool::{FreeSpace, PutOutcome, Spool};
 use lodestore_agent::wal::{Hooks, PeerCluster, helper, peer};
+use lodestore_format::index::parse_hex32;
 use lodestore_format::pg_physical::{WalName, walfile_name};
+use lodestore_format::reader::Reader;
+use lodestore_format::repo::Repository;
+use lodestore_format::store::LocalFsStore;
+use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
+use lodestore_proto::agent::v1::server_message::Body as ServerBody;
+use lodestore_proto::agent::v1::{
+    AgentMessage, JobCreated, JobFinished, JobFinishedAck, JobForget, JobOutcome,
+};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -1235,4 +1247,482 @@ mod real_engine {
         })
         .await;
     }
+}
+
+
+struct Batching {
+    dir: tempfile::TempDir,
+    agent: TestAgent,
+    hub: Arc<JobHub>,
+    spool: Arc<Spool>,
+    batcher: Arc<WalBatcher>,
+    stop: CancellationToken,
+    _guard: tokio_util::sync::DropGuard,
+    seen: Vec<AgentMessage>,
+    read: usize,
+}
+
+fn tuned(tune: impl FnOnce(&mut lodestore_agent::db::DbHooks)) -> DbJobs {
+    let mut db = DbJobs::system();
+    tune(&mut db.hooks);
+    db
+}
+
+impl Batching {
+    async fn start(tune: impl FnOnce(&mut lodestore_agent::db::DbHooks)) -> Batching {
+        Batching::start_limited(1 << 30, tune).await
+    }
+
+    async fn start_limited(
+        max: u64,
+        tune: impl FnOnce(&mut lodestore_agent::db::DbHooks),
+    ) -> Batching {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = local_agent(dir.path()).await;
+        Batching::open(dir, agent, max, tune)
+    }
+
+    fn open(
+        dir: tempfile::TempDir,
+        agent: TestAgent,
+        max: u64,
+        tune: impl FnOnce(&mut lodestore_agent::db::DbHooks),
+    ) -> Batching {
+        let spool = Arc::new(open_spool(&dir.path().join("spool"), max));
+        let hub = JobHub::open(&agent.paths, &agent.agent_id).unwrap();
+        hub.set_db(tuned(tune));
+        let stop = CancellationToken::new();
+        let batcher = WalBatcher::spawn(Arc::clone(&hub), Arc::clone(&spool), stop.clone());
+        Batching {
+            dir,
+            agent,
+            hub,
+            spool,
+            batcher,
+            _guard: stop.clone().drop_guard(),
+            stop,
+            seen: Vec::new(),
+            read: 0,
+        }
+    }
+
+    /// The agent is killed and started again over the same directories.
+    fn restart(self, tune: impl FnOnce(&mut lodestore_agent::db::DbHooks)) -> Batching {
+        self.stop.cancel();
+        let Batching {
+            dir, agent, spool, hub, ..
+        } = self;
+        drop((spool, hub));
+        Batching::open(dir, agent, 1 << 30, tune)
+    }
+
+    async fn next<T>(&mut self, what: &str, pick: impl Fn(&AgentMessage) -> Option<T>) -> T {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            self.seen.extend(self.hub.outbound());
+            while self.read < self.seen.len() {
+                let at = self.read;
+                self.read += 1;
+                if let Some(found) = pick(&self.seen[at]) {
+                    return found;
+                }
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn created(&mut self) -> JobCreated {
+        self.next("JobCreated", |m| match &m.body {
+            Some(AgentBody::JobCreated(c)) => Some(c.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn finished(&mut self) -> JobFinished {
+        self.next("JobFinished", |m| match &m.body {
+            Some(AgentBody::JobFinished(f)) => Some(f.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    fn ack(&self, job: &str) {
+        self.hub.handle(ServerBody::JobFinishedAck(JobFinishedAck {
+            job_id: job.to_string(),
+        }));
+    }
+
+    fn forget(&self, job: &str, reason: &str) {
+        self.hub.handle(ServerBody::JobForget(JobForget {
+            job_id: job.to_string(),
+            reason: reason.to_string(),
+        }));
+    }
+
+    async fn put_all(&self, segnos: std::ops::Range<u64>) {
+        for segno in segnos {
+            let body = segment(SYSID, 1, segno, SEG);
+            assert_eq!(
+                put(&self.spool, SYSID, 1, segno, &body).await,
+                Ok(PutOutcome::Stored)
+            );
+        }
+    }
+
+    fn pending(&self) -> Vec<String> {
+        self.spool
+            .pending(SYSID)
+            .into_iter()
+            .map(|p| p.name)
+            .collect()
+    }
+
+    fn cluster(&self) -> PathBuf {
+        self.dir.path().join("spool").join(SYSID.to_string())
+    }
+
+    fn journal(&self) -> String {
+        std::fs::read_to_string(self.cluster().join("committed.idx")).unwrap_or_default()
+    }
+
+    fn inflight(&self) -> Vec<String> {
+        listing(&self.cluster().join("inflight"))
+    }
+
+    async fn reader(&self) -> Reader<LocalFsStore> {
+        let store = LocalFsStore::new(self.agent.repo_root.clone());
+        let repo = Repository::open(&store, self.agent.password.as_bytes())
+            .await
+            .unwrap();
+        Reader::open(store, repo.read_keys().duplicate(), repo.config()).unwrap()
+    }
+}
+
+async fn settle<F: FnMut() -> bool>(what: &str, mut done: F) {
+    for _ in 0..600 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never saw {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_commits_spooled_segments() {
+    let mut rig = Batching::start(|h| h.wal_batch_age = Some(Duration::from_secs(1))).await;
+    rig.put_all(1..4).await;
+    let wanted: Vec<Vec<u8>> = (1..4).map(|n| segment(SYSID, 1, n, SEG)).collect();
+
+    let created = rig.created().await;
+    let spec = created.spec.clone().unwrap();
+    assert_eq!(
+        spec.instance.as_ref().map(|i| i.key.as_str()),
+        Some(format!("postgres-wal/{SYSID}").as_str())
+    );
+    let selector = spec.source.unwrap();
+    assert_eq!((selector.r#type.as_str(), selector.mode.as_str()), ("postgres", "physical"));
+    assert!(spec.stdin_name.is_empty() && spec.tags.is_empty() && spec.policy_name.is_empty());
+
+    let finished = rig.finished().await;
+    assert_eq!(finished.job_id, created.job_id);
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32, "{finished:?}");
+    assert_eq!(rig.pending().len(), 3, "the files stay until the server answers");
+    assert_eq!(rig.inflight().len(), 1);
+    assert_eq!(rig.journal(), "");
+
+    let id = parse_hex32(&finished.snapshot_id).unwrap();
+    let mut reader = rig.reader().await;
+    let manifest = reader.snapshot(&id).await.unwrap();
+    assert!(manifest.tags.is_empty(), "{:?}", manifest.tags);
+    let source = manifest.source.unwrap();
+    assert_eq!(source.key, format!("postgres-wal/{SYSID}"));
+    let top = reader.list_dir(&id, b"/").await.unwrap();
+    assert_eq!(top.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), [b"wal".to_vec()]);
+    let files = reader.list_dir(&id, b"/wal").await.unwrap();
+    assert_eq!(files.len(), 3);
+    for (node, want) in files.iter().zip(&wanted) {
+        let mut got = Vec::new();
+        let path = [b"/wal/".as_slice(), &node.name].concat();
+        reader.dump_file(&id, &path, &mut got).await.unwrap();
+        assert_eq!(&got, want);
+        assert!(node.xattrs.is_empty() && node.sparse_extents.is_empty());
+    }
+
+    rig.ack(&created.job_id);
+    settle("the spool emptied", || rig.pending().is_empty()).await;
+    assert!(rig.inflight().is_empty());
+    assert_eq!(rig.journal().lines().count(), 3);
+    for n in 1..4 {
+        assert!(rig.spool.is_committed(SYSID, &seg_name(1, n)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_refused_keeps_spool() {
+    let mut rig = Batching::start(|h| {
+        h.wal_batch_age = Some(Duration::from_secs(1));
+        h.wal_min_interval = Some(Duration::from_millis(100));
+        h.wal_backoff = Some(Duration::from_millis(200));
+    })
+    .await;
+    rig.put_all(1..3).await;
+    let first = rig.created().await;
+    let finished = rig.finished().await;
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
+    let before = rig.pending();
+    let journal = rig.journal();
+
+    rig.forget(&first.job_id, "wal_not_linked");
+    assert_eq!(rig.pending(), before);
+    assert_eq!(rig.journal(), journal, "the journal did not change");
+    assert!(rig.inflight().is_empty());
+    assert!(rig.batcher.backoff(SYSID).is_some());
+
+    let second = rig.created().await;
+    assert_ne!(second.job_id, first.job_id);
+    settle("the batch on record", || rig.inflight().len() == 1).await;
+    let records = rig.spool.load_inflight(SYSID).unwrap();
+    assert_eq!(records[0].names, before, "the same files go in the next batch");
+    let again = rig.finished().await;
+    assert_eq!(again.job_id, second.job_id);
+    rig.ack(&second.job_id);
+    settle("the spool emptied", || rig.pending().is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_waits_grow_for_refusals_and_not_for_rate_limits() {
+    let mut rig = Batching::start(|h| {
+        h.wal_batch_age = Some(Duration::from_secs(1));
+        h.wal_min_interval = Some(Duration::from_millis(100));
+        h.wal_backoff = Some(Duration::from_millis(400));
+    })
+    .await;
+    rig.put_all(1..3).await;
+    let answered = |rig: &Batching, job: &str, reason: &str| rig.forget(job, reason);
+
+    let first = rig.created().await;
+    rig.finished().await;
+    answered(&rig, &first.job_id, "wal_no_physical_policy");
+    assert_eq!(rig.batcher.backoff(SYSID), Some(Duration::from_millis(400)));
+    let told = std::time::Instant::now();
+    let second = rig.created().await;
+    assert!(told.elapsed() >= Duration::from_millis(350), "{:?}", told.elapsed());
+
+    rig.finished().await;
+    answered(&rig, &second.job_id, "wal_rate_limited");
+    assert_eq!(
+        rig.batcher.backoff(SYSID),
+        Some(Duration::from_millis(400)),
+        "a rate limit does not lengthen the wait"
+    );
+    let third = rig.created().await;
+
+    rig.finished().await;
+    answered(&rig, &third.job_id, "wal_unknown_cluster");
+    assert_eq!(rig.batcher.backoff(SYSID), Some(Duration::from_millis(800)));
+    let fourth = rig.created().await;
+
+    rig.finished().await;
+    rig.ack(&fourth.job_id);
+    settle("the spool emptied", || rig.pending().is_empty()).await;
+    assert_eq!(rig.batcher.backoff(SYSID), None, "a batch that went through resets the wait");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_rate_stays_bounded_while_wal_pours_in() {
+    let mut rig = Batching::start(|h| {
+        h.wal_batch_age = Some(Duration::from_secs(1));
+        h.wal_min_interval = Some(Duration::from_secs(1));
+    })
+    .await;
+    let total = 100u64;
+    let feeder = {
+        let spool = Arc::clone(&rig.spool);
+        tokio::spawn(async move {
+            for segno in 1..=total {
+                let body = segment(SYSID, 1, segno, SEG);
+                assert_eq!(put(&spool, SYSID, 1, segno, &body).await, Ok(PutOutcome::Stored));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let mut stamps = Vec::new();
+    let mut sizes = Vec::new();
+    let mut forgotten = 0;
+    let started = std::time::Instant::now();
+    while rig.journal().lines().count() < usize::try_from(total).unwrap() {
+        assert!(started.elapsed() < Duration::from_secs(120), "the spool never drained");
+        rig.seen.extend(rig.hub.outbound());
+        let mut acks = Vec::new();
+        for m in &rig.seen[rig.read..] {
+            match &m.body {
+                Some(AgentBody::JobCreated(_)) => stamps.push(std::time::Instant::now()),
+                Some(AgentBody::JobFinished(f)) => acks.push(f.job_id.clone()),
+                Some(AgentBody::JobRejected(_)) => forgotten += 1,
+                _ => {}
+            }
+        }
+        rig.read = rig.seen.len();
+        for job in acks {
+            sizes.push(rig.spool.load_inflight(SYSID).unwrap().iter().map(|r| r.names.len()).sum::<usize>());
+            rig.ack(&job);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    feeder.await.unwrap();
+    assert_eq!(forgotten, 0);
+    assert!(stamps.len() <= 12, "{} batches in ~5 s at one per second", stamps.len());
+    assert!(stamps.len() >= 2, "the batches were not cut at all");
+    for pair in stamps.windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= Duration::from_millis(900),
+            "two batches {:?} apart",
+            pair[1].duration_since(pair[0])
+        );
+    }
+    assert!(sizes.iter().all(|n| *n <= 256));
+    assert!(rig.pending().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_survives_a_restart_between_finished_and_ack() {
+    let mut rig = Batching::start(|h| h.wal_batch_age = Some(Duration::from_secs(1))).await;
+    rig.put_all(1..3).await;
+    let created = rig.created().await;
+    rig.finished().await;
+    assert_eq!(rig.pending().len(), 2);
+
+    let mut rig = rig.restart(|h| h.wal_batch_age = Some(Duration::from_secs(1)));
+    assert_eq!(rig.pending().len(), 2, "a restart drops nothing");
+    let reports = rig.hub.session_reset();
+    assert!(reports.iter().any(|r| r.job_id == created.job_id && r.finished.is_some()));
+    let again = rig.finished().await;
+    assert_eq!(again.job_id, created.job_id, "the existing synchronisation sends it again");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        rig.seen.iter().all(|m| !matches!(&m.body, Some(AgentBody::JobCreated(c)) if c.job_id != created.job_id)),
+        "no second batch while the first is unanswered"
+    );
+
+    rig.ack(&created.job_id);
+    settle("the spool emptied", || rig.pending().is_empty()).await;
+    assert!(rig.inflight().is_empty());
+    assert_eq!(rig.journal().lines().count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_restart_after_the_journal_drops_only_what_it_confirms() {
+    let rig = Batching::start(|h| h.wal_batch_age = Some(Duration::from_secs(3600))).await;
+    rig.put_all(1..4).await;
+    let names: Vec<String> = (1..4).map(|n| seg_name(1, n)).collect();
+    let digest = |n: u64| blake3::hash(&segment(SYSID, 1, n, SEG));
+    let record = lodestore_agent::wal::spool::Inflight {
+        job_id: "gone-job".into(),
+        names: names.clone(),
+        digests: Some(
+            names
+                .iter()
+                .zip(1u64..)
+                .map(|(name, n)| (name.clone(), digest(n).to_hex().to_string()))
+                .collect(),
+        ),
+    };
+    rig.spool.save_inflight(SYSID, &record).unwrap();
+    let journal = format!(
+        "{} {}\n{} {}\n",
+        names[0],
+        digest(1).to_hex(),
+        names[1],
+        digest(3).to_hex()
+    );
+    std::fs::write(rig.cluster().join("committed.idx"), journal).unwrap();
+
+    let rig = rig.restart(|h| h.wal_batch_age = Some(Duration::from_secs(3600)));
+    assert_eq!(
+        rig.pending(),
+        [names[1].clone(), names[2].clone()],
+        "the journal confirms the first file only: the second has other bytes there, the third is not in it"
+    );
+    assert!(rig.inflight().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_a_full_spool_refuses_until_the_ack_frees_it() {
+    let mut rig = Batching::start_limited((3 << 20) + 1024, |h| {
+        h.wal_batch_age = Some(Duration::from_secs(1));
+    })
+    .await;
+    rig.put_all(1..4).await;
+    let fourth = segment(SYSID, 1, 4, SEG);
+    assert_eq!(
+        put(&rig.spool, SYSID, 1, 4, &fourth).await,
+        Err("spool_full".to_string())
+    );
+    let created = rig.created().await;
+    rig.finished().await;
+    assert_eq!(
+        put(&rig.spool, SYSID, 1, 4, &fourth).await,
+        Err("spool_full".to_string()),
+        "an unanswered batch holds its room"
+    );
+    rig.ack(&created.job_id);
+    settle("the room", || rig.pending().is_empty()).await;
+    assert_eq!(
+        put(&rig.spool, SYSID, 1, 4, &fourth).await,
+        Ok(PutOutcome::Stored)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_flush_now_cuts_a_batch_and_wait_committed_sees_the_answer() {
+    let mut rig = Batching::start(|h| h.wal_batch_age = Some(Duration::from_secs(3600))).await;
+    rig.put_all(1..3).await;
+    let names = vec![seg_name(1, 1), seg_name(1, 2)];
+    let stop = lodestore_agent::jobs::StopFlag::watch(
+        Arc::default(),
+        lodestore_format::writer::Deadline::starting_now(Duration::from_secs(600)),
+    );
+
+    let early = Instant::now() + Duration::from_millis(300);
+    assert_eq!(
+        rig.batcher.wait_committed(SYSID, &names, early, &stop).await,
+        Err(WaitError::Deadline)
+    );
+
+    rig.batcher.flush_now(SYSID);
+    let created = rig.created().await;
+    rig.finished().await;
+    let waiter = {
+        let (batcher, names) = (Arc::clone(&rig.batcher), names.clone());
+        tokio::spawn(async move {
+            let stop = lodestore_agent::jobs::StopFlag::watch(
+                Arc::default(),
+                lodestore_format::writer::Deadline::starting_now(Duration::from_secs(600)),
+            );
+            batcher
+                .wait_committed(SYSID, &names, Instant::now() + Duration::from_secs(30), &stop)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished(), "nothing is archived before the answer");
+    rig.ack(&created.job_id);
+    assert_eq!(waiter.await.unwrap(), Ok(()));
+
+    let cancelled: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let stop = lodestore_agent::jobs::StopFlag::watch(
+        Arc::clone(&cancelled),
+        lodestore_format::writer::Deadline::starting_now(Duration::from_secs(600)),
+    );
+    cancelled.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.batcher
+            .wait_committed(SYSID, &[seg_name(1, 9)], Instant::now() + Duration::from_secs(30), &stop)
+            .await,
+        Err(WaitError::Stopped)
+    );
 }

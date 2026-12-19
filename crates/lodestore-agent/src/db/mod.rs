@@ -80,6 +80,15 @@ pub struct DbHooks {
     pub records_fail: bool,
     /// The opening of a restored database fails and the database stays closed.
     pub open_fails: bool,
+    /// How old the oldest file in the WAL spool must be for the batcher to
+    /// make a batch of it; the real value is 60 s.
+    pub wal_batch_age: Option<Duration>,
+    /// The least time between two WAL batches of one cluster; the real value
+    /// is 15 s.
+    pub wal_min_interval: Option<Duration>,
+    /// The first wait after a refusal that is not about how often; the real
+    /// value is 30 s, and the longest wait is twenty times it.
+    pub wal_backoff: Option<Duration>,
 }
 
 /// What database jobs need of the host: where servers and clients are and

@@ -145,14 +145,14 @@ pub(super) async fn open_writer_with(
 }
 
 /// The job's time limit, counted from now; a spec without one gets the default.
-pub(super) fn job_deadline(spec: &JobSpec) -> Deadline {
+pub(crate) fn job_deadline(spec: &JobSpec) -> Deadline {
     Deadline::starting_now(match spec.max_runtime_s {
         0 => DEFAULT_MAX_RUNTIME,
         secs => Duration::from_secs(secs),
     })
 }
 
-pub(super) fn time_limit(limit_secs: u64) -> JobFinished {
+pub(crate) fn time_limit(limit_secs: u64) -> JobFinished {
     let limit = if limit_secs >= 3600 && limit_secs.is_multiple_of(3600) {
         format!("{}h", limit_secs / 3600)
     } else {
@@ -167,7 +167,7 @@ pub(super) fn time_limit(limit_secs: u64) -> JobFinished {
 }
 
 /// Refuses a backup that cannot see `locks/` when the server needs it to.
-pub(super) fn gc_locks_gate(denied: bool, required: bool) -> Option<JobFinished> {
+pub(crate) fn gc_locks_gate(denied: bool, required: bool) -> Option<JobFinished> {
     (denied && required).then(|| {
         failed(
             "gc_locks_unreadable",
@@ -336,7 +336,7 @@ fn backup_status(outcome: i32) -> &'static str {
     }
 }
 
-pub(super) fn interrupted(ctx: &JobCtx) -> JobFinished {
+pub(crate) fn interrupted(ctx: &JobCtx) -> JobFinished {
     let (outcome, code, text) = if ctx.cancelled() {
         (
             JobOutcome::Cancelled,
@@ -702,7 +702,7 @@ pub(super) fn backup_error(ctx: &JobCtx, e: Error) -> JobFinished {
 }
 
 /// Reports the written snapshot and builds the job's result.
-pub(super) fn written(ctx: &JobCtx, outcome: &BackupOutcome) -> JobFinished {
+pub(crate) fn written(ctx: &JobCtx, outcome: &BackupOutcome) -> JobFinished {
     let id = hex32(&outcome.snapshot_id);
     ctx.event(
         JobEventLevel::Info,

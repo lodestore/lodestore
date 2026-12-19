@@ -5,6 +5,7 @@
 //! keeps it in the [`spool`] until the batcher uploads it. The helper holds no
 //! key and reads no configuration.
 
+pub mod batch;
 pub mod helper;
 pub mod peer;
 pub mod spool;
