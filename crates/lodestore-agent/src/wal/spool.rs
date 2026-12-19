@@ -126,10 +126,10 @@ struct Inner {
 pub struct Spool(Arc<Inner>);
 
 /// Milliseconds of a `stat` time, whatever integer types the platform gives.
-fn millis(sec: impl Into<i64>, nsec: impl Into<i64>) -> i64 {
-    sec.into()
-        .saturating_mul(1000)
-        .saturating_add(nsec.into() / 1_000_000)
+fn millis(sec: impl TryInto<i64>, nsec: impl TryInto<i64>) -> i64 {
+    let sec = sec.try_into().unwrap_or(i64::MAX);
+    let nsec = nsec.try_into().unwrap_or(0);
+    sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
 }
 
 pub fn now_ms() -> i64 {

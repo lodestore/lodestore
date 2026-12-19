@@ -372,7 +372,7 @@ async fn the_real_helper_is_found_by_its_working_directory() {
         segment(SYSID, 1, 3, SEG),
     )
     .unwrap();
-    let status = tokio::process::Command::new(env!("CARGO_BIN_EXE_lodestore-agent"))
+    let status = tokio::process::Command::new(crate::common::agent_bin())
         .args(["wal-archive", "--socket"])
         .arg(&rig.socket)
         .arg(format!("pg_wal/{name}"))
@@ -1000,7 +1000,7 @@ fn account_gid() -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root"]
 async fn the_socket_belongs_to_the_group_and_a_foreign_uid_is_refused() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1013,6 +1013,7 @@ async fn the_socket_belongs_to_the_group_and_a_foreign_uid_is_refused() {
     let dir = short_socket_dir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let data = make_pgdata(dir.path(), SYSID);
+    let bin = crate::common::agent_bin_in(dir.path());
     let mut hooks = Hooks::default();
     hooks.postgres_group = Arc::new(|| Some(OTHER));
     hooks.free_space = generous();
@@ -1027,7 +1028,7 @@ async fn the_socket_belongs_to_the_group_and_a_foreign_uid_is_refused() {
     std::fs::write(&source, segment(SYSID, 1, 3, SEG)).unwrap();
     std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
     let run = |data: PathBuf| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lodestore-agent"));
+        let mut cmd = std::process::Command::new(&bin);
         cmd.args(["wal-archive", "--socket"])
             .arg(&rig.socket)
             .arg(format!("pg_wal/{name}"))
@@ -1061,8 +1062,6 @@ async fn the_socket_belongs_to_the_group_and_a_foreign_uid_is_refused() {
 mod real_engine {
     use super::*;
     use crate::db_pg::{PgOptions, TempPg};
-
-    const BIN: &str = env!("CARGO_BIN_EXE_lodestore-agent");
 
     struct Listener {
         spool: Arc<Spool>,
@@ -1110,7 +1109,8 @@ mod real_engine {
             settings: vec![
                 "archive_mode=on".to_string(),
                 format!(
-                    "archive_command={BIN} wal-archive --socket {} %p %f",
+                    "archive_command={} wal-archive --socket {} %p %f",
+                    crate::common::agent_bin_in(dir).display(),
                     dir.join("wal.sock").display()
                 ),
             ],
