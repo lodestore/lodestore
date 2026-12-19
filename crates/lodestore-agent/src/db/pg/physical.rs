@@ -475,13 +475,7 @@ impl BackupSession {
                 RunError::TooLarge => aborted("there are too many tablespaces to list"),
                 other => aborted(other),
             })?;
-        lines
-            .iter()
-            .map(|line| {
-                let (oid, path) = line.split_once('|')?;
-                Some((oid.parse().ok()?, unhex(path)?))
-            })
-            .collect::<Option<Vec<_>>>()
+        parse_tablespaces(&lines)
             .ok_or_else(|| aborted("the list of tablespaces was not understood"))
     }
 
@@ -507,6 +501,16 @@ impl BackupSession {
         let _ = self.steps.session.finish(FINISH_TIMEOUT).await;
         Ok(result)
     }
+}
+
+fn parse_tablespaces(lines: &[String]) -> Option<Vec<(u32, Vec<u8>)>> {
+    lines
+        .iter()
+        .map(|line| {
+            let (oid, path) = line.split_once('|')?;
+            Some((oid.parse().ok()?, unhex(path)?))
+        })
+        .collect()
 }
 
 fn parse_stop(lines: &[String], seg_size: u64) -> Result<StopResult, Refused> {
@@ -697,6 +701,29 @@ mod tests {
             Some("000000010000000000000003")
         );
         assert_eq!(end_file(1, Lsn(0), seg), None);
+    }
+
+    #[test]
+    fn tablespace_paths_come_back_as_the_bytes_the_server_holds() {
+        let line = |oid: u32, path: &[u8]| format!("{oid}|{}", HEXLOWER.encode(path));
+        let lines = [line(16392, b"/ts/one"), line(16393, b"/ts/\xff\xfe two")];
+        assert_eq!(
+            parse_tablespaces(&lines),
+            Some(vec![
+                (16392, b"/ts/one".to_vec()),
+                (16393, b"/ts/\xff\xfe two".to_vec())
+            ])
+        );
+        assert_eq!(parse_tablespaces(&[]), Some(Vec::new()));
+        for bad in ["16392", "x|2f", "16392|zz", "16392|2f|2f"] {
+            assert_eq!(parse_tablespaces(&[bad.to_string()]), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_session_pings_well_inside_any_idle_limit() {
+        assert_eq!(PING_EVERY, Duration::from_secs(60));
+        assert!(PING_TIMEOUT <= Duration::from_secs(30));
     }
 
     fn preflight_line() -> String {
