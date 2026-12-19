@@ -92,6 +92,25 @@ async fn rows(pool: &AnyPool, job: &str) -> i64 {
         .unwrap()
 }
 
+/// The last WAL refusal the server kept for a cluster of the host, and when.
+async fn last_refusal(pool: &AnyPool, host: &str, sysid: &str) -> Option<(String, i64)> {
+    sqlx::query(
+        "SELECT last_wal_refusal, last_wal_refusal_at FROM pg_archive_status \
+         WHERE host_id = $1 AND sysid = $2",
+    )
+    .bind(host)
+    .bind(sysid)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    .and_then(|row| {
+        Some((
+            row.try_get::<Option<String>, _>(0).unwrap()?,
+            row.try_get::<Option<i64>, _>(1).unwrap()?,
+        ))
+    })
+}
+
 async fn job_exists(pool: &AnyPool, job: &str) -> bool {
     wait_until(Duration::from_secs(10), || async {
         rows(pool, job).await == 1
@@ -261,12 +280,21 @@ async fn refuses_with_a_code_and_writes_no_row() {
             forget_reason(&mut agent, "no-policy").await,
             "wal_no_physical_policy"
         );
+        let (code, at) = last_refusal(pool, &env.host.id, "7")
+            .await
+            .expect("recorded");
+        assert_eq!(code, "wal_no_physical_policy", "[{}]", backend.name());
+        assert!(at > 0);
 
         seed_policy(&env.ts, &env.repo, "pgp", &env.host, PHYSICAL_SCHEDULED).await;
         seed_policy(&env.ts, &env.repo, "pg-old", &env.host, PHYSICAL).await;
         send_created(&agent, "two-policies", "postgres-wal/7").await;
         assert_eq!(
             forget_reason(&mut agent, "two-policies").await,
+            "wal_policy_conflict"
+        );
+        assert_eq!(
+            last_refusal(pool, &env.host.id, "7").await.unwrap().0,
             "wal_policy_conflict"
         );
         sqlx::query("DELETE FROM policies WHERE id = 'pg-old'")
@@ -277,6 +305,10 @@ async fn refuses_with_a_code_and_writes_no_row() {
         send_created(&agent, "stranger", "postgres-wal/99").await;
         assert_eq!(
             forget_reason(&mut agent, "stranger").await,
+            "wal_unknown_cluster"
+        );
+        assert_eq!(
+            last_refusal(pool, &env.host.id, "99").await.unwrap().0,
             "wal_unknown_cluster"
         );
 
@@ -336,6 +368,10 @@ async fn refuses_with_a_code_and_writes_no_row() {
         send_created(&agent, "rate-1", "postgres-wal/7").await;
         assert_eq!(
             forget_reason(&mut agent, "rate-1").await,
+            "wal_rate_limited"
+        );
+        assert_eq!(
+            last_refusal(pool, &env.host.id, "7").await.unwrap().0,
             "wal_rate_limited"
         );
         assert_eq!(rows(pool, "rate-1").await, 0);
@@ -562,6 +598,12 @@ async fn a_batch_the_catalog_did_not_link_is_forgotten_not_acked() {
             verdict(&mut agent, "wal-1").await,
             ("forget", "wal_not_linked".to_string()),
             "[{}]",
+            backend.name()
+        );
+        assert_eq!(
+            last_refusal(pool, &env.host.id, "7").await.unwrap().0,
+            "wal_not_linked",
+            "[{}] a batch the catalog did not link is the last refusal",
             backend.name()
         );
         assert_eq!(

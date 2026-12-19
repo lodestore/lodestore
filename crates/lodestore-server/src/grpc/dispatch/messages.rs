@@ -456,6 +456,16 @@ async fn finish(state: &AppState, agent_id: &str, job_id: &str, finished: &JobFi
                 job_id,
                 "a WAL batch is not linked to its job in the catalog; the agent keeps its files"
             );
+            if let Err(error) = crate::catalog::pg_chain::note_wal_refusal_of_job(
+                state,
+                agent_id,
+                job_id,
+                WAL_NOT_LINKED,
+            )
+            .await
+            {
+                tracing::warn!(%error, agent_id, job_id, "could not record that a WAL batch was not linked");
+            }
             send(
                 state,
                 agent_id,
@@ -910,6 +920,24 @@ async fn wal_cluster_known(state: &AppState, agent_id: &str, sysid: u64) -> anyh
 /// policy, enabled or not (turning a policy off stops the base backups, not
 /// the archive). `Err(code)` is the refusal the agent gets as `JobForget.reason`.
 pub(crate) async fn insert_wal_job(
+    state: &AppState,
+    agent_id: &str,
+    job_id: &str,
+    created: &JobCreated,
+    finished: bool,
+) -> anyhow::Result<Result<(), &'static str>> {
+    let outcome = take_wal_job(state, agent_id, job_id, created, finished).await?;
+    if let Err(code) = outcome
+        && let Some(sysid) = created.spec.as_ref().and_then(wal_key).and_then(wal_sysid)
+        && let Err(error) =
+            crate::catalog::pg_chain::note_wal_refusal(state, agent_id, sysid, code).await
+    {
+        tracing::warn!(%error, agent_id, "could not record the refusal of a WAL job");
+    }
+    Ok(outcome)
+}
+
+async fn take_wal_job(
     state: &AppState,
     agent_id: &str,
     job_id: &str,

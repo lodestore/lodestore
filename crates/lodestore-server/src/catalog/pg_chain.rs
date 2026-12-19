@@ -6,12 +6,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Context;
+use axum::Json;
+use axum::extract::{Path, State};
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId};
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::ReadKeys;
 use lodestore_format::pb;
 use lodestore_format::pg_chain::{
-    BackupEndFact, BaseFact, BatchFact, ChainFacts, HistoryFact, SegmentFact,
+    BackupEndFact, BaseFact, BaseState, BaseStateKind, BatchFact, ChainFacts, GapReason,
+    HistoryFact, SegmentFact, Window,
 };
 use lodestore_format::pg_physical::{
     self, HistoryEntry, Lsn, MAX_BACKUP_FILE_SIZE, MAX_HISTORY_SIZE, MAX_LABEL_SIZE,
@@ -20,8 +23,16 @@ use lodestore_format::pg_physical::{
 use lodestore_format::reader::Reader;
 use lodestore_format::source::{SourceKey, SourceType};
 use lodestore_format::store::{BlobStore, Metered, ReadBudget};
+use lodestore_policy::jiff::Timestamp;
+use lodestore_proto::agent::v1::PgArchiveFacts;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use utoipa::ToSchema;
 
+use crate::auth::tokens::{Scoped, SnapshotsRead};
+use crate::db::now_ms;
+use crate::error::{ApiError, ErrorBody};
+use crate::grpc::dispatch::messages::clip;
 use crate::state::AppState;
 
 pub const WAL_BATCH_MALFORMED: &str = "wal_batch_malformed";
@@ -564,6 +575,11 @@ pub async fn store_facts(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if let Ok(sysid) = sysid.parse::<u64>()
+        && let Err(error) = refresh_window(state, repository_id, host_id, sysid).await
+    {
+        tracing::warn!(%error, repository_id, host_id, sysid, "the recovery window summary could not be refreshed; the next reader computes it");
+    }
     Ok(())
 }
 
@@ -706,7 +722,7 @@ pub async fn stream_known(
 }
 
 /// Which snapshot a batch or a base of the window is.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainIndex {
     /// `BatchFact.id` is the position in this list.
     pub batches: Vec<String>,
@@ -952,4 +968,787 @@ pub async fn backfill(state: &AppState, repository_id: &str) -> anyhow::Result<u
         }
     }
     Ok(stored)
+}
+
+/// The time and the first position of a base backup, kept with the window so that a reader does
+/// not load the chain to show them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseMeta {
+    pub time_ms: i64,
+    pub start_lsn: Lsn,
+}
+
+/// The window of a stream as of one version of its facts. `window.bases[i]`, `bases[i]` and
+/// `index.bases[i]` describe the same base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub window: Window,
+    pub index: ChainIndex,
+    pub bases: Vec<BaseMeta>,
+    #[serde(skip)]
+    pub facts_version: i64,
+    /// When the first gap after the newest restorable base was first seen.
+    #[serde(skip)]
+    pub gap_seen_at: Option<i64>,
+}
+
+/// The model's window; a stream without any segment has no segment size, and its bases wait for
+/// WAL instead of being broken.
+fn window_of(facts: &ChainFacts) -> Window {
+    if facts.seg_size > 0 {
+        return lodestore_format::pg_chain::window(facts, None);
+    }
+    Window {
+        timeline: None,
+        ambiguous_timeline: false,
+        leaves: Vec::new(),
+        timelines: Vec::new(),
+        intervals: Vec::new(),
+        gaps: Vec::new(),
+        bases: facts
+            .bases
+            .iter()
+            .map(|base| BaseState {
+                base: base.id,
+                state: BaseStateKind::WaitingWal,
+                stop_lsn: None,
+                timeline: None,
+            })
+            .collect(),
+        last_segment: None,
+    }
+}
+
+/// Where the first gap after the newest restorable base starts.
+fn first_gap_after(window: &Window, facts: &ChainFacts) -> Option<i64> {
+    let newest = window
+        .bases
+        .iter()
+        .filter(|base| base.state == BaseStateKind::Restorable)
+        .max_by_key(|base| facts.bases.get(base.base as usize).map(|b| b.time_ms))?;
+    let interval = window
+        .intervals
+        .iter()
+        .find(|interval| interval.base == newest.base)?;
+    let after = window
+        .gaps
+        .iter()
+        .filter(|gap| gap.tli == interval.tli && gap.after_lsn >= interval.start_lsn)
+        .map(|gap| gap.after_lsn)
+        .min()?;
+    i64::try_from(after.0).ok()
+}
+
+/// Computes the window of a stream from its facts and stores it with the version the facts had
+/// when they were read. The write never replaces a newer version, so of two racing refreshes the
+/// one that read newer facts stays; the same version is replaced, which repairs an unreadable row.
+pub async fn refresh_window(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<WindowSummary> {
+    let version = stream_version(state, repository_id, host_id, sysid).await?;
+    let (facts, index) = load_chain(state, repository_id, host_id, sysid).await?;
+    let window = window_of(&facts);
+    let after = first_gap_after(&window, &facts);
+    let bases = facts
+        .bases
+        .iter()
+        .map(|base| BaseMeta {
+            time_ms: base.time_ms,
+            start_lsn: base.start_lsn,
+        })
+        .collect();
+    let text = sysid.to_string();
+    let now = now_ms();
+    let before = sqlx::query(
+        "SELECT gap_after_lsn, gap_seen_at FROM pg_windows \
+         WHERE repository_id = $1 AND host_id = $2 AND sysid = $3",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(&text)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    let kept = match before {
+        Some(row) => row
+            .try_get::<Option<i64>, _>("gap_after_lsn")?
+            .zip(row.try_get::<Option<i64>, _>("gap_seen_at")?),
+        None => None,
+    };
+    let gap_seen_at = after.map(|after| match kept {
+        Some((was, at)) if was == after => at,
+        _ => now,
+    });
+    let summary = WindowSummary {
+        window,
+        index,
+        bases,
+        facts_version: version,
+        gap_seen_at,
+    };
+    sqlx::query(
+        "INSERT INTO pg_windows (repository_id, host_id, sysid, facts_version, summary_json, \
+         computed_at, gap_after_lsn, gap_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (repository_id, host_id, sysid) DO UPDATE SET \
+         facts_version = excluded.facts_version, summary_json = excluded.summary_json, \
+         computed_at = excluded.computed_at, gap_after_lsn = excluded.gap_after_lsn, \
+         gap_seen_at = excluded.gap_seen_at WHERE pg_windows.facts_version <= excluded.facts_version",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(&text)
+    .bind(version)
+    .bind(serde_json::to_string(&summary)?)
+    .bind(now)
+    .bind(after)
+    .bind(gap_seen_at)
+    .execute(&state.db.pool)
+    .await?;
+    Ok(summary)
+}
+
+/// The stored window of a stream; computed again only when the facts of the stream moved on
+/// since it was stored.
+pub async fn window_summary(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<WindowSummary> {
+    let version = stream_version(state, repository_id, host_id, sysid).await?;
+    let stored = sqlx::query(
+        "SELECT facts_version, summary_json, gap_seen_at FROM pg_windows \
+         WHERE repository_id = $1 AND host_id = $2 AND sysid = $3",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_optional(&state.db.pool)
+    .await?;
+    if let Some(row) = stored {
+        let have: i64 = row.try_get("facts_version")?;
+        if have >= version
+            && let Ok(mut summary) =
+                serde_json::from_str::<WindowSummary>(&row.try_get::<String, _>("summary_json")?)
+        {
+            summary.facts_version = have;
+            summary.gap_seen_at = row.try_get("gap_seen_at")?;
+            return Ok(summary);
+        }
+    }
+    refresh_window(state, repository_id, host_id, sysid).await
+}
+
+/// How many clusters of one host the server keeps archive facts for.
+pub const MAX_ARCHIVE_CLUSTERS: usize = 16;
+const MAX_ARCHIVE_JSON: usize = 8 * 1024;
+
+/// What the agent measured of one cluster's archiving, as the server keeps it. Every field is a
+/// claim of the agent, shown and never trusted for a decision.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchiveFacts {
+    pub server_id: String,
+    pub port: u32,
+    pub data_dir: String,
+    pub archive_mode_on: bool,
+    pub archive_command_ours: bool,
+    pub archive_library_empty: bool,
+    pub expected_archive_command: String,
+    pub archive_timeout_s: u32,
+    pub restart_pending: bool,
+    pub wal_level: String,
+    pub standby: bool,
+    pub unavailable_reason: String,
+    pub oldest_ready_age_s: i64,
+    pub ready_count: u32,
+    pub last_archived_age_s: i64,
+    pub last_archived_wal: String,
+    pub last_failed_age_s: i64,
+    pub failed_count: u64,
+    pub pg_wal_bytes: u64,
+    pub pg_wal_fs_free_bytes: u64,
+    pub pg_wal_fs_total_bytes: u64,
+    pub spool_same_fs: bool,
+    pub spool_bytes: u64,
+    pub spool_limit_bytes: u64,
+    pub spool_oldest_pending_age_s: i64,
+    pub conflicts_total: u64,
+    pub last_conflict_name: String,
+    pub refusals_total: u64,
+    pub last_refusal_code: String,
+    pub last_refusal_age_s: i64,
+    pub last_accept_age_s: i64,
+}
+
+impl From<&PgArchiveFacts> for ArchiveFacts {
+    fn from(f: &PgArchiveFacts) -> Self {
+        ArchiveFacts {
+            server_id: f.server_id.clone(),
+            port: f.port,
+            data_dir: clip(&f.data_dir),
+            archive_mode_on: f.archive_mode_on,
+            archive_command_ours: f.archive_command_ours,
+            archive_library_empty: f.archive_library_empty,
+            expected_archive_command: clip(&f.expected_archive_command),
+            archive_timeout_s: f.archive_timeout_s,
+            restart_pending: f.restart_pending,
+            wal_level: clip(&f.wal_level),
+            standby: f.standby,
+            unavailable_reason: clip(&f.unavailable_reason),
+            oldest_ready_age_s: f.oldest_ready_age_s,
+            ready_count: f.ready_count,
+            last_archived_age_s: f.last_archived_age_s,
+            last_archived_wal: clip(&f.last_archived_wal),
+            last_failed_age_s: f.last_failed_age_s,
+            failed_count: f.failed_count,
+            pg_wal_bytes: f.pg_wal_bytes,
+            pg_wal_fs_free_bytes: f.pg_wal_fs_free_bytes,
+            pg_wal_fs_total_bytes: f.pg_wal_fs_total_bytes,
+            spool_same_fs: f.spool_same_fs,
+            spool_bytes: f.spool_bytes,
+            spool_limit_bytes: f.spool_limit_bytes,
+            spool_oldest_pending_age_s: f.spool_oldest_pending_age_s,
+            conflicts_total: f.conflicts_total,
+            last_conflict_name: clip(&f.last_conflict_name),
+            refusals_total: f.refusals_total,
+            last_refusal_code: clip(&f.last_refusal_code),
+            last_refusal_age_s: f.last_refusal_age_s,
+            last_accept_age_s: f.last_accept_age_s,
+        }
+    }
+}
+
+/// The facts a heartbeat carries, to the tables: at most [`MAX_ARCHIVE_CLUSTERS`] clusters whose
+/// identifier is a decimal `u64` and whose facts stay under 8 KiB. A cluster the heartbeat does
+/// not name any more is deleted: the agent sends every cluster that archived through it.
+pub async fn record_archive(
+    state: &AppState,
+    host_id: &str,
+    facts: &[PgArchiveFacts],
+) -> anyhow::Result<()> {
+    let mut accepted: Vec<(String, String, ArchiveFacts)> = Vec::new();
+    for fact in facts {
+        if accepted.len() >= MAX_ARCHIVE_CLUSTERS {
+            break;
+        }
+        let Ok(sysid) = fact.server_id.parse::<u64>() else {
+            continue;
+        };
+        let sysid = sysid.to_string();
+        let mut stored = ArchiveFacts::from(fact);
+        stored.server_id.clone_from(&sysid);
+        let json = serde_json::to_string(&stored)?;
+        if json.len() > MAX_ARCHIVE_JSON || accepted.iter().any(|(id, _, _)| *id == sysid) {
+            continue;
+        }
+        accepted.push((sysid, json, stored));
+    }
+    let now = now_ms();
+    let mut tx = state.db.pool.begin().await?;
+    for (sysid, json, facts) in &accepted {
+        let before = sqlx::query(
+            "SELECT conflicts_total, conflicts_seen_at, unavailable_since FROM pg_archive_status \
+             WHERE host_id = $1 AND sysid = $2",
+        )
+        .bind(host_id)
+        .bind(sysid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let conflicts = i64::try_from(facts.conflicts_total).unwrap_or(i64::MAX);
+        let (was_total, was_seen, was_unavailable) = match &before {
+            Some(row) => (
+                row.try_get::<i64, _>("conflicts_total")?,
+                row.try_get::<Option<i64>, _>("conflicts_seen_at")?,
+                row.try_get::<Option<i64>, _>("unavailable_since")?,
+            ),
+            None => (conflicts, None, None),
+        };
+        let seen = if conflicts > was_total {
+            Some(now)
+        } else {
+            was_seen
+        };
+        let unavailable =
+            (!facts.unavailable_reason.is_empty()).then(|| was_unavailable.unwrap_or(now));
+        sqlx::query(
+            "INSERT INTO pg_archive_status (host_id, sysid, received_at, facts_json, \
+             conflicts_total, conflicts_seen_at, unavailable_since) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (host_id, sysid) DO UPDATE SET \
+             received_at = excluded.received_at, facts_json = excluded.facts_json, \
+             conflicts_total = excluded.conflicts_total, \
+             conflicts_seen_at = excluded.conflicts_seen_at, \
+             unavailable_since = excluded.unavailable_since",
+        )
+        .bind(host_id)
+        .bind(sysid)
+        .bind(now)
+        .bind(json)
+        .bind(conflicts)
+        .bind(seen)
+        .bind(unavailable)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let present: Vec<String> = (0..accepted.len()).map(|n| format!("${}", n + 2)).collect();
+    let not_named = if present.is_empty() {
+        String::new()
+    } else {
+        format!(" AND sysid NOT IN ({})", present.join(", "))
+    };
+    let mut delete = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM pg_archive_status WHERE host_id = $1{not_named}"
+    )))
+    .bind(host_id);
+    for (sysid, _, _) in &accepted {
+        delete = delete.bind(sysid);
+    }
+    delete.execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Remembers the last refusal of a WAL batch job of a cluster, for the alert that says why the
+/// archive does not move. Only clusters the host already has a row for, or up to the limit of
+/// clusters per host, get one: an agent cannot grow the table by naming clusters.
+pub async fn note_wal_refusal(
+    state: &AppState,
+    host_id: &str,
+    sysid: u64,
+    code: &str,
+) -> anyhow::Result<()> {
+    let text = sysid.to_string();
+    let now = now_ms();
+    let updated = sqlx::query(
+        "UPDATE pg_archive_status SET last_wal_refusal = $3, last_wal_refusal_at = $4 \
+         WHERE host_id = $1 AND sysid = $2",
+    )
+    .bind(host_id)
+    .bind(&text)
+    .bind(code)
+    .bind(now)
+    .execute(&state.db.pool)
+    .await?
+    .rows_affected();
+    if updated > 0 {
+        return Ok(());
+    }
+    let known: i64 = sqlx::query("SELECT COUNT(*) AS n FROM pg_archive_status WHERE host_id = $1")
+        .bind(host_id)
+        .fetch_one(&state.db.pool)
+        .await?
+        .try_get("n")?;
+    if usize::try_from(known).unwrap_or(usize::MAX) >= MAX_ARCHIVE_CLUSTERS {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO pg_archive_status (host_id, sysid, received_at, facts_json, conflicts_total, \
+         last_wal_refusal, last_wal_refusal_at) VALUES ($1, $2, 0, '', 0, $3, $4) \
+         ON CONFLICT (host_id, sysid) DO UPDATE SET last_wal_refusal = excluded.last_wal_refusal, \
+         last_wal_refusal_at = excluded.last_wal_refusal_at",
+    )
+    .bind(host_id)
+    .bind(&text)
+    .bind(code)
+    .bind(now)
+    .execute(&state.db.pool)
+    .await?;
+    Ok(())
+}
+
+/// Same as [`note_wal_refusal`] for the job a refusal is about, found by its stream key.
+pub async fn note_wal_refusal_of_job(
+    state: &AppState,
+    host_id: &str,
+    job_id: &str,
+    code: &str,
+) -> anyhow::Result<()> {
+    let key: Option<String> =
+        sqlx::query("SELECT source_ref FROM jobs WHERE id = $1 AND host_id = $2")
+            .bind(job_id)
+            .bind(host_id)
+            .fetch_optional(&state.db.pool)
+            .await?
+            .map(|row| row.try_get("source_ref"))
+            .transpose()?
+            .flatten();
+    if let Some(sysid) = key
+        .and_then(|key| SourceKey::parse(&key).ok())
+        .as_ref()
+        .and_then(stream_sysid)
+    {
+        note_wal_refusal(state, host_id, sysid, code).await?;
+    }
+    Ok(())
+}
+
+fn rfc3339(ms: i64) -> Option<String> {
+    Timestamp::from_millisecond(ms).ok().map(|t| t.to_string())
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct TimelineDto {
+    pub tli: u32,
+    pub parent: Option<u32>,
+    /// Where the timeline split off its parent, like `0/5000000`.
+    pub switch_lsn: Option<String>,
+    /// False when its `.history` file is missing or does not read.
+    pub usable: bool,
+}
+
+/// A stretch of positions one base backup restores into.
+#[derive(Serialize, ToSchema)]
+pub struct IntervalDto {
+    pub tli: u32,
+    pub start_lsn: String,
+    /// Where the archived WAL of the interval ends.
+    pub end_lsn: String,
+    /// The highest position the server promises as a target. Below `start_lsn` when the
+    /// interval promises no position target.
+    pub max_target_lsn: String,
+    /// RFC 3339 UTC. Approximate: the time a segment was closed.
+    pub start_time: String,
+    /// RFC 3339 UTC. Approximate: the time a segment was closed.
+    pub end_time: String,
+    pub base_snapshot_id: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct GapDto {
+    pub tli: u32,
+    pub after_lsn: String,
+    pub before_lsn: String,
+    /// RFC 3339 UTC, approximate.
+    pub from_time: String,
+    /// RFC 3339 UTC, approximate.
+    pub to_time: String,
+    /// `missing_segment` or `conflict`.
+    pub reason: String,
+    /// The WAL file that is missing or has two contents.
+    pub name: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BaseDto {
+    pub snapshot_id: String,
+    /// RFC 3339 UTC.
+    pub time: String,
+    pub start_lsn: String,
+    pub stop_lsn: Option<String>,
+    pub timeline: Option<u32>,
+    /// `restorable`, `waiting_wal` (the WAL it needs is not all here yet) or `broken`.
+    pub state: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct LastSegmentDto {
+    pub name: String,
+    /// RFC 3339 UTC, approximate.
+    pub time: String,
+}
+
+/// What the agent measured of the archiving of the cluster. It does not change the window, the
+/// gaps or the state of any base.
+#[derive(Serialize, ToSchema)]
+pub struct ArchiveDto {
+    /// `archive_mode` is on. Absent when the agent could not ask the cluster.
+    pub mode_ok: Option<bool>,
+    /// `archive_command` is the one of this agent.
+    pub command_ok: Option<bool>,
+    /// `archive_library` is empty.
+    pub library_ok: Option<bool>,
+    pub restart_needed: Option<bool>,
+    /// The statements that point the cluster at the agent, and a line about the restart; empty
+    /// when the cluster is set up or could not be asked.
+    pub alter_system_lines: Vec<String>,
+    /// The spool and `pg_wal` are on one filesystem.
+    pub spool_same_fs: bool,
+    /// The last segment PostgreSQL archived: a figure, not a sign of failure.
+    pub last_archived: Option<LastSegmentDto>,
+    pub oldest_ready_age_s: Option<i64>,
+    pub ready_count: u32,
+    pub pg_wal_bytes: u64,
+    pub pg_wal_free_pct: Option<f64>,
+    pub spool_bytes: u64,
+    pub spool_limit_bytes: u64,
+    pub facts_age_s: i64,
+    pub unavailable_reason: Option<String>,
+    /// RFC 3339 UTC.
+    pub unavailable_since: Option<String>,
+    pub refusals_total: u64,
+    pub last_refusal_code: Option<String>,
+    /// The code of the last WAL batch job the server refused.
+    pub last_wal_refusal: Option<String>,
+    /// RFC 3339 UTC.
+    pub last_wal_refusal_at: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RecoveryWindowDto {
+    pub sysid: String,
+    /// The WAL segment size of the stream, in bytes; 0 until a segment arrived.
+    pub seg_size: u64,
+    /// The timeline the window is on.
+    pub timeline: Option<u32>,
+    /// Two timelines have WAL of their own after a fork; `leaves` lists both.
+    pub ambiguous_timeline: bool,
+    pub leaves: Vec<u32>,
+    pub timelines: Vec<TimelineDto>,
+    pub intervals: Vec<IntervalDto>,
+    pub gaps: Vec<GapDto>,
+    pub bases: Vec<BaseDto>,
+    pub last_segment: Option<LastSegmentDto>,
+    /// WAL batches of the stream the server has not finished checking.
+    pub pending_verification: u32,
+    /// Absent until the agent reported the cluster.
+    pub archive: Option<ArchiveDto>,
+}
+
+fn alter_system_lines(facts: &ArchiveFacts) -> Vec<String> {
+    let set_up = facts.archive_mode_on && facts.archive_command_ours && facts.archive_library_empty;
+    if set_up || !facts.unavailable_reason.is_empty() || facts.expected_archive_command.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        "ALTER SYSTEM SET archive_mode = 'on';".to_owned(),
+        format!(
+            "ALTER SYSTEM SET archive_command = '{}';",
+            facts.expected_archive_command.replace('\'', "''")
+        ),
+        "ALTER SYSTEM SET archive_timeout = '60s';".to_owned(),
+        "-- Restart PostgreSQL afterwards: archive_mode takes effect only after a restart."
+            .to_owned(),
+    ]
+}
+
+fn some_age(age: i64) -> Option<i64> {
+    (age >= 0).then_some(age)
+}
+
+fn some_text(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+async fn archive_of(
+    state: &AppState,
+    host_id: &str,
+    sysid: &str,
+) -> anyhow::Result<Option<ArchiveDto>> {
+    let Some(row) = sqlx::query(
+        "SELECT received_at, facts_json, unavailable_since, last_wal_refusal, \
+         last_wal_refusal_at FROM pg_archive_status WHERE host_id = $1 AND sysid = $2",
+    )
+    .bind(host_id)
+    .bind(sysid)
+    .fetch_optional(&state.db.pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let json: String = row.try_get("facts_json")?;
+    if json.is_empty() {
+        return Ok(None);
+    }
+    let facts: ArchiveFacts = serde_json::from_str(&json).context("stored archive facts")?;
+    let measured = facts.unavailable_reason.is_empty();
+    let flag = |value: bool| measured.then_some(value);
+    let free_pct = (facts.pg_wal_fs_total_bytes > 0).then(|| {
+        let free = u128::from(facts.pg_wal_fs_free_bytes.min(facts.pg_wal_fs_total_bytes));
+        let tenths = free * 1000 / u128::from(facts.pg_wal_fs_total_bytes);
+        f64::from(u32::try_from(tenths).unwrap_or(1000)) / 10.0
+    });
+    Ok(Some(ArchiveDto {
+        mode_ok: flag(facts.archive_mode_on),
+        command_ok: flag(facts.archive_command_ours),
+        library_ok: flag(facts.archive_library_empty),
+        restart_needed: flag(facts.restart_pending),
+        alter_system_lines: alter_system_lines(&facts),
+        spool_same_fs: facts.spool_same_fs,
+        last_archived: some_age(facts.last_archived_age_s)
+            .filter(|_| !facts.last_archived_wal.is_empty())
+            .and_then(|age| {
+                Some(LastSegmentDto {
+                    name: facts.last_archived_wal.clone(),
+                    time: rfc3339(now_ms().saturating_sub(age.saturating_mul(1000)))?,
+                })
+            }),
+        oldest_ready_age_s: some_age(facts.oldest_ready_age_s),
+        ready_count: facts.ready_count,
+        pg_wal_bytes: facts.pg_wal_bytes,
+        pg_wal_free_pct: free_pct,
+        spool_bytes: facts.spool_bytes,
+        spool_limit_bytes: facts.spool_limit_bytes,
+        facts_age_s: now_ms().saturating_sub(row.try_get("received_at")?) / 1000,
+        unavailable_reason: some_text(&facts.unavailable_reason),
+        unavailable_since: row
+            .try_get::<Option<i64>, _>("unavailable_since")?
+            .and_then(rfc3339),
+        refusals_total: facts.refusals_total,
+        last_refusal_code: some_text(&facts.last_refusal_code),
+        last_wal_refusal: row.try_get("last_wal_refusal")?,
+        last_wal_refusal_at: row
+            .try_get::<Option<i64>, _>("last_wal_refusal_at")?
+            .and_then(rfc3339),
+    }))
+}
+
+fn dto_of(
+    sysid: &str,
+    seg_size: u64,
+    summary: &WindowSummary,
+    pending: u32,
+    archive: Option<ArchiveDto>,
+) -> RecoveryWindowDto {
+    let window = &summary.window;
+    let snapshot = |base: u32| summary.index.bases.get(base as usize).cloned();
+    let time = |ms: i64| rfc3339(ms).unwrap_or_default();
+    RecoveryWindowDto {
+        sysid: sysid.to_owned(),
+        seg_size,
+        timeline: window.timeline,
+        ambiguous_timeline: window.ambiguous_timeline,
+        leaves: window.leaves.clone(),
+        timelines: window
+            .timelines
+            .iter()
+            .map(|t| TimelineDto {
+                tli: t.tli,
+                parent: t.parent,
+                switch_lsn: t.switch_lsn.map(|l| l.to_string()),
+                usable: t.usable,
+            })
+            .collect(),
+        intervals: window
+            .intervals
+            .iter()
+            .map(|i| IntervalDto {
+                tli: i.tli,
+                start_lsn: i.start_lsn.to_string(),
+                end_lsn: i.end_lsn.to_string(),
+                max_target_lsn: i.max_target_lsn.to_string(),
+                start_time: time(i.start_time_ms),
+                end_time: time(i.end_time_ms),
+                base_snapshot_id: snapshot(i.base),
+            })
+            .collect(),
+        gaps: window
+            .gaps
+            .iter()
+            .map(|g| GapDto {
+                tli: g.tli,
+                after_lsn: g.after_lsn.to_string(),
+                before_lsn: g.before_lsn.to_string(),
+                from_time: time(g.from_time_ms),
+                to_time: time(g.to_time_ms),
+                reason: match g.reason {
+                    GapReason::MissingSegment => "missing_segment",
+                    GapReason::Conflict => "conflict",
+                }
+                .to_owned(),
+                name: g.name.clone(),
+            })
+            .collect(),
+        bases: window
+            .bases
+            .iter()
+            .filter_map(|b| {
+                let meta = summary.bases.get(b.base as usize)?;
+                Some(BaseDto {
+                    snapshot_id: snapshot(b.base)?,
+                    time: time(meta.time_ms),
+                    start_lsn: meta.start_lsn.to_string(),
+                    stop_lsn: b.stop_lsn.map(|l| l.to_string()),
+                    timeline: b.timeline,
+                    state: match b.state {
+                        BaseStateKind::Restorable => "restorable",
+                        BaseStateKind::WaitingWal => "waiting_wal",
+                        BaseStateKind::Broken => "broken",
+                    }
+                    .to_owned(),
+                })
+            })
+            .collect(),
+        last_segment: window
+            .last_segment
+            .as_ref()
+            .map(|(name, ms)| LastSegmentDto {
+                name: name.clone(),
+                time: time(*ms),
+            }),
+        pending_verification: pending,
+        archive,
+    }
+}
+
+#[utoipa::path(
+    get,
+    tag = "Restore",
+    summary = "The recovery window of a PostgreSQL cluster",
+    description = "Which base backups of the cluster restore, up to which position, where the archived WAL has holes and what the agent measured of the archiving. The server computes the window from the WAL files and base backups it read itself; the times are approximate, the time a WAL segment was closed. The agent's own measurements (`archive`) do not change the window.",
+    security(("session" = []), ("bearer" = ["snapshots:read"])),
+    path = "/api/v1/hosts/{id}/postgres/{sysid}/recovery-window",
+    params(
+        ("id" = String, Path, description = "Host id"),
+        ("sysid" = String, Path, description = "The system identifier of the cluster, decimal"),
+    ),
+    responses(
+        (status = 200, description = "The window", body = RecoveryWindowDto),
+        (status = 404, description = "Unknown host, or no data of that cluster on it", body = ErrorBody),
+    )
+)]
+pub async fn recovery_window(
+    State(state): State<AppState>,
+    _auth: Scoped<SnapshotsRead>,
+    Path((id, sysid_text)): Path<(String, String)>,
+) -> Result<Json<RecoveryWindowDto>, ApiError> {
+    let unknown = || ApiError::NotFound("No data of that cluster was found on the host.".into());
+    let repository_id: String = sqlx::query("SELECT repository_id FROM agents WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db.pool)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("host not found".into()))?
+        .try_get("repository_id")?;
+    let sysid: u64 = sysid_text.parse().map_err(|_| unknown())?;
+    let sysid_text = sysid.to_string();
+    let known = sqlx::query(
+        "SELECT 1 FROM pg_streams WHERE repository_id = $1 AND host_id = $2 AND sysid = $3 \
+         UNION ALL SELECT 1 FROM pg_archive_status WHERE host_id = $2 AND sysid = $3",
+    )
+    .bind(&repository_id)
+    .bind(&id)
+    .bind(&sysid_text)
+    .fetch_optional(&state.db.pool)
+    .await?
+    .is_some();
+    if !known {
+        return Err(unknown());
+    }
+    let summary = window_summary(&state, &repository_id, &id, sysid)
+        .await
+        .map_err(ApiError::Internal)?;
+    let seg_size = stream_seg_size(&state, &repository_id, &id, &sysid_text)
+        .await
+        .map_err(ApiError::Internal)?
+        .unwrap_or(0);
+    let pending: i64 = sqlx::query(
+        "SELECT COUNT(*) AS n FROM jobs WHERE host_id = $1 AND source = 'wal' \
+         AND source_ref = $2 AND verify_state IN ('pending', 'running')",
+    )
+    .bind(&id)
+    .bind(format!("postgres-wal/{sysid_text}"))
+    .fetch_one(&state.db.pool)
+    .await?
+    .try_get("n")?;
+    let archive = archive_of(&state, &id, &sysid_text)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(dto_of(
+        &sysid_text,
+        seg_size,
+        &summary,
+        u32::try_from(pending).unwrap_or(u32::MAX),
+        archive,
+    )))
 }
