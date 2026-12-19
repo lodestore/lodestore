@@ -36,6 +36,7 @@ use crate::state::AppState;
 pub mod actions;
 pub mod anomaly;
 pub mod db_api;
+pub mod pg_chain;
 pub mod retention;
 pub mod vm;
 pub mod vm_api;
@@ -1022,6 +1023,7 @@ async fn remove_vanished(
             .bind(repository_id)
             .execute(&mut *tx)
             .await?;
+        pg_chain::drop_facts(&mut tx, repository_id, id).await?;
         vm::delete_vm_rows(&mut tx, id).await?;
         tx.commit().await?;
         crate::find::cache::remove(&crate::find::cache::dir(&state.config.data_dir), id);
@@ -1125,6 +1127,9 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
     .await
     {
         tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "reconciling snapshot provenance failed");
+    }
+    if let Err(error) = pg_chain::backfill(state, repository_id).await {
+        tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "reading the PostgreSQL chain facts failed");
     }
     Ok(SyncReport {
         added: status.added,

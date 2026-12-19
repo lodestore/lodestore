@@ -331,6 +331,7 @@ pub async fn forget_snapshot(
                 .bind(repository_id)
                 .execute(&mut *tx)
                 .await?;
+            super::pg_chain::drop_facts(&mut tx, repository_id, &hex).await?;
             super::vm::delete_vm_rows(&mut tx, &hex).await?;
             tx.commit().await?;
             find::cache::remove(&find::cache::dir(&state.config.data_dir), &hex);
@@ -357,6 +358,7 @@ async fn drop_row(state: &AppState, repository_id: &str, hex: &str) -> anyhow::R
         .bind(repository_id)
         .execute(&mut *tx)
         .await?;
+    super::pg_chain::drop_facts(&mut tx, repository_id, hex).await?;
     super::vm::delete_vm_rows(&mut tx, hex).await?;
     tx.commit().await?;
     find::cache::remove(&find::cache::dir(&state.config.data_dir), hex);

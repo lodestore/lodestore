@@ -17,13 +17,14 @@ use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId, Entropy};
 use lodestore_format::index::{hex32, index_object_key, open_shard, parse_hex32};
 use lodestore_format::pack::pack_object_key;
 use lodestore_format::pb;
+use lodestore_format::pg_physical::{self, Lsn};
 use lodestore_format::provenance::{
     ALL_SIGNED_STORED_IN_FUTURE, FUTURE_TOLERANCE_MS, LatestScope, LatestWarning,
     NO_VERIFIED_SNAPSHOT, ProvenanceSet,
 };
 use lodestore_format::reader::Reader;
 use lodestore_format::repo::Repository;
-use lodestore_format::snapshot::snapshot_object_key;
+use lodestore_format::snapshot::{open_snapshot, seal_snapshot, snapshot_object_key};
 use lodestore_format::source::{self, Meta, SourceKey};
 use lodestore_format::store::{BlobError, BlobStore, ListEntry, LocalFsStore, put_named};
 use lodestore_format::verify_snapshot::snapshot_index_refs;
@@ -31,12 +32,12 @@ use lodestore_format::verify_snapshot::{PackFrames, VerifyMemo};
 use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::alerts::inputs::gather;
 use lodestore_server::catalog::retention::{after_backup, plan_policy};
-use lodestore_server::catalog::{open_repository, sync_repository};
+use lodestore_server::catalog::{open_repository, pg_chain, sync_repository};
 use lodestore_server::config::Config;
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::memo::DbMemo;
 use lodestore_server::maintenance::attest::verify::{
-    Verdict, repo_locks, verify_now, verify_then_retain,
+    Verdict, fail_verification, repo_locks, verify_now, verify_then_retain,
 };
 use lodestore_server::maintenance::attest::{
     consolidate_due, consolidate_repository, ensure_upgraded, record_distrusted, record_verified,
@@ -1722,14 +1723,21 @@ impl Env {
                 .manifest_offset_ms
                 .map(|d| manifest_time(now_ms().saturating_add(d)));
             let host = HOST_IDS[step.host];
-            let id = self
-                .snapshot_on(
+            let id = if key == PG_WAL && claimed == PG_WAL {
+                let segno = 0x40 + n as u64;
+                self.pg_snapshot(host, key, wal(vec![seg(1, segno)]), 1_700_000_000, |s| {
+                    s.time = time;
+                })
+                .await
+            } else {
+                self.snapshot_on(
                     host,
                     &format!("step-{n}"),
                     Some(claimed).filter(|k| !k.is_empty()).and_then(claim),
                     time,
                 )
-                .await;
+                .await
+            };
             let path = root.join(snapshot_object_key(&parse_hex32(&id).unwrap()));
             let now = now_ms();
             let at = match step.stored {
@@ -3713,6 +3721,1180 @@ async fn attest_verify_junk_removal_interleaves_with_verifications() {
             .await
             .unwrap();
         assert!(set.rejected.is_empty(), "{}", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+// Facts of PostgreSQL WAL batches and base backups, which the server reads from the tree it
+// verifies. The trees are written raw: the agent's writer is not part of this plan.
+
+const PG_SYSID: u64 = 7_300_000_000_000_000_001;
+const PG_CLUSTER: &str = "postgres-cluster/7300000000000000001";
+const SEG: u64 = 1 << 20;
+const PG_TIME: &str = "2026-07-14 10:00:00 UTC";
+const PG_STOP_TIME: &str = "2026-07-14 10:05:00 UTC";
+
+fn seg_name(tli: u32, segno: u64) -> String {
+    pg_physical::walfile_name(tli, segno, SEG)
+}
+
+fn seg_bytes(tli: u32, segno: u64, sysid: u64) -> Vec<u8> {
+    let mut page = vec![0u8; SEG as usize];
+    page[0..2].copy_from_slice(&0xD118u16.to_le_bytes());
+    page[2..4].copy_from_slice(&pg_physical::XLP_LONG_HEADER.to_le_bytes());
+    page[4..8].copy_from_slice(&tli.to_le_bytes());
+    page[8..16].copy_from_slice(&(segno * SEG).to_le_bytes());
+    page[24..32].copy_from_slice(&sysid.to_le_bytes());
+    page[32..36].copy_from_slice(&(SEG as u32).to_le_bytes());
+    page[36..40].copy_from_slice(&8192u32.to_le_bytes());
+    page
+}
+
+enum Item {
+    File(String, Vec<u8>),
+    Sparse(String, Vec<u8>),
+    Link(String),
+    Dir(String, Vec<Item>),
+}
+
+fn seg(tli: u32, segno: u64) -> Item {
+    Item::File(seg_name(tli, segno), seg_bytes(tli, segno, PG_SYSID))
+}
+
+fn file(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Item {
+    Item::File(name.into(), bytes.into())
+}
+
+fn wal(items: Vec<Item>) -> Vec<Item> {
+    vec![Item::Dir("wal".into(), items)]
+}
+
+fn put_items(writer: &mut Writer<&LocalFsStore>, items: Vec<Item>, mtime: i64) -> BlobId {
+    let mut nodes: Vec<pb::Node> = items
+        .into_iter()
+        .map(|item| {
+            enum Kind {
+                Plain,
+                Sparse,
+            }
+            let item_kind = if matches!(item, Item::Sparse(..)) {
+                Kind::Sparse
+            } else {
+                Kind::Plain
+            };
+            let plain = |name: String, kind: pb::NodeType| pb::Node {
+                name: name.into_bytes(),
+                r#type: kind as i32,
+                mode: 0o600,
+                mtime: Some(pb::Timestamp {
+                    seconds: mtime,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            };
+            match item {
+                Item::Dir(name, children) => {
+                    let mut node = plain(name, pb::NodeType::Dir);
+                    if !children.is_empty() {
+                        node.subtrees = vec![put_items(writer, children, mtime).to_vec()];
+                    }
+                    node
+                }
+                Item::Link(name) => {
+                    let mut node = plain(name, pb::NodeType::Symlink);
+                    node.link_target = b"elsewhere".to_vec();
+                    node
+                }
+                Item::File(name, bytes) | Item::Sparse(name, bytes) => {
+                    let sparse = matches!(item_kind, Kind::Sparse);
+                    let mut node = plain(name, pb::NodeType::File);
+                    node.size = bytes.len() as u64;
+                    if sparse {
+                        node.sparse_extents = vec![pb::Extent {
+                            offset: 0,
+                            length: bytes.len() as u64,
+                        }];
+                    }
+                    if !bytes.is_empty() {
+                        let id = writer
+                            .put_blob_raw(BLOB_TYPE_DATA, 0, &bytes, bytes.len() as u32)
+                            .unwrap();
+                        node.content = vec![id.to_vec()];
+                    }
+                    node
+                }
+            }
+        })
+        .collect();
+    nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    writer
+        .put_tree_raw(&lodestore_format::tree::encode_tree(nodes))
+        .unwrap()
+}
+
+fn label_text(start: u64, checkpoint: u64, tli: u32, seg_size: u64) -> String {
+    format!(
+        "START WAL LOCATION: {} (file {})\nCHECKPOINT LOCATION: {}\nBACKUP METHOD: streamed\n\
+         BACKUP FROM: primary\nSTART TIME: {PG_TIME}\nLABEL: lodestore\nSTART TIMELINE: {tli}\n",
+        Lsn(start),
+        pg_physical::walfile_name(tli, start / seg_size, seg_size),
+        Lsn(checkpoint),
+    )
+}
+
+fn backup_file_text(start: u64, stop: u64, tli: u32) -> String {
+    format!(
+        "{}STOP WAL LOCATION: {} (file {})\nSTOP TIME: {PG_STOP_TIME}\nSTOP TIMELINE: {tli}\n",
+        label_text(start, start + 0x38, tli, SEG),
+        Lsn(stop),
+        pg_physical::walfile_name(tli, stop / SEG, SEG),
+    )
+}
+
+fn base_items(label: &str) -> Vec<Item> {
+    vec![Item::Dir(
+        "data".into(),
+        vec![
+            file("backup_label", label),
+            Item::Dir("base".into(), vec![file("1", vec![7u8; 100])]),
+        ],
+    )]
+}
+
+const START: u64 = 0x1300_0028;
+
+impl Env {
+    /// A snapshot of exactly `items`, claiming `key` and `host`, written the way the server
+    /// reads it: no part of it comes from a real backup run.
+    async fn pg_snapshot(
+        &self,
+        host: &str,
+        key: &str,
+        items: Vec<Item>,
+        mtime: i64,
+        tweak: impl FnOnce(&mut pb::Snapshot),
+    ) -> String {
+        let (repo, keys) = self.writer_keys().await;
+        let mut writer = Writer::new(&self.store, keys, repo.config()).await.unwrap();
+        let root = put_items(&mut writer, items, mtime);
+        let first = writer
+            .commit_snapshot_raw_with(root, vec![b"/".to_vec()], claim(key))
+            .await
+            .unwrap();
+        let server = self.server_keys().await;
+        let path = self
+            .ts
+            .local_repo_root("main")
+            .join(snapshot_object_key(&first));
+        let bytes = std::fs::read(&path).unwrap();
+        let mut snapshot =
+            open_snapshot(server.hpke_private_key(), server.repo_id(), &first, &bytes).unwrap();
+        snapshot.agent_id = host.as_bytes().to_vec();
+        tweak(&mut snapshot);
+        let (id, sealed) = seal_snapshot(
+            &snapshot,
+            server.hpke_public_key(),
+            server.repo_id(),
+            &mut Entropy::os(),
+        )
+        .unwrap();
+        put_named(&self.store, &snapshot_object_key(&id), sealed)
+            .await
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        hex32(&id)
+    }
+
+    async fn pg_job(&self, job: &str, host: &str, key: &str, items: Vec<Item>) -> String {
+        let id = self
+            .pg_snapshot(host, key, items, 1_700_000_000, |_| {})
+            .await;
+        self.job_of_source(job, &id, key, None).await;
+        id
+    }
+
+    async fn pg_rows(&self, table: &'static str) -> i64 {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) AS n FROM {table} WHERE repository_id = $1"
+        )))
+        .bind(&self.repo)
+        .fetch_one(self.pool())
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap()
+    }
+
+    async fn assert_pg_malformed(&self, job: &str, snapshot_id: &str, code: &str, what: &str) {
+        assert_eq!(
+            self.column(job, "verify_state").await.as_deref(),
+            Some("failed"),
+            "{what}: {:?}",
+            self.column(job, "error_message").await
+        );
+        let message = self.column(job, "error_message").await.unwrap();
+        assert!(message.contains(code), "{what}: {message}");
+        for table in [
+            "pg_wal_files",
+            "pg_timelines",
+            "pg_backup_ends",
+            "pg_base_backups",
+            "pg_facts",
+            "pg_streams",
+        ] {
+            assert_eq!(self.pg_rows(table).await, 0, "{what}: {table}");
+        }
+        assert!(self.signed_source(snapshot_id).await.is_none(), "{what}");
+    }
+
+    async fn pg_version(&self) -> i64 {
+        pg_chain::stream_version(self.ts.state(), &self.repo, HOST, PG_SYSID)
+            .await
+            .unwrap()
+    }
+}
+
+async fn verified_state(env: &Env, job: &str) -> String {
+    env.column(job, "verify_state").await.unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_batch_leaves_the_facts_it_read() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let id = env
+            .pg_job("j1", HOST, PG_WAL, wal(vec![seg(1, 3), seg(1, 4)]))
+            .await;
+
+        env.verify("j1").await;
+
+        assert_eq!(
+            verified_state(&env, "j1").await,
+            "verified",
+            "[{}] {:?}",
+            backend.name(),
+            env.column("j1", "error_message").await
+        );
+        let rows = sqlx::query(
+            "SELECT name, kind, tli, segno, size, mtime_ms, digest FROM pg_wal_files \
+             WHERE repository_id = $1 AND snapshot_id = $2 ORDER BY name",
+        )
+        .bind(&env.repo)
+        .bind(&id)
+        .fetch_all(env.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        let keys = env.server_keys().await;
+        for (row, segno) in rows.iter().zip([3u64, 4]) {
+            assert_eq!(row.get::<String, _>("name"), seg_name(1, segno));
+            assert_eq!(row.get::<String, _>("kind"), "segment");
+            assert_eq!(row.get::<i64, _>("tli"), 1);
+            assert_eq!(row.get::<i64, _>("segno"), segno as i64);
+            assert_eq!(row.get::<i64, _>("size"), SEG as i64);
+            let bytes = seg_bytes(1, segno, PG_SYSID);
+            let node = pb::Node {
+                size: bytes.len() as u64,
+                content: vec![blob_id(keys.k_id(), &bytes).to_vec()],
+                ..Default::default()
+            };
+            assert_eq!(
+                row.get::<Vec<u8>, _>("digest"),
+                pg_physical::wal_content_digest(&node).to_vec(),
+                "the digest is the one every writer and the server compute"
+            );
+        }
+        let state: String = sqlx::query("SELECT state FROM pg_facts WHERE snapshot_id = $1")
+            .bind(&id)
+            .fetch_one(env.pool())
+            .await
+            .unwrap()
+            .get("state");
+        assert_eq!(state, "done");
+        assert_eq!(env.pg_version().await, 1);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_batch_that_breaks_the_layout_is_not_signed() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let good = || seg(1, 16);
+        let wrong_page = seg_bytes(1, 17, PG_SYSID);
+        let mutants: Vec<(&str, Vec<Item>)> = vec![
+            (
+                "a second directory in the root",
+                vec![
+                    Item::Dir("wal".into(), vec![good()]),
+                    Item::Dir("other".into(), vec![file("x", vec![1u8])]),
+                ],
+            ),
+            (
+                "a subdirectory of wal",
+                wal(vec![
+                    good(),
+                    Item::Dir("sub".into(), vec![file("a", vec![1u8])]),
+                ]),
+            ),
+            (
+                "a lower case name",
+                wal(vec![file(
+                    seg_name(1, 10).to_lowercase(),
+                    seg_bytes(1, 10, PG_SYSID),
+                )]),
+            ),
+            (
+                "segments of two sizes",
+                wal(vec![good(), file(seg_name(1, 17), vec![0u8; 2 << 20])]),
+            ),
+            (
+                "a history file beyond its limit",
+                wal(vec![
+                    good(),
+                    file("00000002.history", vec![b'x'; (1 << 20) + 1]),
+                ]),
+            ),
+            (
+                "a symbolic link",
+                wal(vec![good(), Item::Link("00000003.history".into())]),
+            ),
+            (
+                "a file with extents",
+                wal(vec![Item::Sparse(
+                    seg_name(1, 18),
+                    seg_bytes(1, 18, PG_SYSID),
+                )]),
+            ),
+            (
+                "a header of another system",
+                wal(vec![file(seg_name(1, 19), seg_bytes(1, 19, PG_SYSID + 1))]),
+            ),
+            (
+                "a header at another address",
+                wal(vec![file(seg_name(1, 20), wrong_page)]),
+            ),
+            (
+                "a file that is not an archive name",
+                wal(vec![good(), file("notes.txt", vec![1u8])]),
+            ),
+        ];
+        for (n, (what, items)) in mutants.into_iter().enumerate() {
+            let job = format!("m{n}");
+            let id = env.pg_job(&job, HOST, PG_WAL, items).await;
+            env.verify(&job).await;
+            env.assert_pg_malformed(&job, &id, "wal_batch_malformed", what)
+                .await;
+        }
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_mtime_is_capped_by_the_signed_time() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let day = i64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+            + 86_400;
+        let id = env
+            .pg_snapshot(HOST, PG_WAL, wal(vec![seg(1, 5)]), day, |_| {})
+            .await;
+        env.job_of_source("j1", &id, PG_WAL, None).await;
+
+        env.verify("j1").await;
+
+        assert_eq!(verified_state(&env, "j1").await, "verified");
+        let row = sqlx::query(
+            "SELECT f.mtime_ms, p.verified_at_ms FROM pg_wal_files f JOIN pg_facts p \
+             ON p.snapshot_id = f.snapshot_id WHERE f.snapshot_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(env.pool())
+        .await
+        .unwrap();
+        let (mtime, cap): (i64, i64) = (row.get("mtime_ms"), row.get("verified_at_ms"));
+        assert!(
+            mtime <= cap,
+            "a time a day ahead stays below the signed time"
+        );
+        assert!(mtime > cap - 3_600_000, "the cap is what holds it");
+        assert!(cap <= now_ms());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_batch_fits_the_read_budget() {
+    for backend in backends() {
+        let env = Env::new_with(&backend, |c| c.verify.max_read_bytes = 32 << 20).await;
+        env.upgrade().await;
+        env.pg_job("j1", HOST, PG_WAL, wal((3..7).map(|n| seg(1, n)).collect()))
+            .await;
+        env.verify("j1").await;
+        assert_eq!(
+            verified_state(&env, "j1").await,
+            "verified",
+            "[{}] {:?}",
+            backend.name(),
+            env.column("j1", "error_message").await
+        );
+        assert_eq!(env.pg_rows("pg_wal_files").await, 4);
+
+        let tight = Env::new_with(&backend, |c| c.verify.max_read_bytes = 2 << 20).await;
+        tight.upgrade().await;
+        let id = tight
+            .pg_job("j2", HOST, PG_WAL, wal((3..7).map(|n| seg(1, n)).collect()))
+            .await;
+        tight.verify("j2").await;
+        assert_eq!(verified_state(&tight, "j2").await, "failed");
+        assert_eq!(
+            tight.column("j2", "error_code").await.as_deref(),
+            Some("verification_read_limit")
+        );
+        assert_eq!(tight.pg_rows("pg_wal_files").await, 0);
+        assert!(tight.signed_source(&id).await.is_none());
+        tight.ts.stop().await;
+        env.ts.stop().await;
+    }
+}
+
+impl Env {
+    /// Rows of an earlier stream that already name `tlis`, as if batches had been verified.
+    async fn known_timelines(&self, tlis: std::ops::RangeInclusive<u32>) {
+        for tli in tlis {
+            sqlx::query(
+                "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, kind, \
+                 tli, segno, size, mtime_ms, digest) VALUES ($1, $2, $3, $4, $5, 'history', $6, \
+                 NULL, 1, 0, $7)",
+            )
+            .bind(&self.repo)
+            .bind(HOST)
+            .bind(PG_SYSID.to_string())
+            .bind(format!("old-{tli}"))
+            .bind(format!("{tli:08X}.history"))
+            .bind(i64::from(tli))
+            .bind(vec![0u8; 32])
+            .execute(self.pool())
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_stream_is_bounded_in_timelines() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.known_timelines(2..=1024).await;
+        env.pg_job("fits", HOST, PG_WAL, wal(vec![seg(1, 3)])).await;
+        env.verify("fits").await;
+        assert_eq!(
+            verified_state(&env, "fits").await,
+            "verified",
+            "[{}] 1024 timelines are the limit and are allowed",
+            backend.name()
+        );
+
+        env.known_timelines(1025..=1025).await;
+        let id = env.pg_job("over", HOST, PG_WAL, wal(vec![seg(1, 4)])).await;
+        env.verify("over").await;
+        let message = env.column("over", "error_message").await.unwrap();
+        assert!(message.contains("wal_batch_malformed"), "{message}");
+        assert!(env.signed_source(&id).await.is_none());
+        env.ts.stop().await;
+    }
+}
+
+fn history_lines(parents: u32) -> String {
+    (1..=parents)
+        .map(|parent| {
+            format!(
+                "{parent}\t{}\tno recovery target specified\n",
+                Lsn(u64::from(parent) << 24)
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_history_is_bounded_in_lines() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let ok = history_lines(1024);
+        let too_long = history_lines(1025);
+        env.pg_job("ok", HOST, PG_WAL, wal(vec![file("00000401.history", ok)]))
+            .await;
+        env.verify("ok").await;
+        assert_eq!(
+            verified_state(&env, "ok").await,
+            "verified",
+            "[{}] {:?}",
+            backend.name(),
+            env.column("ok", "error_message").await
+        );
+
+        let id = env
+            .pg_job(
+                "long",
+                HOST,
+                PG_WAL,
+                wal(vec![file("00000402.history", too_long)]),
+            )
+            .await;
+        env.verify("long").await;
+        let message = env.column("long", "error_message").await.unwrap();
+        assert!(message.contains("wal_batch_malformed"), "{message}");
+        assert!(env.signed_source(&id).await.is_none());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_base_leaves_the_label_the_server_read() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+        assert!(label.contains("0/13000028"), "{label}");
+        let id = env.pg_job("j1", HOST, PG_CLUSTER, base_items(&label)).await;
+
+        env.verify("j1").await;
+
+        assert_eq!(
+            verified_state(&env, "j1").await,
+            "verified",
+            "[{}] {:?}",
+            backend.name(),
+            env.column("j1", "error_message").await
+        );
+        let row = sqlx::query(
+            "SELECT start_lsn, start_tli, checkpoint_lsn, label_time_ms, time_ms, complete, sysid \
+             FROM pg_base_backups WHERE snapshot_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(env.pool())
+        .await
+        .unwrap();
+        assert_eq!(row.get::<i64, _>("start_lsn"), START as i64);
+        assert_eq!(row.get::<i64, _>("start_tli"), 1);
+        assert_eq!(row.get::<i64, _>("checkpoint_lsn"), 0x1300_0060);
+        assert_eq!(
+            row.get::<Option<i64>, _>("label_time_ms"),
+            pg_physical::parse_pg_time(PG_TIME)
+        );
+        assert_eq!(row.get::<i64, _>("complete"), 1);
+        assert_eq!(row.get::<String, _>("sysid"), PG_SYSID.to_string());
+        assert_eq!(env.pg_version().await, 1);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_base_that_skipped_something_is_not_complete() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+        for (n, what) in ["incomplete", "error issue"].into_iter().enumerate() {
+            let job = format!("j{n}");
+            let id = env
+                .pg_snapshot(HOST, PG_CLUSTER, base_items(&label), 1_700_000_000, |s| {
+                    if n == 0 {
+                        s.incomplete = true;
+                    } else {
+                        s.errors_total = 1;
+                        s.errors.push(pb::SnapshotIssue {
+                            path: b"/data/base/1/2".to_vec(),
+                            kind: pb::IssueKind::Unreadable as i32,
+                            message: "permission denied".into(),
+                        });
+                    }
+                })
+                .await;
+            env.job_of_source(&job, &id, PG_CLUSTER, None).await;
+            env.verify(&job).await;
+            assert_eq!(verified_state(&env, &job).await, "verified", "{what}");
+            let complete: i64 =
+                sqlx::query("SELECT complete FROM pg_base_backups WHERE snapshot_id = $1")
+                    .bind(&id)
+                    .fetch_one(env.pool())
+                    .await
+                    .unwrap()
+                    .get("complete");
+            assert_eq!(complete, 0, "{what}");
+        }
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_base_that_breaks_the_layout_is_not_signed() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let good = label_text(START, 0x1300_0060, 1, 16 << 20);
+        let standby = good.replace("BACKUP FROM: primary", "BACKUP FROM: standby");
+        let incremental =
+            format!("{good}INCREMENTAL FROM LSN: 0/1000028\nINCREMENTAL FROM TLI: 1\n");
+        let mutants: Vec<(&str, Vec<Item>)> = vec![
+            (
+                "no backup_label",
+                vec![Item::Dir(
+                    "data".into(),
+                    vec![Item::Dir("base".into(), vec![file("1", vec![1u8])])],
+                )],
+            ),
+            ("a standby label", base_items(&standby)),
+            ("an incremental label", base_items(&incremental)),
+            ("an element of the root that is not a base", {
+                let mut items = base_items(&good);
+                items.push(file("extra", vec![1u8]));
+                items
+            }),
+            (
+                "a label that is not one",
+                base_items("this is not a label\n"),
+            ),
+            ("a tablespace the map does not name", {
+                let mut items = base_items(&good);
+                items.push(Item::Dir(
+                    "tablespaces".into(),
+                    vec![Item::Dir("16384".into(), vec![file("f", vec![1u8])])],
+                ));
+                items
+            }),
+        ];
+        for (n, (what, items)) in mutants.into_iter().enumerate() {
+            let job = format!("m{n}");
+            let id = env.pg_job(&job, HOST, PG_CLUSTER, items).await;
+            env.verify(&job).await;
+            env.assert_pg_malformed(&job, &id, "pg_base_malformed", what)
+                .await;
+        }
+        env.ts.stop().await;
+    }
+}
+
+fn stream_batch(name_start: u64, stop: u64) -> Vec<Item> {
+    let backup_name = pg_physical::backup_file_name(1, Lsn(name_start), SEG);
+    vec![
+        file(
+            "00000002.history",
+            history_lines(1).replace("0/1000000", "0/1400000"),
+        ),
+        file(backup_name, backup_file_text(name_start, stop, 1)),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_history_and_backup_files_become_rows() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.pg_job("seg", HOST, PG_WAL, wal(vec![seg(1, 0x130), seg(1, 0x131)]))
+            .await;
+        env.verify("seg").await;
+        assert_eq!(verified_state(&env, "seg").await, "verified");
+
+        env.pg_job("meta", HOST, PG_WAL, wal(stream_batch(START, 0x1310_0138)))
+            .await;
+        env.verify("meta").await;
+        assert_eq!(
+            verified_state(&env, "meta").await,
+            "verified",
+            "[{}] {:?}",
+            backend.name(),
+            env.column("meta", "error_message").await
+        );
+        let history =
+            sqlx::query("SELECT tli, entries_json FROM pg_timelines WHERE repository_id = $1")
+                .bind(&env.repo)
+                .fetch_one(env.pool())
+                .await
+                .unwrap();
+        assert_eq!(history.get::<i64, _>("tli"), 2);
+        assert!(
+            history
+                .get::<String, _>("entries_json")
+                .contains("parent_tli")
+        );
+        let end = sqlx::query(
+            "SELECT name, start_lsn, start_tli, stop_lsn, stop_tli, stop_time_ms FROM pg_backup_ends \
+             WHERE repository_id = $1",
+        )
+        .bind(&env.repo)
+        .fetch_one(env.pool())
+        .await
+        .unwrap();
+        assert_eq!(end.get::<i64, _>("start_lsn"), START as i64);
+        assert_eq!(end.get::<i64, _>("stop_lsn"), 0x1310_0138);
+        assert_eq!(end.get::<i64, _>("stop_tli"), 1);
+        assert_eq!(
+            end.get::<Option<i64>, _>("stop_time_ms"),
+            pg_physical::parse_pg_time(PG_STOP_TIME)
+        );
+        assert_eq!(
+            end.get::<String, _>("name"),
+            pg_physical::backup_file_name(1, Lsn(START), SEG)
+        );
+
+        let misnamed = vec![file(
+            pg_physical::backup_file_name(1, Lsn(START + 8), SEG),
+            backup_file_text(START, 0x1310_0138, 1),
+        )];
+        let id = env.pg_job("wrong", HOST, PG_WAL, wal(misnamed)).await;
+        env.verify("wrong").await;
+        let message = env.column("wrong", "error_message").await.unwrap();
+        assert!(message.contains("wal_batch_malformed"), "{message}");
+        assert!(env.signed_source(&id).await.is_none());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_history_with_an_unknown_parent_is_kept() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        env.pg_job(
+            "j1",
+            HOST,
+            PG_WAL,
+            wal(vec![file(
+                "00000003.history",
+                "2\t0/3000000\tno recovery target specified\n",
+            )]),
+        )
+        .await;
+        env.verify("j1").await;
+        assert_eq!(
+            verified_state(&env, "j1").await,
+            "verified",
+            "[{}] a parent that has not been verified yet is no reason to refuse",
+            backend.name()
+        );
+        assert_eq!(env.pg_rows("pg_timelines").await, 1);
+        env.ts.stop().await;
+    }
+}
+
+struct Chain {
+    batch: String,
+    meta: String,
+    base: String,
+}
+
+impl Env {
+    async fn chain(&self) -> Chain {
+        let batch = self
+            .pg_job("jb", HOST, PG_WAL, wal(vec![seg(1, 0x130), seg(1, 0x131)]))
+            .await;
+        let meta = self
+            .pg_job("jm", HOST, PG_WAL, wal(stream_batch(START, 0x1310_0138)))
+            .await;
+        let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+        let base = self
+            .pg_job("jc", HOST, PG_CLUSTER, base_items(&label))
+            .await;
+        for job in ["jb", "jm", "jc"] {
+            self.verify(job).await;
+            assert_eq!(verified_state(self, job).await, "verified", "{job}");
+        }
+        Chain { batch, meta, base }
+    }
+
+    async fn loaded(&self) -> (lodestore_format::pg_chain::ChainFacts, pg_chain::ChainIndex) {
+        pg_chain::load_chain(self.ts.state(), &self.repo, HOST, PG_SYSID)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_load_chain_gives_what_the_server_read() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let chain = env.chain().await;
+
+        let (facts, index) = env.loaded().await;
+
+        assert_eq!(facts.seg_size, SEG, "[{}]", backend.name());
+        assert_eq!(facts.segments.len(), 2);
+        assert_eq!(facts.histories.len(), 1);
+        assert_eq!(facts.backup_ends.len(), 1);
+        assert_eq!(facts.bases.len(), 1);
+        assert!(facts.bases[0].complete);
+        assert_eq!(facts.bases[0].start_lsn, Lsn(START));
+        assert_eq!(index.bases, vec![chain.base.clone()]);
+        let mut batches = vec![chain.batch.clone(), chain.meta.clone()];
+        batches.sort();
+        assert_eq!(index.batches, batches);
+        let cap: i64 = sqlx::query("SELECT verified_at_ms FROM pg_facts WHERE snapshot_id = $1")
+            .bind(&chain.batch)
+            .fetch_one(env.pool())
+            .await
+            .unwrap()
+            .get("verified_at_ms");
+        let at = index
+            .batches
+            .iter()
+            .position(|b| *b == chain.batch)
+            .unwrap();
+        assert_eq!(facts.batches[at].time_cap_ms, cap);
+        let window = lodestore_format::pg_chain::window(&facts, None);
+        assert_eq!(window.bases.len(), 1);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_facts_of_a_vanished_failed_or_quarantined_snapshot_do_not_count() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let chain = env.chain().await;
+        assert_eq!(env.loaded().await.0.segments.len(), 2);
+
+        sqlx::query("UPDATE jobs SET verify_state = 'failed' WHERE id = 'jb'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        let (facts, _) = env.loaded().await;
+        assert!(
+            facts.segments.is_empty(),
+            "[{}] a failed verification",
+            backend.name()
+        );
+        assert_eq!(facts.histories.len(), 1, "the other batch stays");
+        sqlx::query("UPDATE jobs SET verify_state = 'verified' WHERE id = 'jb'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        assert_eq!(env.loaded().await.0.segments.len(), 2);
+
+        sqlx::query(
+            "INSERT INTO gc_quarantine (repository_id, snapshot_id, object_key, reason, \
+             confirmable, detected_at) VALUES ($1, $2, $3, 'unreadable', 1, 0)",
+        )
+        .bind(&env.repo)
+        .bind(&chain.batch)
+        .bind(format!("snapshots/{}", chain.batch))
+        .execute(env.pool())
+        .await
+        .unwrap();
+        assert!(
+            env.loaded().await.0.segments.is_empty(),
+            "[{}] quarantine",
+            backend.name()
+        );
+        sqlx::query("DELETE FROM gc_quarantine WHERE snapshot_id = $1")
+            .bind(&chain.batch)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            env.loaded().await.0.segments.len(),
+            2,
+            "the exclusion ends with the quarantine"
+        );
+
+        sqlx::query("DELETE FROM snapshots WHERE id = $1")
+            .bind(&chain.batch)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        assert!(
+            env.loaded().await.0.segments.is_empty(),
+            "[{}] a row that is gone",
+            backend.name()
+        );
+        let (facts, index) = env.loaded().await;
+        assert_eq!(index.batches, vec![chain.meta.clone()]);
+        assert_eq!(facts.bases.len(), 1);
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_stream_version_moves_with_failures_and_quarantine() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let chain = env.chain().await;
+        let id = parse_hex32(&chain.batch).unwrap();
+        let walked = |id: BlobId| lodestore_format::gc::mark::Quarantined {
+            key: format!("snapshots/{}", hex32(&id)),
+            id,
+            reason: "unreadable".into(),
+            bound: false,
+        };
+        let nothing = HashSet::new();
+        let state = env.ts.state();
+        let before = env.pg_version().await;
+
+        lodestore_server::maintenance::gc::db::replace_quarantine(
+            state,
+            &env.repo,
+            &[],
+            &nothing,
+            now_ms(),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            env.pg_version().await,
+            before,
+            "[{}] nothing changed",
+            backend.name()
+        );
+
+        lodestore_server::maintenance::gc::db::replace_quarantine(
+            state,
+            &env.repo,
+            &[walked(id)],
+            &nothing,
+            now_ms(),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            env.pg_version().await,
+            before + 1,
+            "[{}] quarantined",
+            backend.name()
+        );
+
+        lodestore_server::maintenance::gc::db::replace_quarantine(
+            state,
+            &env.repo,
+            &[walked(id)],
+            &nothing,
+            now_ms(),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(env.pg_version().await, before + 1, "the same set again");
+
+        lodestore_server::maintenance::gc::db::replace_quarantine(
+            state,
+            &env.repo,
+            &[],
+            &nothing,
+            now_ms(),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            env.pg_version().await,
+            before + 2,
+            "[{}] released",
+            backend.name()
+        );
+
+        fail_verification(state, "jb", &chain.batch, "the data did not open")
+            .await
+            .unwrap();
+        assert_eq!(
+            env.pg_version().await,
+            before + 3,
+            "[{}] failed",
+            backend.name()
+        );
+        let (facts, _) = env.loaded().await;
+        assert!(facts.segments.is_empty());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_facts_return_after_a_rebuild_with_the_signed_time() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let day = i64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+            + 86_400;
+        let batch = env
+            .pg_snapshot(
+                HOST,
+                PG_WAL,
+                wal(vec![seg(1, 0x130), seg(1, 0x131)]),
+                day,
+                |_| {},
+            )
+            .await;
+        env.job_of_source("jb", &batch, PG_WAL, None).await;
+        let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+        let base = env.pg_job("jc", HOST, PG_CLUSTER, base_items(&label)).await;
+        let unsigned = env
+            .pg_snapshot(
+                HOST,
+                PG_WAL,
+                wal(vec![seg(1, 0x132)]),
+                1_700_000_000,
+                |_| {},
+            )
+            .await;
+        env.verify("jb").await;
+        env.verify("jc").await;
+        assert_eq!(verified_state(&env, "jb").await, "verified");
+        let signed = env.signed_at(&batch).await;
+        let first = env.loaded().await;
+
+        for table in [
+            "pg_wal_files",
+            "pg_timelines",
+            "pg_backup_ends",
+            "pg_base_backups",
+            "pg_facts",
+            "pg_streams",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(env.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM snapshots")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        sync_repository(env.ts.state(), &env.repo).await.unwrap();
+
+        let (facts, index) = env.loaded().await;
+        assert_eq!(facts.segments.len(), 2, "[{}]", backend.name());
+        assert_eq!(facts.bases.len(), 1);
+        assert_eq!(index.bases, vec![base.clone()]);
+        assert_eq!(
+            index.batches,
+            vec![batch.clone()],
+            "the unsigned batch has no facts"
+        );
+        assert!(!index.batches.contains(&unsigned));
+        let row =
+            sqlx::query("SELECT MAX(mtime_ms) AS latest FROM pg_wal_files WHERE snapshot_id = $1")
+                .bind(&batch)
+                .fetch_one(env.pool())
+                .await
+                .unwrap();
+        let latest: i64 = row.get("latest");
+        assert!(
+            latest <= signed,
+            "the time is capped by the signed {signed}, not by now: {latest}"
+        );
+        assert!(
+            latest > signed - 3_600_000,
+            "the cap is what holds a time a day ahead"
+        );
+        assert_eq!(facts.batches[0].time_cap_ms, signed);
+        assert_eq!(first.0.segments.len(), facts.segments.len());
+
+        assert_eq!(
+            pg_chain::backfill(env.ts.state(), &env.repo).await.unwrap(),
+            0,
+            "a second pass finds nothing to read"
+        );
+        env.ts.stop().await;
+    }
+}
+
+impl Env {
+    async fn signed_at(&self, snapshot_id: &str) -> i64 {
+        let keys = self.server_keys().await;
+        let set = read_attestations(&self.store, &keys).await.unwrap();
+        let provenance = ProvenanceSet::from_attested(&set, &keys);
+        let record = provenance.get(&parse_hex32(snapshot_id).unwrap()).unwrap();
+        let at = record.verified_at.as_ref().unwrap();
+        at.seconds * 1000 + i64::from(at.nanos / 1_000_000)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_backfill_stops_at_the_read_budget() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let chain = env.chain().await;
+        let _ = (&chain.meta, &chain.base);
+        for table in [
+            "pg_wal_files",
+            "pg_timelines",
+            "pg_backup_ends",
+            "pg_base_backups",
+            "pg_facts",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(env.pool())
+                .await
+                .unwrap();
+        }
+        let small = state_with(env.ts.state(), |c| c.verify.max_read_bytes = 1 << 20);
+        let first = pg_chain::backfill(&small, &env.repo).await.unwrap();
+        assert!(
+            first < 3,
+            "[{}] read {first} of 3 within the budget",
+            backend.name()
+        );
+        let rest = pg_chain::backfill(env.ts.state(), &env.repo).await.unwrap();
+        assert_eq!(
+            first + rest,
+            3,
+            "[{}] the rest is read by the next pass",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_forgetting_a_base_removes_its_facts() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let chain = env.chain().await;
+        let before = env.pg_version().await;
+        assert_eq!(env.pg_rows("pg_base_backups").await, 1);
+
+        let outcome = lodestore_server::catalog::retention::forget_snapshot(
+            env.ts.state(),
+            &env.repo,
+            &chain.base,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                lodestore_server::catalog::retention::ForgetOutcome::Deleted
+            ),
+            "[{}]",
+            backend.name()
+        );
+        assert_eq!(env.pg_rows("pg_base_backups").await, 0);
+        assert_eq!(env.pg_rows("pg_facts").await, 2, "the batches keep theirs");
+        assert!(env.pg_version().await > before);
+        assert!(env.loaded().await.0.bases.is_empty());
         env.ts.stop().await;
     }
 }

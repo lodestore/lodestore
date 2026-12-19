@@ -782,6 +782,7 @@ pub async fn replace_quarantine(
     survey_started_ms: i64,
 ) -> anyhow::Result<()> {
     let mut tx = state.db.pool.begin().await?;
+    let before = quarantined_ids(&mut tx, repository_id).await?;
     sqlx::query("DELETE FROM gc_quarantine WHERE repository_id = $1 AND confirmed_at IS NULL")
         .bind(repository_id)
         .execute(&mut *tx)
@@ -831,8 +832,24 @@ pub async fn replace_quarantine(
             "exclusion from cleanup lifted: the snapshot reads again or is gone"
         );
     }
+    let after = quarantined_ids(&mut tx, repository_id).await?;
+    let changed: Vec<String> = before.symmetric_difference(&after).cloned().collect();
+    crate::catalog::pg_chain::touch_streams(&mut tx, repository_id, &changed).await?;
     tx.commit().await?;
     Ok(())
+}
+
+async fn quarantined_ids(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    repository_id: &str,
+) -> anyhow::Result<HashSet<String>> {
+    sqlx::query("SELECT snapshot_id FROM gc_quarantine WHERE repository_id = $1")
+        .bind(repository_id)
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .map(|row| Ok(row.try_get("snapshot_id")?))
+        .collect()
 }
 
 pub(crate) async fn list_quarantine(
