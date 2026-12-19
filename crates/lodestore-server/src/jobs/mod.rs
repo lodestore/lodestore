@@ -87,6 +87,7 @@ impl JobState {
 pub enum JobSource {
     Manual,
     Cli,
+    Wal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -780,6 +781,7 @@ pub(crate) fn summary_from_row(
         source: match source.as_str() {
             "manual" => JobSource::Manual,
             "cli" => JobSource::Cli,
+            "wal" => JobSource::Wal,
             other => return Err(unknown("source", other)),
         },
         origin: match origin.as_str() {

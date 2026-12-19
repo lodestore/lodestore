@@ -13501,7 +13501,8 @@
         "type": "string",
         "enum": [
           "manual",
-          "cli"
+          "cli",
+          "wal"
         ]
       },
       "JobState": {
