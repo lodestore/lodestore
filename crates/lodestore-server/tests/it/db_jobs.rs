@@ -22,6 +22,7 @@ use sqlx::{AnyPool, Row};
 
 pub(crate) const PASSWORD: &[u8] = b"test-password";
 pub(crate) const PG_CAPABILITY: &str = "source:postgres";
+pub(crate) const PHYSICAL_CAPABILITY: &str = "pg_physical_v1";
 pub(crate) const MYSQL_CAPABILITY: &str = "source:mysql";
 pub(crate) const MYSQL_SERVER: &str = "33333333-3333-4333-8333-333333333333";
 pub(crate) const MARIA_SERVER: &str = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d";
@@ -331,6 +332,206 @@ async fn db_jobs_one_job_per_database() {
             "[{}] a fourth job",
             backend.name()
         );
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+const PHYSICAL: &str = "    type: postgres\n    mode: physical\n";
+const PHYSICAL_SCHEDULED: &str =
+    "    type: postgres\n    mode: physical\n  schedule:\n    cron: \"0 3 * * *\"\n";
+
+async fn error_of(pool: &AnyPool, job: &str) -> (Option<String>, Option<String>) {
+    (
+        column(pool, "SELECT error_code FROM jobs WHERE id = $1", job).await,
+        column(pool, "SELECT error_message FROM jobs WHERE id = $1", job).await,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_physical_one_job_per_cluster() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        seed_policy(&ts, &repo, "pgp", &host, PHYSICAL).await;
+        run_now(&api, "pgp").await;
+        seed_facts(
+            &ts,
+            &host,
+            &facts(vec![
+                postgres("7", 5432, &["orders", "shop"]),
+                postgres("8", 5433, &["orders"]),
+            ]),
+        )
+        .await;
+
+        let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY, PHYSICAL_CAPABILITY]).await;
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let (job, mode, instance) = agent
+                .recv(|body| match body {
+                    ServerBody::JobAssign(a) => {
+                        let spec = a.spec?;
+                        Some((a.job_id, spec.source?.mode, spec.instance?))
+                    }
+                    _ => None,
+                })
+                .await;
+            assert_eq!(mode, "physical");
+            succeed(&mut agent, &job, "").await;
+            keys.push(instance.key);
+        }
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["postgres-cluster/7", "postgres-cluster/8"],
+            "[{}]",
+            backend.name()
+        );
+        assert_eq!(
+            jobs_of(&ts.state().db.pool, "pgp").await,
+            [
+                (
+                    "postgres-cluster/7".to_string(),
+                    r#"{"port":"5432","server_version":"16.4"}"#.to_string()
+                ),
+                (
+                    "postgres-cluster/8".to_string(),
+                    r#"{"port":"5433","server_version":"16.4"}"#.to_string()
+                ),
+            ],
+            "[{}]",
+            backend.name()
+        );
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_physical_unreachable_cluster_leaves_the_run_partial() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        seed_policy(&ts, &repo, "pgp", &host, PHYSICAL).await;
+        let selector = run_now(&api, "pgp").await;
+        let mut down = postgres("", 5433, &[]);
+        down.unreachable = true;
+        seed_facts(
+            &ts,
+            &host,
+            &facts(vec![postgres("7", 5432, &["orders"]), down]),
+        )
+        .await;
+
+        let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY, PHYSICAL_CAPABILITY]).await;
+        let (job, instance) = instance_job(&mut agent).await;
+        assert_eq!(instance.key, "postgres-cluster/7");
+        succeed(&mut agent, &job, "").await;
+        let pool = &ts.state().db.pool;
+        wait_state(pool, &selector, "failed").await;
+        assert_eq!(
+            error_of(pool, &selector).await.0.as_deref(),
+            Some("source_unknown"),
+            "[{}]",
+            backend.name()
+        );
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_physical_agent_outdated() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        seed_policy(&ts, &repo, "pgp", &host, PHYSICAL).await;
+        let job = run_now(&api, "pgp").await;
+        seed_facts(&ts, &host, &facts(vec![postgres("7", 5432, &["orders"])])).await;
+
+        let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY]).await;
+        let pool = &ts.state().db.pool;
+        wait_state(pool, &job, "failed").await;
+        assert_eq!(
+            error_of(pool, &job).await,
+            (
+                Some("source_agent_outdated".to_string()),
+                Some(
+                    "The agent on this host does not back up PostgreSQL clusters yet. Update the agent."
+                        .to_string()
+                )
+            ),
+            "[{}]",
+            backend.name()
+        );
+        assert!(
+            agent
+                .drain(Duration::from_millis(300))
+                .await
+                .into_iter()
+                .all(|m| assigned(m).is_none()),
+            "[{}] the agent got the job",
+            backend.name()
+        );
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn db_jobs_two_physical_policies_conflict() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        seed_policy(&ts, &repo, "pg-main", &host, PHYSICAL_SCHEDULED).await;
+        seed_policy(&ts, &repo, "pg-old", &host, PHYSICAL).await;
+        let pool = &ts.state().db.pool;
+
+        let both = lodestore_server::sources::physical::physical_policies(ts.state(), &host.id)
+            .await
+            .unwrap();
+        let mut flags: Vec<(String, bool)> =
+            both.into_iter().map(|p| (p.name, p.enabled)).collect();
+        flags.sort();
+        assert_eq!(
+            flags,
+            [("pg-main".to_string(), true), ("pg-old".to_string(), false)]
+        );
+
+        let job = run_now(&api, "pg-main").await;
+        seed_facts(&ts, &host, &facts(vec![postgres("7", 5432, &["orders"])])).await;
+        let mut agent = Fake::connect_with(&ts, &host, &[PG_CAPABILITY, PHYSICAL_CAPABILITY]).await;
+        wait_state(pool, &job, "failed").await;
+        let (code, message) = error_of(pool, &job).await;
+        assert_eq!(
+            code.as_deref(),
+            Some("pg_physical_policy_conflict"),
+            "[{}]",
+            backend.name()
+        );
+        let message = message.unwrap();
+        assert!(
+            message.contains("pg-main") && message.contains("pg-old"),
+            "{message}"
+        );
+
+        sqlx::query("DELETE FROM policies WHERE id = 'pg-old'")
+            .execute(pool)
+            .await
+            .unwrap();
+        run_now(&api, "pg-main").await;
+        seed_facts(&ts, &host, &facts(vec![postgres("7", 5432, &["orders"])])).await;
+        let (_, instance) = instance_job(&mut agent).await;
+        assert_eq!(instance.key, "postgres-cluster/7");
         drop(agent);
         ts.stop().await;
     }

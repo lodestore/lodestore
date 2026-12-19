@@ -94,6 +94,47 @@ message Heartbeat {
   HookFacts hook_facts = 5;
   RestoreFacts restore_facts = 6;
   SourceFacts source_facts = 7;
+  // One entry per PostgreSQL cluster found on the host; empty when the host has none or the agent predates it.
+  repeated PgArchiveFacts pg_archive = 8;
+}
+
+// WAL archiving state of one PostgreSQL cluster. Ages are seconds, -1 means never or none.
+// A non-empty unavailable_reason means the SQL fields (4-11, 15-18) were not measured;
+// the file system fields (13, 14, 19-21) and the spool and helper fields (22-31) are measured regardless.
+message PgArchiveFacts {
+  string server_id = 1;
+  uint32 port = 2;
+  string data_dir = 3;
+  bool archive_mode_on = 4;
+  bool archive_command_ours = 5;
+  bool archive_library_empty = 6;
+  string expected_archive_command = 7;
+  uint32 archive_timeout_s = 8;
+  bool restart_pending = 9;
+  string wal_level = 10;
+  bool standby = 11;
+  string unavailable_reason = 12;
+  // Age of the oldest .ready file in pg_wal/archive_status.
+  int64 oldest_ready_age_s = 13;
+  uint32 ready_count = 14;
+  int64 last_archived_age_s = 15;
+  string last_archived_wal = 16;
+  int64 last_failed_age_s = 17;
+  uint64 failed_count = 18;
+  uint64 pg_wal_bytes = 19;
+  uint64 pg_wal_fs_free_bytes = 20;
+  uint64 pg_wal_fs_total_bytes = 21;
+  bool spool_same_fs = 22;
+  uint64 spool_bytes = 23;
+  uint64 spool_limit_bytes = 24;
+  int64 spool_oldest_pending_age_s = 25;
+  // Archive helper counters since the agent started.
+  uint64 conflicts_total = 26;
+  string last_conflict_name = 27;
+  uint64 refusals_total = 28;
+  string last_refusal_code = 29;
+  int64 last_refusal_age_s = 30;
+  int64 last_accept_age_s = 31;
 }
 
 message Mount {
@@ -332,6 +373,8 @@ message SourceSelector {
   uint32 verify_every = 7;
   // MySQL tables that cannot be dumped in one transaction: empty is warn, otherwise lock or fail.
   string non_transactional = 8;
+  // PostgreSQL backup mode: empty is a logical dump, "physical" is a base backup of the cluster.
+  string mode = 9;
 }
 
 enum IoniceClass {
@@ -363,6 +406,8 @@ message JobFinishedAck {
 
 message JobForget {
   string job_id = 1;
+  // Machine code of a refusal the agent tells apart (for example wal_rate_limited); empty for other jobs.
+  string reason = 2;
 }
 
 message JobSync {

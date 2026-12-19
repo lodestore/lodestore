@@ -154,6 +154,7 @@ pub fn collect() -> Heartbeat {
         hook_facts: None,
         restore_facts: None,
         source_facts: None,
+        pg_archive: Vec::new(),
     }
 }
 

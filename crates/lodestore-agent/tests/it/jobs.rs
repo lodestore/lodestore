@@ -476,6 +476,7 @@ async fn agent_job_forget_drops_files() {
 
     hub.handle(ServerBody::JobForget(JobForget {
         job_id: "job-1".into(),
+        reason: String::new(),
     }));
     assert!(hub.reports().is_empty());
     assert_eq!(

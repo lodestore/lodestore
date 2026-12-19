@@ -486,6 +486,7 @@ pub struct DeletedSnapshot {
         (status = 200, description = "The snapshot left the catalog; storage_kept tells whether the manifest is still in the bucket", body = DeletedSnapshot),
         (status = 403, description = "The token needs the snapshots:delete scope; a session needs its password entered in the last 15 minutes (code step_up_required)", body = ErrorBody),
         (status = 404, description = "Unknown snapshot", body = ErrorBody),
+        (status = 409, description = "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal)", body = ErrorBody),
         (status = 502, description = "The repository storage is unavailable", body = ErrorBody),
     )
 )]
@@ -519,6 +520,7 @@ async fn delete_snapshot(
         ForgetOutcome::Failed { reason } => Err(ApiError::Backend(format!(
             "the repository storage failed: {reason}"
         ))),
+        ForgetOutcome::Refused { code, reason } => Err(ApiError::ConflictCode(code, reason)),
     }
 }
 

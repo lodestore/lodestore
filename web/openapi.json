@@ -7107,6 +7107,16 @@
               }
             }
           },
+          "409": {
+            "description": "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
             "content": {

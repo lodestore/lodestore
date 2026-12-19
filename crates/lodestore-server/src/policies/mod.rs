@@ -376,7 +376,7 @@ async fn resolve(state: &AppState, policy: BackupPolicy, yaml: String) -> Result
 }
 
 pub(crate) struct PolicyRow {
-    id: String,
+    pub(crate) id: String,
     pub(crate) policy: BackupPolicy,
     yaml: String,
     revision: i64,
@@ -967,7 +967,7 @@ async fn host_agent(state: &AppState, id: &str) -> Result<AgentRow, ApiError> {
     Err(ApiError::Conflict("the host is revoked".into()))
 }
 
-fn policies_of_host<'a>(host: &AgentRow, rows: &'a [PolicyRow]) -> Vec<&'a PolicyRow> {
+pub(crate) fn policies_of_host<'a>(host: &AgentRow, rows: &'a [PolicyRow]) -> Vec<&'a PolicyRow> {
     rows.iter()
         .filter(|r| host.applies(&r.repository_id, &r.policy.spec.selector))
         .collect()

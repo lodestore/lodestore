@@ -2,10 +2,12 @@ use crate::common;
 
 use std::collections::BTreeMap;
 
-use common::{Backend, TestServer, backends};
+use common::{Backend, TestServer, backends, bearer_client};
 use lodestore_policy::retention::Rule;
 use lodestore_policy::{BackupPolicy, parse_yaml};
-use lodestore_server::catalog::retention::{PairOutcome, plan_policy, run_for_pair};
+use lodestore_server::catalog::retention::{
+    ForgetOutcome, PairOutcome, forget_snapshot, plan_policy, run_for_pair,
+};
 use lodestore_server::db::now_ms;
 use sqlx::Row;
 
@@ -377,5 +379,109 @@ async fn retention_instances_stdin_streams_have_their_own_pools() {
         let dump = inst.stdin_left("h1", "pg.dump").await;
         assert_eq!(dump, [hourly(0), hourly(1), hourly(13)], "{name}");
         inst.ts.stop().await;
+    }
+}
+
+const WAL: &str = "postgres-wal/7";
+const CLUSTER: &str = "postgres-cluster/7";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_wal_batches_are_never_forgotten() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let mut wal = Vec::new();
+        for k in 0..100 {
+            wal.push(inst.seed_row("h1", WAL, T0 + k * HOUR_MS).await);
+        }
+        sqlx::query("UPDATE snapshots SET received_exact = 0 WHERE id = $1")
+            .bind(&wal[0])
+            .execute(&inst.ts.state().db.pool)
+            .await
+            .unwrap();
+        inst.put_days("h1", CLUSTER, 4).await;
+        let rules = policy("    keepLast: 1\n");
+
+        let plan = inst.plan(&rules).await;
+        let wal_items: Vec<_> = plan["h1"].iter().filter(|i| i.1 == WAL).collect();
+        assert_eq!(wal_items.len(), 100, "{}", backend.name());
+        assert!(wal_items.iter().all(|i| i.2), "{}", backend.name());
+
+        let outcome = inst.run(&rules, "h1").await;
+
+        let left = inst.left("h1").await;
+        assert_eq!(left[WAL].len(), 100, "{}", backend.name());
+        assert_eq!(left[CLUSTER].len(), 2, "{}", backend.name());
+        assert_eq!(outcome.forgot, 2, "{}", backend.name());
+        assert!(!outcome.postponed, "{}", backend.name());
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_forgetting_a_wal_batch_is_refused() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let id = inst.seed_row("h1", WAL, T0).await;
+        let pool = &inst.ts.state().db.pool;
+
+        let outcome = forget_snapshot(inst.ts.state(), &inst.repo, &id)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ForgetOutcome::Refused {
+                code: "snapshot_is_wal",
+                reason: "WAL batches are kept until WAL retention exists; nothing was deleted."
+                    .to_string()
+            },
+            "{}",
+            backend.name()
+        );
+
+        let deleter = bearer_client(&inst.ts.issue_token(&["snapshots:delete"]).await);
+        let url = format!("{}/api/v1/snapshots/{id}", inst.ts.rest_url());
+        let refused = deleter.delete(&url).send().await.unwrap();
+        assert_eq!(refused.status(), 409, "{}", backend.name());
+        let body: serde_json::Value = refused.json().await.unwrap();
+        assert_eq!(body["code"], "snapshot_is_wal");
+
+        let rows = |table: &'static str| {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE id = $1"
+            )))
+            .bind(&id)
+            .fetch_one(pool)
+        };
+        assert_eq!(rows("snapshots").await.unwrap().get::<i64, _>(0), 1);
+        assert_eq!(
+            rows("forgotten_snapshots").await.unwrap().get::<i64, _>(0),
+            0
+        );
+        assert_eq!(
+            rows("snapshot_tombstones").await.unwrap().get::<i64, _>(0),
+            0
+        );
+
+        let base = inst.seed_row("h1", CLUSTER, T0).await;
+        let allowed = deleter
+            .delete(format!("{}/api/v1/snapshots/{base}", inst.ts.rest_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), 200, "{}", backend.name());
+        inst.ts.stop().await;
+    }
+}
+
+impl Instances {
+    async fn seed_row(&mut self, host: &str, source_ref: &str, received: i64) -> String {
+        self.seed(Seed {
+            host,
+            source_ref,
+            received,
+            origin: Some("schedule"),
+            stdin: None,
+        })
+        .await
     }
 }
