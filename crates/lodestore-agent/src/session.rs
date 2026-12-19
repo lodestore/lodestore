@@ -143,6 +143,7 @@ pub async fn run_with(
     runtime: UpdateRuntime,
     discovery: discovery::Config,
 ) -> Result<(), AgentError> {
+    crate::db::pg::physical::set_agent_exe(&runtime.exe);
     let first = load_identity(&args.paths)?;
     let (paths, started) = (args.paths.clone(), runtime.clone());
     let start = tokio::task::spawn_blocking(move || guard::on_start(&paths, &started, now_ms()))

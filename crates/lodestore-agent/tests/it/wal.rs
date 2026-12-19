@@ -1115,6 +1115,7 @@ mod real_engine {
                 ),
             ],
             hba_rules: hba.iter().map(ToString::to_string).collect(),
+            ..PgOptions::default()
         }
     }
 

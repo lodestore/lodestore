@@ -22,6 +22,7 @@ use crate::discovery::{
 };
 
 pub(crate) mod dump;
+pub mod physical;
 pub(crate) mod props;
 pub(crate) mod replace;
 pub(crate) mod restore;
