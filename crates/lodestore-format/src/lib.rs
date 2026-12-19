@@ -17,6 +17,7 @@ pub mod index;
 pub mod keys;
 pub mod locks;
 pub mod pack;
+pub mod pg_chain;
 pub mod pg_physical;
 pub mod provenance;
 pub mod reader;
