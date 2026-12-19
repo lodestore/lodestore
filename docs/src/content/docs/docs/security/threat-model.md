@@ -350,7 +350,10 @@ A cluster whose `archive_command` is `lodestore-agent wal-archive %p %f` hands i
 - **`ok` means the file is safe.** The agent answers `ok` only after the file and its directory entry are on disk. A crash before that makes the helper exit `1`, and PostgreSQL sends the file again. A repeat with the same bytes is a success, other bytes under the same name are refused and counted.
 - **A broken SQL login does not stop the archive.** The agent finds the cluster without logging in, so a changed password, a revoked role or a restart of the agent leaves the archive running.
 
-The agent only creates spool files; deleting repository data stays with the server.
+- **A file leaves the spool only when the catalog has its batch.** The agent uploads spooled files as a batch, one job per cluster at a time, and deletes them after the server has answered the job as done. The server answers that only when the job succeeded and a snapshot of the catalog names it; when the batch was uploaded but the snapshot was refused (another policy tag, another host, unreadable), the answer is a refusal and the files stay in the spool for the next batch. A forgotten job, a crash or a restart leaves them too, so nothing but a full spool can come of a server that does not answer. The agent also keeps what it needs to finish that answer after a restart.
+- **The agent's job is a claim.** The server takes the policy from the single physical policy of the host and the cluster from its own discovery or catalog, never from the job. It takes at most 2 open and 240 per hour for each host and cluster, apart from the CLI limit, so a host that floods it gets refusals, not jobs.
+
+The agent only creates spool files and repository objects; deleting repository data stays with the server.
 
 ## Proxmox VE nodes
 

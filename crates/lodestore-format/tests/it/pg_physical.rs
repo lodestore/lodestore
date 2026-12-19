@@ -1188,3 +1188,242 @@ proptest! {
         }
     }
 }
+
+mod writer_and_checker {
+    use std::fs::File;
+
+    use lodestore_format::pg_physical::Lsn;
+    use lodestore_format::source::{self, Meta, SourceKey};
+    use lodestore_format::writer::{BackupOptions, PgWalBatch, WalBatchFile};
+
+    use super::*;
+    use crate::ct::{init_repo, reader, writer};
+
+    const MIB: u64 = 1 << 20;
+    const SYS: u64 = 7_720_423_136_024_961_062;
+
+    struct Planned {
+        name: String,
+        bytes: Vec<u8>,
+        mtime_ms: i64,
+    }
+
+    fn content(seed: u8, tag: usize, size: u64) -> Vec<u8> {
+        let mut bytes = vec![seed.wrapping_add(tag as u8); usize::try_from(size).unwrap()];
+        for (i, b) in bytes.iter_mut().enumerate().step_by(4093) {
+            *b = (i % 251) as u8 ^ seed;
+        }
+        bytes
+    }
+
+    fn plan(segnos: &[u64], extras: (bool, bool, bool), seed: u8) -> Vec<Planned> {
+        let mut names: Vec<(String, u64)> = segnos
+            .iter()
+            .map(|n| (walfile_name(1, *n, MIB), MIB))
+            .collect();
+        if extras.0 {
+            names.push(("00000002.history".into(), 90));
+        }
+        if extras.1 {
+            let start = seg_start(segnos[0], MIB).unwrap();
+            names.push((backup_file_name(1, Lsn(start.0 + 0x28), MIB), 300));
+        }
+        if extras.2 {
+            names.push((format!("{}.partial", walfile_name(2, 5, MIB)), MIB));
+        }
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, size))| Planned {
+                name,
+                bytes: content(seed, i, size),
+                mtime_ms: 1_700_000_000_000 + 1_234 * i as i64,
+            })
+            .collect()
+    }
+
+    fn files(dir: &std::path::Path, planned: &[Planned]) -> Vec<WalBatchFile> {
+        planned
+            .iter()
+            .map(|p| {
+                let path = dir.join(&p.name);
+                std::fs::write(&path, &p.bytes).unwrap();
+                WalBatchFile {
+                    name: p.name.clone(),
+                    file: File::open(&path).unwrap(),
+                    size: p.bytes.len() as u64,
+                    mtime_ms: p.mtime_ms,
+                }
+            })
+            .collect()
+    }
+
+    async fn check(planned: Vec<Planned>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = init_repo(&tmp.path().join("repo")).await;
+        let mut w = writer(&store).await;
+        let mut digests_of = Vec::new();
+        let mut ids = Vec::new();
+        for round in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let pending = w
+                .backup_pg_wal_batch(
+                    PgWalBatch {
+                        key: SourceKey::postgres_wal(SYS).unwrap(),
+                        meta: Meta::from([("server_version".to_string(), "16.4".to_string())]),
+                        files: files(dir.path(), &planned),
+                        seg_size: None,
+                    },
+                    BackupOptions::default(),
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+            digests_of.push(pending.digests());
+            let outcome = pending.commit(&mut w).await.unwrap();
+            assert!(!outcome.incomplete, "round {round}");
+            ids.push(outcome.snapshot_id);
+        }
+        let mut sorted: Vec<&Planned> = planned.iter().collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let want_digests: Vec<(String, [u8; 32])> = sorted
+            .iter()
+            .map(|p| (p.name.clone(), *blake3::hash(&p.bytes).as_bytes()))
+            .collect();
+        assert_eq!(digests_of[0], want_digests);
+        assert_eq!(digests_of[1], want_digests);
+
+        let mut r = reader(&store).await;
+        let mut seen_digests = Vec::new();
+        for id in &ids {
+            let manifest = r.snapshot(id).await.unwrap();
+            assert!(manifest.tags.is_empty(), "{:?}", manifest.tags);
+            let (key, meta) = source::decode(manifest.source.as_ref()).unwrap();
+            assert_eq!(key, SourceKey::postgres_wal(SYS).unwrap());
+            assert_eq!(meta.get("pg_layout").map(String::as_str), Some("1"));
+            assert_eq!(meta.get("server_version").map(String::as_str), Some("16.4"));
+            assert_eq!(
+                meta.get("wal_files").map(String::as_str),
+                Some(planned.len().to_string().as_str())
+            );
+            let top = r.list_dir(id, b"/").await.unwrap();
+            let wal = check_wal_batch_root(&top).unwrap();
+            assert_eq!(wal.name, b"wal");
+            let nodes = r.list_dir(id, b"/wal").await.unwrap();
+            let checked = check_wal_batch(&nodes, None).unwrap();
+            assert_eq!(checked.files.len(), planned.len());
+            let mut digests = Vec::new();
+            for (node, want) in nodes.iter().zip(&sorted) {
+                assert_eq!(node.name, want.name.as_bytes());
+                assert_eq!(node.size, want.bytes.len() as u64);
+                assert_eq!(node.mode, 0o600);
+                let mtime = node.mtime.unwrap();
+                assert_eq!(
+                    mtime.seconds * 1000 + i64::from(mtime.nanos) / 1_000_000,
+                    want.mtime_ms
+                );
+                assert!(node.sparse_extents.is_empty() && node.xattrs.is_empty());
+                assert!(node.link_target.is_empty() && node.hardlink_group == 0);
+                let mut got = Vec::new();
+                let path = [b"/wal/".as_slice(), &node.name].concat();
+                r.dump_file(id, &path, &mut got).await.unwrap();
+                assert_eq!(got, want.bytes);
+                digests.push(wal_content_digest(node));
+            }
+            seen_digests.push(digests);
+        }
+        assert_eq!(
+            seen_digests[0], seen_digests[1],
+            "the same file has the same content digest in two batches"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(6))]
+        #[test]
+        fn a_batch_the_writer_makes_is_one_the_checker_accepts(
+            segnos in proptest::collection::btree_set(0u64..4000, 1..=40),
+            extras in (any::<bool>(), any::<bool>(), any::<bool>()),
+            seed in any::<u8>(),
+        ) {
+            let segnos: Vec<u64> = segnos.into_iter().collect();
+            let planned = plan(&segnos, extras, seed);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check(planned));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_the_server_would_refuse_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = init_repo(&tmp.path().join("repo")).await;
+        let mut w = writer(&store).await;
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = |planned: Vec<Planned>, seg_size| {
+            let files = files(dir.path(), &planned);
+            PgWalBatch {
+                key: SourceKey::postgres_wal(SYS).unwrap(),
+                meta: Meta::new(),
+                files,
+                seg_size,
+            }
+        };
+
+        let backup_only = vec![Planned {
+            name: backup_file_name(1, Lsn(0x28), MIB),
+            bytes: vec![b'x'; 90],
+            mtime_ms: 1,
+        }];
+        let err = w
+            .backup_pg_wal_batch(
+                attempt(backup_only, None),
+                BackupOptions::default(),
+                &|_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a valid WAL batch"), "{err}");
+
+        let junk = vec![Planned {
+            name: "junk".into(),
+            bytes: vec![0; 10],
+            mtime_ms: 1,
+        }];
+        assert!(
+            w.backup_pg_wal_batch(attempt(junk, Some(MIB)), BackupOptions::default(), &|_| {})
+                .await
+                .is_err()
+        );
+
+        let mut shifted = attempt(plan(&[1, 2], (false, false, false), 3), None);
+        shifted.files[1].size += 1;
+        let err = w
+            .backup_pg_wal_batch(shifted, BackupOptions::default(), &|_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("changed while it was read"),
+            "{err}"
+        );
+
+        let wrong_key = PgWalBatch {
+            key: SourceKey::postgres_cluster(SYS).unwrap(),
+            ..attempt(plan(&[1], (false, false, false), 3), None)
+        };
+        assert!(
+            w.backup_pg_wal_batch(wrong_key, BackupOptions::default(), &|_| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            lodestore_format::store::BlobStore::list(&store, "snapshots/")
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+}

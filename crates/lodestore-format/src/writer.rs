@@ -62,10 +62,12 @@ pub(crate) const MAX_CONTENT_IDS: usize = (MAX_TREE_ULEN - (2 << 20)) / 34;
 mod ct;
 mod db;
 mod image;
+mod pg;
 mod vm;
 pub use ct::{CtBackup, PendingContainer};
 pub use db::{DbBackup, PendingDb};
 pub use image::{ImageOptions, ImageOutcome};
+pub use pg::{META_WAL_FILES, META_WAL_FIRST, META_WAL_LAST, PendingPg, PgWalBatch, WalBatchFile};
 pub use vm::{PendingVm, VmBackup, VmDiskOutcome, VmDiskParent};
 
 pub type IssueFn<'a> = Box<dyn Fn(&IssueEvent<'_>) + 'a>;

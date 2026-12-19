@@ -41,13 +41,13 @@ pub(crate) struct DbDump {
 
 /// Rises when the job is cancelled or its time is up, whichever is first,
 /// so the client of the dump is ended in either case.
-pub(crate) struct StopFlag {
+pub struct StopFlag {
     flag: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
 }
 
 impl StopFlag {
-    pub(crate) fn watch(cancel: Arc<AtomicBool>, deadline: Deadline) -> StopFlag {
+    pub fn watch(cancel: Arc<AtomicBool>, deadline: Deadline) -> StopFlag {
         let flag = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let (raise, finished) = (Arc::clone(&flag), Arc::clone(&done));
@@ -63,7 +63,7 @@ impl StopFlag {
         StopFlag { flag, done }
     }
 
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+    pub fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.flag)
     }
 }
