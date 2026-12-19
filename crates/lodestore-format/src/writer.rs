@@ -67,7 +67,10 @@ mod vm;
 pub use ct::{CtBackup, PendingContainer};
 pub use db::{DbBackup, PendingDb};
 pub use image::{ImageOptions, ImageOutcome};
-pub use pg::{META_WAL_FILES, META_WAL_FIRST, META_WAL_LAST, PendingPg, PgWalBatch, WalBatchFile};
+pub use pg::{
+    META_WAL_FILES, META_WAL_FIRST, META_WAL_LAST, PendingPg, PendingPgBase, PgBaseBackup,
+    PgBaseProblem, PgBaseProblemKind, PgWalBatch, WalBatchFile,
+};
 pub use vm::{PendingVm, VmBackup, VmDiskOutcome, VmDiskParent};
 
 pub type IssueFn<'a> = Box<dyn Fn(&IssueEvent<'_>) + 'a>;
@@ -983,6 +986,8 @@ struct Session<'a, 'p, S: BlobStore> {
     held_bytes: u64,
     /// Set for the walk of a container.
     ct: Option<ct::CtWalk>,
+    /// Set for the walk of a PostgreSQL base backup.
+    pg: Option<pg::PgWalk>,
 }
 
 impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
@@ -1018,6 +1023,7 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
             held: 0,
             held_bytes: 0,
             ct: None,
+            pg: None,
         }
     }
 
@@ -1056,6 +1062,9 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
             (&mut self.errors, &mut self.errors_total)
         };
         *total += 1;
+        if let Some(pg) = self.pg.as_mut() {
+            pg.note(warning, kind, path);
+        }
         if list.len() < MAX_ISSUES {
             list.push(pb::SnapshotIssue {
                 path: path.to_vec(),
@@ -1080,7 +1089,10 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
         } else {
             pb::IssueKind::Unreadable
         };
-        self.issue(false, kind, path, e.to_string());
+        // PostgreSQL removes files while a base backup runs, and replays its
+        // WAL over what was read: a vanished file is only a warning there.
+        let warning = self.pg.is_some() && kind == pb::IssueKind::Vanished;
+        self.issue(warning, kind, path, e.to_string());
     }
 
     /// Adds a blob unless the index (or this run) already has it.
@@ -1340,6 +1352,11 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
     }
 
     fn excluded(&self, path: &[u8], st: &Stat) -> bool {
+        if let Some(pg) = &self.pg
+            && pg.skips(path, Walker::node_type(st) == Some(pb::NodeType::Dir))
+        {
+            return true;
+        }
         let path = if let Some(walk) = &self.ct {
             if walk.skipped(path, st) {
                 return true;
@@ -1362,6 +1379,26 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
         st: &Stat,
         path: &[u8],
     ) -> Result<Option<pb::Node>> {
+        if let Some(pg) = &self.pg {
+            let is_dir = Walker::node_type(st) == Some(pb::NodeType::Dir);
+            if pg.empty_dir(path, is_dir) {
+                self.stats.dirs += 1;
+                return Ok(Some(pg::empty_dir(name, st)));
+            }
+            if !matches!(
+                Walker::node_type(st),
+                Some(pb::NodeType::Dir | pb::NodeType::File)
+            ) {
+                self.issue(
+                    false,
+                    pb::IssueKind::UnsupportedType,
+                    path,
+                    "not a regular file or a directory; a base backup does not follow or store it"
+                        .into(),
+                );
+                return Ok(None);
+            }
+        }
         match Walker::node_type(st) {
             Some(pb::NodeType::Dir) => {
                 if self.walk.one_file_system && conv::<_, u64>(st.st_dev) != self.root_dev {
@@ -1447,6 +1484,11 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
     ) -> Result<Option<pb::Node>> {
         if let Some(e) = self.stopped() {
             return Err(e);
+        }
+        if self.pg.is_some() {
+            // The agent keeps the backup session alive from a task of the same
+            // thread; a walk that finds everything in the index never waits.
+            tokio::task::yield_now().await;
         }
         self.cur_read = 0;
         self.report(true, path);
@@ -1663,6 +1705,9 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
     /// Why the run has to stop now: cancelled, or past its deadline.
     fn stopped(&self) -> Option<Error> {
         if self.cancel.load(Ordering::Relaxed) {
+            return Some(Error::Interrupted);
+        }
+        if self.pg.as_ref().is_some_and(pg::PgWalk::doomed) {
             return Some(Error::Interrupted);
         }
         Deadline::check(self.deadline).err()

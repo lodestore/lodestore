@@ -1427,3 +1427,484 @@ mod writer_and_checker {
         );
     }
 }
+
+mod base_writer {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use lodestore_format::crypto::BlobId;
+    use lodestore_format::reader::Reader;
+    use lodestore_format::snapshot::ParentTree;
+    use lodestore_format::source::{self, Meta, SourceKey};
+    use lodestore_format::store::LocalFsStore;
+    use lodestore_format::writer::{
+        BackupOptions, BackupProgress, PgBaseBackup, PgBaseProblemKind,
+    };
+
+    use super::*;
+    use crate::ct::{init_repo, reader, writer};
+
+    const SPIKE_SYSID: u64 = 7_720_423_136_024_961_062;
+    const TS_OID: u32 = 16392;
+
+    struct Cluster {
+        _tmp: tempfile::TempDir,
+        pgdata: PathBuf,
+        tablespace: PathBuf,
+        config: PathBuf,
+        repo: PathBuf,
+    }
+
+    fn put(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn cluster(waldir_link: bool) -> Cluster {
+        let tmp = tempfile::tempdir().unwrap();
+        let pgdata = tmp.path().join("pgdata");
+        let tablespace = tmp.path().join("ts");
+        let config = tmp.path().join("etc/postgresql.conf");
+        put(&pgdata.join("base/1/1259"), b"relation 1259");
+        put(&pgdata.join("base/1/5555"), b"AAAA");
+        put(&pgdata.join("base/1/t3_55"), b"temporary relation");
+        put(&pgdata.join("base/1/pg_internal.init"), b"cache");
+        put(&pgdata.join("base/pgsql_tmp/pgsql_tmp9.0"), b"sort");
+        put(&pgdata.join("global/pg_control"), b"control");
+        put(&pgdata.join("PG_VERSION"), b"16\n");
+        put(&pgdata.join("postmaster.pid"), b"1\n");
+        put(&pgdata.join("recovery.signal"), b"");
+        put(&pgdata.join("backup_label"), b"stale label");
+        put(&pgdata.join("tablespace_map"), b"stale map");
+        put(&pgdata.join("pg_stat_tmp/x"), b"stats");
+        put(&pgdata.join("pg_tblspc/.keep"), b"");
+        fs::remove_file(pgdata.join("pg_tblspc/.keep")).unwrap();
+        put(
+            &tablespace.join("PG_16_202307071/16384/1234"),
+            b"tablespace relation",
+        );
+        put(&tablespace.join("PG_16_202307071/16384/t4_9"), b"temporary");
+        symlink(
+            &tablespace,
+            pgdata.join("pg_tblspc").join(TS_OID.to_string()),
+        )
+        .unwrap();
+        let wal = "pg_wal/000000010000000000000001";
+        if waldir_link {
+            let outside = tmp.path().join("waldir");
+            put(&outside.join("000000010000000000000001"), b"wal bytes");
+            symlink(&outside, pgdata.join("pg_wal")).unwrap();
+        } else {
+            put(&pgdata.join(wal), b"wal bytes");
+        }
+        put(&config, b"listen_addresses = '*'\n");
+        fs::set_permissions(&pgdata, fs::Permissions::from_mode(0o700)).unwrap();
+        Cluster {
+            repo: tmp.path().join("repo"),
+            _tmp: tmp,
+            pgdata,
+            tablespace,
+            config,
+        }
+    }
+
+    fn base(c: &Cluster) -> PgBaseBackup {
+        PgBaseBackup {
+            key: SourceKey::postgres_cluster(SPIKE_SYSID).unwrap(),
+            meta: Meta::from([("server_version".to_string(), "16.4".to_string())]),
+            data_dir: c.pgdata.clone(),
+            tablespaces: vec![(TS_OID, c.tablespace.clone())],
+            config_files: vec![c.config.clone()],
+        }
+    }
+
+    fn map() -> Vec<u8> {
+        render_tablespace_map(&[(TS_OID, b"/somewhere/ts".to_vec())])
+    }
+
+    async fn paths(r: &mut Reader<&LocalFsStore>, id: &BlobId) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut stack = vec![String::new()];
+        while let Some(dir) = stack.pop() {
+            let at = format!("/{dir}").into_bytes();
+            for node in r.list_dir(id, &at).await.unwrap() {
+                let name = String::from_utf8(node.name.clone()).unwrap();
+                let path = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                if node.r#type == pb::NodeType::Dir as i32 {
+                    out.insert(format!("{path}/"));
+                    stack.push(path);
+                } else {
+                    out.insert(path);
+                }
+            }
+        }
+        out
+    }
+
+    async fn content(r: &mut Reader<&LocalFsStore>, id: &BlobId, path: &str) -> Vec<u8> {
+        let mut got = Vec::new();
+        r.dump_file(id, path.as_bytes(), &mut got).await.unwrap();
+        got
+    }
+
+    async fn snapshots(store: &LocalFsStore) -> usize {
+        lodestore_format::store::BlobStore::list(store, "snapshots/")
+            .await
+            .unwrap()
+            .len()
+    }
+
+    fn stop_meta() -> Meta {
+        Meta::from([("stop_lsn".to_string(), "0/13000138".to_string())])
+    }
+
+    #[tokio::test]
+    async fn a_base_has_the_tree_of_pg_layout_1() {
+        let c = cluster(false);
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let mut pending = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert!(pending.problems().is_empty(), "{:?}", pending.problems());
+        assert_eq!(snapshots(&store).await, 0, "nothing before the commit");
+        pending
+            .add_label(SPIKE_LABEL.as_bytes(), &map(), stop_meta())
+            .unwrap();
+        let outcome = pending.commit(&mut w).await.unwrap();
+        assert!(!outcome.incomplete);
+
+        let mut r = reader(&store).await;
+        let id = outcome.snapshot_id;
+        let all = paths(&mut r, &id).await;
+        let want: BTreeSet<String> = [
+            "config/",
+            "config/postgresql.conf",
+            "data/",
+            "data/PG_VERSION",
+            "data/backup_label",
+            "data/base/",
+            "data/base/1/",
+            "data/base/1/1259",
+            "data/base/1/5555",
+            "data/global/",
+            "data/global/pg_control",
+            "data/pg_stat_tmp/",
+            "data/pg_tblspc/",
+            "data/pg_wal/",
+            "tablespace_map",
+            "tablespaces/",
+            "tablespaces/16392/",
+            "tablespaces/16392/PG_16_202307071/",
+            "tablespaces/16392/PG_16_202307071/16384/",
+            "tablespaces/16392/PG_16_202307071/16384/1234",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(all, want);
+        for left_out in [
+            "data/base/pgsql_tmp/",
+            "data/pg_wal/000000010000000000000001",
+        ] {
+            assert!(!all.contains(left_out), "{left_out}");
+        }
+
+        let top = r.list_dir(&id, b"/").await.unwrap();
+        let checked = check_base_top(&top).unwrap();
+        let data = r.list_dir(&id, b"/data").await.unwrap();
+        find_backup_label(&data).unwrap();
+        let spaces = r.list_dir(&id, b"/tablespaces").await.unwrap();
+        let listed = check_tablespaces(&spaces).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, TS_OID);
+        assert!(checked.config.is_some() && checked.tablespace_map.is_some());
+        for empty in ["/data/pg_wal", "/data/pg_tblspc", "/data/pg_stat_tmp"] {
+            assert!(
+                r.list_dir(&id, empty.as_bytes()).await.unwrap().is_empty(),
+                "{empty}"
+            );
+        }
+        assert_eq!(
+            content(&mut r, &id, "/data/backup_label").await,
+            SPIKE_LABEL.as_bytes()
+        );
+        assert_eq!(content(&mut r, &id, "/tablespace_map").await, map());
+        assert_eq!(
+            content(&mut r, &id, "/data/base/1/1259").await,
+            b"relation 1259"
+        );
+
+        let manifest = r.snapshot(&id).await.unwrap();
+        let (key, meta) = source::decode(manifest.source.as_ref()).unwrap();
+        assert_eq!(key, SourceKey::postgres_cluster(SPIKE_SYSID).unwrap());
+        assert_eq!(meta.get("pg_layout").map(String::as_str), Some("1"));
+        assert_eq!(meta.get("server_version").map(String::as_str), Some("16.4"));
+        assert_eq!(meta.get("stop_lsn").map(String::as_str), Some("0/13000138"));
+    }
+
+    #[tokio::test]
+    async fn a_waldir_link_is_stored_as_an_empty_directory() {
+        let c = cluster(true);
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let mut pending = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert!(pending.problems().is_empty(), "{:?}", pending.problems());
+        pending
+            .add_label(SPIKE_LABEL.as_bytes(), &map(), stop_meta())
+            .unwrap();
+        let outcome = pending.commit(&mut w).await.unwrap();
+        let mut r = reader(&store).await;
+        let data = r.list_dir(&outcome.snapshot_id, b"/data").await.unwrap();
+        let wal = data.iter().find(|n| n.name == b"pg_wal").unwrap();
+        assert_eq!(wal.r#type, pb::NodeType::Dir as i32);
+        assert!(wal.link_target.is_empty());
+        assert!(
+            r.list_dir(&outcome.snapshot_id, b"/data/pg_wal")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn fifo(path: &Path) {
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    #[tokio::test]
+    async fn a_link_or_a_special_file_makes_the_base_incomplete_with_its_path() {
+        type Make = fn(&Path);
+        let cases: [(&str, Make); 3] = [
+            ("data/base/1/16384", |p| symlink("/elsewhere", p).unwrap()),
+            ("data/base/1/16385", fifo),
+            ("tablespaces/16392/PG_16_202307071/16384/link", |p| {
+                symlink("/elsewhere", p).unwrap();
+            }),
+        ];
+        for (shown, make) in cases {
+            let c = cluster(false);
+            let planted = if let Some(rest) = shown.strip_prefix("data/") {
+                c.pgdata.join(rest)
+            } else {
+                c.tablespace
+                    .join(shown.strip_prefix("tablespaces/16392/").unwrap())
+            };
+            make(&planted);
+            let store = init_repo(&c.repo).await;
+            let mut w = writer(&store).await;
+            let pending = w
+                .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+                .await
+                .unwrap();
+            let found = pending.problems().first().expect(shown);
+            assert_eq!(found.path, format!("/{shown}").into_bytes(), "{shown}");
+            assert_eq!(found.kind, PgBaseProblemKind::UnsupportedType);
+            let refused = pending.commit(&mut w).await.unwrap_err();
+            assert!(refused.to_string().contains("incomplete"), "{refused}");
+            assert_eq!(snapshots(&store).await, 0, "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_file_refuses_base() {
+        if rustix::process::geteuid().is_root() {
+            println!("SKIP unreadable_file_refuses_base: running as root");
+            return;
+        }
+        let c = cluster(false);
+        let secret = c.pgdata.join("base/1/16400");
+        put(&secret, b"hidden");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let pending = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        let found = pending.problems().first().unwrap();
+        assert_eq!(found.path, b"/data/base/1/16400");
+        assert_eq!(found.kind, PgBaseProblemKind::Unreadable);
+        assert!(pending.commit(&mut w).await.is_err());
+        assert_eq!(snapshots(&store).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_vanishes_during_the_walk_is_no_problem() {
+        let c = cluster(false);
+        put(&c.pgdata.join("base/1/9999"), b"dropped relation");
+        let victim = c.pgdata.join("base/1/9999");
+        let progress = move |p: &BackupProgress| {
+            if p.starting && p.current.ends_with(b"base/1/1259") {
+                let _ = fs::remove_file(&victim);
+            }
+        };
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let mut pending = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &progress)
+            .await
+            .unwrap();
+        assert!(pending.problems().is_empty(), "{:?}", pending.problems());
+        pending
+            .add_label(SPIKE_LABEL.as_bytes(), &map(), stop_meta())
+            .unwrap();
+        let outcome = pending.commit(&mut w).await.unwrap();
+        assert!(!outcome.incomplete);
+        assert!(outcome.warnings_total >= 1, "{outcome:?}");
+        let mut r = reader(&store).await;
+        assert!(
+            !paths(&mut r, &outcome.snapshot_id)
+                .await
+                .contains("data/base/1/9999")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_base_reads_every_file_again_whatever_the_parent_says() {
+        let c = cluster(false);
+        let page = c.pgdata.join("base/1/5555");
+        let long_ago = SystemTime::now() - Duration::from_secs(3600);
+        let stamp = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        };
+        for file in [
+            "base/1/1259",
+            "base/1/5555",
+            "global/pg_control",
+            "PG_VERSION",
+        ] {
+            stamp(&c.pgdata.join(file));
+        }
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let mut first = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        first
+            .add_label(SPIKE_LABEL.as_bytes(), &map(), stop_meta())
+            .unwrap();
+        let first = first.commit(&mut w).await.unwrap();
+
+        fs::write(&page, b"BBBB").unwrap();
+        stamp(&page);
+        let parent = ParentTree::open(reader(&store).await, first.snapshot_id)
+            .await
+            .unwrap();
+        let mut w = writer(&store).await;
+        let mut second = w
+            .backup_pg_base(
+                base(&c),
+                BackupOptions {
+                    parent: Some(parent),
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.stats().files_unchanged, 0);
+        second
+            .add_label(SPIKE_LABEL.as_bytes(), &map(), stop_meta())
+            .unwrap();
+        let second = second.commit(&mut w).await.unwrap();
+        let mut r = reader(&store).await;
+        assert_eq!(
+            content(&mut r, &second.snapshot_id, "/data/base/1/5555").await,
+            b"BBBB"
+        );
+        assert_eq!(
+            content(&mut r, &first.snapshot_id, "/data/base/1/5555").await,
+            b"AAAA"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_label_and_the_map_must_agree_with_the_walked_tablespaces() {
+        let c = cluster(false);
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let mut pending = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        let other = render_tablespace_map(&[(77, b"/else".to_vec())]);
+        let err = pending
+            .add_label(SPIKE_LABEL.as_bytes(), &other, stop_meta())
+            .unwrap_err();
+        assert!(err.to_string().contains("77"), "{err}");
+        assert!(pending.add_label(b"", b"", Meta::new()).is_err());
+        assert!(pending.add_label(b"not a label", b"", Meta::new()).is_err());
+        let clash = Meta::from([("server_version".to_string(), "17".to_string())]);
+        assert!(
+            pending
+                .add_label(SPIKE_LABEL.as_bytes(), b"", clash)
+                .is_err()
+        );
+
+        pending
+            .add_label(SPIKE_LABEL.as_bytes(), b"", stop_meta())
+            .unwrap();
+        let outcome = pending.commit(&mut w).await.unwrap();
+        let mut r = reader(&store).await;
+        let all = paths(&mut r, &outcome.snapshot_id).await;
+        assert!(
+            !all.iter()
+                .any(|p| p.starts_with("tablespaces") || p == "tablespace_map"),
+            "a tablespace the map lacks is left out: {all:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_base_without_its_label_or_dropped_writes_nothing() {
+        let c = cluster(false);
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let pending = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert!(pending.commit(&mut w).await.is_err());
+        let dropped = w
+            .backup_pg_base(base(&c), BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        drop(dropped);
+        assert_eq!(snapshots(&store).await, 0);
+
+        let mut wrong = base(&c);
+        wrong.key = SourceKey::postgres_wal(SPIKE_SYSID).unwrap();
+        assert!(
+            w.backup_pg_base(wrong, BackupOptions::default(), &|_| {})
+                .await
+                .is_err()
+        );
+        let mut reserved = base(&c);
+        reserved.meta.insert("pg_layout".into(), "2".into());
+        assert!(
+            w.backup_pg_base(reserved, BackupOptions::default(), &|_| {})
+                .await
+                .is_err()
+        );
+    }
+}
