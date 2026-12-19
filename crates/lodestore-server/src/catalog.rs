@@ -1627,5 +1627,6 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_catalog_status))
         .routes(routes!(rebuild_catalog))
         .routes(routes!(list_host_snapshots))
+        .routes(routes!(pg_chain::recovery_window))
         .merge(actions::routes())
 }
