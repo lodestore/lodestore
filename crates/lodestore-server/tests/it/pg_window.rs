@@ -8,11 +8,11 @@ use crate::guest_restore::enroll;
 use std::time::Duration;
 
 use common::fake_agent::{Fake, Host};
-use lodestore_format::pg_physical::{Lsn, walfile_name};
+use lodestore_format::pg_physical::{HistoryEntry, Lsn, walfile_name};
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
 use lodestore_proto::agent::v1::{Heartbeat, PgArchiveFacts};
 use lodestore_server::catalog::pg_chain::{
-    self, BackupRow, BaseFacts, Derived, FileKind, WalFacts, WalFile,
+    self, BackupRow, BaseFacts, Derived, FileKind, HistoryRow, WalFacts, WalFile,
 };
 use serde_json::Value;
 use sqlx::Row;
@@ -70,7 +70,7 @@ pub async fn wal_facts(
     ts: &TestServer,
     repo: &str,
     host: &str,
-    id: &str,
+    (sysid, id): (u64, &str),
     tli: u32,
     segs: &[u64],
     ends: &[(u64, u64)],
@@ -100,7 +100,7 @@ pub async fn wal_facts(
         })
         .collect();
     let derived = Derived::Wal(WalFacts {
-        sysid: SYSID,
+        sysid,
         files,
         histories: Vec::new(),
         backups,
@@ -110,15 +110,58 @@ pub async fn wal_facts(
         .unwrap();
 }
 
-/// The facts of a base backup that starts at `start`.
-pub async fn base_facts(ts: &TestServer, repo: &str, host: &str, id: &str, start: u64, tli: u32) {
+/// The `.history` file of timeline `tli`, in a batch of its own.
+pub async fn history_facts(
+    ts: &TestServer,
+    repo: &str,
+    host: &str,
+    (sysid, id): (u64, &str),
+    tli: u32,
+    (parent, switch): (u32, u64),
+) {
+    let derived = Derived::Wal(WalFacts {
+        sysid,
+        files: vec![WalFile {
+            name: format!("{tli:08X}.history"),
+            kind: FileKind::History,
+            tli,
+            segno: None,
+            size: 64,
+            mtime_ms: Some(T0),
+            digest: digest(tli, 0),
+        }],
+        histories: vec![HistoryRow {
+            tli,
+            digest: digest(tli, 0),
+            entries: vec![HistoryEntry {
+                parent_tli: parent,
+                switch_lsn: Lsn(switch),
+                reason: "no recovery target specified".into(),
+            }],
+        }],
+        backups: Vec::new(),
+    });
+    pg_chain::store_facts(ts.state(), repo, host, id, T0 + 86_400_000, &derived)
+        .await
+        .unwrap();
+}
+
+/// The facts of a base backup that starts at `start`; `complete` is false for one that skipped
+/// something.
+pub async fn base_facts(
+    ts: &TestServer,
+    repo: &str,
+    host: &str,
+    (sysid, id): (u64, &str),
+    (start, tli, complete): (u64, u32, bool),
+) {
     let derived = Derived::Base(BaseFacts {
-        sysid: SYSID,
+        sysid,
         start_lsn: Lsn(start),
         start_tli: tli,
         checkpoint_lsn: Lsn(start + 0x38),
         label_time_ms: Some(T0),
-        complete: true,
+        complete,
     });
     pg_chain::store_facts(ts.state(), repo, host, id, T0 + 86_400_000, &derived)
         .await
@@ -156,7 +199,16 @@ impl Pg {
         let id = self.fresh_id();
         let source = format!("postgres-wal/{SYSID}");
         snapshot_row(&self.ts, &self.repo, &self.host.id, &id, &source, T0).await;
-        wal_facts(&self.ts, &self.repo, &self.host.id, &id, tli, segs, ends).await;
+        wal_facts(
+            &self.ts,
+            &self.repo,
+            &self.host.id,
+            (SYSID, &id),
+            tli,
+            segs,
+            ends,
+        )
+        .await;
         id
     }
 
@@ -169,9 +221,8 @@ impl Pg {
             &self.ts,
             &self.repo,
             &self.host.id,
-            &id,
-            start_in(segno),
-            tli,
+            (SYSID, &id),
+            (start_in(segno), tli, true),
         )
         .await;
         id

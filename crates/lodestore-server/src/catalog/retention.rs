@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
 use lodestore_format::index::{hex32, parse_hex32};
+use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::snapshot::snapshot_object_key;
-use lodestore_format::source::SourceType;
+use lodestore_format::source::{SourceKey, SourceType};
 use lodestore_format::store::{BlobDelete, BlobError};
 use lodestore_policy::retention::{Candidate, Decision, Rule, evaluate, newest_first, timezone_of};
 use lodestore_policy::{BackupPolicy, Retention};
@@ -78,6 +79,18 @@ pub struct RetentionPlan {
     pub hosts: Vec<HostPlan>,
 }
 
+/// What retention may do with a PostgreSQL base backup, from the recovery window of its stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PgBaseKeep {
+    /// Restores; the rules decide.
+    Restorable,
+    /// The newest base that restores on a timeline of the window; never forgotten.
+    NewestRestorable,
+    /// Waits for WAL, is broken, has no facts yet or its window is unknown: kept, and it takes
+    /// no place among the bases the rules count.
+    NotRestorable,
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Pool {
     Scheduled,
@@ -95,6 +108,7 @@ struct PairRow {
     source_ref: String,
     source_label: Option<String>,
     candidate: Candidate,
+    pg_keep: Option<PgBaseKeep>,
 }
 
 const PAIRS_SQL: &str = "SELECT s.id, s.host_id, a.hostname, s.time_ms, s.received_at, \
@@ -172,7 +186,83 @@ fn pair_row(r: &sqlx::any::AnyRow, include_stdin: bool) -> anyhow::Result<Option
             suspicious: r.try_get::<i64, _>("suspicious")? != 0,
             incomplete: r.try_get::<i64, _>("incomplete")? != 0,
         },
+        pg_keep: None,
     }))
+}
+
+fn is_pg_base(row: &PairRow) -> bool {
+    row.source_type == SourceType::PostgresCluster.as_str()
+}
+
+/// Sets `pg_keep` of every base backup row from the window of its stream. A stream whose window
+/// cannot be had keeps all its bases.
+async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow]) {
+    let mut streams: BTreeMap<(String, u64), Vec<usize>> = BTreeMap::new();
+    for (at, row) in rows
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, row)| is_pg_base(row))
+    {
+        row.pg_keep = Some(PgBaseKeep::NotRestorable);
+        let sysid = SourceKey::parse(&row.source_ref)
+            .ok()
+            .as_ref()
+            .and_then(super::pg_chain::stream_sysid);
+        if let Some(sysid) = sysid {
+            streams
+                .entry((row.host_id.clone(), sysid))
+                .or_default()
+                .push(at);
+        }
+    }
+    for ((host_id, sysid), members) in streams {
+        let summary = match super::pg_chain::window_summary(state, repository_id, &host_id, sysid)
+            .await
+        {
+            Ok(summary) => summary,
+            Err(error) => {
+                tracing::warn!(%error, host_id, sysid, "the recovery window is unknown; no base backup of the cluster is forgotten");
+                continue;
+            }
+        };
+        let on_window: BTreeSet<u32> = summary
+            .window
+            .timeline
+            .into_iter()
+            .chain(summary.window.leaves.iter().copied())
+            .collect();
+        let mut restorable: Vec<(usize, u32)> = Vec::new();
+        for &at in &members {
+            let position = summary
+                .index
+                .bases
+                .iter()
+                .position(|id| *id == rows[at].candidate.id);
+            let base =
+                position.and_then(|p| summary.window.bases.iter().find(|b| b.base as usize == p));
+            if let Some(timeline) = base
+                .filter(|b| b.state == BaseStateKind::Restorable)
+                .and_then(|b| b.timeline)
+                .filter(|t| on_window.contains(t))
+            {
+                rows[at].pg_keep = Some(PgBaseKeep::Restorable);
+                restorable.push((at, timeline));
+            }
+        }
+        for timeline in on_window {
+            let newest = restorable
+                .iter()
+                .filter(|(_, t)| *t == timeline)
+                .map(|(at, _)| *at)
+                .max_by(|a, b| {
+                    (rows[*a].time_ms, &rows[*a].candidate.id)
+                        .cmp(&(rows[*b].time_ms, &rows[*b].candidate.id))
+                });
+            if let Some(at) = newest {
+                rows[at].pg_keep = Some(PgBaseKeep::NewestRestorable);
+            }
+        }
+    }
 }
 
 fn is_wal(row: &PairRow) -> bool {
@@ -195,23 +285,40 @@ fn decide(policy: &BackupPolicy, rules: &Retention, rows: &[&PairRow]) -> Vec<De
     let mut decisions: Vec<Decision> = Vec::new();
     let mut unconfirmed: Vec<Decision> = Vec::new();
     for instance in instances.values() {
+        let kept = |r: &&PairRow| Decision {
+            id: r.candidate.id.clone(),
+            keep: true,
+            reasons: Vec::new(),
+        };
         if instance.iter().all(|r| is_wal(r)) || times_unconfirmed(instance) {
-            unconfirmed.extend(instance.iter().map(|r| Decision {
-                id: r.candidate.id.clone(),
-                keep: true,
-                reasons: Vec::new(),
-            }));
+            unconfirmed.extend(instance.iter().map(kept));
             continue;
         }
+        let (counted, aside): (Vec<&PairRow>, Vec<&PairRow>) = instance
+            .iter()
+            .partition(|r| r.pg_keep != Some(PgBaseKeep::NotRestorable));
+        unconfirmed.extend(aside.iter().map(kept));
+        let newest: BTreeSet<&str> = counted
+            .iter()
+            .filter(|r| r.pg_keep == Some(PgBaseKeep::NewestRestorable))
+            .map(|r| r.candidate.id.as_str())
+            .collect();
         let mut pools: BTreeMap<&Pool, Vec<Candidate>> = BTreeMap::new();
-        for row in instance {
+        for row in &counted {
             pools
                 .entry(&row.pool)
                 .or_default()
                 .push(row.candidate.clone());
         }
         for candidates in pools.values() {
-            decisions.extend(evaluate(rules, &timezone, candidates));
+            decisions.extend(
+                evaluate(rules, &timezone, candidates)
+                    .into_iter()
+                    .map(|mut d| {
+                        d.keep |= newest.contains(d.id.as_str());
+                        d
+                    }),
+            );
         }
     }
     let candidates: BTreeMap<&str, &Candidate> = rows
@@ -229,7 +336,7 @@ pub async fn plan_policy(
     rules: &Retention,
 ) -> anyhow::Result<RetentionPlan> {
     let repository_id = repository_of(state, policy).await?;
-    let rows = load_pairs(
+    let mut rows = load_pairs(
         state,
         &repository_id,
         &policy.metadata.name,
@@ -237,6 +344,7 @@ pub async fn plan_policy(
         rules.include_stdin,
     )
     .await?;
+    mark_pg_keep(state, &repository_id, &mut rows).await;
     let mut by_host: BTreeMap<(&str, &str), Vec<&PairRow>> = BTreeMap::new();
     for row in &rows {
         by_host
@@ -431,7 +539,7 @@ pub async fn run_for_pair(
     let repository_id = repository_of(state, policy).await?;
     let lock = state.catalog.pair_lock(&policy.metadata.name, host_id);
     let _pair = lock.lock().await;
-    let rows = load_pairs(
+    let mut rows = load_pairs(
         state,
         &repository_id,
         &policy.metadata.name,
@@ -439,6 +547,7 @@ pub async fn run_for_pair(
         rules.include_stdin,
     )
     .await?;
+    mark_pg_keep(state, &repository_id, &mut rows).await;
     let refs: Vec<&PairRow> = rows.iter().collect();
     let mut outcome = PairOutcome::default();
     if times_unconfirmed(&refs) {
@@ -453,14 +562,22 @@ pub async fn run_for_pair(
         outcome.postponed = true;
         return Ok(outcome);
     }
+    let mut changed: BTreeSet<u64> = BTreeSet::new();
     for decision in decide(policy, &rules, &refs) {
         if decision.keep {
             outcome.kept += u64::from(!decision.reasons.contains(&Rule::Suspicious));
             continue;
         }
         let id = &decision.id;
+        let base_of = rows
+            .iter()
+            .find(|r| r.candidate.id == *id && is_pg_base(r))
+            .and_then(|r| SourceKey::parse(&r.source_ref).ok())
+            .as_ref()
+            .and_then(super::pg_chain::stream_sysid);
         match forget_snapshot(state, &repository_id, id).await {
             Ok(ForgetOutcome::Deleted) => {
+                changed.extend(base_of);
                 outcome.forgot += 1;
                 note(
                     state,
@@ -472,6 +589,7 @@ pub async fn run_for_pair(
                 .await;
             }
             Ok(ForgetOutcome::Blocked { reason }) => {
+                changed.extend(base_of);
                 note(
                     state,
                     job_id,
@@ -501,6 +619,13 @@ pub async fn run_for_pair(
             Err(error) => {
                 tracing::warn!(snapshot = %id, %error, "forgetting a snapshot failed");
             }
+        }
+    }
+    for sysid in changed {
+        if let Err(error) =
+            super::pg_chain::refresh_window(state, &repository_id, host_id, sysid).await
+        {
+            tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after a base backup was forgotten");
         }
     }
     let done = serde_json::json!({
