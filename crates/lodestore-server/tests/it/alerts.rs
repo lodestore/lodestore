@@ -2612,6 +2612,26 @@ mod chain {
     use crate::pg_window::{Pg, SEG, SYSID, start_in};
     use lodestore_format::pg_physical::walfile_name;
 
+    async fn pending_batch(pg: &Pg, queued_at: i64) {
+        let pool = &pg.ts.state().db.pool;
+        sqlx::query("DELETE FROM jobs WHERE id = 'wal-job'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, policy_name, source, source_ref, state, spec, \
+             queued_at, verify_state) VALUES ('wal-job', $1, 'inst', 'wal', $2, 'succeeded', \
+             $3, $4, 'pending')",
+        )
+        .bind(&pg.host.id)
+        .bind(format!("postgres-wal/{SYSID}"))
+        .bind(Vec::<u8>::new())
+        .bind(queued_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     async fn firing(pg: &Pg) -> Vec<String> {
         alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
         let mut types: Vec<String> = sqlx::query("SELECT type FROM alerts WHERE state = 'firing'")
@@ -2658,21 +2678,22 @@ mod chain {
                 "[{name}] {detail}"
             );
 
-            sqlx::query(
-                "INSERT INTO jobs (id, host_id, policy_name, source, source_ref, state, spec, \
-                 queued_at, verify_state) VALUES ('wal-job', $1, 'inst', 'wal', $2, 'succeeded', \
-                 $3, $4, 'pending')",
-            )
-            .bind(&pg.host.id)
-            .bind(format!("postgres-wal/{SYSID}"))
-            .bind(Vec::<u8>::new())
-            .bind(now_ms())
-            .execute(&pg.ts.state().db.pool)
-            .await
-            .unwrap();
+            pending_batch(&pg, now_ms() - 25 * MINUTE).await;
             assert!(
                 firing(&pg).await.is_empty(),
-                "[{name}] a batch in verification holds the alert back"
+                "[{name}] a batch queued before the gap holds the alert back"
+            );
+            pending_batch(&pg, now_ms()).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a batch queued after the gap cannot close it"
+            );
+            pending_batch(&pg, now_ms() - 61 * MINUTE).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a check stuck for over an hour hides nothing"
             );
 
             sqlx::query("UPDATE jobs SET verify_state = 'done' WHERE id = 'wal-job'")
@@ -2696,6 +2717,21 @@ mod chain {
                 ["wal_chain_gap"],
                 "[{name}] base waits 20 min"
             );
+            pending_batch(&pg, now_ms() - 25 * MINUTE).await;
+            assert!(
+                firing(&pg).await.is_empty(),
+                "[{name}] a batch queued before the base was checked holds the alert back"
+            );
+            pending_batch(&pg, now_ms()).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a batch queued after the base was checked"
+            );
+            sqlx::query("UPDATE jobs SET verify_state = 'done' WHERE id = 'wal-job'")
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
 
             pg.wal(1, &[3, 4], &[(start_in(3), start_in(3) + 0x200)])
                 .await;

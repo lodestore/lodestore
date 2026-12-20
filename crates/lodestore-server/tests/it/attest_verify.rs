@@ -724,6 +724,51 @@ async fn attest_verify_gives_up_after_retry_window() {
     }
 }
 
+/// The agent drops the files of a WAL batch once it is acknowledged, before
+/// the server checks it: a check that cannot run is tried again past the hour
+/// instead of leaving a hole in the archive for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_batch_is_retried_past_the_hour() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let keys = env.server_keys().await;
+        put_attestation(&env.store, &keys, &[], &[], Vec::new(), &mut Entropy::os())
+            .await
+            .unwrap();
+        env.pg_job("j1", HOST, PG_WAL, wal(vec![seg(1, 3), seg(1, 4)]))
+            .await;
+
+        env.verify("j1").await;
+        let retries = env.events("j1", "verification_retry").await;
+        assert_eq!(retries.len(), 1, "[{}]", backend.name());
+        assert!(
+            retries[0].contains("keeps trying until it can"),
+            "{}",
+            retries[0]
+        );
+
+        sqlx::query(
+            "UPDATE job_events SET at = at - 3600001 WHERE job_id = 'j1' AND kind = 'verification_retry'",
+        )
+        .execute(env.pool())
+        .await
+        .unwrap();
+        env.verify("j1").await;
+
+        assert_eq!(
+            env.column("j1", "verify_state").await.as_deref(),
+            Some("pending"),
+            "[{}] {:?}",
+            backend.name(),
+            env.column("j1", "error_message").await
+        );
+        assert_eq!(env.column("j1", "state").await.unwrap(), "succeeded");
+        let wait = env.verify_next_at("j1").await.unwrap() - now_ms();
+        assert!((0..=600_000).contains(&wait), "{wait}");
+        env.ts.stop().await;
+    }
+}
+
 /// A job whose store keeps failing is tried again after a pause that grows
 /// but stays inside the one-hour window, and fails when the window ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4005,6 +4050,66 @@ async fn attest_verify_pg_wal_batch_leaves_the_facts_it_read() {
                 "the digest is the one every writer and the server compute"
             );
         }
+        let state: String = sqlx::query("SELECT state FROM pg_facts WHERE snapshot_id = $1")
+            .bind(&id)
+            .fetch_one(env.pool())
+            .await
+            .unwrap()
+            .get("state");
+        assert_eq!(state, "done");
+        assert_eq!(env.pg_version().await, 1);
+        env.ts.stop().await;
+    }
+}
+
+/// The facts of a batch reach the window only once the server has signed the
+/// batch: a batch whose attestation could not be written is not restorable yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_facts_wait_for_the_attestation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let id = env
+            .pg_job("j1", HOST, PG_WAL, wal(vec![seg(1, 3), seg(1, 4)]))
+            .await;
+        let locks = env.ts.local_repo_root("main").join("locks");
+        let mode = |m| std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        if std::fs::write(locks.join("probe"), b"").is_ok() {
+            // Root writes anyway: there is no refusal to test.
+            std::fs::remove_file(locks.join("probe")).unwrap();
+            mode(0o755).unwrap();
+            env.ts.stop().await;
+            return;
+        }
+
+        env.verify("j1").await;
+        mode(0o755).unwrap();
+
+        assert_eq!(
+            verified_state(&env, "j1").await,
+            "pending",
+            "[{}] {:?}",
+            backend.name(),
+            env.column("j1", "error_message").await
+        );
+        for table in ["pg_facts", "pg_wal_files"] {
+            let n: i64 = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) AS n FROM {table} WHERE snapshot_id = $1"
+            )))
+            .bind(&id)
+            .fetch_one(env.pool())
+            .await
+            .unwrap()
+            .get("n");
+            assert_eq!(n, 0, "[{}] {table} before the attestation", backend.name());
+        }
+        assert_eq!(env.pg_version().await, 0, "[{}]", backend.name());
+
+        env.verify("j1").await;
+        assert_eq!(verified_state(&env, "j1").await, "verified");
         let state: String = sqlx::query("SELECT state FROM pg_facts WHERE snapshot_id = $1")
             .bind(&id)
             .fetch_one(env.pool())

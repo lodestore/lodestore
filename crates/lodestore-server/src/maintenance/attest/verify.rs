@@ -539,6 +539,10 @@ async fn verify_job(
         Ok(sealed) => sealed,
         Err(error) => return Ok(Verdict::Retry(error.to_string())),
     };
+    if let Err(error) = put_attestation(store, keys, &ids, &[], vec![sealed], &mut entropy).await {
+        return Ok(Verdict::Retry(error.to_string()));
+    }
+    // Only a signed batch may reach the window: retention trusts what it holds.
     if let Some(derived) = &derived {
         pg_chain::store_facts(
             state,
@@ -549,9 +553,6 @@ async fn verify_job(
             derived,
         )
         .await?;
-    }
-    if let Err(error) = put_attestation(store, keys, &ids, &[], vec![sealed], &mut entropy).await {
-        return Ok(Verdict::Retry(error.to_string()));
     }
     Ok(Verdict::Verified)
 }
@@ -684,11 +685,22 @@ async fn retry_or_give_up(
     error: &str,
 ) -> anyhow::Result<()> {
     let window_ms = i64::try_from(VERIFY_RETRY_WINDOW.as_millis()).unwrap_or(i64::MAX);
+    // The agent let go of the files of a WAL batch on the ack; failing it on time
+    // alone would leave a hole in the archive for good.
+    let wal = SourceKey::parse(&target.source_ref)
+        .is_ok_and(|key| key.kind() == source::SourceType::PostgresWal);
     let mut first = first_retry_at(state, job_id).await?;
     if first.is_none() {
-        let message = format!(
-            "The server could not check this backup yet and will keep trying for 1 hour: {error}"
-        );
+        let message = if wal {
+            format!(
+                "The server could not check this WAL batch yet and keeps trying until it can; \
+                 the agent no longer holds its files: {error}"
+            )
+        } else {
+            format!(
+                "The server could not check this backup yet and will keep trying for 1 hour: {error}"
+            )
+        };
         if let Err(error) =
             append_event(state, job_id, "warning", "verification_retry", &message).await
         {
@@ -702,16 +714,19 @@ async fn retry_or_give_up(
         }
     }
     let started = first.unwrap_or_else(now_ms);
-    if now_ms() - started < window_ms {
+    if wal || now_ms() - started < window_ms {
         tracing::warn!(%job_id, %error, "verification will be retried");
         let now = now_ms();
         let pause = (now - started).clamp(
             backoff_ms(VERIFY_BACKOFF_MIN),
             backoff_ms(VERIFY_BACKOFF_MAX),
         );
-        let next = now
-            .saturating_add(pause)
-            .min(started.saturating_add(window_ms));
+        let next = if wal {
+            now.saturating_add(pause)
+        } else {
+            now.saturating_add(pause)
+                .min(started.saturating_add(window_ms))
+        };
         sqlx::query(
             "UPDATE jobs SET verify_state = 'pending', verify_next_at = $1 \
              WHERE id = $2 AND verify_state = 'running'",
