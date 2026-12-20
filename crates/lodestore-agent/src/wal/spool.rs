@@ -114,11 +114,32 @@ impl Inflight {
     }
 }
 
+/// The account and the data directory that the first accepted file of a
+/// cluster came from; only they may write into its stream afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub uid: u32,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl Pin {
+    fn of(cluster: &PeerCluster) -> Pin {
+        Pin {
+            uid: cluster.owner_uid,
+            dev: cluster.dev,
+            ino: cluster.ino,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Meta {
     data_dir: String,
     seg_size: Option<u64>,
     archived: bool,
+    #[serde(default)]
+    pin: Option<Pin>,
 }
 
 struct Cluster {
@@ -131,6 +152,22 @@ struct Cluster {
     journal_lines: usize,
     conflicts: u64,
     last_conflict: Option<String>,
+}
+
+impl Cluster {
+    /// Whether nothing was ever accepted into this directory: no file was
+    /// stored, none is waiting, none was committed and no batch is on record.
+    fn abandoned(&self) -> bool {
+        let no_batch = match open_dir_at(&*self.dir, INFLIGHT, false) {
+            Ok(held) => read_names(&held).is_ok_and(|n| n.is_empty()),
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        };
+        !self.meta.archived
+            && self.journal_lines == 0
+            && self.conflicts == 0
+            && no_batch
+            && list_cluster(&self.dir, self.meta.seg_size).is_ok_and(|l| l.files.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -166,6 +203,13 @@ pub fn now_ms() -> i64 {
 
 fn other(what: impl Into<String>) -> io::Error {
     io::Error::other(what.into())
+}
+
+fn mismatch() -> Rejection {
+    rejection(
+        code::CLUSTER_MISMATCH,
+        "this system identifier is archived from another data directory or by another user",
+    )
 }
 
 fn io_rejection(e: &io::Error) -> Rejection {
@@ -385,7 +429,7 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn load_cluster(&self, sysid: u64, create: Option<&str>) -> io::Result<Cluster> {
+    fn load_cluster(&self, sysid: u64, create: Option<&PeerCluster>) -> io::Result<Cluster> {
         let dir = open_dir_at(&*self.root, &sysid.to_string(), create.is_some())?;
         let tmp = open_dir_at(&dir, TMP, true)?;
         for name in read_names(&tmp)? {
@@ -396,19 +440,13 @@ impl Inner {
             .transpose()
             .map_err(|e| other(format!("{META} is not valid: {e}")))?;
         let (meta, write) = match (stored, create) {
-            (Some(meta), Some(data_dir)) if meta.data_dir != data_dir => (
-                Meta {
-                    data_dir: data_dir.to_string(),
-                    ..meta
-                },
-                true,
-            ),
             (Some(meta), _) => (meta, false),
-            (None, Some(data_dir)) => (
+            (None, Some(cluster)) => (
                 Meta {
-                    data_dir: data_dir.to_string(),
+                    data_dir: cluster.data_dir.to_string_lossy().into_owned(),
                     seg_size: None,
                     archived: false,
+                    pin: Some(Pin::of(cluster)),
                 },
                 true,
             ),
@@ -438,10 +476,28 @@ impl Inner {
         })
     }
 
+    /// Removes the directory of a cluster that [`Cluster::abandoned`] found
+    /// empty. Only the reserved entries are in it, and they hold nothing.
+    fn remove_abandoned(&self, sysid: u64, cluster: Cluster) -> io::Result<()> {
+        for raw in read_names(&cluster.dir)? {
+            let flags = if raw == TMP.as_bytes() || raw == INFLIGHT.as_bytes() {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            rustix::fs::unlinkat(&*cluster.dir, raw.as_slice(), flags)?;
+        }
+        rustix::fs::unlinkat(&*self.root, sysid.to_string().as_str(), AtFlags::REMOVEDIR)?;
+        fsync_dir(&self.root)
+    }
+
     /// The directories of the caller's cluster, created on first use, after
-    /// the directory has been checked for strangers.
+    /// the directory has been checked for strangers. A cluster pinned to
+    /// another account or another data directory is refused before anything
+    /// is written; one with no pin yet is pinned to the caller.
     fn enter(&self, cluster: &PeerCluster) -> Result<(Arc<OwnedFd>, Arc<OwnedFd>), Rejection> {
         let data_dir = cluster.data_dir.to_string_lossy().into_owned();
+        let caller = Pin::of(cluster);
         let known = self.lock().clusters.contains_key(&cluster.sysid);
         if !known {
             if self.lock().clusters.len() >= MAX_CLUSTERS {
@@ -451,7 +507,7 @@ impl Inner {
                 ));
             }
             let loaded = self
-                .load_cluster(cluster.sysid, Some(&data_dir))
+                .load_cluster(cluster.sysid, Some(cluster))
                 .map_err(|e| io_rejection(&e))?;
             self.lock().clusters.entry(cluster.sysid).or_insert(loaded);
         }
@@ -461,17 +517,35 @@ impl Inner {
                 .clusters
                 .get(&cluster.sysid)
                 .ok_or_else(|| rejection(code::IO, "the cluster left the spool"))?;
+            if c.meta.pin.is_some_and(|pin| pin != caller) {
+                return Err(mismatch());
+            }
             (
                 Arc::clone(&c.dir),
                 Arc::clone(&c.tmp),
                 c.meta.seg_size,
-                c.meta.data_dir != data_dir,
+                c.meta.data_dir != data_dir || c.meta.pin.is_none(),
             )
         };
         list_cluster(&dir, seg_size).map_err(|e| io_rejection(&e))?;
         if changed {
-            self.update_meta(cluster.sysid, |m| m.data_dir = data_dir)
-                .map_err(|e| io_rejection(&e))?;
+            self.update_meta(cluster.sysid, |m| {
+                if m.pin.is_none_or(|pin| pin == caller) {
+                    m.pin = Some(caller);
+                    m.data_dir = data_dir;
+                }
+            })
+            .map_err(|e| io_rejection(&e))?;
+        }
+        // Another caller may have pinned the cluster since the check above.
+        if self
+            .lock()
+            .clusters
+            .get(&cluster.sysid)
+            .and_then(|c| c.meta.pin)
+            != Some(caller)
+        {
+            return Err(mismatch());
         }
         Ok((dir, tmp))
     }
@@ -635,10 +709,14 @@ impl Spool {
                 continue;
             };
             match inner.load_cluster(sysid, None) {
-                Ok(cluster) if inner.lock().clusters.len() < MAX_CLUSTERS => {
+                Ok(cluster) if cluster.abandoned() => {
+                    if let Err(error) = inner.remove_abandoned(sysid, cluster) {
+                        tracing::warn!(sysid, %error, "cannot remove an empty cluster directory of the WAL spool");
+                    }
+                }
+                Ok(cluster) => {
                     inner.lock().clusters.insert(sysid, cluster);
                 }
-                Ok(_) => tracing::warn!(sysid, "too many clusters in the WAL spool; ignored"),
                 Err(error) => {
                     tracing::warn!(sysid, %error, "ignoring a cluster directory of the WAL spool");
                 }
@@ -649,6 +727,11 @@ impl Spool {
 
     pub fn root(&self) -> &Path {
         &self.0.root_path
+    }
+
+    /// The account and data directory the cluster is pinned to.
+    pub fn pin(&self, sysid: u64) -> Option<Pin> {
+        self.0.lock().clusters.get(&sysid)?.meta.pin
     }
 
     /// The segment size pinned by the first segment of the cluster.
@@ -700,6 +783,26 @@ impl Spool {
             }
             None
         };
+        // The header of a segment is checked before anything is created, so
+        // a refused file leaves no directory of a new cluster behind.
+        let mut buf = vec![0u8; CHUNK];
+        let head = if is_segment {
+            body.read_exact(&mut buf[..LONG_PAGE_HEADER_LEN])
+                .await
+                .map_err(|e| rejection(code::IO, format!("the file ended early: {e}")))?;
+            let header = parse_long_page_header(&buf[..LONG_PAGE_HEADER_LEN])
+                .zip(seg_size)
+                .ok_or_else(|| rejection(code::BAD_HEADER, "no segment header"))?;
+            check_segment_header(&header.0, name, cluster.sysid, header.1).map_err(|m| {
+                rejection(
+                    code::BAD_HEADER,
+                    format!("the segment header does not match: {m:?}"),
+                )
+            })?;
+            LONG_PAGE_HEADER_LEN
+        } else {
+            0
+        };
         let (dir, tmp_dir, reservation) = {
             let (inner, cluster) = (Arc::clone(&inner), cluster.clone());
             blocking(move || inner.prepare(&cluster, size)).await?
@@ -730,38 +833,22 @@ impl Spool {
         };
         let mut out = tokio::fs::File::from_std(std_file);
         let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; CHUNK];
-        let mut left = size;
-        let mut first = is_segment;
+        hasher.update(&buf[..head]);
+        out.write_all(&buf[..head])
+            .await
+            .map_err(|e| io_rejection(&e))?;
+        let mut left = size - head as u64;
         while left > 0 {
-            let want = if first {
-                LONG_PAGE_HEADER_LEN
-            } else {
-                usize::try_from(left).unwrap_or(CHUNK).min(CHUNK)
-            };
-            let got = if first {
-                body.read_exact(&mut buf[..want]).await.map(|_| want)
-            } else {
-                body.read(&mut buf[..want]).await
-            }
-            .map_err(|e| rejection(code::IO, format!("the file ended early: {e}")))?;
+            let want = usize::try_from(left).unwrap_or(CHUNK).min(CHUNK);
+            let got = body
+                .read(&mut buf[..want])
+                .await
+                .map_err(|e| rejection(code::IO, format!("the file ended early: {e}")))?;
             if got == 0 {
                 return Err(rejection(
                     code::IO,
                     "the file is shorter than its size says",
                 ));
-            }
-            if first {
-                first = false;
-                let header = parse_long_page_header(&buf[..got])
-                    .zip(seg_size)
-                    .ok_or_else(|| rejection(code::BAD_HEADER, "no segment header"))?;
-                check_segment_header(&header.0, name, cluster.sysid, header.1).map_err(|m| {
-                    rejection(
-                        code::BAD_HEADER,
-                        format!("the segment header does not match: {m:?}"),
-                    )
-                })?;
             }
             hasher.update(&buf[..got]);
             out.write_all(&buf[..got])

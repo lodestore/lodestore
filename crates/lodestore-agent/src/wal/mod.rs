@@ -45,6 +45,7 @@ pub mod code {
     pub const BAD_SIZE: &str = "bad_size";
     pub const BAD_HEADER: &str = "bad_header";
     pub const CONFLICT: &str = "conflict";
+    pub const CLUSTER_MISMATCH: &str = "cluster_mismatch";
     pub const UNKNOWN_CLUSTER: &str = "unknown_cluster";
     pub const BUSY: &str = "busy";
     pub const IO: &str = "io";
