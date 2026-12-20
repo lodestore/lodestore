@@ -26,6 +26,10 @@ export const ALL_TYPES: ChannelDto["alert_types"] = [
 	"guest_unprotected",
 	"pve_plugin_missing",
 	"incremental_mismatch",
+	"wal_archive_failing",
+	"pg_wal_size",
+	"wal_chain_gap",
+	"wal_archive_conflict",
 ];
 
 export const channel = (
