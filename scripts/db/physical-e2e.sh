@@ -16,7 +16,7 @@
 #     error are applied as they are and PostgreSQL restarted; the next base is green only after
 #     the WAL batch with its end segment and .backup file is committed, its tree holds
 #     data/backup_label, an empty data/pg_wal/ and the tablespace, and the recovery window
-#     reaches past the last row, with max_target_lsn the start of its last segment;
+#     reaches past the last row, with max_target_lsn the start of the segment before its last;
 #   2 the agent stopped for less than 90 s while WAL is written: no gap afterwards;
 #   3 the server stopped while WAL is written: the spool grows, then drains without a gap;
 #   4 the archive helper run by hand: the same file again exits 0, a changed byte exits 1 and
