@@ -7,7 +7,7 @@
 # Uses the functions of scripts/db/e2e.sh (sourced with E2E_LIB=1): MinIO and the server run
 # on this machine, the agent runs as root inside the container of PostgreSQL. The image comes
 # from scripts/pins.env, by digest. The cluster keeps its pg_wal outside the data directory
-# (POSTGRES_INITDB_WALDIR, on a 256 MiB tmpfs in part B) and has a tablespace; archive_timeout
+# (POSTGRES_INITDB_WALDIR, on a 512 MiB tmpfs in part B) and has a tablespace; archive_timeout
 # is 10s. Part A and part B run on every pull request, part C (waits more than five minutes)
 # only on a schedule.
 #
@@ -133,10 +133,14 @@ start_pg() {
   # The agent reads /proc/<pid>/cwd of the archiver, which root may do on a host; a container
   # takes that capability away unless it is given back.
   local args=(-d --name "$ctr" --cap-add SYS_PTRACE -e POSTGRES_PASSWORD="$(random_hex 12)" -e POSTGRES_INITDB_WALDIR="$waldir")
-  local conf=(-c archive_timeout=10s -c checkpoint_timeout=30s)
+  local conf=(-c archive_timeout=10s)
+  # Part B keeps pg_wal on a small tmpfs: no timed checkpoints there, each would close a segment
+  # through archive_timeout and fill it while an alert is awaited.
   if [ "$part" = B ]; then
-    args+=(--tmpfs '/pgwal:rw,size=256m,mode=0755')
+    args+=(--tmpfs '/pgwal:rw,size=512m,mode=0755')
     conf+=(-c min_wal_size=32MB -c max_wal_size=64MB)
+  else
+    conf+=(-c checkpoint_timeout=30s)
   fi
   # Part A configures the archive from scratch and restarts; B and C (the tmpfs would not survive
   # a restart) start with archive_mode on and take only the reloadable lines.
@@ -568,9 +572,9 @@ below() {
 s8_pg_wal_full() {
   local i=0
   cx chmod 000 "$wal_sock"
-  until below 18; do
+  until below 20; do
     i=$((i + 1))
-    [ "$i" -le 40 ] || fail "pg_wal did not fill after 40 segments ($(wal_free_pct)% free)"
+    [ "$i" -le 60 ] || fail "pg_wal did not fill after 60 segments ($(wal_free_pct)% free)"
     mark "fill-$i"
   done
   echo "pg_wal: $(wal_free_pct)% free after $i segments"
@@ -581,7 +585,8 @@ s8_pg_wal_full() {
   name=$(pg 'SELECT pg_walfile_name(pg_current_wal_lsn())')
   mark drain
   poll "PostgreSQL to archive past $name" archived_past "$name"
-  echo "ok: pg_wal_size came at $(wal_free_pct)% free; the archive drained"
+  pg CHECKPOINT >/dev/null
+  echo "ok: pg_wal_size came; the archive drained and pg_wal is $(wal_free_pct)% free again"
 }
 
 has_gap() {
