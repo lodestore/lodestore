@@ -2479,6 +2479,60 @@ async fn wal_alert_types(env: &Env) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alerts_wal_archive_turned_off_under_a_physical_policy() {
+    const SYSID: &str = "7300000000000000001";
+    for backend in backends() {
+        let env = Env::start(&backend).await;
+        env.host("h1", "db-1").await;
+        let name = backend.name();
+        let off = lodestore_proto::agent::v1::PgArchiveFacts {
+            archive_mode_on: false,
+            last_accept_age_s: 2000,
+            ..archive_fact(SYSID)
+        };
+
+        record_archive_and_tick(&env, off.clone()).await;
+        assert!(
+            wal_alert_types(&env).await.is_empty(),
+            "[{name}] no physical policy: PITR was turned off"
+        );
+
+        let yaml = "apiVersion: lodestore.io/v1alpha2\nkind: BackupPolicy\nmetadata:\n  name: pitr\n\
+                    spec:\n  repository: main\n  selector:\n    hosts: [h1]\n  source:\n    \
+                    type: postgres\n    mode: physical\n";
+        let policy = lodestore_policy::parse_yaml(yaml).unwrap();
+        sqlx::query(
+            "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, \
+             created_at, updated_at) VALUES ('pitr', 'pitr', $1, $2, $3, 1, $4, $4)",
+        )
+        .bind(&env.repo)
+        .bind(yaml)
+        .bind(serde_json::to_string(&policy).unwrap())
+        .bind(now_ms())
+        .execute(env.pool())
+        .await
+        .unwrap();
+        record_archive_and_tick(&env, off.clone()).await;
+        let active = env.alerts("active").await;
+        assert_eq!(active.len(), 1, "[{name}] {active:?}");
+        assert_eq!(active[0]["type"], "wal_archive_failing");
+        assert_eq!(active[0]["severity"], "critical");
+        assert_eq!(active[0]["facts"]["wal_reason"], "archive_off", "[{name}]");
+
+        sqlx::query("DELETE FROM policies WHERE id = 'pitr'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        record_archive_and_tick(&env, off).await;
+        assert!(
+            wal_alert_types(&env).await.is_empty(),
+            "[{name}] resolved once the policy is gone"
+        );
+        env.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn alerts_wal_archive_facts_raise_and_resolve_the_archive_alerts() {
     const SYSID: &str = "7300000000000000001";
     for backend in backends() {

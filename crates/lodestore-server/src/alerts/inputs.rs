@@ -60,6 +60,8 @@ pub struct ArchiveFinding {
     pub unavailable_since: Option<i64>,
     pub last_wal_refusal: Option<String>,
     pub last_wal_refusal_at: Option<i64>,
+    /// A physical policy covers the host, so its clusters are expected to archive WAL.
+    pub has_physical_policy: bool,
 }
 
 /// The stored window of one PostgreSQL stream, and what the catalog says about its WAL files.
@@ -340,14 +342,17 @@ async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding
     .fetch_all(&state.db.pool)
     .await
     .context("reading the archive status of PostgreSQL clusters")?;
+    let physical = hosts_with_physical_policy(state).await?;
     let mut out = Vec::new();
     for row in &rows {
         let json: String = row.try_get("facts_json")?;
         let Ok(facts) = serde_json::from_str::<ArchiveFacts>(&json) else {
             continue;
         };
+        let host_id: String = row.try_get("host_id")?;
         out.push(ArchiveFinding {
-            host_id: row.try_get("host_id")?,
+            has_physical_policy: physical.contains(&host_id),
+            host_id,
             sysid: row.try_get("sysid")?,
             facts,
             received_at: row.try_get("received_at")?,
@@ -358,6 +363,22 @@ async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding
         });
     }
     Ok(out)
+}
+
+/// The hosts a readable physical PostgreSQL policy covers, enabled or not.
+async fn hosts_with_physical_policy(state: &AppState) -> anyhow::Result<HashSet<String>> {
+    let (policies, _) = load_policies(state).await?;
+    Ok(load_agents(state)
+        .await?
+        .into_iter()
+        .filter(|agent| {
+            policies.iter().any(|p| {
+                agent.row.applies(&p.repository_id, &p.policy.spec.selector)
+                    && matches!(&p.policy.spec.source, Some(Source::Postgres(d)) if d.is_physical())
+            })
+        })
+        .map(|agent| agent.row.id)
+        .collect())
 }
 
 /// One finding per stream from the stored window summary, never from the chain itself.

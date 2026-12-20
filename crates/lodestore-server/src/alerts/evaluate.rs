@@ -379,12 +379,22 @@ fn millis(d: std::time::Duration) -> i64 {
 }
 
 /// Why the archive of a cluster is stuck, if it is. The first match wins. An age of `-1` is
-/// "none"; an idle database, with no file waiting and no failure, matches nothing.
+/// "none"; an idle database, with no file waiting and no failure, matches nothing. A cluster of
+/// a host under a physical policy whose archive does not go through the agent is `archive_off`
+/// once the agent has accepted nothing for longer than the threshold, so the steps that turn
+/// PITR off, done within it, raise nothing.
 pub fn archive_failing(a: &ArchiveFinding, now_ms: i64, limit_s: i64) -> Option<&'static str> {
     let f = &a.facts;
     let older = |age: i64| age > limit_s;
     let newer = |age: i64, than: i64| age >= 0 && (than < 0 || age < than);
-    if older(f.oldest_ready_age_s) {
+    if a.has_physical_policy
+        && !f.standby
+        && f.unavailable_reason.is_empty()
+        && !(f.archive_mode_on && f.archive_command_ours)
+        && (f.last_accept_age_s < 0 || older(f.last_accept_age_s))
+    {
+        Some("archive_off")
+    } else if older(f.oldest_ready_age_s) {
         Some("ready_stuck")
     } else if newer(f.last_failed_age_s, f.last_archived_age_s) && older(f.last_archived_age_s) {
         Some("archiver_failing")
@@ -432,7 +442,7 @@ fn wal_candidates(inputs: &Inputs, now_ms: i64, thresholds: &Thresholds, out: &m
                     "ready_stuck" => f.oldest_ready_age_s,
                     "archiver_failing" => f.last_archived_age_s,
                     "spool_stuck" => f.spool_oldest_pending_age_s,
-                    "helper_refusing" => f.last_accept_age_s,
+                    "helper_refusing" | "archive_off" => f.last_accept_age_s,
                     _ => a.unavailable_since.map_or(-1, |at| (now_ms - at) / 1000),
                 };
                 out.push(Candidate {
@@ -1198,6 +1208,9 @@ mod tests {
             pg_wal_bytes: 64 << 20,
             pg_wal_fs_free_bytes: 25,
             pg_wal_fs_total_bytes: 100,
+            archive_mode_on: true,
+            archive_command_ours: true,
+            archive_library_empty: true,
             ..ArchiveFacts::default()
         };
         change(&mut facts);
@@ -1210,6 +1223,7 @@ mod tests {
             unavailable_since: None,
             last_wal_refusal: None,
             last_wal_refusal_at: None,
+            has_physical_policy: true,
         }
     }
 
@@ -1314,6 +1328,67 @@ mod tests {
         );
         unreadable.unavailable_since = Some(NOW - 100 * 1000);
         assert_eq!(archive_failing(&unreadable, NOW, 900), None);
+    }
+
+    #[test]
+    fn an_archive_turned_off_under_a_physical_policy_raises_the_alert() {
+        let off = |f: &mut ArchiveFacts| {
+            f.archive_mode_on = false;
+            f.last_accept_age_s = 1200;
+        };
+        assert_eq!(failing(off), Some("archive_off"));
+        assert_eq!(
+            failing(|f| {
+                f.archive_command_ours = false;
+                f.last_archived_age_s = 30;
+                f.last_accept_age_s = 1200;
+            }),
+            Some("archive_off"),
+            "archive_command is another line, such as /bin/true, that archives without the agent"
+        );
+        assert_eq!(
+            failing(|f| {
+                f.archive_mode_on = false;
+                f.last_accept_age_s = -1;
+            }),
+            Some("archive_off"),
+            "the agent never accepted a file"
+        );
+        assert_eq!(
+            failing(|f| {
+                f.archive_mode_on = false;
+                f.last_accept_age_s = 100;
+            }),
+            None,
+            "turned off within the threshold"
+        );
+        let mut no_policy = archive(off);
+        no_policy.has_physical_policy = false;
+        assert_eq!(archive_failing(&no_policy, NOW, 900), None);
+        assert_eq!(
+            failing(|f| {
+                off(f);
+                f.standby = true;
+            }),
+            None
+        );
+        assert_eq!(
+            failing(|f| {
+                off(f);
+                f.unavailable_reason = "password authentication failed".into();
+            }),
+            None,
+            "a status that was not read says nothing about the settings"
+        );
+        let out = wal(vec![archive(off)], vec![]);
+        assert_eq!(keys(&out), ["wal_archive_failing:h1:7300000000000000001"]);
+        assert_eq!(out[0].facts.wal_age_secs, Some(1200));
+        let detail = crate::alerts::text::detail(&out[0]);
+        assert!(
+            detail.contains("does not archive WAL through the agent")
+                && detail.contains("turn PITR off"),
+            "{detail}"
+        );
     }
 
     #[test]
