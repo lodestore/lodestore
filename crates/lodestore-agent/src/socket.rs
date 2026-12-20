@@ -194,7 +194,9 @@ pub(crate) fn bind_group(path: &Path, gid: Option<u32>) -> std::io::Result<UnixL
         std::fs::remove_file(path)?;
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let staging = parent.join(format!(".bind-{}", std::process::id()));
+    // One per socket: agent.sock and wal.sock share a directory and are bound at the same time.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let staging = parent.join(format!(".bind-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
     let result = bind_staged(&staging, path, gid);
@@ -305,4 +307,27 @@ pub async fn serve_with(
         }
     }
     let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_sockets_of_one_directory_bind_at_the_same_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |name: &'static str| {
+            let path = dir.path().join(name);
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..200 {
+                    bind_group(&path, None).unwrap();
+                }
+            })
+        };
+        let (a, b) = tokio::join!(run("agent.sock"), run("wal.sock"));
+        a.unwrap();
+        b.unwrap();
+        assert!(dir.path().join("agent.sock").exists());
+        assert!(dir.path().join("wal.sock").exists());
+    }
 }
