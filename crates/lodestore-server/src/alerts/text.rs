@@ -23,6 +23,10 @@ pub fn alertname(kind: AlertType) -> &'static str {
         AlertType::GuestUnprotected => "LodestoreGuestUnprotected",
         AlertType::PvePluginMissing => "LodestorePvePluginMissing",
         AlertType::IncrementalMismatch => "LodestoreIncrementalMismatch",
+        AlertType::WalArchiveFailing => "LodestoreWalArchiveFailing",
+        AlertType::PgWalSize => "LodestorePgWalSize",
+        AlertType::WalChainGap => "LodestoreWalChainGap",
+        AlertType::WalArchiveConflict => "LodestoreWalArchiveConflict",
     }
 }
 
@@ -71,6 +75,30 @@ pub fn title(c: &Candidate, now_ms: i64) -> String {
                 }
                 None => format!("The Lodestore plugin is {state} on {node}"),
             }
+        }
+        AlertType::WalArchiveFailing => {
+            format!(
+                "WAL archive of PostgreSQL cluster {} on {host} is failing",
+                cluster(c)
+            )
+        }
+        AlertType::PgWalSize => {
+            format!(
+                "pg_wal of PostgreSQL cluster {} on {host} is running out of space",
+                cluster(c)
+            )
+        }
+        AlertType::WalChainGap => {
+            format!(
+                "WAL chain of PostgreSQL cluster {} on {host} has a gap",
+                cluster(c)
+            )
+        }
+        AlertType::WalArchiveConflict => {
+            format!(
+                "Conflicting WAL files of PostgreSQL cluster {} on {host}",
+                cluster(c)
+            )
         }
         AlertType::AgentOffline => format!("{host} is offline"),
         AlertType::AgentUpdateFailed => format!("Agent update failed on {host}"),
@@ -174,6 +202,37 @@ pub fn detail(c: &Candidate) -> String {
                 )
             }
             None => "The agent read a disk in full because its parent was unreliable, and the server has no verification result for it. The next clean verification read closes the alert.".to_string(),
+        },
+        AlertType::WalArchiveFailing => wal_failing_detail(c),
+        AlertType::PgWalSize => format!(
+            "Only {}% of the filesystem of pg_wal is free. pg_wal holds {} and {} WAL {} wait to be archived. PostgreSQL stops when the filesystem is full: fix the archive first (pg_stat_archiver, the spool of the agent, the archive_command line), then free space.",
+            c.facts.pg_wal_free_pct.unwrap_or(0),
+            bytes_text(c.facts.pg_wal_bytes.unwrap_or(0)),
+            c.facts.ready_count.unwrap_or(0),
+            if c.facts.ready_count == Some(1) { "file" } else { "files" },
+        ),
+        AlertType::WalChainGap => {
+            let lead = match (c.facts.wal_reason.as_deref(), c.facts.wal_file.as_deref()) {
+                (Some("gap"), Some(file)) => format!(
+                    "WAL file {file} is missing or unusable after the newest restorable base backup, so a restore cannot reach later points in time."
+                ),
+                (Some("base_broken"), _) => "The newest base backup cannot be restored from the files the server has.".to_string(),
+                _ => "The newest base backup still waits for the WAL it needs to be restorable.".to_string(),
+            };
+            let leaves = match c.facts.timelines.as_deref() {
+                Some(leaves) if !leaves.is_empty() => format!(
+                    " The chain has several live timelines ({}); pick one when you restore.",
+                    leaves.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+                ),
+                _ => String::new(),
+            };
+            format!("{lead}{leaves} Check that archiving works and that no WAL job of this cluster failed.")
+        }
+        AlertType::WalArchiveConflict => match c.facts.wal_file.as_deref() {
+            Some(file) => format!(
+                "WAL file {file} exists twice with different contents, so a restore cannot use it. Look for a second cluster, such as a restored copy, archiving into the same repository."
+            ),
+            None => "The archive helper reports WAL files that already exist with different contents. Look for a second cluster, such as a restored copy, archiving into the same repository.".to_string(),
         },
         AlertType::PvePluginMissing => {
             let node = c.facts.pve_node.as_deref().unwrap_or("the node");
@@ -298,6 +357,67 @@ fn level_label(level: Option<&str>) -> &'static str {
         Some("restore") => "Test restore",
         _ => "Integrity",
     }
+}
+
+fn cluster(c: &Candidate) -> &str {
+    c.facts.cluster.as_deref().unwrap_or("unknown")
+}
+
+fn bytes_text(bytes: u64) -> String {
+    const MIB: f64 = 1_048_576.0;
+    let mib = bytes as f64 / MIB;
+    if mib >= 1024.0 {
+        format!("{:.1} GiB", mib / 1024.0)
+    } else {
+        format!("{mib:.0} MiB")
+    }
+}
+
+fn wal_failing_detail(c: &Candidate) -> String {
+    let age = c
+        .facts
+        .wal_age_secs
+        .map(|s| duration(i64::try_from(s).unwrap_or(i64::MAX)));
+    let for_age = age.map(|a| format!(" for {a}")).unwrap_or_default();
+    let lead = match c.facts.wal_reason.as_deref() {
+        Some("archiver_failing") => {
+            format!("PostgreSQL's archiver keeps failing and archived nothing{for_age}.")
+        }
+        Some("spool_stuck") => {
+            format!(
+                "The oldest WAL file in the spool of the agent has waited{for_age} for the server."
+            )
+        }
+        Some("helper_refusing") if c.facts.wal_age_secs.is_none() => {
+            "The archive helper refuses WAL files and none was accepted yet.".to_string()
+        }
+        Some("helper_refusing") => {
+            format!("The archive helper keeps refusing WAL files and none was accepted{for_age}.")
+        }
+        Some("status_unavailable") => format!(
+            "The server cannot read the archive status of this cluster{for_age}: {}. Check that the agent can log in to PostgreSQL.",
+            c.facts
+                .error
+                .as_deref()
+                .unwrap_or("the agent reports no reason")
+                .trim_end_matches('.'),
+        ),
+        _ => format!("The oldest WAL file waiting to be archived has waited{for_age}."),
+    };
+    let helper = c
+        .facts
+        .helper_refusal
+        .as_deref()
+        .map(|code| format!(" Last refusal of the archive helper: {code}."))
+        .unwrap_or_default();
+    let server = match c.facts.wal_refusal.as_deref() {
+        Some("wal_no_physical_policy") => " Last refusal of the server: wal_no_physical_policy; give this cluster a physical policy again, or reset archive_command.".to_string(),
+        Some(code) => format!(" Last refusal of the server: {code}."),
+        None => String::new(),
+    };
+    format!(
+        "{lead}{helper}{server} Check pg_stat_archiver, the spool of the agent and the archive_command line."
+    )
 }
 
 fn level_words(level: Option<&str>) -> &'static str {

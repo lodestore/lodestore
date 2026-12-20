@@ -2419,3 +2419,301 @@ async fn alerts_last_snapshot_of_a_host_is_the_files_one() {
         env.stop().await;
     }
 }
+
+fn archive_fact(server_id: &str) -> lodestore_proto::agent::v1::PgArchiveFacts {
+    lodestore_proto::agent::v1::PgArchiveFacts {
+        server_id: server_id.to_owned(),
+        archive_mode_on: true,
+        archive_command_ours: true,
+        archive_library_empty: true,
+        wal_level: "replica".into(),
+        oldest_ready_age_s: -1,
+        last_archived_age_s: 30,
+        last_failed_age_s: -1,
+        pg_wal_bytes: 64 << 20,
+        pg_wal_fs_free_bytes: 25,
+        pg_wal_fs_total_bytes: 100,
+        spool_oldest_pending_age_s: -1,
+        last_refusal_age_s: -1,
+        last_accept_age_s: 5,
+        ..Default::default()
+    }
+}
+
+async fn record_archive_and_tick(env: &Env, facts: lodestore_proto::agent::v1::PgArchiveFacts) {
+    lodestore_server::catalog::pg_chain::record_archive(env.ts.state(), "h1", &[facts])
+        .await
+        .unwrap();
+    env.tick(now_ms()).await;
+}
+
+async fn set_wal_threshold(env: &Env, value: &str) {
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('alerts.wal_archive_failing_s', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(value)
+    .execute(env.pool())
+    .await
+    .unwrap();
+}
+
+async fn judge_oldest_ready(env: &Env, secs: i64) -> Vec<String> {
+    let facts = lodestore_proto::agent::v1::PgArchiveFacts {
+        oldest_ready_age_s: secs,
+        ..archive_fact("7")
+    };
+    record_archive_and_tick(env, facts).await;
+    wal_alert_types(env).await
+}
+
+async fn wal_alert_types(env: &Env) -> Vec<String> {
+    let mut types: Vec<String> = env
+        .alerts("active")
+        .await
+        .iter()
+        .map(|a| a["type"].as_str().unwrap().to_owned())
+        .collect();
+    types.sort();
+    types
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alerts_wal_archive_facts_raise_and_resolve_the_archive_alerts() {
+    const SYSID: &str = "7300000000000000001";
+    for backend in backends() {
+        let env = Env::start(&backend).await;
+        env.host("h1", "db-1").await;
+        let name = backend.name();
+
+        record_archive_and_tick(&env, archive_fact(SYSID)).await;
+        assert!(
+            wal_alert_types(&env).await.is_empty(),
+            "[{name}] a healthy archive"
+        );
+
+        record_archive_and_tick(
+            &env,
+            lodestore_proto::agent::v1::PgArchiveFacts {
+                oldest_ready_age_s: 1000,
+                pg_wal_fs_free_bytes: 15,
+                ready_count: 4,
+                ..archive_fact(SYSID)
+            },
+        )
+        .await;
+        assert_eq!(
+            wal_alert_types(&env).await,
+            ["pg_wal_size", "wal_archive_failing"],
+            "[{name}]"
+        );
+        let failing = &env.alerts("active").await[..];
+        let failing = failing
+            .iter()
+            .find(|a| a["type"] == "wal_archive_failing")
+            .unwrap();
+        assert_eq!(failing["severity"], "critical");
+        assert!(failing["title"].as_str().unwrap().contains(SYSID));
+        assert_eq!(failing["facts"]["cluster"], SYSID);
+
+        record_archive_and_tick(&env, archive_fact(SYSID)).await;
+        assert!(wal_alert_types(&env).await.is_empty(), "[{name}] resolved");
+
+        lodestore_server::catalog::pg_chain::note_wal_refusal(
+            env.ts.state(),
+            "h1",
+            SYSID.parse().unwrap(),
+            "wal_no_physical_policy",
+        )
+        .await
+        .unwrap();
+        record_archive_and_tick(
+            &env,
+            lodestore_proto::agent::v1::PgArchiveFacts {
+                last_refusal_age_s: 10,
+                last_refusal_code: "wal_not_linked".into(),
+                last_accept_age_s: 1200,
+                ..archive_fact(SYSID)
+            },
+        )
+        .await;
+        let alerts = env.alerts("active").await;
+        assert_eq!(alerts.len(), 1, "[{name}]");
+        let detail = alerts[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("wal_not_linked"), "[{name}] {detail}");
+        assert!(
+            detail.contains("wal_no_physical_policy"),
+            "[{name}] {detail}"
+        );
+
+        record_archive_and_tick(
+            &env,
+            lodestore_proto::agent::v1::PgArchiveFacts {
+                unavailable_reason: "the login was refused".into(),
+                ..archive_fact(SYSID)
+            },
+        )
+        .await;
+        sqlx::query("UPDATE pg_archive_status SET unavailable_since = $1")
+            .bind(now_ms() - 1000 * 1000)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        env.tick(now_ms()).await;
+        let alerts = env.alerts("active").await;
+        assert_eq!(alerts.len(), 1, "[{name}]");
+        assert!(
+            alerts[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cannot read the archive status"),
+            "[{name}]"
+        );
+        env.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alerts_wal_thresholds_are_read_from_the_settings_and_clamped() {
+    for backend in backends() {
+        let env = Env::start(&backend).await;
+        env.host("h1", "db-1").await;
+        let name = backend.name();
+        assert!(
+            judge_oldest_ready(&env, 500).await.is_empty(),
+            "[{name}] default 900"
+        );
+        set_wal_threshold(&env, "1").await;
+        assert_eq!(
+            judge_oldest_ready(&env, 61).await,
+            ["wal_archive_failing"],
+            "[{name}] floor 60"
+        );
+        assert!(
+            judge_oldest_ready(&env, 59).await.is_empty(),
+            "[{name}] floor 60"
+        );
+        set_wal_threshold(&env, "99999999999").await;
+        assert!(
+            judge_oldest_ready(&env, 80_000).await.is_empty(),
+            "[{name}] ceiling 86400"
+        );
+        assert_eq!(
+            judge_oldest_ready(&env, 90_000).await,
+            ["wal_archive_failing"],
+            "[{name}] ceiling 86400"
+        );
+        env.stop().await;
+    }
+}
+
+mod chain {
+    use super::*;
+    use crate::pg_window::{Pg, SEG, SYSID, start_in};
+    use lodestore_format::pg_physical::walfile_name;
+
+    async fn firing(pg: &Pg) -> Vec<String> {
+        alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+        let mut types: Vec<String> = sqlx::query("SELECT type FROM alerts WHERE state = 'firing'")
+            .fetch_all(&pg.ts.state().db.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get("type").unwrap())
+            .collect();
+        types.sort();
+        types
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_chain_gap_reads_the_window_summary_and_waits_for_the_checks() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - 3 * HOUR).await;
+            pg.wal(
+                1,
+                &[3, 4, 5, 6, 8, 9, 10],
+                &[(start_in(3), start_in(3) + 0x200)],
+            )
+            .await;
+
+            assert!(firing(&pg).await.is_empty(), "[{name}] a gap just seen");
+
+            sqlx::query("UPDATE pg_windows SET gap_seen_at = $1 WHERE host_id = $2")
+                .bind(now_ms() - 20 * MINUTE)
+                .bind(&pg.host.id)
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+            assert_eq!(firing(&pg).await, ["wal_chain_gap"], "[{name}]");
+            let detail: String = sqlx::query("SELECT detail FROM alerts WHERE state = 'firing'")
+                .fetch_one(&pg.ts.state().db.pool)
+                .await
+                .unwrap()
+                .try_get("detail")
+                .unwrap();
+            assert!(
+                detail.contains(&walfile_name(1, 7, SEG)),
+                "[{name}] {detail}"
+            );
+
+            sqlx::query(
+                "INSERT INTO jobs (id, host_id, policy_name, source, source_ref, state, spec, \
+                 queued_at, verify_state) VALUES ('wal-job', $1, 'inst', 'wal', $2, 'succeeded', \
+                 $3, $4, 'pending')",
+            )
+            .bind(&pg.host.id)
+            .bind(format!("postgres-wal/{SYSID}"))
+            .bind(Vec::<u8>::new())
+            .bind(now_ms())
+            .execute(&pg.ts.state().db.pool)
+            .await
+            .unwrap();
+            assert!(
+                firing(&pg).await.is_empty(),
+                "[{name}] a batch in verification holds the alert back"
+            );
+
+            sqlx::query("UPDATE jobs SET verify_state = 'done' WHERE id = 'wal-job'")
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+            pg.wal(1, &[7], &[]).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] the gap is filled");
+            pg.ts.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_base_that_waits_for_wal_and_two_digests_of_one_file() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - 20 * MINUTE).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] base waits 20 min"
+            );
+
+            pg.wal(1, &[3, 4], &[(start_in(3), start_in(3) + 0x200)])
+                .await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] restorable now");
+
+            let second = pg.wal(1, &[4], &[]).await;
+            sqlx::query("UPDATE pg_wal_files SET digest = $1 WHERE snapshot_id = $2")
+                .bind(vec![9u8; 32])
+                .bind(&second)
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+            let types = firing(&pg).await;
+            assert!(
+                types.contains(&"wal_archive_conflict".to_string()),
+                "[{name}] {types:?}"
+            );
+            pg.ts.stop().await;
+        }
+    }
+}

@@ -8198,6 +8198,13 @@
             ],
             "description": "The last check found that the agents' credentials cannot write to the storage."
           },
+          "cluster": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The PostgreSQL cluster (system identifier) a WAL alert is about."
+          },
           "disks": {
             "type": [
               "array",
@@ -8254,6 +8261,13 @@
               "null"
             ]
           },
+          "helper_refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last refusal code of the agent's archive helper."
+          },
           "ip": {
             "type": [
               "string",
@@ -8295,6 +8309,23 @@
               "null"
             ]
           },
+          "pg_wal_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "pg_wal_free_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How much of the filesystem of `pg_wal` is free, in percent.",
+            "minimum": 0
+          },
           "pinned_fingerprint": {
             "type": [
               "string",
@@ -8328,6 +8359,14 @@
             ],
             "description": "The Proxmox node whose plugin is missing or outdated."
           },
+          "ready_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
           "serial": {
             "type": [
               "string",
@@ -8340,6 +8379,18 @@
               "null"
             ]
           },
+          "timelines": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The timelines a chain cannot choose between."
+          },
           "unchecked_runs": {
             "type": [
               "integer",
@@ -8347,6 +8398,36 @@
             ],
             "format": "int64",
             "minimum": 0
+          },
+          "wal_age_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the stuck archive has been stuck, in seconds.",
+            "minimum": 0
+          },
+          "wal_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The first missing or conflicting WAL file, or the name that two batches disagree about."
+          },
+          "wal_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the archive of a cluster counts as failing or its chain as broken, as a short code."
+          },
+          "wal_refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last refusal of a WAL batch by the server, such as `wal_no_physical_policy`."
           }
         }
       },
@@ -8445,7 +8526,11 @@
           "host_key_changed",
           "guest_unprotected",
           "pve_plugin_missing",
-          "incremental_mismatch"
+          "incremental_mismatch",
+          "wal_archive_failing",
+          "pg_wal_size",
+          "wal_chain_gap",
+          "wal_archive_conflict"
         ]
       },
       "Alerts": {

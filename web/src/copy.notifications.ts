@@ -26,6 +26,10 @@ export const notifications = {
 		guest_unprotected: "Guest not protected",
 		pve_plugin_missing: "Proxmox plugin missing",
 		incremental_mismatch: "Incremental mismatch",
+		wal_archive_failing: "WAL archive failing",
+		pg_wal_size: "pg_wal running out of space",
+		wal_chain_gap: "WAL chain gap",
+		wal_archive_conflict: "WAL archive conflict",
 	},
 	kinds: {
 		telegram: "Telegram",

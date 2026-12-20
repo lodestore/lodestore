@@ -15,6 +15,7 @@ const DAY: i64 = 24 * HOUR;
 const T: Thresholds = Thresholds {
     offline_after: OFFLINE_AFTER_DEFAULT,
     cert_days: 14,
+    ..Thresholds::DEFAULT
 };
 
 fn age_ms(pair: &PairFacts, now_ms: i64) -> i64 {
