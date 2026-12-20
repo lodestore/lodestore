@@ -333,3 +333,89 @@ async fn install_script_force_keeps_previous_agent_id() {
     );
     ts.stop().await;
 }
+
+fn run_uninstall(body: &str, dir: &std::path::Path, force: bool) -> std::process::Output {
+    let functions = body
+        .strip_suffix("main \"$@\"\n")
+        .expect("the script ends with main");
+    let script = format!(
+        "{functions}\nsystemctl() {{ :; }}\nT=$1\nAGENT_YAML=$T/agent.yaml\nUNIT=$T/unit\nBIN=$T/bin\nCONF_DIR=$T/conf\nSTATE_DIR=$T/state\nforce=$2\npurge=0\nuninstall\n"
+    );
+    let mut sh = Command::new("sh")
+        .arg("-s")
+        .arg("--")
+        .arg(dir)
+        .arg(if force { "1" } else { "0" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    sh.wait_with_output().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn install_script_uninstall_refuses_while_wal_is_archived() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let body = reqwest::get(format!("{}/install.sh", ts.rest_url()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for needle in [
+        "/var/lib/lodestore/wal-spool",
+        "wal_archive_active",
+        "--force",
+    ] {
+        assert!(body.contains(needle), "install.sh lacks {needle}");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let spool = dir.join("spool");
+    std::fs::create_dir_all(spool.join(".tmp")).unwrap();
+    std::fs::write(
+        dir.join("agent.yaml"),
+        format!(
+            "restore:\n  spool_dir: /nowhere\nwal:\n  spool_max_bytes: 268435456\n  spool_dir: \"{}\"\n",
+            spool.display()
+        ),
+    )
+    .unwrap();
+    let bin = dir.join("bin");
+
+    std::fs::write(&bin, b"agent").unwrap();
+    let out = run_uninstall(&body, dir, false);
+    assert!(
+        out.status.success(),
+        "a spool without a cluster: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!bin.exists());
+
+    std::fs::create_dir(spool.join("7212345678901234567")).unwrap();
+    std::fs::write(&bin, b"agent").unwrap();
+    let out = run_uninstall(&body, dir, false);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("archive_command") && stderr.contains("--force"),
+        "{stderr}"
+    );
+    assert!(bin.exists(), "nothing is removed on a refusal");
+
+    let out = run_uninstall(&body, dir, true);
+    assert!(
+        out.status.success(),
+        "--force removes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!bin.exists());
+    ts.stop().await;
+}
