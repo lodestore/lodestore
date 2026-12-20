@@ -146,11 +146,7 @@ async fn upload_batch(
         .map(|segno| {
             let name = walfile_name(1, segno, SEG);
             let path = dir.path().join(&name);
-            std::fs::write(
-                &path,
-                vec![u8::try_from(segno % 251).unwrap(); SEG as usize],
-            )
-            .unwrap();
+            std::fs::write(&path, crate::attest_verify::seg_bytes(1, segno, sysid)).unwrap();
             WalBatchFile {
                 name,
                 file: File::open(&path).unwrap(),

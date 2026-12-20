@@ -3738,7 +3738,7 @@ fn seg_name(tli: u32, segno: u64) -> String {
     pg_physical::walfile_name(tli, segno, SEG)
 }
 
-fn seg_bytes(tli: u32, segno: u64, sysid: u64) -> Vec<u8> {
+pub(crate) fn seg_bytes(tli: u32, segno: u64, sysid: u64) -> Vec<u8> {
     let mut page = vec![0u8; SEG as usize];
     page[0..2].copy_from_slice(&0xD118u16.to_le_bytes());
     page[2..4].copy_from_slice(&pg_physical::XLP_LONG_HEADER.to_le_bytes());
