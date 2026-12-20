@@ -75,7 +75,7 @@ export type JobRow = {
 	hostname: string;
 	policy_name?: string | null;
 	policy_exists: boolean;
-	source: "manual" | "cli";
+	source: JobSummary["source"];
 	origin?: "manual" | "schedule" | "catchup";
 	snapshot_suspicious?: boolean;
 	stdin_name?: string | null;
