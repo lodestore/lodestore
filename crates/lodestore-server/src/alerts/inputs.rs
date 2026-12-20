@@ -381,7 +381,8 @@ async fn hosts_with_physical_policy(state: &AppState) -> anyhow::Result<HashSet<
         .collect())
 }
 
-/// One finding per stream from the stored window summary, never from the chain itself.
+/// One finding per stream from the stored window summary, never from the chain itself. The
+/// streams whose window is missing or oldest come first, so the recomputes of a pass go round.
 async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
     let streams = sqlx::query(
         "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
@@ -389,7 +390,7 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
          FROM pg_streams s \
          LEFT JOIN pg_windows w ON w.repository_id = s.repository_id \
          AND w.host_id = s.host_id AND w.sysid = s.sysid \
-         ORDER BY s.host_id, s.sysid LIMIT $1",
+         ORDER BY w.computed_at IS NOT NULL, w.computed_at, s.host_id, s.sysid LIMIT $1",
     )
     .bind(MAX_WAL_STREAMS)
     .fetch_all(&state.db.pool)

@@ -2823,4 +2823,48 @@ mod chain {
             pg.ts.stop().await;
         }
     }
+
+    /// Busy streams are stale again within a minute; the pass must not keep recomputing the
+    /// first ones and leave the rest without a window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_every_busy_stream_gets_its_window_in_turn() {
+        for backend in backends() {
+            let pg = Pg::start(&backend).await;
+            let name = backend.name();
+            let pool = &pg.ts.state().db.pool;
+            let hosts: Vec<String> = (0..17).map(|i| format!("busy-{i:02}")).collect();
+            for host in &hosts {
+                sqlx::query(
+                    "INSERT INTO pg_streams (repository_id, host_id, sysid, facts_version) \
+                     VALUES ($1, $2, '7', 1)",
+                )
+                .bind(&pg.repo)
+                .bind(host)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            for _ in 0..2 {
+                alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+                sqlx::query("UPDATE pg_streams SET facts_version = facts_version + 1")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE pg_windows SET computed_at = computed_at - $1")
+                    .bind(MINUTE)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            let with_window: i64 =
+                sqlx::query("SELECT COUNT(*) AS n FROM pg_windows WHERE host_id LIKE 'busy-%'")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+                    .try_get("n")
+                    .unwrap();
+            assert_eq!(with_window, 17, "[{name}]");
+            pg.ts.stop().await;
+        }
+    }
 }
