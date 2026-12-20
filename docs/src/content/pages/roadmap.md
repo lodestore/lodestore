@@ -14,7 +14,7 @@ limits:
     status: Next
   - title: Physical database backup and point-in-time recovery
     status: Next
-    note: PostgreSQL, MySQL and MariaDB are dumped and restored by the agent from the next release. For other engines, dump the database in a pre-backup hook and back up the dump.
+    note: PostgreSQL, MySQL and MariaDB are dumped and restored by the agent from the next release. PostgreSQL physical backups with a continuous WAL archive also come with the next release; restoring to a point in time is still to come. For other engines, dump the database in a pre-backup hook and back up the dump.
   - title: Roles for teams (RBAC)
     status: Next
     note: Today, API tokens carry scopes that limit what each token can do.

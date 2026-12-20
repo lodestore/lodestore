@@ -100,7 +100,7 @@ spec:
     keepWeekly: 4
 ```
 
-The agent backs up every cluster it finds on the host. `databases` and `excludeDatabases` apply to each cluster; with neither, every database that accepts connections is backed up, `postgres` included, template databases are not, and a database created later is picked up at the next run. The server makes one job per database. Fields, retention and the jobs that do not start are in [Backup policies](/docs/guides/policies/).
+The agent backs up every cluster it finds on the host. `databases` and `excludeDatabases` apply to each cluster; with neither, every database that accepts connections is backed up, `postgres` included, template databases are not, and a database created later is picked up at the next run. The server makes one job per database. Fields, retention and the jobs that do not start are in [Backup policies](/docs/guides/policies/). A policy with `mode: physical` backs up whole clusters instead of databases, see [PostgreSQL physical backups and WAL archiving](/docs/guides/postgresql-pitr/).
 
 ## Restore into a new database
 
@@ -263,4 +263,4 @@ sudo -u postgres pg_restore --create --jobs=4 --dbname=postgres ./restore/databa
 - **No parallel restore by the agent.** The agent restores from a stream, with one `pg_restore` and no `--jobs`. For a large database restore by hand.
 - **Same or newer server.** A snapshot restores on a server of the same or a newer major version, never an older one.
 - **Another host.** A snapshot can be restored on another host that has an agent. The dump is executable SQL of the source and runs there with superuser rights; see the [threat model](/docs/security/threat-model/#database-dumps-and-restores). A replace works only on the server the snapshot was taken from.
-- **Not covered.** Physical backups, point-in-time recovery, logical replication objects and remote or managed servers (such as RDS) are not part of this source.
+- **Not covered.** Logical replication objects and remote or managed servers (such as RDS) are not part of this source. A physical backup of the whole cluster with a continuous WAL archive is a source of its own, see [PostgreSQL physical backups and WAL archiving](/docs/guides/postgresql-pitr/).
