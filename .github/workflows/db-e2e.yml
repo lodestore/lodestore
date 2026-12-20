@@ -13,6 +13,12 @@ on:
       - "crates/lodestore-server/src/jobs/db_restore.rs"
       - "crates/lodestore-server/src/catalog/db_api.rs"
       - "crates/lodestore-server/src/grpc/dispatch/**"
+      - "crates/lodestore-agent/src/wal/**"
+      - "crates/lodestore-agent/src/db/pg/**"
+      - "crates/lodestore-format/src/pg_*.rs"
+      - "crates/lodestore-format/src/writer/pg.rs"
+      - "crates/lodestore-server/src/catalog/pg_chain.rs"
+      - "crates/lodestore-server/src/alerts/**"
       - "scripts/db/**"
       - "scripts/pins.env"
       - ".github/workflows/db-e2e.yml"
@@ -130,4 +136,58 @@ jobs:
         with:
           name: db-e2e-logs-${{ strategy.job-index }}
           path: target/db-e2e/
+          retention-days: 7
+
+  physical-e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [15, 16, 17, 18]
+        part: [A, B]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/test-bin
+          key: test-bin-minio-RELEASE.2025-09-07T16-13-09Z-mc-RELEASE.2025-08-13T08-35-41Z
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: db-e2e-bin
+          path: bin
+      - run: chmod 0755 bin/*
+      - run: scripts/db/physical-e2e.sh --version ${{ matrix.version }} --part ${{ matrix.part }} --bin-dir bin
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: physical-e2e-logs-${{ matrix.version }}-${{ matrix.part }}
+          path: target/physical-e2e/
+          retention-days: 7
+
+  physical-e2e-slow:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/test-bin
+          key: test-bin-minio-RELEASE.2025-09-07T16-13-09Z-mc-RELEASE.2025-08-13T08-35-41Z
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: db-e2e-bin
+          path: bin
+      - run: chmod 0755 bin/*
+      - run: scripts/db/physical-e2e.sh --version 18 --part C --bin-dir bin
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: physical-e2e-logs-18-C
+          path: target/physical-e2e/
           retention-days: 7

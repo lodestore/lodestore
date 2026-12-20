@@ -111,7 +111,7 @@ cleanup() {
   [ -z "$sampler_pid" ] || kill "$sampler_pid" 2>/dev/null
   [ -z "$server_pid" ] || kill "$server_pid" 2>/dev/null
   [ -z "$minio_pid" ] || kill "$minio_pid" 2>/dev/null
-  docker rm -f "$ctr" >/dev/null 2>&1
+  docker rm -f -v "$ctr" >/dev/null 2>&1
   rm -rf "$work"
   exit "$status"
 }
@@ -1209,6 +1209,10 @@ recover_by_hand() {
     echo "ok: the header of database.sql carries the position of the facts: $header"
   fi
 }
+
+# With E2E_LIB=1 the file only defines the functions and the settings of the engine, for a
+# script that sources it with its own arguments and runs steps of its own.
+[ -z "${E2E_LIB:-}" ] || return 0
 
 steps=(build start_storage start_server create_repository start_database load_fixtures install_agent
   start_sampler backup_all restore_into_new my_checks replace_flow gtid_myisam_flow mixed_collation_flow kill_flow pending_flow term_flow bad_credentials scan_canary recover_by_hand)
