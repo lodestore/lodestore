@@ -2199,7 +2199,14 @@ async fn dispatch_foreign_finish_does_not_trigger_retention() {
                 "",
             )))
             .await;
-        assert_eq!(agent.recv(is_ack).await, "job-b");
+        let forgotten = agent
+            .recv(|body| match body {
+                ServerBody::JobForget(f) if f.job_id == "job-b" => Some(f.reason),
+                ServerBody::JobFinishedAck(a) if a.job_id == "job-b" => Some("ack".into()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(forgotten, "wal_not_linked", "[{}]", backend.name());
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         assert_eq!(

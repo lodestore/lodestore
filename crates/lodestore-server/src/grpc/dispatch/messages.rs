@@ -454,7 +454,7 @@ async fn finish(state: &AppState, agent_id: &str, job_id: &str, finished: &JobFi
             tracing::warn!(
                 agent_id,
                 job_id,
-                "a WAL batch is not linked to its job in the catalog; the agent keeps its files"
+                "a finished job has no row of this host or its WAL batch is not linked; the agent keeps its files"
             );
             if let Err(error) = crate::catalog::pg_chain::note_wal_refusal_of_job(
                 state,
@@ -493,7 +493,8 @@ async fn finish(state: &AppState, agent_id: &str, job_id: &str, finished: &JobFi
 
 /// For a WAL job, whether the agent may let go of the files of its batch: the
 /// job is `succeeded` and a catalog row of a snapshot names it. Judged by what
-/// is stored, whatever way the result came in. `None` for any other job.
+/// is stored, whatever way the result came in. A job without a row of this host
+/// is not linked either. `None` for any other job.
 async fn wal_batch_linked(
     state: &AppState,
     agent_id: &str,
@@ -509,7 +510,7 @@ async fn wal_batch_linked(
     .fetch_optional(&state.db.pool)
     .await?;
     let Some(row) = row else {
-        return Ok(None);
+        return Ok(Some(false));
     };
     if row.try_get::<String, _>("source")? != "wal" {
         return Ok(None);

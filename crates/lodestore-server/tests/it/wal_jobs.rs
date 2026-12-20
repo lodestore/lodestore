@@ -634,3 +634,39 @@ async fn a_batch_the_catalog_did_not_link_is_forgotten_not_acked() {
         env.ts.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_job_without_a_row_is_forgotten_not_acked() {
+    for backend in backends() {
+        let env = env(&backend, Some(PHYSICAL_SCHEDULED), Some("7")).await;
+        let pool = &env.ts.state().db.pool;
+        let mut agent = connect(&env).await;
+
+        let snapshot = upload_batch(&env.ts, &env.host.id, 7, 1, Vec::new()).await;
+        send_finished(&agent, "wal-orphan", JobOutcome::Succeeded, &snapshot).await;
+        assert_eq!(
+            forget_reason(&mut agent, "wal-orphan").await,
+            "wal_not_linked",
+            "[{}] a job without a row must not let the agent drop its files",
+            backend.name()
+        );
+
+        let other = enroll(&env.ts, &env.ts.api().await, &env.repo, "db2").await;
+        insert_job(pool, "wal-foreign", &other.id, "wal", "running", now_ms()).await;
+        send_finished(&agent, "wal-foreign", JobOutcome::Succeeded, &snapshot).await;
+        assert_eq!(
+            forget_reason(&mut agent, "wal-foreign").await,
+            "wal_not_linked",
+            "[{}] a row of another host is no row of this one",
+            backend.name()
+        );
+
+        send_created(&agent, "wal-1", "postgres-wal/7").await;
+        assert!(job_exists(pool, "wal-1").await);
+        let linked = upload_batch(&env.ts, &env.host.id, 7, 3, Vec::new()).await;
+        send_finished(&agent, "wal-1", JobOutcome::Succeeded, &linked).await;
+        assert_eq!(verdict(&mut agent, "wal-1").await, ("ack", String::new()));
+        drop(agent);
+        env.ts.stop().await;
+    }
+}
