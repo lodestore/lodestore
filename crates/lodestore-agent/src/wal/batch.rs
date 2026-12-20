@@ -160,6 +160,11 @@ impl WalBatcher {
         self.spool.pin(sysid)
     }
 
+    /// The pin of the cluster and the data directory its last file came from.
+    pub fn pinned(&self, sysid: u64) -> Option<(Pin, std::path::PathBuf)> {
+        self.spool.pinned(sysid)
+    }
+
     /// Waits until each of `names` is in the repository, as the journal
     /// of the spool says.
     pub async fn wait_committed(

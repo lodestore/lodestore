@@ -118,7 +118,7 @@ fn walk_failed(ctx: &JobCtx, deadline: Deadline, e: Error) -> Refused {
 fn check_data_dir(
     data_directory: &Path,
     sysid: u64,
-    pin: Option<Pin>,
+    pin: Option<(Pin, PathBuf)>,
 ) -> Result<(PathBuf, u32, u32), Refused> {
     use std::os::unix::fs::MetadataExt;
     let untrusted = |why: &str| {
@@ -150,7 +150,10 @@ fn check_data_dir(
         dev: found.dev,
         ino: found.ino,
     };
-    if pin.is_some_and(|pin| !pin.holds(&here)) {
+    if pin.is_some_and(|(pin, dir)| {
+        let same_path = std::fs::canonicalize(&dir).unwrap_or(dir) == canonical;
+        !pin.holds(&here, same_path)
+    }) {
         return Err(untrusted(
             "is not the directory or the account that archives the WAL of this cluster",
         ));
@@ -185,7 +188,7 @@ pub(crate) async fn backup(
     let (mut session, pre) =
         physical::open_server(ctx.paths(), ctx.db(), server_id, &expected).await?;
     let (data_dir, owner_uid, owner_gid) =
-        check_data_dir(&pre.data_directory, sysid, wal.pin(sysid))?;
+        check_data_dir(&pre.data_directory, sysid, wal.pinned(sysid))?;
     let mut writer = db_backup::open_job_writer(ctx, spec).await?;
 
     let timeout = session.start_timeout();
@@ -403,8 +406,9 @@ mod tests {
             dev: st.dev(),
             ino: st.ino(),
         };
+        let at = |pin: Pin| Some((pin, canonical.clone()));
         assert_eq!(
-            code(check_data_dir(&data, SYSID, Some(pin))),
+            code(check_data_dir(&data, SYSID, at(pin))),
             Ok((canonical.clone(), st.uid(), st.gid()))
         );
         let remounted = Pin {
@@ -412,9 +416,18 @@ mod tests {
             ..pin
         };
         assert_eq!(
-            code(check_data_dir(&data, SYSID, Some(remounted))),
-            Ok((canonical, st.uid(), st.gid())),
+            code(check_data_dir(&data, SYSID, at(remounted))),
+            Ok((canonical.clone(), st.uid(), st.gid())),
             "a reboot or a remount changes the device number"
+        );
+        assert_eq!(
+            code(check_data_dir(
+                &data,
+                SYSID,
+                Some((remounted, canonical.join("elsewhere")))
+            )),
+            Err(DATA_DIR_UNTRUSTED.to_string()),
+            "a clone made by a filesystem snapshot keeps the inode, but not the device and the path"
         );
         for other in [
             Pin {
@@ -427,7 +440,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                code(check_data_dir(&data, SYSID, Some(other))),
+                code(check_data_dir(&data, SYSID, at(other))),
                 Err(DATA_DIR_UNTRUSTED.to_string()),
                 "{other:?}"
             );

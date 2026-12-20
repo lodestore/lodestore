@@ -573,7 +573,7 @@ async fn a_cluster_is_pinned_to_its_user_and_data_directory() {
 
     let remounted = PeerCluster {
         dev: ours.dev.wrapping_add(1),
-        ..ours.clone()
+        ..renamed.clone()
     };
     assert_eq!(
         put_as(&spool, &remounted, 1, 5, &segment(SYSID, 1, 5, SEG)).await,
@@ -591,6 +591,18 @@ async fn a_cluster_is_pinned_to_its_user_and_data_directory() {
         Some(repinned),
         "the new device is on disk"
     );
+
+    let snapshot_clone = PeerCluster {
+        data_dir: dir.path().join("snapshot-clone"),
+        dev: remounted.dev.wrapping_add(1),
+        ..remounted.clone()
+    };
+    assert_eq!(
+        put_as(&spool, &snapshot_clone, 1, 6, &segment(SYSID, 1, 6, SEG)).await,
+        Err("cluster_mismatch".into()),
+        "a clone made by a filesystem snapshot keeps the inode, but not the device and the path"
+    );
+    assert_eq!(spool.pin(SYSID), Some(repinned));
 }
 
 #[tokio::test]

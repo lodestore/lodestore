@@ -125,9 +125,11 @@ pub struct Pin {
 
 impl Pin {
     /// Whether `other` is the same account and data directory. The device
-    /// number is left out: it changes when the filesystem is mounted again.
-    pub fn holds(&self, other: &Pin) -> bool {
-        self.uid == other.uid && self.ino == other.ino
+    /// number changes when the filesystem is mounted again and the path when
+    /// the directory is renamed, but not both at once: a clone made by a
+    /// filesystem snapshot keeps the inode and changes both.
+    pub fn holds(&self, other: &Pin, same_path: bool) -> bool {
+        self.uid == other.uid && self.ino == other.ino && (self.dev == other.dev || same_path)
     }
 
     fn of(cluster: &PeerCluster) -> Pin {
@@ -523,7 +525,10 @@ impl Inner {
                 .clusters
                 .get(&cluster.sysid)
                 .ok_or_else(|| rejection(code::IO, "the cluster left the spool"))?;
-            if c.meta.pin.is_some_and(|pin| !pin.holds(&caller)) {
+            if c.meta
+                .pin
+                .is_some_and(|pin| !pin.holds(&caller, c.meta.data_dir == data_dir))
+            {
                 return Err(mismatch());
             }
             (
@@ -536,21 +541,21 @@ impl Inner {
         list_cluster(&dir, seg_size).map_err(|e| io_rejection(&e))?;
         if changed {
             self.update_meta(cluster.sysid, |m| {
-                if m.pin.is_none_or(|pin| pin.holds(&caller)) {
+                if m.pin
+                    .is_none_or(|pin| pin.holds(&caller, m.data_dir == data_dir))
+                {
                     m.pin = Some(caller);
-                    m.data_dir = data_dir;
+                    m.data_dir.clone_from(&data_dir);
                 }
             })
             .map_err(|e| io_rejection(&e))?;
         }
         // Another caller may have pinned the cluster since the check above.
-        if self
-            .lock()
-            .clusters
-            .get(&cluster.sysid)
-            .and_then(|c| c.meta.pin)
-            .is_none_or(|pin| !pin.holds(&caller))
-        {
+        if self.lock().clusters.get(&cluster.sysid).is_none_or(|c| {
+            c.meta
+                .pin
+                .is_none_or(|pin| !pin.holds(&caller, c.meta.data_dir == data_dir))
+        }) {
             return Err(mismatch());
         }
         Ok((dir, tmp))
@@ -738,6 +743,13 @@ impl Spool {
     /// The account and data directory the cluster is pinned to.
     pub fn pin(&self, sysid: u64) -> Option<Pin> {
         self.0.lock().clusters.get(&sysid)?.meta.pin
+    }
+
+    /// The pin of the cluster and the data directory its last file came from.
+    pub fn pinned(&self, sysid: u64) -> Option<(Pin, PathBuf)> {
+        let state = self.0.lock();
+        let meta = &state.clusters.get(&sysid)?.meta;
+        Some((meta.pin?, PathBuf::from(&meta.data_dir)))
     }
 
     /// The segment size pinned by the first segment of the cluster.
