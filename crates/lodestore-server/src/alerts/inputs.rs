@@ -12,7 +12,7 @@ use lodestore_format::pg_chain::BaseStateKind;
 use super::evaluate::{GONE_AFTER_MS, GONE_WINDOW_MS};
 use super::model::{AlertFacts, AlertType, HostFacts, PairFacts, SnapshotFacts, overdue_limit};
 use crate::agent_update::reached;
-use crate::catalog::pg_chain::{ArchiveFacts, WindowSummary, refresh_window};
+use crate::catalog::pg_chain::{self, ArchiveFacts, WindowSummary, refresh_window};
 use crate::maintenance::attest::verify::VERIFY_RETRY_WINDOW;
 use crate::maintenance::check::CheckLevel;
 use crate::policies::matching::AgentRow;
@@ -82,7 +82,8 @@ pub struct ChainFinding {
     /// When the server checked the newest base, while that base waits for WAL or is broken;
     /// the time of the base when its snapshot has no check time.
     pub newest_base_checked_ms: Option<i64>,
-    /// A file name that two batches of the stream hold with different contents.
+    /// The least file name that two WAL batches of the cluster, in any repository, hold with
+    /// different contents.
     pub digest_conflict: Option<String>,
 }
 
@@ -414,20 +415,7 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
         ))
     })
     .collect::<Result<_, sqlx::Error>>()?;
-    let mut conflicts: HashMap<(String, String), String> = HashMap::new();
-    let rows = sqlx::query(
-        "SELECT host_id, sysid, name FROM pg_wal_files GROUP BY host_id, sysid, name \
-         HAVING COUNT(DISTINCT digest) > 1 LIMIT $1",
-    )
-    .bind(MAX_WAL_STREAMS)
-    .fetch_all(&state.db.pool)
-    .await
-    .context("looking for WAL files with two contents")?;
-    for row in &rows {
-        conflicts
-            .entry((row.try_get("host_id")?, row.try_get("sysid")?))
-            .or_insert(row.try_get("name")?);
-    }
+    let conflicts = pg_chain::digest_conflicts(state).await?;
 
     let mut refreshed = 0;
     let mut out = Vec::new();

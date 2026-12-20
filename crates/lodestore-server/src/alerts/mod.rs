@@ -12,11 +12,21 @@ use anyhow::Context;
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog::pg_chain;
 use crate::db::now_ms;
 use crate::state::AppState;
 
+/// Clusters whose WAL conflicts one pass recounts.
+const MAX_CONFLICT_CHECKS: usize = 16;
+
 pub async fn tick(state: &AppState, now_ms: i64) -> anyhow::Result<reconcile::Reconciled> {
     let thresholds = model::load_thresholds(state).await?;
+    if let Err(error) = pg_chain::recount_conflicts(state, MAX_CONFLICT_CHECKS, now_ms).await {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "recounting WAL conflicts failed"
+        );
+    }
     let mut inputs = inputs::gather(state, now_ms).await?;
     if let Err(error) = inputs::record_gone(state, &mut inputs.hosts, now_ms).await {
         tracing::warn!(

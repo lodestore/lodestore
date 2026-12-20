@@ -450,6 +450,8 @@ fn unsigned(value: i64, what: &str) -> anyhow::Result<u64> {
     u64::try_from(value).with_context(|| format!("a stored {what} is out of range"))
 }
 
+/// Rows of `pg_wal_files` leave only through `drop_facts` and `store_facts`, which keep
+/// `pg_wal_conflicts`; a migration that deletes them must recount or clear `pg_wal_conflicts`.
 const FACT_TABLES: [&str; 4] = [
     "pg_wal_files",
     "pg_timelines",
@@ -474,14 +476,18 @@ pub async fn store_facts(
     }
     .to_string();
     let mut tx = state.db.pool.begin().await?;
+    lock_cluster(&mut tx, host_id, &sysid).await?;
     for table in FACT_TABLES {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE repository_id = $1 AND snapshot_id = $2"
         )))
         .bind(repository_id)
         .bind(snapshot_id)
         .execute(&mut *tx)
         .await?;
+        if table == "pg_wal_files" && deleted.rows_affected() > 0 {
+            wal_rows_deleted(&mut tx, host_id, &sysid).await?;
+        }
     }
     match derived {
         Derived::Wal(wal) => {
@@ -508,6 +514,24 @@ pub async fn store_facts(
                 .bind(file.page_tli.map(i64::from))
                 .execute(&mut *tx)
                 .await?;
+                let conflict = sqlx::query(CONFLICT_CHECK_SQL)
+                    .bind(host_id)
+                    .bind(&sysid)
+                    .bind(&file.name)
+                    .bind(file.digest.to_vec())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if conflict.is_some() {
+                    sqlx::query(
+                        "UPDATE pg_wal_conflicts SET name = CASE WHEN name IS NULL OR $3 < name \
+                         THEN $3 ELSE name END, seq = seq + 1 WHERE host_id = $1 AND sysid = $2",
+                    )
+                    .bind(host_id)
+                    .bind(&sysid)
+                    .bind(&file.name)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
             for history in &wal.histories {
                 sqlx::query(
@@ -650,6 +674,20 @@ pub async fn drop_facts(
     repository_id: &str,
     snapshot_id: &str,
 ) -> sqlx::Result<()> {
+    let clusters: Vec<(String, String)> = sqlx::query(
+        "SELECT DISTINCT host_id, sysid FROM pg_wal_files \
+         WHERE repository_id = $1 AND snapshot_id = $2 ORDER BY host_id, sysid",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .map(|row| Ok((row.try_get("host_id")?, row.try_get("sysid")?)))
+    .collect::<sqlx::Result<_>>()?;
+    for (host_id, sysid) in &clusters {
+        lock_cluster(tx, host_id, sysid).await?;
+    }
     touch_streams(tx, repository_id, &[snapshot_id.to_owned()]).await?;
     for table in FACT_TABLES.iter().chain(&["pg_facts"]) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -660,7 +698,208 @@ pub async fn drop_facts(
         .execute(&mut **tx)
         .await?;
     }
+    for (host_id, sysid) in &clusters {
+        wal_rows_deleted(tx, host_id, sysid).await?;
+    }
     Ok(())
+}
+
+/// Another file of the cluster with this name and other contents.
+pub const CONFLICT_CHECK_SQL: &str = "SELECT 1 FROM pg_wal_files \
+     WHERE host_id = $1 AND sysid = $2 AND name = $3 AND digest <> $4 LIMIT 1";
+/// How many contents the cluster holds for one file name.
+pub const CONFLICT_NAME_SQL: &str = "SELECT COUNT(DISTINCT digest) AS n FROM pg_wal_files \
+     WHERE host_id = $1 AND sysid = $2 AND name = $3";
+/// The least file name the cluster holds with two contents.
+pub const CONFLICT_RECOUNT_SQL: &str = "SELECT name FROM pg_wal_files \
+     WHERE host_id = $1 AND sysid = $2 GROUP BY name HAVING COUNT(DISTINCT digest) > 1 \
+     ORDER BY name LIMIT 1";
+
+/// Takes the row of the cluster in `pg_wal_conflicts` before any of its WAL files is read or
+/// removed, so every writer of a cluster, in any repository, waits for the one before it. An
+/// empty `DO UPDATE` and not `DO NOTHING`: only the update locks an existing row on PostgreSQL.
+async fn lock_cluster(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    host_id: &str,
+    sysid: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO pg_wal_conflicts (host_id, sysid, name, dirty, seq, checked_at) \
+         VALUES ($1, $2, NULL, 0, 0, 0) ON CONFLICT (host_id, sysid) \
+         DO UPDATE SET seq = pg_wal_conflicts.seq",
+    )
+    .bind(host_id)
+    .bind(sysid)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// After WAL files of a locked cluster were removed. Removing files creates no conflict and keeps
+/// the least surviving one least, so only a stored conflict that no longer holds marks the cluster.
+async fn wal_rows_deleted(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    host_id: &str,
+    sysid: &str,
+) -> sqlx::Result<()> {
+    let row =
+        sqlx::query("SELECT name, dirty FROM pg_wal_conflicts WHERE host_id = $1 AND sysid = $2")
+            .bind(host_id)
+            .bind(sysid)
+            .fetch_one(&mut **tx)
+            .await?;
+    let name: Option<String> = row.try_get("name")?;
+    let dirty: i64 = row.try_get("dirty")?;
+    let mark = if dirty != 0 {
+        true
+    } else if let Some(name) = name {
+        let n: i64 = sqlx::query(CONFLICT_NAME_SQL)
+            .bind(host_id)
+            .bind(sysid)
+            .bind(&name)
+            .fetch_one(&mut **tx)
+            .await?
+            .try_get("n")?;
+        n < 2
+    } else {
+        false
+    };
+    if mark {
+        sqlx::query(
+            "UPDATE pg_wal_conflicts SET dirty = 1, seq = seq + 1 \
+             WHERE host_id = $1 AND sysid = $2",
+        )
+        .bind(host_id)
+        .bind(sysid)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// A marked cluster, as the recount read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictCheck {
+    pub host_id: String,
+    pub sysid: String,
+    pub seq: i64,
+}
+
+/// The marked clusters checked longest ago.
+pub async fn conflicts_to_check(
+    state: &AppState,
+    limit: usize,
+) -> anyhow::Result<Vec<ConflictCheck>> {
+    sqlx::query(
+        "SELECT host_id, sysid, seq FROM pg_wal_conflicts WHERE dirty = 1 \
+         ORDER BY checked_at, host_id, sysid LIMIT $1",
+    )
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(&state.db.pool)
+    .await
+    .context("reading the clusters whose WAL conflicts to recount")?
+    .iter()
+    .map(|row| {
+        Ok(ConflictCheck {
+            host_id: row.try_get("host_id")?,
+            sysid: row.try_get("sysid")?,
+            seq: row.try_get("seq")?,
+        })
+    })
+    .collect()
+}
+
+/// The least conflicting file name of one cluster, from its WAL files.
+pub async fn count_conflict(
+    state: &AppState,
+    check: &ConflictCheck,
+) -> anyhow::Result<Option<String>> {
+    sqlx::query(CONFLICT_RECOUNT_SQL)
+        .bind(&check.host_id)
+        .bind(&check.sysid)
+        .fetch_optional(&state.db.pool)
+        .await
+        .context("recounting the WAL conflicts of a cluster")?
+        .map(|row| row.try_get("name"))
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// Stores a recount unless the cluster moved since it was read; false when it moved. Only a
+/// recorded conflict, a removal from a marked cluster or of its stored conflict, and a recount
+/// move `seq`, so ordinary batches do not defeat a recount.
+pub async fn store_conflict(
+    state: &AppState,
+    check: &ConflictCheck,
+    name: Option<&str>,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    let stored = sqlx::query(
+        "UPDATE pg_wal_conflicts SET name = $1, dirty = 0, seq = seq + 1, checked_at = $2 \
+         WHERE host_id = $3 AND sysid = $4 AND seq = $5",
+    )
+    .bind(name)
+    .bind(now_ms)
+    .bind(&check.host_id)
+    .bind(&check.sysid)
+    .bind(check.seq)
+    .execute(&state.db.pool)
+    .await
+    .context("storing the WAL conflict of a cluster")?;
+    if stored.rows_affected() > 0 {
+        return Ok(true);
+    }
+    checked(state, check, now_ms).await?;
+    Ok(false)
+}
+
+async fn checked(state: &AppState, check: &ConflictCheck, now_ms: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE pg_wal_conflicts SET checked_at = $1 WHERE host_id = $2 AND sysid = $3")
+        .bind(now_ms)
+        .bind(&check.host_id)
+        .bind(&check.sysid)
+        .execute(&state.db.pool)
+        .await
+        .context("recording when a cluster was checked")?;
+    Ok(())
+}
+
+/// Recounts up to `limit` marked clusters, those checked longest ago first.
+pub async fn recount_conflicts(state: &AppState, limit: usize, now_ms: i64) -> anyhow::Result<()> {
+    for check in conflicts_to_check(state, limit).await? {
+        let result = match count_conflict(state, &check).await {
+            Ok(name) => store_conflict(state, &check, name.as_deref(), now_ms).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                host = check.host_id,
+                sysid = check.sysid,
+                "cannot recount the WAL conflicts of a cluster"
+            );
+            checked(state, &check, now_ms).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The stored least conflicting file name of every cluster that has one; reads no WAL file.
+pub async fn digest_conflicts(
+    state: &AppState,
+) -> anyhow::Result<HashMap<(String, String), String>> {
+    sqlx::query("SELECT host_id, sysid, name FROM pg_wal_conflicts WHERE name IS NOT NULL")
+        .fetch_all(&state.db.pool)
+        .await
+        .context("reading the WAL conflicts of the clusters")?
+        .iter()
+        .map(|row| {
+            Ok((
+                (row.try_get("host_id")?, row.try_get("sysid")?),
+                row.try_get("name")?,
+            ))
+        })
+        .collect()
 }
 
 pub async fn stream_version(

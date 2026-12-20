@@ -130,6 +130,56 @@ pub async fn wal_facts_paged(
         .unwrap();
 }
 
+/// A WAL file named `name` with `digest` as its contents; kind, timeline and segment come from
+/// the name (a segment, a `.partial`, a `.history` or a `.backup` file).
+pub fn wal_file(name: &str, digest: [u8; 32]) -> WalFile {
+    let tli = u32::from_str_radix(&name[..8], 16).unwrap();
+    let segment = || {
+        let id = u64::from_str_radix(&name[8..16], 16).unwrap();
+        let low = u64::from_str_radix(&name[16..24], 16).unwrap();
+        Some(id * (0x1_0000_0000 / SEG) + low)
+    };
+    let (kind, segno) = if name.ends_with(".history") {
+        (FileKind::History, None)
+    } else if name.ends_with(".backup") {
+        (FileKind::Backup, None)
+    } else if name.ends_with(".partial") {
+        (FileKind::Partial, segment())
+    } else {
+        (FileKind::Segment, segment())
+    };
+    WalFile {
+        name: name.to_owned(),
+        kind,
+        tli,
+        segno,
+        size: SEG,
+        mtime_ms: Some(T0),
+        digest,
+        page_tli: segno.map(|_| tli),
+    }
+}
+
+/// A verified WAL batch `id` of the cluster `sysid` holding `files`: its snapshot row and facts.
+pub async fn wal_batch(
+    ts: &TestServer,
+    repo: &str,
+    host: &str,
+    (sysid, id): (u64, &str),
+    files: Vec<WalFile>,
+) {
+    snapshot_row(ts, repo, host, id, &format!("postgres-wal/{sysid}"), T0).await;
+    let derived = Derived::Wal(WalFacts {
+        sysid,
+        files,
+        histories: Vec::new(),
+        backups: Vec::new(),
+    });
+    pg_chain::store_facts(ts.state(), repo, host, id, T0 + 86_400_000, &derived)
+        .await
+        .unwrap();
+}
+
 /// The `.history` file of timeline `tli`, in a batch of its own.
 pub async fn history_facts(
     ts: &TestServer,
@@ -213,6 +263,13 @@ impl Pg {
     fn fresh_id(&mut self) -> String {
         self.next += 1;
         format!("{:064x}", self.next + 0xa000)
+    }
+
+    /// A WAL batch of `files` in the cluster of the stream.
+    pub async fn wal_files(&mut self, files: Vec<WalFile>) -> String {
+        let id = self.fresh_id();
+        wal_batch(&self.ts, &self.repo, &self.host.id, (SYSID, &id), files).await;
+        id
     }
 
     /// A WAL batch of `segs` on `tli`.

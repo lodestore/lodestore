@@ -2663,8 +2663,9 @@ async fn alerts_wal_thresholds_are_read_from_the_settings_and_clamped() {
 
 mod chain {
     use super::*;
-    use crate::pg_window::{Pg, SEG, SYSID, start_in};
+    use crate::pg_window::{Pg, SEG, SYSID, start_in, wal_file};
     use lodestore_format::pg_physical::walfile_name;
+    use lodestore_server::catalog::pg_chain;
 
     async fn pending_batch(pg: &Pg, queued_at: i64) {
         let pool = &pg.ts.state().db.pool;
@@ -2808,13 +2809,13 @@ mod chain {
             a_minute_later(&pg).await;
             assert!(firing(&pg).await.is_empty(), "[{name}] restorable now");
 
-            let second = pg.wal(1, &[4], &[]).await;
-            sqlx::query("UPDATE pg_wal_files SET digest = $1 WHERE snapshot_id = $2")
-                .bind(vec![9u8; 32])
-                .bind(&second)
-                .execute(&pg.ts.state().db.pool)
-                .await
-                .unwrap();
+            pg.wal_files(vec![wal_file(&walfile_name(1, 4, SEG), [9; 32])])
+                .await;
+            assert_eq!(
+                conflict_state(&pg).await,
+                (Some(walfile_name(1, 4, SEG)), 0),
+                "[{name}] the writer recorded the conflict"
+            );
             let types = firing(&pg).await;
             assert!(
                 types.contains(&"wal_archive_conflict".to_string()),
@@ -2822,6 +2823,145 @@ mod chain {
             );
             pg.ts.stop().await;
         }
+    }
+
+    /// A WAL file of the cluster, written past the catalog's writer, with `byte` as its contents.
+    async fn raw_wal_row(pg: &Pg, snapshot: &str, segno: u64, byte: u8) {
+        sqlx::query(
+            "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, kind, \
+             tli, segno, size, mtime_ms, digest, page_tli) \
+             VALUES ($1, $2, $3, $4, $5, 'segment', 1, $6, $7, 0, $8, 1)",
+        )
+        .bind(&pg.repo)
+        .bind(&pg.host.id)
+        .bind(SYSID.to_string())
+        .bind(snapshot)
+        .bind(walfile_name(1, segno, SEG))
+        .bind(i64::try_from(segno).unwrap())
+        .bind(i64::try_from(SEG).unwrap())
+        .bind(vec![byte; 32])
+        .execute(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_conflicts_are_read_from_the_cluster_state() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - HOUR).await;
+            pg.wal(1, &[3, 4], &[(start_in(3), start_in(3) + 0x200)])
+                .await;
+            a_minute_later(&pg).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] restorable");
+
+            let pool = pg.ts.state().db.pool.clone();
+            let conflict = "wal_archive_conflict".to_string();
+            let seg4 = walfile_name(1, 4, SEG);
+
+            raw_wal_row(&pg, "raw", 4, 9).await;
+            assert!(
+                !firing(&pg).await.contains(&conflict),
+                "[{name}] the pass read the WAL files of a cluster that is not marked"
+            );
+
+            sqlx::query("UPDATE pg_wal_conflicts SET dirty = 1 WHERE host_id = $1")
+                .bind(&pg.host.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let inputs = alerts::inputs::gather(pg.ts.state(), now_ms())
+                .await
+                .unwrap();
+            assert!(
+                inputs.chains.iter().all(|c| c.digest_conflict.is_none()),
+                "[{name}] gather recounted"
+            );
+            assert_eq!(conflict_state(&pg).await, (None, 1), "[{name}] gather");
+            assert!(firing(&pg).await.contains(&conflict), "[{name}] recounted");
+            assert_eq!(conflict_state(&pg).await, (Some(seg4.clone()), 0));
+
+            let mut tx = pool.begin().await.unwrap();
+            pg_chain::drop_facts(&mut tx, &pg.repo, "raw")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(
+                conflict_state(&pg).await,
+                (Some(seg4.clone()), 1),
+                "[{name}] a removal that clears the stored conflict marks the cluster"
+            );
+            let inputs = alerts::inputs::gather(pg.ts.state(), now_ms())
+                .await
+                .unwrap();
+            assert!(
+                inputs
+                    .chains
+                    .iter()
+                    .any(|c| c.digest_conflict.as_ref() == Some(&seg4)),
+                "[{name}] the alert stays up until the recount"
+            );
+            assert!(!firing(&pg).await.contains(&conflict), "[{name}] cleared");
+            assert_eq!(conflict_state(&pg).await, (None, 0), "[{name}] cleared");
+
+            pg.wal_files(vec![wal_file(&seg4, [7; 32])]).await;
+            let held = pg.wal_files(vec![wal_file(&seg4, [8; 32])]).await;
+            assert_eq!(conflict_state(&pg).await, (Some(seg4.clone()), 0));
+            let mut tx = pool.begin().await.unwrap();
+            pg_chain::drop_facts(&mut tx, &pg.repo, &held)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(
+                conflict_state(&pg).await,
+                (Some(seg4.clone()), 0),
+                "[{name}] the stored conflict still holds: no recount"
+            );
+
+            for i in 0..17 {
+                sqlx::query(
+                    "INSERT INTO pg_wal_conflicts (host_id, sysid, name, dirty, seq, checked_at) \
+                     VALUES ($1, '7', NULL, 1, 0, $2)",
+                )
+                .bind(format!("marked-{i:02}"))
+                .bind(100 - i)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let marked = || async {
+                sqlx::query("SELECT host_id FROM pg_wal_conflicts WHERE dirty = 1")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.try_get::<String, _>("host_id").unwrap())
+                    .collect::<Vec<_>>()
+            };
+            alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+            assert_eq!(
+                marked().await,
+                ["marked-00"],
+                "[{name}] the 16 checked longest ago go first"
+            );
+            alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+            assert!(marked().await.is_empty(), "[{name}]");
+            pg.ts.stop().await;
+        }
+    }
+
+    /// The stored conflict of the stream's cluster and whether it is marked for a recount.
+    async fn conflict_state(pg: &Pg) -> (Option<String>, i64) {
+        let row = sqlx::query(
+            "SELECT name, dirty FROM pg_wal_conflicts WHERE host_id = $1 AND sysid = $2",
+        )
+        .bind(&pg.host.id)
+        .bind(SYSID.to_string())
+        .fetch_one(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+        (row.try_get("name").unwrap(), row.try_get("dirty").unwrap())
     }
 
     /// Busy streams are stale again within a minute; the pass must not keep recomputing the
