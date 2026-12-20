@@ -390,7 +390,7 @@ pub fn archive_failing(a: &ArchiveFinding, now_ms: i64, limit_s: i64) -> Option<
     if a.has_physical_policy
         && !f.standby
         && f.unavailable_reason.is_empty()
-        && !(f.archive_mode_on && f.archive_command_ours)
+        && !(f.archive_mode_on && f.archive_command_ours && f.archive_library_empty)
         && (f.last_accept_age_s < 0 || older(f.last_accept_age_s))
     {
         Some("archive_off")
@@ -1353,6 +1353,14 @@ mod tests {
             }),
             Some("archive_off"),
             "the agent never accepted a file"
+        );
+        assert_eq!(
+            failing(|f| {
+                f.archive_library_empty = false;
+                f.last_accept_age_s = 1200;
+            }),
+            Some("archive_off"),
+            "PostgreSQL 15 archives through archive_library and ignores archive_command"
         );
         assert_eq!(
             failing(|f| {
