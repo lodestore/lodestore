@@ -1429,7 +1429,7 @@ async fn pg_window_migration_0054_computes_the_conflicts() {
             .await
             .unwrap();
         }
-        migrator.migrations = all.into();
+        migrator.migrations = all;
         migrator.run(&pool).await.unwrap();
 
         let want = full_scan_conflicts(&pool).await;
@@ -1505,7 +1505,6 @@ struct ConflictCoverage {
 }
 
 fn files_strategy() -> impl proptest::strategy::Strategy<Value = Vec<(usize, u8)>> {
-    use proptest::prelude::*;
     proptest::collection::vec((0..NAMES.len(), 1u8..=3), 1..4)
 }
 
@@ -1810,6 +1809,18 @@ impl ConflictEnv {
             }
             self.check(&format!("op {n} {op:?}")).await?;
             let after = full_scan_conflicts(self.pool()).await;
+            let dirty = conflict_rows(self.pool())
+                .await
+                .values()
+                .any(|(_, d)| *d == 1);
+            let cross = sqlx::query(
+                "SELECT host_id FROM pg_wal_files GROUP BY host_id, sysid, name \
+                 HAVING COUNT(DISTINCT digest) > 1 AND COUNT(DISTINCT repository_id) > 1 LIMIT 1",
+            )
+            .fetch_optional(self.pool())
+            .await
+            .unwrap()
+            .is_some();
             let mut seen = coverage.borrow_mut();
             if let Some((kind, host, sysid)) = touched {
                 let key = (self.hosts[host].clone(), SYSIDS[sysid].to_string());
@@ -1835,21 +1846,10 @@ impl ConflictEnv {
             if after.len() >= 2 {
                 seen.two_clusters += 1;
             }
-            if conflict_rows(self.pool())
-                .await
-                .values()
-                .any(|(_, d)| *d == 1)
-            {
+            if dirty {
                 seen.dirty_seen += 1;
             }
-            let cross: Option<sqlx::any::AnyRow> = sqlx::query(
-                "SELECT host_id FROM pg_wal_files GROUP BY host_id, sysid, name \
-                 HAVING COUNT(DISTINCT digest) > 1 AND COUNT(DISTINCT repository_id) > 1 LIMIT 1",
-            )
-            .fetch_optional(self.pool())
-            .await
-            .unwrap();
-            if cross.is_some() {
+            if cross {
                 seen.cross_repo += 1;
             }
         }
