@@ -124,6 +124,12 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// Whether `other` is the same account and data directory. The device
+    /// number is left out: it changes when the filesystem is mounted again.
+    pub fn holds(&self, other: &Pin) -> bool {
+        self.uid == other.uid && self.ino == other.ino
+    }
+
     fn of(cluster: &PeerCluster) -> Pin {
         Pin {
             uid: cluster.owner_uid,
@@ -517,20 +523,20 @@ impl Inner {
                 .clusters
                 .get(&cluster.sysid)
                 .ok_or_else(|| rejection(code::IO, "the cluster left the spool"))?;
-            if c.meta.pin.is_some_and(|pin| pin != caller) {
+            if c.meta.pin.is_some_and(|pin| !pin.holds(&caller)) {
                 return Err(mismatch());
             }
             (
                 Arc::clone(&c.dir),
                 Arc::clone(&c.tmp),
                 c.meta.seg_size,
-                c.meta.data_dir != data_dir || c.meta.pin.is_none(),
+                c.meta.data_dir != data_dir || c.meta.pin != Some(caller),
             )
         };
         list_cluster(&dir, seg_size).map_err(|e| io_rejection(&e))?;
         if changed {
             self.update_meta(cluster.sysid, |m| {
-                if m.pin.is_none_or(|pin| pin == caller) {
+                if m.pin.is_none_or(|pin| pin.holds(&caller)) {
                     m.pin = Some(caller);
                     m.data_dir = data_dir;
                 }
@@ -543,7 +549,7 @@ impl Inner {
             .clusters
             .get(&cluster.sysid)
             .and_then(|c| c.meta.pin)
-            != Some(caller)
+            .is_none_or(|pin| !pin.holds(&caller))
         {
             return Err(mismatch());
         }

@@ -5,7 +5,7 @@
 //! `global/pg_control` as plain files. The system identifier is the first
 //! eight bytes of `pg_control`.
 //!
-//! The uid and the directory (`st_dev`, `st_ino`) of the caller are what the
+//! The uid and the directory (`st_ino`; `st_dev` is kept but not compared) of the caller are what the
 //! spool pins a cluster to: a caller of another uid or in another directory
 //! cannot write into the stream of a system identifier it does not own.
 

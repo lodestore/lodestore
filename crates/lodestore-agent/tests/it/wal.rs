@@ -570,6 +570,27 @@ async fn a_cluster_is_pinned_to_its_user_and_data_directory() {
     );
     assert_eq!(spool.clusters()[0].data_dir, elsewhere);
     assert_eq!(spool.pin(SYSID), Some(pinned));
+
+    let remounted = PeerCluster {
+        dev: ours.dev.wrapping_add(1),
+        ..ours.clone()
+    };
+    assert_eq!(
+        put_as(&spool, &remounted, 1, 5, &segment(SYSID, 1, 5, SEG)).await,
+        Ok(PutOutcome::Stored),
+        "a reboot or a remount changes the device number"
+    );
+    let repinned = Pin {
+        dev: remounted.dev,
+        ..pinned
+    };
+    assert_eq!(spool.pin(SYSID), Some(repinned));
+    let spool = open_spool(&root, 1 << 30);
+    assert_eq!(
+        spool.pin(SYSID),
+        Some(repinned),
+        "the new device is on disk"
+    );
 }
 
 #[tokio::test]

@@ -150,7 +150,7 @@ fn check_data_dir(
         dev: found.dev,
         ino: found.ino,
     };
-    if pin.is_some_and(|pin| pin != here) {
+    if pin.is_some_and(|pin| !pin.holds(&here)) {
         return Err(untrusted(
             "is not the directory or the account that archives the WAL of this cluster",
         ));
@@ -405,7 +405,16 @@ mod tests {
         };
         assert_eq!(
             code(check_data_dir(&data, SYSID, Some(pin))),
-            Ok((canonical, st.uid(), st.gid()))
+            Ok((canonical.clone(), st.uid(), st.gid()))
+        );
+        let remounted = Pin {
+            dev: st.dev().wrapping_add(1),
+            ..pin
+        };
+        assert_eq!(
+            code(check_data_dir(&data, SYSID, Some(remounted))),
+            Ok((canonical, st.uid(), st.gid())),
+            "a reboot or a remount changes the device number"
         );
         for other in [
             Pin {
