@@ -5,8 +5,9 @@
 //! `global/pg_control` as plain files. The system identifier is the first
 //! eight bytes of `pg_control`.
 //!
-//! One uid is one trust domain: two clusters of the same account can pose as
-//! each other, and the docs say so.
+//! The uid and the directory (`st_dev`, `st_ino`) of the caller are what the
+//! spool pins a cluster to: a caller of another uid or in another directory
+//! cannot write into the stream of a system identifier it does not own.
 
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
@@ -28,6 +29,8 @@ pub struct PeerCluster {
     pub sysid: u64,
     pub data_dir: PathBuf,
     pub owner_uid: u32,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 pub type Resolver = Arc<dyn Fn(u32, u32) -> Result<PeerCluster, Unresolved> + Send + Sync>;
@@ -53,7 +56,8 @@ fn open_plain(dir: impl AsFd, path: &str, what: &str) -> Result<std::fs::File, U
 /// The cluster whose data directory is `dir` (opened by the caller, so the
 /// path is only for display), if it belongs to `uid`.
 pub fn resolve_fd(dir: OwnedFd, data_dir: PathBuf, uid: u32) -> Result<PeerCluster, Unresolved> {
-    let owner = fstat(&dir).map_err(unresolved)?.st_uid;
+    let st = fstat(&dir).map_err(unresolved)?;
+    let owner = st.st_uid;
     if owner != uid {
         return Err(unresolved("the directory is not owned by the caller"));
     }
@@ -78,6 +82,10 @@ pub fn resolve_fd(dir: OwnedFd, data_dir: PathBuf, uid: u32) -> Result<PeerClust
         sysid,
         data_dir,
         owner_uid: owner,
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        dev: st.st_dev as u64,
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        ino: st.st_ino as u64,
     })
 }
 

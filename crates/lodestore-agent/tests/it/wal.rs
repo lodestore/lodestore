@@ -12,7 +12,7 @@ use lodestore_agent::config::WalSettings;
 use lodestore_agent::db::DbJobs;
 use lodestore_agent::jobs::JobHub;
 use lodestore_agent::wal::batch::{WaitError, WalBatcher};
-use lodestore_agent::wal::spool::{FreeSpace, PutOutcome, Spool};
+use lodestore_agent::wal::spool::{FreeSpace, Pin, PutOutcome, Spool};
 use lodestore_agent::wal::{Hooks, PeerCluster, helper, peer};
 use lodestore_format::index::parse_hex32;
 use lodestore_format::pg_physical::{WalName, walfile_name};
@@ -328,6 +328,11 @@ fn a_cluster_is_found_without_sql_and_without_trust() {
     assert_eq!(found.sysid, SYSID);
     assert_eq!(found.owner_uid, uid);
     assert_eq!(found.data_dir, data);
+    {
+        use std::os::unix::fs::MetadataExt;
+        let st = std::fs::metadata(&data).unwrap();
+        assert_eq!((found.dev, found.ino), (st.dev(), st.ino()));
+    }
     assert!(peer::resolve_dir(&data, uid.wrapping_add(1)).is_err());
 
     let link = dir.path().join("link");
@@ -402,6 +407,8 @@ fn peer_cluster(sysid: u64) -> PeerCluster {
         sysid,
         data_dir: PathBuf::from("/var/lib/postgresql/18/main"),
         owner_uid: 0,
+        dev: 1,
+        ino: 2,
     }
 }
 
@@ -412,11 +419,21 @@ async fn put(
     segno: u64,
     body: &[u8],
 ) -> Result<PutOutcome, String> {
+    put_as(spool, &peer_cluster(sysid), tli, segno, body).await
+}
+
+async fn put_as(
+    spool: &Spool,
+    cluster: &PeerCluster,
+    tli: u32,
+    segno: u64,
+    body: &[u8],
+) -> Result<PutOutcome, String> {
     let name = WalName::Segment { tli, segno };
     let file = seg_name(tli, segno);
     spool
         .put(
-            &peer_cluster(sysid),
+            cluster,
             &name,
             &file,
             body,
@@ -487,10 +504,113 @@ async fn a_repeat_is_a_success_and_other_bytes_are_a_conflict() {
 }
 
 fn peer_cluster_at(sysid: u64, data_dir: &Path) -> PeerCluster {
+    use std::os::unix::fs::MetadataExt;
+    let st = std::fs::metadata(data_dir).unwrap();
     PeerCluster {
+        sysid,
         data_dir: data_dir.to_path_buf(),
-        ..peer_cluster(sysid)
+        owner_uid: st.uid(),
+        dev: st.dev(),
+        ino: st.ino(),
     }
+}
+
+#[tokio::test]
+async fn a_cluster_is_pinned_to_its_user_and_data_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let data = make_pgdata(dir.path(), SYSID);
+    let ours = peer_cluster_at(SYSID, &data);
+    let spool = open_spool(&root, 1 << 30);
+    assert_eq!(
+        put_as(&spool, &ours, 1, 3, &segment(SYSID, 1, 3, SEG)).await,
+        Ok(PutOutcome::Stored)
+    );
+    let pinned = Pin {
+        uid: ours.owner_uid,
+        dev: ours.dev,
+        ino: ours.ino,
+    };
+    assert_eq!(spool.pin(SYSID), Some(pinned));
+    let spool = open_spool(&root, 1 << 30);
+    assert_eq!(spool.pin(SYSID), Some(pinned), "the pin is on disk");
+
+    let elsewhere = dir.path().join("clone");
+    let clone = PeerCluster {
+        data_dir: elsewhere.clone(),
+        ino: ours.ino + 1,
+        ..ours.clone()
+    };
+    let stranger = PeerCluster {
+        data_dir: elsewhere.clone(),
+        owner_uid: ours.owner_uid.wrapping_add(1),
+        ..ours.clone()
+    };
+    for (who, caller) in [("a clone", &clone), ("another uid", &stranger)] {
+        assert_eq!(
+            put_as(&spool, caller, 1, 4, &segment(SYSID, 1, 4, SEG)).await,
+            Err("cluster_mismatch".into()),
+            "{who}"
+        );
+        assert!(
+            !root.join(SYSID.to_string()).join(seg_name(1, 4)).exists(),
+            "{who}"
+        );
+        assert_eq!(spool.clusters()[0].data_dir, data, "{who}");
+        assert_eq!(spool.pin(SYSID), Some(pinned), "{who}");
+    }
+
+    let renamed = PeerCluster {
+        data_dir: elsewhere.clone(),
+        ..ours.clone()
+    };
+    assert_eq!(
+        put_as(&spool, &renamed, 1, 4, &segment(SYSID, 1, 4, SEG)).await,
+        Ok(PutOutcome::Stored)
+    );
+    assert_eq!(spool.clusters()[0].data_dir, elsewhere);
+    assert_eq!(spool.pin(SYSID), Some(pinned));
+}
+
+#[tokio::test]
+async fn a_spool_from_before_the_pin_pins_on_the_next_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let data = make_pgdata(dir.path(), SYSID);
+    let ours = peer_cluster_at(SYSID, &data);
+    let spool = open_spool(&root, 1 << 30);
+    assert_eq!(
+        put_as(&spool, &ours, 1, 3, &segment(SYSID, 1, 3, SEG)).await,
+        Ok(PutOutcome::Stored)
+    );
+    drop(spool);
+    let meta_path = root.join(SYSID.to_string()).join("cluster.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    meta.as_object_mut().unwrap().remove("pin");
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    let spool = open_spool(&root, 1 << 30);
+    assert_eq!(spool.pin(SYSID), None);
+    assert_eq!(
+        put_as(&spool, &ours, 1, 4, &segment(SYSID, 1, 4, SEG)).await,
+        Ok(PutOutcome::Stored)
+    );
+    assert_eq!(
+        spool.pin(SYSID),
+        Some(Pin {
+            uid: ours.owner_uid,
+            dev: ours.dev,
+            ino: ours.ino,
+        })
+    );
+    let clone = PeerCluster {
+        ino: ours.ino + 1,
+        ..ours.clone()
+    };
+    assert_eq!(
+        put_as(&spool, &clone, 1, 5, &segment(SYSID, 1, 5, SEG)).await,
+        Err("cluster_mismatch".into())
+    );
 }
 
 fn segment_with(tweak: impl FnOnce(&mut [u8])) -> Vec<u8> {

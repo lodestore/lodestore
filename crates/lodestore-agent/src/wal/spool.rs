@@ -114,11 +114,32 @@ impl Inflight {
     }
 }
 
+/// The account and the data directory that the first accepted file of a
+/// cluster came from; only they may write into its stream afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub uid: u32,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl Pin {
+    fn of(cluster: &PeerCluster) -> Pin {
+        Pin {
+            uid: cluster.owner_uid,
+            dev: cluster.dev,
+            ino: cluster.ino,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Meta {
     data_dir: String,
     seg_size: Option<u64>,
     archived: bool,
+    #[serde(default)]
+    pin: Option<Pin>,
 }
 
 struct Cluster {
@@ -166,6 +187,13 @@ pub fn now_ms() -> i64 {
 
 fn other(what: impl Into<String>) -> io::Error {
     io::Error::other(what.into())
+}
+
+fn mismatch() -> Rejection {
+    rejection(
+        code::CLUSTER_MISMATCH,
+        "this system identifier is archived from another data directory or by another user",
+    )
 }
 
 fn io_rejection(e: &io::Error) -> Rejection {
@@ -385,7 +413,7 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn load_cluster(&self, sysid: u64, create: Option<&str>) -> io::Result<Cluster> {
+    fn load_cluster(&self, sysid: u64, create: Option<&PeerCluster>) -> io::Result<Cluster> {
         let dir = open_dir_at(&*self.root, &sysid.to_string(), create.is_some())?;
         let tmp = open_dir_at(&dir, TMP, true)?;
         for name in read_names(&tmp)? {
@@ -396,19 +424,13 @@ impl Inner {
             .transpose()
             .map_err(|e| other(format!("{META} is not valid: {e}")))?;
         let (meta, write) = match (stored, create) {
-            (Some(meta), Some(data_dir)) if meta.data_dir != data_dir => (
-                Meta {
-                    data_dir: data_dir.to_string(),
-                    ..meta
-                },
-                true,
-            ),
             (Some(meta), _) => (meta, false),
-            (None, Some(data_dir)) => (
+            (None, Some(cluster)) => (
                 Meta {
-                    data_dir: data_dir.to_string(),
+                    data_dir: cluster.data_dir.to_string_lossy().into_owned(),
                     seg_size: None,
                     archived: false,
+                    pin: Some(Pin::of(cluster)),
                 },
                 true,
             ),
@@ -439,9 +461,12 @@ impl Inner {
     }
 
     /// The directories of the caller's cluster, created on first use, after
-    /// the directory has been checked for strangers.
+    /// the directory has been checked for strangers. A cluster pinned to
+    /// another account or another data directory is refused before anything
+    /// is written; one with no pin yet is pinned to the caller.
     fn enter(&self, cluster: &PeerCluster) -> Result<(Arc<OwnedFd>, Arc<OwnedFd>), Rejection> {
         let data_dir = cluster.data_dir.to_string_lossy().into_owned();
+        let caller = Pin::of(cluster);
         let known = self.lock().clusters.contains_key(&cluster.sysid);
         if !known {
             if self.lock().clusters.len() >= MAX_CLUSTERS {
@@ -451,7 +476,7 @@ impl Inner {
                 ));
             }
             let loaded = self
-                .load_cluster(cluster.sysid, Some(&data_dir))
+                .load_cluster(cluster.sysid, Some(cluster))
                 .map_err(|e| io_rejection(&e))?;
             self.lock().clusters.entry(cluster.sysid).or_insert(loaded);
         }
@@ -461,17 +486,35 @@ impl Inner {
                 .clusters
                 .get(&cluster.sysid)
                 .ok_or_else(|| rejection(code::IO, "the cluster left the spool"))?;
+            if c.meta.pin.is_some_and(|pin| pin != caller) {
+                return Err(mismatch());
+            }
             (
                 Arc::clone(&c.dir),
                 Arc::clone(&c.tmp),
                 c.meta.seg_size,
-                c.meta.data_dir != data_dir,
+                c.meta.data_dir != data_dir || c.meta.pin.is_none(),
             )
         };
         list_cluster(&dir, seg_size).map_err(|e| io_rejection(&e))?;
         if changed {
-            self.update_meta(cluster.sysid, |m| m.data_dir = data_dir)
-                .map_err(|e| io_rejection(&e))?;
+            self.update_meta(cluster.sysid, |m| {
+                if m.pin.is_none_or(|pin| pin == caller) {
+                    m.pin = Some(caller);
+                    m.data_dir = data_dir;
+                }
+            })
+            .map_err(|e| io_rejection(&e))?;
+        }
+        // Another caller may have pinned the cluster since the check above.
+        if self
+            .lock()
+            .clusters
+            .get(&cluster.sysid)
+            .and_then(|c| c.meta.pin)
+            != Some(caller)
+        {
+            return Err(mismatch());
         }
         Ok((dir, tmp))
     }
@@ -649,6 +692,11 @@ impl Spool {
 
     pub fn root(&self) -> &Path {
         &self.0.root_path
+    }
+
+    /// The account and data directory the cluster is pinned to.
+    pub fn pin(&self, sysid: u64) -> Option<Pin> {
+        self.0.lock().clusters.get(&sysid)?.meta.pin
     }
 
     /// The segment size pinned by the first segment of the cluster.

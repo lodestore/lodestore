@@ -184,6 +184,8 @@ The header names no cluster, and the agent would not believe one. The archiver s
 
 Anything else is `unknown_cluster`. Reading `/proc/<pid>/cwd` of a process of another user needs `CAP_SYS_PTRACE`, which root on a host has; an agent in a container next to PostgreSQL needs it added (`--cap-add SYS_PTRACE`), or every file is `unknown_cluster`. No SQL login of the agent is involved, so a broken login, a changed password or a restart of the agent does not stop the archive.
 
+The first accepted file of a system identifier pins it to the user id of the caller and to the data directory itself (its device and inode, not its path). From then on only that user, in that directory, archives for that system identifier: a file from another directory (a restored copy, a promoted replica, a clone) or from another user is `cluster_mismatch`, and nothing is written to the spool. The same directory under another path, after a rename or through a link, is still the same cluster. How to move a cluster to a new data directory is in [PITR for PostgreSQL](/docs/guides/postgresql-pitr/).
+
 ### Request
 
 One line of JSON ending in `\n`, at most 1024 bytes, then exactly `size` bytes of the file. Unknown fields are refused.
@@ -214,6 +216,7 @@ One line: `{"ok":true}` or `{"ok":false,"code":"...","message":"..."}`. The agen
 | `bad_header` | The first page of a segment does not match the cluster or the name |
 | `conflict` | A file of this name is in the spool, or was uploaded recently, with other contents |
 | `unknown_cluster` | The caller's working directory is not a PostgreSQL data directory of the caller's user |
+| `cluster_mismatch` | The spool already holds this system identifier for another data directory or another user. PostgreSQL keeps the file in `pg_wal` |
 | `busy` | Eight connections are open already |
 | `io` | The header or the file did not arrive whole and in time (the file has 120 seconds), a header field is unknown, or the spool holds something it should not |
 | `version` | A protocol version or operation this agent does not know |
