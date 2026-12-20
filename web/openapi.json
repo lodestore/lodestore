@@ -11853,11 +11853,11 @@
           },
           "name": {
             "type": "string",
-            "description": "The WAL file that is missing or has two contents."
+            "description": "The WAL file that is missing, has two contents or names another timeline."
           },
           "reason": {
             "type": "string",
-            "description": "`missing_segment` or `conflict`."
+            "description": "`missing_segment`, `conflict` or `timeline_mismatch` (the first page of the file names\na timeline that cannot be there)."
           },
           "tli": {
             "type": "integer",

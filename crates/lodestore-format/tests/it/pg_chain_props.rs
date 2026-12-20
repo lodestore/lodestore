@@ -22,7 +22,8 @@ use lodestore_format::pg_chain::{
     SegmentFact, Window, window,
 };
 use lodestore_format::pg_physical::{
-    HistoryEntry, Lsn, MAX_TIMELINES, backup_file_name, end_segment, seg_start, walfile_name,
+    HistoryEntry, Lsn, MAX_TIMELINES, backup_file_name, end_segment, seg_start, segno_of,
+    walfile_name,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, RngAlgorithm, TestRng, TestRunner};
@@ -63,6 +64,8 @@ struct Tally {
     incomplete: AtomicUsize,
     gap_missing: AtomicUsize,
     gap_conflict: AtomicUsize,
+    page_tli_inherited: AtomicUsize,
+    page_tli_refused: AtomicUsize,
     unusable_tli: AtomicUsize,
     multi_tli: AtomicUsize,
     ambiguous: AtomicUsize,
@@ -87,7 +90,8 @@ impl Tally {
     fn line(&self) -> String {
         format!(
             "pg_chain_props counters: cases={} restorable={} waiting={} broken={} incomplete={} \
-             gap_missing={} gap_conflict={} unusable_tli={} multi_tli={} ambiguous={} \
+             gap_missing={} gap_conflict={} page_tli_inherited={} page_tli_refused={} \
+             unusable_tli={} multi_tli={} ambiguous={} \
              zone_probes={} zone_reached={} future_labels={} hollow={} target_probes={} \
              gap_probes={} no_end={}",
             get(&self.cases),
@@ -97,6 +101,8 @@ impl Tally {
             get(&self.incomplete),
             get(&self.gap_missing),
             get(&self.gap_conflict),
+            get(&self.page_tli_inherited),
+            get(&self.page_tli_refused),
             get(&self.unusable_tli),
             get(&self.multi_tli),
             get(&self.ambiguous),
@@ -117,6 +123,28 @@ fn all_tlis(facts: &ChainFacts) -> BTreeSet<u32> {
     set.extend(facts.histories.iter().map(|h| h.tli));
     set.extend(facts.bases.iter().map(|b| b.start_tli));
     set
+}
+
+/// The timeline whose file serves `segno` on the way to `target`.
+fn serving(subject: &Subject<'_>, target: u32, segno: u64) -> Option<u32> {
+    let seg = subject.h.facts.seg_size;
+    let entries: &[HistoryEntry] = if target == 1 {
+        &[]
+    } else {
+        &subject.histories.iter().find(|(t, _)| *t == target)?.1
+    };
+    let mut found = None;
+    let mut begin = Lsn(0);
+    for e in entries {
+        if segno_of(begin, seg) <= segno {
+            found = Some(e.parent_tli);
+        }
+        begin = e.switch_lsn;
+    }
+    if segno_of(begin, seg) <= segno {
+        found = Some(target);
+    }
+    found
 }
 
 fn max_end(w: &Window) -> Option<Lsn> {
@@ -290,6 +318,7 @@ fn check_seed(seed: u64, tally: &Tally) {
             match g.reason {
                 GapReason::MissingSegment => bump(&tally.gap_missing),
                 GapReason::Conflict => bump(&tally.gap_conflict),
+                GapReason::TimelineMismatch => bump(&tally.page_tli_refused),
             }
             let before = w
                 .intervals
@@ -327,6 +356,19 @@ fn check_seed(seed: u64, tally: &Tally) {
                 Reached::Yes,
                 "{ctx}: {iv:?}"
             );
+            let seg = facts.seg_size;
+            for segno in segno_of(base.start_lsn, seg)..segno_of(iv.end_lsn, seg) {
+                let Some(t) = serving(&subject, iv.tli, segno) else {
+                    continue;
+                };
+                if facts
+                    .segments
+                    .iter()
+                    .any(|s| s.tli == t && s.segno == segno && s.page_tli < t)
+                {
+                    bump(&tally.page_tli_inherited);
+                }
+            }
             if iv.max_target_lsn < iv.start_lsn {
                 // With no segment after the stop nothing after it is
                 // archived; a stop on the start of the last segment may be
@@ -444,6 +486,8 @@ fn pg_chain_window_agrees_with_recovery_oracle() {
         ("incomplete", &tally.incomplete, 5),
         ("gap_missing", &tally.gap_missing, 50),
         ("gap_conflict", &tally.gap_conflict, 20),
+        ("page_tli_inherited", &tally.page_tli_inherited, 20),
+        ("page_tli_refused", &tally.page_tli_refused, 10),
         ("unusable_tli", &tally.unusable_tli, 10),
         ("multi_tli", &tally.multi_tli, 50),
         ("ambiguous", &tally.ambiguous, 10),
@@ -515,10 +559,21 @@ impl Fx {
         self.h.facts.segments.push(SegmentFact {
             tli,
             segno,
+            page_tli: tli,
             digest: digest(tli, segno, version),
             mtime_ms,
             batch,
         });
+        self
+    }
+
+    /// Sets the timeline of the first page of every copy of a segment.
+    fn page(&mut self, tli: u32, segno: u64, page_tli: u32) -> &mut Fx {
+        for s in &mut self.h.facts.segments {
+            if s.tli == tli && s.segno == segno {
+                s.page_tli = page_tli;
+            }
+        }
         self
     }
 
@@ -881,6 +936,64 @@ fn pg_chain_fixed_cases() {
     assert_eq!(fx.window(None).intervals[0].max_target_lsn, at(13, 200));
     assert_eq!(fx.oracle(0, 1, Some(at(13, 200))), Reached::Yes);
 
+    // 13c. The first page of a segment names its timeline. The first segment
+    // of a child may keep the timeline of its parent, which PostgreSQL wrote
+    // there before the fork; any other segment may not.
+    let fork = at(15, 512);
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=15)
+        .segs(2, 15..=18)
+        .hist(2, &[(1, fork)], 0)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .page(2, 15, 1);
+    let w = fx.window(Some(2));
+    assert_eq!(state(&w, 0), (BaseStateKind::Restorable, Some(2)));
+    assert_eq!(w.intervals[0].end_lsn, at(19, 0));
+    assert!(w.gaps.is_empty());
+    assert_eq!(fx.oracle(0, 2, Some(at(17, 0))), Reached::Yes);
+    fx.page(2, 16, 1);
+    let w = fx.window(Some(2));
+    assert_eq!(w.intervals[0].end_lsn, at(16, 0));
+    assert_eq!(w.gaps.len(), 1);
+    assert_eq!(w.gaps[0].reason, GapReason::TimelineMismatch);
+    assert_eq!(w.gaps[0].name, walfile_name(2, 16, SEG));
+    assert_eq!(fx.oracle(0, 2, Some(at(16, 0))), Reached::No);
+    fx.page(2, 16, 0);
+    let w = fx.window(Some(2));
+    assert_eq!(w.gaps[0].reason, GapReason::TimelineMismatch);
+    assert_eq!(fx.oracle(0, 2, Some(at(16, 0))), Reached::No);
+
+    // 13d. Timeline 4 forks from 2, which forked from 1; 3 is a sibling. On
+    // the first segment of 4 the page may name 4 or 2, the timeline serving
+    // the segment before; not 3, which is not in its history, nor 1, which is
+    // below the timeline serving the segment before.
+    let (f1, f2) = (at(12, 512), at(14, 512));
+    for (page_tli, usable) in [(4, true), (2, true), (3, false), (1, false), (0, false)] {
+        let mut fx = Fx::new();
+        fx.segs(1, 10..=12)
+            .segs(2, 12..=14)
+            .segs(3, 12..=13)
+            .segs(4, 14..=17)
+            .hist(2, &[(1, f1)], 0)
+            .hist(3, &[(1, f1)], 0)
+            .hist(4, &[(1, f1), (2, f2)], 0)
+            .base(0, 1, at(10, 100), at(11, 200))
+            .page(4, 14, page_tli);
+        let w = fx.window(Some(4));
+        let ctx = format!("page timeline {page_tli}");
+        assert_eq!(state(&w, 0).0, BaseStateKind::Restorable, "{ctx}");
+        if usable {
+            assert_eq!(w.intervals[0].end_lsn, at(18, 0), "{ctx}");
+            assert!(w.gaps.is_empty(), "{ctx}");
+            assert_eq!(fx.oracle(0, 4, Some(at(16, 0))), Reached::Yes, "{ctx}");
+        } else {
+            assert_eq!(w.intervals[0].end_lsn, at(14, 0), "{ctx}");
+            assert_eq!(w.gaps[0].reason, GapReason::TimelineMismatch, "{ctx}");
+            assert_eq!(w.gaps[0].name, walfile_name(4, 14, SEG), "{ctx}");
+            assert_eq!(fx.oracle(0, 4, Some(at(14, 0))), Reached::No, "{ctx}");
+        }
+    }
+
     // 14. Times are marks: a modification time after the verification of its
     // batch is cut to it, and the mark of a segment never goes back.
     let mut fx = Fx::new();
@@ -923,6 +1036,7 @@ fn window_survives_hostile_facts() {
     fx.h.facts.segments.push(SegmentFact {
         tli: 1,
         segno: u64::MAX,
+        page_tli: 7,
         digest: [0; 32],
         mtime_ms: i64::MIN,
         batch: 77,
@@ -930,6 +1044,7 @@ fn window_survives_hostile_facts() {
     fx.h.facts.segments.push(SegmentFact {
         tli: 0,
         segno: 0,
+        page_tli: 0,
         digest: [1; 32],
         mtime_ms: i64::MAX,
         batch: 0,
@@ -976,10 +1091,11 @@ fn junk_facts() -> impl Strategy<Value = ChainFacts> {
     let lsn = prop_oneof![Just(0u64), any::<u64>(), 0u64..(64 << 20)].prop_map(Lsn);
     let tli = prop_oneof![Just(0u32), 1u32..5, any::<u32>()];
     let segno = prop_oneof![0u64..40, any::<u64>()];
-    let segment = (tli.clone(), segno, 0u8..3, 0u32..3, any::<i64>()).prop_map(
-        |(tli, segno, d, batch, mtime_ms)| SegmentFact {
+    let segment = (tli.clone(), segno, 0u32..6, 0u8..3, 0u32..3, any::<i64>()).prop_map(
+        |(tli, segno, page_tli, d, batch, mtime_ms)| SegmentFact {
             tli,
             segno,
+            page_tli,
             digest: digest(tli, segno, d),
             mtime_ms,
             batch,
@@ -1075,6 +1191,7 @@ fn million(count: u64) -> (ChainFacts, Lsn) {
     let seg = |tli: u32, segno: u64| SegmentFact {
         tli,
         segno,
+        page_tli: tli,
         digest: digest(tli, segno, 0),
         mtime_ms: i64::try_from(segno).unwrap_or(0),
         batch: 0,

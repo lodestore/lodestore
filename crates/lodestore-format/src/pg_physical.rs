@@ -284,7 +284,9 @@ pub enum HeaderMismatch {
 ///
 /// The page's timeline may be lower than the name's: the first segment of a
 /// timeline starts as a copy of the parent's last one, and PostgreSQL itself
-/// only requires timelines not to go back from page to page.
+/// only requires timelines not to go back from page to page. Where a lower
+/// page timeline is legitimate, the recovery window (`pg_chain`) decides with
+/// the history at hand.
 pub fn check_segment_header(
     h: &LongPageHeader,
     name: &WalName,
