@@ -518,26 +518,33 @@ fn wal_candidates(inputs: &Inputs, now_ms: i64, thresholds: &Thresholds, out: &m
     }
 }
 
-/// Why a stream's chain deserves an alert, with the file the gap is about. Nothing while WAL
-/// batches of the stream are still in verification: a gap may be a batch not yet read.
+/// Why a stream's chain deserves an alert, with the file the gap is about. A gap waits while a
+/// WAL batch queued no later than the gap was seen is still in verification (it may be that
+/// batch not yet read), a base that waits for WAL or is broken while one queued no later than
+/// the base was checked is. A batch queued after that could not have prevented the finding, and
+/// `pending_since_ms` counts only batches of the last hour, so a stuck check hides nothing.
 fn chain_gap(
     c: &ChainFinding,
     now_ms: i64,
     grace_ms: i64,
 ) -> Option<(&'static str, Option<String>)> {
-    if c.pending_verification > 0 {
-        return None;
-    }
+    let waits_for = |at: i64| c.pending_since_ms.is_some_and(|since| since <= at);
     if let Some((name, seen)) = &c.gap
         && now_ms - seen > grace_ms
+        && !waits_for(*seen)
     {
         return Some(("gap", Some(name.clone())));
     }
+    let checked = |at: i64| c.newest_base_checked_ms.unwrap_or(at);
     match c.newest_base {
-        Some((BaseStateKind::WaitingWal, at)) if now_ms - at > grace_ms => {
+        Some((BaseStateKind::WaitingWal, at))
+            if now_ms - at > grace_ms && !waits_for(checked(at)) =>
+        {
             Some(("base_waiting", None))
         }
-        Some((BaseStateKind::Broken, at)) if now_ms - at > grace_ms => Some(("base_broken", None)),
+        Some((BaseStateKind::Broken, at)) if now_ms - at > grace_ms && !waits_for(checked(at)) => {
+            Some(("base_broken", None))
+        }
         _ => None,
     }
 }
@@ -1214,7 +1221,8 @@ mod tests {
             ambiguous_leaves: Vec::new(),
             gap: None,
             newest_base: Some((BaseStateKind::Restorable, NOW - HOUR)),
-            pending_verification: 0,
+            pending_since_ms: None,
+            newest_base_checked_ms: None,
             digest_conflict: None,
         };
         change(&mut finding);
@@ -1390,18 +1398,47 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_alerts_after_the_grace_unless_batches_are_in_verification() {
+    fn a_gap_alerts_after_the_grace_unless_earlier_batches_are_in_verification() {
         let gap = |ago: i64| Some(("000000010000000000000007".to_string(), NOW - ago));
         let out = wal(vec![], vec![chain(|c| c.gap = gap(20 * MINUTE))]);
         assert_eq!(keys(&out), ["wal_chain_gap:h1:7300000000000000001"]);
         assert_eq!(out[0].severity, Severity::Warning);
         assert!(crate::alerts::text::detail(&out[0]).contains("000000010000000000000007"),);
         assert!(wal(vec![], vec![chain(|c| c.gap = gap(5 * MINUTE))]).is_empty());
-        let verifying = chain(|c| {
-            c.gap = gap(20 * MINUTE);
-            c.pending_verification = 1;
-        });
-        assert!(wal(vec![], vec![verifying]).is_empty());
+        let verifying = |queued: i64| {
+            chain(move |c| {
+                c.gap = gap(20 * MINUTE);
+                c.pending_since_ms = Some(NOW - queued);
+            })
+        };
+        assert!(wal(vec![], vec![verifying(25 * MINUTE)]).is_empty());
+        assert!(wal(vec![], vec![verifying(20 * MINUTE)]).is_empty());
+        assert_eq!(
+            keys(&wal(vec![], vec![verifying(MINUTE)])),
+            ["wal_chain_gap:h1:7300000000000000001"],
+            "a batch queued after the gap was seen cannot close it"
+        );
+    }
+
+    #[test]
+    fn a_stuck_base_waits_only_for_batches_queued_before_it_was_checked() {
+        for state in [BaseStateKind::WaitingWal, BaseStateKind::Broken] {
+            let base = |queued: i64, checked: Option<i64>| {
+                chain(move |c| {
+                    c.newest_base = Some((state, NOW - 30 * MINUTE));
+                    c.newest_base_checked_ms = checked.map(|ago| NOW - ago);
+                    c.pending_since_ms = Some(NOW - queued);
+                })
+            };
+            assert!(wal(vec![], vec![base(25 * MINUTE, Some(20 * MINUTE))]).is_empty());
+            assert_eq!(
+                wal(vec![], vec![base(10 * MINUTE, Some(20 * MINUTE))]).len(),
+                1,
+                "{state:?}: a batch queued after the base was checked"
+            );
+            assert!(wal(vec![], vec![base(35 * MINUTE, None)]).is_empty());
+            assert_eq!(wal(vec![], vec![base(25 * MINUTE, None)]).len(), 1);
+        }
     }
 
     #[test]

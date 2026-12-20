@@ -724,6 +724,51 @@ async fn attest_verify_gives_up_after_retry_window() {
     }
 }
 
+/// The agent drops the files of a WAL batch once it is acknowledged, before
+/// the server checks it: a check that cannot run is tried again past the hour
+/// instead of leaving a hole in the archive for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_batch_is_retried_past_the_hour() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let keys = env.server_keys().await;
+        put_attestation(&env.store, &keys, &[], &[], Vec::new(), &mut Entropy::os())
+            .await
+            .unwrap();
+        env.pg_job("j1", HOST, PG_WAL, wal(vec![seg(1, 3), seg(1, 4)]))
+            .await;
+
+        env.verify("j1").await;
+        let retries = env.events("j1", "verification_retry").await;
+        assert_eq!(retries.len(), 1, "[{}]", backend.name());
+        assert!(
+            retries[0].contains("keeps trying until it can"),
+            "{}",
+            retries[0]
+        );
+
+        sqlx::query(
+            "UPDATE job_events SET at = at - 3600001 WHERE job_id = 'j1' AND kind = 'verification_retry'",
+        )
+        .execute(env.pool())
+        .await
+        .unwrap();
+        env.verify("j1").await;
+
+        assert_eq!(
+            env.column("j1", "verify_state").await.as_deref(),
+            Some("pending"),
+            "[{}] {:?}",
+            backend.name(),
+            env.column("j1", "error_message").await
+        );
+        assert_eq!(env.column("j1", "state").await.unwrap(), "succeeded");
+        let wait = env.verify_next_at("j1").await.unwrap() - now_ms();
+        assert!((0..=600_000).contains(&wait), "{wait}");
+        env.ts.stop().await;
+    }
+}
+
 /// A job whose store keeps failing is tried again after a pause that grows
 /// but stays inside the one-hour window, and fails when the window ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

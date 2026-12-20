@@ -13,6 +13,7 @@ use super::evaluate::{GONE_AFTER_MS, GONE_WINDOW_MS};
 use super::model::{AlertFacts, AlertType, HostFacts, PairFacts, SnapshotFacts, overdue_limit};
 use crate::agent_update::reached;
 use crate::catalog::pg_chain::{ArchiveFacts, WindowSummary, refresh_window};
+use crate::maintenance::attest::verify::VERIFY_RETRY_WINDOW;
 use crate::maintenance::check::CheckLevel;
 use crate::policies::matching::AgentRow;
 use crate::sources;
@@ -73,8 +74,12 @@ pub struct ChainFinding {
     pub gap: Option<(String, i64)>,
     /// The state and the time of the newest base of the stream.
     pub newest_base: Option<(BaseStateKind, i64)>,
-    /// WAL batches of the stream whose verification has not finished.
-    pub pending_verification: u32,
+    /// When the oldest WAL batch of the stream still in verification was queued, counting only
+    /// batches queued within the last hour (the server's clock, like `gap`).
+    pub pending_since_ms: Option<i64>,
+    /// When the server checked the newest base, while that base waits for WAL or is broken;
+    /// the time of the base when its snapshot has no check time.
+    pub newest_base_checked_ms: Option<i64>,
     /// A file name that two batches of the stream hold with different contents.
     pub digest_conflict: Option<String>,
 }
@@ -306,7 +311,7 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     watch_guests(state, &sources, &mut inputs, now_ms).await?;
     watch_plugins(&sources, &mut inputs, now_ms);
     inputs.archives = archive_findings(state).await?;
-    inputs.chains = chain_findings(state).await?;
+    inputs.chains = chain_findings(state, now_ms).await?;
     Ok(inputs)
 }
 
@@ -346,7 +351,7 @@ async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding
 }
 
 /// One finding per stream from the stored window summary, never from the chain itself.
-async fn chain_findings(state: &AppState) -> anyhow::Result<Vec<ChainFinding>> {
+async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
     let streams = sqlx::query(
         "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
          w.facts_version AS have, w.summary_json, w.gap_seen_at FROM pg_streams s \
@@ -358,10 +363,13 @@ async fn chain_findings(state: &AppState) -> anyhow::Result<Vec<ChainFinding>> {
     .fetch_all(&state.db.pool)
     .await
     .context("reading the PostgreSQL streams")?;
+    let window_ms = i64::try_from(VERIFY_RETRY_WINDOW.as_millis()).unwrap_or(i64::MAX);
     let pending: HashMap<(String, String), i64> = sqlx::query(
-        "SELECT host_id, source_ref, COUNT(*) AS n FROM jobs WHERE source = 'wal' \
-         AND verify_state IN ('pending', 'running') GROUP BY host_id, source_ref",
+        "SELECT host_id, source_ref, MIN(queued_at) AS n FROM jobs WHERE source = 'wal' \
+         AND verify_state IN ('pending', 'running') AND queued_at > $1 \
+         GROUP BY host_id, source_ref",
     )
+    .bind(now_ms.saturating_sub(window_ms))
     .fetch_all(&state.db.pool)
     .await
     .context("counting the WAL batches in verification")?
@@ -422,12 +430,35 @@ async fn chain_findings(state: &AppState) -> anyhow::Result<Vec<ChainFinding>> {
             _ => continue,
         };
         let key = (host_id.clone(), format!("postgres-wal/{sysid}"));
-        let newest_base = summary
+        let newest = summary
             .bases
             .iter()
             .zip(&summary.window.bases)
-            .max_by_key(|(meta, _)| meta.time_ms)
-            .map(|(meta, base)| (base.state, meta.time_ms));
+            .zip(&summary.index.bases)
+            .max_by_key(|((meta, _), _)| meta.time_ms);
+        let newest_base = newest.map(|((meta, base), _)| (base.state, meta.time_ms));
+        let newest_base_checked_ms = match newest {
+            Some(((meta, base), snapshot))
+                if matches!(
+                    base.state,
+                    BaseStateKind::WaitingWal | BaseStateKind::Broken
+                ) =>
+            {
+                let checked: Option<i64> = sqlx::query(
+                    "SELECT verified_at FROM snapshots WHERE id = $1 AND repository_id = $2",
+                )
+                .bind(snapshot)
+                .bind(&repository_id)
+                .fetch_optional(&state.db.pool)
+                .await
+                .context("reading when the newest base was checked")?
+                .map(|row| row.try_get::<Option<i64>, _>("verified_at"))
+                .transpose()?
+                .flatten();
+                Some(checked.unwrap_or(meta.time_ms))
+            }
+            _ => None,
+        };
         out.push(ChainFinding {
             gap: summary
                 .chain_gap()
@@ -440,9 +471,8 @@ async fn chain_findings(state: &AppState) -> anyhow::Result<Vec<ChainFinding>> {
                 Vec::new()
             },
             newest_base,
-            pending_verification: pending
-                .get(&key)
-                .map_or(0, |n| u32::try_from(*n).unwrap_or(u32::MAX)),
+            pending_since_ms: pending.get(&key).copied(),
+            newest_base_checked_ms,
             digest_conflict: conflicts.get(&(host_id.clone(), sysid.clone())).cloned(),
             host_id,
             sysid,
