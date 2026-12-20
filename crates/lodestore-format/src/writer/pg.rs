@@ -320,6 +320,11 @@ pub struct PgBaseBackup {
     /// Files outside PGDATA that the server reads (`postgresql.conf` of a
     /// packaged install), stored by their file name below `config/`.
     pub config_files: Vec<PathBuf>,
+    /// The account of the cluster (not root). The base copies only what it
+    /// can read: the data directory and every tablespace must be its own, a
+    /// config file its own or readable by its group (`owner_gid`) or by all.
+    pub owner_uid: u32,
+    pub owner_gid: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +333,8 @@ pub enum PgBaseProblemKind {
     TooLarge,
     /// A symbolic link or a file that is not regular.
     UnsupportedType,
+    /// A root or a config file the account of the cluster cannot read.
+    NotOwned,
     Other,
 }
 
@@ -337,6 +344,7 @@ impl fmt::Display for PgBaseProblemKind {
             PgBaseProblemKind::Unreadable => "unreadable",
             PgBaseProblemKind::TooLarge => "too large",
             PgBaseProblemKind::UnsupportedType => "not a regular file or a directory",
+            PgBaseProblemKind::NotOwned => "not readable by the account of the cluster",
             PgBaseProblemKind::Other => "not stored",
         })
     }
@@ -406,6 +414,15 @@ impl PgWalk {
         }
     }
 
+    fn not_owned(&mut self, path: &[u8]) {
+        if self.problems.len() < MAX_ISSUES {
+            self.problems.push(PgBaseProblem {
+                path: path.to_vec(),
+                kind: PgBaseProblemKind::NotOwned,
+            });
+        }
+    }
+
     /// The base cannot come out whole any more, so the walk stops.
     pub(super) fn doomed(&self) -> bool {
         !self.problems.is_empty()
@@ -434,7 +451,15 @@ fn open_dir_path(path: &Path) -> Result<OwnedFd> {
     Ok(fd)
 }
 
-fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Whether the account `uid`/`gid` may read a file of this owner and mode:
+/// its own, readable by all, or readable by its group.
+fn readable_by(owner: u32, group: u32, mode: u32, uid: u32, gid: u32) -> bool {
+    owner == uid || mode & 0o004 != 0 || (group == gid && mode & 0o040 != 0)
+}
+
+/// The bytes of a config file, or `None` when the account of the cluster
+/// could not read it. The check is on the descriptor that is read.
+fn read_config(path: &Path, uid: u32, gid: u32) -> std::io::Result<Option<Vec<u8>>> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -445,6 +470,9 @@ fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(invalid("not a regular file"));
     }
+    if !readable_by(st.st_uid, st.st_gid, st.st_mode.into(), uid, gid) {
+        return Ok(None);
+    }
     let mut bytes = Vec::new();
     File::from(fd)
         .take(MAX_CONFIG_FILE_BYTES + 1)
@@ -452,7 +480,7 @@ fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
     if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
         return Err(invalid("larger than 8 MiB"));
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// What the walk of a base leaves for the second step.
@@ -706,14 +734,27 @@ impl<S: BlobStore> Writer<S> {
                 )));
             }
         }
+        if base.owner_uid == 0 {
+            return Err(Error::InvalidInput(
+                "the account of a cluster is not root".into(),
+            ));
+        }
         let mut meta = base.meta;
         meta.insert(META_PG_LAYOUT.to_owned(), PG_LAYOUT_VERSION.to_owned());
 
+        let mut pg = PgWalk::new();
         let data_fd = open_dir_path(&base.data_dir)?;
         let data_st = fstat(&data_fd)?;
+        if data_st.st_uid != base.owner_uid {
+            pg.not_owned(DATA_PATH);
+        }
         let mut tablespace_fds = Vec::with_capacity(base.tablespaces.len());
         for (oid, path) in &base.tablespaces {
-            tablespace_fds.push((*oid, open_dir_path(path)?));
+            let fd = open_dir_path(path)?;
+            if fstat(&fd)?.st_uid != base.owner_uid {
+                pg.not_owned(&[TABLESPACES_PATH, b"/", oid.to_string().as_bytes()].concat());
+            }
+            tablespace_fds.push((*oid, fd));
         }
         let started = options.time.unwrap_or_else(now);
         let parent = options
@@ -730,16 +771,22 @@ impl<S: BlobStore> Writer<S> {
         let mut run = Session::new(self, progress);
         run.apply(&mut options);
         run.force_rescan = true;
-        run.pg = Some(PgWalk::new());
-        let walked = run
-            .walk_base(
+        // A root the account of the cluster does not own is not walked at all.
+        let doomed = pg.doomed();
+        run.pg = Some(pg);
+        let walked = if doomed {
+            Err(Error::Interrupted)
+        } else {
+            run.walk_base(
                 &data_fd,
                 &data_st,
                 &tablespace_fds,
                 &base.config_files,
+                (base.owner_uid, base.owner_gid),
                 started,
             )
-            .await;
+            .await
+        };
         let walked = match walked {
             Ok(walked) => walked,
             Err(Error::Interrupted)
@@ -785,6 +832,7 @@ impl<S: BlobStore> Session<'_, '_, S> {
         data_st: &Stat,
         tablespaces: &[(u32, OwnedFd)],
         config_files: &[PathBuf],
+        (uid, gid): (u32, u32),
         started: pb::Timestamp,
     ) -> Result<Walked> {
         let mut walked = Walked::default();
@@ -830,10 +878,15 @@ impl<S: BlobStore> Session<'_, '_, S> {
         let mut files = Vec::new();
         for path in config_files {
             let shown = path.as_os_str().as_bytes();
-            match read_config(path) {
-                Ok(bytes) => {
+            match read_config(path, uid, gid) {
+                Ok(Some(bytes)) => {
                     let name = path.file_name().map(OsStrExt::as_bytes).unwrap_or_default();
                     files.push(self.config_file(name, &bytes, started).await?);
+                }
+                Ok(None) => {
+                    if let Some(pg) = self.pg.as_mut() {
+                        pg.not_owned(shown);
+                    }
                 }
                 Err(e) => self.issue(false, pb::IssueKind::Unreadable, shown, e.to_string()),
             }
@@ -864,5 +917,24 @@ impl<S: BlobStore> Session<'_, '_, S> {
             return Some(Error::Interrupted);
         }
         Deadline::check(self.deadline).err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readable_by;
+
+    #[test]
+    fn a_config_file_is_read_only_when_the_account_of_the_cluster_could() {
+        let (uid, gid) = (999, 998);
+        assert!(readable_by(uid, 0, 0o600, uid, gid), "its own");
+        assert!(!readable_by(0, 0, 0o600, uid, gid), "root only");
+        assert!(!readable_by(0, 0, 0o640, uid, gid), "another group");
+        assert!(readable_by(0, gid, 0o640, uid, gid), "its group");
+        assert!(
+            !readable_by(0, gid, 0o600, uid, gid),
+            "its group, no read bit"
+        );
+        assert!(readable_by(0, 0, 0o644, uid, gid), "readable by all");
     }
 }

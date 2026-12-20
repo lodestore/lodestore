@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -24,9 +24,12 @@ use super::physical::{
 use crate::db::{Refused, refuse};
 use crate::jobs::{JobCtx, StopFlag, db_backup, own_shards, runner};
 use crate::wal::batch::WaitError;
+use crate::wal::peer;
+use crate::wal::spool::Pin;
 
 pub(crate) const WAL_NOT_ARCHIVED: &str = "pg_base_wal_not_archived";
 pub(crate) const BASE_INCOMPLETE: &str = "pg_base_incomplete";
+pub(crate) const DATA_DIR_UNTRUSTED: &str = "pg_data_dir_untrusted";
 
 /// `archive_timeout` (60 s when it is off or short) for the server to switch
 /// to the segment that holds the end of the backup, a minute for the archive
@@ -109,6 +112,52 @@ fn walk_failed(ctx: &JobCtx, deadline: Deadline, e: Error) -> Refused {
     }
 }
 
+/// The data directory PostgreSQL names, made canonical, and the account of
+/// the cluster (`uid`, `gid` of its owner): not root, holding `pg_control` of
+/// `sysid`, and the directory the WAL of `sysid` is pinned to, if it is.
+fn check_data_dir(
+    data_directory: &Path,
+    sysid: u64,
+    pin: Option<Pin>,
+) -> Result<(PathBuf, u32, u32), Refused> {
+    use std::os::unix::fs::MetadataExt;
+    let untrusted = |why: &str| {
+        refuse(
+            DATA_DIR_UNTRUSTED,
+            &format!(
+                "The data directory PostgreSQL names ({}) {why}, so the agent does not back it up as root.",
+                data_directory.display()
+            ),
+        )
+    };
+    let canonical = std::fs::canonicalize(data_directory)
+        .map_err(|e| untrusted(&format!("cannot be resolved: {e}")))?;
+    let st =
+        std::fs::metadata(&canonical).map_err(|e| untrusted(&format!("cannot be read: {e}")))?;
+    if st.uid() == 0 {
+        return Err(untrusted("belongs to root"));
+    }
+    let found = peer::resolve_dir(&canonical, st.uid())
+        .map_err(|e| untrusted(&format!("is not a data directory: {}", e.0)))?;
+    if found.sysid != sysid {
+        return Err(untrusted(&format!(
+            "holds the system identifier {}, not {sysid}",
+            found.sysid
+        )));
+    }
+    let here = Pin {
+        uid: found.owner_uid,
+        dev: found.dev,
+        ino: found.ino,
+    };
+    if pin.is_some_and(|pin| pin != here) {
+        return Err(untrusted(
+            "is not the directory or the account that archives the WAL of this cluster",
+        ));
+    }
+    Ok((canonical, st.uid(), st.gid()))
+}
+
 fn path_of(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes))
 }
@@ -135,6 +184,8 @@ pub(crate) async fn backup(
     let expected = expected_command(ctx)?;
     let (mut session, pre) =
         physical::open_server(ctx.paths(), ctx.db(), server_id, &expected).await?;
+    let (data_dir, owner_uid, owner_gid) =
+        check_data_dir(&pre.data_directory, sysid, wal.pin(sysid))?;
     let mut writer = db_backup::open_job_writer(ctx, spec).await?;
 
     let timeout = session.start_timeout();
@@ -183,9 +234,11 @@ pub(crate) async fn backup(
             PgBaseBackup {
                 key: key.clone(),
                 meta,
-                data_dir: pre.data_directory.clone(),
+                data_dir,
                 tablespaces,
                 config_files,
+                owner_uid,
+                owner_gid,
             },
             BackupOptions {
                 tags: spec.tags.clone(),
@@ -208,7 +261,7 @@ pub(crate) async fn backup(
         return Err(refuse(
             BASE_INCOMPLETE,
             &format!(
-                "The base backup would be incomplete, so no snapshot was written ({count} problem{} found, the first: {first}). A link or a file that is not regular in the data directory or a tablespace, or a file the agent cannot read, makes a base unusable.",
+                "The base backup would be incomplete, so no snapshot was written ({count} problem{} found, the first: {first}). A link or a file that is not regular in the data directory or a tablespace, a file the agent cannot read, or a tablespace or a config file the account of the cluster cannot read, makes a base unusable.",
                 if count == 1 { "" } else { "s" }
             ),
         ));
@@ -308,6 +361,68 @@ mod tests {
         .unwrap_err();
         assert_eq!(refused.error_code, PG_ARCHIVE_NOT_CONFIGURED);
         assert!(refused.error_message.contains("wal.sock"), "{refused:?}");
+    }
+
+    #[test]
+    fn only_a_data_directory_of_the_cluster_is_backed_up() {
+        use std::os::unix::fs::MetadataExt;
+        const SYSID: u64 = 7_301_234_567_890_123_456;
+        let code = |r: Result<(PathBuf, u32, u32), Refused>| r.map_err(|e| e.error_code);
+        assert_eq!(
+            code(check_data_dir(Path::new("/"), SYSID, None)),
+            Err(DATA_DIR_UNTRUSTED.to_string()),
+            "root's own directory"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("main");
+        std::fs::create_dir_all(data.join("global")).unwrap();
+        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        let mut control = SYSID.to_le_bytes().to_vec();
+        control.resize(64, 0);
+        std::fs::write(data.join("global/pg_control"), &control).unwrap();
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(&data, Some(65534), Some(65534)).unwrap();
+        }
+        let st = std::fs::metadata(&data).unwrap();
+        let canonical = std::fs::canonicalize(&data).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        assert_eq!(
+            code(check_data_dir(&link, SYSID, None)),
+            Ok((canonical.clone(), st.uid(), st.gid())),
+            "through a link, as PostgreSQL may name it"
+        );
+        assert_eq!(
+            code(check_data_dir(&data, SYSID + 1, None)),
+            Err(DATA_DIR_UNTRUSTED.to_string()),
+            "another cluster"
+        );
+        let pin = Pin {
+            uid: st.uid(),
+            dev: st.dev(),
+            ino: st.ino(),
+        };
+        assert_eq!(
+            code(check_data_dir(&data, SYSID, Some(pin))),
+            Ok((canonical, st.uid(), st.gid()))
+        );
+        for other in [
+            Pin {
+                ino: st.ino() + 1,
+                ..pin
+            },
+            Pin {
+                uid: st.uid() + 1,
+                ..pin
+            },
+        ] {
+            assert_eq!(
+                code(check_data_dir(&data, SYSID, Some(other))),
+                Err(DATA_DIR_UNTRUSTED.to_string()),
+                "{other:?}"
+            );
+        }
     }
 
     #[test]

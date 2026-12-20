@@ -1431,7 +1431,7 @@ mod writer_and_checker {
 mod base_writer {
     use std::collections::BTreeSet;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
@@ -1502,6 +1502,10 @@ mod base_writer {
         }
         put(&config, b"listen_addresses = '*'\n");
         fs::set_permissions(&pgdata, fs::Permissions::from_mode(0o700)).unwrap();
+        if rustix::process::geteuid().is_root() {
+            // The account of a cluster is never root.
+            give_away(tmp.path(), ACCOUNT);
+        }
         Cluster {
             repo: tmp.path().join("repo"),
             _tmp: tmp,
@@ -1511,13 +1515,27 @@ mod base_writer {
         }
     }
 
+    const ACCOUNT: u32 = 65534;
+
+    fn give_away(path: &Path, id: u32) {
+        std::os::unix::fs::lchown(path, Some(id), Some(id)).unwrap();
+        if fs::symlink_metadata(path).unwrap().is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                give_away(&entry.unwrap().path(), id);
+            }
+        }
+    }
+
     fn base(c: &Cluster) -> PgBaseBackup {
+        let owner = fs::metadata(&c.pgdata).unwrap();
         PgBaseBackup {
             key: SourceKey::postgres_cluster(SPIKE_SYSID).unwrap(),
             meta: Meta::from([("server_version".to_string(), "16.4".to_string())]),
             data_dir: c.pgdata.clone(),
             tablespaces: vec![(TS_OID, c.tablespace.clone())],
             config_files: vec![c.config.clone()],
+            owner_uid: owner.uid(),
+            owner_gid: owner.gid(),
         }
     }
 
@@ -1718,6 +1736,110 @@ mod base_writer {
             assert!(refused.to_string().contains("incomplete"), "{refused}");
             assert_eq!(snapshots(&store).await, 0, "{shown}");
         }
+    }
+
+    /// The problems of a base that is refused, and how much of it was read.
+    async fn refused(base: PgBaseBackup) -> (Vec<(String, PgBaseProblemKind)>, u64) {
+        let repo = tempfile::tempdir().unwrap();
+        let store = init_repo(&repo.path().join("repo")).await;
+        let mut w = writer(&store).await;
+        let pending = w
+            .backup_pg_base(base, BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        let problems = pending
+            .problems()
+            .iter()
+            .map(|p| (String::from_utf8_lossy(&p.path).into_owned(), p.kind))
+            .collect();
+        let files = pending.stats().bytes_read + pending.stats().files_new;
+        let refused = pending.commit(&mut w).await.unwrap_err();
+        assert!(refused.to_string().contains("incomplete"), "{refused}");
+        assert_eq!(snapshots(&store).await, 0);
+        (problems, files)
+    }
+
+    #[tokio::test]
+    async fn a_base_reads_nothing_of_a_data_directory_of_another_account() {
+        let c = cluster(false);
+        let mut b = base(&c);
+        b.owner_uid += 1;
+        let (problems, files) = refused(b).await;
+        assert_eq!(
+            problems,
+            vec![
+                ("/data".to_string(), PgBaseProblemKind::NotOwned),
+                (
+                    format!("/tablespaces/{TS_OID}"),
+                    PgBaseProblemKind::NotOwned
+                ),
+            ]
+        );
+        assert_eq!(files, 0, "nothing was read");
+    }
+
+    #[tokio::test]
+    async fn a_base_reads_nothing_of_a_tablespace_of_another_account() {
+        let c = cluster(false);
+        let mut b = base(&c);
+        b.tablespaces = vec![(TS_OID, PathBuf::from("/"))];
+        let (problems, files) = refused(b).await;
+        assert_eq!(
+            problems,
+            vec![(
+                format!("/tablespaces/{TS_OID}"),
+                PgBaseProblemKind::NotOwned
+            )]
+        );
+        assert_eq!(files, 0, "nothing was read");
+    }
+
+    #[tokio::test]
+    async fn a_base_takes_only_the_config_files_the_account_can_read() {
+        let hidden = ["/etc/shadow", "/etc/master.passwd", "/etc/sudoers"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| {
+                fs::symlink_metadata(p)
+                    .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o004 == 0)
+            })
+            .expect("a root file that not everyone can read");
+        let c = cluster(false);
+        let mut b = base(&c);
+        b.config_files = vec![hidden.clone()];
+        let (problems, _) = refused(b).await;
+        // Only root opens the file at all; anyone else is refused by the open.
+        let kind = if rustix::process::geteuid().is_root() {
+            PgBaseProblemKind::NotOwned
+        } else {
+            PgBaseProblemKind::Unreadable
+        };
+        assert_eq!(problems, vec![(hidden.display().to_string(), kind)]);
+
+        let c = cluster(false);
+        let mut b = base(&c);
+        b.config_files = vec![c.config.clone(), PathBuf::from("/etc/hosts")];
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let pending = w
+            .backup_pg_base(b, BackupOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert!(pending.problems().is_empty(), "{:?}", pending.problems());
+    }
+
+    #[tokio::test]
+    async fn a_base_of_root_is_refused() {
+        let c = cluster(false);
+        let mut b = base(&c);
+        b.owner_uid = 0;
+        let store = init_repo(&c.repo).await;
+        let mut w = writer(&store).await;
+        let refused = w
+            .backup_pg_base(b, BackupOptions::default(), &|_| {})
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("not root"), "{refused}");
     }
 
     #[tokio::test]

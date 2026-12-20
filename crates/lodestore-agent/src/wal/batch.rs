@@ -21,7 +21,7 @@ use lodestore_proto::agent::v1::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::spool::{Inflight, PendingFile, Spool, now_ms};
+use super::spool::{Inflight, PendingFile, Pin, Spool, now_ms};
 use crate::db::recovery::JobState;
 use crate::jobs::db_backup::StopFlag;
 use crate::jobs::runner::{
@@ -153,6 +153,11 @@ impl WalBatcher {
     /// Whether the spool is on the filesystem of the cluster's `pg_wal`.
     pub fn same_fs(&self, sysid: u64) -> Option<bool> {
         self.spool.same_fs(sysid)
+    }
+
+    /// The account and data directory the WAL of `sysid` is pinned to.
+    pub fn pin(&self, sysid: u64) -> Option<Pin> {
+        self.spool.pin(sysid)
     }
 
     /// Waits until each of `names` is in the repository, as the journal
