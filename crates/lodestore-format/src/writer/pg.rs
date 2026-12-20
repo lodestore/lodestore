@@ -470,7 +470,7 @@ fn read_config(path: &Path, uid: u32, gid: u32) -> std::io::Result<Option<Vec<u8
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(invalid("not a regular file"));
     }
-    if !readable_by(st.st_uid, st.st_gid, st.st_mode.into(), uid, gid) {
+    if !readable_by(st.st_uid, st.st_gid, crate::fs::conv(st.st_mode), uid, gid) {
         return Ok(None);
     }
     let mut bytes = Vec::new();

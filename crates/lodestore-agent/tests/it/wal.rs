@@ -379,9 +379,11 @@ async fn nothing_but_a_cluster_of_the_callers_uid_archives() {
 async fn the_real_helper_is_found_by_its_working_directory() {
     let dir = short_socket_dir();
     let data = make_pgdata(dir.path(), SYSID);
-    let mut hooks = Hooks::default();
-    hooks.postgres_group = Arc::new(|| Some(0));
-    hooks.free_space = generous();
+    let hooks = Hooks {
+        postgres_group: Arc::new(|| Some(0)),
+        free_space: generous(),
+        ..Hooks::default()
+    };
     let rig = Rig::start_in(dir, data, hooks, 1 << 30).await;
     let name = seg_name(1, 3);
     std::fs::write(
@@ -1272,9 +1274,11 @@ async fn the_socket_belongs_to_the_group_and_a_foreign_uid_is_refused() {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let data = make_pgdata(dir.path(), SYSID);
     let bin = crate::common::agent_bin_in(dir.path());
-    let mut hooks = Hooks::default();
-    hooks.postgres_group = Arc::new(|| Some(OTHER));
-    hooks.free_space = generous();
+    let hooks = Hooks {
+        postgres_group: Arc::new(|| Some(OTHER)),
+        free_space: generous(),
+        ..Hooks::default()
+    };
     let rig = Rig::start_in(dir, data, hooks, 1 << 30).await;
 
     let meta = std::fs::metadata(&rig.socket).unwrap();
@@ -1329,9 +1333,11 @@ mod real_engine {
     impl Listener {
         fn start(dir: &Path) -> Listener {
             let stop = CancellationToken::new();
-            let mut hooks = Hooks::default();
-            hooks.postgres_group = Arc::new(|| Some(account_gid()));
-            hooks.free_space = generous();
+            let hooks = Hooks {
+                postgres_group: Arc::new(|| Some(account_gid())),
+                free_space: generous(),
+                ..Hooks::default()
+            };
             let handle = lodestore_agent::wal::serve_with(
                 WalSettings {
                     spool_dir: dir.join("spool"),
