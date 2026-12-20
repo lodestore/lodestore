@@ -668,10 +668,11 @@ pub async fn after_backup(state: &AppState, job_id: &str) -> anyhow::Result<()> 
 }
 
 async fn apply(state: &AppState, job_id: &str) -> anyhow::Result<bool> {
-    let job = sqlx::query("SELECT policy_name, host_id, snapshot_id FROM jobs WHERE id = $1")
-        .bind(job_id)
-        .fetch_one(&state.db.pool)
-        .await?;
+    let job =
+        sqlx::query("SELECT policy_name, host_id, snapshot_id, source FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&state.db.pool)
+            .await?;
     let Some(name) = job.try_get::<Option<String>, _>("policy_name")? else {
         return Ok(false);
     };
@@ -722,6 +723,10 @@ async fn apply(state: &AppState, job_id: &str) -> anyhow::Result<bool> {
         .as_ref()
         .is_none_or(Retention::is_empty)
     {
+        return Ok(false);
+    }
+    // WAL batches are never forgotten; the next base runs retention with a window that is fresh.
+    if job.try_get::<String, _>("source")? == "wal" {
         return Ok(false);
     }
     let outcome = run_for_pair(state, &policy, &host_id, job_id).await?;

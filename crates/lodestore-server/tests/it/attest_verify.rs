@@ -4756,20 +4756,16 @@ async fn attest_verify_pg_load_chain_gives_what_the_server_read() {
         assert!(facts.bases[0].complete);
         assert_eq!(facts.bases[0].start_lsn, Lsn(START));
         assert_eq!(index.bases, vec![chain.base.clone()]);
-        let mut batches = vec![chain.batch.clone(), chain.meta.clone()];
+        assert_eq!(facts.batches.len(), 2, "the batch and the meta batch");
+        let mut batches = [chain.batch.clone(), chain.meta.clone()];
         batches.sort();
-        assert_eq!(index.batches, batches);
         let cap: i64 = sqlx::query("SELECT verified_at_ms FROM pg_facts WHERE snapshot_id = $1")
             .bind(&chain.batch)
             .fetch_one(env.pool())
             .await
             .unwrap()
             .get("verified_at_ms");
-        let at = index
-            .batches
-            .iter()
-            .position(|b| *b == chain.batch)
-            .unwrap();
+        let at = batches.iter().position(|b| *b == chain.batch).unwrap();
         assert_eq!(facts.batches[at].time_cap_ms, cap);
         let window = lodestore_format::pg_chain::window(&facts, None);
         assert_eq!(window.bases.len(), 1);
@@ -4838,8 +4834,8 @@ async fn attest_verify_pg_facts_of_a_vanished_failed_or_quarantined_snapshot_do_
             "[{}] a row that is gone",
             backend.name()
         );
-        let (facts, index) = env.loaded().await;
-        assert_eq!(index.batches, vec![chain.meta.clone()]);
+        let (facts, _) = env.loaded().await;
+        assert_eq!(facts.batches.len(), 1, "only the meta batch");
         assert_eq!(facts.bases.len(), 1);
         env.ts.stop().await;
     }
@@ -4965,7 +4961,7 @@ async fn attest_verify_pg_facts_return_after_a_rebuild_with_the_signed_time() {
         env.job_of_source("jb", &batch, PG_WAL, None).await;
         let label = label_text(START, 0x1300_0060, 1, 16 << 20);
         let base = env.pg_job("jc", HOST, PG_CLUSTER, base_items(&label)).await;
-        let unsigned = env
+        let _unsigned = env
             .pg_snapshot(
                 HOST,
                 PG_WAL,
@@ -5003,12 +4999,7 @@ async fn attest_verify_pg_facts_return_after_a_rebuild_with_the_signed_time() {
         assert_eq!(facts.segments.len(), 2, "[{}]", backend.name());
         assert_eq!(facts.bases.len(), 1);
         assert_eq!(index.bases, vec![base.clone()]);
-        assert_eq!(
-            index.batches,
-            vec![batch.clone()],
-            "the unsigned batch has no facts"
-        );
-        assert!(!index.batches.contains(&unsigned));
+        assert_eq!(facts.batches.len(), 1, "the unsigned batch has no facts");
         let row =
             sqlx::query("SELECT MAX(mtime_ms) AS latest FROM pg_wal_files WHERE snapshot_id = $1")
                 .bind(&batch)

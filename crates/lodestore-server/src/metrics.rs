@@ -10,7 +10,7 @@ use axum::routing::get;
 use serde_json::Value;
 use sqlx::Row;
 
-use crate::alerts::inputs::{Inputs, gather};
+use crate::alerts::inputs::{Inputs, gather_core};
 use crate::alerts::model::{
     AlertType, HostFacts, HostState, PairFacts, Thresholds, host_state, load_thresholds,
 };
@@ -146,7 +146,7 @@ const HOST_STATES: [HostState; 5] = [
 // ponytail: recomputed on every scrape; a 5 s cache if scrapes get frequent
 pub async fn render(state: &AppState, now_ms: i64) -> anyhow::Result<String> {
     let thresholds = load_thresholds(state).await?;
-    let inputs = gather(state, now_ms).await?;
+    let inputs = gather_core(state, now_ms).await?;
     let details = pair_details(state).await?;
     let mut x = Exposition::new();
     x.family(

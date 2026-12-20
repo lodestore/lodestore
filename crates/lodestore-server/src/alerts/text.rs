@@ -394,6 +394,9 @@ fn wal_failing_detail(c: &Candidate) -> String {
         Some("helper_refusing") => {
             format!("The archive helper keeps refusing WAL files and none was accepted{for_age}.")
         }
+        Some("archive_off") => format!(
+            "PostgreSQL does not archive WAL through the agent: archive_mode is off or archive_command is not the line of the agent, and nothing was archived{for_age}, while a physical policy covers this host. Set the archive back with the statements of the recovery window, or turn PITR off as the PostgreSQL PITR guide says."
+        ),
         Some("status_unavailable") => format!(
             "The server cannot read the archive status of this cluster{for_age}: {}. Check that the agent can log in to PostgreSQL.",
             c.facts

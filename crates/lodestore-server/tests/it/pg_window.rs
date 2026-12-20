@@ -308,6 +308,20 @@ impl Pg {
         response.json().await.unwrap()
     }
 
+    /// The stored summary of the stream, computed first when the facts moved on.
+    async fn stored_summary(&self) -> String {
+        pg_chain::window_summary(self.ts.state(), &self.repo, &self.host.id, SYSID)
+            .await
+            .unwrap();
+        sqlx::query("SELECT summary_json FROM pg_windows WHERE host_id = $1")
+            .bind(&self.host.id)
+            .fetch_one(&self.ts.state().db.pool)
+            .await
+            .unwrap()
+            .try_get("summary_json")
+            .unwrap()
+    }
+
     async fn computed(&self) -> (i64, i64) {
         let row = sqlx::query(
             "SELECT computed_at, facts_version FROM pg_windows WHERE host_id = $1 AND sysid = $2",
@@ -499,7 +513,7 @@ async fn pg_window_is_computed_again_only_when_the_facts_move() {
             pg_chain::stream_version(pg.ts.state(), &pg.repo, &pg.host.id, SYSID)
                 .await
                 .unwrap(),
-            "[{name}] the last write of facts already left the summary"
+            "[{name}] the reader stored the window of the last facts"
         );
         sqlx::query("UPDATE pg_windows SET computed_at = 1 WHERE host_id = $1")
             .bind(&pg.host.id)
@@ -513,10 +527,15 @@ async fn pg_window_is_computed_again_only_when_the_facts_move() {
         assert_eq!(pg.computed().await.0, 1, "[{name}] a GET computed it again");
 
         pg.wal(1, &[11, 12], &[]).await;
+        assert_eq!(
+            pg.computed().await,
+            (1, version),
+            "[{name}] writing the facts computed the window"
+        );
+        let window = pg.window().await;
         let (at, moved) = pg.computed().await;
         assert_eq!(moved, version + 1, "[{name}]");
-        assert!(at > 1, "[{name}] the new facts did not refresh the summary");
-        let window = pg.window().await;
+        assert!(at > 1, "[{name}] the reader did not compute the new facts");
         assert_eq!(
             window["intervals"][0]["max_target_lsn"],
             lsn(11 * SEG),
@@ -570,23 +589,19 @@ async fn pg_window_gap_time_stays_while_the_first_gap_is_the_same() {
         pg.base(3, 1, T0).await;
         pg.wal(1, &[3, 4, 5, 6, 8], &[(start_in(3), start_in(3) + 0x200)])
             .await;
-        let seen = |pg: &Pg| {
-            let pool = pg.ts.state().db.pool.clone();
-            let host = pg.host.id.clone();
-            async move {
+        async fn seen(pg: &Pg) -> (Option<i64>, Option<i64>) {
+            pg.stored_summary().await;
+            let row =
                 sqlx::query("SELECT gap_after_lsn, gap_seen_at FROM pg_windows WHERE host_id = $1")
-                    .bind(host)
-                    .fetch_one(&pool)
+                    .bind(&pg.host.id)
+                    .fetch_one(&pg.ts.state().db.pool)
                     .await
-                    .map(|r| {
-                        (
-                            r.try_get::<Option<i64>, _>("gap_after_lsn").unwrap(),
-                            r.try_get::<Option<i64>, _>("gap_seen_at").unwrap(),
-                        )
-                    })
-                    .unwrap()
-            }
-        };
+                    .unwrap();
+            (
+                row.try_get("gap_after_lsn").unwrap(),
+                row.try_get("gap_seen_at").unwrap(),
+            )
+        }
         let (after, first) = seen(&pg).await;
         assert!(after.is_some() && first.is_some(), "[{}]", backend.name());
         sqlx::query("UPDATE pg_windows SET gap_seen_at = 5 WHERE host_id = $1")
@@ -1043,4 +1058,135 @@ async fn pg_window_a_cluster_with_only_facts_of_the_agent_is_known() {
         assert_eq!(window["archive"]["command_ok"], true);
         pg.ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_summary_does_not_grow_with_the_batches() {
+    for backend in backends() {
+        let mut pg = Pg::start(&backend).await;
+        let name = backend.name();
+        pg.base(3, 1, T0).await;
+        let mut batches = vec![pg.wal(1, &[3], &[(start_in(3), start_in(3) + 0x200)]).await];
+        batches.push(pg.wal(1, &[4], &[]).await);
+        let small = pg.stored_summary().await;
+        for segno in 5..203 {
+            batches.push(pg.wal(1, &[segno], &[]).await);
+        }
+
+        let large = pg.stored_summary().await;
+
+        assert!(
+            large.len() < small.len() + 256,
+            "[{name}] {} bytes for 2 batches, {} for 200",
+            small.len(),
+            large.len()
+        );
+        assert!(
+            batches.iter().all(|id| !large.contains(id.as_str())),
+            "[{name}] the summary names a batch"
+        );
+        pg.ts.stop().await;
+    }
+}
+
+/// One stream of a million segment rows in a thousand batches: a new batch costs what the batch
+/// is, and the window is computed by its reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_scales_to_a_million_wal_rows() {
+    const BATCHES: i64 = 1000;
+    const PER_BATCH: i64 = 1000;
+    let mut pg = Pg::start(&Backend::Sqlite).await;
+    pg.base(3, 1, T0).await;
+    pg.wal(1, &[3], &[(start_in(3), start_in(3) + 0x200)]).await;
+    let pool = pg.ts.state().db.pool.clone();
+    let segs_per_id = i64::try_from(0x1_0000_0000 / SEG).unwrap();
+    let rows_of = |sql: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {}) {sql}",
+            BATCHES - 1
+        )))
+    };
+    rows_of(
+        "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
+         tags_json, policy_name, job_id, incomplete, errors_total, warnings_total, stats_json, \
+         discovered_at, received_at, received_exact, verified_at, verified_by, origin, \
+         source_type, source_ref) \
+         SELECT printf('%064x', 1000000 + i), $1, $2, 'inserted', $3, '[]', '[]', 'inst', \
+         'seeded', 0, 0, 0, $4, $3, $3, 1, $3, 'server', 'schedule', 'postgres-wal', $5 FROM n",
+    )
+    .bind(&pg.repo)
+    .bind(&pg.host.id)
+    .bind(T0)
+    .bind(STATS)
+    .bind(format!("postgres-wal/{SYSID}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    rows_of(
+        "INSERT INTO pg_facts (repository_id, snapshot_id, state, verified_at_ms) \
+         SELECT $1, printf('%064x', 1000000 + i), 'done', $2 FROM n",
+    )
+    .bind(&pg.repo)
+    .bind(T0 + 86_400_000)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {}) \
+         INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, kind, tli, \
+         segno, size, mtime_ms, digest, page_tli) \
+         SELECT $1, $2, $3, printf('%064x', 1000000 + i / {PER_BATCH}), \
+         printf('%08X%08X%08X', 1, (4 + i) / {segs_per_id}, (4 + i) % {segs_per_id}), \
+         'segment', 1, 4 + i, $4, $5 + i, zeroblob(32), 1 FROM n",
+        BATCHES * PER_BATCH - 1
+    )))
+    .bind(&pg.repo)
+    .bind(&pg.host.id)
+    .bind(SYSID.to_string())
+    .bind(i64::try_from(SEG).unwrap())
+    .bind(T0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let window = pg_chain::refresh_window(pg.ts.state(), &pg.repo, &pg.host.id, SYSID)
+        .await
+        .unwrap();
+    let full = started.elapsed();
+    assert!(full < Duration::from_secs(60), "the window took {full:?}");
+    assert_eq!(
+        window.window.bases[0].state,
+        lodestore_format::pg_chain::BaseStateKind::Restorable
+    );
+    let before = pg.computed().await;
+
+    let next = u64::try_from(4 + BATCHES * PER_BATCH).unwrap();
+    let started = std::time::Instant::now();
+    pg.wal(1, &[next], &[]).await;
+    let batch = started.elapsed();
+
+    assert!(batch < Duration::from_secs(2), "a batch took {batch:?}");
+    assert_eq!(
+        pg.computed().await,
+        before,
+        "writing a batch computed the window"
+    );
+    let plan: Vec<String> = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM jobs j WHERE j.snapshot_id = $1 \
+         AND j.verify_state = 'failed'",
+    )
+    .bind("x")
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.try_get("detail").unwrap())
+    .collect();
+    assert!(
+        plan.iter().any(|d| d.contains("jobs_snapshot_verify_idx")),
+        "{plan:?}"
+    );
+    println!("window of a million rows: {full:?}; one more batch: {batch:?}");
+    pg.ts.stop().await;
 }

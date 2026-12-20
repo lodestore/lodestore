@@ -60,6 +60,8 @@ pub struct ArchiveFinding {
     pub unavailable_since: Option<i64>,
     pub last_wal_refusal: Option<String>,
     pub last_wal_refusal_at: Option<i64>,
+    /// A physical policy covers the host, so its clusters are expected to archive WAL.
+    pub has_physical_policy: bool,
 }
 
 /// The stored window of one PostgreSQL stream, and what the catalog says about its WAL files.
@@ -293,7 +295,17 @@ pub fn instance_facts(
     out
 }
 
+/// Everything an alert pass reads, the PostgreSQL archives and recovery windows included.
 pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
+    let mut inputs = gather_core(state, now_ms).await?;
+    inputs.archives = archive_findings(state).await?;
+    inputs.chains = chain_findings(state, now_ms).await?;
+    Ok(inputs)
+}
+
+/// What [`gather`] reads without the PostgreSQL archives and recovery windows; the metrics do
+/// not use them, and a scrape does not read or compute a window.
+pub async fn gather_core(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     let sources = sources::load_all(state).await?;
     let mut inputs = gather_with(state, now_ms, |policy, host| {
         let source = source::normalized(&policy.spec.source)?;
@@ -310,8 +322,6 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     .await?;
     watch_guests(state, &sources, &mut inputs, now_ms).await?;
     watch_plugins(&sources, &mut inputs, now_ms);
-    inputs.archives = archive_findings(state).await?;
-    inputs.chains = chain_findings(state, now_ms).await?;
     Ok(inputs)
 }
 
@@ -319,6 +329,8 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
 const MAX_WAL_STREAMS: i64 = 500;
 /// Windows one pass computes again; the other stale ones are read as they were stored.
 const MAX_WINDOW_REFRESHES: usize = 16;
+/// A stale window computed this recently is read as stored instead of computed again.
+const WINDOW_REFRESH_MS: i64 = 60_000;
 
 async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding>> {
     let rows = sqlx::query(
@@ -330,14 +342,17 @@ async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding
     .fetch_all(&state.db.pool)
     .await
     .context("reading the archive status of PostgreSQL clusters")?;
+    let physical = hosts_with_physical_policy(state).await?;
     let mut out = Vec::new();
     for row in &rows {
         let json: String = row.try_get("facts_json")?;
         let Ok(facts) = serde_json::from_str::<ArchiveFacts>(&json) else {
             continue;
         };
+        let host_id: String = row.try_get("host_id")?;
         out.push(ArchiveFinding {
-            host_id: row.try_get("host_id")?,
+            has_physical_policy: physical.contains(&host_id),
+            host_id,
             sysid: row.try_get("sysid")?,
             facts,
             received_at: row.try_get("received_at")?,
@@ -350,11 +365,28 @@ async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding
     Ok(out)
 }
 
+/// The hosts a readable physical PostgreSQL policy covers, enabled or not.
+async fn hosts_with_physical_policy(state: &AppState) -> anyhow::Result<HashSet<String>> {
+    let (policies, _) = load_policies(state).await?;
+    Ok(load_agents(state)
+        .await?
+        .into_iter()
+        .filter(|agent| {
+            policies.iter().any(|p| {
+                agent.row.applies(&p.repository_id, &p.policy.spec.selector)
+                    && matches!(&p.policy.spec.source, Some(Source::Postgres(d)) if d.is_physical())
+            })
+        })
+        .map(|agent| agent.row.id)
+        .collect())
+}
+
 /// One finding per stream from the stored window summary, never from the chain itself.
 async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
     let streams = sqlx::query(
         "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
-         w.facts_version AS have, w.summary_json, w.gap_seen_at FROM pg_streams s \
+         w.facts_version AS have, w.summary_json, w.gap_seen_at, w.computed_at \
+         FROM pg_streams s \
          LEFT JOIN pg_windows w ON w.repository_id = s.repository_id \
          AND w.host_id = s.host_id AND w.sysid = s.sysid \
          ORDER BY s.host_id, s.sysid LIMIT $1",
@@ -413,7 +445,9 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
             summary.gap_seen_at = row.try_get("gap_seen_at").ok()?;
             Some(summary)
         });
-        let current = stored.as_ref().is_some_and(|s| s.facts_version >= want);
+        let computed_at: Option<i64> = row.try_get("computed_at")?;
+        let current = stored.as_ref().is_some_and(|s| s.facts_version >= want)
+            || computed_at.is_some_and(|at| at > now_ms - WINDOW_REFRESH_MS);
         let summary = match (stored, sysid.parse::<u64>()) {
             (_, Err(_)) => continue,
             (Some(summary), _) if current || refreshed >= MAX_WINDOW_REFRESHES => summary,
