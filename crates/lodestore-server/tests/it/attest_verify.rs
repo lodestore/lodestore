@@ -4434,6 +4434,71 @@ async fn attest_verify_pg_base_that_breaks_the_layout_is_not_signed() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_base_tablespaces_must_match_the_map() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+        let base = |map: Option<&str>, dirs: &[&str]| {
+            let mut items = base_items(&label);
+            if let Some(map) = map {
+                items.push(file("tablespace_map", map));
+            }
+            if !dirs.is_empty() {
+                items.push(Item::Dir(
+                    "tablespaces".into(),
+                    dirs.iter()
+                        .map(|oid| Item::Dir((*oid).into(), vec![file("f", vec![1u8])]))
+                        .collect(),
+                ));
+            }
+            items
+        };
+        let malformed = [
+            (
+                "a mapped tablespace with no directory at all",
+                base(Some("16390 /mnt/a\n"), &[]),
+            ),
+            (
+                "a mapped tablespace with no directory of its own",
+                base(Some("16390 /mnt/a\n16391 /mnt/b\n"), &["16390"]),
+            ),
+            (
+                "a directory the map does not name",
+                base(Some("16390 /mnt/a\n"), &["16390", "16392"]),
+            ),
+        ];
+        for (n, (what, items)) in malformed.into_iter().enumerate() {
+            let job = format!("m{n}");
+            let id = env.pg_job(&job, HOST, PG_CLUSTER, items).await;
+            env.verify(&job).await;
+            env.assert_pg_malformed(&job, &id, "pg_base_malformed", what)
+                .await;
+        }
+        let good = [
+            (
+                "the map and the directories agree",
+                base(Some("16390 /mnt/a\n"), &["16390"]),
+            ),
+            ("no map and no directories", base(None, &[])),
+        ];
+        for (n, (what, items)) in good.into_iter().enumerate() {
+            let job = format!("g{n}");
+            env.pg_job(&job, HOST, PG_CLUSTER, items).await;
+            env.verify(&job).await;
+            assert_eq!(
+                verified_state(&env, &job).await,
+                "verified",
+                "[{}] {what}: {:?}",
+                backend.name(),
+                env.column(&job, "error_message").await
+            );
+        }
+        env.ts.stop().await;
+    }
+}
+
 fn stream_batch(name_start: u64, stop: u64) -> Vec<Item> {
     let backup_name = pg_physical::backup_file_name(1, Lsn(name_start), SEG);
     vec![

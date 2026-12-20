@@ -402,16 +402,23 @@ async fn derive_base<S: BlobStore>(
         }
         None => BTreeSet::new(),
     };
+    let mut stored: BTreeSet<u32> = BTreeSet::new();
     if top.tablespaces.is_some() {
         let children = reader
             .list_dir(snapshot, b"/tablespaces")
             .await
             .map_err(read_error)?;
-        for (oid, _) in pg_physical::check_tablespaces(&children).map_err(layout)? {
-            if !mapped.contains(&oid) {
-                return Err(malformed("a tablespace is not in the tablespace map"));
-            }
-        }
+        stored.extend(
+            pg_physical::check_tablespaces(&children)
+                .map_err(layout)?
+                .into_iter()
+                .map(|(oid, _)| oid),
+        );
+    }
+    if stored != mapped {
+        return Err(malformed(
+            "the tablespace map and the tablespaces of the base differ",
+        ));
     }
 
     let manifest = reader.snapshot(snapshot).await.map_err(read_error)?;
