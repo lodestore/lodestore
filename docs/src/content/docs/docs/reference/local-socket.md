@@ -182,7 +182,7 @@ The header names no cluster, and the agent would not believe one. The archiver s
 - `PG_VERSION` and `global/pg_control` in it are regular files (no symlinks are followed).
 - The first eight bytes of `pg_control` are the system identifier of the cluster, and it is not 0.
 
-Anything else is `unknown_cluster`. No SQL login of the agent is involved, so a broken login, a changed password or a restart of the agent does not stop the archive.
+Anything else is `unknown_cluster`. Reading `/proc/<pid>/cwd` of a process of another user needs `CAP_SYS_PTRACE`, which root on a host has; an agent in a container next to PostgreSQL needs it added (`--cap-add SYS_PTRACE`), or every file is `unknown_cluster`. No SQL login of the agent is involved, so a broken login, a changed password or a restart of the agent does not stop the archive.
 
 ### Request
 
