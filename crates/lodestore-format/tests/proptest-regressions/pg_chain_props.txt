@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 925585f3f208ff9e2126f1484c604f3cb8afe9fc20a650594647cb249810e5a2 # shrinks to 17650136677460656647
 cc 110508e250815d9bbc96be094159b3292bf707daf76c163e74824f0c01e0e856 # shrinks to facts = ChainFacts { seg_size: 0, batches: [BatchFact { id: 0, time_cap_ms: 1000 }], segments: [], histories: [], backup_ends: [], bases: [BaseFact { id: 0, start_lsn: Lsn(0), start_tli: 0, checkpoint_lsn: Lsn(0), time_ms: 0, complete: false }] }, tli = None
+cc 3f61f029467ae642c3f32d6ba197f35bedffa0f0cfdf77d3dcfc510aeecac8b7 # shrinks to 16672411629224912043
+cc 7c6963e3154c455a203a02c9b663bedff0a2d2a5dadbed1ee03f767ea9434177 # shrinks to 5457261023003542372

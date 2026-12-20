@@ -109,6 +109,8 @@ pub struct WalFile {
     /// As the node says; capped by the verification time when stored.
     pub mtime_ms: Option<i64>,
     pub digest: [u8; 32],
+    /// The timeline in the header of the first page, for segments and `.partial` files.
+    pub page_tli: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -304,6 +306,7 @@ async fn derive_wal<S: BlobStore>(
         if let Some(segno) = segno {
             fits_db(segno, "a segment number")?;
         }
+        let mut page_tli = None;
         match *name {
             WalName::Segment { .. } | WalName::Partial { .. } => {
                 let seg_size = batch
@@ -315,6 +318,7 @@ async fn derive_wal<S: BlobStore>(
                 pg_physical::check_segment_header(&header, name, sysid, seg_size).map_err(
                     |mismatch| malformed(format!("the header of {file_name}: {mismatch:?}")),
                 )?;
+                page_tli = Some(header.tli);
             }
             WalName::History { tli } => {
                 let bytes = read_small(reader, node, MAX_HISTORY_SIZE).await?;
@@ -364,6 +368,7 @@ async fn derive_wal<S: BlobStore>(
             size: node.size,
             mtime_ms: node.mtime.as_ref().map(timestamp_ms),
             digest,
+            page_tli,
         });
     }
     Ok(facts)
@@ -397,16 +402,23 @@ async fn derive_base<S: BlobStore>(
         }
         None => BTreeSet::new(),
     };
+    let mut stored: BTreeSet<u32> = BTreeSet::new();
     if top.tablespaces.is_some() {
         let children = reader
             .list_dir(snapshot, b"/tablespaces")
             .await
             .map_err(read_error)?;
-        for (oid, _) in pg_physical::check_tablespaces(&children).map_err(layout)? {
-            if !mapped.contains(&oid) {
-                return Err(malformed("a tablespace is not in the tablespace map"));
-            }
-        }
+        stored.extend(
+            pg_physical::check_tablespaces(&children)
+                .map_err(layout)?
+                .into_iter()
+                .map(|(oid, _)| oid),
+        );
+    }
+    if stored != mapped {
+        return Err(malformed(
+            "the tablespace map and the tablespaces of the base differ",
+        ));
     }
 
     let manifest = reader.snapshot(snapshot).await.map_err(read_error)?;
@@ -478,8 +490,8 @@ pub async fn store_facts(
                     .map_or(verified_at_ms, |at| at.min(verified_at_ms));
                 sqlx::query(
                     "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, \
-                     kind, tli, segno, size, mtime_ms, digest) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                     kind, tli, segno, size, mtime_ms, digest, page_tli) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
                 )
                 .bind(repository_id)
                 .bind(host_id)
@@ -492,6 +504,7 @@ pub async fn store_facts(
                 .bind(db(file.size)?)
                 .bind(mtime)
                 .bind(file.digest.to_vec())
+                .bind(file.page_tli.map(i64::from))
                 .execute(&mut *tx)
                 .await?;
             }
@@ -809,7 +822,7 @@ pub async fn load_chain(
     let sql = format!(
         "{} AND f.kind = 'segment' ORDER BY f.snapshot_id, f.tli, f.segno",
         live_rows(
-            "f.snapshot_id, f.tli, f.segno, f.digest, f.mtime_ms",
+            "f.snapshot_id, f.tli, f.segno, f.digest, f.mtime_ms, f.page_tli",
             "pg_wal_files"
         )
     );
@@ -819,12 +832,18 @@ pub async fn load_chain(
             continue;
         };
         let segno: Option<i64> = row.try_get("segno")?;
+        let page_tli: Option<i64> = row.try_get("page_tli")?;
         facts.segments.push(SegmentFact {
             tli: small(row.try_get("tli")?, "timeline")?,
             segno: unsigned(
                 segno.context("a stored segment has no number")?,
                 "segment number",
             )?,
+            // A row from before the column is unusable until it is read again.
+            page_tli: page_tli
+                .map(|t| small(t, "page timeline"))
+                .transpose()?
+                .unwrap_or(0),
             digest: digest_of(row.try_get("digest")?)?,
             mtime_ms: row.try_get("mtime_ms")?,
             batch,
@@ -1440,9 +1459,10 @@ pub struct GapDto {
     pub from_time: String,
     /// RFC 3339 UTC, approximate.
     pub to_time: String,
-    /// `missing_segment` or `conflict`.
+    /// `missing_segment`, `conflict` or `timeline_mismatch` (the first page of the file names
+    /// a timeline that cannot be there).
     pub reason: String,
-    /// The WAL file that is missing or has two contents.
+    /// The WAL file that is missing, has two contents or names another timeline.
     pub name: String,
 }
 
@@ -1661,6 +1681,7 @@ fn dto_of(
                 reason: match g.reason {
                     GapReason::MissingSegment => "missing_segment",
                     GapReason::Conflict => "conflict",
+                    GapReason::TimelineMismatch => "timeline_mismatch",
                 }
                 .to_owned(),
                 name: g.name.clone(),

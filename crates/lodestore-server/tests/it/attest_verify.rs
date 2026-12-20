@@ -4018,6 +4018,54 @@ async fn attest_verify_pg_wal_batch_leaves_the_facts_it_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_wal_batch_keeps_the_page_timeline() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let inherited = Item::File(seg_name(2, 4), seg_bytes(1, 4, PG_SYSID));
+        let id = env
+            .pg_job(
+                "j1",
+                HOST,
+                PG_WAL,
+                wal(vec![seg(1, 3), inherited, seg(2, 5)]),
+            )
+            .await;
+
+        env.verify("j1").await;
+
+        assert_eq!(
+            verified_state(&env, "j1").await,
+            "verified",
+            "[{}] {:?}",
+            backend.name(),
+            env.column("j1", "error_message").await
+        );
+        let rows: Vec<(String, Option<i64>)> = sqlx::query(
+            "SELECT name, page_tli FROM pg_wal_files WHERE snapshot_id = $1 ORDER BY name",
+        )
+        .bind(&id)
+        .fetch_all(env.pool())
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get("name"), r.get("page_tli")))
+        .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (seg_name(1, 3), Some(1)),
+                (seg_name(2, 4), Some(1)),
+                (seg_name(2, 5), Some(2)),
+            ],
+            "[{}]",
+            backend.name()
+        );
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attest_verify_pg_wal_batch_that_breaks_the_layout_is_not_signed() {
     for backend in backends() {
         let env = Env::new(&backend).await;
@@ -4381,6 +4429,71 @@ async fn attest_verify_pg_base_that_breaks_the_layout_is_not_signed() {
             env.verify(&job).await;
             env.assert_pg_malformed(&job, &id, "pg_base_malformed", what)
                 .await;
+        }
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_base_tablespaces_must_match_the_map() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        env.upgrade().await;
+        let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+        let base = |map: Option<&str>, dirs: &[&str]| {
+            let mut items = base_items(&label);
+            if let Some(map) = map {
+                items.push(file("tablespace_map", map));
+            }
+            if !dirs.is_empty() {
+                items.push(Item::Dir(
+                    "tablespaces".into(),
+                    dirs.iter()
+                        .map(|oid| Item::Dir((*oid).into(), vec![file("f", vec![1u8])]))
+                        .collect(),
+                ));
+            }
+            items
+        };
+        let malformed = [
+            (
+                "a mapped tablespace with no directory at all",
+                base(Some("16390 /mnt/a\n"), &[]),
+            ),
+            (
+                "a mapped tablespace with no directory of its own",
+                base(Some("16390 /mnt/a\n16391 /mnt/b\n"), &["16390"]),
+            ),
+            (
+                "a directory the map does not name",
+                base(Some("16390 /mnt/a\n"), &["16390", "16392"]),
+            ),
+        ];
+        for (n, (what, items)) in malformed.into_iter().enumerate() {
+            let job = format!("m{n}");
+            let id = env.pg_job(&job, HOST, PG_CLUSTER, items).await;
+            env.verify(&job).await;
+            env.assert_pg_malformed(&job, &id, "pg_base_malformed", what)
+                .await;
+        }
+        let good = [
+            (
+                "the map and the directories agree",
+                base(Some("16390 /mnt/a\n"), &["16390"]),
+            ),
+            ("no map and no directories", base(None, &[])),
+        ];
+        for (n, (what, items)) in good.into_iter().enumerate() {
+            let job = format!("g{n}");
+            env.pg_job(&job, HOST, PG_CLUSTER, items).await;
+            env.verify(&job).await;
+            assert_eq!(
+                verified_state(&env, &job).await,
+                "verified",
+                "[{}] {what}: {:?}",
+                backend.name(),
+                env.column(&job, "error_message").await
+            );
         }
         env.ts.stop().await;
     }

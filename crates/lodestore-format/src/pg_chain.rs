@@ -13,9 +13,14 @@
 //! `T` needs the file with the exact name on the newest timeline of the path
 //! to `T` whose first segment is not after `s`; PostgreSQL would also fall
 //! back to an older timeline, the model does not. One name with two digests
-//! is no file. The test in `tests/it/pg_chain_props.rs` compares the model
-//! with [`oracle`], a separate simulation of how PostgreSQL finds its files
-//! and checks its history.
+//! is no file. The first page of a segment must name its own timeline, or
+//! on the first segment of a timeline one of its history not below the one
+//! serving the segment before; PostgreSQL accepts any timeline of the
+//! history that does not go back. The first record after a position may
+//! cross into the next segment, so the last segment of a run promises no
+//! target but a stop inside it. The test in `tests/it/pg_chain_props.rs`
+//! compares the model with [`oracle`], a separate simulation of how
+//! PostgreSQL finds its files and checks its history.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,11 +39,13 @@ pub struct BatchFact {
     pub time_cap_ms: i64,
 }
 
-/// A segment file of a batch.
+/// A segment file of a batch. `page_tli` is the timeline in the header of
+/// its first page, which the server read itself; 0 when it is not known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentFact {
     pub tli: u32,
     pub segno: u64,
+    pub page_tli: u32,
     pub digest: [u8; 32],
     pub mtime_ms: i64,
     pub batch: u32,
@@ -102,9 +109,13 @@ pub struct TimelineInfo {
 
 /// A stretch of positions a base backup restores into. A target in
 /// `[start_lsn, max_target_lsn]` is promised; `end_lsn` is where the data
-/// ends. `max_target_lsn` is below `start_lsn` when the interval promises no
-/// position target: the backup stopped on a segment boundary and the segment
-/// after it is not in the archive, so no record after the backup is.
+/// ends. `max_target_lsn` is the stop of the backup when it lies in the last
+/// segment of the interval or the one before, else the start of the segment
+/// before the last: the first record after a position can start in the last
+/// segment and cross into the next, which is missing. It is below
+/// `start_lsn` when the interval promises no position target: the backup
+/// stopped on a segment boundary and the segment after it, or the one after
+/// that, is not in the archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interval {
     pub tli: u32,
@@ -121,6 +132,8 @@ pub struct Interval {
 pub enum GapReason {
     MissingSegment,
     Conflict,
+    /// The first page of the file names a timeline that cannot be there.
+    TimelineMismatch,
 }
 
 /// Data exists after `before_lsn`, but the file `name` is not usable.
@@ -182,6 +195,8 @@ struct Seg {
     segno: u64,
     label: i64,
     conflict: bool,
+    /// 0 when copies with one digest disagree on it.
+    page_tli: u32,
 }
 
 enum Hist {
@@ -297,6 +312,34 @@ fn tli_for(path: &[PathElem], segno: u64) -> u32 {
     path[i.saturating_sub(1)].tli
 }
 
+/// Whether the first page of segment `segno`, served by element `i` of
+/// `path`, may name `page_tli`: its own timeline, or on the first segment of
+/// the timeline one of its history not below the timeline serving the
+/// segment before. PostgreSQL copies the parent's segment there and keeps
+/// its header; it would accept more (any timeline of the history that does
+/// not go back from page to page), the model does not.
+fn page_fits(path: &[PathElem], i: usize, segno: u64, page_tli: u32) -> bool {
+    let Some(el) = path.get(i) else {
+        return false;
+    };
+    if page_tli == el.tli {
+        return true;
+    }
+    let before = path.get(..i).unwrap_or_default();
+    if page_tli > el.tli || segno != el.begin_seg || !before.iter().any(|p| p.tli == page_tli) {
+        return false;
+    }
+    segno
+        .checked_sub(1)
+        .is_none_or(|prev| page_tli >= tli_for(before, prev))
+}
+
+/// The element of `path` serving segment `segno`, see [`tli_for`].
+fn elem_for(path: &[PathElem], segno: u64) -> usize {
+    path.partition_point(|p| p.begin_seg <= segno)
+        .saturating_sub(1)
+}
+
 /// How many leading timelines two paths share.
 fn shared_prefix(a: &[PathElem], b: &[PathElem]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x.tli == y.tli).count()
@@ -329,15 +372,18 @@ impl Index {
         known.remove(&0);
         let known: BTreeSet<u32> = known.into_iter().take(MAX_TIMELINES).collect();
 
-        let mut raw: Vec<(u32, u64, [u8; 32], i64)> = facts
+        let mut raw: Vec<(u32, u64, [u8; 32], i64, u32)> = facts
             .segments
             .iter()
             .filter(|s| known.contains(&s.tli) && segno_fits(s.segno, seg_size))
-            .map(|s| (s.tli, s.segno, s.digest, s.mtime_ms.min(cap(s.batch))))
+            .map(|s| {
+                let label = s.mtime_ms.min(cap(s.batch));
+                (s.tli, s.segno, s.digest, label, s.page_tli)
+            })
             .collect();
         raw.sort_unstable();
         let mut segs: BTreeMap<u32, Vec<Seg>> = BTreeMap::new();
-        for (i, &(tli, segno, digest, label)) in raw.iter().enumerate() {
+        for (i, &(tli, segno, digest, label, page_tli)) in raw.iter().enumerate() {
             let list = segs.entry(tli).or_default();
             match list.last_mut() {
                 Some(last) if last.segno == segno => {
@@ -348,11 +394,15 @@ impl Index {
                         .any(|r| r.2 != digest);
                     last.conflict |= first_of_name;
                     last.label = last.label.min(label);
+                    if last.page_tli != page_tli {
+                        last.page_tli = 0;
+                    }
                 }
                 _ => list.push(Seg {
                     segno,
                     label,
                     conflict: false,
+                    page_tli,
                 }),
             }
         }
@@ -527,15 +577,17 @@ impl Index {
     }
 
     fn missing_name(&self, path: &[PathElem], segno: u64) -> (GapReason, String) {
+        let at = elem_for(path, segno);
         let tli = tli_for(path, segno);
-        let conflict = self.segs.get(&tli).is_some_and(|list| {
+        let seg = self.segs.get(&tli).and_then(|list| {
             list.binary_search_by_key(&segno, |s| s.segno)
-                .is_ok_and(|i| list[i].conflict)
+                .ok()
+                .and_then(|i| list.get(i))
         });
-        let reason = if conflict {
-            GapReason::Conflict
-        } else {
-            GapReason::MissingSegment
+        let reason = match seg {
+            Some(s) if s.conflict => GapReason::Conflict,
+            Some(s) if !page_fits(path, at, segno, s.page_tli) => GapReason::TimelineMismatch,
+            _ => GapReason::MissingSegment,
         };
         (reason, walfile_name(tli, segno, self.seg_size))
     }
@@ -582,7 +634,7 @@ impl Index {
                     needed.extend(
                         slice
                             .iter()
-                            .filter(|s| !s.conflict)
+                            .filter(|s| !s.conflict && page_fits(&path, i, s.segno, s.page_tli))
                             .map(|s| (s.segno, s.label)),
                     );
                 }
@@ -628,10 +680,14 @@ impl Index {
             let run = &runs[at];
             let end_lsn = seg_start(run.last + 1, self.seg_size).unwrap_or(Lsn(u64::MAX));
             let last_start = seg_start(run.last, self.seg_size).unwrap_or(Lsn(u64::MAX));
-            let max_target_lsn = if segno_of(stop, self.seg_size) > run.last {
+            // The first record after a target may start in the segment of the
+            // target and cross into the next: a target in the last segment is
+            // safe only at a stop inside it, where the switch record follows.
+            let max_target_lsn = if segno_of(stop, self.seg_size) > run.last || stop == last_start {
                 Lsn(stop.0.saturating_sub(1))
             } else {
-                stop.max(last_start)
+                let before_last = seg_start(run.last.saturating_sub(1), self.seg_size);
+                stop.max(before_last.unwrap_or(stop))
             };
             let base = &self.bases[bi];
             let start_time_ms = base
@@ -817,16 +873,20 @@ pub mod oracle {
 
     use super::{BackupEndFact, BaseFact, BatchFact, ChainFacts, HistoryFact, SegmentFact};
     use crate::pg_physical::{
-        HistoryEntry, Lsn, MAX_HISTORY_ENTRIES, backup_file_name, seg_start, segno_of, walfile_name,
+        HistoryEntry, LONG_PAGE_HEADER_LEN, Lsn, MAX_HISTORY_ENTRIES, backup_file_name, seg_start,
+        segno_of, walfile_name,
     };
 
     /// A file of the archive as the simulation sees it. Where in the segment
     /// the last record starts and crosses into the next segment, or an
-    /// `XLOG_SWITCH` record starts and the rest of the segment is zero.
+    /// `XLOG_SWITCH` record starts and the rest of the segment is zero. The
+    /// first record of a segment starts no earlier than byte 40, after the
+    /// long page header.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct OracleFile {
         pub name: String,
         pub digest: [u8; 32],
+        pub page_tli: u32,
         pub ends_mid_record_at: Option<u32>,
         pub switch_tail_at: Option<u32>,
     }
@@ -928,25 +988,76 @@ pub mod oracle {
             }
         }
 
+        fn begin_seg(&self, tle: &Tle) -> u64 {
+            tle.begin.map_or(0, |b| segno_of(b, self.seg_size))
+        }
+
         /// `XLogFileReadAnyTLI`: from the newest timeline, skipping those
         /// that begin after the segment. A file found on an older timeline
         /// than the first one that fits belongs to the parent after the
-        /// fork, which is not what the child wrote: refused.
-        fn read(&self, segno: u64) -> Option<&'a OracleFile> {
+        /// fork, which is not what the child wrote: refused. Also returns
+        /// the entry of `tles` the file was found on.
+        fn read(&self, segno: u64) -> Option<(&'a OracleFile, usize)> {
             let mut first = true;
-            for tle in &self.tles {
-                if let Some(b) = tle.begin
-                    && segno < segno_of(b, self.seg_size)
-                {
+            for (at, tle) in self.tles.iter().enumerate() {
+                if segno < self.begin_seg(tle) {
                     continue;
                 }
                 let name = walfile_name(tle.tli, segno, self.seg_size);
                 match self.by_name.get(name.as_str()) {
-                    Some(Some(file)) => return first.then_some(*file),
+                    Some(Some(file)) => return first.then_some((*file, at)),
                     _ => first = false,
                 }
             }
             None
+        }
+
+        /// The archive's own rule on top of PostgreSQL: a page timeline
+        /// below the name only on the first segment of a timeline, one of
+        /// its history, and not below the timeline serving the segment
+        /// before.
+        fn page_fits(&self, at: usize, segno: u64, page_tli: u32) -> bool {
+            let Some(tle) = self.tles.get(at) else {
+                return false;
+            };
+            if page_tli == tle.tli {
+                return true;
+            }
+            let older = self.tles.get(at + 1..).unwrap_or_default();
+            if page_tli > tle.tli
+                || segno != self.begin_seg(tle)
+                || !older.iter().any(|t| t.tli == page_tli)
+            {
+                return false;
+            }
+            let Some(prev) = segno.checked_sub(1) else {
+                return true;
+            };
+            older
+                .iter()
+                .find(|t| self.begin_seg(t) <= prev)
+                .is_none_or(|t| page_tli >= t.tli)
+        }
+
+        /// Reads the segments `first..=last` in order, as a recovery does,
+        /// and returns the last. PostgreSQL refuses a page whose timeline is
+        /// not in the history of the target or is below the one of the page
+        /// read before (`latestPageTLI` in `xlogreader.c`).
+        fn read_through(&self, first: u64, last: u64) -> Option<&'a OracleFile> {
+            let mut latest = 0u32;
+            let mut file = None;
+            for segno in first..=last {
+                let (f, at) = self.read(segno)?;
+                if !self.tles.iter().any(|t| t.tli == f.page_tli)
+                    || f.page_tli < latest
+                    || !self.page_fits(at, segno, f.page_tli)
+                {
+                    return None;
+                }
+                latest = f.page_tli;
+                file = Some(f);
+            }
+            file
         }
     }
 
@@ -981,7 +1092,7 @@ pub mod oracle {
     fn replay_to_end(archive: &Archive<'_>, base: &BaseFact, end: &BackupEndFact) -> Option<()> {
         let first = segno_of(base.start_lsn, archive.seg_size);
         let last = segno_of(Lsn(end.stop_lsn.0.checked_sub(1)?), archive.seg_size);
-        (first..=last).try_for_each(|s| archive.read(s).map(|_| ()))
+        archive.read_through(first, last).map(|_| ())
     }
 
     /// Whether a recovery from `base` reaches the end of the backup, which
@@ -1001,7 +1112,8 @@ pub mod oracle {
     }
 
     /// Whether a recovery to `recovery_target_lsn = lsn` stops: it needs the
-    /// first record that starts at or after `lsn`, read whole.
+    /// first record that starts at or after `lsn`, read whole. No record
+    /// starts inside the long page header of a segment.
     pub fn reaches_lsn(
         seg_size: u64,
         files: &[OracleFile],
@@ -1018,16 +1130,15 @@ pub mod oracle {
                 return None;
             }
             let at = segno_of(lsn, seg_size);
-            let mut file = None;
-            for s in segno_of(base.start_lsn, seg_size)..=at {
-                file = Some(archive.read(s)?);
-            }
-            let file = file?;
-            let offset = u32::try_from(lsn.0 - seg_start(at, seg_size)?.0).ok()?;
+            let first = segno_of(base.start_lsn, seg_size);
+            let file = archive.read_through(first, at)?;
+            let offset = u32::try_from(lsn.0 - seg_start(at, seg_size)?.0)
+                .ok()?
+                .max(LONG_PAGE_HEADER_LEN as u32);
             let crosses = file.ends_mid_record_at.is_some_and(|k| offset >= k)
                 || file.switch_tail_at.is_some_and(|k| offset > k);
             if crosses {
-                archive.read(at.checked_add(1)?)?;
+                archive.read_through(first, at.checked_add(1)?)?;
             }
             Some(())
         };
@@ -1058,6 +1169,7 @@ pub mod oracle {
                 OracleFile {
                     name: walfile_name(s.tli, s.segno, h.facts.seg_size),
                     digest: s.digest,
+                    page_tli: s.page_tli,
                     ends_mid_record_at: f.ends_mid_record_at,
                     switch_tail_at: f.switch_tail_at,
                 }
@@ -1116,6 +1228,7 @@ pub mod oracle {
         phantom: bool,
         ancestors: Vec<(u32, Lsn)>,
         children: Vec<Lsn>,
+        first_page: u32,
     }
 
     /// A hostile chain from a seed: several timelines with forks inside
@@ -1123,9 +1236,12 @@ pub mod oracle {
     /// in several batches, phantom timelines with a history and no files,
     /// histories that are missing, given twice or malformed, bases that stop
     /// on a segment boundary, on a fork or past it, `.backup` files that are
-    /// missing, twice or for another start, incomplete bases, modification
+    /// missing, twice or for another start, incomplete bases, first pages
+    /// that keep the timeline of the parent on the first segment of a child
+    /// and pages with a foreign or lower timeline anywhere, modification
     /// times in the future and going back, and segments that end in the
-    /// middle of a record or in the zero tail of a segment switch.
+    /// middle of a record (often one that starts right after the page
+    /// header) or in the zero tail of a segment switch.
     pub fn chain_from_seed(seed: u64) -> Hostile {
         let mut r = Rng(seed);
         let seg_size: u64 = [1 << 20, 1 << 24, 1 << 24, 1 << 26][r.below(4) as usize];
@@ -1150,6 +1266,7 @@ pub mod oracle {
             phantom: false,
             ancestors: Vec::new(),
             children: Vec::new(),
+            first_page: 1,
         }];
         let n_tli = match r.below(100) {
             0..30 => 1,
@@ -1159,9 +1276,9 @@ pub mod oracle {
         };
         for _ in 1..n_tli {
             let parent = r.below(tls.len() as u64) as usize;
-            let (p_tli, p_begin, p_seg, p_len) = {
+            let (p_tli, p_begin, p_seg, p_len, p_first_page) = {
                 let p = &tls[parent];
-                (p.tli, p.begin_lsn, p.begin_seg, p.len)
+                (p.tli, p.begin_lsn, p.begin_seg, p.len, p.first_page)
             };
             let sw_seg = p_seg + r.below(p_len + 1);
             let offset = if r.chance(10) { 0 } else { 8 * r.below(slots) };
@@ -1170,17 +1287,26 @@ pub mod oracle {
             ancestors.push((p_tli, switch));
             tls[parent].children.push(switch);
             let tli = tls.last().map_or(1, |t| t.tli) + 1 + u32::from(r.chance(30));
+            let begin_seg = segno_of(switch, seg_size);
             tls.push(Tl {
                 tli,
                 begin_lsn: switch,
-                begin_seg: segno_of(switch, seg_size),
+                begin_seg,
                 len: r.below(7),
                 phantom: r.chance(15),
                 ancestors,
                 children: Vec::new(),
+                first_page: if begin_seg == p_seg {
+                    p_first_page
+                } else {
+                    p_tli
+                },
             });
         }
 
+        // Page timelines come from their own stream, so the rest of a chain
+        // stays what the seed gave before they existed.
+        let mut pr = Rng(seed ^ 0x5DEE_CE66_D1CE_4E5B);
         let mut segments: Vec<SegmentFact> = Vec::new();
         let mut present: Vec<(u32, u64)> = Vec::new();
         for tl in tls.iter().filter(|t| !t.phantom) {
@@ -1189,6 +1315,13 @@ pub mod oracle {
                     continue;
                 }
                 present.push((tl.tli, segno));
+                let page_tli = if tl.tli > 1 && pr.chance(8) {
+                    1 + pr.below(u64::from(tl.tli - 1)) as u32
+                } else if segno == tl.begin_seg && !tl.ancestors.is_empty() && !pr.chance(15) {
+                    tl.first_page
+                } else {
+                    tl.tli
+                };
                 let mut copies = vec![0u64];
                 if r.chance(20) {
                     copies.push(0);
@@ -1206,6 +1339,7 @@ pub mod oracle {
                     segments.push(SegmentFact {
                         tli: tl.tli,
                         segno,
+                        page_tli,
                         digest: digest_of(u64::from(tl.tli), segno, version),
                         mtime_ms,
                         batch,
@@ -1294,7 +1428,11 @@ pub mod oracle {
 
         let mut flags: BTreeMap<(u32, u64), SegFlags> = BTreeMap::new();
         for &(tli, segno) in &present {
-            let k = 8 * (8 + r.below(slots - 16));
+            let k = if r.chance(30) {
+                LONG_PAGE_HEADER_LEN as u64
+            } else {
+                8 * (5 + r.below(slots - 13))
+            };
             let k = u32::try_from(k).unwrap_or(64);
             let f = match r.below(100) {
                 0..10 => SegFlags {

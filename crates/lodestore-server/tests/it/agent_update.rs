@@ -1689,6 +1689,129 @@ async fn migration_0051_gives_channels_with_every_type_wal_alerts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_0052_drops_wal_facts_for_a_new_read() {
+    for backend in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, mut migrator) = match &backend {
+            Backend::Sqlite => (
+                format!("sqlite://{}/old.db?mode=rwc", dir.path().display()),
+                sqlx::migrate!("./migrations/sqlite"),
+            ),
+            Backend::Postgres(admin) => (
+                common::create_postgres_database(admin).await,
+                sqlx::migrate!("./migrations/postgres"),
+            ),
+        };
+        sqlx::any::install_default_drivers();
+        let pool = AnyPool::connect(&url).await.unwrap();
+        let all = migrator.migrations.clone();
+        migrator.migrations = all
+            .iter()
+            .filter(|m| m.version < 52)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        migrator.run(&pool).await.unwrap();
+        let blob = vec![7u8; 32];
+        for sql in [
+            "INSERT INTO secrets (id, kind, format, nonce, ciphertext, created_at) \
+             VALUES ('sec', 'master', 1, $1, $1, 0)",
+            "INSERT INTO repositories (id, name, backend, location_json, format_repo_id, \
+             config_hash, master_secret_id, created_at) \
+             VALUES ('r', 'r', 'local', '{}', $1, $1, 'sec', 0)",
+            "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, kind, \
+             tli, segno, size, mtime_ms, digest) \
+             VALUES ('r', 'h', '7', 'wal', '000000010000000000000003', 'segment', 1, 3, 16, 0, $1)",
+            "INSERT INTO pg_timelines (repository_id, host_id, sysid, snapshot_id, tli, digest, \
+             entries_json) VALUES ('r', 'h', '7', 'wal', 2, $1, '[]')",
+            "INSERT INTO pg_backup_ends (repository_id, host_id, sysid, snapshot_id, name, digest, \
+             start_lsn, start_tli, stop_lsn, stop_tli) \
+             VALUES ('r', 'h', '7', 'wal', 'b', $1, 1, 1, 2, 1)",
+        ] {
+            sqlx::query(sql).bind(&blob).execute(&pool).await.unwrap();
+        }
+        for (id, source_type) in [("wal", "postgres-wal"), ("base", "postgres-cluster")] {
+            sqlx::query(
+                "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
+                 tags_json, job_id, incomplete, errors_total, warnings_total, stats_json, \
+                 discovered_at, received_at, received_exact, source_type) \
+                 VALUES ($1, 'r', NULL, 'h', 0, '[]', '[]', 'j', 0, 0, 0, '{}', 0, 0, 1, $2)",
+            )
+            .bind(id)
+            .bind(source_type)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pg_facts (repository_id, snapshot_id, state, verified_at_ms) \
+                 VALUES ('r', $1, 'done', 0)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for sql in [
+            "INSERT INTO pg_base_backups (repository_id, snapshot_id, host_id, sysid, start_lsn, \
+             start_tli, checkpoint_lsn, time_ms, complete) \
+             VALUES ('r', 'base', 'h', '7', 1, 1, 1, 0, 1)",
+            "INSERT INTO pg_streams (repository_id, host_id, sysid, facts_version) \
+             VALUES ('r', 'h', '7', 3)",
+            "INSERT INTO pg_windows (repository_id, host_id, sysid, facts_version, summary_json, \
+             computed_at) VALUES ('r', 'h', '7', 3, '{}', 0)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+
+        migrator.migrations = all
+            .iter()
+            .filter(|m| m.version <= 52)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        migrator.run(&pool).await.unwrap();
+
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                    .try_get::<i64, _>(0)
+                    .unwrap()
+            }
+        };
+        let name = backend.name();
+        for table in [
+            "SELECT COUNT(*) FROM pg_wal_files",
+            "SELECT COUNT(*) FROM pg_timelines",
+            "SELECT COUNT(*) FROM pg_backup_ends",
+            "SELECT COUNT(*) FROM pg_windows",
+            "SELECT COUNT(*) FROM pg_facts WHERE snapshot_id = 'wal'",
+            "SELECT COUNT(*) FROM pg_wal_files WHERE page_tli IS NOT NULL",
+        ] {
+            assert_eq!(count(table).await, 0, "[{name}] {table}");
+        }
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pg_facts WHERE snapshot_id = 'base'").await,
+            1,
+            "[{name}]"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pg_base_backups").await,
+            1,
+            "[{name}]"
+        );
+        assert_eq!(
+            count("SELECT facts_version FROM pg_streams").await,
+            4,
+            "[{name}]"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_update_jobs_name_a_busy_host_only_when_it_is_busy() {
     for backend in backends() {
         let ts = TestServer::start(&backend).await;

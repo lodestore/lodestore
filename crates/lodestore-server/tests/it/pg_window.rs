@@ -75,6 +75,20 @@ pub async fn wal_facts(
     segs: &[u64],
     ends: &[(u64, u64)],
 ) {
+    wal_facts_paged(ts, repo, host, (sysid, id), tli, (segs, &[]), ends).await;
+}
+
+/// As [`wal_facts`], with the first page of the segments in `pages` (segment, timeline) naming
+/// another timeline than the file.
+pub async fn wal_facts_paged(
+    ts: &TestServer,
+    repo: &str,
+    host: &str,
+    (sysid, id): (u64, &str),
+    tli: u32,
+    (segs, pages): (&[u64], &[(u64, u32)]),
+    ends: &[(u64, u64)],
+) {
     let files = segs
         .iter()
         .map(|&segno| WalFile {
@@ -85,6 +99,12 @@ pub async fn wal_facts(
             size: SEG,
             mtime_ms: Some(T0 + i64::try_from(segno).unwrap() * 60_000),
             digest: digest(tli, segno),
+            page_tli: Some(
+                pages
+                    .iter()
+                    .find(|(s, _)| *s == segno)
+                    .map_or(tli, |(_, p)| *p),
+            ),
         })
         .collect();
     let backups = ends
@@ -129,6 +149,7 @@ pub async fn history_facts(
             size: 64,
             mtime_ms: Some(T0),
             digest: digest(tli, 0),
+            page_tli: None,
         }],
         histories: vec![HistoryRow {
             tli,
@@ -196,10 +217,20 @@ impl Pg {
 
     /// A WAL batch of `segs` on `tli`.
     pub async fn wal(&mut self, tli: u32, segs: &[u64], ends: &[(u64, u64)]) -> String {
+        self.wal_paged(tli, (segs, &[]), ends).await
+    }
+
+    /// A WAL batch of `segs` on `tli`, some of whose first pages name another timeline.
+    pub async fn wal_paged(
+        &mut self,
+        tli: u32,
+        segs: (&[u64], &[(u64, u32)]),
+        ends: &[(u64, u64)],
+    ) -> String {
         let id = self.fresh_id();
         let source = format!("postgres-wal/{SYSID}");
         snapshot_row(&self.ts, &self.repo, &self.host.id, &id, &source, T0).await;
-        wal_facts(
+        wal_facts_paged(
             &self.ts,
             &self.repo,
             &self.host.id,
@@ -207,6 +238,23 @@ impl Pg {
             tli,
             segs,
             ends,
+        )
+        .await;
+        id
+    }
+
+    /// The `.history` file of `tli`, in a batch of its own.
+    pub async fn history(&mut self, tli: u32, parent: (u32, u64)) -> String {
+        let id = self.fresh_id();
+        let source = format!("postgres-wal/{SYSID}");
+        snapshot_row(&self.ts, &self.repo, &self.host.id, &id, &source, T0).await;
+        history_facts(
+            &self.ts,
+            &self.repo,
+            &self.host.id,
+            (SYSID, &id),
+            tli,
+            parent,
         )
         .await;
         id
@@ -297,7 +345,7 @@ async fn pg_window_a_base_with_its_wal_is_restorable() {
         let intervals = window["intervals"].as_array().unwrap();
         assert_eq!(intervals.len(), 1, "[{name}] {window}");
         assert_eq!(intervals[0]["tli"], 1);
-        assert_eq!(intervals[0]["max_target_lsn"], lsn(10 * SEG), "[{name}]");
+        assert_eq!(intervals[0]["max_target_lsn"], lsn(9 * SEG), "[{name}]");
         assert_eq!(intervals[0]["base_snapshot_id"], base, "[{name}]");
         assert!(
             intervals[0]["start_time"].as_str().unwrap().ends_with('Z'),
@@ -348,6 +396,42 @@ async fn pg_window_a_missing_segment_is_a_gap() {
         assert_eq!(gaps[0]["name"], walfile_name(1, 7, SEG));
         assert_eq!(gaps[0]["tli"], 1);
         assert_eq!(window["bases"][0]["state"], "restorable");
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_a_segment_with_a_foreign_page_timeline_is_a_gap() {
+    for backend in backends() {
+        let mut pg = Pg::start(&backend).await;
+        let name = backend.name();
+        pg.base(3, 1, T0).await;
+        pg.wal(1, &[3, 4, 5, 6], &[(start_in(3), start_in(3) + 0x200)])
+            .await;
+        pg.history(2, (1, 6 * SEG + 0x100)).await;
+        pg.wal_paged(2, (&[6, 7, 8, 9, 10], &[(6, 1), (8, 1)]), &[])
+            .await;
+
+        let window = pg.window().await;
+
+        assert_eq!(window["timeline"], 2, "[{name}] {window}");
+        assert_eq!(window["intervals"][0]["end_lsn"], lsn(8 * SEG), "[{name}]");
+        let gaps = window["gaps"].as_array().unwrap();
+        assert_eq!(gaps.len(), 1, "[{name}] {window}");
+        assert_eq!(gaps[0]["reason"], "timeline_mismatch", "[{name}]");
+        assert_eq!(gaps[0]["name"], walfile_name(2, 8, SEG), "[{name}]");
+        let stored: Vec<(String, Option<i64>)> = sqlx::query(
+            "SELECT name, page_tli FROM pg_wal_files WHERE tli = 2 AND kind = 'segment' \
+             ORDER BY segno",
+        )
+        .fetch_all(&pg.ts.state().db.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.try_get("name").unwrap(), r.try_get("page_tli").unwrap()))
+        .collect();
+        assert_eq!(stored[0], (walfile_name(2, 6, SEG), Some(1)), "[{name}]");
+        assert_eq!(stored[1].1, Some(2), "[{name}]");
         pg.ts.stop().await;
     }
 }
@@ -435,7 +519,7 @@ async fn pg_window_is_computed_again_only_when_the_facts_move() {
         let window = pg.window().await;
         assert_eq!(
             window["intervals"][0]["max_target_lsn"],
-            lsn(12 * SEG),
+            lsn(11 * SEG),
             "[{name}]"
         );
 
