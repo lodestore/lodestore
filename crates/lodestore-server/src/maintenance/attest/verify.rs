@@ -539,6 +539,10 @@ async fn verify_job(
         Ok(sealed) => sealed,
         Err(error) => return Ok(Verdict::Retry(error.to_string())),
     };
+    if let Err(error) = put_attestation(store, keys, &ids, &[], vec![sealed], &mut entropy).await {
+        return Ok(Verdict::Retry(error.to_string()));
+    }
+    // Only a signed batch may reach the window: retention trusts what it holds.
     if let Some(derived) = &derived {
         pg_chain::store_facts(
             state,
@@ -549,9 +553,6 @@ async fn verify_job(
             derived,
         )
         .await?;
-    }
-    if let Err(error) = put_attestation(store, keys, &ids, &[], vec![sealed], &mut entropy).await {
-        return Ok(Verdict::Retry(error.to_string()));
     }
     Ok(Verdict::Verified)
 }
