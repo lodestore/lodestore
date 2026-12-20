@@ -111,7 +111,7 @@ A cluster backed up with `mode: physical` hands its WAL to the agent all the tim
 
 **WAL archive failing** (`wal_archive_failing`) is raised for the first of these causes that holds, with `alerts.wal_archive_failing_s` as the threshold:
 
-- a physical policy covers the host, the cluster is not a standby and its status was read, but `archive_mode` is off or `archive_command` is not the line of the agent (for example `/bin/true`), and the archive helper has accepted no file for longer than the threshold or never (`archive_off`). The steps of [Turning PITR off](/docs/guides/postgresql-pitr/#turning-pitr-off) done within the threshold raise nothing; a physical policy left behind after the archive was turned off does;
+- a physical policy covers the host, the cluster is not a standby and its status was read, but `archive_mode` is off, `archive_command` is not the line of the agent (for example `/bin/true`) or `archive_library` is set (PostgreSQL 15 then ignores `archive_command`), and the archive helper has accepted no file for longer than the threshold or never (`archive_off`). The steps of [Turning PITR off](/docs/guides/postgresql-pitr/#turning-pitr-off) done within the threshold raise nothing; a physical policy left behind after the archive was turned off does;
 - the oldest `.ready` file in `pg_wal/archive_status` is older than the threshold;
 - the archiver of PostgreSQL failed more recently than it succeeded (`pg_stat_archiver`), and its last success is older than the threshold;
 - the oldest file in the agent's spool has waited longer than the threshold for the server;
