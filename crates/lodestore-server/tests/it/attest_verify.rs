@@ -4757,7 +4757,7 @@ async fn attest_verify_pg_load_chain_gives_what_the_server_read() {
         assert_eq!(facts.bases[0].start_lsn, Lsn(START));
         assert_eq!(index.bases, vec![chain.base.clone()]);
         assert_eq!(facts.batches.len(), 2, "the batch and the meta batch");
-        let mut batches = vec![chain.batch.clone(), chain.meta.clone()];
+        let mut batches = [chain.batch.clone(), chain.meta.clone()];
         batches.sort();
         let cap: i64 = sqlx::query("SELECT verified_at_ms FROM pg_facts WHERE snapshot_id = $1")
             .bind(&chain.batch)
