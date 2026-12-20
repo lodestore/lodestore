@@ -13,7 +13,7 @@ use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::ReadKeys;
 use lodestore_format::pb;
 use lodestore_format::pg_chain::{
-    BackupEndFact, BaseFact, BaseState, BaseStateKind, BatchFact, ChainFacts, GapReason,
+    BackupEndFact, BaseFact, BaseState, BaseStateKind, BatchFact, ChainFacts, Gap, GapReason,
     HistoryFact, SegmentFact, Window,
 };
 use lodestore_format::pg_physical::{
@@ -1019,24 +1019,40 @@ fn window_of(facts: &ChainFacts) -> Window {
     }
 }
 
-/// Where the first gap after the newest restorable base starts.
-fn first_gap_after(window: &Window, facts: &ChainFacts) -> Option<i64> {
+/// The first gap after the newest restorable base, on the timeline of that base's interval;
+/// `time_of` gives the time of a base by its number.
+fn newest_gap(window: &Window, time_of: impl Fn(u32) -> Option<i64>) -> Option<&Gap> {
     let newest = window
         .bases
         .iter()
         .filter(|base| base.state == BaseStateKind::Restorable)
-        .max_by_key(|base| facts.bases.get(base.base as usize).map(|b| b.time_ms))?;
+        .max_by_key(|base| time_of(base.base))?;
     let interval = window
         .intervals
         .iter()
         .find(|interval| interval.base == newest.base)?;
-    let after = window
+    window
         .gaps
         .iter()
         .filter(|gap| gap.tli == interval.tli && gap.after_lsn >= interval.start_lsn)
-        .map(|gap| gap.after_lsn)
-        .min()?;
-    i64::try_from(after.0).ok()
+        .min_by_key(|gap| gap.after_lsn)
+}
+
+/// Where the first gap after the newest restorable base starts.
+fn first_gap_after(window: &Window, facts: &ChainFacts) -> Option<i64> {
+    let gap = newest_gap(window, |base| {
+        facts.bases.get(base as usize).map(|b| b.time_ms)
+    })?;
+    i64::try_from(gap.after_lsn.0).ok()
+}
+
+impl WindowSummary {
+    /// The gap [`WindowSummary::gap_seen_at`] dates: the first one after the newest restorable base.
+    pub fn chain_gap(&self) -> Option<&Gap> {
+        newest_gap(&self.window, |base| {
+            self.bases.get(base as usize).map(|b| b.time_ms)
+        })
+    }
 }
 
 /// Computes the window of a stream from its facts and stores it with the version the facts had

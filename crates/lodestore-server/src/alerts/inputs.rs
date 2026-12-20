@@ -7,9 +7,12 @@ use lodestore_policy::source::{self, Source};
 use serde_json::Value;
 use sqlx::Row;
 
+use lodestore_format::pg_chain::BaseStateKind;
+
 use super::evaluate::{GONE_AFTER_MS, GONE_WINDOW_MS};
 use super::model::{AlertFacts, AlertType, HostFacts, PairFacts, SnapshotFacts, overdue_limit};
 use crate::agent_update::reached;
+use crate::catalog::pg_chain::{ArchiveFacts, WindowSummary, refresh_window};
 use crate::maintenance::check::CheckLevel;
 use crate::policies::matching::AgentRow;
 use crate::sources;
@@ -41,6 +44,39 @@ pub struct Inputs {
     pub guest_policy_hosts: HashSet<String>,
     /// Virtual machine disks whose increments a verification read found wrong.
     pub mismatches: Vec<crate::catalog::vm::MismatchFinding>,
+    pub archives: Vec<ArchiveFinding>,
+    pub chains: Vec<ChainFinding>,
+}
+
+/// The archive facts of one PostgreSQL cluster as the server keeps them.
+#[derive(Debug, Clone)]
+pub struct ArchiveFinding {
+    pub host_id: String,
+    pub sysid: String,
+    pub facts: ArchiveFacts,
+    pub received_at: i64,
+    pub conflicts_seen_at: Option<i64>,
+    pub unavailable_since: Option<i64>,
+    pub last_wal_refusal: Option<String>,
+    pub last_wal_refusal_at: Option<i64>,
+}
+
+/// The stored window of one PostgreSQL stream, and what the catalog says about its WAL files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainFinding {
+    pub host_id: String,
+    pub sysid: String,
+    pub timeline: Option<u32>,
+    /// The timelines the window cannot choose between; empty when it chose one.
+    pub ambiguous_leaves: Vec<u32>,
+    /// The first missing or conflicting file after the newest restorable base, and when it was first seen.
+    pub gap: Option<(String, i64)>,
+    /// The state and the time of the newest base of the stream.
+    pub newest_base: Option<(BaseStateKind, i64)>,
+    /// WAL batches of the stream whose verification has not finished.
+    pub pending_verification: u32,
+    /// A file name that two batches of the stream hold with different contents.
+    pub digest_conflict: Option<String>,
 }
 
 /// A guest that was protected and is not any more.
@@ -269,7 +305,150 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     .await?;
     watch_guests(state, &sources, &mut inputs, now_ms).await?;
     watch_plugins(&sources, &mut inputs, now_ms);
+    inputs.archives = archive_findings(state).await?;
+    inputs.chains = chain_findings(state).await?;
     Ok(inputs)
+}
+
+/// Streams and clusters one pass looks at.
+const MAX_WAL_STREAMS: i64 = 500;
+/// Windows one pass computes again; the other stale ones are read as they were stored.
+const MAX_WINDOW_REFRESHES: usize = 16;
+
+async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding>> {
+    let rows = sqlx::query(
+        "SELECT host_id, sysid, received_at, facts_json, conflicts_seen_at, unavailable_since, \
+         last_wal_refusal, last_wal_refusal_at FROM pg_archive_status \
+         ORDER BY host_id, sysid LIMIT $1",
+    )
+    .bind(MAX_WAL_STREAMS)
+    .fetch_all(&state.db.pool)
+    .await
+    .context("reading the archive status of PostgreSQL clusters")?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let json: String = row.try_get("facts_json")?;
+        let Ok(facts) = serde_json::from_str::<ArchiveFacts>(&json) else {
+            continue;
+        };
+        out.push(ArchiveFinding {
+            host_id: row.try_get("host_id")?,
+            sysid: row.try_get("sysid")?,
+            facts,
+            received_at: row.try_get("received_at")?,
+            conflicts_seen_at: row.try_get("conflicts_seen_at")?,
+            unavailable_since: row.try_get("unavailable_since")?,
+            last_wal_refusal: row.try_get("last_wal_refusal")?,
+            last_wal_refusal_at: row.try_get("last_wal_refusal_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// One finding per stream from the stored window summary, never from the chain itself.
+async fn chain_findings(state: &AppState) -> anyhow::Result<Vec<ChainFinding>> {
+    let streams = sqlx::query(
+        "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
+         w.facts_version AS have, w.summary_json, w.gap_seen_at FROM pg_streams s \
+         LEFT JOIN pg_windows w ON w.repository_id = s.repository_id \
+         AND w.host_id = s.host_id AND w.sysid = s.sysid \
+         ORDER BY s.host_id, s.sysid LIMIT $1",
+    )
+    .bind(MAX_WAL_STREAMS)
+    .fetch_all(&state.db.pool)
+    .await
+    .context("reading the PostgreSQL streams")?;
+    let pending: HashMap<(String, String), i64> = sqlx::query(
+        "SELECT host_id, source_ref, COUNT(*) AS n FROM jobs WHERE source = 'wal' \
+         AND verify_state IN ('pending', 'running') GROUP BY host_id, source_ref",
+    )
+    .fetch_all(&state.db.pool)
+    .await
+    .context("counting the WAL batches in verification")?
+    .iter()
+    .map(|r| {
+        Ok((
+            (r.try_get("host_id")?, r.try_get("source_ref")?),
+            r.try_get("n")?,
+        ))
+    })
+    .collect::<Result<_, sqlx::Error>>()?;
+    let mut conflicts: HashMap<(String, String), String> = HashMap::new();
+    let rows = sqlx::query(
+        "SELECT host_id, sysid, name FROM pg_wal_files GROUP BY host_id, sysid, name \
+         HAVING COUNT(DISTINCT digest) > 1 LIMIT $1",
+    )
+    .bind(MAX_WAL_STREAMS)
+    .fetch_all(&state.db.pool)
+    .await
+    .context("looking for WAL files with two contents")?;
+    for row in &rows {
+        conflicts
+            .entry((row.try_get("host_id")?, row.try_get("sysid")?))
+            .or_insert(row.try_get("name")?);
+    }
+
+    let mut refreshed = 0;
+    let mut out = Vec::new();
+    for row in &streams {
+        let (repository_id, host_id, sysid): (String, String, String) = (
+            row.try_get("repository_id")?,
+            row.try_get("host_id")?,
+            row.try_get("sysid")?,
+        );
+        let want: i64 = row.try_get("want")?;
+        let have: Option<i64> = row.try_get("have")?;
+        let stored = have.and_then(|have| {
+            let json: String = row.try_get("summary_json").ok()?;
+            let mut summary: WindowSummary = serde_json::from_str(&json).ok()?;
+            summary.facts_version = have;
+            summary.gap_seen_at = row.try_get("gap_seen_at").ok()?;
+            Some(summary)
+        });
+        let current = stored.as_ref().is_some_and(|s| s.facts_version >= want);
+        let summary = match (stored, sysid.parse::<u64>()) {
+            (_, Err(_)) => continue,
+            (Some(summary), _) if current || refreshed >= MAX_WINDOW_REFRESHES => summary,
+            (_, Ok(number)) if refreshed < MAX_WINDOW_REFRESHES => {
+                refreshed += 1;
+                match refresh_window(state, &repository_id, &host_id, number).await {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for an alert");
+                        continue;
+                    }
+                }
+            }
+            _ => continue,
+        };
+        let key = (host_id.clone(), format!("postgres-wal/{sysid}"));
+        let newest_base = summary
+            .bases
+            .iter()
+            .zip(&summary.window.bases)
+            .max_by_key(|(meta, _)| meta.time_ms)
+            .map(|(meta, base)| (base.state, meta.time_ms));
+        out.push(ChainFinding {
+            gap: summary
+                .chain_gap()
+                .zip(summary.gap_seen_at)
+                .map(|(gap, seen)| (gap.name.clone(), seen)),
+            timeline: summary.window.timeline,
+            ambiguous_leaves: if summary.window.ambiguous_timeline {
+                summary.window.leaves.clone()
+            } else {
+                Vec::new()
+            },
+            newest_base,
+            pending_verification: pending
+                .get(&key)
+                .map_or(0, |n| u32::try_from(*n).unwrap_or(u32::MAX)),
+            digest_conflict: conflicts.get(&(host_id.clone(), sysid.clone())).cloned(),
+            host_id,
+            sysid,
+        });
+    }
+    Ok(out)
 }
 
 /// `discovered(policy, host)` is what the policy's source selects on the host, `None` while that is unknown.

@@ -1,7 +1,14 @@
 use lodestore_format::store::probe::GuaranteeLevel;
 
-use super::inputs::{Inputs, RepositoryGuarantee};
-use super::model::{AlertFacts, AlertType, CertKind, HostFacts, Severity, Thresholds, offline};
+use std::collections::BTreeMap;
+
+use lodestore_format::pg_chain::BaseStateKind;
+
+use super::inputs::{ArchiveFinding, ChainFinding, Inputs, RepositoryGuarantee};
+use super::model::{
+    AlertFacts, AlertType, CertKind, HostFacts, Severity, Thresholds, WAL_CONFLICT_WINDOW,
+    WAL_FACTS_FRESH, offline,
+};
 
 const DAY_MS: i64 = 86_400_000;
 pub const SECURITY_ALERT_WINDOW_MS: i64 = DAY_MS;
@@ -363,7 +370,176 @@ pub fn evaluate(
             )
         });
     }
+    wal_candidates(inputs, now_ms, thresholds, &mut out);
     out
+}
+
+fn millis(d: std::time::Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Why the archive of a cluster is stuck, if it is. The first match wins. An age of `-1` is
+/// "none"; an idle database, with no file waiting and no failure, matches nothing.
+pub fn archive_failing(a: &ArchiveFinding, now_ms: i64, limit_s: i64) -> Option<&'static str> {
+    let f = &a.facts;
+    let older = |age: i64| age > limit_s;
+    let newer = |age: i64, than: i64| age >= 0 && (than < 0 || age < than);
+    if older(f.oldest_ready_age_s) {
+        Some("ready_stuck")
+    } else if newer(f.last_failed_age_s, f.last_archived_age_s) && older(f.last_archived_age_s) {
+        Some("archiver_failing")
+    } else if older(f.spool_oldest_pending_age_s) {
+        Some("spool_stuck")
+    } else if newer(f.last_refusal_age_s, f.last_accept_age_s)
+        && (f.last_accept_age_s < 0 || older(f.last_accept_age_s))
+    {
+        Some("helper_refusing")
+    } else if a
+        .unavailable_since
+        .is_some_and(|since| now_ms - since > limit_s.saturating_mul(1000))
+    {
+        Some("status_unavailable")
+    } else {
+        None
+    }
+}
+
+fn wal_candidate(h: &HostFacts, kind: AlertType, sysid: &str, severity: Severity) -> Candidate {
+    Candidate {
+        facts: AlertFacts {
+            cluster: Some(sysid.to_string()),
+            ..AlertFacts::default()
+        },
+        ..Candidate::for_host(
+            h,
+            kind,
+            format!("{}:{}:{sysid}", kind.as_str(), h.host_id),
+            severity,
+        )
+    }
+}
+
+fn wal_candidates(inputs: &Inputs, now_ms: i64, thresholds: &Thresholds, out: &mut Vec<Candidate>) {
+    let host = |id: &str| inputs.hosts.iter().find(|h| h.host_id == id);
+    let limit_s = i64::try_from(thresholds.wal_archive_failing.as_secs()).unwrap_or(i64::MAX);
+    let mut conflicts: BTreeMap<(&str, &str), Option<String>> = BTreeMap::new();
+    for a in &inputs.archives {
+        let Some(h) = host(&a.host_id) else { continue };
+        let f = &a.facts;
+        if now_ms - a.received_at <= millis(WAL_FACTS_FRESH) {
+            if let Some(reason) = archive_failing(a, now_ms, limit_s) {
+                let age = match reason {
+                    "ready_stuck" => f.oldest_ready_age_s,
+                    "archiver_failing" => f.last_archived_age_s,
+                    "spool_stuck" => f.spool_oldest_pending_age_s,
+                    "helper_refusing" => f.last_accept_age_s,
+                    _ => a.unavailable_since.map_or(-1, |at| (now_ms - at) / 1000),
+                };
+                out.push(Candidate {
+                    facts: AlertFacts {
+                        cluster: Some(a.sysid.clone()),
+                        wal_reason: Some(reason.into()),
+                        wal_age_secs: u64::try_from(age).ok(),
+                        error: (reason == "status_unavailable")
+                            .then(|| f.unavailable_reason.clone())
+                            .filter(|r| !r.is_empty()),
+                        helper_refusal: Some(f.last_refusal_code.clone())
+                            .filter(|c| !c.is_empty() && f.last_refusal_age_s >= 0),
+                        wal_refusal: a.last_wal_refusal.clone(),
+                        ready_count: Some(u64::from(f.ready_count)),
+                        ..AlertFacts::default()
+                    },
+                    ..wal_candidate(
+                        h,
+                        AlertType::WalArchiveFailing,
+                        &a.sysid,
+                        Severity::Critical,
+                    )
+                });
+            }
+            let total = u128::from(f.pg_wal_fs_total_bytes);
+            if total > 0
+                && u128::from(f.pg_wal_fs_free_bytes) * 100
+                    < total * u128::from(thresholds.pg_wal_free_pct)
+            {
+                out.push(Candidate {
+                    facts: AlertFacts {
+                        cluster: Some(a.sysid.clone()),
+                        pg_wal_bytes: Some(f.pg_wal_bytes),
+                        ready_count: Some(u64::from(f.ready_count)),
+                        pg_wal_free_pct: u32::try_from(
+                            u128::from(f.pg_wal_fs_free_bytes) * 100 / total,
+                        )
+                        .ok(),
+                        ..AlertFacts::default()
+                    },
+                    ..wal_candidate(h, AlertType::PgWalSize, &a.sysid, Severity::Warning)
+                });
+            }
+        }
+        if a.conflicts_seen_at
+            .is_some_and(|at| now_ms - at < millis(WAL_CONFLICT_WINDOW))
+        {
+            conflicts.insert(
+                (&a.host_id, &a.sysid),
+                Some(f.last_conflict_name.clone()).filter(|n| !n.is_empty()),
+            );
+        }
+    }
+    let grace = millis(thresholds.wal_chain_gap_grace);
+    for c in &inputs.chains {
+        let Some(h) = host(&c.host_id) else { continue };
+        if let Some(name) = &c.digest_conflict {
+            conflicts.insert((&c.host_id, &c.sysid), Some(name.clone()));
+        }
+        if let Some((reason, file)) = chain_gap(c, now_ms, grace) {
+            out.push(Candidate {
+                facts: AlertFacts {
+                    cluster: Some(c.sysid.clone()),
+                    wal_reason: Some(reason.into()),
+                    wal_file: file,
+                    timelines: (!c.ambiguous_leaves.is_empty()).then(|| c.ambiguous_leaves.clone()),
+                    ..AlertFacts::default()
+                },
+                ..wal_candidate(h, AlertType::WalChainGap, &c.sysid, Severity::Warning)
+            });
+        }
+    }
+    for ((host_id, sysid), name) in conflicts {
+        let Some(h) = host(host_id) else { continue };
+        out.push(Candidate {
+            facts: AlertFacts {
+                cluster: Some(sysid.to_string()),
+                wal_file: name,
+                ..AlertFacts::default()
+            },
+            ..wal_candidate(h, AlertType::WalArchiveConflict, sysid, Severity::Warning)
+        });
+    }
+}
+
+/// Why a stream's chain deserves an alert, with the file the gap is about. Nothing while WAL
+/// batches of the stream are still in verification: a gap may be a batch not yet read.
+fn chain_gap(
+    c: &ChainFinding,
+    now_ms: i64,
+    grace_ms: i64,
+) -> Option<(&'static str, Option<String>)> {
+    if c.pending_verification > 0 {
+        return None;
+    }
+    if let Some((name, seen)) = &c.gap
+        && now_ms - seen > grace_ms
+    {
+        return Some(("gap", Some(name.clone())));
+    }
+    match c.newest_base {
+        Some((BaseStateKind::WaitingWal, at)) if now_ms - at > grace_ms => {
+            Some(("base_waiting", None))
+        }
+        Some((BaseStateKind::Broken, at)) if now_ms - at > grace_ms => Some(("base_broken", None)),
+        _ => None,
+    }
 }
 
 fn rank(level: &str) -> Option<u8> {
@@ -450,12 +626,14 @@ mod tests {
 
     use super::*;
     use crate::alerts::model::{OFFLINE_AFTER_DEFAULT, PairFacts};
+    use crate::catalog::pg_chain::ArchiveFacts;
 
     const NOW: i64 = 1_800_000_000_000;
     const HOUR: i64 = 3_600_000;
     const T: Thresholds = Thresholds {
         offline_after: OFFLINE_AFTER_DEFAULT,
         cert_days: 14,
+        ..Thresholds::DEFAULT
     };
 
     fn pair(failure: Option<&str>, success_ago_h: Option<i64>) -> PairFacts {
@@ -998,5 +1176,278 @@ mod tests {
         };
         let out = evaluate(&inputs, NOW, 0, &T);
         assert_eq!(out[0].facts.agent_cannot_write, Some(true));
+    }
+
+    const MINUTE: i64 = 60_000;
+
+    fn archive(change: impl FnOnce(&mut ArchiveFacts)) -> ArchiveFinding {
+        let mut facts = ArchiveFacts {
+            oldest_ready_age_s: -1,
+            last_archived_age_s: 30,
+            last_failed_age_s: -1,
+            spool_oldest_pending_age_s: -1,
+            last_refusal_age_s: -1,
+            last_accept_age_s: 5,
+            pg_wal_bytes: 64 << 20,
+            pg_wal_fs_free_bytes: 25,
+            pg_wal_fs_total_bytes: 100,
+            ..ArchiveFacts::default()
+        };
+        change(&mut facts);
+        ArchiveFinding {
+            host_id: "h1".into(),
+            sysid: "7300000000000000001".into(),
+            facts,
+            received_at: NOW - MINUTE,
+            conflicts_seen_at: None,
+            unavailable_since: None,
+            last_wal_refusal: None,
+            last_wal_refusal_at: None,
+        }
+    }
+
+    fn chain(change: impl FnOnce(&mut ChainFinding)) -> ChainFinding {
+        let mut finding = ChainFinding {
+            host_id: "h1".into(),
+            sysid: "7300000000000000001".into(),
+            timeline: Some(1),
+            ambiguous_leaves: Vec::new(),
+            gap: None,
+            newest_base: Some((BaseStateKind::Restorable, NOW - HOUR)),
+            pending_verification: 0,
+            digest_conflict: None,
+        };
+        change(&mut finding);
+        finding
+    }
+
+    fn wal(archives: Vec<ArchiveFinding>, chains: Vec<ChainFinding>) -> Vec<Candidate> {
+        let inputs = Inputs {
+            hosts: vec![host(vec![])],
+            archives,
+            chains,
+            ..Inputs::default()
+        };
+        evaluate(&inputs, NOW, 0, &T)
+    }
+
+    fn failing(change: impl FnOnce(&mut ArchiveFacts)) -> Option<&'static str> {
+        archive_failing(&archive(change), NOW, 900)
+    }
+
+    #[test]
+    fn a_healthy_or_idle_archive_raises_nothing() {
+        assert!(wal(vec![archive(|_| {})], vec![chain(|_| {})]).is_empty());
+        let idle = archive(|f| f.last_archived_age_s = 100_000);
+        assert!(wal(vec![idle], vec![]).is_empty());
+    }
+
+    #[test]
+    fn each_condition_of_a_stuck_archive_raises_the_critical_alert() {
+        assert_eq!(
+            failing(|f| f.oldest_ready_age_s = 1000),
+            Some("ready_stuck")
+        );
+        assert_eq!(failing(|f| f.oldest_ready_age_s = 900), None);
+        assert_eq!(
+            failing(|f| {
+                f.last_failed_age_s = 30;
+                f.last_archived_age_s = 1200;
+            }),
+            Some("archiver_failing")
+        );
+        assert_eq!(
+            failing(|f| {
+                f.last_failed_age_s = 30;
+                f.last_archived_age_s = 100;
+            }),
+            None,
+            "a recent success is not a stall"
+        );
+        assert_eq!(
+            failing(|f| {
+                f.last_failed_age_s = 2000;
+                f.last_archived_age_s = 1200;
+            }),
+            None,
+            "the last failure is older than the last success"
+        );
+        assert_eq!(
+            failing(|f| f.spool_oldest_pending_age_s = 1000),
+            Some("spool_stuck")
+        );
+        assert_eq!(
+            failing(|f| {
+                f.last_refusal_age_s = 10;
+                f.last_accept_age_s = 1200;
+            }),
+            Some("helper_refusing")
+        );
+        assert_eq!(
+            failing(|f| {
+                f.last_refusal_age_s = 10;
+                f.last_accept_age_s = -1;
+            }),
+            Some("helper_refusing"),
+            "refusals and nothing ever accepted"
+        );
+        assert_eq!(
+            failing(|f| {
+                f.last_refusal_age_s = 10;
+                f.last_accept_age_s = 20;
+            }),
+            None
+        );
+        let mut unreadable = archive(|_| {});
+        unreadable.unavailable_since = Some(NOW - 1000 * 1000);
+        assert_eq!(
+            archive_failing(&unreadable, NOW, 900),
+            Some("status_unavailable")
+        );
+        unreadable.unavailable_since = Some(NOW - 100 * 1000);
+        assert_eq!(archive_failing(&unreadable, NOW, 900), None);
+    }
+
+    #[test]
+    fn the_failing_alert_names_the_cluster_the_reason_and_both_refusals() {
+        let mut a = archive(|f| {
+            f.last_refusal_age_s = 10;
+            f.last_accept_age_s = 1200;
+            f.last_refusal_code = "wal_not_linked".into();
+        });
+        a.last_wal_refusal = Some("wal_no_physical_policy".into());
+        let out = wal(vec![a], vec![]);
+        assert_eq!(keys(&out), ["wal_archive_failing:h1:7300000000000000001"]);
+        assert_eq!(out[0].severity, Severity::Critical);
+        let detail = crate::alerts::text::detail(&out[0]);
+        assert!(detail.contains("wal_not_linked"), "{detail}");
+        assert!(detail.contains("wal_no_physical_policy"), "{detail}");
+        assert!(detail.contains("archive_command"), "{detail}");
+        assert!(crate::alerts::text::title(&out[0], NOW).contains("7300000000000000001"),);
+
+        let mut unreadable = archive(|f| f.unavailable_reason = "the login was refused".into());
+        unreadable.unavailable_since = Some(NOW - 1000 * 1000);
+        let out = wal(vec![unreadable], vec![]);
+        let detail = crate::alerts::text::detail(&out[0]);
+        assert!(
+            detail.contains("cannot read the archive status"),
+            "{detail}"
+        );
+        assert!(detail.contains("the login was refused"), "{detail}");
+    }
+
+    #[test]
+    fn facts_older_than_ten_minutes_are_not_judged() {
+        let mut stale = archive(|f| {
+            f.oldest_ready_age_s = 5000;
+            f.pg_wal_fs_free_bytes = 1;
+        });
+        stale.received_at = NOW - 11 * MINUTE;
+        assert!(wal(vec![stale], vec![]).is_empty());
+    }
+
+    #[test]
+    fn the_failing_threshold_comes_from_the_settings() {
+        let a = archive(|f| f.oldest_ready_age_s = 200);
+        let inputs = Inputs {
+            hosts: vec![host(vec![])],
+            archives: vec![a],
+            ..Inputs::default()
+        };
+        assert!(evaluate(&inputs, NOW, 0, &T).is_empty());
+        let tight = Thresholds {
+            wal_archive_failing: Duration::from_secs(60),
+            ..T
+        };
+        assert_eq!(evaluate(&inputs, NOW, 0, &tight).len(), 1);
+    }
+
+    #[test]
+    fn pg_wal_size_watches_the_free_space_and_ignores_an_unavailable_status() {
+        let low = archive(|f| {
+            f.pg_wal_fs_free_bytes = 15;
+            f.ready_count = 3;
+        });
+        let out = wal(vec![low], vec![]);
+        assert_eq!(keys(&out), ["pg_wal_size:h1:7300000000000000001"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+        let detail = crate::alerts::text::detail(&out[0]);
+        assert!(
+            detail.contains("64 MiB") && detail.contains("3 WAL files"),
+            "{detail}"
+        );
+
+        assert!(wal(vec![archive(|f| f.pg_wal_fs_free_bytes = 25)], vec![]).is_empty());
+        assert!(wal(vec![archive(|f| f.pg_wal_fs_total_bytes = 0)], vec![]).is_empty());
+        let unavailable = archive(|f| {
+            f.unavailable_reason = "no login".into();
+            f.pg_wal_fs_free_bytes = 15;
+        });
+        assert_eq!(
+            keys(&wal(vec![unavailable], vec![])),
+            ["pg_wal_size:h1:7300000000000000001"]
+        );
+    }
+
+    #[test]
+    fn a_gap_alerts_after_the_grace_unless_batches_are_in_verification() {
+        let gap = |ago: i64| Some(("000000010000000000000007".to_string(), NOW - ago));
+        let out = wal(vec![], vec![chain(|c| c.gap = gap(20 * MINUTE))]);
+        assert_eq!(keys(&out), ["wal_chain_gap:h1:7300000000000000001"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+        assert!(crate::alerts::text::detail(&out[0]).contains("000000010000000000000007"),);
+        assert!(wal(vec![], vec![chain(|c| c.gap = gap(5 * MINUTE))]).is_empty());
+        let verifying = chain(|c| {
+            c.gap = gap(20 * MINUTE);
+            c.pending_verification = 1;
+        });
+        assert!(wal(vec![], vec![verifying]).is_empty());
+    }
+
+    #[test]
+    fn a_newest_base_that_never_becomes_restorable_alerts_after_the_grace() {
+        let base = |state, ago| chain(move |c| c.newest_base = Some((state, NOW - ago)));
+        let waiting = base(BaseStateKind::WaitingWal, 20 * MINUTE);
+        assert_eq!(wal(vec![], vec![waiting]).len(), 1);
+        let broken = base(BaseStateKind::Broken, 20 * MINUTE);
+        assert_eq!(wal(vec![], vec![broken]).len(), 1);
+        assert!(wal(vec![], vec![base(BaseStateKind::WaitingWal, 5 * MINUTE)]).is_empty());
+        assert!(wal(vec![], vec![base(BaseStateKind::Restorable, 20 * MINUTE)]).is_empty());
+    }
+
+    #[test]
+    fn an_ambiguous_timeline_lists_its_leaves() {
+        let forked = chain(|c| {
+            c.timeline = None;
+            c.ambiguous_leaves = vec![2, 3];
+            c.gap = Some(("00000002000000000000000A".into(), NOW - 20 * MINUTE));
+        });
+        let out = wal(vec![], vec![forked]);
+        let detail = crate::alerts::text::detail(&out[0]);
+        assert!(detail.contains("2, 3"), "{detail}");
+    }
+
+    #[test]
+    fn conflicts_come_from_growth_in_a_day_or_from_two_digests_and_raise_one_alert() {
+        let mut grew = archive(|f| f.last_conflict_name = "000000010000000000000009".into());
+        grew.conflicts_seen_at = Some(NOW - 23 * HOUR);
+        let out = wal(vec![grew.clone()], vec![]);
+        assert_eq!(keys(&out), ["wal_archive_conflict:h1:7300000000000000001"]);
+        assert_eq!(out[0].severity, Severity::Warning);
+
+        grew.conflicts_seen_at = Some(NOW - 25 * HOUR);
+        assert!(wal(vec![grew.clone()], vec![]).is_empty());
+
+        let digest = chain(|c| c.digest_conflict = Some("000000010000000000000009".into()));
+        assert_eq!(keys(&wal(vec![], vec![digest.clone()])).len(), 1);
+        grew.conflicts_seen_at = Some(NOW - HOUR);
+        assert_eq!(wal(vec![grew], vec![digest]).len(), 1, "one alert for both");
+    }
+
+    #[test]
+    fn wal_alerts_of_a_host_the_server_does_not_know_are_dropped() {
+        let mut a = archive(|f| f.oldest_ready_age_s = 5000);
+        a.host_id = "gone".into();
+        assert!(wal(vec![a], vec![]).is_empty());
     }
 }
