@@ -7,7 +7,7 @@ use common::{Backend, TestServer, backends, bearer_client};
 use lodestore_policy::retention::Rule;
 use lodestore_policy::{BackupPolicy, parse_yaml};
 use lodestore_server::catalog::retention::{
-    ForgetOutcome, PairOutcome, forget_snapshot, plan_policy, run_for_pair,
+    ForgetOutcome, PairOutcome, after_backup, forget_snapshot, plan_policy, run_for_pair,
 };
 use lodestore_server::db::now_ms;
 use sqlx::Row;
@@ -764,6 +764,73 @@ async fn retention_instances_forgetting_a_base_refreshes_the_window() {
                 .await
                 .unwrap();
         assert_eq!(after.window.bases.len(), 2, "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_wal_batch_runs_no_retention() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        let rules = policy("    keepLast: 1\n");
+        let pool = inst.ts.state().db.pool.clone();
+        sqlx::query(
+            "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, \
+             created_at, updated_at) VALUES ('inst', 'inst', $1, '', $2, 1, 0, 0)",
+        )
+        .bind(&inst.repo)
+        .bind(serde_json::to_string(&rules).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        inst.put_days("h1", "", 3).await;
+        let wal = inst
+            .pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        let base = inst.pg_base("h1", T0, 3, 1, true).await;
+        for (job, source, snapshot) in [("j-wal", "wal", &wal), ("j-base", "files", &base)] {
+            sqlx::query(
+                "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, \
+                 policy_name, snapshot_id) \
+                 VALUES ($1, 'h1', $2, 'succeeded', $3, 0, 'backup', 'inst', $4)",
+            )
+            .bind(job)
+            .bind(source)
+            .bind(Vec::<u8>::new())
+            .bind(snapshot)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let retention = |job: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT retention_json FROM jobs WHERE id = $1")
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        after_backup(inst.ts.state(), "j-wal").await.unwrap();
+
+        assert_eq!(
+            retention("j-wal").await,
+            r#"{"state":"skipped"}"#,
+            "[{name}]"
+        );
+        assert_eq!(inst.left("h1").await[""].len(), 3, "[{name}]");
+
+        after_backup(inst.ts.state(), "j-base").await.unwrap();
+
+        assert!(retention("j-base").await.contains("done"), "[{name}]");
+        assert_eq!(
+            inst.left("h1").await[""].len(),
+            2,
+            "[{name}] the base ran retention down to the floor"
+        );
         inst.ts.stop().await;
     }
 }

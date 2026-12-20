@@ -2632,6 +2632,16 @@ mod chain {
         .unwrap();
     }
 
+    /// Moves the time the stored window was computed a minute back.
+    async fn a_minute_later(pg: &Pg) {
+        sqlx::query("UPDATE pg_windows SET computed_at = computed_at - $1 WHERE host_id = $2")
+            .bind(MINUTE)
+            .bind(&pg.host.id)
+            .execute(&pg.ts.state().db.pool)
+            .await
+            .unwrap();
+    }
+
     async fn firing(pg: &Pg) -> Vec<String> {
         alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
         let mut types: Vec<String> = sqlx::query("SELECT type FROM alerts WHERE state = 'firing'")
@@ -2701,6 +2711,12 @@ mod chain {
                 .await
                 .unwrap();
             pg.wal(1, &[7], &[]).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a window computed within the minute is read as stored"
+            );
+            a_minute_later(&pg).await;
             assert!(firing(&pg).await.is_empty(), "[{name}] the gap is filled");
             pg.ts.stop().await;
         }
@@ -2735,6 +2751,7 @@ mod chain {
 
             pg.wal(1, &[3, 4], &[(start_in(3), start_in(3) + 0x200)])
                 .await;
+            a_minute_later(&pg).await;
             assert!(firing(&pg).await.is_empty(), "[{name}] restorable now");
 
             let second = pg.wal(1, &[4], &[]).await;

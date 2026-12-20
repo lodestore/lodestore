@@ -934,3 +934,33 @@ async fn metrics_backup_series_per_instance() {
         stand.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_scrape_computes_no_recovery_window() {
+    for backend in backends() {
+        let stand = Stand::start(&backend).await;
+        stand.agent("h1", "web-1").await;
+        sqlx::query(
+            "INSERT INTO pg_streams (repository_id, host_id, sysid, facts_version) \
+             VALUES ($1, 'h1', '7', 3)",
+        )
+        .bind(&stand.repo)
+        .execute(stand.pool())
+        .await
+        .unwrap();
+
+        stand.scrape().await;
+
+        let windows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_windows")
+            .fetch_one(stand.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            windows,
+            0,
+            "[{}] a scrape computed a window",
+            backend.name()
+        );
+        stand.stop().await;
+    }
+}

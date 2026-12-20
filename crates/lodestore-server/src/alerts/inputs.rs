@@ -293,7 +293,17 @@ pub fn instance_facts(
     out
 }
 
+/// Everything an alert pass reads, the PostgreSQL archives and recovery windows included.
 pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
+    let mut inputs = gather_core(state, now_ms).await?;
+    inputs.archives = archive_findings(state).await?;
+    inputs.chains = chain_findings(state, now_ms).await?;
+    Ok(inputs)
+}
+
+/// What [`gather`] reads without the PostgreSQL archives and recovery windows; the metrics do
+/// not use them, and a scrape does not read or compute a window.
+pub async fn gather_core(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     let sources = sources::load_all(state).await?;
     let mut inputs = gather_with(state, now_ms, |policy, host| {
         let source = source::normalized(&policy.spec.source)?;
@@ -310,8 +320,6 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     .await?;
     watch_guests(state, &sources, &mut inputs, now_ms).await?;
     watch_plugins(&sources, &mut inputs, now_ms);
-    inputs.archives = archive_findings(state).await?;
-    inputs.chains = chain_findings(state, now_ms).await?;
     Ok(inputs)
 }
 
@@ -319,6 +327,8 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
 const MAX_WAL_STREAMS: i64 = 500;
 /// Windows one pass computes again; the other stale ones are read as they were stored.
 const MAX_WINDOW_REFRESHES: usize = 16;
+/// A stale window computed this recently is read as stored instead of computed again.
+const WINDOW_REFRESH_MS: i64 = 60_000;
 
 async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding>> {
     let rows = sqlx::query(
@@ -354,7 +364,8 @@ async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding
 async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
     let streams = sqlx::query(
         "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
-         w.facts_version AS have, w.summary_json, w.gap_seen_at FROM pg_streams s \
+         w.facts_version AS have, w.summary_json, w.gap_seen_at, w.computed_at \
+         FROM pg_streams s \
          LEFT JOIN pg_windows w ON w.repository_id = s.repository_id \
          AND w.host_id = s.host_id AND w.sysid = s.sysid \
          ORDER BY s.host_id, s.sysid LIMIT $1",
@@ -413,7 +424,9 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
             summary.gap_seen_at = row.try_get("gap_seen_at").ok()?;
             Some(summary)
         });
-        let current = stored.as_ref().is_some_and(|s| s.facts_version >= want);
+        let computed_at: Option<i64> = row.try_get("computed_at")?;
+        let current = stored.as_ref().is_some_and(|s| s.facts_version >= want)
+            || computed_at.is_some_and(|at| at > now_ms - WINDOW_REFRESH_MS);
         let summary = match (stored, sysid.parse::<u64>()) {
             (_, Err(_)) => continue,
             (Some(summary), _) if current || refreshed >= MAX_WINDOW_REFRESHES => summary,

@@ -458,7 +458,8 @@ const FACT_TABLES: [&str; 4] = [
 ];
 
 /// Writes the facts of a verified snapshot and moves the version of its stream; running it
-/// again for the same snapshot replaces its rows.
+/// again for the same snapshot replaces its rows. The window is not computed here: its next
+/// reader computes it, so a batch costs what the batch is, not what the stream is.
 pub async fn store_facts(
     state: &AppState,
     repository_id: &str,
@@ -588,11 +589,6 @@ pub async fn store_facts(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if let Ok(sysid) = sysid.parse::<u64>()
-        && let Err(error) = refresh_window(state, repository_id, host_id, sysid).await
-    {
-        tracing::warn!(%error, repository_id, host_id, sysid, "the recovery window summary could not be refreshed; the next reader computes it");
-    }
     Ok(())
 }
 
@@ -734,11 +730,9 @@ pub async fn stream_known(
     })
 }
 
-/// Which snapshot a batch or a base of the window is.
+/// Which snapshot a base of the window is.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainIndex {
-    /// `BatchFact.id` is the position in this list.
-    pub batches: Vec<String>,
     /// `BaseFact.id` is the position in this list.
     pub bases: Vec<String>,
 }
@@ -810,13 +804,12 @@ pub async fn load_chain(
         if odd_size.contains(&snapshot) {
             continue;
         }
-        let id = u32::try_from(index.batches.len())?;
+        let id = u32::try_from(facts.batches.len())?;
         facts.batches.push(BatchFact {
             id,
             time_cap_ms: row.try_get("verified_at_ms")?,
         });
-        batch_of.insert(snapshot.clone(), id);
-        index.batches.push(snapshot);
+        batch_of.insert(snapshot, id);
     }
 
     let sql = format!(
