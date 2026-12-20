@@ -47,7 +47,8 @@ Usage: curl --proto '=https' --tlsv1.2 -fsSL <server>/install.sh | sh -s -- --jo
   --allow-in-place-restore
                    enable restores in place for this host: writes restore.allow_in_place: true
                    to /etc/lodestore/agent.yaml
-  --uninstall      stop and remove the agent service and binary
+  --uninstall      stop and remove the agent service and binary; refuses while PostgreSQL
+                   archives WAL through this agent, unless --force is given
   --purge          with --uninstall, also remove /etc/lodestore and /var/lib/lodestore
   --help           show this help
 
@@ -301,7 +302,24 @@ clear_pending_update() {
   rm -f "$STATE_DIR/update/pending.json" "$STATE_DIR/update/pending.rollback" "$BIN.prev"
 }
 
+wal_spool_dir() {
+  dir=
+  [ ! -f "$AGENT_YAML" ] || dir=$(sed -n "/^wal:/,/^[^[:space:]#]/s/^[[:space:]][[:space:]]*spool_dir:[[:space:]]*[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$AGENT_YAML" | head -n 1)
+  case $dir in
+    /*) echo "$dir" ;;
+    *) echo /var/lib/lodestore/wal-spool ;;
+  esac
+}
+
+wal_archive_active() {
+  spool=$(wal_spool_dir)
+  [ -d "$spool" ] && [ -n "$(find "$spool" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | head -n 1)" ]
+}
+
 uninstall() {
+  if [ "$force" = 0 ] && wal_archive_active; then
+    die "the archive_command of PostgreSQL points at this agent ($spool holds a cluster). Turn WAL archiving off in PostgreSQL and wait until the agent has sent every WAL file, as \"Turning PITR off\" in the PostgreSQL physical backups guide says, then run the uninstall again with --force. With --force alone, PostgreSQL keeps its WAL in pg_wal until archive_command is changed"
+  fi
   systemctl disable --now lodestore-agent </dev/null >/dev/null 2>&1 || true
   rm -f "$UNIT" "$BIN" "$BIN.prev"
   systemctl daemon-reload </dev/null || true
