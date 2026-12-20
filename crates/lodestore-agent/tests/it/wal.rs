@@ -872,6 +872,99 @@ async fn the_spool_refuses_what_it_cannot_hold() {
     );
 }
 
+fn cluster_dirs(root: &Path) -> Vec<String> {
+    listing(root)
+        .into_iter()
+        .filter(|n| n.parse::<u64>().is_ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_refused_header_leaves_no_cluster_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let spool = open_spool(&root, 1 << 30);
+    for i in 0..64 {
+        let sysid = SYSID + i;
+        let wrong = segment(sysid + 1000, 1, 3, SEG);
+        assert_eq!(
+            put(&spool, sysid, 1, 3, &wrong).await,
+            Err("bad_header".into())
+        );
+    }
+    assert_eq!(cluster_dirs(&root), Vec::<String>::new());
+    let sysid = SYSID + 64;
+    assert_eq!(
+        put(&spool, sysid, 1, 3, &segment(sysid, 1, 3, SEG)).await,
+        Ok(PutOutcome::Stored)
+    );
+}
+
+#[tokio::test]
+async fn every_cluster_directory_is_loaded_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spool");
+    let spool = open_spool(&root, 1 << 30);
+    for i in 0..64 {
+        let sysid = SYSID + i;
+        assert_eq!(
+            put(&spool, sysid, 1, 3, &segment(sysid, 1, 3, SEG)).await,
+            Ok(PutOutcome::Stored)
+        );
+    }
+    drop(spool);
+    let by_hand = |sysid: u64, archived: bool| {
+        let cluster = root.join(sysid.to_string());
+        std::fs::create_dir(&cluster).unwrap();
+        let meta = json!({"data_dir": "/srv/pg", "seg_size": SEG, "archived": archived});
+        std::fs::write(cluster.join("cluster.json"), meta.to_string()).unwrap();
+        cluster
+    };
+    for i in 64..70 {
+        let sysid = SYSID + i;
+        let cluster = by_hand(sysid, true);
+        std::fs::write(cluster.join(seg_name(1, 3)), segment(sysid, 1, 3, SEG)).unwrap();
+    }
+    let empty = SYSID + 100;
+    by_hand(empty, false);
+    let unaccepted_file = SYSID + 101;
+    std::fs::write(
+        by_hand(unaccepted_file, false).join(seg_name(1, 3)),
+        segment(unaccepted_file, 1, 3, SEG),
+    )
+    .unwrap();
+    let unaccepted_batch = SYSID + 102;
+    let held = by_hand(unaccepted_batch, false).join("inflight");
+    std::fs::create_dir(&held).unwrap();
+    std::fs::write(held.join("job-1.json"), "{}").unwrap();
+
+    let spool = open_spool(&root, 1 << 30);
+    for i in 0..70 {
+        assert_eq!(spool.pending(SYSID + i).len(), 1, "cluster {i}");
+    }
+    assert_eq!(
+        spool.clusters().len(),
+        70,
+        "every archived cluster is known"
+    );
+    assert!(!root.join(empty.to_string()).exists(), "the empty one goes");
+    assert_eq!(spool.pending(unaccepted_file).len(), 1, "a file stays");
+    assert!(
+        root.join(unaccepted_batch.to_string()).is_dir(),
+        "a batch stays"
+    );
+
+    let new = SYSID + 200;
+    assert_eq!(
+        put(&spool, new, 1, 3, &segment(new, 1, 3, SEG)).await,
+        Err("spool_full".into())
+    );
+    assert_eq!(
+        put(&spool, SYSID + 69, 1, 4, &segment(SYSID + 69, 1, 4, SEG)).await,
+        Ok(PutOutcome::Stored)
+    );
+}
+
 #[tokio::test]
 async fn strangers_in_the_spool_are_a_refusal() {
     let dir = tempfile::tempdir().unwrap();
