@@ -682,11 +682,34 @@ pub async fn drop_facts(
         .iter()
         .map(|row| Ok((row.try_get("host_id")?, row.try_get("sysid")?)))
         .collect::<sqlx::Result<_>>()?;
+    drop_facts_locked(tx, repository_id, snapshot_id, clusters).await
+}
+
+/// `drop_facts` after its clusters were read and before they are locked. Public so a test can
+/// pass the list a racing writer made stale; the deleted rows name every cluster they touched.
+#[doc(hidden)]
+pub async fn drop_facts_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    repository_id: &str,
+    snapshot_id: &str,
+    mut clusters: Vec<(String, String)>,
+) -> sqlx::Result<()> {
     for (host_id, sysid) in &clusters {
         lock_cluster(tx, host_id, sysid).await?;
     }
     touch_streams(tx, repository_id, &[snapshot_id.to_owned()]).await?;
-    for table in FACT_TABLES.iter().chain(&["pg_facts"]) {
+    let deleted: BTreeSet<(String, String)> = sqlx::query(
+        "DELETE FROM pg_wal_files WHERE repository_id = $1 AND snapshot_id = $2 \
+         RETURNING host_id, sysid",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .map(|row| Ok((row.try_get("host_id")?, row.try_get("sysid")?)))
+    .collect::<sqlx::Result<_>>()?;
+    for table in FACT_TABLES.iter().skip(1).chain(&["pg_facts"]) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE repository_id = $1 AND snapshot_id = $2"
         )))
@@ -694,6 +717,13 @@ pub async fn drop_facts(
         .bind(snapshot_id)
         .execute(&mut **tx)
         .await?;
+    }
+    // A writer may have committed rows of another cluster after the list was read (READ COMMITTED).
+    for late in deleted {
+        if !clusters.contains(&late) {
+            lock_cluster(tx, &late.0, &late.1).await?;
+            clusters.push(late);
+        }
     }
     for (host_id, sysid) in &clusters {
         wal_rows_deleted(tx, host_id, sysid).await?;

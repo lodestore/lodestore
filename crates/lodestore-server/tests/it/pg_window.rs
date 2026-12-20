@@ -2136,3 +2136,59 @@ async fn pg_window_conflict_recount_interleavings() {
         env.ts.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_a_drop_marks_clusters_written_after_it_read_them() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = ConflictEnv::start(&backend).await;
+        let state = env.ts.state();
+        let host = env.hosts[0].clone();
+        let sysid = SYSID + 20;
+        let seg = walfile_name(1, 7, SEG);
+        let id = |n: u64| format!("{:064x}", n + 0xe000_0000);
+        wal_batch(
+            &env.ts,
+            &env.repos[0],
+            &host,
+            (sysid, &id(1)),
+            vec![wal_file(&seg, [1; 32])],
+        )
+        .await;
+        wal_batch(
+            &env.ts,
+            &env.repos[0],
+            &host,
+            (sysid, &id(2)),
+            vec![wal_file(&seg, [2; 32])],
+        )
+        .await;
+        let key = (host.clone(), sysid.to_string());
+        assert_eq!(
+            pg_chain::digest_conflicts(state).await.unwrap().get(&key),
+            Some(&seg)
+        );
+
+        // The list a drop read before a writer of the snapshot committed: no cluster.
+        let mut tx = env.pool().begin().await.unwrap();
+        pg_chain::drop_facts_locked(&mut tx, &env.repos[0], &id(2), Vec::new())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        pg_chain::recount_conflicts(state, 16, now_ms())
+            .await
+            .unwrap();
+
+        assert!(
+            !full_scan_conflicts(env.pool()).await.contains_key(&key),
+            "[{name}]"
+        );
+        assert!(
+            !pg_chain::digest_conflicts(state)
+                .await
+                .unwrap()
+                .contains_key(&key),
+            "[{name}] a conflict the drop removed is not reported"
+        );
+    }
+}
