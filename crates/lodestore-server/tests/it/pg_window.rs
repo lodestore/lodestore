@@ -5,6 +5,8 @@
 use crate::common::{self, Backend, TestServer, backends, bearer_client, wait_until};
 use crate::guest_restore::enroll;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::fake_agent::{Fake, Host};
@@ -14,6 +16,7 @@ use lodestore_proto::agent::v1::{Heartbeat, PgArchiveFacts};
 use lodestore_server::catalog::pg_chain::{
     self, BackupRow, BaseFacts, Derived, FileKind, HistoryRow, WalFacts, WalFile,
 };
+use lodestore_server::db::now_ms;
 use serde_json::Value;
 use sqlx::Row;
 
@@ -1244,6 +1247,875 @@ async fn pg_window_scales_to_a_million_wal_rows() {
         plan.iter().any(|d| d.contains("jobs_snapshot_verify_idx")),
         "{plan:?}"
     );
-    println!("window of a million rows: {full:?}; one more batch: {batch:?}");
+
+    let segno = 4 + 500_000;
+    let file = walfile_name(1, segno, SEG);
+    let started = std::time::Instant::now();
+    let held = pg.wal_files(vec![wal_file(&file, digest(1, segno))]).await;
+    let conflict_write = started.elapsed();
+    assert!(
+        conflict_write < Duration::from_secs(2),
+        "a batch with a conflict took {conflict_write:?}"
+    );
+    let rows = conflict_rows(&pool).await;
+    let key = (pg.host.id.clone(), SYSID.to_string());
+    assert_eq!(rows[&key], (Some(file.clone()), 0));
+    let map = pg_chain::digest_conflicts(pg.ts.state()).await.unwrap();
+    assert_eq!(map.get(&key), Some(&file));
+
+    let started = std::time::Instant::now();
+    drop_batch(&pg.ts, &pg.repo, &held).await;
+    let removal = started.elapsed();
+    assert!(
+        removal < Duration::from_secs(2),
+        "the removal took {removal:?}"
+    );
+    assert_eq!(conflict_rows(&pool).await[&key], (Some(file.clone()), 1));
+
+    let started = std::time::Instant::now();
+    pg_chain::recount_conflicts(pg.ts.state(), 16, now_ms())
+        .await
+        .unwrap();
+    let recount = started.elapsed();
+    assert!(
+        recount < Duration::from_secs(60),
+        "the recount took {recount:?}"
+    );
+    assert_eq!(conflict_rows(&pool).await[&key], (None, 0));
+
+    for (sql, args) in [
+        (pg_chain::CONFLICT_CHECK_SQL, 4),
+        (pg_chain::CONFLICT_NAME_SQL, 3),
+        (pg_chain::CONFLICT_RECOUNT_SQL, 2),
+    ] {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+        for _ in 0..args {
+            query = query.bind("x");
+        }
+        let plan: Vec<String> = query
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get("detail").unwrap())
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("SEARCH") && d.contains("pg_wal_files_conflict_idx")),
+            "{sql}: {plan:?}"
+        );
+    }
+    println!(
+        "window of a million rows: {full:?}; one more batch: {batch:?}; a batch with a \
+         conflict: {conflict_write:?}; its removal: {removal:?}; the recount: {recount:?}"
+    );
     pg.ts.stop().await;
+}
+
+/// What the alert pass used to compute from every WAL file: the least file name that each
+/// cluster holds with two contents. The least is taken in SQL, in the collation of the database.
+async fn full_scan_conflicts(pool: &sqlx::AnyPool) -> BTreeMap<(String, String), String> {
+    sqlx::query(
+        "SELECT c.host_id, c.sysid, MIN(c.name) AS name FROM (SELECT host_id, sysid, name \
+         FROM pg_wal_files GROUP BY host_id, sysid, name HAVING COUNT(DISTINCT digest) > 1) c \
+         GROUP BY c.host_id, c.sysid",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| {
+        (
+            (r.try_get("host_id").unwrap(), r.try_get("sysid").unwrap()),
+            r.try_get("name").unwrap(),
+        )
+    })
+    .collect()
+}
+
+/// Every row of `pg_wal_conflicts`: (host, sysid) → (name, dirty).
+async fn conflict_rows(pool: &sqlx::AnyPool) -> BTreeMap<(String, String), (Option<String>, i64)> {
+    sqlx::query("SELECT host_id, sysid, name, dirty FROM pg_wal_conflicts")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                (r.try_get("host_id").unwrap(), r.try_get("sysid").unwrap()),
+                (r.try_get("name").unwrap(), r.try_get("dirty").unwrap()),
+            )
+        })
+        .collect()
+}
+
+async fn drop_batch(ts: &TestServer, repo: &str, id: &str) {
+    let mut tx = ts.state().db.pool.begin().await.unwrap();
+    pg_chain::drop_facts(&mut tx, repo, id).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_migration_0054_computes_the_conflicts() {
+    for backend in backends() {
+        let name = backend.name();
+        let dir = tempfile::tempdir().unwrap();
+        let (url, mut migrator) = match &backend {
+            Backend::Sqlite => (
+                format!("sqlite://{}/old.db?mode=rwc", dir.path().display()),
+                sqlx::migrate!("./migrations/sqlite"),
+            ),
+            Backend::Postgres(admin) => (
+                common::create_postgres_database(admin).await,
+                sqlx::migrate!("./migrations/postgres"),
+            ),
+        };
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::AnyPool::connect(&url).await.unwrap();
+        let all = migrator.migrations.clone();
+        migrator.migrations = all
+            .iter()
+            .filter(|m| m.version < 54)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        migrator.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO secrets (id, kind, format, nonce, ciphertext, created_at) \
+             VALUES ('sec', 'master', 1, $1, $1, 0)",
+        )
+        .bind(vec![7u8; 32])
+        .execute(&pool)
+        .await
+        .unwrap();
+        for repo in ["r", "s"] {
+            sqlx::query(
+                "INSERT INTO repositories (id, name, backend, location_json, format_repo_id, \
+                 config_hash, master_secret_id, created_at) \
+                 VALUES ($1, $1, 'local', '{}', $2, $2, 'sec', 0)",
+            )
+            .bind(repo)
+            .bind(vec![7u8; 32])
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let seg = |segno| walfile_name(1, segno, SEG);
+        let rows = [
+            ("r", "1", "a", seg(3), 1u8),
+            ("r", "1", "b", seg(3), 2),
+            ("r", "1", "a", seg(2), 1),
+            ("r", "1", "b", seg(2), 2),
+            ("r", "1", "a", seg(4), 1),
+            ("r", "2", "c", seg(5), 1),
+            ("s", "2", "d", seg(5), 2),
+            ("r", "3", "e", "00000002.history".to_owned(), 1),
+            ("r", "3", "f", "00000002.history".to_owned(), 2),
+            ("r", "4", "g", seg(6), 1),
+            ("s", "4", "h", seg(6), 1),
+        ];
+        for (repo, sysid, snapshot, file, byte) in &rows {
+            sqlx::query(
+                "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, kind, \
+                 tli, segno, size, mtime_ms, digest) \
+                 VALUES ($1, 'h', $2, $3, $4, 'segment', 1, 3, 16, 0, $5)",
+            )
+            .bind(*repo)
+            .bind(*sysid)
+            .bind(*snapshot)
+            .bind(file)
+            .bind(vec![*byte; 32])
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        migrator.migrations = all.into();
+        migrator.run(&pool).await.unwrap();
+
+        let want = full_scan_conflicts(&pool).await;
+        assert_eq!(
+            want.values().cloned().collect::<Vec<_>>(),
+            [seg(2), seg(5), "00000002.history".to_owned()],
+            "[{name}] the oracle"
+        );
+        let got = conflict_rows(&pool).await;
+        assert_eq!(
+            got.keys().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            ["1", "2", "3", "4"],
+            "[{name}] one row per cluster"
+        );
+        for (key, (stored, dirty)) in &got {
+            assert_eq!(stored.as_ref(), want.get(key), "[{name}] {key:?}");
+            assert_eq!(*dirty, 0, "[{name}] {key:?}");
+        }
+        pool.close().await;
+    }
+}
+
+const NAMES: [&str; 6] = [
+    "000000010000000000000003",
+    "000000010000000000000004",
+    "000000010000000000000005",
+    "000000010000000000000006.partial",
+    "00000002.history",
+    "000000010000000000000003.00000028.backup",
+];
+
+#[derive(Debug, Clone)]
+struct Batch {
+    repo: usize,
+    host: usize,
+    sysid: usize,
+    files: Vec<(usize, u8)>,
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Store(Batch),
+    Restore {
+        pick: usize,
+        files: Vec<(usize, u8)>,
+    },
+    Drop {
+        pick: usize,
+    },
+    Recount {
+        checks: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ConflictCase {
+    seeded: Vec<Batch>,
+    ops: Vec<Op>,
+}
+
+#[derive(Debug, Default)]
+struct ConflictCoverage {
+    cross_repo: u32,
+    cleared_by_drop: u32,
+    cleared_by_restore: u32,
+    kept_after_drop: u32,
+    min_moves: u32,
+    history_name: u32,
+    backup_name: u32,
+    two_clusters: u32,
+    dirty_seen: u32,
+    seeded: u32,
+}
+
+fn files_strategy() -> impl proptest::strategy::Strategy<Value = Vec<(usize, u8)>> {
+    use proptest::prelude::*;
+    proptest::collection::vec((0..NAMES.len(), 1u8..=3), 1..4)
+}
+
+fn batch_strategy() -> impl proptest::strategy::Strategy<Value = Batch> {
+    use proptest::prelude::*;
+    (0..2usize, 0..2usize, 0..2usize, files_strategy()).prop_map(|(repo, host, sysid, files)| {
+        Batch {
+            repo,
+            host,
+            sysid,
+            files,
+        }
+    })
+}
+
+fn conflict_case_strategy() -> impl proptest::strategy::Strategy<Value = ConflictCase> {
+    use proptest::prelude::*;
+    let op = prop_oneof![
+        4 => batch_strategy().prop_map(Op::Store),
+        2 => (any::<usize>(), files_strategy()).prop_map(|(pick, files)| Op::Restore { pick, files }),
+        2 => any::<usize>().prop_map(|pick| Op::Drop { pick }),
+        2 => (0..=2usize).prop_map(|checks| Op::Recount { checks }),
+    ];
+    (
+        prop_oneof![
+            Just(Vec::new()),
+            proptest::collection::vec(batch_strategy(), 1..5),
+        ],
+        proptest::collection::vec(op, 1..15),
+    )
+        .prop_map(|(seeded, ops)| ConflictCase { seeded, ops })
+}
+
+fn fixed_conflict_cases() -> Vec<ConflictCase> {
+    let batch = |repo, host, sysid, files: &[(usize, u8)]| Batch {
+        repo,
+        host,
+        sysid,
+        files: files.to_vec(),
+    };
+    let store = |repo, files: &[(usize, u8)]| Op::Store(batch(repo, 0, 0, files));
+    vec![
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![store(0, &[(1, 1)]), store(1, &[(1, 2)])],
+        },
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(1, 1)]),
+                store(0, &[(1, 2)]),
+                Op::Drop { pick: 1 },
+                Op::Recount { checks: 1 },
+            ],
+        },
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(1, 1)]),
+                store(0, &[(1, 2)]),
+                Op::Restore {
+                    pick: 1,
+                    files: vec![(1, 1)],
+                },
+            ],
+        },
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(1, 1)]),
+                store(0, &[(1, 2)]),
+                store(1, &[(1, 3)]),
+                Op::Drop { pick: 1 },
+            ],
+        },
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(2, 1)]),
+                store(0, &[(2, 2)]),
+                store(0, &[(0, 1)]),
+                store(1, &[(0, 2)]),
+                Op::Drop { pick: 3 },
+                Op::Recount { checks: 0 },
+                Op::Recount { checks: 2 },
+            ],
+        },
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![store(0, &[(4, 1), (5, 1)]), store(1, &[(4, 2), (5, 2)])],
+        },
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![store(0, &[(4, 1), (1, 1)]), store(1, &[(4, 2)])],
+        },
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(5, 1)]),
+                store(0, &[(5, 3)]),
+                Op::Store(batch(1, 1, 1, &[(3, 1)])),
+                Op::Store(batch(0, 1, 1, &[(3, 2)])),
+            ],
+        },
+        ConflictCase {
+            seeded: vec![
+                batch(0, 0, 0, &[(0, 1), (1, 1)]),
+                batch(1, 0, 0, &[(0, 2)]),
+                batch(0, 1, 0, &[(2, 1)]),
+            ],
+            ops: vec![
+                Op::Drop { pick: 1 },
+                store(1, &[(1, 3)]),
+                Op::Recount { checks: 2 },
+            ],
+        },
+    ]
+}
+
+struct ConflictEnv {
+    ts: TestServer,
+    repos: [String; 2],
+    hosts: [String; 2],
+    next: u64,
+}
+
+const SYSIDS: [u64; 2] = [SYSID, SYSID + 1];
+
+impl ConflictEnv {
+    async fn start(backend: &Backend) -> ConflictEnv {
+        let pg = Pg::start(backend).await;
+        let api = pg.ts.api().await;
+        let second = pg.ts.create_local_repository("second").await;
+        let other = enroll(&pg.ts, &api, &pg.repo, "db2").await;
+        ConflictEnv {
+            hosts: [pg.host.id.clone(), other.id.clone()],
+            repos: [pg.repo.clone(), second],
+            ts: pg.ts,
+            next: 0,
+        }
+    }
+
+    fn pool(&self) -> &sqlx::AnyPool {
+        &self.ts.state().db.pool
+    }
+
+    fn files(&self, files: &[(usize, u8)]) -> Vec<WalFile> {
+        let mut seen = std::collections::HashSet::new();
+        files
+            .iter()
+            .filter(|(name, _)| seen.insert(*name))
+            .map(|&(name, byte)| wal_file(NAMES[name], [byte; 32]))
+            .collect()
+    }
+
+    async fn reset(&self) {
+        for table in [
+            "pg_wal_files",
+            "pg_timelines",
+            "pg_backup_ends",
+            "pg_facts",
+            "pg_windows",
+            "pg_streams",
+            "pg_wal_conflicts",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(self.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Raw rows and the state the migration computes from them, through the oracle.
+    async fn seed(&mut self, batches: &[Batch], live: &mut Vec<(Batch, String)>) {
+        for b in batches {
+            self.next += 1;
+            let id = format!("{:064x}", self.next + 0xc000_0000);
+            for file in self.files(&b.files) {
+                sqlx::query(
+                    "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, \
+                     kind, tli, segno, size, mtime_ms, digest, page_tli) \
+                     VALUES ($1, $2, $3, $4, $5, 'segment', 1, NULL, 16, 0, $6, NULL)",
+                )
+                .bind(&self.repos[b.repo])
+                .bind(&self.hosts[b.host])
+                .bind(SYSIDS[b.sysid].to_string())
+                .bind(&id)
+                .bind(&file.name)
+                .bind(file.digest.to_vec())
+                .execute(self.pool())
+                .await
+                .unwrap();
+            }
+            live.push((b.clone(), id));
+        }
+        sqlx::query(
+            "INSERT INTO pg_wal_conflicts (host_id, sysid, name, dirty, seq, checked_at) \
+             SELECT host_id, sysid, NULL, 0, 0, 0 FROM pg_wal_files GROUP BY host_id, sysid",
+        )
+        .execute(self.pool())
+        .await
+        .unwrap();
+        for ((host, sysid), name) in full_scan_conflicts(self.pool()).await {
+            sqlx::query("UPDATE pg_wal_conflicts SET name = $1 WHERE host_id = $2 AND sysid = $3")
+                .bind(name)
+                .bind(host)
+                .bind(sysid)
+                .execute(self.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn store(&mut self, b: &Batch, id: Option<&str>) -> String {
+        let id = id.map_or_else(
+            || {
+                self.next += 1;
+                format!("{:064x}", self.next + 0xc000_0000)
+            },
+            str::to_owned,
+        );
+        let files = self.files(&b.files);
+        let (repo, host, sysid) = (&self.repos[b.repo], &self.hosts[b.host], SYSIDS[b.sysid]);
+        let derived = Derived::Wal(WalFacts {
+            sysid,
+            files,
+            histories: Vec::new(),
+            backups: Vec::new(),
+        });
+        pg_chain::store_facts(self.ts.state(), repo, host, &id, T0, &derived)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// No conflict of the full scan is missing, and an unmarked cluster names exactly what the
+    /// full scan names.
+    async fn check(&self, step: &str) -> Result<(), String> {
+        let want = full_scan_conflicts(self.pool()).await;
+        let map = pg_chain::digest_conflicts(self.ts.state()).await.unwrap();
+        for key in want.keys() {
+            if !map.contains_key(key) {
+                return Err(format!(
+                    "{step}: a conflict of {key:?} is missing: {want:?}"
+                ));
+            }
+        }
+        for (key, (_, dirty)) in conflict_rows(self.pool()).await {
+            if dirty == 0 && map.get(&key) != want.get(&key) {
+                return Err(format!(
+                    "{step}: unmarked {key:?} reads {:?}, the full scan {:?}",
+                    map.get(&key),
+                    want.get(&key)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn play(
+        &mut self,
+        case: &ConflictCase,
+        coverage: &RefCell<ConflictCoverage>,
+    ) -> Result<(), String> {
+        self.reset().await;
+        let mut live: Vec<(Batch, String)> = Vec::new();
+        if !case.seeded.is_empty() {
+            coverage.borrow_mut().seeded += 1;
+            self.seed(&case.seeded, &mut live).await;
+        }
+        self.check("seed").await?;
+        for (n, op) in case.ops.iter().enumerate() {
+            let before = full_scan_conflicts(self.pool()).await;
+            let mut touched = None;
+            match op {
+                Op::Store(b) => {
+                    let id = self.store(b, None).await;
+                    live.push((b.clone(), id));
+                }
+                Op::Restore { pick, files } if !live.is_empty() => {
+                    let i = pick % live.len();
+                    let b = Batch {
+                        files: files.clone(),
+                        ..live[i].0.clone()
+                    };
+                    let id = live[i].1.clone();
+                    self.store(&b, Some(&id)).await;
+                    touched = Some(("restore", b.host, b.sysid));
+                    live[i].0 = b;
+                }
+                Op::Drop { pick } if !live.is_empty() => {
+                    let (b, id) = live.remove(pick % live.len());
+                    drop_batch(&self.ts, &self.repos[b.repo], &id).await;
+                    touched = Some(("drop", b.host, b.sysid));
+                }
+                Op::Recount { checks } => {
+                    pg_chain::recount_conflicts(self.ts.state(), *checks, now_ms())
+                        .await
+                        .unwrap();
+                }
+                Op::Restore { .. } | Op::Drop { .. } => {}
+            }
+            self.check(&format!("op {n} {op:?}")).await?;
+            let after = full_scan_conflicts(self.pool()).await;
+            let mut seen = coverage.borrow_mut();
+            if let Some((kind, host, sysid)) = touched {
+                let key = (self.hosts[host].clone(), SYSIDS[sysid].to_string());
+                match (before.get(&key), after.get(&key), kind) {
+                    (Some(_), None, "drop") => seen.cleared_by_drop += 1,
+                    (Some(_), None, _) => seen.cleared_by_restore += 1,
+                    (Some(a), Some(b), "drop") if a == b => seen.kept_after_drop += 1,
+                    _ => {}
+                }
+            }
+            if before
+                .iter()
+                .any(|(k, a)| after.get(k).is_some_and(|b| a != b))
+            {
+                seen.min_moves += 1;
+            }
+            if after.values().any(|n| n.ends_with(".history")) {
+                seen.history_name += 1;
+            }
+            if after.values().any(|n| n.ends_with(".backup")) {
+                seen.backup_name += 1;
+            }
+            if after.len() >= 2 {
+                seen.two_clusters += 1;
+            }
+            if conflict_rows(self.pool())
+                .await
+                .values()
+                .any(|(_, d)| *d == 1)
+            {
+                seen.dirty_seen += 1;
+            }
+            let cross: Option<sqlx::any::AnyRow> = sqlx::query(
+                "SELECT host_id FROM pg_wal_files GROUP BY host_id, sysid, name \
+                 HAVING COUNT(DISTINCT digest) > 1 AND COUNT(DISTINCT repository_id) > 1 LIMIT 1",
+            )
+            .fetch_optional(self.pool())
+            .await
+            .unwrap();
+            if cross.is_some() {
+                seen.cross_repo += 1;
+            }
+        }
+        for _ in 0..3 {
+            pg_chain::recount_conflicts(self.ts.state(), 16, now_ms())
+                .await
+                .unwrap();
+        }
+        let want = full_scan_conflicts(self.pool()).await;
+        let rows = conflict_rows(self.pool()).await;
+        if rows.values().any(|(_, dirty)| *dirty != 0) {
+            return Err(format!("marked after three recounts: {rows:?}"));
+        }
+        let map: BTreeMap<_, _> = pg_chain::digest_conflicts(self.ts.state())
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        if map != want {
+            return Err(format!(
+                "after the recounts {map:?}, the full scan {want:?}"
+            ));
+        }
+        let inputs = lodestore_server::alerts::inputs::gather(self.ts.state(), now_ms())
+            .await
+            .unwrap();
+        for c in &inputs.chains {
+            let key = (c.host_id.clone(), c.sysid.clone());
+            if c.digest_conflict.as_ref() != want.get(&key) {
+                return Err(format!(
+                    "gather {key:?}: {:?}, the full scan {:?}",
+                    c.digest_conflict,
+                    want.get(&key)
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn multi_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn pg_window_digest_conflicts_agree_with_a_full_scan() {
+    use proptest::test_runner::{Config as ProptestConfig, TestCaseError, TestRunner};
+    let rt = multi_thread();
+    for backend in backends() {
+        let started = std::time::Instant::now();
+        let coverage = RefCell::new(ConflictCoverage::default());
+        let env = RefCell::new(rt.block_on(ConflictEnv::start(&backend)));
+        let fixed = fixed_conflict_cases();
+        for (n, case) in fixed.iter().enumerate() {
+            if let Err(e) = rt.block_on(env.borrow_mut().play(case, &coverage)) {
+                panic!("[{}] fixed case {}: {e}\n{case:#?}", backend.name(), n + 1);
+            }
+        }
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 24,
+            failure_persistence: None,
+            max_shrink_iters: 64,
+            ..ProptestConfig::default()
+        });
+        if let Err(e) = runner.run(&conflict_case_strategy(), |case| {
+            rt.block_on(env.borrow_mut().play(&case, &coverage))
+                .map_err(|e| TestCaseError::fail(format!("[{}] {e}", backend.name())))
+        }) {
+            panic!("{e}");
+        }
+        let seen = coverage.into_inner();
+        println!(
+            "[{}] {} fixed + 24 generated cases in {:?}: {seen:?}",
+            backend.name(),
+            fixed.len(),
+            started.elapsed()
+        );
+        for (class, count) in [
+            ("cross_repo", seen.cross_repo),
+            ("cleared_by_drop", seen.cleared_by_drop),
+            ("cleared_by_restore", seen.cleared_by_restore),
+            ("kept_after_drop", seen.kept_after_drop),
+            ("min_moves", seen.min_moves),
+            ("history_name", seen.history_name),
+            ("backup_name", seen.backup_name),
+            ("two_clusters", seen.two_clusters),
+            ("dirty_seen", seen.dirty_seen),
+            ("seeded", seen.seeded),
+        ] {
+            assert!(count >= 1, "[{}] no case covered {class}", backend.name());
+        }
+        rt.block_on(env.into_inner().ts.stop());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_conflict_recount_interleavings() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = ConflictEnv::start(&backend).await;
+        let state = env.ts.state();
+        let pool = env.pool().clone();
+        let host = env.hosts[0].clone();
+        let seg = |segno| walfile_name(1, segno, SEG);
+        let mark = |sysid: u64| {
+            let (pool, host) = (pool.clone(), host.clone());
+            async move {
+                sqlx::query(
+                    "UPDATE pg_wal_conflicts SET dirty = 1 WHERE host_id = $1 AND sysid = $2",
+                )
+                .bind(host)
+                .bind(sysid.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let batch = |repo: usize, sysid: u64, id: &str, file: WalFile| {
+            let (ts, repo, host, id) = (
+                &env.ts,
+                env.repos[repo].clone(),
+                host.clone(),
+                id.to_owned(),
+            );
+            async move { wal_batch(ts, &repo, &host, (sysid, &id), vec![file]).await }
+        };
+        let id = |n: u64| format!("{:064x}", n + 0xd000_0000);
+
+        // (a) A conflict written while a recount that found none was in flight.
+        let a = SYSID + 10;
+        batch(0, a, &id(1), wal_file(&seg(4), [1; 32])).await;
+        mark(a).await;
+        let checks = pg_chain::conflicts_to_check(state, 16).await.unwrap();
+        assert_eq!(checks.len(), 1, "[{name}] (a)");
+        assert_eq!(
+            pg_chain::count_conflict(state, &checks[0]).await.unwrap(),
+            None
+        );
+        batch(1, a, &id(2), wal_file(&seg(4), [2; 32])).await;
+        assert!(
+            !pg_chain::store_conflict(state, &checks[0], None, now_ms())
+                .await
+                .unwrap(),
+            "[{name}] (a) a recount older than the write is not stored"
+        );
+        let map = pg_chain::digest_conflicts(state).await.unwrap();
+        assert_eq!(
+            map.get(&(host.clone(), a.to_string())),
+            Some(&seg(4)),
+            "[{name}] (a)"
+        );
+        pg_chain::recount_conflicts(state, 16, now_ms())
+            .await
+            .unwrap();
+
+        // (b) A removal that clears the conflict a recount in flight found.
+        let b = SYSID + 11;
+        batch(0, b, &id(3), wal_file(&seg(5), [1; 32])).await;
+        batch(0, b, &id(4), wal_file(&seg(5), [2; 32])).await;
+        mark(b).await;
+        let checks = pg_chain::conflicts_to_check(state, 16).await.unwrap();
+        assert_eq!(checks.len(), 1, "[{name}] (b)");
+        let found = pg_chain::count_conflict(state, &checks[0]).await.unwrap();
+        assert_eq!(found, Some(seg(5)), "[{name}] (b)");
+        drop_batch(&env.ts, &env.repos[0], &id(4)).await;
+        assert!(
+            !pg_chain::store_conflict(state, &checks[0], found.as_deref(), now_ms())
+                .await
+                .unwrap(),
+            "[{name}] (b) a recount older than the removal is not stored"
+        );
+        pg_chain::recount_conflicts(state, 16, now_ms())
+            .await
+            .unwrap();
+        let map = pg_chain::digest_conflicts(state).await.unwrap();
+        assert!(
+            !map.contains_key(&(host.clone(), b.to_string())),
+            "[{name}] (b) {map:?}"
+        );
+
+        // (c) A writer of another repository waits for the lock of the cluster.
+        let c = SYSID + 12;
+        let source = format!("postgres-wal/{c}");
+        snapshot_row(&env.ts, &env.repos[1], &host, &id(6), &source, T0).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO pg_wal_conflicts (host_id, sysid, name, dirty, seq, checked_at) \
+             VALUES ($1, $2, NULL, 0, 0, 0) ON CONFLICT (host_id, sysid) \
+             DO UPDATE SET seq = pg_wal_conflicts.seq",
+        )
+        .bind(&host)
+        .bind(c.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, kind, \
+             tli, segno, size, mtime_ms, digest, page_tli) \
+             VALUES ($1, $2, $3, $4, $5, 'segment', 1, 6, 16, 0, $6, 1)",
+        )
+        .bind(&env.repos[0])
+        .bind(&host)
+        .bind(c.to_string())
+        .bind(id(5))
+        .bind(seg(6))
+        .bind(vec![1u8; 32])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let writer = {
+            let (state, repo, host, snapshot) =
+                (state.clone(), env.repos[1].clone(), host.clone(), id(6));
+            tokio::spawn(async move {
+                let derived = Derived::Wal(WalFacts {
+                    sysid: c,
+                    files: vec![wal_file(&seg(6), [2; 32])],
+                    histories: Vec::new(),
+                    backups: Vec::new(),
+                });
+                pg_chain::store_facts(&state, &repo, &host, &snapshot, T0, &derived).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !writer.is_finished(),
+            "[{name}] (c) the writer did not wait for the cluster"
+        );
+        tx.commit().await.unwrap();
+        writer.await.unwrap().unwrap();
+        let map = pg_chain::digest_conflicts(state).await.unwrap();
+        assert_eq!(
+            map.get(&(host.clone(), c.to_string())),
+            Some(&seg(6)),
+            "[{name}] (c)"
+        );
+
+        // (d) A cluster whose recount misses does not keep its turn.
+        let (d1, d2) = (SYSID + 13, SYSID + 14);
+        batch(0, d1, &id(7), wal_file(&seg(7), [1; 32])).await;
+        batch(0, d2, &id(8), wal_file(&seg(7), [1; 32])).await;
+        mark(d1).await;
+        mark(d2).await;
+        let first = pg_chain::conflicts_to_check(state, 1).await.unwrap();
+        assert_eq!(first[0].sysid, d1.to_string(), "[{name}] (d)");
+        sqlx::query("UPDATE pg_wal_conflicts SET seq = seq + 1 WHERE host_id = $1 AND sysid = $2")
+            .bind(&host)
+            .bind(d1.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !pg_chain::store_conflict(state, &first[0], None, now_ms())
+                .await
+                .unwrap(),
+            "[{name}] (d)"
+        );
+        let next = pg_chain::conflicts_to_check(state, 1).await.unwrap();
+        assert_eq!(
+            next[0].sysid,
+            d2.to_string(),
+            "[{name}] (d) the missed cluster went to the back"
+        );
+        env.ts.stop().await;
+    }
 }
