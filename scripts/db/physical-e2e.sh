@@ -416,18 +416,23 @@ s1_first_base() {
   ! grep -q 'postmaster\.pid$' <<<"$tree" || fail "the base holds postmaster.pid"
   echo "ok: the tree has data/backup_label, an empty data/pg_wal and tablespaces/$oid"
 
-  # The window reaches past the last row; max_target_lsn is the start of the last segment.
+  # The window reaches past the last row; max_target_lsn is the start of the segment
+  # before the last one, or the start of the interval when that is later.
   mark after-base
   [ "$(lsn "$last_lsn")" -gt "$(lsn "$before")" ] || fail "the position did not move"
   poll "window past $last_lsn" covers
-  local end last max
+  local end last iv max start expected
   end=$(window_end)
   last=$(jq -r '.last_segment.name' "$work/window.json")
-  max=$(jq -r --arg tl "$(jq -r .timeline "$work/window.json")" '[.intervals[] | select((.tli | tostring) == $tl)] | last | .max_target_lsn' "$work/window.json")
+  iv=$(jq -c --arg tl "$(jq -r .timeline "$work/window.json")" '[.intervals[] | select((.tli | tostring) == $tl)] | last' "$work/window.json")
+  max=$(jq -r .max_target_lsn <<<"$iv")
+  start=$(jq -r .start_lsn <<<"$iv")
   [ "$(lsn "$max")" -le "$end" ] || fail "max_target_lsn $max is beyond end_lsn"
-  [ "$(lsn "$max")" = "$(seg_start "$last")" ] || fail "max_target_lsn $max is not the start of the last segment $last"
+  expected=$(($(seg_start "$last") - seg))
+  [ "$(lsn "$start")" -le "$expected" ] || expected=$(lsn "$start")
+  [ "$(lsn "$max")" = "$expected" ] || fail "max_target_lsn $max is neither the start of the segment before $last nor the start $start of the interval"
   jq -c '{timeline, ambiguous_timeline, intervals, gaps, last_segment, pending_verification}' "$work/window.json"
-  echo "ok: the window ends past $last_lsn, max_target_lsn $max is the start of $last"
+  echo "ok: the window ends past $last_lsn, max_target_lsn $max is the start of the segment before $last or of the interval"
 }
 
 failed_count() {

@@ -102,9 +102,13 @@ pub struct TimelineInfo {
 
 /// A stretch of positions a base backup restores into. A target in
 /// `[start_lsn, max_target_lsn]` is promised; `end_lsn` is where the data
-/// ends. `max_target_lsn` is below `start_lsn` when the interval promises no
-/// position target: the backup stopped on a segment boundary and the segment
-/// after it is not in the archive, so no record after the backup is.
+/// ends. `max_target_lsn` is the stop of the backup when it lies in the last
+/// segment of the interval or the one before, else the start of the segment
+/// before the last: the first record after a position can start in the last
+/// segment and cross into the next, which is missing. It is below
+/// `start_lsn` when the interval promises no position target: the backup
+/// stopped on a segment boundary and the segment after it, or the one after
+/// that, is not in the archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interval {
     pub tli: u32,
@@ -628,10 +632,14 @@ impl Index {
             let run = &runs[at];
             let end_lsn = seg_start(run.last + 1, self.seg_size).unwrap_or(Lsn(u64::MAX));
             let last_start = seg_start(run.last, self.seg_size).unwrap_or(Lsn(u64::MAX));
-            let max_target_lsn = if segno_of(stop, self.seg_size) > run.last {
+            // The first record after a target may start in the segment of the
+            // target and cross into the next: a target in the last segment is
+            // safe only at a stop inside it, where the switch record follows.
+            let max_target_lsn = if segno_of(stop, self.seg_size) > run.last || stop == last_start {
                 Lsn(stop.0.saturating_sub(1))
             } else {
-                stop.max(last_start)
+                let before_last = seg_start(run.last.saturating_sub(1), self.seg_size);
+                stop.max(before_last.unwrap_or(stop))
             };
             let base = &self.bases[bi];
             let start_time_ms = base
@@ -817,12 +825,15 @@ pub mod oracle {
 
     use super::{BackupEndFact, BaseFact, BatchFact, ChainFacts, HistoryFact, SegmentFact};
     use crate::pg_physical::{
-        HistoryEntry, Lsn, MAX_HISTORY_ENTRIES, backup_file_name, seg_start, segno_of, walfile_name,
+        HistoryEntry, LONG_PAGE_HEADER_LEN, Lsn, MAX_HISTORY_ENTRIES, backup_file_name, seg_start,
+        segno_of, walfile_name,
     };
 
     /// A file of the archive as the simulation sees it. Where in the segment
     /// the last record starts and crosses into the next segment, or an
-    /// `XLOG_SWITCH` record starts and the rest of the segment is zero.
+    /// `XLOG_SWITCH` record starts and the rest of the segment is zero. The
+    /// first record of a segment starts no earlier than byte 40, after the
+    /// long page header.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct OracleFile {
         pub name: String,
@@ -1001,7 +1012,8 @@ pub mod oracle {
     }
 
     /// Whether a recovery to `recovery_target_lsn = lsn` stops: it needs the
-    /// first record that starts at or after `lsn`, read whole.
+    /// first record that starts at or after `lsn`, read whole. No record
+    /// starts inside the long page header of a segment.
     pub fn reaches_lsn(
         seg_size: u64,
         files: &[OracleFile],
@@ -1023,7 +1035,9 @@ pub mod oracle {
                 file = Some(archive.read(s)?);
             }
             let file = file?;
-            let offset = u32::try_from(lsn.0 - seg_start(at, seg_size)?.0).ok()?;
+            let offset = u32::try_from(lsn.0 - seg_start(at, seg_size)?.0)
+                .ok()?
+                .max(LONG_PAGE_HEADER_LEN as u32);
             let crosses = file.ends_mid_record_at.is_some_and(|k| offset >= k)
                 || file.switch_tail_at.is_some_and(|k| offset > k);
             if crosses {
@@ -1125,7 +1139,8 @@ pub mod oracle {
     /// on a segment boundary, on a fork or past it, `.backup` files that are
     /// missing, twice or for another start, incomplete bases, modification
     /// times in the future and going back, and segments that end in the
-    /// middle of a record or in the zero tail of a segment switch.
+    /// middle of a record (often one that starts right after the page
+    /// header) or in the zero tail of a segment switch.
     pub fn chain_from_seed(seed: u64) -> Hostile {
         let mut r = Rng(seed);
         let seg_size: u64 = [1 << 20, 1 << 24, 1 << 24, 1 << 26][r.below(4) as usize];
@@ -1294,7 +1309,11 @@ pub mod oracle {
 
         let mut flags: BTreeMap<(u32, u64), SegFlags> = BTreeMap::new();
         for &(tli, segno) in &present {
-            let k = 8 * (8 + r.below(slots - 16));
+            let k = if r.chance(30) {
+                LONG_PAGE_HEADER_LEN as u64
+            } else {
+                8 * (5 + r.below(slots - 13))
+            };
             let k = u32::try_from(k).unwrap_or(64);
             let f = match r.below(100) {
                 0..10 => SegFlags {

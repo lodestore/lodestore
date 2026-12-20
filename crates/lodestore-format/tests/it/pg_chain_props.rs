@@ -328,12 +328,22 @@ fn check_seed(seed: u64, tally: &Tally) {
                 "{ctx}: {iv:?}"
             );
             if iv.max_target_lsn < iv.start_lsn {
-                bump(&tally.hollow);
-                assert_eq!(
-                    subject.lsn(base, end, iv.tli, iv.start_lsn),
-                    Reached::No,
-                    "{ctx}: a hollow interval {iv:?}"
-                );
+                // With no segment after the stop nothing after it is
+                // archived; a stop on the start of the last segment may be
+                // followed by a record that crosses into the missing next one.
+                if iv.end_lsn == iv.start_lsn {
+                    bump(&tally.hollow);
+                    assert_eq!(
+                        subject.lsn(base, end, iv.tli, iv.start_lsn),
+                        Reached::No,
+                        "{ctx}: a hollow interval {iv:?}"
+                    );
+                } else {
+                    bump(&tally.zone_probes);
+                    if subject.lsn(base, end, iv.tli, iv.start_lsn) == Reached::Yes {
+                        bump(&tally.zone_reached);
+                    }
+                }
                 continue;
             }
             let span = iv.max_target_lsn.0 - iv.start_lsn.0;
@@ -594,7 +604,9 @@ fn state(w: &Window, base: u32) -> (BaseStateKind, Option<u32>) {
 #[test]
 fn pg_chain_fixed_cases() {
     // 1. One timeline, no hole: the interval runs from the stop of the base to
-    // the end of the last segment and promises positions up to its start.
+    // the end of the last segment and promises positions up to the start of
+    // the segment before it: the first record after a position may start in
+    // the last segment and cross into the next one.
     let mut fx = Fx::new();
     fx.segs(1, 10..=20).base(0, 1, at(10, 100), at(11, 200));
     let w = fx.window(None);
@@ -606,7 +618,7 @@ fn pg_chain_fixed_cases() {
     let iv = &w.intervals[0];
     assert_eq!(
         (iv.start_lsn, iv.end_lsn, iv.max_target_lsn, iv.base),
-        (at(11, 200), at(21, 0), at(20, 0), 0)
+        (at(11, 200), at(21, 0), at(19, 0), 0)
     );
     assert!(w.gaps.is_empty());
     assert_eq!(
@@ -614,7 +626,7 @@ fn pg_chain_fixed_cases() {
         Some(walfile_name(1, 20, SEG))
     );
     assert_eq!(fx.oracle(0, 1, None), Reached::Yes);
-    assert_eq!(fx.oracle(0, 1, Some(at(20, 0))), Reached::Yes);
+    assert_eq!(fx.oracle(0, 1, Some(at(19, 0))), Reached::Yes);
 
     // 2. A segment missing in the middle: the interval ends before it, a gap
     // names it, and the oracle stops there.
@@ -624,12 +636,13 @@ fn pg_chain_fixed_cases() {
         .base(0, 1, at(10, 100), at(11, 200));
     let w = fx.window(None);
     let iv = &w.intervals[0];
-    assert_eq!((iv.end_lsn, iv.max_target_lsn), (at(15, 0), at(14, 0)));
+    assert_eq!((iv.end_lsn, iv.max_target_lsn), (at(15, 0), at(13, 0)));
     assert_eq!(w.gaps.len(), 1);
     let g = &w.gaps[0];
     assert_eq!(g.reason, GapReason::MissingSegment);
     assert_eq!(g.name, walfile_name(1, 15, SEG));
     assert_eq!((g.after_lsn, g.before_lsn), (at(15, 0), at(16, 0)));
+    assert_eq!(fx.oracle(0, 1, Some(at(13, 0))), Reached::Yes);
     assert_eq!(fx.oracle(0, 1, Some(at(14, 0))), Reached::Yes);
     assert_eq!(fx.oracle(0, 1, Some(at(15, 0))), Reached::No);
     assert_eq!(fx.oracle(0, 1, Some(at(18, 0))), Reached::No);
@@ -667,7 +680,10 @@ fn pg_chain_fixed_cases() {
 
     // 5. A stop exactly on a segment boundary: the last segment is the one
     // before it. With no segment after it the interval promises no position
-    // and the oracle agrees; with the next segment it promises the stop.
+    // and the oracle agrees. With only the next segment it still promises
+    // none: the first record after the stop starts after the page header of
+    // that segment and may cross into the one after it. With both, it
+    // promises the stop.
     assert_eq!(end_segment(at(12, 0), SEG), Some(11));
     let mut fx = Fx::new();
     fx.segs(1, 10..=11).base(0, 1, at(10, 100), at(12, 0));
@@ -678,7 +694,20 @@ fn pg_chain_fixed_cases() {
     assert!(iv.max_target_lsn < iv.start_lsn);
     assert_eq!(fx.oracle(0, 1, None), Reached::Yes);
     assert_eq!(fx.oracle(0, 1, Some(at(12, 0))), Reached::No);
-    fx.segs(1, 12..=12);
+    fx.segs(1, 12..=12).flag(
+        1,
+        12,
+        SegFlags {
+            ends_mid_record_at: Some(40),
+            switch_tail_at: None,
+        },
+    );
+    let w = fx.window(None);
+    let iv = &w.intervals[0];
+    assert_eq!((iv.start_lsn, iv.end_lsn), (at(12, 0), at(13, 0)));
+    assert!(iv.max_target_lsn < iv.start_lsn);
+    assert_eq!(fx.oracle(0, 1, Some(at(12, 0))), Reached::No);
+    fx.segs(1, 13..=13);
     let w = fx.window(None);
     let iv = &w.intervals[0];
     assert_eq!(iv.max_target_lsn, at(12, 0));
@@ -785,9 +814,10 @@ fn pg_chain_fixed_cases() {
     assert_eq!(w.gaps[0].name, walfile_name(1, 15, SEG));
     assert_eq!(fx.oracle(0, 1, Some(at(15, 0))), Reached::No);
 
-    // 13. The end of the window is the start of the last segment: a position
-    // in the zero tail after a segment switch, or past the start of a record
-    // that crosses into the next segment, is reached only with that segment.
+    // 13. The promised end of the window is the start of the segment before
+    // the last: a position in the zero tail after a segment switch, or past
+    // the start of a record that crosses into the next segment, is reached
+    // only with that segment.
     let mut fx = Fx::new();
     fx.segs(1, 10..=20)
         .base(0, 1, at(10, 100), at(11, 200))
@@ -800,7 +830,8 @@ fn pg_chain_fixed_cases() {
             },
         );
     let w = fx.window(None);
-    assert_eq!(w.intervals[0].max_target_lsn, at(20, 0));
+    assert_eq!(w.intervals[0].max_target_lsn, at(19, 0));
+    assert_eq!(fx.oracle(0, 1, Some(at(19, 0))), Reached::Yes);
     assert_eq!(fx.oracle(0, 1, Some(at(20, 0))), Reached::Yes);
     assert_eq!(fx.oracle(0, 1, Some(at(20, 1000))), Reached::Yes);
     assert_eq!(fx.oracle(0, 1, Some(at(20, 1008))), Reached::No);
@@ -817,8 +848,38 @@ fn pg_chain_fixed_cases() {
     assert_eq!(fx.oracle(0, 1, Some(at(20, 2000))), Reached::No);
     fx.segs(1, 21..=21);
     let w = fx.window(None);
-    assert_eq!(w.intervals[0].max_target_lsn, at(21, 0));
+    assert_eq!(w.intervals[0].max_target_lsn, at(20, 0));
+    assert_eq!(fx.oracle(0, 1, Some(at(20, 0))), Reached::Yes);
     assert_eq!(fx.oracle(0, 1, Some(at(20, 2000))), Reached::Yes);
+
+    // 13a. The first record of the last segment starts right after its page
+    // header and crosses into the next one, which is missing: the start of
+    // the last segment is not reached, the start of the one before it is.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .flag(
+            1,
+            14,
+            SegFlags {
+                ends_mid_record_at: Some(40),
+                switch_tail_at: None,
+            },
+        );
+    let w = fx.window(None);
+    assert_eq!(w.intervals[0].max_target_lsn, at(13, 0));
+    assert_eq!(fx.oracle(0, 1, Some(at(14, 0))), Reached::No);
+    assert_eq!(fx.oracle(0, 1, Some(at(13, 0))), Reached::Yes);
+
+    // 13b. A stop in the last segment or the one before it is promised.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14).base(0, 1, at(10, 100), at(14, 200));
+    assert_eq!(fx.window(None).intervals[0].max_target_lsn, at(14, 200));
+    assert_eq!(fx.oracle(0, 1, Some(at(14, 200))), Reached::Yes);
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14).base(0, 1, at(10, 100), at(13, 200));
+    assert_eq!(fx.window(None).intervals[0].max_target_lsn, at(13, 200));
+    assert_eq!(fx.oracle(0, 1, Some(at(13, 200))), Reached::Yes);
 
     // 14. Times are marks: a modification time after the verification of its
     // batch is cut to it, and the mark of a segment never goes back.
