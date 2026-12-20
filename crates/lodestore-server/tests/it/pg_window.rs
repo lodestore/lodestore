@@ -1305,6 +1305,23 @@ async fn pg_window_scales_to_a_million_wal_rows() {
             "{sql}: {plan:?}"
         );
     }
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        pg_chain::SNAPSHOT_CLUSTERS_SQL
+    )))
+    .bind("x")
+    .bind("y")
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.try_get("detail").unwrap())
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|d| d.contains("SEARCH") && d.contains("snapshot_id=?")),
+        "the clusters of a removed snapshot: {plan:?}"
+    );
     println!(
         "window of a million rows: {full:?}; one more batch: {batch:?}; a batch with a \
          conflict: {conflict_write:?}; its removal: {removal:?}; the recount: {recount:?}"

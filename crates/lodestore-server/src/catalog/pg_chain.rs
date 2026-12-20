@@ -674,17 +674,14 @@ pub async fn drop_facts(
     repository_id: &str,
     snapshot_id: &str,
 ) -> sqlx::Result<()> {
-    let clusters: Vec<(String, String)> = sqlx::query(
-        "SELECT DISTINCT host_id, sysid FROM pg_wal_files \
-         WHERE repository_id = $1 AND snapshot_id = $2 ORDER BY host_id, sysid",
-    )
-    .bind(repository_id)
-    .bind(snapshot_id)
-    .fetch_all(&mut **tx)
-    .await?
-    .iter()
-    .map(|row| Ok((row.try_get("host_id")?, row.try_get("sysid")?)))
-    .collect::<sqlx::Result<_>>()?;
+    let clusters: Vec<(String, String)> = sqlx::query(SNAPSHOT_CLUSTERS_SQL)
+        .bind(repository_id)
+        .bind(snapshot_id)
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get("host_id")?, row.try_get("sysid")?)))
+        .collect::<sqlx::Result<_>>()?;
     for (host_id, sysid) in &clusters {
         lock_cluster(tx, host_id, sysid).await?;
     }
@@ -704,6 +701,11 @@ pub async fn drop_facts(
     Ok(())
 }
 
+/// The clusters of a snapshot's WAL files, in lock order. Materialized so that the planner reads
+/// the snapshot's rows by the primary key instead of walking the stream index to skip the sort.
+pub const SNAPSHOT_CLUSTERS_SQL: &str = "WITH f AS MATERIALIZED (SELECT host_id, sysid \
+     FROM pg_wal_files WHERE repository_id = $1 AND snapshot_id = $2) \
+     SELECT DISTINCT host_id, sysid FROM f ORDER BY host_id, sysid";
 /// Another file of the cluster with this name and other contents.
 pub const CONFLICT_CHECK_SQL: &str = "SELECT 1 FROM pg_wal_files \
      WHERE host_id = $1 AND sysid = $2 AND name = $3 AND digest <> $4 LIMIT 1";
