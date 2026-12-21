@@ -101,4 +101,79 @@ impl Db {
         }
         Ok(Db { pool, dialect })
     }
+
+    /// A transaction that holds the write lock from its first statement. A deferred SQLite
+    /// transaction that reads first fails with "database is locked" when another connection
+    /// commits before its first write (as `take_write_lock` in `repos/db.rs` avoids).
+    pub async fn begin_write(&self) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Any>> {
+        match self.dialect {
+            Dialect::Sqlite => self.pool.begin_with("BEGIN IMMEDIATE").await,
+            Dialect::Postgres => self.pool.begin().await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn db(dir: &tempfile::TempDir) -> Db {
+        let url = format!("sqlite://{}/t.db?mode=rwc", dir.path().display());
+        let db = Db::connect(&url).await.unwrap();
+        sqlx::query("CREATE TABLE t (x INTEGER)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn deferred_transaction_is_refused_after_a_foreign_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db(&dir).await;
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM t")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO t VALUES (1)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let error = sqlx::query("INSERT INTO t VALUES (2)")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("database is locked"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn begin_write_makes_a_foreign_writer_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db(&dir).await;
+        let mut tx = db.begin_write().await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM t")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let pool = db.pool.clone();
+        let writer =
+            tokio::spawn(
+                async move { sqlx::query("INSERT INTO t VALUES (1)").execute(&pool).await },
+            );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!writer.is_finished(), "the foreign writer did not wait");
+        sqlx::query("INSERT INTO t VALUES (2)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        writer.await.unwrap().unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+    }
 }

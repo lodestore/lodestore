@@ -204,8 +204,7 @@ async fn fan_out(state: &AppState, now_ms: i64) -> anyhow::Result<()> {
 
     let mut tx = state
         .db
-        .pool
-        .begin()
+        .begin_write()
         .await
         .context("starting a transaction")?;
     let events = sqlx::query(
