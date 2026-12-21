@@ -176,7 +176,10 @@ export const recoveryWindowBaseAfterGap = () =>
 		gaps: [gap({ from: at(14, 9, 12), to: at(15, 1) })],
 	});
 
-/** Timelines 2 and 3 both continue after a fork of timeline 1. */
+/**
+ * Timelines 2 and 3 both continue after a fork of timeline 1. As in the server's
+ * answer, each leaf carries its whole path under its own number.
+ */
 export const recoveryWindowForked = () =>
 	recoveryWindow({
 		ambiguous_timeline: true,
@@ -187,17 +190,33 @@ export const recoveryWindowForked = () =>
 			{ tli: 3, parent: 1, switch_lsn: "5/20000B00", usable: true },
 		],
 		intervals: [
-			...recoveryWindow().intervals,
+			interval({ tli: 2, from: at(11, 1), to: at(14, 9, 12) }),
+			interval({
+				tli: 2,
+				from: at(15, 1),
+				to: PG_NOW - 40_000,
+				start_lsn: "3/B0000028",
+				end_lsn: "6/30000000",
+			}),
+			interval({ tli: 3, from: at(11, 1), to: at(14, 9, 12) }),
 			interval({
 				tli: 3,
-				from: at(16, 10, 5),
+				from: at(15, 1),
+				to: at(16, 20),
+				start_lsn: "3/B0000028",
+				end_lsn: "5/40000000",
+			}),
+			interval({
+				tli: 3,
+				from: at(17, 1),
 				to: at(17, 8),
-				start_lsn: "5/20000000",
+				start_lsn: "5/50000028",
 				end_lsn: "5/60000000",
 			}),
 		],
 		gaps: [
-			gap({ from: at(14, 9, 12), to: at(15, 1) }),
+			gap({ tli: 2, from: at(14, 9, 12), to: at(15, 1) }),
+			gap({ tli: 3, from: at(14, 9, 12), to: at(15, 1) }),
 			gap({
 				tli: 3,
 				from: at(16, 20),
@@ -205,6 +224,41 @@ export const recoveryWindowForked = () =>
 				name: "000000030000000500000040",
 				after_lsn: "5/40000000",
 				before_lsn: "5/41000000",
+			}),
+		],
+	});
+
+/** After a restore in place: timeline 1 is abandoned but has WAL past the fork. */
+export const recoveryWindowAbandonedParent = () =>
+	recoveryWindow({
+		ambiguous_timeline: true,
+		leaves: [1, 2],
+		intervals: [
+			interval({ tli: 1, from: at(11, 1), to: at(14, 9, 12) }),
+			interval({
+				tli: 1,
+				from: at(15, 1),
+				to: at(16, 12),
+				start_lsn: "5/70000028",
+				end_lsn: "5/90000000",
+			}),
+			interval({ tli: 2, from: at(11, 1), to: at(16, 20) }),
+			interval({
+				tli: 2,
+				from: at(17, 1),
+				to: PG_NOW - 40_000,
+				start_lsn: "5/80000028",
+				end_lsn: "6/30000000",
+			}),
+		],
+		gaps: [
+			gap({ tli: 1, from: at(14, 9, 12), to: at(14, 10) }),
+			gap({
+				tli: 2,
+				from: at(16, 20),
+				to: at(16, 21),
+				after_lsn: "5/50000000",
+				before_lsn: "5/60000000",
 			}),
 		],
 	});

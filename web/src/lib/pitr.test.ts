@@ -13,6 +13,7 @@ import {
 	interval,
 	PG_NOW,
 	recoveryWindow,
+	recoveryWindowAbandonedParent,
 	recoveryWindowBaseAfterGap,
 	recoveryWindowForked,
 	recoveryWindowSwitchInGap,
@@ -80,8 +81,14 @@ describe("onPath", () => {
 
 	it("drops the intervals and gaps of the other leaf of a fork", () => {
 		const path = onPath(recoveryWindowForked());
-		expect(new Set(path.intervals.map((i) => i.tli))).toEqual(new Set([1, 2]));
-		expect(path.gaps.map((g) => g.tli)).toEqual([1]);
+		expect(path.intervals.map((i) => i.tli)).toEqual([2, 2]);
+		expect(path.gaps.map((g) => g.tli)).toEqual([2]);
+	});
+
+	it("drops a parent that is the other leaf", () => {
+		const path = onPath(recoveryWindowAbandonedParent());
+		expect(path.intervals.map((i) => i.tli)).toEqual([2, 2]);
+		expect(path.gaps.map((g) => g.tli)).toEqual([2]);
 	});
 
 	it("has nothing without a timeline when the window is ambiguous", () => {
@@ -139,8 +146,14 @@ describe("gapRanges", () => {
 	it("leaves the other leaf of a fork out", () => {
 		const forked = recoveryWindowForked();
 		expect(ends(forked)).toEqual([at(15, 1)]);
-		const [first, , , other] = forked.intervals;
-		expect(ends({ ...forked, intervals: [first, other] })).toEqual([undefined]);
+		const [first, , ...others] = forked.intervals;
+		expect(ends({ ...forked, intervals: [first, ...others] })).toEqual([
+			undefined,
+		]);
+	});
+
+	it("does not end a gap at an interval of the abandoned parent", () => {
+		expect(ends(recoveryWindowAbandonedParent())).toEqual([at(17, 1)]);
 	});
 
 	it("stays open without an interval after the gap", () => {

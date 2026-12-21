@@ -54,7 +54,11 @@ function pathOf(window: RecoveryWindowDto): Set<number> {
 	return path;
 }
 
-/** The timeline the window is on and its ancestors; a fork's other leaf is dropped. */
+/**
+ * What belongs to the timeline the window is on. The server gives each leaf of a
+ * fork its whole path under the number of the leaf, so an ancestor that is a
+ * leaf too repeats what the window's own timeline already has.
+ */
 export function onPath(window: RecoveryWindowDto): {
 	intervals: IntervalDto[];
 	gaps: GapDto[];
@@ -62,10 +66,9 @@ export function onPath(window: RecoveryWindowDto): {
 	if (!window.ambiguous_timeline) {
 		return { intervals: window.intervals, gaps: window.gaps };
 	}
-	const path = pathOf(window);
 	return {
-		intervals: window.intervals.filter((i) => path.has(i.tli)),
-		gaps: window.gaps.filter((g) => path.has(g.tli)),
+		intervals: window.intervals.filter((i) => i.tli === window.timeline),
+		gaps: window.gaps.filter((g) => g.tli === window.timeline),
 	};
 }
 
