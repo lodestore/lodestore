@@ -536,3 +536,38 @@ describe("no base backup yet", () => {
 		).toBeDisabled();
 	});
 });
+
+describe("recovery band", () => {
+	it("is an image with a text label naming the gap, and cannot be focused", async () => {
+		await openSources([pgGroup()], recoveryWindow());
+		const band = await within(await section()).findByRole("img", {
+			name: /^Recovery window: restorable/,
+		});
+		expect(band).toHaveAccessibleName(
+			expect.stringContaining(`gap ${formatMoment(at(14, 9, 12))} to`),
+		);
+		expect(band).toHaveAccessibleName(expect.stringMatching(/to now$/));
+		expect(band).not.toHaveAttribute("tabindex");
+	});
+
+	it("is an empty track without intervals", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({ intervals: [], gaps: [], bases: [] }),
+		);
+		expect(
+			await within(await section()).findByRole("img", {
+				name: "Recovery window: nothing restorable yet",
+			}),
+		).toBeInTheDocument();
+	});
+
+	it("is absent when the archive is not set up", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({ archive: archiveNotSetUp() }),
+		);
+		await within(await section()).findByText(/archiving isn't set up/);
+		expect(screen.queryByRole("img", { name: /Recovery window/ })).toBeNull();
+	});
+});

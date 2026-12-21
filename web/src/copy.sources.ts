@@ -98,6 +98,13 @@ export const sources = {
 			gaps: "Gaps",
 			bases: "Base backups",
 			timeline: "Timeline",
+			window: "Recovery window",
+			axisNow: "now",
+			bandLabel: (parts: string[]) => `Recovery window: ${parts.join(", ")}`,
+			bandRestorable: (from: string, to: string) =>
+				`restorable ${from} to ${to}`,
+			bandGap: (from: string, to: string) => `gap ${from} to ${to}`,
+			bandEmpty: "Recovery window: nothing restorable yet",
 			timelineValue: (tli: number, since?: string) =>
 				since ? `${tli} · since ${since}` : String(tli),
 			gap: {

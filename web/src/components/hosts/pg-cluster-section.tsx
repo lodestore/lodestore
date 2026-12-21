@@ -9,6 +9,7 @@ import type {
 } from "@/api/gen/model";
 import { CodeBlock } from "@/components/code-block";
 import { Fact } from "@/components/fact";
+import { bandLayout, RecoveryBand } from "@/components/hosts/recovery-band";
 import { RunBackupButton } from "@/components/hosts/run-backup-button";
 import { formatRelative, RelativeTime } from "@/components/relative-time";
 import { Rich } from "@/components/rich-text";
@@ -269,6 +270,7 @@ function WindowBody({
 	return (
 		<>
 			<Facts window={window} />
+			<RecoveryBand layout={bandLayout(window, "week", now.getTime())} />
 			{window.ambiguous_timeline && <Forked window={window} />}
 			<Gaps window={window} />
 			{onPath(window).intervals.length === 0 && (
