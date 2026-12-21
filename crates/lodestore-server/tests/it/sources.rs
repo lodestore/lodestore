@@ -1,4 +1,5 @@
 use crate::common;
+use crate::pg_window::{Pg, SYSID, T0, fact, record, start_in};
 
 use std::time::Duration;
 
@@ -7,8 +8,8 @@ use common::{Api, TestServer, backends, bearer_client, wait_until};
 use lodestore_agent::{EnrollArgs, NetOptions};
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
 use lodestore_proto::agent::v1::{
-    ConfigLine, Database, DatabaseKind, DatabaseServer, GuestKind, Heartbeat, ProxmoxFacts,
-    ProxmoxGuest, ProxmoxStorage, SourceFacts,
+    ConfigLine, Database, DatabaseKind, DatabaseServer, GuestKind, Heartbeat, PgArchiveFacts,
+    ProxmoxFacts, ProxmoxGuest, ProxmoxStorage, SourceFacts,
 };
 use lodestore_server::db::now_ms;
 use lodestore_server::sources::{self, Discovery};
@@ -521,6 +522,298 @@ async fn sources_tab_names_physical_clusters() {
         assert!(groups[2]["server_id"].is_null());
 
         ts.stop().await;
+    }
+}
+
+const PHYSICAL: &str =
+    "  source:\n    type: postgres\n    mode: physical\n  schedule:\n    cron: \"0 3 * * *\"\n";
+const DUMP: &str = "  source:\n    type: postgres\n";
+
+/// A host with the clusters `SYSID` on 5432 and `8` on 5433 and an agent that can run physical
+/// backups.
+async fn physical_host(pg: &Pg) {
+    let id = SYSID.to_string();
+    let facts = SourceFacts {
+        databases: vec![
+            postgres_server(5432, &id, &[("app", 16384)]),
+            postgres_server(5433, "8", &[("other", 16385)]),
+        ],
+        ..Default::default()
+    };
+    sources::record(pg.ts.state(), &pg.host.id, &facts, &mut None, now_ms())
+        .await
+        .unwrap();
+    set_capabilities(
+        &pg.ts.state().db.pool,
+        &pg.host.id,
+        &["source:postgres", "pg_physical_v1"],
+    )
+    .await;
+}
+
+async fn policy(pg: &Pg, name: &str, spec: &str) {
+    seed_policy(&pg.ts.state().db.pool, &pg.repo, name, &pg.host.id, spec).await;
+}
+
+async fn run(pg: &Pg, sql: &'static str) {
+    sqlx::query(sql)
+        .execute(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+/// The items `app` and `other`.
+async fn databases(pg: &Pg) -> [serde_json::Value; 2] {
+    let body = sources_of(&pg.ts.api().await, &pg.host.id).await;
+    let items = body["items"].as_array().unwrap();
+    ["app", "other"].map(|name| {
+        items
+            .iter()
+            .find(|i| i["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {body}"))
+            .clone()
+    })
+}
+
+async fn assert_app(pg: &Pg, state: &str, policies: &[&str], case: &str) {
+    let [app, _] = databases(pg).await;
+    assert_eq!(protection(&app), (state, policies.to_vec()), "{case}");
+}
+
+async fn alert(pg: &Pg, id: &str, kind: &str, sysid: &str, state: &str) {
+    sqlx::query(
+        "INSERT INTO alerts (id, type, key, severity, state, host_id, title, detail, facts_json, \
+         started_at, updated_at) VALUES ($1, $2, $3, 'warning', $4, $5, 't', 'd', '{}', 0, 0)",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(format!("{kind}:{}:{sysid}", pg.host.id))
+    .bind(state)
+    .bind(&pg.host.id)
+    .execute(&pg.ts.state().db.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_tab_protects_the_databases_of_a_working_physical_backup() {
+    for backend in backends() {
+        let mut pg = Pg::start(&backend).await;
+        let name = backend.name();
+        physical_host(&pg).await;
+        policy(&pg, "pg-physical", PHYSICAL).await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+        let (_, wal) = pg.restorable().await;
+        sqlx::query("UPDATE snapshots SET received_at = $1 WHERE id = $2")
+            .bind(T0 + 5000)
+            .bind(&wal)
+            .execute(&pg.ts.state().db.pool)
+            .await
+            .unwrap();
+
+        let [app, other] = databases(&pg).await;
+        assert_eq!(
+            protection(&app),
+            ("protected", vec!["pg-physical"]),
+            "[{name}]"
+        );
+        assert_eq!(app["last_snapshot_at"], T0 + 5000, "[{name}] the WAL batch");
+        assert_eq!(protection(&other), ("unprotected", vec![]), "[{name}]");
+        assert!(other["last_snapshot_at"].is_null(), "[{name}]");
+
+        let broken: [(&str, fn(&mut PgArchiveFacts)); 6] = [
+            ("archive_mode off", |f| f.archive_mode_on = false),
+            ("a foreign archive_command", |f| {
+                f.archive_command_ours = false
+            }),
+            ("an archive_library", |f| f.archive_library_empty = false),
+            ("a standby", |f| f.standby = true),
+            ("unavailable", |f| f.unavailable_reason = "refused".into()),
+            ("the server on another port", |f| f.port = 5999),
+        ];
+        for (case, change) in broken {
+            let mut facts = fact(&SYSID.to_string());
+            change(&mut facts);
+            record(&pg, &[facts]).await;
+            assert_app(&pg, "unprotected", &[], &format!("[{name}] {case}")).await;
+        }
+        record(&pg, &[]).await;
+        assert_app(&pg, "unprotected", &[], &format!("[{name}] no facts")).await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+        assert_app(&pg, "protected", &["pg-physical"], name).await;
+
+        for (age_s, state, policies) in [
+            (9 * 60, "protected", &["pg-physical"][..]),
+            (10 * 60 + 5, "unprotected", &[][..]),
+        ] {
+            sqlx::query("UPDATE pg_archive_status SET received_at = $1")
+                .bind(now_ms() - age_s * 1000)
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+            assert_app(
+                &pg,
+                state,
+                policies,
+                &format!("[{name}] facts {age_s} s old"),
+            )
+            .await;
+        }
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+        run(&pg, "UPDATE pg_archive_status SET facts_json = 'not json'").await;
+        assert_app(
+            &pg,
+            "unprotected",
+            &[],
+            &format!("[{name}] unreadable facts"),
+        )
+        .await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+
+        run(&pg, "DELETE FROM policies").await;
+        policy(
+            &pg,
+            "pg-manual",
+            "  source:\n    type: postgres\n    mode: physical\n",
+        )
+        .await;
+        assert_app(&pg, "unprotected", &[], &format!("[{name}] no schedule")).await;
+        run(&pg, "DELETE FROM policies").await;
+        policy(&pg, "pg-physical", PHYSICAL).await;
+        policy(&pg, "pg-second", PHYSICAL).await;
+        assert_app(&pg, "unprotected", &[], &format!("[{name}] two policies")).await;
+        run(&pg, "DELETE FROM policies WHERE name = 'pg-second'").await;
+
+        let pool = &pg.ts.state().db.pool;
+        set_capabilities(pool, &pg.host.id, &["source:postgres"]).await;
+        assert_app(
+            &pg,
+            "unprotected",
+            &[],
+            &format!("[{name}] no pg_physical_v1"),
+        )
+        .await;
+        set_capabilities(pool, &pg.host.id, &["pg_physical_v1"]).await;
+        assert_app(
+            &pg,
+            "agent_too_old",
+            &[],
+            &format!("[{name}] no source:postgres"),
+        )
+        .await;
+        set_capabilities(pool, &pg.host.id, &["source:postgres", "pg_physical_v1"]).await;
+
+        let id = SYSID.to_string();
+        for (n, kind) in ["wal_archive_failing", "wal_chain_gap"]
+            .into_iter()
+            .enumerate()
+        {
+            alert(&pg, &format!("resolved-{n}"), kind, &id, "resolved").await;
+            alert(&pg, &format!("other-{n}"), kind, "8", "firing").await;
+            assert_app(
+                &pg,
+                "protected",
+                &["pg-physical"],
+                &format!("[{name}] {kind} resolved or of another cluster"),
+            )
+            .await;
+            alert(&pg, &format!("open-{n}"), kind, &id, "firing").await;
+            assert_app(&pg, "unprotected", &[], &format!("[{name}] open {kind}")).await;
+            run(&pg, "DELETE FROM alerts").await;
+        }
+
+        policy(&pg, "pg-dump", DUMP).await;
+        let [app, other] = databases(&pg).await;
+        let (state, mut policies) = protection(&app);
+        policies.sort_unstable();
+        assert_eq!(
+            (state, policies),
+            ("protected", vec!["pg-dump", "pg-physical"]),
+            "[{name}]"
+        );
+        assert_eq!(
+            protection(&other),
+            ("protected", vec!["pg-dump"]),
+            "[{name}]"
+        );
+        let mut off = fact(&SYSID.to_string());
+        off.archive_mode_on = false;
+        record(&pg, &[off]).await;
+        assert_app(
+            &pg,
+            "protected",
+            &["pg-dump"],
+            &format!("[{name}] dump only"),
+        )
+        .await;
+
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_tab_needs_a_restorable_base_of_a_physical_cluster() {
+    for backend in backends() {
+        let mut pg = Pg::start(&backend).await;
+        let name = backend.name();
+        physical_host(&pg).await;
+        policy(&pg, "pg-physical", PHYSICAL).await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+
+        pg.wal(1, &[3, 4], &[]).await;
+        let [app, _] = databases(&pg).await;
+        assert_eq!(
+            protection(&app),
+            ("unprotected", vec![]),
+            "[{name}] no base"
+        );
+        assert!(app["last_snapshot_at"].is_null(), "[{name}] WAL alone");
+        let dumped = T0 - 5000;
+        seed_snapshot(
+            &pg.ts.state().db.pool,
+            &pg.repo,
+            &pg.host.id,
+            &format!("postgres/{SYSID}/16384"),
+            dumped,
+        )
+        .await;
+        let [app, _] = databases(&pg).await;
+        assert_eq!(app["last_snapshot_at"], dumped, "[{name}] the dump");
+
+        pg.base(20, 1, T0).await;
+        let window = pg.window().await;
+        assert_eq!(window["bases"][0]["state"], "waiting_wal", "[{name}]");
+        let [app, _] = databases(&pg).await;
+        assert_eq!(
+            protection(&app),
+            ("unprotected", vec![]),
+            "[{name}] waiting"
+        );
+        assert_eq!(app["last_snapshot_at"], T0, "[{name}] the base");
+
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_tab_stays_protected_after_a_gap_a_newer_base_covers() {
+    for backend in backends() {
+        let mut pg = Pg::start(&backend).await;
+        physical_host(&pg).await;
+        policy(&pg, "pg-physical", PHYSICAL).await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+        pg.base(3, 1, T0).await;
+        pg.wal(1, &[3, 4, 6, 7], &[(start_in(3), start_in(3) + 0x200)])
+            .await;
+        pg.base(8, 1, T0 + 1000).await;
+        pg.wal(1, &[8, 9, 10], &[(start_in(8), start_in(8) + 0x200)])
+            .await;
+
+        let window = pg.window().await;
+        assert!(!window["gaps"].as_array().unwrap().is_empty(), "{window}");
+        assert_app(&pg, "protected", &["pg-physical"], backend.name()).await;
+
+        pg.ts.stop().await;
     }
 }
 
