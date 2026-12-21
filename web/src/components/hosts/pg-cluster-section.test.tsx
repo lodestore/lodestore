@@ -471,6 +471,7 @@ describe("archive not set up", () => {
 		);
 		expect(code.className).toContain("whitespace-pre ");
 		expect(code.className).not.toContain("whitespace-pre-wrap");
+		expect(code.querySelectorAll("wbr")).toHaveLength(0);
 		expect(alert).toHaveTextContent(
 			"Reported by the agent 2 minutes ago. Lodestore never changes the PostgreSQL configuration itself.",
 		);

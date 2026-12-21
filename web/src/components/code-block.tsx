@@ -63,7 +63,7 @@ export function CodeBlock({
 						: "text-[0.8125rem] leading-relaxed",
 				)}
 			>
-				<TextWithPaths text={text} />
+				{wrap ? <TextWithPaths text={text} /> : text}
 			</pre>
 			<Button
 				type="button"
