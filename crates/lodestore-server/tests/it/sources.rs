@@ -823,6 +823,43 @@ async fn sources_tab_stays_protected_after_a_gap_a_newer_base_covers() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_tab_needs_the_wal_after_the_newest_of_two_bases() {
+    for backend in backends() {
+        let mut pg = Pg::start(&backend).await;
+        let name = backend.name();
+        physical_host(&pg).await;
+        policy(&pg, "pg-physical", PHYSICAL).await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+        pg.base(3, 1, T0).await;
+        pg.base(6, 1, T0 + 1000).await;
+        pg.wal(
+            1,
+            &[3, 4, 5, 6, 7],
+            &[
+                (start_in(3), start_in(3) + 0x200),
+                (start_in(6), start_in(6) + 0x200),
+            ],
+        )
+        .await;
+        assert_app(&pg, "protected", &["pg-physical"], name).await;
+
+        pg.wal(1, &[10, 11], &[]).await;
+        assert_app(&pg, "unprotected", &[], &format!("[{name}] WAL lost")).await;
+
+        pg.wal(1, &[8, 9], &[]).await;
+        assert_app(
+            &pg,
+            "protected",
+            &["pg-physical"],
+            &format!("[{name}] late WAL"),
+        )
+        .await;
+
+        pg.ts.stop().await;
+    }
+}
+
 /// Facts of an archive whose newest file is on timeline `tli`.
 fn archiving_on(tli: u32) -> PgArchiveFacts {
     PgArchiveFacts {

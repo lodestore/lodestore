@@ -55,9 +55,9 @@ pub async fn physical_policies(
         .collect())
 }
 
-/// Whether a base backup restores on the timeline the cluster archives now, `archived` being the
-/// last file it archived. After a failover the window can stay on the abandoned timeline, whose
-/// base is restorable while nothing written since is; no alert says so.
+/// Whether what the cluster writes now can be restored: a base backup restores on the timeline of
+/// `archived`, the last file it archived, and no WAL is missing since. The `wal_chain_gap` alert
+/// does not cover this: it waits for late WAL and does not see every such gap.
 fn restores_now(window: &Window, archived: &str) -> bool {
     let Some(live) = archived
         .get(..8)
@@ -70,13 +70,11 @@ fn restores_now(window: &Window, archived: &str) -> bool {
         .iter()
         .filter(|i| i.tli == live)
         .max_by_key(|i| i.end_lsn);
-    // Without a fork `wal_chain_gap` covers a gap after the newest base, with time for late WAL.
     newest.is_some_and(|i| {
-        !window.ambiguous_timeline
-            || !window
-                .gaps
-                .iter()
-                .any(|g| g.tli == live && g.after_lsn >= i.end_lsn)
+        !window
+            .gaps
+            .iter()
+            .any(|g| g.tli == live && g.after_lsn >= i.end_lsn)
     })
 }
 

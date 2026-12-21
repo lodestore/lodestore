@@ -73,7 +73,7 @@ pub enum ProtectionState {
 #[derive(Serialize, ToSchema)]
 pub struct Protection {
     pub state: ProtectionState,
-    /// Names of the policies that back up the instance; empty unless protected. A physical policy counts for the databases of a PostgreSQL cluster only while it has a schedule and is the only physical one of the host, the agent reported within 10 minutes that the cluster archives to it, a base backup is restorable on the timeline it archives and no WAL archive or chain alert is open.
+    /// Names of the policies that back up the instance; empty unless protected. A physical policy counts for the databases of a PostgreSQL cluster only while it has a schedule and is the only physical one of the host, the agent reported within 10 minutes that the cluster archives to it, a base backup is restorable on the timeline it archives with no WAL missing since, and no WAL archive or chain alert is open.
     pub policies: Vec<String>,
 }
 
