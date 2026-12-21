@@ -248,3 +248,31 @@ path = "fuzz_targets/sftp_listing.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pg_names"
+path = "fuzz_targets/pg_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pg_label"
+path = "fuzz_targets/pg_label.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pg_history"
+path = "fuzz_targets/pg_history.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pg_layout"
+path = "fuzz_targets/pg_layout.rs"
+test = false
+doc = false
+bench = false

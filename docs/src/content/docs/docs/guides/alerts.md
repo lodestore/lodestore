@@ -24,6 +24,10 @@ Lodestore watches the fleet and raises an alert when something needs a person. A
 | Agent certificate rejected | critical | The server refused a certificate of an agent because it is not the one the server issued last. The alert shows the serial and the address of the caller. | No such refusal for 24 hours. A revoked host raises none. |
 | Storage protection weakened | warning | The daily storage check of a repository finds one of five causes (`guarantee_reason`): `lower`, the measured level is below the accepted one; `weak_unaccepted`, the accepted level is `unchecked` and the measured one is "host can overwrite or delete"; `inconclusive`, the probe ran but measured nothing three times in a row; `recheck_failing`, the check failed three times in a row before it recorded a result (for example before it reached the storage); `recheck_not_running`, the check has not run for more than two days. One alert per repository. | The measured level is back at or above the accepted one, you accept the new level on the repository page, the next recorded result clears `inconclusive` and `recheck_failing`, or the next run of the check clears `recheck_not_running`. |
 | SFTP host key changed | critical | The daily or a manual check of an SFTP repository met a host key other than the pinned one. One alert per repository. | The server presents the pinned key again, or a new key is pinned. |
+| WAL archive failing | critical | The WAL archive of a PostgreSQL cluster has stood still for longer than its threshold (default 15 minutes): `.ready` files wait, the archiver keeps failing, files wait in the agent's spool, the archive helper keeps being refused, the agent cannot read the archive status, or archiving was turned off while a physical policy still covers the host, see [below](#postgresql-wal-archive). One alert per cluster. | The archive moves again. |
+| pg_wal running out of space | warning | The filesystem of `pg_wal` of a PostgreSQL cluster has less free space than its threshold (default 20 %). One alert per cluster. | Free space is above the threshold again. |
+| WAL chain gap | warning | A WAL file is missing or unusable after the newest restorable base backup of a PostgreSQL cluster, or the newest base backup still waits for the WAL it needs, for longer than the grace (default 15 minutes). One alert per cluster. | The gap closes, or a newer base backup is restorable with no gap after it. |
+| WAL archive conflict | warning | A WAL file of a PostgreSQL cluster arrived twice with different contents: the agent refused one in the last 24 hours, or two batches of the cluster, in any of its repositories, hold different contents for one file. One alert per cluster. | 24 hours after the last refusal, while no two batches in the catalog disagree. |
 
 `source_instance_gone` is raised once for each source that a policy used to back up on a host and no longer expects. It does not depend on when the last backup of that source succeeded or on the limit of the policy. It does not appear for a policy of files, whose source is the host. See [below](#source-no-longer-selected).
 
@@ -53,6 +57,14 @@ Two thresholds can be changed under Settings, Notifications, or with `PUT /api/v
 |-----------|---------|-------|
 | Agent offline after | `15m` | `5m` and up |
 | Certificate expires in | `14` days | 1 to 60 days |
+
+The thresholds of the PostgreSQL WAL alerts have no form and are not accepted by `PUT /api/v1/notifications/thresholds` in this version. The server reads them from the `settings` table of its database, under these keys, and takes a value outside the range as the nearest end of it:
+
+| Key | Default | Range |
+|-----|---------|-------|
+| `alerts.wal_archive_failing_s` | `900` seconds | 60 to 86400 |
+| `alerts.pg_wal_free_pct` | `20` percent | 5 to 90 |
+| `alerts.wal_chain_gap_grace_s` | `900` seconds | 60 to 86400 |
 
 ### No recent backup: the dead-man rule
 
@@ -93,6 +105,29 @@ A source stops being expected when its policy no longer selects it, or when the 
 
 The snapshots of the source stay under the retention rules, and its two newest good snapshots are kept even when nothing new arrives (see [retention](/docs/guides/policies/#retention)). Delete them by hand when you no longer need them. A guest that moves to another node, or a database that fails over to another host, is a new source of the new host: the old one raises this alert once and the new one has its own missing-backup alert and retention.
 
+### PostgreSQL WAL archive
+
+A cluster backed up with `mode: physical` hands its WAL to the agent all the time, see [PostgreSQL physical backups and WAL archiving](/docs/guides/postgresql-pitr/). Four alerts watch that archive, one of each per cluster. The agent measures the cluster once a minute and sends the figures with its heartbeat; figures older than 10 minutes are not judged, because **Agent offline** covers a host that stopped sending them.
+
+**WAL archive failing** (`wal_archive_failing`) is raised for the first of these causes that holds, with `alerts.wal_archive_failing_s` as the threshold:
+
+- a physical policy covers the host, the cluster is not a standby and its status was read, but `archive_mode` is off, `archive_command` is not the line of the agent (for example `/bin/true`) or `archive_library` is set (PostgreSQL 15 then ignores `archive_command`), and the archive helper has accepted no file for longer than the threshold or never (`archive_off`). The steps of [Turning PITR off](/docs/guides/postgresql-pitr/#turning-pitr-off) done within the threshold raise nothing; a physical policy left behind after the archive was turned off does;
+- the oldest `.ready` file in `pg_wal/archive_status` is older than the threshold;
+- the archiver of PostgreSQL failed more recently than it succeeded (`pg_stat_archiver`), and its last success is older than the threshold;
+- the oldest file in the agent's spool has waited longer than the threshold for the server;
+- the archive helper refused a file more recently than it accepted one, and its last accepted file is older than the threshold or there is none;
+- the agent has not been able to read the archive status of the cluster for longer than the threshold, for example because its login was refused.
+
+The age of the last archived segment is shown in the [recovery window](/docs/reference/api/#recovery-window) and never raises the alert on its own: an idle cluster switches no segments and archives nothing for hours. The text names the cluster, the cause, the last refusal of the helper and the last WAL batch the server refused. `wal_no_physical_policy` there means the host has no physical policy any more: give the cluster one again, or turn the archive off as in [Turning PITR off](/docs/guides/postgresql-pitr/#turning-pitr-off). Fix the archive first: PostgreSQL keeps every file that is not archived in `pg_wal`.
+
+**pg_wal running out of space** (`pg_wal_size`) is raised when the filesystem of `pg_wal` has less than `alerts.pg_wal_free_pct` percent free. It needs only the files, so it is raised also while the agent cannot sign in. The text gives the free space, the size of `pg_wal` and how many files wait. PostgreSQL stops when that filesystem is full: fix the archive, then free space. The last resort is in [When pg_wal is about to fill the disk](/docs/guides/postgresql-pitr/#when-pg_wal-is-about-to-fill-the-disk).
+
+**WAL chain gap** (`wal_chain_gap`) is raised when the recovery window of the cluster has a gap after its newest restorable base backup, or when the newest base backup is waiting for WAL or broken, for longer than `alerts.wal_chain_gap_grace_s`. It waits while WAL batches that arrived before the gap (or before the base was checked) are still being checked, for at most an hour, because a gap may close when they are; batches that arrived later do not hold it back. The alert pass reads the stored window and computes it again at most once a minute per cluster, so new WAL changes the alert within about a minute. With an ambiguous timeline the text lists the timelines. A gap cannot be filled later: take a new base backup (run the policy by hand) once the archive works.
+
+**WAL archive conflict** (`wal_archive_conflict`) is raised when the helper sent a file whose name the agent already had with other contents in the last 24 hours, or when two WAL batches of the cluster, in any of its repositories, hold different contents for one file. The usual cause is a second cluster with the same system identifier, such as a restored copy, archiving into the same repository. The server notes two contents of one file when it writes a batch. When it forgets the batch a noted conflict rested on, the alert pass checks the cluster again, at most 16 clusters per pass, and the alert stays raised until a check finds the files agree. The first copy of a file is kept, and the window shows the file as a `conflict` gap.
+
+Silences of the host apply as for every other alert.
+
 ## Reminders and silences
 
 A notification goes out when an alert fires and when it resolves. While it keeps firing, a reminder repeats it every 24 hours. Resolved messages are always sent for the alert types a channel has chosen.
@@ -119,7 +154,7 @@ A channel is a place alerts are sent to. Add them under Settings, Notifications,
 | Email | SMTP host, port, security (`starttls` or `tls`), optional user name and password, a `from` address and the recipients. Without recipients the message goes to the administrator's email (Settings, User). Plain SMTP without TLS is not supported. |
 | Webhook | A URL and an optional secret. See [the webhook payload](#the-webhook-payload). |
 
-A channel created in the web interface before 0.2 with every alert type checked also receives `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict` and `agent_certificate_rejected` after the update. A channel created in the web interface with every alert type checked also receives `source_instance_gone`, `guarantee_downgraded` and `host_key_changed`, and after the update to the version that adds `guest_unprotected` and `pve_plugin_missing`, those two as well, and after the update to the version that adds `incremental_mismatch`, that one as well. A channel with a chosen list is left as it is; check the new types yourself if you want them.
+A channel created in the web interface before 0.2 with every alert type checked also receives `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict` and `agent_certificate_rejected` after the update. A channel created in the web interface with every alert type checked also receives `source_instance_gone`, `guarantee_downgraded` and `host_key_changed`, and after the update to the version that adds `guest_unprotected` and `pve_plugin_missing`, those two as well, after the update to the version that adds `incremental_mismatch`, that one as well, and after the update to the version that adds the PostgreSQL WAL alerts, `wal_archive_failing`, `pg_wal_size`, `wal_chain_gap` and `wal_archive_conflict` as well. A channel with a chosen list is left as it is; check the new types yourself if you want them.
 
 Use **Send test message** on a channel to check it end to end. The result of the last delivery is shown in the channel list. Secrets entered in the web interface are encrypted in the server database and are never shown again; leaving a secret field empty on edit keeps the saved one.
 
@@ -162,7 +197,7 @@ notifications:
 | `name` | Required, unique. |
 | `type` | `telegram`, `slack`, `email` or `webhook`. |
 | `enabled` | `true` by default. |
-| `alerts` | List of `backup_failed`, `no_recent_backup`, `agent_offline`, `check_failed`, `certificate_expiring`, `agent_update_failed`, `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict`, `agent_certificate_rejected`, `source_instance_gone`, `guarantee_downgraded`, `host_key_changed`, `guest_unprotected`, `pve_plugin_missing`, `incremental_mismatch`. All when left out; an empty list is an error. |
+| `alerts` | List of `backup_failed`, `no_recent_backup`, `agent_offline`, `check_failed`, `certificate_expiring`, `agent_update_failed`, `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict`, `agent_certificate_rejected`, `source_instance_gone`, `guarantee_downgraded`, `host_key_changed`, `guest_unprotected`, `pve_plugin_missing`, `incremental_mismatch`, `wal_archive_failing`, `pg_wal_size`, `wal_chain_gap`, `wal_archive_conflict`. All when left out; an empty list is an error. |
 | `bot_token_file`, `chat_id` | Telegram. |
 | `webhook_url_file` | Slack. |
 | `smtp_host`, `port`, `security`, `username`, `password_file`, `from`, `to` | Email. `port` is `587` by default, `security` is `starttls` by default (`tls` for a connection that is encrypted from the start, usually port 465). |
@@ -219,7 +254,7 @@ The webhook sends the format of the Alertmanager webhook receiver, version 4, so
 
 - `status` is `firing` for a new alert and for a reminder, and `resolved` when the cause is gone. A resolved message has the real `endsAt`.
 - `receiver` is the name of the channel. `fingerprint` and `groupKey` stay the same for the whole life of an alert, so a receiver can match a resolved message to the alert it closes.
-- `labels.alertname` is `LodestoreBackupFailed`, `LodestoreNoRecentBackup`, `LodestoreAgentOffline`, `LodestoreCheckFailed`, `LodestoreCertificateExpiring`, `LodestoreAgentUpdateFailed`, `LodestoreSnapshotQuarantined`, `LodestoreRepositoryUnavailable`, `LodestoreAgentSessionConflict`, `LodestoreAgentCertificateRejected`, `LodestoreSourceInstanceGone`, `LodestoreGuaranteeDowngraded`, `LodestoreHostKeyChanged`, `LodestoreGuestUnprotected`, `LodestorePvePluginMissing` or `LodestoreIncrementalMismatch`, the same names as in the [Prometheus rules](/docs/reference/metrics/#importing-the-dashboard-and-the-rules). `severity` is `critical` or `warning`.
+- `labels.alertname` is `LodestoreBackupFailed`, `LodestoreNoRecentBackup`, `LodestoreAgentOffline`, `LodestoreCheckFailed`, `LodestoreCertificateExpiring`, `LodestoreAgentUpdateFailed`, `LodestoreSnapshotQuarantined`, `LodestoreRepositoryUnavailable`, `LodestoreAgentSessionConflict`, `LodestoreAgentCertificateRejected`, `LodestoreSourceInstanceGone`, `LodestoreGuaranteeDowngraded`, `LodestoreHostKeyChanged`, `LodestoreGuestUnprotected`, `LodestorePvePluginMissing`, `LodestoreIncrementalMismatch`, `LodestoreWalArchiveFailing`, `LodestorePgWalSize`, `LodestoreWalChainGap` or `LodestoreWalArchiveConflict`, the same names as in the [Prometheus rules](/docs/reference/metrics/#importing-the-dashboard-and-the-rules). `severity` is `critical` or `warning`.
 - Other labels depend on the type and are present only when they apply: `host` and `host_id`, `policy`, `repository` and `level` (a check), `cert` (`agent` or `grpc`).
 - `annotations.summary` is the title shown in the web interface and `annotations.description` its detail line. For the alerts of a guest or database, the title names the source (for example "VM 101 · web") next to the host.
 - A test message has `alertname` `LodestoreTest` and severity `info`.

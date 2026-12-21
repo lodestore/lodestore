@@ -821,6 +821,11 @@ pub async fn rerun_job(
             "Jobs started with the CLI cannot be repeated.".into(),
         ));
     }
+    if job.summary.source == JobSource::Wal {
+        return Err(ApiError::Conflict(
+            "WAL archive jobs cannot be repeated.".into(),
+        ));
+    }
     if job.summary.kind != JobKind::Backup {
         return Err(ApiError::Conflict(
             "Start a new restore from Restore.".into(),

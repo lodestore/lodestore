@@ -46,6 +46,7 @@ pub mod throttle;
 pub mod vm_backup;
 pub mod vm_restore;
 
+pub use db_backup::StopFlag;
 use store::{ACCEPTED, FINISHED, JobRecord, JobStore, RUNNING};
 
 pub const EVENT_CAP: u64 = 5000;
@@ -56,6 +57,7 @@ const SAMPLE_TICK: Duration = Duration::from_secs(1);
 const KIND_FILE: &str = "file";
 const KIND_STDIN: &str = "stdin";
 const KIND_RESTORE: &str = "restore";
+pub(crate) const KIND_WAL: &str = "wal";
 const MAX_STDIN_JOBS: usize = 2;
 
 fn reports_of(st: &State) -> Vec<JobReport> {
@@ -138,6 +140,8 @@ pub struct JobHub {
     pve: OnceLock<ct_backup::PveJobs>,
     vm_restore: OnceLock<vm_restore::VmRestoreEnv>,
     db: OnceLock<DbJobs>,
+    wal: OnceLock<crate::wal::WalHandle>,
+    wal_batcher: OnceLock<Arc<crate::wal::batch::WalBatcher>>,
 }
 
 /// What a job executor gets: report phases, events and the final result, and
@@ -169,6 +173,11 @@ impl JobCtx {
 
     pub fn pve(&self) -> Option<&ct_backup::PveJobs> {
         self.hub.pve.get()
+    }
+
+    /// The batcher of the WAL archive, once the spool is open.
+    pub fn wal(&self) -> Option<&Arc<crate::wal::batch::WalBatcher>> {
+        self.hub.wal_batcher.get()
     }
 
     pub fn vm_restore(&self) -> Option<&vm_restore::VmRestoreEnv> {
@@ -350,6 +359,8 @@ impl JobHub {
             pve: OnceLock::new(),
             vm_restore: OnceLock::new(),
             db: OnceLock::new(),
+            wal: OnceLock::new(),
+            wal_batcher: OnceLock::new(),
         }))
     }
 
@@ -379,6 +390,20 @@ impl JobHub {
     /// Where database jobs find servers and clients; set once.
     pub fn set_db(&self, db: DbJobs) {
         let _ = self.db.set(db);
+    }
+
+    /// The WAL spool of this agent, once it is open; set once.
+    pub fn set_wal(&self, wal: crate::wal::WalHandle) {
+        let _ = self.wal.set(wal);
+    }
+
+    pub fn wal(&self) -> Option<&crate::wal::WalHandle> {
+        self.wal.get()
+    }
+
+    /// The batcher that makes the WAL jobs; it is told how they end.
+    pub fn set_wal_batcher(&self, batcher: Arc<crate::wal::batch::WalBatcher>) {
+        let _ = self.wal_batcher.set(batcher);
     }
 
     pub(crate) fn db(&self) -> &DbJobs {
@@ -438,8 +463,8 @@ impl JobHub {
             },
             ServerBody::JobCancel(c) => self.cancel(&c.job_id),
             ServerBody::JobSync(s) => self.sync(&s.job_id, s.resend_events_from),
-            ServerBody::JobFinishedAck(a) => self.drop_job(&a.job_id, false),
-            ServerBody::JobForget(f) => self.drop_job(&f.job_id, true),
+            ServerBody::JobFinishedAck(a) => self.drop_job(&a.job_id, false, ""),
+            ServerBody::JobForget(f) => self.drop_job(&f.job_id, true, &f.reason),
             _ => {}
         }
     }
@@ -679,7 +704,7 @@ impl JobHub {
         caller_gid: u32,
         stream: UnixStream,
     ) {
-        let mut st = self.lock();
+        let st = self.lock();
         let running = st
             .jobs
             .values()
@@ -713,24 +738,52 @@ impl JobHub {
             caller_gid,
             created_at_ms: now_ms(),
         };
+        let ctx = match self.create_job(st, KIND_STDIN, &created) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                stream::reply_error(
+                    &stream,
+                    "backup_failed",
+                    &format!("cannot store the job: {e}"),
+                );
+                return;
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name(format!("job-{job_id}"))
+            .spawn({
+                let hub = Arc::clone(self);
+                let ctx = ctx.clone();
+                move || hub.run_stdin(ctx, stream, spec)
+            });
+        if let Err(e) = spawned {
+            ctx.finish(failed("spawn_failed", &e.to_string()));
+        }
+        self.notify.notify_one();
+    }
+
+    /// Registers a job the agent made itself and queues `JobCreated`; the
+    /// server learns of it now or, if it is away, in the next `Hello`.
+    fn create_job(
+        self: &Arc<Self>,
+        mut st: MutexGuard<'_, State>,
+        kind: &str,
+        created: &JobCreated,
+    ) -> Result<JobCtx, AgentError> {
+        let job_id = created.job_id.clone();
         let mut record = JobRecord {
             job_id: job_id.clone(),
-            kind: KIND_STDIN.into(),
+            kind: kind.into(),
             state: RUNNING.into(),
             finished: None,
             created: None,
             last_event_seq: 0,
         };
-        record.set_created(&created);
+        record.set_created(created);
         if let Err(e) = self.store.save(&record) {
             drop(st);
             self.store.remove(&job_id);
-            stream::reply_error(
-                &stream,
-                "backup_failed",
-                &format!("cannot store the job: {e}"),
-            );
-            return;
+            return Err(e);
         }
         let shared = Arc::new(JobShared::default());
         st.jobs.insert(
@@ -746,25 +799,52 @@ impl JobHub {
                 progress: None,
             },
         );
-        st.out.push_back(message(AgentBody::JobCreated(created)));
+        st.out
+            .push_back(message(AgentBody::JobCreated(created.clone())));
         drop(st);
-
-        let ctx = JobCtx {
+        Ok(JobCtx {
             hub: Arc::clone(self),
             job_id: job_id.as_str().into(),
             shared,
-        };
-        let spawned = std::thread::Builder::new()
-            .name(format!("job-{job_id}"))
-            .spawn({
-                let hub = Arc::clone(self);
-                let ctx = ctx.clone();
-                move || hub.run_stdin(ctx, stream, spec)
-            });
-        if let Err(e) = spawned {
-            ctx.finish(failed("spawn_failed", &e.to_string()));
+        })
+    }
+
+    /// Starts a job of `kind` that the agent makes by itself, with `run` as
+    /// its executor. Unlike a job the server assigns it does not wait for
+    /// the file-job queue and does not count as one: a WAL batch is written
+    /// while a base backup runs. `false` when the id is taken or the job
+    /// cannot be stored.
+    pub(crate) fn start_created_job<R>(
+        self: &Arc<Self>,
+        job_id: String,
+        kind: &'static str,
+        spec: JobSpec,
+        run: R,
+    ) -> bool
+    where
+        R: FnOnce(JobCtx) + Send + 'static,
+    {
+        let st = self.lock();
+        if !valid_id(&job_id) || st.jobs.contains_key(&job_id) {
+            return false;
         }
-        self.notify.notify_one();
+        let created = JobCreated {
+            job_id,
+            spec: Some(spec),
+            caller_uid: 0,
+            caller_gid: 0,
+            created_at_ms: now_ms(),
+        };
+        match self.create_job(st, kind, &created) {
+            Ok(ctx) => {
+                self.spawn_task(ctx, "WAL batch", run);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(job_id = %created.job_id, error = %e, "cannot store the job");
+                false
+            }
+        }
     }
 
     fn run_stdin(self: Arc<Self>, ctx: JobCtx, stream: UnixStream, spec: JobSpec) {
@@ -827,7 +907,34 @@ impl JobHub {
         }
     }
 
-    fn drop_job(&self, id: &str, forget: bool) {
+    fn drop_job(&self, id: &str, forget: bool, reason: &str) {
+        let wal = {
+            let st = self.lock();
+            let Some(e) = st.jobs.get(id) else {
+                return;
+            };
+            (e.record.kind == KIND_WAL).then(|| {
+                e.finished
+                    .as_ref()
+                    .map(|f| f.outcome == JobOutcome::Succeeded as i32)
+            })
+        };
+        // The batcher goes first and without the lock: it syncs files. An
+        // acknowledged job stays until the batcher has recorded its files.
+        if let (Some(finished), Some(batcher)) = (wal, self.wal_batcher.get()) {
+            let settled = if forget {
+                batcher.forgotten(id, reason);
+                true
+            } else {
+                match finished {
+                    Some(succeeded) => batcher.acknowledged(id, succeeded),
+                    None => true,
+                }
+            };
+            if !settled {
+                return;
+            }
+        }
         let mut st = self.lock();
         let Some(e) = st.jobs.get_mut(id) else {
             return;
@@ -1350,6 +1457,45 @@ mod tests {
         // Once the agent is stopping, no step crosses the point of no return.
         let refused = hub.db().enter_critical().err().unwrap();
         assert_eq!(refused.error_code, "agent_stopped");
+    }
+
+    #[test]
+    fn a_wal_job_and_a_file_job_never_block_each_other() {
+        let (_tmp, dir) = tempdir();
+        let hub = JobHub::open(&paths_in(&dir), "agent-test").unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let (file_release, file_held) = mpsc::channel::<()>();
+
+        let file = hub.accept("file-1", KIND_FILE, None).unwrap();
+        hub.spawn_task(file, "backup", move |_| {
+            let _ = file_held.recv();
+        });
+        assert!(
+            hub.start_created_job("wal-1".into(), KIND_WAL, JobSpec::default(), move |_| {
+                let _ = held.recv();
+            }),
+            "a WAL job starts while a file job is open"
+        );
+        assert!(
+            hub.outbound()
+                .iter()
+                .all(|m| !matches!(m.body, Some(AgentBody::JobRejected(_)))),
+            "no busy"
+        );
+        assert!(hub.busy());
+
+        file_release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while hub.job_state("file-1") == JobState::Live {
+            assert!(Instant::now() < until, "the file job did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            hub.accept("file-2", KIND_FILE, None).is_some(),
+            "an open WAL job is not a reason to refuse a file job"
+        );
+        assert_eq!(hub.job_state("wal-1"), JobState::Live);
+        release.send(()).unwrap();
     }
 
     #[test]

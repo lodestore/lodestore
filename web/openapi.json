@@ -1807,6 +1807,68 @@
         ]
       }
     },
+    "/api/v1/hosts/{id}/postgres/{sysid}/recovery-window": {
+      "get": {
+        "tags": [
+          "Restore"
+        ],
+        "summary": "The recovery window of a PostgreSQL cluster",
+        "description": "Which base backups of the cluster restore, up to which position, where the archived WAL has holes and what the agent measured of the archiving. The server computes the window from the WAL files and base backups it read itself; the times are approximate, the time a WAL segment was closed. The agent's own measurements (`archive`) do not change the window.",
+        "operationId": "recovery_window",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Host id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sysid",
+            "in": "path",
+            "description": "The system identifier of the cluster, decimal",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryWindowDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown host, or no data of that cluster on it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "snapshots:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/hosts/{id}/revoke": {
       "post": {
         "tags": [
@@ -2102,7 +2164,7 @@
           {
             "name": "source_type",
             "in": "query",
-            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-wal, mysql or image.",
+            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql or image.",
             "required": false,
             "schema": {
               "type": "string"
@@ -6035,7 +6097,7 @@
           {
             "name": "source_type",
             "in": "query",
-            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-wal, mysql or image.",
+            "description": "Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql or image.",
             "required": false,
             "schema": {
               "type": "string"
@@ -7107,6 +7169,16 @@
               }
             }
           },
+          "409": {
+            "description": "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
             "content": {
@@ -8126,6 +8198,13 @@
             ],
             "description": "The last check found that the agents' credentials cannot write to the storage."
           },
+          "cluster": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The PostgreSQL cluster (system identifier) a WAL alert is about."
+          },
           "disks": {
             "type": [
               "array",
@@ -8182,6 +8261,13 @@
               "null"
             ]
           },
+          "helper_refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last refusal code of the agent's archive helper."
+          },
           "ip": {
             "type": [
               "string",
@@ -8223,6 +8309,23 @@
               "null"
             ]
           },
+          "pg_wal_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "pg_wal_free_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How much of the filesystem of `pg_wal` is free, in percent.",
+            "minimum": 0
+          },
           "pinned_fingerprint": {
             "type": [
               "string",
@@ -8256,6 +8359,14 @@
             ],
             "description": "The Proxmox node whose plugin is missing or outdated."
           },
+          "ready_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
           "serial": {
             "type": [
               "string",
@@ -8268,6 +8379,18 @@
               "null"
             ]
           },
+          "timelines": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The timelines a chain cannot choose between."
+          },
           "unchecked_runs": {
             "type": [
               "integer",
@@ -8275,6 +8398,36 @@
             ],
             "format": "int64",
             "minimum": 0
+          },
+          "wal_age_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the stuck archive has been stuck, in seconds.",
+            "minimum": 0
+          },
+          "wal_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The first missing or conflicting WAL file, or the name that two batches disagree about."
+          },
+          "wal_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the archive of a cluster counts as failing or its chain as broken, as a short code."
+          },
+          "wal_refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last refusal of a WAL batch by the server, such as `wal_no_physical_policy`."
           }
         }
       },
@@ -8373,7 +8526,11 @@
           "host_key_changed",
           "guest_unprotected",
           "pve_plugin_missing",
-          "incremental_mismatch"
+          "incremental_mismatch",
+          "wal_archive_failing",
+          "pg_wal_size",
+          "wal_chain_gap",
+          "wal_archive_conflict"
         ]
       },
       "Alerts": {
@@ -8616,6 +8773,147 @@
           }
         }
       },
+      "ArchiveDto": {
+        "type": "object",
+        "description": "What the agent measured of the archiving of the cluster. It does not change the window, the\ngaps or the state of any base.",
+        "required": [
+          "alter_system_lines",
+          "spool_same_fs",
+          "ready_count",
+          "pg_wal_bytes",
+          "spool_bytes",
+          "spool_limit_bytes",
+          "facts_age_s",
+          "refusals_total"
+        ],
+        "properties": {
+          "alter_system_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The statements that point the cluster at the agent, and a line about the restart; empty\nwhen the cluster is set up or could not be asked."
+          },
+          "command_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`archive_command` is the one of this agent."
+          },
+          "facts_age_s": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_archived": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LastSegmentDto",
+                "description": "The last segment PostgreSQL archived: a figure, not a sign of failure."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_refusal_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_wal_refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The code of the last WAL batch job the server refused."
+          },
+          "last_wal_refusal_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339 UTC."
+          },
+          "library_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`archive_library` is empty."
+          },
+          "mode_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`archive_mode` is on. Absent when the agent could not ask the cluster."
+          },
+          "oldest_ready_age_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "pg_wal_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pg_wal_free_pct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "ready_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "refusals_total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "restart_needed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "spool_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "spool_limit_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "spool_same_fs": {
+            "type": "boolean",
+            "description": "The spool and `pg_wal` are on one filesystem."
+          },
+          "unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unavailable_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339 UTC."
+          }
+        }
+      },
       "ArchiveFormat": {
         "type": "string",
         "enum": [
@@ -8647,6 +8945,45 @@
           }
         },
         "additionalProperties": false
+      },
+      "BaseDto": {
+        "type": "object",
+        "required": [
+          "snapshot_id",
+          "time",
+          "start_lsn",
+          "state"
+        ],
+        "properties": {
+          "snapshot_id": {
+            "type": "string"
+          },
+          "start_lsn": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`restorable`, `waiting_wal` (the WAL it needs is not all here yet) or `broken`."
+          },
+          "stop_lsn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "time": {
+            "type": "string",
+            "description": "RFC 3339 UTC."
+          },
+          "timeline": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "BlockReason": {
         "type": "string",
@@ -9979,6 +10316,17 @@
             "items": {
               "type": "string"
             }
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgMode",
+                "description": "`dump` backs up logical dumps per database, `physical` a base backup of the whole cluster; `dump` when left out."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "nonTransactional": {
             "oneOf": [
@@ -11478,6 +11826,47 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "GapDto": {
+        "type": "object",
+        "required": [
+          "tli",
+          "after_lsn",
+          "before_lsn",
+          "from_time",
+          "to_time",
+          "reason",
+          "name"
+        ],
+        "properties": {
+          "after_lsn": {
+            "type": "string"
+          },
+          "before_lsn": {
+            "type": "string"
+          },
+          "from_time": {
+            "type": "string",
+            "description": "RFC 3339 UTC, approximate."
+          },
+          "name": {
+            "type": "string",
+            "description": "The WAL file that is missing, has two contents or names another timeline."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`missing_segment`, `conflict` or `timeline_mismatch` (the first page of the file names\na timeline that cannot be there)."
+          },
+          "tli": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "to_time": {
+            "type": "string",
+            "description": "RFC 3339 UTC, approximate."
           }
         }
       },
@@ -13161,6 +13550,50 @@
           }
         }
       },
+      "IntervalDto": {
+        "type": "object",
+        "description": "A stretch of positions one base backup restores into.",
+        "required": [
+          "tli",
+          "start_lsn",
+          "end_lsn",
+          "max_target_lsn",
+          "start_time",
+          "end_time"
+        ],
+        "properties": {
+          "base_snapshot_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_lsn": {
+            "type": "string",
+            "description": "Where the archived WAL of the interval ends."
+          },
+          "end_time": {
+            "type": "string",
+            "description": "RFC 3339 UTC. Approximate: the time a segment was closed."
+          },
+          "max_target_lsn": {
+            "type": "string",
+            "description": "The highest position the server promises as a target. Below `start_lsn` when the\ninterval promises no position target."
+          },
+          "start_lsn": {
+            "type": "string"
+          },
+          "start_time": {
+            "type": "string",
+            "description": "RFC 3339 UTC. Approximate: the time a segment was closed."
+          },
+          "tli": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "IoniceClass": {
         "type": "string",
         "enum": [
@@ -13480,7 +13913,8 @@
         "type": "string",
         "enum": [
           "manual",
-          "cli"
+          "cli",
+          "wal"
         ]
       },
       "JobState": {
@@ -13899,6 +14333,22 @@
           }
         }
       },
+      "LastSegmentDto": {
+        "type": "object",
+        "required": [
+          "name",
+          "time"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "time": {
+            "type": "string",
+            "description": "RFC 3339 UTC, approximate."
+          }
+        }
+      },
       "LastSnapshot": {
         "type": "object",
         "required": [
@@ -14290,6 +14740,14 @@
             "description": "Also revokes every API token and expires every unused join token.\nThe server has a single administrator, so tokens are not tied to a\nuser id and all of them go."
           }
         }
+      },
+      "PgMode": {
+        "type": "string",
+        "description": "How a postgres source is backed up.",
+        "enum": [
+          "dump",
+          "physical"
+        ]
       },
       "PolicyChange": {
         "type": "object",
@@ -14810,6 +15268,103 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "RecoveryWindowDto": {
+        "type": "object",
+        "required": [
+          "sysid",
+          "seg_size",
+          "ambiguous_timeline",
+          "leaves",
+          "timelines",
+          "intervals",
+          "gaps",
+          "bases",
+          "pending_verification"
+        ],
+        "properties": {
+          "ambiguous_timeline": {
+            "type": "boolean",
+            "description": "Two timelines have WAL of their own after a fork; `leaves` lists both."
+          },
+          "archive": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArchiveDto",
+                "description": "Absent until the agent reported the cluster."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BaseDto"
+            }
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GapDto"
+            }
+          },
+          "intervals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IntervalDto"
+            }
+          },
+          "last_segment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LastSegmentDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "leaves": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "pending_verification": {
+            "type": "integer",
+            "format": "int32",
+            "description": "WAL batches of the stream the server has not finished checking.",
+            "minimum": 0
+          },
+          "seg_size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The WAL segment size of the stream, in bytes; 0 until a segment arrived.",
+            "minimum": 0
+          },
+          "sysid": {
+            "type": "string"
+          },
+          "timeline": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The timeline the window is on.",
+            "minimum": 0
+          },
+          "timelines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TimelineDto"
+            }
           }
         }
       },
@@ -16465,7 +17020,7 @@
           },
           "source_type": {
             "type": "string",
-            "description": "What the snapshot backs up: `files`, `proxmox-vm`, `proxmox-ct`, `postgres`, `postgres-wal`, `mysql` or `image`."
+            "description": "What the snapshot backs up: `files`, `proxmox-vm`, `proxmox-ct`, `postgres`, `postgres-cluster`, `postgres-wal`, `mysql` or `image`."
           },
           "stats": {
             "$ref": "#/components/schemas/SnapshotStatsDto"
@@ -16563,7 +17118,7 @@
             "items": {
               "$ref": "#/components/schemas/SourceCount"
             },
-            "description": "Snapshot counts of the host by source type, in the order files, proxmox-vm, proxmox-ct, postgres, postgres-wal, mysql, image; only types the host has. Not narrowed by `source_type`."
+            "description": "Snapshot counts of the host by source type, in the order files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql, image; only types the host has. Not narrowed by `source_type`."
           },
           "total": {
             "type": "integer",
@@ -17353,6 +17908,39 @@
           },
           "value": {
             "type": "string"
+          }
+        }
+      },
+      "TimelineDto": {
+        "type": "object",
+        "required": [
+          "tli",
+          "usable"
+        ],
+        "properties": {
+          "parent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "switch_lsn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the timeline split off its parent, like `0/5000000`."
+          },
+          "tli": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "usable": {
+            "type": "boolean",
+            "description": "False when its `.history` file is missing or does not read."
           }
         }
       },

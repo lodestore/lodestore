@@ -47,8 +47,12 @@ Usage: curl --proto '=https' --tlsv1.2 -fsSL <server>/install.sh | sh -s -- --jo
   --allow-in-place-restore
                    enable restores in place for this host: writes restore.allow_in_place: true
                    to /etc/lodestore/agent.yaml
-  --uninstall      stop and remove the agent service and binary
+  --uninstall      stop and remove the agent service and binary; refuses while the WAL spool
+                   holds files that are not in the repository yet, unless --force is given
+                   (the spool is kept)
   --purge          with --uninstall, also remove /etc/lodestore and /var/lib/lodestore
+  --discard-wal    with --uninstall --purge, also delete WAL in the spool that never reached
+                   the repository
   --help           show this help
 
 When minisign is installed, the installer checks the signature of the agent against the
@@ -301,11 +305,57 @@ clear_pending_update() {
   rm -f "$STATE_DIR/update/pending.json" "$STATE_DIR/update/pending.rollback" "$BIN.prev"
 }
 
+wal_spool_dir() {
+  [ -f "$AGENT_YAML" ] || { echo /var/lib/lodestore/wal-spool; return 0; }
+  keys=$(grep -cE "^[\"']?wal[\"']?[[:space:]]*:" "$AGENT_YAML" || true)
+  case $keys in
+    0) echo /var/lib/lodestore/wal-spool; return 0 ;;
+    1) grep -qE '^wal:[[:space:]]*(#.*)?$' "$AGENT_YAML" || return 1 ;;
+    *) return 1 ;;
+  esac
+  block=$(sed -n '/^wal:/,/^[^[:space:]#]/p' "$AGENT_YAML" | grep -E '^[[:space:]]' | grep -vE '^[[:space:]]*#' || true)
+  case $(printf '%s\n' "$block" | grep -c spool_dir || true) in
+    0) echo /var/lib/lodestore/wal-spool; return 0 ;;
+    1) ;;
+    *) return 1 ;;
+  esac
+  dir=$(printf '%s\n' "$block" | sed -n -E "s@^[[:space:]]+spool_dir:[[:space:]]*(\"(/[A-Za-z0-9._/-]*)\"|'(/[A-Za-z0-9._/-]*)'|(/[A-Za-z0-9._/-]*))[[:space:]]*(#.*)?\$@\\2\\3\\4@p")
+  [ -n "$dir" ] || return 1
+  echo "$dir"
+}
+
+wal_pending() {
+  if ! spool=$(wal_spool_dir); then
+    why="cannot read wal.spool_dir in $AGENT_YAML, so the WAL spool may hold WAL that is not in the repository yet"
+    spool=
+    return 0
+  fi
+  why="$spool holds WAL that is not in the repository yet"
+  [ -d "$spool" ] || return 1
+  [ -n "$(cd "$spool" && find . -mindepth 2 -maxdepth 2 -type f -path './[0-9]*/*' -name '[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]*' | head -n 1)" ] \
+    || [ -n "$(cd "$spool" && find . -mindepth 3 -maxdepth 3 -type f -path './[0-9]*/inflight/*' | head -n 1)" ]
+}
+
+wal_clusters_known() {
+  [ -d "$spool" ] && [ -n "$(cd "$spool" && find . -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | head -n 1)" ]
+}
+
 uninstall() {
+  if wal_pending; then
+    if [ "$force" = 0 ] || { [ "$purge" = 1 ] && [ "$discard_wal" = 0 ]; }; then
+      die "$why. Turn WAL archiving off in PostgreSQL and wait until the spool is empty, as \"Turning PITR off\" in the PostgreSQL physical backups guide says, then run the uninstall again. --force removes the agent and keeps the spool; PostgreSQL then keeps its WAL in pg_wal until archive_command is changed. --purge deletes WAL that never reached the repository only with --discard-wal"
+    fi
+    echo "warning: $why" >&2
+  elif wal_clusters_known; then
+    echo "note: if PostgreSQL still archives WAL through this agent, change its archive_command first" >&2
+  fi
   systemctl disable --now lodestore-agent </dev/null >/dev/null 2>&1 || true
   rm -f "$UNIT" "$BIN" "$BIN.prev"
   systemctl daemon-reload </dev/null || true
   if [ "$purge" = 1 ]; then
+    if [ "$discard_wal" = 1 ] && [ -n "$spool" ] && [ -d "$spool" ]; then
+      (cd "$spool" && find . -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -exec rm -rf {} +)
+    fi
     rm -rf "$CONF_DIR" "$STATE_DIR"
   fi
   echo "lodestore-agent was removed"
@@ -315,6 +365,7 @@ main() {
   token=
   force=0
   purge=0
+  discard_wal=0
   github=0
   remove=0
   insecure=0
@@ -333,6 +384,7 @@ main() {
       --force) force=1; shift ;;
       --uninstall) remove=1; shift ;;
       --purge) purge=1; shift ;;
+      --discard-wal) discard_wal=1; shift ;;
       --from-github) github=1; shift ;;
       --insecure) insecure=1; shift ;;
       --allow-in-place-restore) allow_in_place=1; shift ;;
@@ -353,6 +405,9 @@ main() {
     esac
   done
 
+  if [ "$discard_wal" = 1 ] && { [ "$remove" = 0 ] || [ "$purge" = 0 ]; }; then
+    die "--discard-wal only works with --uninstall --purge"
+  fi
   if [ "$remove" = 0 ]; then
     if [ "$github" = 1 ]; then require_https "$RELEASES_URL"; else require_https "$SERVER_URL"; fi
   fi

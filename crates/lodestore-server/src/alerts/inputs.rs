@@ -7,9 +7,13 @@ use lodestore_policy::source::{self, Source};
 use serde_json::Value;
 use sqlx::Row;
 
+use lodestore_format::pg_chain::BaseStateKind;
+
 use super::evaluate::{GONE_AFTER_MS, GONE_WINDOW_MS};
 use super::model::{AlertFacts, AlertType, HostFacts, PairFacts, SnapshotFacts, overdue_limit};
 use crate::agent_update::reached;
+use crate::catalog::pg_chain::{self, ArchiveFacts, WindowSummary, refresh_window};
+use crate::maintenance::attest::verify::VERIFY_RETRY_WINDOW;
 use crate::maintenance::check::CheckLevel;
 use crate::policies::matching::AgentRow;
 use crate::sources;
@@ -41,6 +45,46 @@ pub struct Inputs {
     pub guest_policy_hosts: HashSet<String>,
     /// Virtual machine disks whose increments a verification read found wrong.
     pub mismatches: Vec<crate::catalog::vm::MismatchFinding>,
+    pub archives: Vec<ArchiveFinding>,
+    pub chains: Vec<ChainFinding>,
+}
+
+/// The archive facts of one PostgreSQL cluster as the server keeps them.
+#[derive(Debug, Clone)]
+pub struct ArchiveFinding {
+    pub host_id: String,
+    pub sysid: String,
+    pub facts: ArchiveFacts,
+    pub received_at: i64,
+    pub conflicts_seen_at: Option<i64>,
+    pub unavailable_since: Option<i64>,
+    pub last_wal_refusal: Option<String>,
+    pub last_wal_refusal_at: Option<i64>,
+    /// A physical policy covers the host, so its clusters are expected to archive WAL.
+    pub has_physical_policy: bool,
+}
+
+/// The stored window of one PostgreSQL stream, and what the catalog says about its WAL files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainFinding {
+    pub host_id: String,
+    pub sysid: String,
+    pub timeline: Option<u32>,
+    /// The timelines the window cannot choose between; empty when it chose one.
+    pub ambiguous_leaves: Vec<u32>,
+    /// The first missing or conflicting file after the newest restorable base, and when it was first seen.
+    pub gap: Option<(String, i64)>,
+    /// The state and the time of the newest base of the stream.
+    pub newest_base: Option<(BaseStateKind, i64)>,
+    /// When the oldest WAL batch of the stream still in verification was queued, counting only
+    /// batches queued within the last hour (the server's clock, like `gap`).
+    pub pending_since_ms: Option<i64>,
+    /// When the server checked the newest base, while that base waits for WAL or is broken;
+    /// the time of the base when its snapshot has no check time.
+    pub newest_base_checked_ms: Option<i64>,
+    /// The least file name that two WAL batches of the cluster, in any repository, hold with
+    /// different contents.
+    pub digest_conflict: Option<String>,
 }
 
 /// A guest that was protected and is not any more.
@@ -252,7 +296,17 @@ pub fn instance_facts(
     out
 }
 
+/// Everything an alert pass reads, the PostgreSQL archives and recovery windows included.
 pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
+    let mut inputs = gather_core(state, now_ms).await?;
+    inputs.archives = archive_findings(state).await?;
+    inputs.chains = chain_findings(state, now_ms).await?;
+    Ok(inputs)
+}
+
+/// What [`gather`] reads without the PostgreSQL archives and recovery windows; the metrics do
+/// not use them, and a scrape does not read or compute a window.
+pub async fn gather_core(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     let sources = sources::load_all(state).await?;
     let mut inputs = gather_with(state, now_ms, |policy, host| {
         let source = source::normalized(&policy.spec.source)?;
@@ -270,6 +324,184 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     watch_guests(state, &sources, &mut inputs, now_ms).await?;
     watch_plugins(&sources, &mut inputs, now_ms);
     Ok(inputs)
+}
+
+/// Streams and clusters one pass looks at.
+const MAX_WAL_STREAMS: i64 = 500;
+/// Windows one pass computes again; the other stale ones are read as they were stored.
+const MAX_WINDOW_REFRESHES: usize = 16;
+/// A stale window computed this recently is read as stored instead of computed again.
+const WINDOW_REFRESH_MS: i64 = 60_000;
+
+async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding>> {
+    let rows = sqlx::query(
+        "SELECT host_id, sysid, received_at, facts_json, conflicts_seen_at, unavailable_since, \
+         last_wal_refusal, last_wal_refusal_at FROM pg_archive_status \
+         ORDER BY host_id, sysid LIMIT $1",
+    )
+    .bind(MAX_WAL_STREAMS)
+    .fetch_all(&state.db.pool)
+    .await
+    .context("reading the archive status of PostgreSQL clusters")?;
+    let physical = hosts_with_physical_policy(state).await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let json: String = row.try_get("facts_json")?;
+        let Ok(facts) = serde_json::from_str::<ArchiveFacts>(&json) else {
+            continue;
+        };
+        let host_id: String = row.try_get("host_id")?;
+        out.push(ArchiveFinding {
+            has_physical_policy: physical.contains(&host_id),
+            host_id,
+            sysid: row.try_get("sysid")?,
+            facts,
+            received_at: row.try_get("received_at")?,
+            conflicts_seen_at: row.try_get("conflicts_seen_at")?,
+            unavailable_since: row.try_get("unavailable_since")?,
+            last_wal_refusal: row.try_get("last_wal_refusal")?,
+            last_wal_refusal_at: row.try_get("last_wal_refusal_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// The hosts a readable physical PostgreSQL policy covers, enabled or not.
+async fn hosts_with_physical_policy(state: &AppState) -> anyhow::Result<HashSet<String>> {
+    let (policies, _) = load_policies(state).await?;
+    Ok(load_agents(state)
+        .await?
+        .into_iter()
+        .filter(|agent| {
+            policies.iter().any(|p| {
+                agent.row.applies(&p.repository_id, &p.policy.spec.selector)
+                    && matches!(&p.policy.spec.source, Some(Source::Postgres(d)) if d.is_physical())
+            })
+        })
+        .map(|agent| agent.row.id)
+        .collect())
+}
+
+/// One finding per stream from the stored window summary, never from the chain itself. The
+/// streams whose window is missing or oldest come first, so the recomputes of a pass go round.
+async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
+    let streams = sqlx::query(
+        "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
+         w.facts_version AS have, w.summary_json, w.gap_seen_at, w.computed_at \
+         FROM pg_streams s \
+         LEFT JOIN pg_windows w ON w.repository_id = s.repository_id \
+         AND w.host_id = s.host_id AND w.sysid = s.sysid \
+         ORDER BY w.computed_at IS NOT NULL, w.computed_at, s.host_id, s.sysid LIMIT $1",
+    )
+    .bind(MAX_WAL_STREAMS)
+    .fetch_all(&state.db.pool)
+    .await
+    .context("reading the PostgreSQL streams")?;
+    let window_ms = i64::try_from(VERIFY_RETRY_WINDOW.as_millis()).unwrap_or(i64::MAX);
+    let pending: HashMap<(String, String), i64> = sqlx::query(
+        "SELECT host_id, source_ref, MIN(queued_at) AS n FROM jobs WHERE source = 'wal' \
+         AND verify_state IN ('pending', 'running') AND queued_at > $1 \
+         GROUP BY host_id, source_ref",
+    )
+    .bind(now_ms.saturating_sub(window_ms))
+    .fetch_all(&state.db.pool)
+    .await
+    .context("counting the WAL batches in verification")?
+    .iter()
+    .map(|r| {
+        Ok((
+            (r.try_get("host_id")?, r.try_get("source_ref")?),
+            r.try_get("n")?,
+        ))
+    })
+    .collect::<Result<_, sqlx::Error>>()?;
+    let conflicts = pg_chain::digest_conflicts(state).await?;
+
+    let mut refreshed = 0;
+    let mut out = Vec::new();
+    for row in &streams {
+        let (repository_id, host_id, sysid): (String, String, String) = (
+            row.try_get("repository_id")?,
+            row.try_get("host_id")?,
+            row.try_get("sysid")?,
+        );
+        let want: i64 = row.try_get("want")?;
+        let have: Option<i64> = row.try_get("have")?;
+        let stored = have.and_then(|have| {
+            let json: String = row.try_get("summary_json").ok()?;
+            let mut summary: WindowSummary = serde_json::from_str(&json).ok()?;
+            summary.facts_version = have;
+            summary.gap_seen_at = row.try_get("gap_seen_at").ok()?;
+            Some(summary)
+        });
+        let computed_at: Option<i64> = row.try_get("computed_at")?;
+        let current = stored.as_ref().is_some_and(|s| s.facts_version >= want)
+            || computed_at.is_some_and(|at| at > now_ms - WINDOW_REFRESH_MS);
+        let summary = match (stored, sysid.parse::<u64>()) {
+            (_, Err(_)) => continue,
+            (Some(summary), _) if current || refreshed >= MAX_WINDOW_REFRESHES => summary,
+            (_, Ok(number)) if refreshed < MAX_WINDOW_REFRESHES => {
+                refreshed += 1;
+                match refresh_window(state, &repository_id, &host_id, number).await {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for an alert");
+                        continue;
+                    }
+                }
+            }
+            _ => continue,
+        };
+        let key = (host_id.clone(), format!("postgres-wal/{sysid}"));
+        let newest = summary
+            .bases
+            .iter()
+            .zip(&summary.window.bases)
+            .zip(&summary.index.bases)
+            .max_by_key(|((meta, _), _)| meta.time_ms);
+        let newest_base = newest.map(|((meta, base), _)| (base.state, meta.time_ms));
+        let newest_base_checked_ms = match newest {
+            Some(((meta, base), snapshot))
+                if matches!(
+                    base.state,
+                    BaseStateKind::WaitingWal | BaseStateKind::Broken
+                ) =>
+            {
+                let checked: Option<i64> = sqlx::query(
+                    "SELECT verified_at FROM snapshots WHERE id = $1 AND repository_id = $2",
+                )
+                .bind(snapshot)
+                .bind(&repository_id)
+                .fetch_optional(&state.db.pool)
+                .await
+                .context("reading when the newest base was checked")?
+                .map(|row| row.try_get::<Option<i64>, _>("verified_at"))
+                .transpose()?
+                .flatten();
+                Some(checked.unwrap_or(meta.time_ms))
+            }
+            _ => None,
+        };
+        out.push(ChainFinding {
+            gap: summary
+                .chain_gap()
+                .zip(summary.gap_seen_at)
+                .map(|(gap, seen)| (gap.name.clone(), seen)),
+            timeline: summary.window.timeline,
+            ambiguous_leaves: if summary.window.ambiguous_timeline {
+                summary.window.leaves.clone()
+            } else {
+                Vec::new()
+            },
+            newest_base,
+            pending_since_ms: pending.get(&key).copied(),
+            newest_base_checked_ms,
+            digest_conflict: conflicts.get(&(host_id.clone(), sysid.clone())).cloned(),
+            host_id,
+            sysid,
+        });
+    }
+    Ok(out)
 }
 
 /// `discovered(policy, host)` is what the policy's source selects on the host, `None` while that is unknown.

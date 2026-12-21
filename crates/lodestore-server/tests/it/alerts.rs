@@ -2419,3 +2419,592 @@ async fn alerts_last_snapshot_of_a_host_is_the_files_one() {
         env.stop().await;
     }
 }
+
+fn archive_fact(server_id: &str) -> lodestore_proto::agent::v1::PgArchiveFacts {
+    lodestore_proto::agent::v1::PgArchiveFacts {
+        server_id: server_id.to_owned(),
+        archive_mode_on: true,
+        archive_command_ours: true,
+        archive_library_empty: true,
+        wal_level: "replica".into(),
+        oldest_ready_age_s: -1,
+        last_archived_age_s: 30,
+        last_failed_age_s: -1,
+        pg_wal_bytes: 64 << 20,
+        pg_wal_fs_free_bytes: 25,
+        pg_wal_fs_total_bytes: 100,
+        spool_oldest_pending_age_s: -1,
+        last_refusal_age_s: -1,
+        last_accept_age_s: 5,
+        ..Default::default()
+    }
+}
+
+async fn record_archive_and_tick(env: &Env, facts: lodestore_proto::agent::v1::PgArchiveFacts) {
+    lodestore_server::catalog::pg_chain::record_archive(env.ts.state(), "h1", &[facts])
+        .await
+        .unwrap();
+    env.tick(now_ms()).await;
+}
+
+async fn set_wal_threshold(env: &Env, value: &str) {
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('alerts.wal_archive_failing_s', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(value)
+    .execute(env.pool())
+    .await
+    .unwrap();
+}
+
+async fn judge_oldest_ready(env: &Env, secs: i64) -> Vec<String> {
+    let facts = lodestore_proto::agent::v1::PgArchiveFacts {
+        oldest_ready_age_s: secs,
+        ..archive_fact("7")
+    };
+    record_archive_and_tick(env, facts).await;
+    wal_alert_types(env).await
+}
+
+async fn wal_alert_types(env: &Env) -> Vec<String> {
+    let mut types: Vec<String> = env
+        .alerts("active")
+        .await
+        .iter()
+        .map(|a| a["type"].as_str().unwrap().to_owned())
+        .collect();
+    types.sort();
+    types
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alerts_wal_archive_turned_off_under_a_physical_policy() {
+    const SYSID: &str = "7300000000000000001";
+    for backend in backends() {
+        let env = Env::start(&backend).await;
+        env.host("h1", "db-1").await;
+        let name = backend.name();
+        let off = lodestore_proto::agent::v1::PgArchiveFacts {
+            archive_mode_on: false,
+            last_accept_age_s: 2000,
+            ..archive_fact(SYSID)
+        };
+
+        record_archive_and_tick(&env, off.clone()).await;
+        assert!(
+            wal_alert_types(&env).await.is_empty(),
+            "[{name}] no physical policy: PITR was turned off"
+        );
+
+        let yaml = "apiVersion: lodestore.io/v1alpha2\nkind: BackupPolicy\nmetadata:\n  name: pitr\n\
+                    spec:\n  repository: main\n  selector:\n    hosts: [h1]\n  source:\n    \
+                    type: postgres\n    mode: physical\n";
+        let policy = lodestore_policy::parse_yaml(yaml).unwrap();
+        sqlx::query(
+            "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, \
+             created_at, updated_at) VALUES ('pitr', 'pitr', $1, $2, $3, 1, $4, $4)",
+        )
+        .bind(&env.repo)
+        .bind(yaml)
+        .bind(serde_json::to_string(&policy).unwrap())
+        .bind(now_ms())
+        .execute(env.pool())
+        .await
+        .unwrap();
+        record_archive_and_tick(&env, off.clone()).await;
+        let active = env.alerts("active").await;
+        assert_eq!(active.len(), 1, "[{name}] {active:?}");
+        assert_eq!(active[0]["type"], "wal_archive_failing");
+        assert_eq!(active[0]["severity"], "critical");
+        assert_eq!(active[0]["facts"]["wal_reason"], "archive_off", "[{name}]");
+
+        sqlx::query("DELETE FROM policies WHERE id = 'pitr'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        record_archive_and_tick(&env, off).await;
+        assert!(
+            wal_alert_types(&env).await.is_empty(),
+            "[{name}] resolved once the policy is gone"
+        );
+        env.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alerts_wal_archive_facts_raise_and_resolve_the_archive_alerts() {
+    const SYSID: &str = "7300000000000000001";
+    for backend in backends() {
+        let env = Env::start(&backend).await;
+        env.host("h1", "db-1").await;
+        let name = backend.name();
+
+        record_archive_and_tick(&env, archive_fact(SYSID)).await;
+        assert!(
+            wal_alert_types(&env).await.is_empty(),
+            "[{name}] a healthy archive"
+        );
+
+        record_archive_and_tick(
+            &env,
+            lodestore_proto::agent::v1::PgArchiveFacts {
+                oldest_ready_age_s: 1000,
+                pg_wal_fs_free_bytes: 15,
+                ready_count: 4,
+                ..archive_fact(SYSID)
+            },
+        )
+        .await;
+        assert_eq!(
+            wal_alert_types(&env).await,
+            ["pg_wal_size", "wal_archive_failing"],
+            "[{name}]"
+        );
+        let failing = &env.alerts("active").await[..];
+        let failing = failing
+            .iter()
+            .find(|a| a["type"] == "wal_archive_failing")
+            .unwrap();
+        assert_eq!(failing["severity"], "critical");
+        assert!(failing["title"].as_str().unwrap().contains(SYSID));
+        assert_eq!(failing["facts"]["cluster"], SYSID);
+
+        record_archive_and_tick(&env, archive_fact(SYSID)).await;
+        assert!(wal_alert_types(&env).await.is_empty(), "[{name}] resolved");
+
+        lodestore_server::catalog::pg_chain::note_wal_refusal(
+            env.ts.state(),
+            "h1",
+            SYSID.parse().unwrap(),
+            "wal_no_physical_policy",
+        )
+        .await
+        .unwrap();
+        record_archive_and_tick(
+            &env,
+            lodestore_proto::agent::v1::PgArchiveFacts {
+                last_refusal_age_s: 10,
+                last_refusal_code: "wal_not_linked".into(),
+                last_accept_age_s: 1200,
+                ..archive_fact(SYSID)
+            },
+        )
+        .await;
+        let alerts = env.alerts("active").await;
+        assert_eq!(alerts.len(), 1, "[{name}]");
+        let detail = alerts[0]["detail"].as_str().unwrap();
+        assert!(detail.contains("wal_not_linked"), "[{name}] {detail}");
+        assert!(
+            detail.contains("wal_no_physical_policy"),
+            "[{name}] {detail}"
+        );
+
+        record_archive_and_tick(
+            &env,
+            lodestore_proto::agent::v1::PgArchiveFacts {
+                unavailable_reason: "the login was refused".into(),
+                ..archive_fact(SYSID)
+            },
+        )
+        .await;
+        sqlx::query("UPDATE pg_archive_status SET unavailable_since = $1")
+            .bind(now_ms() - 1000 * 1000)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        env.tick(now_ms()).await;
+        let alerts = env.alerts("active").await;
+        assert_eq!(alerts.len(), 1, "[{name}]");
+        assert!(
+            alerts[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cannot read the archive status"),
+            "[{name}]"
+        );
+        env.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alerts_wal_thresholds_are_read_from_the_settings_and_clamped() {
+    for backend in backends() {
+        let env = Env::start(&backend).await;
+        env.host("h1", "db-1").await;
+        let name = backend.name();
+        assert!(
+            judge_oldest_ready(&env, 500).await.is_empty(),
+            "[{name}] default 900"
+        );
+        set_wal_threshold(&env, "1").await;
+        assert_eq!(
+            judge_oldest_ready(&env, 61).await,
+            ["wal_archive_failing"],
+            "[{name}] floor 60"
+        );
+        assert!(
+            judge_oldest_ready(&env, 59).await.is_empty(),
+            "[{name}] floor 60"
+        );
+        set_wal_threshold(&env, "99999999999").await;
+        assert!(
+            judge_oldest_ready(&env, 80_000).await.is_empty(),
+            "[{name}] ceiling 86400"
+        );
+        assert_eq!(
+            judge_oldest_ready(&env, 90_000).await,
+            ["wal_archive_failing"],
+            "[{name}] ceiling 86400"
+        );
+        env.stop().await;
+    }
+}
+
+mod chain {
+    use super::*;
+    use crate::pg_window::{Pg, SEG, SYSID, start_in, wal_file};
+    use lodestore_format::pg_physical::walfile_name;
+    use lodestore_server::catalog::pg_chain;
+
+    async fn pending_batch(pg: &Pg, queued_at: i64) {
+        let pool = &pg.ts.state().db.pool;
+        sqlx::query("DELETE FROM jobs WHERE id = 'wal-job'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, policy_name, source, source_ref, state, spec, \
+             queued_at, verify_state) VALUES ('wal-job', $1, 'inst', 'wal', $2, 'succeeded', \
+             $3, $4, 'pending')",
+        )
+        .bind(&pg.host.id)
+        .bind(format!("postgres-wal/{SYSID}"))
+        .bind(Vec::<u8>::new())
+        .bind(queued_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Moves the time the stored window was computed a minute back.
+    async fn a_minute_later(pg: &Pg) {
+        sqlx::query("UPDATE pg_windows SET computed_at = computed_at - $1 WHERE host_id = $2")
+            .bind(MINUTE)
+            .bind(&pg.host.id)
+            .execute(&pg.ts.state().db.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn firing(pg: &Pg) -> Vec<String> {
+        alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+        let mut types: Vec<String> = sqlx::query("SELECT type FROM alerts WHERE state = 'firing'")
+            .fetch_all(&pg.ts.state().db.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get("type").unwrap())
+            .collect();
+        types.sort();
+        types
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_chain_gap_reads_the_window_summary_and_waits_for_the_checks() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - 3 * HOUR).await;
+            pg.wal(
+                1,
+                &[3, 4, 5, 6, 8, 9, 10],
+                &[(start_in(3), start_in(3) + 0x200)],
+            )
+            .await;
+
+            assert!(firing(&pg).await.is_empty(), "[{name}] a gap just seen");
+
+            sqlx::query("UPDATE pg_windows SET gap_seen_at = $1 WHERE host_id = $2")
+                .bind(now_ms() - 20 * MINUTE)
+                .bind(&pg.host.id)
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+            assert_eq!(firing(&pg).await, ["wal_chain_gap"], "[{name}]");
+            let detail: String = sqlx::query("SELECT detail FROM alerts WHERE state = 'firing'")
+                .fetch_one(&pg.ts.state().db.pool)
+                .await
+                .unwrap()
+                .try_get("detail")
+                .unwrap();
+            assert!(
+                detail.contains(&walfile_name(1, 7, SEG)),
+                "[{name}] {detail}"
+            );
+
+            pending_batch(&pg, now_ms() - 25 * MINUTE).await;
+            assert!(
+                firing(&pg).await.is_empty(),
+                "[{name}] a batch queued before the gap holds the alert back"
+            );
+            pending_batch(&pg, now_ms()).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a batch queued after the gap cannot close it"
+            );
+            pending_batch(&pg, now_ms() - 61 * MINUTE).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a check stuck for over an hour hides nothing"
+            );
+
+            sqlx::query("UPDATE jobs SET verify_state = 'done' WHERE id = 'wal-job'")
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+            pg.wal(1, &[7], &[]).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a window computed within the minute is read as stored"
+            );
+            a_minute_later(&pg).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] the gap is filled");
+            pg.ts.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_base_that_waits_for_wal_and_two_digests_of_one_file() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - 20 * MINUTE).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] base waits 20 min"
+            );
+            pending_batch(&pg, now_ms() - 25 * MINUTE).await;
+            assert!(
+                firing(&pg).await.is_empty(),
+                "[{name}] a batch queued before the base was checked holds the alert back"
+            );
+            pending_batch(&pg, now_ms()).await;
+            assert_eq!(
+                firing(&pg).await,
+                ["wal_chain_gap"],
+                "[{name}] a batch queued after the base was checked"
+            );
+            sqlx::query("UPDATE jobs SET verify_state = 'done' WHERE id = 'wal-job'")
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+
+            pg.wal(1, &[3, 4], &[(start_in(3), start_in(3) + 0x200)])
+                .await;
+            a_minute_later(&pg).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] restorable now");
+
+            pg.wal_files(vec![wal_file(&walfile_name(1, 4, SEG), [9; 32])])
+                .await;
+            assert_eq!(
+                conflict_state(&pg).await,
+                (Some(walfile_name(1, 4, SEG)), 0),
+                "[{name}] the writer recorded the conflict"
+            );
+            let types = firing(&pg).await;
+            assert!(
+                types.contains(&"wal_archive_conflict".to_string()),
+                "[{name}] {types:?}"
+            );
+            pg.ts.stop().await;
+        }
+    }
+
+    /// A WAL file of the cluster, written past the catalog's writer, with `byte` as its contents.
+    async fn raw_wal_row(pg: &Pg, snapshot: &str, segno: u64, byte: u8) {
+        sqlx::query(
+            "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, kind, \
+             tli, segno, size, mtime_ms, digest, page_tli) \
+             VALUES ($1, $2, $3, $4, $5, 'segment', 1, $6, $7, 0, $8, 1)",
+        )
+        .bind(&pg.repo)
+        .bind(&pg.host.id)
+        .bind(SYSID.to_string())
+        .bind(snapshot)
+        .bind(walfile_name(1, segno, SEG))
+        .bind(i64::try_from(segno).unwrap())
+        .bind(i64::try_from(SEG).unwrap())
+        .bind(vec![byte; 32])
+        .execute(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_conflicts_are_read_from_the_cluster_state() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - HOUR).await;
+            pg.wal(1, &[3, 4], &[(start_in(3), start_in(3) + 0x200)])
+                .await;
+            a_minute_later(&pg).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] restorable");
+
+            let pool = pg.ts.state().db.pool.clone();
+            let conflict = "wal_archive_conflict".to_string();
+            let seg4 = walfile_name(1, 4, SEG);
+
+            raw_wal_row(&pg, "raw", 4, 9).await;
+            assert!(
+                !firing(&pg).await.contains(&conflict),
+                "[{name}] the pass read the WAL files of a cluster that is not marked"
+            );
+
+            sqlx::query("UPDATE pg_wal_conflicts SET dirty = 1 WHERE host_id = $1")
+                .bind(&pg.host.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let inputs = alerts::inputs::gather(pg.ts.state(), now_ms())
+                .await
+                .unwrap();
+            assert!(
+                inputs.chains.iter().all(|c| c.digest_conflict.is_none()),
+                "[{name}] gather recounted"
+            );
+            assert_eq!(conflict_state(&pg).await, (None, 1), "[{name}] gather");
+            assert!(firing(&pg).await.contains(&conflict), "[{name}] recounted");
+            assert_eq!(conflict_state(&pg).await, (Some(seg4.clone()), 0));
+
+            let mut tx = pool.begin().await.unwrap();
+            pg_chain::drop_facts(&mut tx, &pg.repo, "raw")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(
+                conflict_state(&pg).await,
+                (Some(seg4.clone()), 1),
+                "[{name}] a removal that clears the stored conflict marks the cluster"
+            );
+            let inputs = alerts::inputs::gather(pg.ts.state(), now_ms())
+                .await
+                .unwrap();
+            assert!(
+                inputs
+                    .chains
+                    .iter()
+                    .any(|c| c.digest_conflict.as_ref() == Some(&seg4)),
+                "[{name}] the alert stays up until the recount"
+            );
+            assert!(!firing(&pg).await.contains(&conflict), "[{name}] cleared");
+            assert_eq!(conflict_state(&pg).await, (None, 0), "[{name}] cleared");
+
+            pg.wal_files(vec![wal_file(&seg4, [7; 32])]).await;
+            let held = pg.wal_files(vec![wal_file(&seg4, [8; 32])]).await;
+            assert_eq!(conflict_state(&pg).await, (Some(seg4.clone()), 0));
+            let mut tx = pool.begin().await.unwrap();
+            pg_chain::drop_facts(&mut tx, &pg.repo, &held)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(
+                conflict_state(&pg).await,
+                (Some(seg4.clone()), 0),
+                "[{name}] the stored conflict still holds: no recount"
+            );
+
+            for i in 0..17 {
+                sqlx::query(
+                    "INSERT INTO pg_wal_conflicts (host_id, sysid, name, dirty, seq, checked_at) \
+                     VALUES ($1, '7', NULL, 1, 0, $2)",
+                )
+                .bind(format!("marked-{i:02}"))
+                .bind(100 - i)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let marked = || async {
+                sqlx::query("SELECT host_id FROM pg_wal_conflicts WHERE dirty = 1")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.try_get::<String, _>("host_id").unwrap())
+                    .collect::<Vec<_>>()
+            };
+            alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+            assert_eq!(
+                marked().await,
+                ["marked-00"],
+                "[{name}] the 16 checked longest ago go first"
+            );
+            alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+            assert!(marked().await.is_empty(), "[{name}]");
+            pg.ts.stop().await;
+        }
+    }
+
+    /// The stored conflict of the stream's cluster and whether it is marked for a recount.
+    async fn conflict_state(pg: &Pg) -> (Option<String>, i64) {
+        let row = sqlx::query(
+            "SELECT name, dirty FROM pg_wal_conflicts WHERE host_id = $1 AND sysid = $2",
+        )
+        .bind(&pg.host.id)
+        .bind(SYSID.to_string())
+        .fetch_one(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+        (row.try_get("name").unwrap(), row.try_get("dirty").unwrap())
+    }
+
+    /// Busy streams are stale again within a minute; the pass must not keep recomputing the
+    /// first ones and leave the rest without a window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_every_busy_stream_gets_its_window_in_turn() {
+        for backend in backends() {
+            let pg = Pg::start(&backend).await;
+            let name = backend.name();
+            let pool = &pg.ts.state().db.pool;
+            let hosts: Vec<String> = (0..17).map(|i| format!("busy-{i:02}")).collect();
+            for host in &hosts {
+                sqlx::query(
+                    "INSERT INTO pg_streams (repository_id, host_id, sysid, facts_version) \
+                     VALUES ($1, $2, '7', 1)",
+                )
+                .bind(&pg.repo)
+                .bind(host)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            for _ in 0..2 {
+                alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
+                sqlx::query("UPDATE pg_streams SET facts_version = facts_version + 1")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE pg_windows SET computed_at = computed_at - $1")
+                    .bind(MINUTE)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            let with_window: i64 =
+                sqlx::query("SELECT COUNT(*) AS n FROM pg_windows WHERE host_id LIKE 'busy-%'")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+                    .try_get("n")
+                    .unwrap();
+            assert_eq!(with_window, 17, "[{name}]");
+            pg.ts.stop().await;
+        }
+    }
+}

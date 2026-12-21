@@ -2199,7 +2199,14 @@ async fn dispatch_foreign_finish_does_not_trigger_retention() {
                 "",
             )))
             .await;
-        assert_eq!(agent.recv(is_ack).await, "job-b");
+        let forgotten = agent
+            .recv(|body| match body {
+                ServerBody::JobForget(f) if f.job_id == "job-b" => Some(f.reason),
+                ServerBody::JobFinishedAck(a) if a.job_id == "job-b" => Some("ack".into()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(forgotten, "wal_not_linked", "[{}]", backend.name());
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         assert_eq!(
@@ -2780,6 +2787,7 @@ fn dispatch_agent_and_server_agree_on_missing_sources() {
         databases: databases.iter().map(|d| d.to_string()).collect(),
         exclude_databases: exclude.iter().map(|d| d.to_string()).collect(),
         non_transactional: None,
+        mode: None,
     };
     let vm = |g| Source::ProxmoxVm(g);
     let ct = |g| Source::ProxmoxCt(g);

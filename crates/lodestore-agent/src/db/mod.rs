@@ -14,7 +14,7 @@ use crate::jobs::failed;
 pub(crate) mod clients;
 pub(crate) mod credentials;
 pub(crate) mod mysql;
-pub(crate) mod pg;
+pub mod pg;
 pub(crate) mod process;
 pub(crate) mod quote;
 pub(crate) mod recovery;
@@ -80,6 +80,21 @@ pub struct DbHooks {
     pub records_fail: bool,
     /// The opening of a restored database fails and the database stays closed.
     pub open_fails: bool,
+    /// How old the oldest file in the WAL spool must be for the batcher to
+    /// make a batch of it; the real value is 60 s.
+    pub wal_batch_age: Option<Duration>,
+    /// The least time between two WAL batches of one cluster; the real value
+    /// is 15 s.
+    pub wal_min_interval: Option<Duration>,
+    /// The first wait after a refusal that is not about how often; the real
+    /// value is 30 s, and the longest wait is twenty times it.
+    pub wal_backoff: Option<Duration>,
+    /// How long a base backup waits for its last WAL segment and its `.backup`
+    /// file to reach the repository; the real value follows `archive_timeout`.
+    pub pg_archive_wait: Option<Duration>,
+    /// The `archive_command` a base backup expects the cluster to have; the
+    /// real one is the agent's own, which a test cannot give a cluster.
+    pub pg_archive_command: Option<String>,
 }
 
 /// What database jobs need of the host: where servers and clients are and

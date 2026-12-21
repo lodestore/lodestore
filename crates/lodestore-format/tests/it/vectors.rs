@@ -671,6 +671,83 @@ fn source_vectors_generate_v1() {
     std::io::Write::write_all(&mut out, format!("{text}\n").as_bytes()).unwrap();
 }
 
+fn source_cluster_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1/source-cluster-vectors.json")
+}
+
+fn source_cluster_vectors() -> Value {
+    let keys: Vec<(&str, SourceKey)> = vec![
+        (
+            "postgres_cluster(7300000000000000001)",
+            SourceKey::postgres_cluster(7_300_000_000_000_000_001).unwrap(),
+        ),
+        (
+            "postgres_cluster(18446744073709551615)",
+            SourceKey::postgres_cluster(u64::MAX).unwrap(),
+        ),
+    ];
+    let keys: Vec<Value> = keys
+        .iter()
+        .map(|(input, key)| {
+            assert_eq!(&SourceKey::parse(key.as_str()).unwrap(), key);
+            assert!(!key.kind().is_wal_batch());
+            json!({ "input": input, "key": key.as_str() })
+        })
+        .collect();
+
+    let rejected: serde_json::Map<String, Value> = [
+        "postgres-cluster",
+        "postgres-cluster/0",
+        "postgres-cluster/01",
+        "postgres-cluster/%2B1",
+        "postgres-cluster/1/2",
+        "postgres-cluster/18446744073709551616",
+    ]
+    .into_iter()
+    .map(|bad| {
+        let error = SourceKey::parse(bad).unwrap_err().to_string();
+        (bad.to_owned(), json!(error))
+    })
+    .collect();
+
+    let cluster = SourceKey::postgres_cluster(7_300_000_000_000_000_001).unwrap();
+    let with_version: Meta = [("server_version".to_owned(), "16.4".to_owned())].into();
+    let labels = json!([
+        { "key": cluster.as_str(), "meta": with_version, "label": source::label(&cluster, &with_version) },
+        { "key": cluster.as_str(), "meta": Meta::new(), "label": source::label(&cluster, &Meta::new()) },
+    ]);
+
+    json!({ "keys": keys, "rejected": rejected, "labels": labels })
+}
+
+#[test]
+fn source_cluster_vectors_match() {
+    let committed: Value =
+        serde_json::from_str(&fs::read_to_string(source_cluster_path()).unwrap()).unwrap();
+    assert_eq!(source_cluster_vectors(), committed);
+}
+
+#[test]
+#[ignore = "generates frozen fixtures; run once via LODE_GENERATE_FIXTURES=1 cargo nextest run -p lodestore-format --run-ignored only source_cluster_vectors_generate_v1"]
+fn source_cluster_vectors_generate_v1() {
+    if std::env::var_os("LODE_GENERATE_FIXTURES").is_none() {
+        eprintln!("skipped: set LODE_GENERATE_FIXTURES=1 to generate fixtures");
+        return;
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(source_cluster_path())
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; the v1 vectors are frozen",
+                source_cluster_path().display()
+            )
+        });
+    let text = serde_json::to_string_pretty(&source_cluster_vectors()).unwrap();
+    std::io::Write::write_all(&mut out, format!("{text}\n").as_bytes()).unwrap();
+}
+
 fn vector_record(pack: u8, blobs: &[u8]) -> pb::PackRecord {
     let mut entries = Vec::new();
     for (i, blob) in blobs.iter().enumerate() {

@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 
 use lodestore_format::index::{hex32, parse_hex32};
+use lodestore_format::source::{SourceKey, SourceType};
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
 use lodestore_proto::agent::v1::server_message::Body as ServerBody;
 use lodestore_proto::agent::v1::{
     JobCancel, JobCreated, JobEventLevel, JobFinished, JobFinishedAck, JobForget, JobOutcome,
-    JobPhaseKind, JobReport, JobReportState, JobSync, ServerMessage,
+    JobPhaseKind, JobReport, JobReportState, JobSpec, JobSync, ServerMessage, SourceInstance,
+    SourceSelector,
 };
 use prost::Message;
 use sqlx::Row;
@@ -14,6 +16,7 @@ use super::live::LiveProgress;
 use crate::catalog::{self, JobLink};
 use crate::db::now_ms;
 use crate::maintenance;
+use crate::sources::{self, DbType};
 use crate::state::AppState;
 
 pub(crate) const LOG_LIMIT: i64 = 5000;
@@ -24,6 +27,13 @@ const MAX_REPORTS: usize = 256;
 /// Above the agent's two concurrent stdin streams, so an honest `JobCreated` that
 /// races ahead of the previous job's `JobFinished` is never refused.
 const MAX_OPEN_CLI_JOBS: i64 = 8;
+/// One batch is in flight per cluster; the second place is for a job whose
+/// `JobFinished` is still on its way when the next `JobCreated` arrives.
+pub(crate) const MAX_OPEN_WAL_JOBS: i64 = 2;
+/// The agent makes one batch per 15 s at most; a cluster that makes more is not honest.
+pub(crate) const MAX_WAL_JOBS_PER_HOUR: i64 = 240;
+const HOUR_MS: i64 = 3_600_000;
+pub(crate) const WAL_NOT_LINKED: &str = "wal_not_linked";
 const INGEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const SNAPSHOT_POLICY_MISMATCH: &str = "snapshot_policy_mismatch";
 
@@ -175,6 +185,7 @@ async fn reconcile(state: &AppState, agent_id: &str, reports: &[JobReport]) -> a
                 agent_id,
                 ServerBody::JobForget(JobForget {
                     job_id: report.job_id.clone(),
+                    reason: String::new(),
                 }),
             );
         }
@@ -438,6 +449,39 @@ async fn finish(state: &AppState, agent_id: &str, job_id: &str, finished: &JobFi
         }
         Ok(false) => {}
     }
+    match wal_batch_linked(state, agent_id, job_id).await {
+        Ok(Some(false)) => {
+            tracing::warn!(
+                agent_id,
+                job_id,
+                "a finished job has no row of this host or its WAL batch is not linked; the agent keeps its files"
+            );
+            if let Err(error) = crate::catalog::pg_chain::note_wal_refusal_of_job(
+                state,
+                agent_id,
+                job_id,
+                WAL_NOT_LINKED,
+            )
+            .await
+            {
+                tracing::warn!(%error, agent_id, job_id, "could not record that a WAL batch was not linked");
+            }
+            send(
+                state,
+                agent_id,
+                ServerBody::JobForget(JobForget {
+                    job_id: job_id.to_string(),
+                    reason: WAL_NOT_LINKED.to_string(),
+                }),
+            );
+            return;
+        }
+        Ok(Some(true) | None) => {}
+        Err(error) => {
+            tracing::warn!(%error, agent_id, job_id, "checking the link of a WAL batch failed");
+            return;
+        }
+    }
     send(
         state,
         agent_id,
@@ -445,6 +489,36 @@ async fn finish(state: &AppState, agent_id: &str, job_id: &str, finished: &JobFi
             job_id: job_id.to_string(),
         }),
     );
+}
+
+/// For a WAL job, whether the agent may let go of the files of its batch: the
+/// job is `succeeded` and a catalog row of a snapshot names it. Judged by what
+/// is stored, whatever way the result came in. A job without a row of this host
+/// is not linked either. `None` for any other job.
+async fn wal_batch_linked(
+    state: &AppState,
+    agent_id: &str,
+    job_id: &str,
+) -> anyhow::Result<Option<bool>> {
+    let row = sqlx::query(
+        "SELECT j.source, j.state, \
+         (SELECT COUNT(*) FROM snapshots s WHERE s.job_id = j.id AND s.host_id = j.host_id) \
+         AS linked FROM jobs j WHERE j.id = $1 AND j.host_id = $2",
+    )
+    .bind(job_id)
+    .bind(agent_id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Some(false));
+    };
+    if row.try_get::<String, _>("source")? != "wal" {
+        return Ok(None);
+    }
+    let linked: i64 = row.try_get("linked")?;
+    Ok(Some(
+        row.try_get::<String, _>("state")? == "succeeded" && linked > 0,
+    ))
 }
 
 async fn ingest_before_finish(
@@ -689,6 +763,28 @@ async fn insert_cli_job(
         return Ok(false);
     }
     let spec = created.spec.clone().unwrap_or_default();
+    if wal_key(&spec).is_some() {
+        return match insert_wal_job(state, agent_id, job_id, created, finished).await? {
+            Ok(()) => Ok(true),
+            Err(reason) => {
+                tracing::warn!(
+                    agent_id,
+                    job_id,
+                    reason,
+                    "a WAL job was refused; telling the agent to forget it"
+                );
+                send(
+                    state,
+                    agent_id,
+                    ServerBody::JobForget(JobForget {
+                        job_id: job_id.to_string(),
+                        reason: reason.to_string(),
+                    }),
+                );
+                Ok(false)
+            }
+        };
+    }
     if spec.stdin_name.is_empty() {
         tracing::warn!(
             agent_id,
@@ -700,6 +796,7 @@ async fn insert_cli_job(
             agent_id,
             ServerBody::JobForget(JobForget {
                 job_id: job_id.to_string(),
+                reason: String::new(),
             }),
         );
         return Ok(false);
@@ -724,6 +821,7 @@ async fn insert_cli_job(
                 agent_id,
                 ServerBody::JobForget(JobForget {
                     job_id: job_id.to_string(),
+                    reason: String::new(),
                 }),
             );
             return Ok(false);
@@ -774,4 +872,168 @@ async fn insert_cli_job(
         }
     }
     Ok(true)
+}
+
+/// The key a job claims for its instance, when it is a WAL stream's.
+fn wal_key(spec: &JobSpec) -> Option<&str> {
+    let key = spec.instance.as_ref()?.key.as_str();
+    (key.split('/').next() == Some(SourceType::PostgresWal.as_str())).then_some(key)
+}
+
+fn wal_sysid(key: &str) -> Option<u64> {
+    let parsed = SourceKey::parse(key).ok()?;
+    if parsed.kind() != SourceType::PostgresWal {
+        return None;
+    }
+    key.strip_prefix("postgres-wal/")?.parse().ok()
+}
+
+/// Whether this host has the cluster: its stored discovery lists it, or the
+/// catalog already holds a snapshot of its WAL or its base. A login that
+/// stopped working keeps the first from being refreshed, not the cluster
+/// from being known.
+async fn wal_cluster_known(state: &AppState, agent_id: &str, sysid: u64) -> anyhow::Result<bool> {
+    let id = sysid.to_string();
+    if let Some(stored) = sources::load(state, agent_id).await?
+        && stored
+            .discovery
+            .servers
+            .iter()
+            .any(|s| s.kind == DbType::Postgres && s.server_id == id)
+    {
+        return Ok(true);
+    }
+    Ok(
+        sqlx::query(
+            "SELECT 1 FROM snapshots WHERE host_id = $1 AND source_ref IN ($2, $3) LIMIT 1",
+        )
+        .bind(agent_id)
+        .bind(format!("postgres-wal/{id}"))
+        .bind(format!("postgres-cluster/{id}"))
+        .fetch_optional(&state.db.pool)
+        .await?
+        .is_some(),
+    )
+}
+
+/// Takes a WAL batch job the agent made. The policy and the repository are
+/// the host's, never the ones the agent names: the host's single physical
+/// policy, enabled or not (turning a policy off stops the base backups, not
+/// the archive). `Err(code)` is the refusal the agent gets as `JobForget.reason`.
+pub(crate) async fn insert_wal_job(
+    state: &AppState,
+    agent_id: &str,
+    job_id: &str,
+    created: &JobCreated,
+    finished: bool,
+) -> anyhow::Result<Result<(), &'static str>> {
+    let outcome = take_wal_job(state, agent_id, job_id, created, finished).await?;
+    if let Err(code) = outcome
+        && let Some(sysid) = created.spec.as_ref().and_then(wal_key).and_then(wal_sysid)
+        && let Err(error) =
+            crate::catalog::pg_chain::note_wal_refusal(state, agent_id, sysid, code).await
+    {
+        tracing::warn!(%error, agent_id, "could not record the refusal of a WAL job");
+    }
+    Ok(outcome)
+}
+
+async fn take_wal_job(
+    state: &AppState,
+    agent_id: &str,
+    job_id: &str,
+    created: &JobCreated,
+    finished: bool,
+) -> anyhow::Result<Result<(), &'static str>> {
+    let spec = created.spec.clone().unwrap_or_default();
+    let Some(sysid) = wal_key(&spec).and_then(wal_sysid) else {
+        return Ok(Err("wal_bad_key"));
+    };
+    let key = SourceKey::postgres_wal(sysid)?.as_str().to_string();
+    if spec.instance.as_ref().map(|i| i.key.as_str()) != Some(key.as_str()) {
+        return Ok(Err("wal_bad_key"));
+    }
+    if job_exists(state, job_id).await? {
+        return Ok(Ok(()));
+    }
+    let policy = match crate::sources::physical::physical_policies(state, agent_id)
+        .await?
+        .as_slice()
+    {
+        [] => return Ok(Err("wal_no_physical_policy")),
+        [one] => one.clone(),
+        _ => return Ok(Err("wal_policy_conflict")),
+    };
+    if !wal_cluster_known(state, agent_id, sysid).await? {
+        return Ok(Err("wal_unknown_cluster"));
+    }
+    let now = now_ms();
+    if !finished {
+        let open: i64 = sqlx::query(
+            "SELECT COUNT(*) FROM jobs WHERE host_id = $1 AND source = 'wal' AND source_ref = $2 \
+             AND state IN ('queued', 'assigned', 'running')",
+        )
+        .bind(agent_id)
+        .bind(&key)
+        .fetch_one(&state.db.pool)
+        .await?
+        .try_get(0)?;
+        if open >= MAX_OPEN_WAL_JOBS {
+            return Ok(Err("wal_too_many_open"));
+        }
+    }
+    let lately: i64 = sqlx::query(
+        "SELECT COUNT(*) FROM jobs WHERE host_id = $1 AND source = 'wal' AND source_ref = $2 \
+         AND queued_at > $3",
+    )
+    .bind(agent_id)
+    .bind(&key)
+    .bind(now - HOUR_MS)
+    .fetch_one(&state.db.pool)
+    .await?
+    .try_get(0)?;
+    if lately >= MAX_WAL_JOBS_PER_HOUR {
+        return Ok(Err("wal_rate_limited"));
+    }
+    let recorded = JobSpec {
+        policy_name: policy.name.clone(),
+        instance: Some(SourceInstance {
+            key: key.clone(),
+            vmid: 0,
+        }),
+        source: Some(SourceSelector {
+            r#type: "postgres".into(),
+            mode: "physical".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let began = if created.created_at_ms > 0 {
+        created.created_at_ms.min(now)
+    } else {
+        now
+    };
+    for policy_id in [Some(&policy.id), None] {
+        let inserted = sqlx::query(
+            "INSERT INTO jobs (id, host_id, policy_id, policy_name, source, source_ref, state, \
+             spec, queued_at, assigned_at, started_at) \
+             VALUES ($1, $2, $3, $4, 'wal', $5, 'running', $6, $7, $8, $8) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(job_id)
+        .bind(agent_id)
+        .bind(policy_id)
+        .bind(&policy.name)
+        .bind(&key)
+        .bind(recorded.encode_to_vec())
+        .bind(now)
+        .bind(began)
+        .execute(&state.db.pool)
+        .await?
+        .rows_affected();
+        if inserted == 1 || job_exists(state, job_id).await? || policy_id.is_none() {
+            break;
+        }
+    }
+    Ok(Ok(()))
 }

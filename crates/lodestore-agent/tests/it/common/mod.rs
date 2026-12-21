@@ -85,3 +85,31 @@ pub fn short_socket_dir() -> tempfile::TempDir {
 
 #[allow(dead_code)]
 pub mod fake_qmp;
+
+/// The agent binary next to the test binary's `deps/` directory; scripts/test-linux.sh builds it with BINS=lodestore-agent.
+#[allow(dead_code)]
+pub fn agent_bin() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let bin = exe
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("lodestore-agent");
+    assert!(
+        bin.is_file(),
+        "{} is missing; build the agent first",
+        bin.display()
+    );
+    bin
+}
+
+/// A copy of the agent binary in `dir`, for tests that run it as another user who cannot reach the build directory.
+#[allow(dead_code)]
+pub fn agent_bin_in(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("lodestore-agent");
+    std::fs::copy(agent_bin(), &bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}

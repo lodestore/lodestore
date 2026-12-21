@@ -281,6 +281,32 @@ async fn write_seen(
     {
         tracing::warn!(%error, agent_id, "could not record the agent's sources");
     }
+    if let Some(hb) = heartbeat {
+        record_pg_archive(state, agent_id, hb).await;
+    }
+}
+
+async fn record_pg_archive(state: &AppState, agent_id: &str, hb: &Heartbeat) {
+    if let Err(error) =
+        crate::catalog::pg_chain::record_archive(state, agent_id, &hb.pg_archive).await
+    {
+        tracing::warn!(%error, agent_id, "could not record the archive facts of the agent");
+    }
+}
+
+/// What of the archive facts must reach the catalog before the next regular write: a growing
+/// conflict count and a cluster that can or cannot be asked.
+fn pg_archive_marks(hb: &Heartbeat) -> Vec<(String, u64, bool)> {
+    hb.pg_archive
+        .iter()
+        .map(|f| {
+            (
+                f.server_id.clone(),
+                f.conflicts_total,
+                !f.unavailable_reason.is_empty(),
+            )
+        })
+        .collect()
 }
 
 async fn store_capabilities(
@@ -477,6 +503,7 @@ impl Agent for AgentService {
         tokio::spawn(async move {
             let mut last_write: Option<Instant> = None;
             let mut last_sources: Option<Discovery> = None;
+            let mut last_marks: Vec<(String, u64, bool)> = Vec::new();
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -503,9 +530,14 @@ impl Agent for AgentService {
                                 });
                                 break;
                             }
+                            let marks = pg_archive_marks(&hb);
+                            let changed = marks != last_marks;
+                            last_marks = marks;
                             if last_write.is_none_or(|t| t.elapsed() >= SEEN_WRITE_INTERVAL) {
                                 write_seen(&state, &agent_id, Some(&hb), &mut last_sources).await;
                                 last_write = Some(Instant::now());
+                            } else if changed {
+                                record_pg_archive(&state, &agent_id, &hb).await;
                             }
                         }
                         Ok(Some(AgentMessage { body: Some(body) })) => {

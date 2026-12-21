@@ -29,7 +29,7 @@ use tokio::sync::RwLock;
 use super::memo::DbMemo;
 use super::{ensure_provenance_backfilled, ensure_upgraded, record_distrusted};
 use crate::catalog::retention::{after_backup, append_event};
-use crate::catalog::{self, JobLink, open_repository};
+use crate::catalog::{self, JobLink, open_repository, pg_chain};
 use crate::db::now_ms;
 use crate::grpc::dispatch::messages::clip;
 use crate::state::AppState;
@@ -302,6 +302,7 @@ async fn provenance_record(
     target: &Target,
     (key, meta): (&SourceKey, &Meta),
     snapshot: &BlobId,
+    verified_at_ms: i64,
 ) -> anyhow::Result<pb::ProvenanceRecord> {
     let hostname: String = sqlx::query("SELECT hostname FROM agents WHERE id = $1")
         .bind(&target.host_id)
@@ -313,7 +314,7 @@ async fn provenance_record(
         host_id: target.host_id.clone(),
         hostname,
         job_id: job_id.to_string(),
-        verified_at: Some(timestamp_ms(now_ms())),
+        verified_at: Some(timestamp_ms(verified_at_ms)),
         source: source::encode(key, meta)?,
     })
 }
@@ -515,12 +516,25 @@ async fn verify_job(
             Err(error) => return Ok(classify(&error)),
         }
     }
+    let read = (store, keys, &source.config);
+    let derived = match derive_pg_facts(state, target, read, (&snapshot, &job_source)).await? {
+        Ok(derived) => derived,
+        Err(verdict) => return Ok(verdict),
+    };
     if budget.exceeded() {
         return Ok(Verdict::Retry(READ_BUDGET_REACHED.into()));
     }
     let mut entropy = Entropy::os();
-    let record =
-        provenance_record(state, job_id, target, (&job_source, &job_meta), &snapshot).await?;
+    let verified_at = now_ms();
+    let record = provenance_record(
+        state,
+        job_id,
+        target,
+        (&job_source, &job_meta),
+        &snapshot,
+        verified_at,
+    )
+    .await?;
     let sealed = match seal_provenance(keys, &record, &mut entropy) {
         Ok(sealed) => sealed,
         Err(error) => return Ok(Verdict::Retry(error.to_string())),
@@ -528,7 +542,51 @@ async fn verify_job(
     if let Err(error) = put_attestation(store, keys, &ids, &[], vec![sealed], &mut entropy).await {
         return Ok(Verdict::Retry(error.to_string()));
     }
+    // Only a signed batch may reach the window: retention trusts what it holds.
+    if let Some(derived) = &derived {
+        pg_chain::store_facts(
+            state,
+            repository,
+            &target.host_id,
+            &target.snapshot_id,
+            verified_at,
+            derived,
+        )
+        .await?;
+    }
     Ok(Verdict::Verified)
+}
+
+/// The facts of a PostgreSQL stream, read by the server from the tree it just verified. The
+/// snapshot meta is not consulted. `Err` is the verdict when the layout is not what the source
+/// says, or the bytes cannot be read.
+async fn derive_pg_facts<S: BlobStore>(
+    state: &AppState,
+    target: &Target,
+    (store, keys, config): (&S, &ReadKeys, &pb::Config),
+    (snapshot, source): (&BlobId, &SourceKey),
+) -> anyhow::Result<Result<Option<pg_chain::Derived>, Verdict>> {
+    let (code, wal) = match source.kind() {
+        source::SourceType::PostgresWal => (pg_chain::WAL_BATCH_MALFORMED, true),
+        source::SourceType::PostgresCluster => (pg_chain::PG_BASE_MALFORMED, false),
+        _ => return Ok(Ok(None)),
+    };
+    let Some(sysid) = pg_chain::stream_sysid(source) else {
+        return Ok(Err(Verdict::Failed(code.into())));
+    };
+    let known = if wal {
+        pg_chain::stream_known(state, &target.repository_id, &target.host_id, sysid).await?
+    } else {
+        pg_chain::StreamKnown::default()
+    };
+    match pg_chain::derive_facts(store, keys, config, snapshot, source, &known).await {
+        Ok(derived) => Ok(Ok(Some(derived))),
+        Err(pg_chain::DeriveError::Malformed(reason)) => {
+            tracing::warn!(snapshot = %hex32(snapshot), reason, code, "the tree is not what its PostgreSQL source says");
+            Ok(Err(Verdict::Failed(code.into())))
+        }
+        Err(pg_chain::DeriveError::Read(error)) => Ok(Err(classify(&error))),
+    }
 }
 
 /// Best effort: the verdict stands when the database refuses the row; the next check marks again.
@@ -602,6 +660,16 @@ pub async fn fail_with(
         .bind(job_id)
         .execute(&mut *tx)
         .await?;
+    let repository: Option<String> =
+        sqlx::query("SELECT repository_id FROM snapshots WHERE id = $1")
+            .bind(snapshot_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|row| row.try_get("repository_id"))
+            .transpose()?;
+    if let Some(repository) = repository {
+        pg_chain::touch_streams(&mut tx, &repository, &[snapshot_id.to_owned()]).await?;
+    }
     tx.commit().await?;
     tracing::error!(%job_id, %snapshot_id, code, message, "backup verification failed");
     if let Err(error) = append_event(state, job_id, "error", code, message).await {
@@ -617,11 +685,22 @@ async fn retry_or_give_up(
     error: &str,
 ) -> anyhow::Result<()> {
     let window_ms = i64::try_from(VERIFY_RETRY_WINDOW.as_millis()).unwrap_or(i64::MAX);
+    // The agent let go of the files of a WAL batch on the ack; failing it on time
+    // alone would leave a hole in the archive for good.
+    let wal = SourceKey::parse(&target.source_ref)
+        .is_ok_and(|key| key.kind() == source::SourceType::PostgresWal);
     let mut first = first_retry_at(state, job_id).await?;
     if first.is_none() {
-        let message = format!(
-            "The server could not check this backup yet and will keep trying for 1 hour: {error}"
-        );
+        let message = if wal {
+            format!(
+                "The server could not check this WAL batch yet and keeps trying until it can; \
+                 the agent no longer holds its files: {error}"
+            )
+        } else {
+            format!(
+                "The server could not check this backup yet and will keep trying for 1 hour: {error}"
+            )
+        };
         if let Err(error) =
             append_event(state, job_id, "warning", "verification_retry", &message).await
         {
@@ -635,16 +714,19 @@ async fn retry_or_give_up(
         }
     }
     let started = first.unwrap_or_else(now_ms);
-    if now_ms() - started < window_ms {
+    if wal || now_ms() - started < window_ms {
         tracing::warn!(%job_id, %error, "verification will be retried");
         let now = now_ms();
         let pause = (now - started).clamp(
             backoff_ms(VERIFY_BACKOFF_MIN),
             backoff_ms(VERIFY_BACKOFF_MAX),
         );
-        let next = now
-            .saturating_add(pause)
-            .min(started.saturating_add(window_ms));
+        let next = if wal {
+            now.saturating_add(pause)
+        } else {
+            now.saturating_add(pause)
+                .min(started.saturating_add(window_ms))
+        };
         sqlx::query(
             "UPDATE jobs SET verify_state = 'pending', verify_next_at = $1 \
              WHERE id = $2 AND verify_state = 'running'",

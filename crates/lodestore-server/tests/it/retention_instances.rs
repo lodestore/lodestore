@@ -1,11 +1,14 @@
 use crate::common;
+use crate::pg_window::{self, SEG, start_in};
 
 use std::collections::BTreeMap;
 
-use common::{Backend, TestServer, backends};
+use common::{Backend, TestServer, backends, bearer_client};
 use lodestore_policy::retention::Rule;
 use lodestore_policy::{BackupPolicy, parse_yaml};
-use lodestore_server::catalog::retention::{PairOutcome, plan_policy, run_for_pair};
+use lodestore_server::catalog::retention::{
+    ForgetOutcome, PairOutcome, after_backup, forget_snapshot, plan_policy, run_for_pair,
+};
 use lodestore_server::db::now_ms;
 use sqlx::Row;
 
@@ -376,6 +379,458 @@ async fn retention_instances_stdin_streams_have_their_own_pools() {
         assert_eq!(etcd, [weekly(0), weekly(1)], "{name}");
         let dump = inst.stdin_left("h1", "pg.dump").await;
         assert_eq!(dump, [hourly(0), hourly(1), hourly(13)], "{name}");
+        inst.ts.stop().await;
+    }
+}
+
+const WAL: &str = "postgres-wal/7";
+const CLUSTER: &str = "postgres-cluster/7";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_wal_batches_are_never_forgotten() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let mut wal = Vec::new();
+        for k in 0..100 {
+            wal.push(if k == 5 {
+                inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+                    .await
+            } else {
+                inst.seed_row("h1", WAL, T0 + k * HOUR_MS).await
+            });
+        }
+        sqlx::query("UPDATE snapshots SET received_exact = 0 WHERE id = $1")
+            .bind(&wal[0])
+            .execute(&inst.ts.state().db.pool)
+            .await
+            .unwrap();
+        for k in 0..4 {
+            inst.pg_base("h1", T0 + k * DAY_MS, 3, 1, true).await;
+        }
+        let rules = policy("    keepLast: 1\n");
+
+        let plan = inst.plan(&rules).await;
+        let wal_items: Vec<_> = plan["h1"].iter().filter(|i| i.1 == WAL).collect();
+        assert_eq!(wal_items.len(), 100, "{}", backend.name());
+        assert!(wal_items.iter().all(|i| i.2), "{}", backend.name());
+
+        let outcome = inst.run(&rules, "h1").await;
+
+        let left = inst.left("h1").await;
+        assert_eq!(left[WAL].len(), 100, "{}", backend.name());
+        assert_eq!(left[CLUSTER].len(), 2, "{}", backend.name());
+        assert_eq!(outcome.forgot, 2, "{}", backend.name());
+        assert!(!outcome.postponed, "{}", backend.name());
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_forgetting_a_wal_batch_is_refused() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let id = inst.seed_row("h1", WAL, T0).await;
+        let pool = &inst.ts.state().db.pool;
+
+        let outcome = forget_snapshot(inst.ts.state(), &inst.repo, &id)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ForgetOutcome::Refused {
+                code: "snapshot_is_wal",
+                reason: "WAL batches are kept until WAL retention exists; nothing was deleted."
+                    .to_string()
+            },
+            "{}",
+            backend.name()
+        );
+
+        let deleter = bearer_client(&inst.ts.issue_token(&["snapshots:delete"]).await);
+        let url = format!("{}/api/v1/snapshots/{id}", inst.ts.rest_url());
+        let refused = deleter.delete(&url).send().await.unwrap();
+        assert_eq!(refused.status(), 409, "{}", backend.name());
+        let body: serde_json::Value = refused.json().await.unwrap();
+        assert_eq!(body["code"], "snapshot_is_wal");
+
+        let rows = |table: &'static str| {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE id = $1"
+            )))
+            .bind(&id)
+            .fetch_one(pool)
+        };
+        assert_eq!(rows("snapshots").await.unwrap().get::<i64, _>(0), 1);
+        assert_eq!(
+            rows("forgotten_snapshots").await.unwrap().get::<i64, _>(0),
+            0
+        );
+        assert_eq!(
+            rows("snapshot_tombstones").await.unwrap().get::<i64, _>(0),
+            0
+        );
+
+        let base = inst.seed_row("h1", CLUSTER, T0).await;
+        let allowed = deleter
+            .delete(format!("{}/api/v1/snapshots/{base}", inst.ts.rest_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), 200, "{}", backend.name());
+        inst.ts.stop().await;
+    }
+}
+
+impl Instances {
+    async fn seed_row(&mut self, host: &str, source_ref: &str, received: i64) -> String {
+        self.seed(Seed {
+            host,
+            source_ref,
+            received,
+            origin: Some("schedule"),
+            stdin: None,
+        })
+        .await
+    }
+}
+
+const SYS: u64 = 7;
+
+impl Instances {
+    /// A base backup row of cluster 7 that starts in segment `segno`, with the facts the server
+    /// would have read; `complete` is false for a base that skipped something.
+    async fn pg_base(
+        &mut self,
+        host: &str,
+        received: i64,
+        segno: u64,
+        tli: u32,
+        complete: bool,
+    ) -> String {
+        let id = self.seed_row(host, CLUSTER, received).await;
+        pg_window::base_facts(
+            &self.ts,
+            &self.repo,
+            host,
+            (SYS, &id),
+            (start_in(segno), tli, complete),
+        )
+        .await;
+        id
+    }
+
+    /// A WAL batch of cluster 7 with `segs`, and the `.backup` files of the bases that start in
+    /// the segments `bases`.
+    async fn pg_wal(&mut self, host: &str, tli: u32, segs: &[u64], bases: &[u64]) -> String {
+        let id = self.seed_row(host, WAL, T0).await;
+        let ends: Vec<(u64, u64)> = bases
+            .iter()
+            .map(|&segno| (start_in(segno), start_in(segno) + 0x200))
+            .collect();
+        pg_window::wal_facts(&self.ts, &self.repo, host, (SYS, &id), tli, segs, &ends).await;
+        id
+    }
+
+    async fn cluster_ids(&self, host: &str) -> Vec<String> {
+        sqlx::query("SELECT id FROM snapshots WHERE host_id = $1 AND source_ref = $2 ORDER BY id")
+            .bind(host)
+            .bind(CLUSTER)
+            .fetch_all(&self.ts.state().db.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get("id").unwrap())
+            .collect()
+    }
+
+    async fn kept(&self, plan: &BTreeMap<String, Vec<Planned>>, host: &str, id: &str) -> bool {
+        plan[host].iter().find(|i| i.0 == id).unwrap().2
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_base_waiting_for_wal_does_not_push_out_the_restorable_one() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        let b1 = inst.pg_base("h1", T0, 3, 1, true).await;
+        let b2 = inst.pg_base("h1", T0 + DAY_MS, 30, 1, true).await;
+        let rules = policy("    keepLast: 1\n");
+        let name = backend.name();
+
+        let plan = inst.plan(&rules).await;
+        assert!(
+            inst.kept(&plan, "h1", &b1).await,
+            "[{name}] the restorable base"
+        );
+        assert!(
+            inst.kept(&plan, "h1", &b2).await,
+            "[{name}] the one still waiting"
+        );
+        let outcome = inst.run(&rules, "h1").await;
+
+        assert_eq!(outcome.forgot, 0, "[{name}]");
+        assert_eq!(inst.cluster_ids("h1").await.len(), 2, "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_bases_that_cannot_restore_take_no_slot() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        let b1 = inst.pg_base("h1", T0, 3, 1, true).await;
+        let broken = inst.pg_base("h1", T0 + DAY_MS, 3, 1, false).await;
+        let unchecked = inst.seed_row("h1", CLUSTER, T0 + 2 * DAY_MS).await;
+        let b3 = inst.pg_base("h1", T0 + 3 * DAY_MS, 3, 1, true).await;
+        let b4 = inst.pg_base("h1", T0 + 4 * DAY_MS, 3, 1, true).await;
+        let rules = policy("    keepLast: 1\n");
+        let name = backend.name();
+
+        let plan = inst.plan(&rules).await;
+        assert!(
+            !inst.kept(&plan, "h1", &b1).await,
+            "[{name}] the oldest counted base goes"
+        );
+        for kept in [&broken, &unchecked, &b3, &b4] {
+            assert!(inst.kept(&plan, "h1", kept).await, "[{name}] {kept}");
+        }
+        let outcome = inst.run(&rules, "h1").await;
+
+        assert_eq!(outcome.forgot, 1, "[{name}]");
+        let left = inst.cluster_ids("h1").await;
+        assert!(!left.contains(&b1), "[{name}]");
+        assert_eq!(left.len(), 4, "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_the_newest_restorable_base_outlives_a_short_keep_within() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        let b1 = inst.pg_base("h1", T0, 3, 1, true).await;
+        let rules = policy("    keepWithin: 1d\n");
+        let name = backend.name();
+
+        let plan = inst.plan(&rules).await;
+        assert!(inst.kept(&plan, "h1", &b1).await, "[{name}]");
+        let outcome = inst.run(&rules, "h1").await;
+
+        assert_eq!(outcome.forgot, 0, "[{name}]");
+        assert_eq!(inst.cluster_ids("h1").await, [b1], "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_every_leaf_of_a_fork_keeps_its_newest_restorable_base() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let fork = 6 * SEG + 0x100;
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3, 8])
+            .await;
+        let timeline_2 = inst.seed_row("h1", WAL, T0).await;
+        pg_window::history_facts(&inst.ts, &inst.repo, "h1", (SYS, &timeline_2), 2, (1, fork))
+            .await;
+        let second = inst.seed_row("h1", WAL, T0).await;
+        pg_window::wal_facts(
+            &inst.ts,
+            &inst.repo,
+            "h1",
+            (SYS, &second),
+            2,
+            &(6..=12).collect::<Vec<_>>(),
+            &[(start_in(9), start_in(9) + 0x200)],
+        )
+        .await;
+        let only_on_1 = inst.pg_base("h1", T0, 8, 1, true).await;
+        let a = inst.pg_base("h1", T0 + DAY_MS, 3, 1, true).await;
+        let c = inst.pg_base("h1", T0 + 2 * DAY_MS, 9, 2, true).await;
+        let summary = lodestore_server::catalog::pg_chain::window_summary(
+            inst.ts.state(),
+            &inst.repo,
+            "h1",
+            SYS,
+        )
+        .await
+        .unwrap();
+        let name = backend.name();
+        assert!(
+            summary.window.ambiguous_timeline,
+            "[{name}] {:?}",
+            summary.window
+        );
+        let rules = policy("    keepLast: 1\n");
+
+        let plan = inst.plan(&rules).await;
+        assert!(inst.kept(&plan, "h1", &c).await, "[{name}]");
+        assert!(
+            inst.kept(&plan, "h1", &only_on_1).await,
+            "[{name}] the newest base that restores on the other leaf stays"
+        );
+        let outcome = inst.run(&rules, "h1").await;
+
+        assert_eq!(outcome.forgot, 0, "[{name}]");
+        assert_eq!(inst.cluster_ids("h1").await.len(), 3, "[{name}] {a} {c}");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_no_window_means_no_base_is_forgotten() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        for k in 0..4 {
+            inst.pg_base("h1", T0 + k * DAY_MS, 3, 1, true).await;
+        }
+        let rules = policy("    keepLast: 1\n");
+        let name = backend.name();
+        let pool = &inst.ts.state().db.pool;
+        sqlx::query("ALTER TABLE pg_windows RENAME TO pg_windows_away")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let plan = inst.plan(&rules).await;
+        let outcome = inst.run(&rules, "h1").await;
+
+        assert!(
+            plan["h1"].iter().filter(|i| i.1 == CLUSTER).all(|i| i.2),
+            "[{name}]"
+        );
+        assert_eq!(outcome.forgot, 0, "[{name}]");
+        assert_eq!(inst.cluster_ids("h1").await.len(), 4, "[{name}]");
+        assert_eq!(
+            inst.left("h1").await[WAL].len(),
+            1,
+            "[{name}] the WAL stays"
+        );
+
+        sqlx::query("ALTER TABLE pg_windows_away RENAME TO pg_windows")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            inst.run(&rules, "h1").await.forgot,
+            2,
+            "[{name}] it works again"
+        );
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_forgetting_a_base_refreshes_the_window() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        for k in 0..4 {
+            inst.pg_base("h1", T0 + k * DAY_MS, 3, 1, true).await;
+        }
+        let rules = policy("    keepLast: 1\n");
+        let name = backend.name();
+        let state = inst.ts.state();
+        let before =
+            lodestore_server::catalog::pg_chain::window_summary(state, &inst.repo, "h1", SYS)
+                .await
+                .unwrap();
+        assert_eq!(before.window.bases.len(), 4, "[{name}]");
+
+        assert_eq!(inst.run(&rules, "h1").await.forgot, 2, "[{name}]");
+
+        let version =
+            lodestore_server::catalog::pg_chain::stream_version(state, &inst.repo, "h1", SYS)
+                .await
+                .unwrap();
+        let stored: i64 = sqlx::query("SELECT facts_version FROM pg_windows WHERE host_id = 'h1'")
+            .fetch_one(&state.db.pool)
+            .await
+            .unwrap()
+            .try_get("facts_version")
+            .unwrap();
+        assert!(version > before.facts_version, "[{name}]");
+        assert_eq!(stored, version, "[{name}] the summary was refreshed");
+        let after =
+            lodestore_server::catalog::pg_chain::window_summary(state, &inst.repo, "h1", SYS)
+                .await
+                .unwrap();
+        assert_eq!(after.window.bases.len(), 2, "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_wal_batch_runs_no_retention() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        let rules = policy("    keepLast: 1\n");
+        let pool = inst.ts.state().db.pool.clone();
+        sqlx::query(
+            "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, \
+             created_at, updated_at) VALUES ('inst', 'inst', $1, '', $2, 1, 0, 0)",
+        )
+        .bind(&inst.repo)
+        .bind(serde_json::to_string(&rules).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        inst.put_days("h1", "", 3).await;
+        let wal = inst
+            .pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        let base = inst.pg_base("h1", T0, 3, 1, true).await;
+        for (job, source, snapshot) in [("j-wal", "wal", &wal), ("j-base", "files", &base)] {
+            sqlx::query(
+                "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, \
+                 policy_name, snapshot_id) \
+                 VALUES ($1, 'h1', $2, 'succeeded', $3, 0, 'backup', 'inst', $4)",
+            )
+            .bind(job)
+            .bind(source)
+            .bind(Vec::<u8>::new())
+            .bind(snapshot)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let retention = |job: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT retention_json FROM jobs WHERE id = $1")
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        after_backup(inst.ts.state(), "j-wal").await.unwrap();
+
+        assert_eq!(
+            retention("j-wal").await,
+            r#"{"state":"skipped"}"#,
+            "[{name}]"
+        );
+        assert_eq!(inst.left("h1").await[""].len(), 3, "[{name}]");
+
+        after_backup(inst.ts.state(), "j-base").await.unwrap();
+
+        assert!(retention("j-base").await.contains("done"), "[{name}]");
+        assert_eq!(
+            inst.left("h1").await[""].len(),
+            2,
+            "[{name}] the base ran retention down to the floor"
+        );
         inst.ts.stop().await;
     }
 }

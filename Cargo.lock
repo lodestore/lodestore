@@ -2592,6 +2592,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "rustix",
+ "serde",
  "serde_json",
  "subtle",
  "tempfile",

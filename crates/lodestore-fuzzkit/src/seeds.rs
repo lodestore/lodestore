@@ -492,6 +492,80 @@ fn db_layout_seeds() -> lodestore_format::Result<Seeds> {
     Ok(out)
 }
 
+/// The label, the `.backup` file, the segment header and the history of the
+/// spike on real PostgreSQL, a tablespace map, and the roots of a WAL batch
+/// and of a base.
+fn pg_seeds() -> Seeds {
+    const LABEL: &str = "START WAL LOCATION: 0/13000028 (file 000000010000000000000013)\nCHECKPOINT LOCATION: 0/13000080\nBACKUP METHOD: streamed\nBACKUP FROM: primary\nSTART TIME: 2026-12-17 23:40:05 UTC\nLABEL: lodestore-spike\nSTART TIMELINE: 1\n";
+    const BACKUP: &str = "START WAL LOCATION: 0/D000028 (file 00000001000000000000000D)\nSTOP WAL LOCATION: 0/D012838 (file 00000001000000000000000D)\nCHECKPOINT LOCATION: 0/D000080\nBACKUP METHOD: streamed\nBACKUP FROM: primary\nSTART TIME: 2026-12-17 23:38:20 UTC\nLABEL: lodestore-spike\nSTART TIMELINE: 1\nSTOP TIME: 2026-12-17 23:38:28 UTC\nSTOP TIMELINE: 1\n";
+    const HEADER: [u8; 40] = [
+        0x13, 0xd1, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x26, 0xa0, 0x79, 0x0a, 0xf0, 0x73,
+        0x24, 0x6b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x00,
+    ];
+    let with = |first: u8, body: &[u8]| [&[first][..], body].concat();
+    let mut name_and_page = with(6, b"000000010000000000000001\0");
+    name_and_page.extend(HEADER);
+    let file = |name: &[u8], size: u64| Node {
+        name: name.to_vec(),
+        r#type: NodeType::File as i32,
+        mode: 0o600,
+        size,
+        content: vec![vec![1u8; 32]],
+        ..Default::default()
+    };
+    let dir = |name: &[u8]| Node {
+        name: name.to_vec(),
+        r#type: NodeType::Dir as i32,
+        mode: 0o700,
+        ..Default::default()
+    };
+    let tree = |nodes: Vec<Node>| Tree { nodes }.encode_to_vec();
+    vec![
+        ("pg_names", name_and_page),
+        ("pg_names", with(6, b"00000002.history")),
+        (
+            "pg_names",
+            with(6, b"00000001000000000000000D.00000028.backup"),
+        ),
+        ("pg_names", with(6, b"0/D012838")),
+        ("pg_label", with(1, LABEL.as_bytes())),
+        ("pg_label", with(0, BACKUP.as_bytes())),
+        ("pg_label", with(1, BACKUP.as_bytes())),
+        (
+            "pg_history",
+            with(5, b"1\t0/14005210\tbefore 2026-12-17 23:40:08.35983+00\n"),
+        ),
+        (
+            "pg_history",
+            with(1, b"16392 /tsdir/ts1\n16393 /a b\\\\c\n"),
+        ),
+        ("pg_history", with(1, b"base/1/t3_16384")),
+        (
+            "pg_layout",
+            tree(vec![
+                file(b"000000010000000000000001", 16 << 20),
+                file(b"000000010000000000000002", 16 << 20),
+                file(b"00000002.history", 90),
+            ]),
+        ),
+        ("pg_layout", tree(vec![dir(b"wal")])),
+        (
+            "pg_layout",
+            tree(vec![
+                dir(b"data"),
+                dir(b"tablespaces"),
+                file(b"tablespace_map", 20),
+                dir(b"config"),
+            ]),
+        ),
+        (
+            "pg_layout",
+            tree(vec![dir(b"16392"), file(b"backup_label", 300)]),
+        ),
+    ]
+}
+
 /// A manifest, its source, a top tree, a `/config` listing and a disk list
 /// that a snapshot of a VM holds.
 fn vm_layout_seeds() -> lodestore_format::Result<Seeds> {
@@ -865,6 +939,7 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
     out.extend(listing_seeds());
     out.extend(vm_layout_seeds().map_err(|e| format!("VM layout seeds: {e}"))?);
     out.extend(db_layout_seeds().map_err(|e| format!("database layout seeds: {e}"))?);
+    out.extend(pg_seeds());
     out.extend(nbd_transcripts()?);
     out.extend(
         restore_plan_seeds()

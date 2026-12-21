@@ -21,7 +21,10 @@ use crate::discovery::{
     self, AUTH_RETRY_AFTER, Config, ProbeMemo, scan_databases, scan_databases_all,
 };
 
+pub mod archive_facts;
+pub(crate) mod base;
 pub(crate) mod dump;
+pub mod physical;
 pub(crate) mod props;
 pub(crate) mod replace;
 pub(crate) mod restore;

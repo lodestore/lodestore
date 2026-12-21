@@ -41,13 +41,13 @@ pub(crate) struct DbDump {
 
 /// Rises when the job is cancelled or its time is up, whichever is first,
 /// so the client of the dump is ended in either case.
-pub(crate) struct StopFlag {
+pub struct StopFlag {
     flag: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
 }
 
 impl StopFlag {
-    pub(crate) fn watch(cancel: Arc<AtomicBool>, deadline: Deadline) -> StopFlag {
+    pub fn watch(cancel: Arc<AtomicBool>, deadline: Deadline) -> StopFlag {
         let flag = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let (raise, finished) = (Arc::clone(&flag), Arc::clone(&done));
@@ -63,7 +63,7 @@ impl StopFlag {
         StopFlag { flag, done }
     }
 
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+    pub fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.flag)
     }
 }
@@ -130,9 +130,44 @@ async fn backup(ctx: &JobCtx, spec: &JobSpec, deadline: Deadline) -> Result<JobF
             prepared.check.run().await?;
             Ok(commit_dump(ctx, writer, pending, warnings).await)
         }
+        SourceType::PostgresCluster => pg::base::backup(ctx, spec, &key, deadline).await,
         SourceType::Mysql => Ok(mysql::backup(ctx, spec, deadline).await),
         _ => Err(invalid("the job's instance key is not a database key")),
     }
+}
+
+/// Opens the repository of the agent for one job: the writer keys, the shards
+/// the server distrusts, the upload limit of the job and the check that the
+/// agent can see `locks/` when the server needs it to.
+pub(crate) async fn open_job_writer(
+    ctx: &JobCtx,
+    spec: &JobSpec,
+) -> Result<Writer<Throttled<Store>>, Refused> {
+    let keys = read_write_keys(ctx.paths()).map_err(|e| refuse("repository_unavailable", &e))?;
+    distrusted::record_or_warn(ctx.paths(), &spec.distrusted_shards);
+    let rate = spec.limits.as_ref().map(|l| l.upload_rate_bps);
+    ctx.progress_cell()
+        .upload_limit
+        .store(rate.unwrap_or(0), Ordering::Relaxed);
+    let uploaded = Arc::clone(&ctx.progress_cell().bytes_stored);
+    let writer = open_writer_with(ctx.paths(), keys, rate, uploaded)
+        .await
+        .map_err(|e| refuse("repository_unavailable", &e))?;
+    if let Some(refused) = gc_locks_gate(writer.gc_locks_denied(), spec.gc_locks_required) {
+        return Err(Box::new(refused));
+    }
+    Ok(writer)
+}
+
+/// What a backup of this job reports of its progress.
+pub(crate) fn progress_recorder(ctx: &JobCtx) -> impl Fn(&BackupProgress) + use<> {
+    let cell = ctx.progress_cell();
+    move |p| record_progress(&cell, p)
+}
+
+/// The result of a job whose snapshot could not be written.
+pub(crate) fn write_failed(ctx: &JobCtx, e: Error) -> JobFinished {
+    super::runner::backup_error(ctx, e)
 }
 
 /// Uploads the dump and returns the snapshot not yet written, so the caller
@@ -143,19 +178,7 @@ pub(crate) async fn write_pending(
     deadline: Deadline,
     dump: DbDump,
 ) -> Result<(Writer<Throttled<Store>>, PendingDb, Vec<(String, String)>), Refused> {
-    let keys = read_write_keys(ctx.paths()).map_err(|e| refuse("repository_unavailable", &e))?;
-    distrusted::record_or_warn(ctx.paths(), &spec.distrusted_shards);
-    let rate = spec.limits.as_ref().map(|l| l.upload_rate_bps);
-    ctx.progress_cell()
-        .upload_limit
-        .store(rate.unwrap_or(0), Ordering::Relaxed);
-    let uploaded = Arc::clone(&ctx.progress_cell().bytes_stored);
-    let mut writer = open_writer_with(ctx.paths(), keys, rate, uploaded)
-        .await
-        .map_err(|e| refuse("repository_unavailable", &e))?;
-    if let Some(refused) = gc_locks_gate(writer.gc_locks_denied(), spec.gc_locks_required) {
-        return Err(Box::new(refused));
-    }
+    let mut writer = open_job_writer(ctx, spec).await?;
     let DbDump {
         key,
         meta,

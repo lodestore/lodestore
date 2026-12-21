@@ -8,6 +8,7 @@ const VM_A: &str = "proxmox-vm/pve1/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const VM_B: &str = "proxmox-vm/pve1/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const STATS: &str = r#"{"files_new":0,"files_changed":0,"files_unchanged":0,"dirs":0,"bytes_total":0,"bytes_read":0,"bytes_added":0}"#;
 const WAL: &str = "postgres-wal/7300000000000000001";
+const CLUSTER: &str = "postgres-cluster/7300000000000000001";
 
 struct Row<'a> {
     id: char,
@@ -125,6 +126,31 @@ async fn source_filter_host_snapshots_by_type() {
         assert_eq!(vm["total"], 2);
         assert_eq!(ids(&vm), ["5", "4"]);
         assert_eq!(vm["source_counts"], all["source_counts"]);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_filter_postgres_cluster_is_its_own_type() {
+    for backend in backends() {
+        let (ts, api, repo) = start(&backend, &["h1"]).await;
+        let t = now_ms() - 10_000;
+        seed(&ts, &repo, guest('1', "h1", CLUSTER, t)).await;
+        seed(&ts, &repo, guest('2', "h1", WAL, t + 1)).await;
+
+        let path = |ty: &str| format!("/api/v1/restore/snapshots?host=h1&source_type={ty}");
+        assert_eq!(ids(&json(&api, &path("postgres-cluster")).await), ["1"]);
+        assert_eq!(ids(&json(&api, &path("postgres-wal")).await), ["2"]);
+        assert!(ids(&json(&api, &path("postgres")).await).is_empty());
+
+        let all = json(&api, "/api/v1/hosts/h1/snapshots").await;
+        assert_eq!(
+            all["source_counts"],
+            serde_json::json!([
+                {"source_type": "postgres-cluster", "count": 1},
+                {"source_type": "postgres-wal", "count": 1},
+            ])
+        );
         ts.stop().await;
     }
 }

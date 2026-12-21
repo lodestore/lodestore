@@ -160,6 +160,7 @@ fn row(candidate: Candidate, pool: Pool, exact: bool, source_ref: &str) -> PairR
         source_ref: source_ref.into(),
         source_label: None,
         candidate,
+        pg_keep: None,
     }
 }
 

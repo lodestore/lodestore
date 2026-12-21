@@ -17,8 +17,23 @@ pub const CERT_DAYS_DEFAULT: u32 = 14;
 pub const CERT_DAYS_MAX: u32 = 60;
 pub const REMINDER_EVERY: Duration = Duration::from_secs(24 * 3600);
 
+pub const WAL_ARCHIVE_FAILING_DEFAULT: Duration = Duration::from_secs(900);
+pub const WAL_ARCHIVE_FAILING_FLOOR: Duration = Duration::from_secs(60);
+pub const WAL_ARCHIVE_FAILING_CEILING: Duration = Duration::from_secs(86_400);
+pub const PG_WAL_FREE_PCT_DEFAULT: u32 = 20;
+pub const PG_WAL_FREE_PCT_FLOOR: u32 = 5;
+pub const PG_WAL_FREE_PCT_CEILING: u32 = 90;
+pub const WAL_CHAIN_GAP_GRACE_DEFAULT: Duration = Duration::from_secs(900);
+pub const WAL_CHAIN_GAP_GRACE_FLOOR: Duration = Duration::from_secs(60);
+pub const WAL_CHAIN_GAP_GRACE_CEILING: Duration = Duration::from_secs(86_400);
+pub const WAL_CONFLICT_WINDOW: Duration = Duration::from_secs(24 * 3600);
+pub const WAL_FACTS_FRESH: Duration = Duration::from_secs(10 * 60);
+
 pub const OFFLINE_AFTER_KEY: &str = "alerts.offline_after_s";
 pub const CERT_DAYS_KEY: &str = "alerts.cert_days";
+pub const WAL_ARCHIVE_FAILING_KEY: &str = "alerts.wal_archive_failing_s";
+pub const PG_WAL_FREE_PCT_KEY: &str = "alerts.pg_wal_free_pct";
+pub const WAL_CHAIN_GAP_GRACE_KEY: &str = "alerts.wal_chain_gap_grace_s";
 
 const LIMIT_SLOTS: usize = 9;
 
@@ -159,6 +174,10 @@ pub enum AlertType {
     GuestUnprotected,
     PvePluginMissing,
     IncrementalMismatch,
+    WalArchiveFailing,
+    PgWalSize,
+    WalChainGap,
+    WalArchiveConflict,
 }
 
 impl AlertType {
@@ -180,6 +199,10 @@ impl AlertType {
             AlertType::GuestUnprotected => "guest_unprotected",
             AlertType::PvePluginMissing => "pve_plugin_missing",
             AlertType::IncrementalMismatch => "incremental_mismatch",
+            AlertType::WalArchiveFailing => "wal_archive_failing",
+            AlertType::PgWalSize => "pg_wal_size",
+            AlertType::WalChainGap => "wal_chain_gap",
+            AlertType::WalArchiveConflict => "wal_archive_conflict",
         }
     }
 
@@ -201,6 +224,10 @@ impl AlertType {
             "guest_unprotected" => AlertType::GuestUnprotected,
             "pve_plugin_missing" => AlertType::PvePluginMissing,
             "incremental_mismatch" => AlertType::IncrementalMismatch,
+            "wal_archive_failing" => AlertType::WalArchiveFailing,
+            "pg_wal_size" => AlertType::PgWalSize,
+            "wal_chain_gap" => AlertType::WalChainGap,
+            "wal_archive_conflict" => AlertType::WalArchiveConflict,
             _ => return None,
         })
     }
@@ -331,25 +358,66 @@ pub struct AlertFacts {
     /// The disks of a virtual machine whose increments a verification read found wrong.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disks: Option<Vec<String>>,
+    /// The PostgreSQL cluster (system identifier) a WAL alert is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    /// Why the archive of a cluster counts as failing or its chain as broken, as a short code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_reason: Option<String>,
+    /// The last refusal of a WAL batch by the server, such as `wal_no_physical_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_refusal: Option<String>,
+    /// The last refusal code of the agent's archive helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pg_wal_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_count: Option<u64>,
+    /// How much of the filesystem of `pg_wal` is free, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pg_wal_free_pct: Option<u32>,
+    /// How long the stuck archive has been stuck, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_age_secs: Option<u64>,
+    /// The first missing or conflicting WAL file, or the name that two batches disagree about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_file: Option<String>,
+    /// The timelines a chain cannot choose between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timelines: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Thresholds {
     pub offline_after: Duration,
     pub cert_days: u32,
+    pub wal_archive_failing: Duration,
+    pub pg_wal_free_pct: u32,
+    pub wal_chain_gap_grace: Duration,
+}
+
+impl Thresholds {
+    pub const DEFAULT: Thresholds = Thresholds {
+        offline_after: OFFLINE_AFTER_DEFAULT,
+        cert_days: CERT_DAYS_DEFAULT,
+        wal_archive_failing: WAL_ARCHIVE_FAILING_DEFAULT,
+        pg_wal_free_pct: PG_WAL_FREE_PCT_DEFAULT,
+        wal_chain_gap_grace: WAL_CHAIN_GAP_GRACE_DEFAULT,
+    };
 }
 
 pub async fn load_thresholds(state: &AppState) -> anyhow::Result<Thresholds> {
-    let rows = sqlx::query("SELECT key, value FROM settings WHERE key IN ($1, $2)")
+    let rows = sqlx::query("SELECT key, value FROM settings WHERE key IN ($1, $2, $3, $4, $5)")
         .bind(OFFLINE_AFTER_KEY)
         .bind(CERT_DAYS_KEY)
+        .bind(WAL_ARCHIVE_FAILING_KEY)
+        .bind(PG_WAL_FREE_PCT_KEY)
+        .bind(WAL_CHAIN_GAP_GRACE_KEY)
         .fetch_all(&state.db.pool)
         .await
         .context("reading alert thresholds")?;
-    let mut out = Thresholds {
-        offline_after: OFFLINE_AFTER_DEFAULT,
-        cert_days: CERT_DAYS_DEFAULT,
-    };
+    let mut out = Thresholds::DEFAULT;
     for row in &rows {
         let key: String = row.try_get("key")?;
         let value: String = row.try_get("value")?;
@@ -360,6 +428,20 @@ pub async fn load_thresholds(state: &AppState) -> anyhow::Result<Thresholds> {
             }
             (CERT_DAYS_KEY, Ok(days)) => {
                 out.cert_days = u32::try_from(days.clamp(1, u64::from(CERT_DAYS_MAX)))?;
+            }
+            (WAL_ARCHIVE_FAILING_KEY, Ok(secs)) => {
+                out.wal_archive_failing = Duration::from_secs(secs)
+                    .clamp(WAL_ARCHIVE_FAILING_FLOOR, WAL_ARCHIVE_FAILING_CEILING);
+            }
+            (PG_WAL_FREE_PCT_KEY, Ok(pct)) => {
+                out.pg_wal_free_pct = u32::try_from(pct.clamp(
+                    u64::from(PG_WAL_FREE_PCT_FLOOR),
+                    u64::from(PG_WAL_FREE_PCT_CEILING),
+                ))?;
+            }
+            (WAL_CHAIN_GAP_GRACE_KEY, Ok(secs)) => {
+                out.wal_chain_gap_grace = Duration::from_secs(secs)
+                    .clamp(WAL_CHAIN_GAP_GRACE_FLOOR, WAL_CHAIN_GAP_GRACE_CEILING);
             }
             _ => {}
         }
