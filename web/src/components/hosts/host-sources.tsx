@@ -10,6 +10,7 @@ import type {
 	SourceGroup,
 	SourceItem,
 } from "@/api/gen/model";
+import { PgClusterSection } from "@/components/hosts/pg-cluster-section";
 import { formatRelative, RelativeTime } from "@/components/relative-time";
 import { StatusBadge } from "@/components/status-badge";
 import { Truncated } from "@/components/truncated";
@@ -530,6 +531,12 @@ export function HostSources({ host }: { host: HostDetail }) {
 	const slice = shown.slice(from, from + PAGE_SIZE);
 	const groups = new Map((data?.groups ?? []).map((g) => [g.id, g]));
 	const unreachable = (data?.groups ?? []).filter((g) => g.unreachable);
+	const clusters = (data?.groups ?? []).filter(
+		(g) =>
+			g.source_type === "postgres" &&
+			g.server_id &&
+			g.physical_policies.length > 0,
+	);
 	const databases =
 		(data?.groups.length ?? 0) > 0 ||
 		entries.some((e) => e.kind === "item" && e.item.group_id != null);
@@ -544,6 +551,9 @@ export function HostSources({ host }: { host: HostDetail }) {
 
 	return (
 		<div className="flex flex-col gap-4 pt-4">
+			{clusters.map((group) => (
+				<PgClusterSection key={group.id} host={host} group={group} />
+			))}
 			{data !== undefined && (
 				<SourcesToolbar
 					data={data}
