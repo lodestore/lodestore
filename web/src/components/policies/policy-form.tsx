@@ -13,6 +13,7 @@ import type {
 	SourceAvailability,
 } from "@/api/gen/model";
 import { LabelsEditor } from "@/components/labels-editor";
+import { OptionRow } from "@/components/option-row";
 import {
 	ErrorText,
 	type FieldProblems,
@@ -43,6 +44,7 @@ import {
 	FieldSet,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { RadioGroup } from "@/components/ui/radio-group";
 import {
 	Select,
 	SelectContent,
@@ -136,6 +138,7 @@ export type SourceDraft = {
 		except: string[];
 	};
 	nonTransactional?: NonTransactional | null;
+	pgMode: "dump" | "physical";
 	mixed: Source | null;
 };
 
@@ -143,6 +146,7 @@ export const BLANK_SOURCE: SourceDraft = {
 	type: "files",
 	guests: { mode: "pick", vmids: [], pool: "", tags: [] },
 	databases: { mode: "all", pick: [], except: [] },
+	pgMode: "dump",
 	mixed: null,
 };
 
@@ -163,6 +167,9 @@ export function sourceFromDraft(draft: SourceDraft): Source | undefined {
 			return pool.trim() !== "" ? { type, pool: pool.trim() } : undefined;
 		}
 		return tags.length > 0 ? { type, tags: [...tags].sort() } : undefined;
+	}
+	if (type === "postgres" && draft.pgMode === "physical") {
+		return { type, mode: "physical" };
 	}
 	const { mode, pick, except } = draft.databases;
 	const extra =
@@ -209,6 +216,10 @@ export function sourceToDraft(source?: Source | null): SourceDraft {
 		},
 		nonTransactional:
 			source.type === "mysql" ? source.nonTransactional : undefined,
+		pgMode:
+			source.type === "postgres" && source.mode === "physical"
+				? "physical"
+				: "dump",
 		mixed: pick.length > 0 && except.length > 0 ? source : null,
 	};
 }
@@ -892,6 +903,48 @@ function PathRow({
 	);
 }
 
+function PgModeChoice({
+	value,
+	onChange,
+	error,
+}: {
+	value: "dump" | "physical";
+	onChange: (value: "dump" | "physical") => void;
+	error?: string;
+}) {
+	const text = copy.policies.form.source.pgMode;
+	const id = useId();
+	return (
+		<div className="flex flex-col gap-2">
+			<RadioGroup
+				aria-label={text.label}
+				value={value}
+				onValueChange={(next) => {
+					if (next === "dump" || next === "physical") onChange(next);
+				}}
+				className="grid-cols-1 gap-2"
+			>
+				<OptionRow
+					id={`${id}-dump`}
+					value="dump"
+					title={text.dump}
+					hint={text.dumpHint}
+				/>
+				<OptionRow
+					id={`${id}-physical`}
+					value="physical"
+					title={text.physical}
+					hint={text.physicalHint}
+				/>
+			</RadioGroup>
+			{value === "physical" && (
+				<p className="text-sm text-muted-foreground">{text.scheduleHint}</p>
+			)}
+			<ErrorText id={`${id}-error`} message={error} />
+		</div>
+	);
+}
+
 export function PolicyForm({
 	draft,
 	onChange,
@@ -928,6 +981,8 @@ export function PolicyForm({
 	const repoId = useId();
 	const isFiles = draft.source.type === "files";
 	const pickNoun = sourcePickNoun(draft.source.type);
+	const isPostgres = draft.source.type === "postgres";
+	const physical = isPostgres && draft.source.pgMode === "physical";
 	const nothingPicked = !isFiles && sourceFromDraft(draft.source) === undefined;
 
 	return (
@@ -1060,14 +1115,27 @@ export function PolicyForm({
 					value={draft.source.type}
 					onChange={(type) =>
 						set({
-							source: { ...draft.source, type, nonTransactional: undefined },
+							source: {
+								...draft.source,
+								type,
+								nonTransactional: undefined,
+								pgMode: "dump",
+							},
 						})
 					}
 					availability={availability}
 					state={sourceState}
 				/>
 
-				{pickNoun && (
+				{isPostgres && (
+					<PgModeChoice
+						value={draft.source.pgMode}
+						onChange={(pgMode) => set({ source: { ...draft.source, pgMode } })}
+						error={problems.get("spec.source.mode")}
+					/>
+				)}
+
+				{pickNoun && !physical && (
 					<SourcePicker
 						value={draft.source}
 						onChange={(source) => set({ source })}

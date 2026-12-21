@@ -15,6 +15,7 @@ import type {
 	DbTargetServer,
 	RestoreSnapshot,
 } from "@/api/gen/model";
+import { OptionRow } from "@/components/option-row";
 import {
 	ConfirmCheckbox,
 	FieldMessage,
@@ -23,12 +24,13 @@ import {
 	Section,
 	SubmitAlert,
 } from "@/components/restore/guest-restore-parts";
+import { Rich } from "@/components/rich-text";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { RadioGroup } from "@/components/ui/radio-group";
 import {
 	Select,
 	SelectContent,
@@ -101,29 +103,6 @@ function detailOf(t: DbTargetServer) {
 	);
 }
 
-function Rich({ parts }: { parts: Seg[] | string }) {
-	if (typeof parts === "string") return <>{parts}</>;
-	return (
-		<>
-			{parts.map((part, i) => {
-				if (typeof part === "string") return part;
-				if ("mono" in part) {
-					return (
-						<span key={`${i}-${part.mono}`} className="font-mono wrap-anywhere">
-							{part.mono}
-						</span>
-					);
-				}
-				return (
-					<strong key={`${i}-${part.strong}`} className="font-semibold">
-						{part.strong}
-					</strong>
-				);
-			})}
-		</>
-	);
-}
-
 type Step = { key: string; parts: Seg[] | string; pnr?: boolean };
 
 function Steps({ steps }: { steps: Step[] }) {
@@ -164,32 +143,13 @@ function ServerOption({
 	disabled: boolean;
 }) {
 	return (
-		<Label
-			htmlFor={id}
-			className={cn(
-				"grid grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-4 rounded-lg border px-4 py-2 leading-normal font-normal has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
-				disabled
-					? "cursor-not-allowed text-muted-foreground"
-					: "cursor-pointer has-[[data-state=checked]]:border-primary-strong has-[[data-state=checked]]:bg-primary-subtle",
-			)}
-		>
-			<RadioGroupItem
-				value={targetKey(target)}
-				id={id}
-				disabled={disabled}
-				className="mt-1"
-			/>
-			<span className="flex min-w-0 flex-col">
-				<span className="font-semibold wrap-anywhere">
-					{text.serverTitle(target.hostname, target.port)}
-				</span>
-				<span
-					className={cn("wrap-anywhere", !disabled && "text-muted-foreground")}
-				>
-					{detailOf(target)}
-				</span>
-			</span>
-		</Label>
+		<OptionRow
+			id={id}
+			value={targetKey(target)}
+			title={text.serverTitle(target.hostname, target.port)}
+			hint={detailOf(target)}
+			disabled={disabled}
+		/>
 	);
 }
 
