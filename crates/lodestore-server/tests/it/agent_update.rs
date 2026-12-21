@@ -2639,6 +2639,8 @@ async fn migration_0033_marks_existing_rows_as_files() {
         let name = backend.name();
         for column in [
             "DROP INDEX jobs_coalesce_idx",
+            "DROP INDEX snapshots_host_source_received_idx",
+            "DROP INDEX snapshots_host_source_time_idx",
             "ALTER TABLE jobs DROP COLUMN source_ref",
             "ALTER TABLE jobs DROP COLUMN source_meta_json",
             "ALTER TABLE snapshots DROP COLUMN source_type",
