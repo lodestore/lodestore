@@ -1,4 +1,11 @@
-import { Box, Database, Folder, type LucideIcon, Monitor } from "lucide-react";
+import {
+	Box,
+	Database,
+	Folder,
+	Layers,
+	type LucideIcon,
+	Monitor,
+} from "lucide-react";
 import { copy } from "@/copy";
 
 export const SOURCE_TYPES = [
@@ -19,12 +26,22 @@ export const sourceTypeIcon: Record<SourceType, LucideIcon> = {
 	mysql: Database,
 };
 
-const labels: Record<SourceType | "postgres-wal" | "image", string> = {
+export function snapshotTypeIcon(type: string): LucideIcon {
+	if (type === "postgres-cluster") return Database;
+	if (type === "postgres-wal") return Layers;
+	return sourceTypeIcon[type as SourceType] ?? Folder;
+}
+
+const labels: Record<
+	SourceType | "postgres-wal" | "postgres-cluster" | "image",
+	string
+> = {
 	files: copy.sources.type.files,
 	"proxmox-vm": copy.sources.type.proxmoxVm,
 	"proxmox-ct": copy.sources.type.proxmoxCt,
 	postgres: copy.sources.type.postgres,
 	"postgres-wal": copy.sources.type.postgresWal,
+	"postgres-cluster": copy.sources.type.postgresCluster,
 	mysql: copy.sources.type.mysql,
 	image: copy.sources.type.image,
 };

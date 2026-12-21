@@ -280,6 +280,7 @@ function JobPage() {
 							{!isActive(job.state) &&
 								job.kind === "backup" &&
 								job.source !== "cli" &&
+								job.source !== "wal" &&
 								job.policy_exists && (
 									<Button
 										variant="outline"

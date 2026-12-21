@@ -8,6 +8,7 @@ export const sources = {
 		proxmoxCt: "Containers",
 		postgres: "PostgreSQL",
 		postgresWal: "PostgreSQL WAL",
+		postgresCluster: "PostgreSQL cluster",
 		mysql: "MySQL",
 		image: "Disk images",
 	},

@@ -46,6 +46,7 @@ export const jobs = {
 	cancelFailed: "cancel the job",
 	rerunFailed: "run the job",
 	cliBadge: "CLI",
+	walBadge: "WAL archive",
 	loadFailed:
 		"Couldn't load jobs. Check that the server is reachable, then retry.",
 	viewAll: "View all jobs",
@@ -275,6 +276,7 @@ export const jobs = {
 		suspiciousNote: "Retention does not count this snapshot.",
 		reviewSnapshot: "Review snapshot",
 		sourceCli: (uid: number) => `Command line (uid ${uid})`,
+		sourceWal: "WAL archive",
 		queued: "Queued",
 		started: "Started",
 		finished: "Finished",

@@ -264,6 +264,20 @@ describe("JobsTable", () => {
 		expect(row.queryByText(/^Policy /)).toBeNull();
 	});
 
+	it("labels WAL archive jobs and does not offer Run again", async () => {
+		const user = userEvent.setup();
+		renderTable({
+			jobs: [job({ id: "wal", source: "wal", policy_name: "pg-physical" })],
+			onRerun: vi.fn(),
+		});
+		const row = within(await rowOf("wal"));
+		expect(row.getByText("WAL archive")).toBeInTheDocument();
+		expect(row.queryByText(/^Policy /)).toBeNull();
+		await user.click(row.getByRole("button", { name: "Actions for web-1" }));
+		expect(screen.getByRole("menuitem", { name: "View job" })).toBeVisible();
+		expect(screen.queryByRole("menuitem", { name: "Run again" })).toBeNull();
+	});
+
 	it("hides the host column and the policy line on request", async () => {
 		renderTable({ jobs: [job()], hide: ["host"] });
 		const table = await screen.findByRole("table");

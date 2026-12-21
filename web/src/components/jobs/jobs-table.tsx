@@ -640,6 +640,9 @@ function PolicyLine({ job }: { job: JobRow }) {
 			</Badge>
 		);
 	}
+	if (job.source === "wal") {
+		return <Badge variant="outline">{copy.jobs.walBadge}</Badge>;
+	}
 	if (!job.policy_name) return null;
 	const line =
 		job.origin === "schedule"
@@ -747,6 +750,7 @@ export function JobActions({
 		!isActive(job) &&
 		(job.kind === undefined || job.kind === "backup") &&
 		job.source !== "cli" &&
+		job.source !== "wal" &&
 		job.policy_exists;
 	return (
 		<DropdownMenu modal={false}>

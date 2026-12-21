@@ -145,6 +145,7 @@ function SnapshotLink({ host, id }: { host: string; id: string }) {
 function sourceText(job: JobDetail) {
 	const c = copy.jobs.cards;
 	if (job.source === "cli") return c.sourceCli(job.caller_uid ?? 0);
+	if (job.source === "wal") return c.sourceWal;
 	switch (job.origin) {
 		case "schedule":
 			return c.sourceSchedule;
