@@ -2697,6 +2697,28 @@ mod chain {
             .unwrap();
     }
 
+    /// Moves the time the gap was first seen past the grace period; no gap stays no gap.
+    async fn seen_long_ago(pg: &Pg) {
+        sqlx::query(
+            "UPDATE pg_windows SET gap_seen_at = $1 \
+             WHERE host_id = $2 AND gap_seen_at IS NOT NULL",
+        )
+        .bind(now_ms() - 20 * MINUTE)
+        .bind(&pg.host.id)
+        .execute(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn firing_detail(pg: &Pg) -> String {
+        sqlx::query("SELECT detail FROM alerts WHERE state = 'firing'")
+            .fetch_one(&pg.ts.state().db.pool)
+            .await
+            .unwrap()
+            .try_get("detail")
+            .unwrap()
+    }
+
     async fn firing(pg: &Pg) -> Vec<String> {
         alerts::tick(pg.ts.state(), now_ms()).await.unwrap();
         let mut types: Vec<String> = sqlx::query("SELECT type FROM alerts WHERE state = 'firing'")
@@ -2725,19 +2747,9 @@ mod chain {
 
             assert!(firing(&pg).await.is_empty(), "[{name}] a gap just seen");
 
-            sqlx::query("UPDATE pg_windows SET gap_seen_at = $1 WHERE host_id = $2")
-                .bind(now_ms() - 20 * MINUTE)
-                .bind(&pg.host.id)
-                .execute(&pg.ts.state().db.pool)
-                .await
-                .unwrap();
+            seen_long_ago(&pg).await;
             assert_eq!(firing(&pg).await, ["wal_chain_gap"], "[{name}]");
-            let detail: String = sqlx::query("SELECT detail FROM alerts WHERE state = 'firing'")
-                .fetch_one(&pg.ts.state().db.pool)
-                .await
-                .unwrap()
-                .try_get("detail")
-                .unwrap();
+            let detail = firing_detail(&pg).await;
             assert!(
                 detail.contains(&walfile_name(1, 7, SEG)),
                 "[{name}] {detail}"
@@ -2774,6 +2786,105 @@ mod chain {
             a_minute_later(&pg).await;
             assert!(firing(&pg).await.is_empty(), "[{name}] the gap is filled");
             pg.ts.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_chain_gap_after_two_bases_on_one_stretch_of_wal() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - 5 * HOUR).await;
+            pg.base(6, 1, now_ms() - 4 * HOUR).await;
+            pg.wal(
+                1,
+                &[3, 4, 5, 6, 7],
+                &[
+                    (start_in(3), start_in(3) + 0x200),
+                    (start_in(6), start_in(6) + 0x200),
+                ],
+            )
+            .await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] no gap");
+
+            pg.wal(1, &[9, 10], &[]).await;
+            a_minute_later(&pg).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] a gap just seen");
+            seen_long_ago(&pg).await;
+            assert_eq!(firing(&pg).await, ["wal_chain_gap"], "[{name}]");
+            let detail = firing_detail(&pg).await;
+            assert!(
+                detail.contains(&walfile_name(1, 8, SEG)),
+                "[{name}] {detail}"
+            );
+
+            pg.base(11, 1, now_ms() - 3 * HOUR).await;
+            pg.wal(1, &[11, 12], &[(start_in(11), start_in(11) + 0x200)])
+                .await;
+            a_minute_later(&pg).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] a newer base");
+            seen_long_ago(&pg).await;
+            assert!(
+                firing(&pg).await.is_empty(),
+                "[{name}] the gap is before the newest base"
+            );
+            pg.ts.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_chain_gap_after_a_fork_is_the_one_of_the_shown_timeline() {
+        // Timeline 2 leaves timeline 1 in segment 7 and reaches further.
+        for (case, old, new, missing) in [
+            (
+                "a gap on the new timeline",
+                vec![3, 4, 5, 6, 7, 8],
+                vec![7, 8, 10, 11],
+                Some(9),
+            ),
+            (
+                "a gap on the abandoned one",
+                vec![3, 4, 5, 6, 7, 9],
+                vec![7, 8, 9, 10, 11],
+                None,
+            ),
+        ] {
+            for backend in backends() {
+                let mut pg = Pg::start(&backend).await;
+                let case = format!("[{}] {case}", backend.name());
+                pg.base(3, 1, now_ms() - 5 * HOUR).await;
+                pg.base(5, 1, now_ms() - 4 * HOUR).await;
+                pg.wal(
+                    1,
+                    &old,
+                    &[
+                        (start_in(3), start_in(3) + 0x200),
+                        (start_in(5), start_in(5) + 0x200),
+                    ],
+                )
+                .await;
+                pg.history(2, (1, start_in(7) + 0x100)).await;
+                pg.wal(2, &new, &[]).await;
+                let window = pg.window().await;
+                assert_eq!(window["ambiguous_timeline"], true, "{case} {window}");
+                assert_eq!(window["timeline"], 2, "{case} {window}");
+
+                firing(&pg).await;
+                seen_long_ago(&pg).await;
+                let types = firing(&pg).await;
+                match missing {
+                    Some(segno) => {
+                        assert_eq!(types, ["wal_chain_gap"], "{case}");
+                        let detail = firing_detail(&pg).await;
+                        assert!(
+                            detail.contains(&walfile_name(2, segno, SEG)),
+                            "{case} {detail}"
+                        );
+                    }
+                    None => assert!(types.is_empty(), "{case} {types:?}"),
+                }
+                pg.ts.stop().await;
+            }
         }
     }
 

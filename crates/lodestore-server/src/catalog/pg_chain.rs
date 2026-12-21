@@ -1302,22 +1302,20 @@ fn window_of(facts: &ChainFacts) -> Window {
     }
 }
 
-/// The first gap after the newest restorable base, on the timeline of that base's interval;
-/// `time_of` gives the time of a base by its number.
+/// The first gap after the newest restorable base, on the timeline the model restores it on;
+/// `time_of` gives the time of a base by its number. An interval names only the earliest base of
+/// its stretch of WAL, so the gap is found by the position where the base ends.
 fn newest_gap(window: &Window, time_of: impl Fn(u32) -> Option<i64>) -> Option<&Gap> {
     let newest = window
         .bases
         .iter()
         .filter(|base| base.state == BaseStateKind::Restorable)
         .max_by_key(|base| time_of(base.base))?;
-    let interval = window
-        .intervals
-        .iter()
-        .find(|interval| interval.base == newest.base)?;
+    let (stop, timeline) = (newest.stop_lsn?, newest.timeline?);
     window
         .gaps
         .iter()
-        .filter(|gap| gap.tli == interval.tli && gap.after_lsn >= interval.start_lsn)
+        .filter(|gap| gap.tli == timeline && gap.after_lsn >= stop)
         .min_by_key(|gap| gap.after_lsn)
 }
 
