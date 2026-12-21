@@ -97,6 +97,8 @@ function group(id: string, over: Partial<SourceGroup> = {}): SourceGroup {
 		version: "16",
 		unreachable: false,
 		shared_with: [],
+		server_id: null,
+		physical_policies: [],
 		...over,
 	};
 }

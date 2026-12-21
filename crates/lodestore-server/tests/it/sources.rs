@@ -451,6 +451,80 @@ async fn seed_snapshot(pool: &AnyPool, repo: &str, host: &str, source_ref: &str,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_tab_names_physical_clusters() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let pool = &ts.state().db.pool;
+        let host = enroll(&ts, &api, &repo, "db-04").await;
+
+        let mysql = DatabaseServer {
+            kind: DatabaseKind::Mysql as i32,
+            port: 3306,
+            version: "8.0.36".to_string(),
+            server_id: "6c3b2f5e-1111-4222-8333-444455556666".to_string(),
+            ..Default::default()
+        };
+        let unreachable = DatabaseServer {
+            kind: DatabaseKind::Postgres as i32,
+            port: 5433,
+            version: "14.2".to_string(),
+            unreachable: true,
+            ..Default::default()
+        };
+        let facts = SourceFacts {
+            databases: vec![
+                postgres_server(5432, "7000000000000000001", &[("app", 16384)]),
+                unreachable,
+                mysql,
+            ],
+            ..Default::default()
+        };
+        sources::record(ts.state(), &host.id, &facts, &mut None, now_ms())
+            .await
+            .unwrap();
+        set_capabilities(pool, &host.id, &["source:postgres", "source:mysql"]).await;
+
+        seed_policy(
+            pool,
+            &repo,
+            "pg-dump",
+            &host.id,
+            "  source:\n    type: postgres\n",
+        )
+        .await;
+        let body = sources_of(&api, &host.id).await;
+        let groups = body["groups"].as_array().unwrap();
+        let ids: Vec<_> = groups.iter().map(|g| g["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["mysql:3306", "postgres:5432", "postgres:5433"]);
+        assert_eq!(groups[1]["server_id"], "7000000000000000001");
+        assert_eq!(groups[1]["physical_policies"], serde_json::json!([]));
+
+        seed_policy(
+            pool,
+            &repo,
+            "pg-physical",
+            &host.id,
+            "  source:\n    type: postgres\n    mode: physical\n",
+        )
+        .await;
+        let body = sources_of(&api, &host.id).await;
+        let groups = body["groups"].as_array().unwrap();
+        assert_eq!(groups[1]["server_id"], "7000000000000000001");
+        assert_eq!(
+            groups[1]["physical_policies"],
+            serde_json::json!(["pg-physical"])
+        );
+        assert!(groups[0]["server_id"].is_null());
+        assert_eq!(groups[0]["physical_policies"], serde_json::json!([]));
+        assert!(groups[2]["server_id"].is_null());
+
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sources_tab_groups_databases_and_clones() {
     for backend in backends() {
         let ts = TestServer::start(&backend).await;

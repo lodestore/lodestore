@@ -53,6 +53,10 @@ pub struct SourceGroup {
     pub unreachable: bool,
     /// Names of other hosts whose agents found one of the same databases.
     pub shared_with: Vec<String>,
+    /// The system identifier of a PostgreSQL server, as `GET /api/v1/hosts/{id}/postgres/{sysid}/recovery-window` takes it; null for MySQL and MariaDB and for a server without one.
+    pub server_id: Option<String>,
+    /// Names of the policies of the host that back up this PostgreSQL server as a whole cluster with WAL (`mode: physical`); empty otherwise.
+    pub physical_policies: Vec<String>,
 }
 
 #[derive(Serialize, ToSchema, Debug, PartialEq, Eq)]
@@ -261,6 +265,7 @@ fn database_groups(found: &Discovery, ctx: &Context) -> (Vec<SourceGroup>, Vec<S
                 alert_open: false,
             });
         }
+        let postgres = server.kind == DbType::Postgres;
         groups.push(SourceGroup {
             id,
             source_type: source_type.to_string(),
@@ -268,6 +273,16 @@ fn database_groups(found: &Discovery, ctx: &Context) -> (Vec<SourceGroup>, Vec<S
             version: server.version.clone(),
             unreachable: server.unreachable,
             shared_with: shared.into_iter().collect(),
+            server_id: (postgres && !server.server_id.is_empty()).then(|| server.server_id.clone()),
+            physical_policies: if postgres {
+                ctx.protection(
+                    source_type,
+                    |s| matches!(s, Source::Postgres(d) if d.is_physical()),
+                )
+                .policies
+            } else {
+                Vec::new()
+            },
         });
     }
     (groups, items)
