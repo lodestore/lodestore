@@ -126,6 +126,54 @@ export const sources = {
 			},
 			loadFailed: "Couldn't load the recovery window",
 			retry: "Retry loading the recovery window",
+			archive: {
+				label: "WAL archive",
+				ok: (age: string) => `Configured · last segment ${age}`,
+				noneYet: "Configured · no segment archived yet",
+				nothingWaiting: "nothing waiting",
+				waiting: (n: number, age: string) => `${n} waiting, oldest ${age}`,
+				pgWalLabel: "pg_wal",
+				pgWal: (bytes: string, free?: number | null) =>
+					free == null ? bytes : `${bytes} · ${free}% of the disk free`,
+				spoolLabel: "Spool",
+				spool: (bytes: string, limit: string) => `${bytes} of ${limit}`,
+				noReport: "No report from the agent yet",
+				stale: (age: string) => `Reported ${age}`,
+			},
+			spoolSameFs: {
+				title: "Spool shares the file system with pg_wal",
+				body: [
+					"If the spool fills the disk, PostgreSQL stops accepting writes. Move ",
+					{ mono: "wal.spool_dir" },
+					" in ",
+					{ mono: "agent.yaml" },
+					" to a separate file system.",
+				] as Seg[],
+			},
+			pending: (n: number, time: string) =>
+				n === 1
+					? `1 WAL batch since ${time} is still being verified by the server.`
+					: `${n} WAL batches since ${time} are still being verified by the server.`,
+			timesHint:
+				"Times in the window are approximate: when PostgreSQL closed each WAL segment.",
+			notSetUp: {
+				title: "WAL archiving isn't set up, so base backups are refused",
+				body: (restart: boolean): Seg[] =>
+					restart
+						? [
+								"A base backup without archived WAL can't be restored. Run these as a superuser, then restart PostgreSQL: ",
+								{ mono: "archive_mode" },
+								" only takes effect after a restart.",
+							]
+						: [
+								"A base backup without archived WAL can't be restored. Run these as a superuser.",
+							],
+				reported: (age: string) => `Reported by the agent ${age}.`,
+				neverChanges:
+					"Lodestore never changes the PostgreSQL configuration itself.",
+				codeObject: "ALTER SYSTEM lines",
+			},
+			noBase: "No base backup yet. The first one runs on the policy schedule.",
 		},
 	},
 };

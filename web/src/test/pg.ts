@@ -233,6 +233,19 @@ export function archiveOk(over: Partial<ArchiveDto> = {}): ArchiveDto {
 	};
 }
 
+export const archiveNotSetUp = (over: Partial<ArchiveDto> = {}): ArchiveDto =>
+	archiveOk({
+		command_ok: false,
+		last_archived: null,
+		facts_age_s: 120,
+		alter_system_lines: [
+			"ALTER SYSTEM SET archive_mode = on;",
+			"ALTER SYSTEM SET archive_command = '/usr/local/bin/lodestore-agent wal-archive %p %f';",
+			"ALTER SYSTEM SET archive_timeout = '60s';",
+		],
+		...over,
+	});
+
 export const mockRecoveryWindow = (
 	hostId: string,
 	data: RecoveryWindowDto | number,

@@ -14,6 +14,7 @@ export function CodeBlock({
 	toastText = copy.common.copied,
 	disabled = false,
 	large = false,
+	wrap = true,
 	className,
 }: {
 	text: string;
@@ -22,6 +23,7 @@ export function CodeBlock({
 	toastText?: string;
 	disabled?: boolean;
 	large?: boolean;
+	wrap?: boolean;
 	className?: string;
 }) {
 	const [copied, setCopied] = useState(false);
@@ -52,7 +54,10 @@ export function CodeBlock({
 				aria-label={object}
 				tabIndex={0}
 				className={cn(
-					"m-0 rounded-md p-4 pr-32 font-mono wrap-anywhere whitespace-pre-wrap",
+					"m-0 rounded-md p-4 pr-32 font-mono",
+					wrap
+						? "wrap-anywhere whitespace-pre-wrap"
+						: "overflow-x-auto whitespace-pre",
 					large
 						? "text-lg tabular-nums tracking-[0.02em]"
 						: "text-[0.8125rem] leading-relaxed",

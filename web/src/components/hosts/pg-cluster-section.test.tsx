@@ -13,6 +13,8 @@ import { PgClusterSection } from "@/components/hosts/pg-cluster-section";
 import { formatMoment } from "@/lib/format";
 import { renderApp, useSignedIn } from "@/test/app";
 import {
+	archiveNotSetUp,
+	archiveOk,
 	at,
 	gap,
 	mockRecoveryWindow,
@@ -330,5 +332,207 @@ describe("timeline and gaps", () => {
 		const box = within(await section());
 		await box.findByText("Restorable from");
 		expect(box.queryByRole("status")).not.toBeInTheDocument();
+	});
+});
+
+describe("archive block", () => {
+	const open = async (window: RecoveryWindowDto) => {
+		await openSources([pgGroup()], window);
+		const el = await section();
+		await within(el).findByText("Restorable from");
+		return within(el);
+	};
+	const row = (box: ReturnType<typeof within>, label: string) =>
+		box.getByText(label).nextSibling;
+
+	it("states a healthy archive and its sizes", async () => {
+		const box = await open(recoveryWindow());
+		expect(row(box, "WAL archive")).toHaveTextContent(
+			"Configured · last segment 40 seconds ago · nothing waiting",
+		);
+		expect(row(box, "pg_wal")).toHaveTextContent(
+			"2.1 GiB · 71% of the disk free",
+		);
+		expect(row(box, "Spool")).toHaveTextContent("96 MiB of 8 GiB");
+		expect(
+			box.queryByText("Spool shares the file system with pg_wal"),
+		).not.toBeInTheDocument();
+	});
+
+	it("shows waiting segments in the warning colour, not red", async () => {
+		const box = await open(
+			recoveryWindow({
+				archive: archiveOk({ ready_count: 3, oldest_ready_age_s: 723 }),
+			}),
+		);
+		const waiting = box.getByText(/3 waiting, oldest 12\s+min 3\s+s/);
+		expect(waiting).toHaveClass("text-warning");
+		expect(waiting).not.toHaveClass("text-destructive");
+	});
+
+	it("says so when no segment was archived yet", async () => {
+		const box = await open(
+			recoveryWindow({ archive: archiveOk({ last_archived: null }) }),
+		);
+		expect(row(box, "WAL archive")).toHaveTextContent(
+			"Configured · no segment archived yet",
+		);
+	});
+
+	it("warns, without red, that the spool shares the file system", async () => {
+		const box = await open(
+			recoveryWindow({ archive: archiveOk({ spool_same_fs: true }) }),
+		);
+		const warning = box.getByRole("status");
+		expect(warning).toHaveTextContent(
+			"Spool shares the file system with pg_wal",
+		);
+		expect(warning).toHaveTextContent("wal.spool_dir in agent.yaml");
+		expect(warning.className).not.toContain("destructive");
+	});
+
+	it("says how many WAL batches the server is still verifying", async () => {
+		const since = formatMoment(PG_NOW - 40_000);
+		const two = await open(recoveryWindow({ pending_verification: 2 }));
+		expect(
+			two.getByText(
+				`2 WAL batches since ${since} are still being verified by the server.`,
+			),
+		).toBeInTheDocument();
+	});
+
+	it("uses the singular for one batch and says nothing for none", async () => {
+		const since = formatMoment(PG_NOW - 40_000);
+		const one = await open(recoveryWindow({ pending_verification: 1 }));
+		expect(
+			one.getByText(
+				`1 WAL batch since ${since} is still being verified by the server.`,
+			),
+		).toBeInTheDocument();
+	});
+
+	it("says nothing about verification when no batch waits, and always says the times are approximate", async () => {
+		const box = await open(recoveryWindow());
+		expect(box.queryByText(/still being verified/)).not.toBeInTheDocument();
+		expect(
+			box.getByText(
+				"Times in the window are approximate: when PostgreSQL closed each WAL segment.",
+			),
+		).toBeInTheDocument();
+	});
+
+	it("marks a stale report in the warning colour", async () => {
+		const box = await open(
+			recoveryWindow({ archive: archiveOk({ facts_age_s: 900 }) }),
+		);
+		expect(box.getByText("Reported 15 minutes ago")).toHaveClass(
+			"text-warning",
+		);
+	});
+
+	it("says there is no report yet and still shows the window", async () => {
+		const box = await open(recoveryWindow({ archive: null }));
+		expect(box.getByText("No report from the agent yet")).toBeInTheDocument();
+		expect(box.queryByText("WAL archive")).not.toBeInTheDocument();
+	});
+
+	it("shows the reason instead of the archive facts when the agent could not read them", async () => {
+		const box = await open(
+			recoveryWindow({
+				archive: archiveOk({
+					unavailable_reason: "pg_stat_archiver is not readable",
+				}),
+			}),
+		);
+		expect(
+			box.getByText("pg_stat_archiver is not readable"),
+		).toBeInTheDocument();
+		expect(box.queryByText("pg_wal")).not.toBeInTheDocument();
+	});
+});
+
+describe("archive not set up", () => {
+	it("replaces the facts with the ALTER SYSTEM lines and a restart note", async () => {
+		const window = recoveryWindow({
+			archive: archiveNotSetUp({ restart_needed: true }),
+		});
+		await openSources([pgGroup()], window);
+		const el = await section();
+		const box = within(el);
+		const alert = await box.findByRole("alert");
+
+		expect(alert).toHaveTextContent(
+			"WAL archiving isn't set up, so base backups are refused",
+		);
+		expect(alert).toHaveTextContent("then restart PostgreSQL: archive_mode");
+		const code = box.getByRole("region", { name: "ALTER SYSTEM lines" });
+		expect(code.textContent).toBe(
+			window.archive?.alter_system_lines.join("\n"),
+		);
+		expect(code.className).toContain("whitespace-pre ");
+		expect(code.className).not.toContain("whitespace-pre-wrap");
+		expect(alert).toHaveTextContent(
+			"Reported by the agent 2 minutes ago. Lodestore never changes the PostgreSQL configuration itself.",
+		);
+		expect(box.queryByText("Restorable from")).not.toBeInTheDocument();
+		expect(box.queryByText("WAL archive")).not.toBeInTheDocument();
+	});
+
+	it("leaves the restart out when none is needed", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({ archive: archiveNotSetUp({ restart_needed: false }) }),
+		);
+		const alert = await within(await section()).findByRole("alert");
+		expect(alert).not.toHaveTextContent("restart");
+	});
+
+	it("disables the restore button", async () => {
+		mockRecoveryWindow(ID, recoveryWindow({ archive: archiveNotSetUp() }));
+		renderSection(() => {});
+		await screen.findByText(
+			"WAL archiving isn't set up, so base backups are refused",
+		);
+		expect(
+			screen.getByRole("button", { name: "Restore to a moment" }),
+		).toBeDisabled();
+	});
+});
+
+describe("no base backup yet", () => {
+	const empty = () =>
+		recoveryWindow({
+			intervals: [],
+			gaps: [],
+			bases: [],
+			timeline: null,
+			timelines: [],
+			last_segment: null,
+		});
+
+	it("says so, offers a backup and shows no start", async () => {
+		server.use(
+			http.get(`/api/v1/hosts/${ID}/policies`, () =>
+				HttpResponse.json([{ name: "pg-physical" }]),
+			),
+		);
+		await openSources([pgGroup()], empty());
+		const box = within(await section());
+		await box.findByText(
+			"No base backup yet. The first one runs on the policy schedule.",
+		);
+		expect(box.getByText("Restorable from").nextSibling).toHaveTextContent("—");
+		await box.findByRole("button", { name: "Run backup" });
+	});
+
+	it("disables the restore button", async () => {
+		mockRecoveryWindow(ID, empty());
+		renderSection(() => {});
+		await screen.findByText(
+			"No base backup yet. The first one runs on the policy schedule.",
+		);
+		expect(
+			screen.getByRole("button", { name: "Restore to a moment" }),
+		).toBeDisabled();
 	});
 });
