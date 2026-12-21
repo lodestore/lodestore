@@ -3226,6 +3226,10 @@ async fn attest_verify_consolidation_holds_back_a_revocation() {
 /// shard comes back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attest_verify_consolidation_interleaves_with_verifications_and_gc() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
     for backend in backends() {
         let env = Env::new(&backend).await;
         env.upgrade().await;
@@ -3288,7 +3292,10 @@ async fn attest_verify_consolidation_interleaves_with_verifications_and_gc() {
                 Some("verified"),
                 "[{}] {job}: {:?}",
                 backend.name(),
-                env.column(job, "error_message").await
+                (
+                    env.column(job, "error_message").await,
+                    env.events(job, "verification_retry").await
+                )
             );
         }
         env.set_repository_column("attest_consolidated_at", None)
@@ -3708,6 +3715,10 @@ async fn spares_a_summary_being_written(backend: &common::Backend) {
 /// run: no honest attestation is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attest_verify_junk_removal_interleaves_with_verifications() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
     for backend in backends() {
         let env = Env::new(&backend).await;
         env.upgrade().await;
@@ -3757,7 +3768,10 @@ async fn attest_verify_junk_removal_interleaves_with_verifications() {
                 Some("verified"),
                 "[{}] {job}: {:?}",
                 backend.name(),
-                env.column(job, "error_message").await
+                (
+                    env.column(job, "error_message").await,
+                    env.events(job, "verification_retry").await
+                )
             );
             assert!(env.has_provenance(id).await, "[{}] {id}", backend.name());
         }
