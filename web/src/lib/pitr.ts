@@ -69,6 +69,27 @@ export function onPath(window: RecoveryWindowDto): {
 	};
 }
 
+export type GapRange = { gap: GapDto; from: number; to?: number };
+
+/**
+ * The server's `to_time` is the first segment after the hole, but restoring
+ * works again only from the next base backup: a gap ends where the next
+ * interval on the path starts, by LSN, and is open while there is none.
+ */
+export function gapRanges(window: RecoveryWindowDto): GapRange[] {
+	const { intervals, gaps } = onPath(window);
+	return gaps.map((gap) => {
+		const from = Date.parse(gap.from_time);
+		const before = lsnValue(gap.before_lsn);
+		const starts = intervals
+			.filter((i) => lsnValue(i.start_lsn) >= before)
+			.map((i) => Date.parse(i.start_time));
+		const to =
+			starts.length > 0 ? Math.max(from, Math.min(...starts)) : undefined;
+		return { gap, from, to };
+	});
+}
+
 export type MergedInterval = { from: number; to: number; switches: number[] };
 
 /** Adjacent intervals of different timelines read as one range; oldest first. */

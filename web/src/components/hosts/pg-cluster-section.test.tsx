@@ -265,6 +265,39 @@ describe("timeline and gaps", () => {
 		);
 	});
 
+	it("ends the gap in the alert and in the band label where restoring is possible again", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({
+				gaps: [gap({ from: at(14, 9, 12), to: at(14, 10) })],
+			}),
+		);
+		const box = within(await section());
+		expect(await box.findByRole("alert")).toHaveTextContent(
+			`Gap: ${formatMoment(at(14, 9, 12))} → ${formatMoment(at(15, 1))}`,
+		);
+		expect(
+			box.getByRole("img", { name: /^Recovery window/ }),
+		).toHaveAccessibleName(
+			expect.stringContaining(
+				`gap ${formatMoment(at(14, 9, 12))} to ${formatMoment(at(15, 1))}`,
+			),
+		);
+	});
+
+	it("reads a gap with no interval after it as up to now", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({
+				intervals: recoveryWindow().intervals.slice(0, 1),
+			}),
+		);
+		const box = within(await section());
+		expect(await box.findByRole("alert")).toHaveTextContent(
+			`Gap: ${formatMoment(at(14, 9, 12))} → now`,
+		);
+	});
+
 	it("explains a conflict and a timeline mismatch", async () => {
 		const window = recoveryWindow({
 			gaps: [

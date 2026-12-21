@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
-import { bandLayout, defaultScale } from "@/components/hosts/recovery-band";
+import { render } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import {
+	bandLayout,
+	defaultScale,
+	RecoveryBand,
+} from "@/components/hosts/recovery-band";
 import { formatMoment, formatMonthDay } from "@/lib/format";
 import {
 	at,
+	gap,
 	interval,
 	PG_NOW,
 	recoveryWindow,
@@ -55,6 +61,55 @@ describe("bandLayout", () => {
 		expect(bandLayout(recoveryWindow(), "week", PG_NOW).label).toBe(
 			`Recovery window: restorable ${formatMoment(PG_NOW - 7 * DAY)} to ${formatMoment(at(14, 9, 12))}, gap ${formatMoment(at(14, 9, 12))} to ${formatMoment(at(15, 1))}, restorable ${formatMoment(at(15, 1))} to now`,
 		);
+	});
+
+	it("draws a gap up to the next interval, not up to the first segment after the hole", () => {
+		const layout = bandLayout(
+			recoveryWindow({
+				gaps: [gap({ from: at(14, 9, 12), to: at(14, 10) })],
+			}),
+			"week",
+			PG_NOW,
+		);
+		const [, hole, after] = layout.ranges;
+		expect(hole.left + hole.width).toBeCloseTo(after.left);
+		expect(layout.label).toContain(
+			`gap ${formatMoment(at(14, 9, 12))} to ${formatMoment(at(15, 1))}`,
+		);
+	});
+
+	it("draws an open gap to the right edge and reads it as up to now", () => {
+		const layout = bandLayout(
+			recoveryWindow({
+				intervals: recoveryWindow().intervals.slice(0, 1),
+			}),
+			"week",
+			PG_NOW,
+		);
+		const hole = layout.ranges[1];
+		expect(hole.left + hole.width).toBeCloseTo(100);
+		expect(layout.label).toMatch(
+			new RegExp(`gap ${formatMoment(at(14, 9, 12))} to now$`),
+		);
+	});
+
+	it("keys two gaps clipped by the left edge apart", () => {
+		const error = vi.spyOn(console, "error");
+		const layout = bandLayout(
+			recoveryWindow({
+				gaps: [
+					gap({ from: at(14, 9, 12), to: at(14, 10) }),
+					gap({ from: at(14, 11), to: at(14, 12) }),
+				],
+				intervals: recoveryWindow().intervals.slice(1),
+			}),
+			"day",
+			at(15, 12),
+		);
+		expect(layout.ranges.filter((r) => r.kind === "gap")).toHaveLength(2);
+		render(<RecoveryBand layout={layout} />);
+		expect(error).not.toHaveBeenCalled();
+		error.mockRestore();
 	});
 
 	it("says nothing is restorable without intervals", () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	gapRanges,
 	isLive,
 	lsnValue,
 	mergedIntervals,
@@ -8,6 +9,7 @@ import {
 } from "@/lib/pitr";
 import {
 	at,
+	gap,
 	interval,
 	PG_NOW,
 	recoveryWindow,
@@ -85,6 +87,86 @@ describe("onPath", () => {
 	it("has nothing without a timeline when the window is ambiguous", () => {
 		const path = onPath({ ...recoveryWindowForked(), timeline: null });
 		expect(path).toEqual({ intervals: [], gaps: [] });
+	});
+});
+
+describe("gapRanges", () => {
+	const ends = (window: Parameters<typeof gapRanges>[0]) =>
+		gapRanges(window).map((r) => r.to);
+
+	it("ends each gap of the stand window at the next restorable interval", () => {
+		const stand = (time: string) => Date.parse(`2026-12-21T${time}Z`);
+		const range = (from: string, to: string, start: string, end: string) =>
+			interval({
+				from: stand(from),
+				to: stand(to),
+				start_lsn: start,
+				end_lsn: end,
+			});
+		const window = recoveryWindow({
+			timeline: 1,
+			timelines: [{ tli: 1, parent: null, switch_lsn: null, usable: true }],
+			intervals: [
+				range("20:17:38", "20:18:56.837", "0/4000100", "0/A000000"),
+				range("20:19:35", "20:27:39.039", "0/11000100", "0/6B000000"),
+				range("20:31:15", "20:48:19.265", "0/7E000100", "1/1F000000"),
+			],
+			gaps: [
+				gap({
+					from: stand("20:18:56.837"),
+					to: stand("20:19:01.267"),
+					after_lsn: "0/A000000",
+					before_lsn: "0/D000000",
+				}),
+				gap({
+					from: stand("20:27:39.039"),
+					to: stand("20:29:11.868"),
+					after_lsn: "0/6B000000",
+					before_lsn: "0/73000000",
+				}),
+			],
+		});
+		expect(ends(window)).toEqual([stand("20:19:35"), stand("20:31:15")]);
+	});
+
+	it("crosses a timeline switch to the interval of the child", () => {
+		expect(ends(recoveryWindowSwitchInGap())).toEqual([
+			at(15, 1),
+			at(16, 10, 5),
+		]);
+	});
+
+	it("leaves the other leaf of a fork out", () => {
+		const forked = recoveryWindowForked();
+		expect(ends(forked)).toEqual([at(15, 1)]);
+		const [first, , , other] = forked.intervals;
+		expect(ends({ ...forked, intervals: [first, other] })).toEqual([undefined]);
+	});
+
+	it("stays open without an interval after the gap", () => {
+		const window = recoveryWindow({
+			intervals: recoveryWindow().intervals.slice(0, 1),
+		});
+		expect(gapRanges(window)).toEqual([
+			{ gap: window.gaps[0], from: at(14, 9, 12), to: undefined },
+		]);
+	});
+
+	it("gives two gaps before one interval the same end", () => {
+		const window = recoveryWindow({
+			gaps: [
+				gap({ from: at(12, 1), to: at(12, 2) }),
+				gap({ from: at(13, 1), to: at(13, 2) }),
+			],
+		});
+		expect(ends(window)).toEqual([at(15, 1), at(15, 1)]);
+	});
+
+	it("never ends before it starts", () => {
+		const window = recoveryWindow({
+			gaps: [gap({ from: at(15, 2), to: at(15, 3) })],
+		});
+		expect(ends(window)).toEqual([at(15, 2)]);
 	});
 });
 

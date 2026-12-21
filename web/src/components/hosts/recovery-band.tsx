@@ -1,7 +1,7 @@
 import type { RecoveryWindowDto } from "@/api/gen/model";
 import { copy } from "@/copy";
 import { formatClock, formatMoment, formatMonthDay } from "@/lib/format";
-import { isLive, mergedIntervals, onPath } from "@/lib/pitr";
+import { gapRanges, isLive, mergedIntervals } from "@/lib/pitr";
 import { cn } from "@/lib/utils";
 
 const text = copy.sources.host.pg;
@@ -16,14 +16,24 @@ export type Tick = { left: number; label: string; edge: boolean };
 
 export type BandLayout = {
 	domain: [number, number];
-	ranges: { kind: "restorable" | "gap"; left: number; width: number }[];
+	ranges: {
+		kind: "restorable" | "gap";
+		from: number;
+		left: number;
+		width: number;
+	}[];
 	bases: number[];
 	switches: number[];
 	ticks: Tick[];
 	label: string;
 };
 
-type Span = { kind: "restorable" | "gap"; from: number; to: number };
+type Span = {
+	kind: "restorable" | "gap";
+	from: number;
+	to: number;
+	open?: boolean;
+};
 
 function domainOf(window: RecoveryWindowDto, scale: Scale, now: number) {
 	if (scale === "day") return [now - DAY_MS, now] as [number, number];
@@ -104,10 +114,11 @@ export function bandLayout(
 	const merged = mergedIntervals(window);
 	const spans: Span[] = [
 		...merged.map((m) => ({ kind: "restorable" as const, ...m })),
-		...onPath(window).gaps.map((g) => ({
+		...gapRanges(window).map(({ from, to }) => ({
 			kind: "gap" as const,
-			from: Date.parse(g.from_time),
-			to: Date.parse(g.to_time),
+			from,
+			to: to ?? now,
+			open: to === undefined,
 		})),
 	]
 		.filter((s) => s.to > start && s.from < end)
@@ -116,7 +127,10 @@ export function bandLayout(
 	const parts = spans.map((s) => {
 		const from = formatMoment(Math.max(s.from, start));
 		return s.kind === "gap"
-			? text.bandGap(from, formatMoment(Math.min(s.to, end)))
+			? text.bandGap(
+					from,
+					s.open ? text.axisNow : formatMoment(Math.min(s.to, end)),
+				)
 			: text.bandRestorable(
 					from,
 					isLive(Math.min(s.to, end), now)
@@ -128,6 +142,7 @@ export function bandLayout(
 		domain: [start, end],
 		ranges: spans.map((s) => ({
 			kind: s.kind,
+			from: s.from,
 			left: percent(s.from) * 100,
 			width: (percent(s.to) - percent(s.from)) * 100,
 		})),
@@ -158,7 +173,7 @@ export function RecoveryBand({ layout }: { layout: BandLayout }) {
 			>
 				{layout.ranges.map((r) => (
 					<div
-						key={`${r.kind}-${r.left}`}
+						key={`${r.kind}-${r.from}`}
 						className={
 							r.kind === "gap"
 								? `absolute inset-y-0 border-x-2 border-destructive ${hatch}`

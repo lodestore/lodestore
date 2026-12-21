@@ -25,7 +25,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
 import { formatBytes, formatDuration, formatMoment } from "@/lib/format";
-import { onPath, timelineSwitches } from "@/lib/pitr";
+import { gapRanges, onPath, timelineSwitches } from "@/lib/pitr";
 import { cn } from "@/lib/utils";
 
 const text = copy.sources.host.pg;
@@ -131,9 +131,7 @@ function Forked({ window }: { window: RecoveryWindowDto }) {
 
 function Gaps({ window }: { window: RecoveryWindowDto }) {
 	const [all, setAll] = useState(false);
-	const gaps = [...onPath(window).gaps].sort(
-		(a, b) => Date.parse(b.from_time) - Date.parse(a.from_time),
-	);
+	const gaps = gapRanges(window).sort((a, b) => b.from - a.from);
 	const shown = all ? gaps : gaps.slice(0, MAX_GAPS);
 	const reason = {
 		missing_segment: text.gap.missing,
@@ -142,7 +140,7 @@ function Gaps({ window }: { window: RecoveryWindowDto }) {
 	} as const;
 	return (
 		<>
-			{shown.map((gap) => (
+			{shown.map(({ gap, from, to }) => (
 				<Alert
 					key={`${gap.tli}-${gap.name}-${gap.from_time}`}
 					variant="destructive"
@@ -150,8 +148,8 @@ function Gaps({ window }: { window: RecoveryWindowDto }) {
 					<CircleX aria-hidden />
 					<AlertTitle>
 						{text.gap.title(
-							formatMoment(Date.parse(gap.from_time)),
-							formatMoment(Date.parse(gap.to_time)),
+							formatMoment(from),
+							to === undefined ? text.axisNow : formatMoment(to),
 						)}
 					</AlertTitle>
 					<AlertDescription>
