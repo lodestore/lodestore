@@ -227,6 +227,9 @@ describe("snapshots tab: WAL days", () => {
 		});
 		const table = await screen.findByRole("table");
 		await waitFor(() => expect(rowsOf(table)).toHaveLength(4));
+		await waitFor(() =>
+			expect(rowsOf(table)[0]).toHaveTextContent("WAL · postgres:5432"),
+		);
 		const [today, base, files, past] = rowsOf(table);
 		expect(today).toHaveTextContent(`${formatMoment(startOfToday)} → now`);
 		expect(today).toHaveTextContent("WAL · postgres:5432");
@@ -240,6 +243,35 @@ describe("snapshots tab: WAL days", () => {
 		expect(folded?.get("tz")).toBe(
 			Intl.DateTimeFormat().resolvedOptions().timeZone,
 		);
+	});
+
+	it("shows the cluster labels in full and still truncates other sources", async () => {
+		await openSnapshots({
+			items: [baseBackup(), snapshot()],
+			walDays: [walDay()],
+		});
+		const table = await screen.findByRole("table");
+		const all = (text: string) => within(table).getAllByText(text);
+		await waitFor(() =>
+			expect(all("postgres:5432 · base backup")).toHaveLength(2),
+		);
+		const cluster = [
+			...all("postgres:5432 · base backup"),
+			...all("WAL · postgres:5432"),
+			...all("862 batches · pg-physical"),
+		];
+		expect(cluster).toHaveLength(5);
+		for (const label of cluster) {
+			expect(label).not.toHaveClass("truncate");
+			expect(label).toHaveClass("whitespace-normal", "wrap-break-word");
+		}
+		const files = within(rowsOf(table)[2]);
+		for (const label of [
+			...files.getAllByText("etc"),
+			...files.getAllByText(sourceTypeLabel("files")),
+		]) {
+			expect(label).toHaveClass("truncate");
+		}
 	});
 
 	it("does not fold when a source type is selected", async () => {
