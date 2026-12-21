@@ -17408,17 +17408,32 @@
           "source_type",
           "port",
           "unreachable",
-          "shared_with"
+          "shared_with",
+          "physical_policies"
         ],
         "properties": {
           "id": {
             "type": "string",
             "description": "`<type>:<port>`."
           },
+          "physical_policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the policies of the host that back up this PostgreSQL server as a whole cluster with WAL (`mode: physical`); empty otherwise."
+          },
           "port": {
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The system identifier of a PostgreSQL server, as `GET /api/v1/hosts/{id}/postgres/{sysid}/recovery-window` takes it; null for MySQL and MariaDB and for a server without one."
           },
           "shared_with": {
             "type": "array",
