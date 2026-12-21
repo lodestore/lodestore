@@ -137,6 +137,7 @@ function mockDetail(detail: HostDetail, mocks: Mocks = {}) {
 				items: shown.slice((page - 1) * 50, page * 50),
 				page,
 				page_size: 50,
+				wal_days: [],
 				total: shown.length,
 				source_counts,
 			});
@@ -799,6 +800,7 @@ describe("Host page", () => {
 						items: page === 1 ? [makeSnapshot({ id: "00aaaaaaaaaaaa" })] : [],
 						page,
 						page_size: 50,
+						wal_days: [],
 						total: 1,
 						source_counts: [],
 					});
@@ -825,6 +827,7 @@ describe("Host page", () => {
 						items: [],
 						page: 1,
 						page_size: 50,
+						wal_days: [],
 						total: 0,
 						source_counts: [],
 					});
@@ -886,6 +889,7 @@ describe("Host page", () => {
 						items: [makeSnapshot()],
 						page: 1,
 						page_size: 50,
+						wal_days: [],
 						total: 1,
 						source_counts: [],
 					}),

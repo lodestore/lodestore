@@ -1,14 +1,20 @@
 import { keepPreviousData, useQueryClient } from "@tanstack/react-query";
 import { getRouteApi, Link } from "@tanstack/react-router";
-import { FolderOpen, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChevronRight, FolderOpen, Layers, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
 	getListHostSnapshotsQueryKey,
+	useHostSources,
 	useListHostSnapshots,
 	useSyncCatalog,
 } from "@/api/gen/endpoints";
-import type { HostDetail, SnapshotItem, SourceCount } from "@/api/gen/model";
+import type {
+	HostDetail,
+	SnapshotItem,
+	SourceCount,
+	WalDay,
+} from "@/api/gen/model";
 import { Illustration } from "@/components/brand/illustration";
 import { RelativeTime } from "@/components/relative-time";
 import { SnapshotActionsMenu } from "@/components/snapshots/snapshot-actions-menu";
@@ -50,11 +56,17 @@ import {
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
-import { formatBytes, formatCount } from "@/lib/format";
+import {
+	formatBytes,
+	formatCount,
+	formatMoment,
+	formatMonthDay,
+} from "@/lib/format";
 import {
 	parseSourceType,
 	SOURCE_TYPES,
 	type SourceType,
+	snapshotTypeIcon,
 	sourceTypeIcon,
 	sourceTypeLabel,
 } from "@/lib/source-type";
@@ -63,10 +75,15 @@ import { cn } from "@/lib/utils";
 const route = getRouteApi("/_app/hosts/$id");
 
 const SHORT_ID = 8;
+const TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const ALL = "all";
 const SOURCE_CAP = "max-w-36 @min-[1040px]:max-w-48";
 const SOURCE_CAP_MIXED =
 	"max-w-28 @min-[680px]:max-w-36 @min-[1040px]:max-w-48";
+// A cluster label wraps instead of truncating; the fixed width keeps the
+// column from shrinking to its longest word beside the Contents column.
+const CLUSTER_LABEL = "min-w-0 whitespace-normal wrap-break-word";
+const CLUSTER_CAP = "w-36 @min-[1040px]:w-48";
 const REFRESH_MS = 15_000;
 const FROM_680 = "hidden @min-[680px]:table-cell";
 const FROM_840 = "hidden @min-[840px]:table-cell";
@@ -76,6 +93,8 @@ const SOURCE_FLEX =
 	"w-full max-w-0 @min-[680px]:w-auto @min-[680px]:max-w-none";
 const PAD = "px-2 @min-[680px]:px-4";
 const PAD_STATUS = "px-1 @min-[680px]:px-4";
+const NESTED = "pl-8 @min-[680px]:pl-8";
+const COLUMNS = 8;
 const STATUS_ICON =
 	"[&_[data-status]>span]:sr-only @min-[680px]:[&_[data-status]>span]:not-sr-only";
 
@@ -179,7 +198,7 @@ function SourceTypeFilter({
 }
 
 function TypeIcon({ type }: { type: string }) {
-	const Icon = sourceTypeIcon[type as SourceType] ?? sourceTypeIcon.files;
+	const Icon = snapshotTypeIcon(type);
 	return <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />;
 }
 
@@ -214,6 +233,340 @@ function SkeletonRows() {
 	));
 }
 
+const sysidOf = (ref?: string | null) => ref?.split("/")[1];
+
+function rowLabel(snapshot: SnapshotItem, ports: Map<string, number>) {
+	if (snapshot.source_type === "postgres-cluster") {
+		const sysid = sysidOf(snapshot.source_ref);
+		return copy.snapshots.wal.base(
+			sysid === undefined ? undefined : ports.get(sysid),
+			snapshot.source_label,
+		);
+	}
+	return snapshot.source_label ?? sourceTypeLabel(snapshot.source_type);
+}
+
+function SnapshotRow({
+	snapshot,
+	hostId,
+	labelled,
+	showFiles,
+	ports,
+	nested = false,
+	onAction,
+}: {
+	snapshot: SnapshotItem;
+	hostId: string;
+	labelled: boolean;
+	showFiles: string;
+	ports: Map<string, number>;
+	nested?: boolean;
+	onAction: (action: SnapshotAction) => void;
+}) {
+	const label = rowLabel(snapshot, ports);
+	const cluster = snapshot.source_type === "postgres-cluster";
+	const labelText = cluster ? (
+		<span className={CLUSTER_LABEL}>{label}</span>
+	) : (
+		<Truncated text={label} className="min-w-0" />
+	);
+	return (
+		<TableRow className="h-12">
+			<TableCell className={cn("text-sm", PAD, nested && NESTED)}>
+				<RelativeTime value={new Date(snapshot.time)} />
+				{labelled && (
+					<span className="mt-1 flex max-w-40 items-center gap-2 font-semibold @min-[680px]:hidden">
+						<TypeIcon type={snapshot.source_type} />
+						{labelText}
+					</span>
+				)}
+			</TableCell>
+			<TableCell
+				className={cn("font-mono text-sm", PAD, FROM_680)}
+				title={snapshot.id}
+			>
+				{snapshot.id.slice(0, SHORT_ID)}
+			</TableCell>
+			<TableCell
+				className={cn(
+					"text-sm font-semibold",
+					PAD,
+					labelled ? FROM_680 : SOURCE_FLEX,
+				)}
+			>
+				<div
+					className={cn(
+						"flex flex-col items-start py-1",
+						labelled
+							? cn("gap-0", cluster ? CLUSTER_CAP : SOURCE_CAP_MIXED)
+							: "gap-1",
+					)}
+				>
+					{labelled && (
+						<span className="flex max-w-full items-center gap-2">
+							<TypeIcon type={snapshot.source_type} />
+							{labelText}
+						</span>
+					)}
+					<Truncated
+						text={source(snapshot)}
+						className={
+							labelled
+								? "max-w-full font-normal text-muted-foreground"
+								: SOURCE_CAP
+						}
+					/>
+					{snapshot.policy_deleted && <PolicyDeletedBadge />}
+				</div>
+			</TableCell>
+			<TableCell className={cn("w-full max-w-0 px-4 text-sm", FROM_920)}>
+				<Truncated text={contents(snapshot)} className="font-mono" />
+			</TableCell>
+			<TableCell
+				className={cn("px-4 text-right text-sm tabular-nums", FROM_840)}
+			>
+				{formatBytes(snapshot.stats.bytes_total)}
+			</TableCell>
+			<TableCell
+				className={cn("px-4 text-right text-sm tabular-nums", showFiles)}
+			>
+				{formatCount(fileTotal(snapshot))}
+			</TableCell>
+			<TableCell className={PAD_STATUS}>
+				<div className={cn("flex flex-wrap items-center gap-1", STATUS_ICON)}>
+					<ProvenanceBadge snapshot={snapshot} />
+					{snapshot.suspicious && <SuspiciousBadge snapshot={snapshot} />}
+					{snapshot.incomplete ? (
+						<StatusBadge status="warning">
+							{copy.snapshots.incomplete}
+						</StatusBadge>
+					) : (
+						<StatusBadge status="success">
+							{copy.snapshots.complete}
+						</StatusBadge>
+					)}
+				</div>
+			</TableCell>
+			<TableCell className={cn("@min-[840px]:min-w-48", PAD)}>
+				<div className="flex items-center justify-end gap-1">
+					<Button asChild variant="outline" size="sm">
+						<Link
+							to="/restore"
+							search={{ host: hostId, snapshot: snapshot.id }}
+							aria-label={copy.snapshots.browseFilesFor(
+								snapshot.id.slice(0, SHORT_ID),
+							)}
+						>
+							<FolderOpen aria-hidden className="@min-[840px]:hidden" />
+							<span className="sr-only @min-[840px]:not-sr-only">
+								{copy.snapshots.browseFiles}
+							</span>
+						</Link>
+					</Button>
+					<SnapshotActionsMenu snapshot={snapshot} onAction={onAction} />
+				</div>
+			</TableCell>
+		</TableRow>
+	);
+}
+
+function WalDayRow({
+	day,
+	hostId,
+	labelled,
+	showFiles,
+	ports,
+	onAction,
+}: {
+	day: WalDay;
+	hostId: string;
+	labelled: boolean;
+	showFiles: string;
+	ports: Map<string, number>;
+	onAction: (snapshot: SnapshotItem, action: SnapshotAction) => void;
+}) {
+	const [open, setOpen] = useState(false);
+	const [page, setPage] = useState(1);
+	const now = Date.now();
+	const title =
+		now >= day.from && now < day.to
+			? copy.snapshots.wal.today(formatMoment(day.from))
+			: formatMonthDay(day.from);
+	const port = ports.get(day.sysid);
+	const source = copy.snapshots.wal.row(port);
+	const nested = useListHostSnapshots(
+		hostId,
+		{
+			source_type: "postgres-wal",
+			source_ref: day.source_ref,
+			from: day.from,
+			to: day.to,
+			page,
+		},
+		{
+			query: {
+				enabled: open,
+				placeholderData: keepPreviousData,
+				refetchInterval: REFRESH_MS,
+				refetchIntervalInBackground: false,
+			},
+		},
+	);
+	const batches = nested.data;
+	const first = batches ? (batches.page - 1) * batches.page_size : 0;
+	const lastPage = batches
+		? Math.max(1, Math.ceil(batches.total / batches.page_size))
+		: 1;
+
+	return (
+		<>
+			<TableRow className="h-12">
+				<TableCell className={cn("text-sm whitespace-normal", PAD)}>
+					<div className="flex items-center gap-1">
+						<Button
+							type="button"
+							variant="ghost"
+							size="icon-sm"
+							aria-expanded={open}
+							aria-label={
+								open
+									? copy.snapshots.wal.collapse(title)
+									: copy.snapshots.wal.expand(title)
+							}
+							onClick={() => {
+								setOpen(!open);
+								setPage(1);
+							}}
+						>
+							<ChevronRight
+								aria-hidden
+								className={cn("transition-transform", open && "rotate-90")}
+							/>
+						</Button>
+						{title}
+					</div>
+					{labelled && (
+						<span className="mt-1 flex max-w-40 items-center gap-2 font-semibold @min-[680px]:hidden">
+							<Layers
+								aria-hidden
+								className="size-4 shrink-0 text-muted-foreground"
+							/>
+							<span className={CLUSTER_LABEL}>{source}</span>
+						</span>
+					)}
+				</TableCell>
+				<TableCell className={cn(PAD, FROM_680)} />
+				<TableCell
+					className={cn(
+						"text-sm font-semibold",
+						PAD,
+						labelled ? FROM_680 : SOURCE_FLEX,
+					)}
+				>
+					<div
+						className={cn("flex flex-col items-start gap-0 py-1", CLUSTER_CAP)}
+					>
+						<span className="flex max-w-full items-center gap-2">
+							<Layers
+								aria-hidden
+								className="size-4 shrink-0 text-muted-foreground"
+							/>
+							<span className={CLUSTER_LABEL}>{source}</span>
+						</span>
+						<span
+							className={cn(
+								CLUSTER_LABEL,
+								"max-w-full font-normal text-muted-foreground",
+							)}
+						>
+							{copy.snapshots.wal.batchesOf(day.batches, day.policy_name)}
+						</span>
+					</div>
+				</TableCell>
+				<TableCell className={cn("px-4", FROM_920)} />
+				<TableCell
+					className={cn("px-4 text-right text-sm tabular-nums", FROM_840)}
+				>
+					{formatBytes(day.bytes_total)}
+				</TableCell>
+				<TableCell className={cn("px-4", showFiles)} />
+				<TableCell className={PAD_STATUS} />
+				<TableCell className={PAD} />
+			</TableRow>
+			{open && batches === undefined && nested.isError && (
+				<TableRow>
+					<TableCell colSpan={COLUMNS} className={cn(PAD, NESTED)}>
+						<div className="flex items-center justify-between gap-4 text-sm">
+							{copy.snapshots.loadFailed}
+							<Button
+								type="button"
+								variant="secondary"
+								size="sm"
+								onClick={() => nested.refetch()}
+							>
+								{copy.errors.retry}
+							</Button>
+						</div>
+					</TableCell>
+				</TableRow>
+			)}
+			{open && batches === undefined && !nested.isError && (
+				<TableRow aria-hidden className="h-12">
+					<TableCell colSpan={COLUMNS} className={cn(PAD, NESTED)}>
+						<Skeleton className="h-4 w-48 max-w-full" />
+					</TableCell>
+				</TableRow>
+			)}
+			{open &&
+				batches?.items.map((snapshot) => (
+					<SnapshotRow
+						key={snapshot.id}
+						nested
+						snapshot={snapshot}
+						hostId={hostId}
+						labelled={labelled}
+						showFiles={showFiles}
+						ports={ports}
+						onAction={(next) => onAction(snapshot, next)}
+					/>
+				))}
+			{open && batches !== undefined && batches.total > 0 && (
+				<TableRow>
+					<TableCell colSpan={COLUMNS} className={cn(PAD, NESTED)}>
+						<div className="flex items-center justify-between">
+							<p className="text-xs text-muted-foreground">
+								{copy.snapshots.wal.showing(
+									first + 1,
+									first + batches.items.length,
+									batches.total,
+								)}
+							</p>
+							<div className="flex gap-2">
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={page <= 1}
+									onClick={() => setPage(page - 1)}
+								>
+									{copy.jobs.previous}
+								</Button>
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={page >= lastPage}
+									onClick={() => setPage(page + 1)}
+								>
+									{copy.jobs.next}
+								</Button>
+							</div>
+						</div>
+					</TableCell>
+				</TableRow>
+			)}
+		</>
+	);
+}
+
 export function SnapshotsTable({ host }: { host: HostDetail }) {
 	const queryClient = useQueryClient();
 	const [page, setPage] = useState(1);
@@ -225,7 +578,11 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 	}>();
 	const query = useListHostSnapshots(
 		host.id,
-		{ page, source_type: type },
+		{
+			page,
+			source_type: type,
+			...(type === undefined && { fold_wal: true, tz: TIME_ZONE }),
+		},
 		{
 			query: {
 				placeholderData: keepPreviousData,
@@ -241,9 +598,48 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 		? Math.max(1, Math.ceil(data.total / data.page_size))
 		: 1;
 
+	const walDays = data?.wal_days ?? [];
+	const postgres =
+		walDays.length > 0 ||
+		(data?.items.some((i) => i.source_type === "postgres-cluster") ?? false);
+	const sources = useHostSources(host.id, {
+		query: {
+			enabled: postgres,
+			refetchInterval: REFRESH_MS,
+			refetchIntervalInBackground: false,
+		},
+	});
+	const ports = useMemo(
+		() =>
+			new Map(
+				(sources.data?.groups ?? []).flatMap((g) =>
+					g.server_id != null ? [[g.server_id, g.port] as const] : [],
+				),
+			),
+		[sources.data],
+	);
+	const rows = useMemo(
+		() =>
+			[
+				...(data?.items ?? []).map((snapshot) => ({
+					kind: "snapshot" as const,
+					at: snapshot.received_at,
+					snapshot,
+				})),
+				...(data?.wal_days ?? []).map((day) => ({
+					kind: "wal" as const,
+					at: day.last_received_at,
+					day,
+				})),
+			].sort((a, b) => b.at - a.at),
+		[data],
+	);
+	const empty = data !== undefined && data.total === 0 && walDays.length === 0;
+
 	const counts = data?.source_counts ?? [];
 	const several = counts.length > 1;
-	const labelled = counts.some((c) => c.source_type !== "files");
+	const labelled =
+		walDays.length > 0 || counts.some((c) => c.source_type !== "files");
 	const showFiles = labelled ? FROM_1040 : FROM_920;
 
 	function selectType(next: SourceType | undefined) {
@@ -341,7 +737,7 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 				</Alert>
 			)}
 
-			{data?.total === 0 && (
+			{empty && (
 				<Empty className="py-24">
 					<EmptyHeader>
 						<Illustration
@@ -356,7 +752,7 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 				</Empty>
 			)}
 
-			{(query.isPending || (data !== undefined && data.total > 0)) && (
+			{(query.isPending || (data !== undefined && !empty)) && (
 				<div className="@container overflow-hidden rounded-lg border bg-card">
 					<Table>
 						<TableHeader className="bg-muted">
@@ -397,140 +793,33 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 							{data === undefined ? (
 								<SkeletonRows />
 							) : (
-								data.items.map((snapshot) => (
-									<TableRow key={snapshot.id} className="h-12">
-										<TableCell className={cn("text-sm", PAD)}>
-											<RelativeTime value={new Date(snapshot.time)} />
-											{labelled && (
-												<span className="mt-1 flex max-w-44 items-center gap-2 font-semibold @min-[680px]:hidden">
-													<TypeIcon type={snapshot.source_type} />
-													<Truncated
-														text={
-															snapshot.source_label ??
-															sourceTypeLabel(snapshot.source_type)
-														}
-														className="min-w-0"
-													/>
-												</span>
-											)}
-										</TableCell>
-										<TableCell
-											className={cn("font-mono text-sm", PAD, FROM_680)}
-											title={snapshot.id}
-										>
-											{snapshot.id.slice(0, SHORT_ID)}
-										</TableCell>
-										<TableCell
-											className={cn(
-												"text-sm font-semibold",
-												PAD,
-												labelled ? FROM_680 : SOURCE_FLEX,
-											)}
-										>
-											<div
-												className={cn(
-													"flex flex-col items-start py-1",
-													labelled ? cn("gap-0", SOURCE_CAP_MIXED) : "gap-1",
-												)}
-											>
-												{labelled && (
-													<span className="flex max-w-full items-center gap-2">
-														<TypeIcon type={snapshot.source_type} />
-														<Truncated
-															text={
-																snapshot.source_label ??
-																sourceTypeLabel(snapshot.source_type)
-															}
-															className="min-w-0"
-														/>
-													</span>
-												)}
-												<Truncated
-													text={source(snapshot)}
-													className={
-														labelled
-															? "max-w-full font-normal text-muted-foreground"
-															: SOURCE_CAP
-													}
-												/>
-												{snapshot.policy_deleted && <PolicyDeletedBadge />}
-											</div>
-										</TableCell>
-										<TableCell
-											className={cn("w-full max-w-0 px-4 text-sm", FROM_920)}
-										>
-											<Truncated
-												text={contents(snapshot)}
-												className="font-mono"
-											/>
-										</TableCell>
-										<TableCell
-											className={cn(
-												"px-4 text-right text-sm tabular-nums",
-												FROM_840,
-											)}
-										>
-											{formatBytes(snapshot.stats.bytes_total)}
-										</TableCell>
-										<TableCell
-											className={cn(
-												"px-4 text-right text-sm tabular-nums",
-												showFiles,
-											)}
-										>
-											{formatCount(fileTotal(snapshot))}
-										</TableCell>
-										<TableCell className={PAD_STATUS}>
-											<div
-												className={cn(
-													"flex flex-wrap items-center gap-1",
-													STATUS_ICON,
-												)}
-											>
-												<ProvenanceBadge snapshot={snapshot} />
-												{snapshot.suspicious && (
-													<SuspiciousBadge snapshot={snapshot} />
-												)}
-												{snapshot.incomplete ? (
-													<StatusBadge status="warning">
-														{copy.snapshots.incomplete}
-													</StatusBadge>
-												) : (
-													<StatusBadge status="success">
-														{copy.snapshots.complete}
-													</StatusBadge>
-												)}
-											</div>
-										</TableCell>
-										<TableCell className={cn("@min-[840px]:min-w-48", PAD)}>
-											<div className="flex items-center justify-end gap-1">
-												<Button asChild variant="outline" size="sm">
-													<Link
-														to="/restore"
-														search={{ host: host.id, snapshot: snapshot.id }}
-														aria-label={copy.snapshots.browseFilesFor(
-															snapshot.id.slice(0, SHORT_ID),
-														)}
-													>
-														<FolderOpen
-															aria-hidden
-															className="@min-[840px]:hidden"
-														/>
-														<span className="sr-only @min-[840px]:not-sr-only">
-															{copy.snapshots.browseFiles}
-														</span>
-													</Link>
-												</Button>
-												<SnapshotActionsMenu
-													snapshot={snapshot}
-													onAction={(next) =>
-														setAction({ snapshot, action: next })
-													}
-												/>
-											</div>
-										</TableCell>
-									</TableRow>
-								))
+								rows.map((row) =>
+									row.kind === "snapshot" ? (
+										<SnapshotRow
+											key={row.snapshot.id}
+											snapshot={row.snapshot}
+											hostId={host.id}
+											labelled={labelled}
+											showFiles={showFiles}
+											ports={ports}
+											onAction={(next) =>
+												setAction({ snapshot: row.snapshot, action: next })
+											}
+										/>
+									) : (
+										<WalDayRow
+											key={`${row.day.source_ref}:${row.day.day}`}
+											day={row.day}
+											hostId={host.id}
+											labelled={labelled}
+											showFiles={showFiles}
+											ports={ports}
+											onAction={(snapshot, next) =>
+												setAction({ snapshot, action: next })
+											}
+										/>
+									),
+								)
 							)}
 						</TableBody>
 					</Table>

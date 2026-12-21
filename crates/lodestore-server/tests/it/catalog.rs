@@ -154,6 +154,16 @@ async fn catalog_sync_finds_direct_snapshot() {
                 .contains("data-host-a")
         );
         assert_eq!(items[0]["stats"]["files_new"], 1);
+        assert!(items[0]["source_ref"].is_null());
+        let stored: i64 = sqlx::query("SELECT bytes_total FROM snapshots WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .try_get("bytes_total")
+            .unwrap();
+        assert!(stored > 0);
+        assert_eq!(stored, items[0]["stats"]["bytes_total"].as_i64().unwrap());
 
         assert_eq!(sync(&api, &repo).await["added"], 0);
         ts.stop().await;

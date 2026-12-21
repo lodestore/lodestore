@@ -1,7 +1,11 @@
 ---
 title: PostgreSQL physical backups and WAL archiving
-description: Back up whole PostgreSQL clusters with base backups and a continuous WAL archive, see the recovery window over the API, and turn the archive off safely.
+description: Back up whole PostgreSQL clusters with base backups and a continuous WAL archive, see the recovery window in the web interface and over the API, and turn the archive off safely.
 ---
+
+import ThemeImage from '../../../../components/site/ThemeImage.astro';
+import pgWindowLight from '../../../../assets/media/pg-recovery-window.light.webp';
+import pgWindowDark from '../../../../assets/media/pg-recovery-window.dark.webp';
 
 A policy of type `postgres` with `mode: physical` backs up whole PostgreSQL clusters instead of single databases. The agent takes a base backup of the data directory and every tablespace on the schedule of the policy, and PostgreSQL hands each finished write-ahead log (WAL) file to the agent through `archive_command` all the time in between. Both go into the repository of the host. The server reads them back, checks them and works out the recovery window of each cluster: which base backups are restorable and up to which position the WAL reaches. Dumps of single databases are described in [PostgreSQL](/docs/guides/postgresql/); the source keys `postgres-cluster/<sysid>` and `postgres-wal/<sysid>` are in [ADR 0007](/docs/adr/0007-source-model/).
 
@@ -97,9 +101,27 @@ curl -H "Authorization: Bearer $LODESTORE_TOKEN" \
 - `timeline` and `ambiguous_timeline`: the window follows the timeline whose data reaches furthest. When two timelines both have WAL of their own after they split, `ambiguous_timeline` is true and `leaves` lists both.
 - `archive`: what the agent measured of the archiving of the cluster: whether the settings point at the agent, `alter_system_lines` when they do not, the number and age of `.ready` files, the size of `pg_wal` and the free space of its filesystem, the spool and the last refusals.
 
-A WAL batch counts in the window only once the server has checked and signed it. A batch the server cannot check yet, for example because the storage is unreachable, is tried again every 10 minutes until the check runs; it does not fail after an hour, because the agent has already let go of its files. The server computes the window when it is read: by this endpoint and by retention after a base backup, from the newest facts. Writing a batch does not compute it, so a batch costs the same whatever the length of the stream. The alerts read the stored window and compute it again at most once a minute for each cluster.
+A WAL batch counts in the window only once the server has checked and signed it. A batch the server cannot check yet, for example because the storage is unreachable, is tried again every 10 minutes until the check runs; it does not fail after an hour, because the agent has already let go of its files. The server computes the window when it is read: by this endpoint, by the list of sources of a host and by retention after a base backup, from the newest facts. Writing a batch does not compute it, so a batch costs the same whatever the length of the stream. The alerts read the stored window and compute it again at most once a minute for each cluster.
 
 The times of the window are approximate. A time is the moment PostgreSQL closed a WAL segment file, never a timestamp from inside the WAL, so use it to find a region, not an exact second. All fields are in the [API reference](/docs/reference/api/#recovery-window).
+
+## In the web interface
+
+The same facts are on the **Sources** tab of the host page. Each cluster that a `physical` policy covers has a section titled with its port and version, for example `postgres:5432 · PostgreSQL 16.16`, with the line "Whole cluster with WAL" and the name of the policy. The table of sources under the sections shows the databases of such a cluster as protected while the archive works and there is a restorable base backup; the full conditions are in [Sources found on a host](/docs/guides/policies/#sources-found-on-a-host).
+
+<ThemeImage light={pgWindowLight} dark={pgWindowDark} alt="The PostgreSQL cluster section of the Sources tab. Under the title postgres:5432 · PostgreSQL 16.16 are the facts Restorable from, Restorable to, Gaps (2) and Base backups (3), then a Recovery window bar with scale buttons 24 h, 7 days and All. Green stretches are restorable, two hatched stretches are gaps and thin marks are base backups. Below the bar are two gap notices with red headings that name the missing WAL segment, the state of the WAL archive, pg_wal and the spool, and a warning that the spool shares the file system with pg_wal." />
+
+- **Restorable from**, **Restorable to**, **Gaps**, **Base backups** and **Timeline** summarise the [recovery window](#the-recovery-window). **Restorable to** is shown as how long ago it was, and **Timeline** appears once the window has switched timelines.
+- The **Recovery window** bar draws the restorable stretches, the gaps, the base backups and the timeline switches. The buttons **24 h**, **7 days** and **All** set its scale.
+- Each gap has a notice, "Gap: from → to", that names the missing WAL segment and says that moments in this range can't be restored and that the next base backup closes the gap. A gap lasts until the end of the next base backup from which you can restore again, and ends at "now" while there is none. When two timelines both continue after a fork, a notice says which one the window shows.
+- **WAL archive**, **pg_wal** and **Spool** show what the agent last measured: whether the settings point at the agent, the age of the last archived segment, what is waiting, the size of `pg_wal` and the space left on its disk. "Spool shares the file system with pg_wal" warns when the spool and `pg_wal` sit on one file system, because a full spool then stops PostgreSQL from accepting writes; move `wal.spool_dir` in `agent.yaml` to a separate one.
+- When the cluster has no archive set up, the section says "WAL archiving isn't set up, so base backups are refused" and lists the `ALTER SYSTEM` lines to run as a superuser, with a **Copy** button. Lodestore never changes the PostgreSQL configuration itself; you run the lines and restart PostgreSQL, because `archive_mode` takes effect only after a restart.
+
+The times are approximate here too: "Times in the window are approximate: when PostgreSQL closed each WAL segment." They are a way to find a region of the bar, not an exact second, see [above](#the-recovery-window).
+
+On the **Snapshots** tab the WAL of a day is one row, "WAL · postgres:5432", with the number of batches and the policy, for example "56 batches · pg-physical", so a busy cluster does not bury the base backups. The row of the current day shows its range as "Dec 21, 00:00 → now". Open it to see the batches, 50 to a page, and close it again. Base backups are ordinary rows, named "postgres:5432 · base backup". On the **Jobs** page the jobs that archive WAL carry the label "WAL archive" and have no **Run again** button, because the archiver runs them as PostgreSQL hands over files.
+
+In the [policy form](/docs/guides/policies/) the choice **PostgreSQL backup mode** has two options. **Each database as a dump** is the default. **Whole cluster with WAL** saves `mode: physical`; the schedule then sets when base backups run, and WAL is archived continuously whatever the schedule.
 
 ## Alerts
 

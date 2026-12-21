@@ -48,11 +48,14 @@ const detail: HostDetail = {
 	source_types: [],
 };
 
+// One time for all, so that the table keeps the order the tests give.
+const TAKEN_AT = Date.now() - 7_200_000;
+
 function makeSnapshot(over: Partial<SnapshotItem> = {}): SnapshotItem {
 	return {
 		id: ID,
 		hostname: "web-1",
-		time: Date.now() - 7_200_000,
+		time: TAKEN_AT,
 		paths: ["/etc"],
 		tags: [],
 		policy_name: "etc",
@@ -108,6 +111,7 @@ function mockHost(items: SnapshotItem[]) {
 				items,
 				page: 1,
 				page_size: 50,
+				wal_days: [],
 				total: items.length,
 			}),
 		),
@@ -367,6 +371,7 @@ describe("Host snapshots: delete", () => {
 					items,
 					page: 1,
 					page_size: 50,
+					wal_days: [],
 					total: items.length,
 				}),
 			),
@@ -647,6 +652,7 @@ describe("Host snapshots: instance label", () => {
 					items,
 					page: 1,
 					page_size: 50,
+					wal_days: [],
 					total: items.length,
 					source_counts,
 				}),

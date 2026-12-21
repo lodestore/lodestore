@@ -10,6 +10,8 @@ import {
 	formatDuration,
 	formatDurationShort,
 	formatMode,
+	formatMoment,
+	formatMonthDay,
 	formatRate,
 	formatSlot,
 	formatTimeLeft,
@@ -56,6 +58,12 @@ describe("snapshot date formatters", () => {
 
 	it("formats the time of day as HH:mm", () => {
 		expect(formatClock(at(2026, 9, 14, 7, 5))).toBe("07:05");
+	});
+
+	it("formats a moment as month, day and time of day", () => {
+		const ms = Date.UTC(2026, 11, 11, 1, 0);
+		expect(formatMoment(ms)).toBe(`${formatMonthDay(ms)}, ${formatClock(ms)}`);
+		expect(formatMoment(at(2026, 11, 11, 1, 0))).toBe("Dec 11, 01:00");
 	});
 
 	it("names today and yesterday and prints other days in full", () => {
