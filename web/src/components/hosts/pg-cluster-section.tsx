@@ -269,7 +269,7 @@ function NotSetUp({ archive, now }: { archive: ArchiveDto; now: Date }) {
 		<Alert>
 			<CircleX aria-hidden className="text-destructive" />
 			<AlertTitle className="text-destructive">{n.title}</AlertTitle>
-			<AlertDescription className="flex min-w-0 flex-col gap-2 text-foreground">
+			<AlertDescription className="flex min-w-0 flex-col gap-2 text-foreground [&_p:not(:last-child)]:mb-0">
 				<p>
 					<Rich
 						parts={n.body(
