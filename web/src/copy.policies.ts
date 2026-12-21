@@ -165,6 +165,16 @@ export const policies = {
 				guestColumn: "Guest",
 				truncatedHint: "Use a pool or tags to include the rest.",
 			},
+			pgMode: {
+				label: "PostgreSQL backup mode",
+				dump: "Each database as a dump",
+				dumpHint: "Restore one database at a time, to the moment of the dump",
+				physical: "Whole cluster with WAL",
+				physicalHint:
+					"Restore the cluster to any moment. Needs WAL archiving set up on the server",
+				scheduleHint:
+					"The schedule sets when base backups run. WAL is archived continuously, whatever the schedule. All clusters found on matching hosts are included.",
+			},
 			databases: {
 				label: { postgres: "Databases", mysql: "Schemas" },
 				column: { postgres: "Database", mysql: "Schema" },
