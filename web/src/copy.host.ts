@@ -40,6 +40,9 @@ export const hostBackup = {
 	},
 } as const;
 
+const walBatches = (n: number) =>
+	`${new Intl.NumberFormat("en").format(n)} ${n === 1 ? "batch" : "batches"}`;
+
 const unverifiedTip =
 	"Not linked to a server job. Nothing signed this snapshot, so it may not come from the host it names: it is never the latest, retention ignores it and it cannot be restored in place.";
 
@@ -67,6 +70,22 @@ export const snapshots = {
 		all: "All",
 		label: "Source type",
 		selectValue: (label: string, n: number) => `Source type: ${label} (${n})`,
+	},
+	wal: {
+		row: (port?: number) =>
+			port != null ? `WAL · postgres:${port}` : "WAL · PostgreSQL cluster",
+		batches: walBatches,
+		batchesOf: (n: number, policy?: string | null) =>
+			policy ? `${walBatches(n)} · ${policy}` : walBatches(n),
+		today: (from: string) => `${from} → now`,
+		base: (port?: number, label?: string | null) =>
+			port != null
+				? `postgres:${port} · base backup`
+				: `${label ?? "PostgreSQL cluster"} · base backup`,
+		expand: (day: string) => `Show the WAL batches of ${day}`,
+		collapse: (day: string) => `Hide the WAL batches of ${day}`,
+		showing: (from: number, to: number, total: number) =>
+			`Showing ${from}–${to} of ${total}`,
 	},
 	browseFiles: "Browse files",
 	browseFilesFor: (id: string) => `Browse files in snapshot ${id}`,
