@@ -52,8 +52,7 @@ pub async fn reconcile(
     let silenced = silences(state, now_ms).await?;
     let mut tx = state
         .db
-        .pool
-        .begin()
+        .begin_write()
         .await
         .context("starting a transaction")?;
     let rows =

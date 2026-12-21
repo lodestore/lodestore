@@ -97,31 +97,66 @@ async fn writer_deadline_no_snapshot_after_expiry() {
     assert_eq!(count(&store, "snapshots/").await, 0);
 }
 
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn writer_deadline_interrupts_walk() {
     let tmp = tempfile::tempdir().unwrap();
     let store = init_repo(&tmp.path().join("repo")).await;
+    let twin = LocalFsStore::new(tmp.path().join("twin"));
+    copy_dir(&tmp.path().join("repo"), &tmp.path().join("twin"));
     let src = tmp.path().join("src");
     fs::create_dir(&src).unwrap();
     let total = 2usize << 20;
     fs::write(src.join("a.bin"), random_bytes(total)).unwrap();
     fs::write(src.join("b.bin"), random_bytes(total + 1)).unwrap();
 
-    let slept = Cell::new(false);
-    let started = Cell::new(0u32);
-    let err = writer(&store)
+    let timer = Instant::now();
+    let full = writer(&twin)
         .await
         .backup(
             std::slice::from_ref(&src),
             BackupOptions {
-                deadline: after(Duration::from_millis(200)),
+                deadline: after(HOUR),
+                ..Default::default()
+            },
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    let limit = (timer.elapsed() * 4).max(Duration::from_millis(200));
+
+    let first_added = Cell::new(0u64);
+    let started = Cell::new(0u32);
+    let slept = Cell::new(false);
+    let mut w = writer(&store).await;
+    let deadline = Deadline::starting_now(limit);
+    let err = w
+        .backup(
+            std::slice::from_ref(&src),
+            BackupOptions {
+                deadline: Some(deadline),
                 ..Default::default()
             },
             &|p| {
+                first_added.set(p.bytes_added);
                 if p.starting {
                     started.set(started.get() + 1);
                 } else if p.bytes_added > 0 && !slept.replace(true) {
-                    std::thread::sleep(Duration::from_millis(300));
+                    while !deadline.expired() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             },
         )
@@ -129,6 +164,7 @@ async fn writer_deadline_interrupts_walk() {
         .unwrap_err();
     assert!(matches!(err, Error::DeadlineExceeded { .. }), "{err:?}");
     assert_eq!(started.get(), 1, "the second file was not started");
+    assert!(first_added.get() > 0);
     assert_eq!(count(&store, "snapshots/").await, 0);
     assert!(
         count(&store, "packs/").await > 0,
@@ -147,9 +183,10 @@ async fn writer_deadline_interrupts_walk() {
         )
         .await
         .unwrap();
-    assert!(
-        again.stats.bytes_added < total as u64 + (1 << 20),
-        "the first file was already indexed"
+    assert_eq!(
+        again.stats.bytes_added + first_added.get(),
+        full.stats.bytes_added,
+        "what the interrupted run stored is not stored again"
     );
     assert_eq!(count(&store, "snapshots/").await, 1);
 }
