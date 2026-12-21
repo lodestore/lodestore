@@ -112,4 +112,5 @@ mod verify_diff;
 mod vm_api;
 mod vm_catalog;
 mod vm_parent_table;
+mod wal_days;
 mod wal_jobs;

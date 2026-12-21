@@ -40,8 +40,11 @@ pub mod pg_chain;
 pub mod retention;
 pub mod vm;
 pub mod vm_api;
+pub mod wal_days;
 
 use self::actions::{SuspicionDto, suspicion_from_row};
+use self::wal_days::WalDay;
+use lodestore_policy::jiff::tz::TimeZone;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(300);
 const SYNC_START_DELAY: Duration = Duration::from_secs(60);
@@ -55,7 +58,7 @@ const READ_CONCURRENCY: usize = 8;
 pub(crate) const SNAPSHOT_COLUMNS: &str = "id, time_ms, hostname, paths_json, tags_json, \
      policy_name, stdin_name, job_id, parent_id, incomplete, errors_total, warnings_total, \
      stats_json, received_at, suspicious, suspicious_by, suspicious_reason, suspicious_at, \
-     anomaly_json, unverified_reason, verified_by, source_type, source_label, CAST(CASE WHEN policy_name IS NOT NULL AND NOT EXISTS \
+     anomaly_json, unverified_reason, verified_by, source_type, source_ref, source_label, CAST(CASE WHEN policy_name IS NOT NULL AND NOT EXISTS \
      (SELECT 1 FROM policies p WHERE p.name = snapshots.policy_name) THEN 1 ELSE 0 END AS BIGINT) \
      AS policy_deleted, \
      CAST(CASE WHEN EXISTS (SELECT 1 FROM vm_snapshot_disks d WHERE d.snapshot_id = snapshots.id \
@@ -377,9 +380,9 @@ async fn insert_snapshot(
         "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
          tags_json, policy_name, stdin_name, job_id, parent_id, incomplete, errors_total, \
          warnings_total, stats_json, agent_id_claim, discovered_at, received_at, received_exact, \
-         source_type, source_ref, source_label, origin) \
+         source_type, source_ref, source_label, bytes_total, origin) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-         $18, $19, $20, $21, $22, (SELECT CASE WHEN j.stdin_name IS NOT NULL OR j.source = 'cli' THEN 'stdin' ELSE j.origin END \
+         $18, $19, $20, $21, $22, $23, (SELECT CASE WHEN j.stdin_name IS NOT NULL OR j.source = 'cli' THEN 'stdin' ELSE j.origin END \
          FROM jobs j WHERE j.id = $10)) \
          ON CONFLICT (id) DO NOTHING",
     )
@@ -415,6 +418,7 @@ async fn insert_snapshot(
     .bind(source_type)
     .bind(source_ref)
     .bind(source_label)
+    .bind(clamp(stats.bytes_total))
     .execute(&state.db.pool)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -1267,6 +1271,8 @@ pub struct SnapshotItem {
     pub verified_by: Option<String>,
     /// What the snapshot backs up: `files`, `proxmox-vm`, `proxmox-ct`, `postgres`, `postgres-cluster`, `postgres-wal`, `mysql` or `image`.
     pub source_type: String,
+    /// The instance key of the source, like `postgres-wal/<sysid>`; null for `files`.
+    pub source_ref: Option<String>,
     /// Human label of the source instance, taken from the signed source; null for `files`.
     pub source_label: Option<String>,
     pub policy_deleted: bool,
@@ -1307,6 +1313,8 @@ pub struct SnapshotPage {
     pub page_size: u64,
     /// Snapshot counts of the host by source type, in the order files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql, image; only types the host has. Not narrowed by `source_type`.
     pub source_counts: Vec<SourceCount>,
+    /// With `fold_wal`, the WAL batches whose day ends on this page, one row per cluster and calendar day in `tz`; empty otherwise.
+    pub wal_days: Vec<WalDay>,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -1316,6 +1324,16 @@ pub struct PageQuery {
     pub page: Option<u64>,
     /// Only snapshots of this source type: files, proxmox-vm, proxmox-ct, postgres, postgres-cluster, postgres-wal, mysql or image.
     pub source_type: Option<String>,
+    /// Fold the `postgres-wal` batches out of `items` and `total` into `wal_days`, one row per cluster and calendar day. Needs `tz`; ignored with `source_type`.
+    pub fold_wal: Option<bool>,
+    /// IANA time zone, like `Europe/Kyiv`, in which `fold_wal` cuts days.
+    pub tz: Option<String>,
+    /// Only snapshots of this source instance, like `postgres-wal/<sysid>`.
+    pub source_ref: Option<String>,
+    /// With `source_ref`, only snapshots taken at or after this time, in milliseconds.
+    pub from: Option<i64>,
+    /// With `source_ref`, only snapshots taken before this time, in milliseconds.
+    pub to: Option<i64>,
 }
 
 pub(crate) fn parse_source_type(text: &str) -> Result<SourceType, ApiError> {
@@ -1402,11 +1420,40 @@ pub(crate) fn item_from_row(row: &sqlx::any::AnyRow) -> Result<SnapshotItem, Api
         unverified_reason: row.try_get("unverified_reason")?,
         verified_by: row.try_get("verified_by")?,
         source_type: row.try_get("source_type")?,
+        source_ref: Some(row.try_get::<String, _>("source_ref")?).filter(|r| !r.is_empty()),
         source_label: row.try_get("source_label")?,
         policy_deleted: row.try_get::<i64, _>("policy_deleted")? != 0,
         unreliable: row.try_get::<i64, _>("vm_unreliable")? != 0,
         vm: vm_brief(row)?,
     })
+}
+
+enum FilterArg<'a> {
+    Text(&'a str),
+    Int(i64),
+}
+
+fn add_filter<'a>(
+    filter: &mut String,
+    args: &mut Vec<FilterArg<'a>>,
+    sql: &str,
+    arg: FilterArg<'a>,
+) {
+    args.push(arg);
+    filter.push_str(&sql.replace('?', &format!("${}", args.len() + 1)));
+}
+
+fn bind_filter<'q>(
+    mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>,
+    args: &[FilterArg<'q>],
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments> {
+    for arg in args {
+        query = match arg {
+            FilterArg::Text(text) => query.bind(*text),
+            FilterArg::Int(n) => query.bind(*n),
+        };
+    }
+    query
 }
 
 #[utoipa::path(
@@ -1419,7 +1466,7 @@ pub(crate) fn item_from_row(row: &sqlx::any::AnyRow) -> Result<SnapshotItem, Api
     responses(
         (status = 200, description = "Snapshots of the host, newest first", body = SnapshotPage),
         (status = 404, description = "Unknown host", body = ErrorBody),
-        (status = 422, description = "Unknown source type", body = ErrorBody),
+        (status = 422, description = "Unknown source type or time zone, fold_wal without tz, from after to, or from/to without source_ref", body = ErrorBody),
     )
 )]
 async fn list_host_snapshots(
@@ -1440,35 +1487,122 @@ async fn list_host_snapshots(
         .map(parse_source_type)
         .transpose()?
         .map(SourceType::as_str);
-    let filter = if source_type.is_some() {
-        " AND source_type = $2"
-    } else {
-        ""
-    };
-    let mut count = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) AS n FROM snapshots WHERE host_id = $1{filter}"
-    )))
-    .bind(&id);
-    let (limit, offset) = if source_type.is_some() {
-        ("$3", "$4")
-    } else {
-        ("$2", "$3")
-    };
-    let mut select = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE host_id = $1{filter} \
-         ORDER BY received_at DESC, id DESC LIMIT {limit} OFFSET {offset}"
-    )))
-    .bind(&id);
-    if let Some(kind) = source_type {
-        count = count.bind(kind);
-        select = select.bind(kind);
+    if (query.from.is_some() || query.to.is_some()) && query.source_ref.is_none() {
+        return Err(ApiError::Validation("from and to need source_ref.".into()));
     }
+    if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
+        return Err(ApiError::Validation("from must not be after to.".into()));
+    }
+    let fold_tz = if query.fold_wal == Some(true) && source_type.is_none() {
+        let name = query
+            .tz
+            .as_deref()
+            .ok_or_else(|| ApiError::Validation("fold_wal needs tz.".into()))?;
+        Some(
+            TimeZone::get(name)
+                .map_err(|_| ApiError::Validation(format!("Unknown time zone \"{name}\".")))?,
+        )
+    } else {
+        None
+    };
+    let mut filter = String::new();
+    if fold_tz.is_some() {
+        filter.push_str(" AND source_type <> 'postgres-wal'");
+    }
+    let mut args = Vec::new();
+    if let Some(kind) = source_type {
+        add_filter(
+            &mut filter,
+            &mut args,
+            " AND source_type = ?",
+            FilterArg::Text(kind),
+        );
+    }
+    if let Some(source_ref) = &query.source_ref {
+        add_filter(
+            &mut filter,
+            &mut args,
+            " AND source_ref = ?",
+            FilterArg::Text(source_ref),
+        );
+    }
+    if let Some(from) = query.from {
+        add_filter(
+            &mut filter,
+            &mut args,
+            " AND time_ms >= ?",
+            FilterArg::Int(from),
+        );
+    }
+    if let Some(to) = query.to {
+        add_filter(
+            &mut filter,
+            &mut args,
+            " AND time_ms < ?",
+            FilterArg::Int(to),
+        );
+    }
+    let count = bind_filter(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) AS n FROM snapshots WHERE host_id = $1{filter}"
+        )))
+        .bind(&id),
+        &args,
+    );
+    let (limit, offset) = (args.len() + 2, args.len() + 3);
+    let select = bind_filter(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE host_id = $1{filter} \
+             ORDER BY received_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}"
+        )))
+        .bind(&id),
+        &args,
+    );
     let total: i64 = count.fetch_one(&state.db.pool).await?.try_get("n")?;
     let rows = select
         .bind(PAGE_SIZE)
         .bind(clamp(page - 1).saturating_mul(PAGE_SIZE))
         .fetch_all(&state.db.pool)
         .await?;
+    let wal_days = match &fold_tz {
+        Some(tz) => {
+            let total = total.max(0) as u64;
+            let size = PAGE_SIZE as u64;
+            let past_last = page >= 2 && (page - 1).saturating_mul(size) >= total;
+            // A day lands on the page whose half-open received_at window holds its last batch.
+            let boundary = |position: u64| {
+                let at = args.len() + 2;
+                let query = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT received_at FROM snapshots WHERE host_id = $1{filter} \
+                     ORDER BY received_at DESC, id DESC LIMIT 1 OFFSET ${at}"
+                )))
+                .bind(&id);
+                bind_filter(query, &args)
+                    .bind(clamp(position))
+                    .fetch_optional(&state.db.pool)
+            };
+            let upper = if page >= 2 {
+                boundary((page - 1) * size - 1).await?
+            } else {
+                None
+            };
+            let lower = if page.saturating_mul(size) >= total {
+                None
+            } else {
+                boundary(page * size - 1).await?
+            };
+            let bound = |row: Option<sqlx::any::AnyRow>| {
+                row.map(|r| r.try_get::<i64, _>("received_at")).transpose()
+            };
+            let (lower, upper) = (bound(lower)?, bound(upper)?);
+            if past_last || (page >= 2 && upper.is_none()) {
+                Vec::new()
+            } else {
+                wal_days::wal_days(&state.db.pool, &id, tz, lower, upper).await?
+            }
+        }
+        None => Vec::new(),
+    };
     let mut source_counts = sqlx::query(
         "SELECT source_type, COUNT(*) AS n FROM snapshots WHERE host_id = $1 GROUP BY source_type",
     )
@@ -1498,6 +1632,7 @@ async fn list_host_snapshots(
         page,
         page_size: PAGE_SIZE as u64,
         source_counts,
+        wal_days,
     }))
 }
 

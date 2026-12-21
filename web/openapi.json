@@ -2169,6 +2169,53 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "fold_wal",
+            "in": "query",
+            "description": "Fold the `postgres-wal` batches out of `items` and `total` into `wal_days`, one row per cluster and calendar day. Needs `tz`; ignored with `source_type`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "tz",
+            "in": "query",
+            "description": "IANA time zone, like `Europe/Kyiv`, in which `fold_wal` cuts days.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source_ref",
+            "in": "query",
+            "description": "Only snapshots of this source instance, like `postgres-wal/<sysid>`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "With `source_ref`, only snapshots taken at or after this time, in milliseconds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "With `source_ref`, only snapshots taken before this time, in milliseconds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -2193,7 +2240,7 @@
             }
           },
           "422": {
-            "description": "Unknown source type",
+            "description": "Unknown source type or time zone, fold_wal without tz, from after to, or from/to without source_ref",
             "content": {
               "application/json": {
                 "schema": {
@@ -17018,6 +17065,13 @@
             ],
             "description": "Human label of the source instance, taken from the signed source; null for `files`."
           },
+          "source_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The instance key of the source, like `postgres-wal/<sysid>`; null for `files`."
+          },
           "source_type": {
             "type": "string",
             "description": "What the snapshot backs up: `files`, `proxmox-vm`, `proxmox-ct`, `postgres`, `postgres-cluster`, `postgres-wal`, `mysql` or `image`."
@@ -17094,7 +17148,8 @@
           "total",
           "page",
           "page_size",
-          "source_counts"
+          "source_counts",
+          "wal_days"
         ],
         "properties": {
           "items": {
@@ -17124,6 +17179,13 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "wal_days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WalDay"
+            },
+            "description": "With `fold_wal`, the WAL batches whose day ends on this page, one row per cluster and calendar day in `tz`; empty otherwise."
           }
         }
       },
@@ -18421,6 +18483,79 @@
             "format": "int64",
             "description": "Chunks of the compared disks; `result` says nothing about the ones beyond `checked`.",
             "minimum": 0
+          }
+        }
+      },
+      "WalDay": {
+        "type": "object",
+        "description": "The WAL batches of one cluster in one calendar day.",
+        "required": [
+          "source_ref",
+          "sysid",
+          "day",
+          "from",
+          "to",
+          "first_time",
+          "last_time",
+          "last_received_at",
+          "batches",
+          "bytes_total"
+        ],
+        "properties": {
+          "batches": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of batches in the whole day.",
+            "minimum": 0
+          },
+          "bytes_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sum of the sizes of the batches of the day, in bytes.",
+            "minimum": 0
+          },
+          "day": {
+            "type": "string",
+            "description": "The calendar day, `YYYY-MM-DD`, in the requested time zone."
+          },
+          "first_time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Time of the earliest batch of the day, in milliseconds."
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Start of the day in milliseconds; with `to`, the range to expand the day."
+          },
+          "last_received_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the server received the last batch of the day, in milliseconds."
+          },
+          "last_time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Time of the latest batch of the day, in milliseconds."
+          },
+          "policy_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_ref": {
+            "type": "string",
+            "description": "The instance key of the cluster, like `postgres-wal/<sysid>`."
+          },
+          "sysid": {
+            "type": "string",
+            "description": "The system identifier of the cluster."
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Start of the next day in milliseconds; the day is 23 or 25 hours long across a clock change."
           }
         }
       },
