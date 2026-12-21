@@ -356,6 +356,41 @@ fn bloated_servers() -> Vec<DatabaseServer> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adv_source_facts_first_list_is_stored_without_waiting() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let pool = &ts.state().db.pool;
+        let host = enroll(&ts, &api, &repo, "pve-late").await;
+        let agent = Fake::connect(&ts, &host, vec![]).await;
+
+        agent.send(AgentBody::Heartbeat(Heartbeat::default())).await;
+        let opened = wait_until(Duration::from_secs(10), || async {
+            sqlx::query("SELECT facts_json FROM agents WHERE id = $1")
+                .bind(&host.id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+                .try_get::<Option<String>, _>(0)
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        assert!(
+            opened,
+            "[{}] the first heartbeat was not stored",
+            backend.name()
+        );
+
+        heartbeat(&agent, facts(vec![guest(101, SHARED_UUID)])).await;
+        wait_stored(pool, &host.id, |d| d.proxmox.is_some()).await;
+        drop(agent);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adv_source_facts_are_bounded() {
     for backend in backends() {
         let ts = TestServer::start(&backend).await;

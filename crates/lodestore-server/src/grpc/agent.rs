@@ -502,6 +502,8 @@ impl Agent for AgentService {
 
         tokio::spawn(async move {
             let mut last_write: Option<Instant> = None;
+            // The first source list of a session does not wait out SEEN_WRITE_INTERVAL; at most one early write.
+            let mut sources_written = false;
             let mut last_sources: Option<Discovery> = None;
             let mut last_marks: Vec<(String, u64, bool)> = Vec::new();
             loop {
@@ -533,9 +535,13 @@ impl Agent for AgentService {
                             let marks = pg_archive_marks(&hb);
                             let changed = marks != last_marks;
                             last_marks = marks;
-                            if last_write.is_none_or(|t| t.elapsed() >= SEEN_WRITE_INTERVAL) {
+                            let first_sources = !sources_written && hb.source_facts.is_some();
+                            if first_sources
+                                || last_write.is_none_or(|t| t.elapsed() >= SEEN_WRITE_INTERVAL)
+                            {
                                 write_seen(&state, &agent_id, Some(&hb), &mut last_sources).await;
                                 last_write = Some(Instant::now());
+                                sources_written |= hb.source_facts.is_some();
                             } else if changed {
                                 record_pg_archive(&state, &agent_id, &hb).await;
                             }
