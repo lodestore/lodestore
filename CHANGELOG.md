@@ -145,6 +145,7 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - A list of sources that is over the size limit is not stored and counts as unknown; tags past the limit and over-long cluster or node names mark the list as cut short.
 - The agent runs `mysql` with `--local-infile=0` and treats a locked account like a refused login, so it does not retry at every scan. A PostgreSQL database whose name is longer than 64 bytes or is not valid UTF-8 is no longer reported under a cut name, and the saved ids of containers past the report limit are kept.
 - `agent.sock` and the new `wal.sock` no longer share a staging directory when the agent binds them at start; one of them could fail with "File exists" and, for the WAL socket, stay unbound for up to five minutes.
+- An SFTP storage or agent key of type ECDSA P-256 whose private scalar starts with a zero byte (about one key in 256 made by `ssh-keygen`) is accepted; it was refused as "not an OpenSSH private key".
 
 ### Security
 

@@ -1497,6 +1497,51 @@ mod tests {
             .collect()
     }
 
+    /// OpenSSH writes the P-256 scalar as an mpint without leading zeros, so
+    /// about one key in 256 carries 31 bytes.
+    #[test]
+    fn sftp_ecdsa_key_with_a_short_scalar_parses() {
+        use russh::keys::signature::{Signer, Verifier};
+        let key = parse_private_key(SHORT_SCALAR_P256).unwrap();
+        assert_eq!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256
+            }
+        );
+        let signature: russh::keys::ssh_key::Signature = key.try_sign(b"session").unwrap();
+        Verifier::verify(key.public_key(), b"session", &signature).unwrap();
+    }
+
+    #[test]
+    fn sftp_key_with_a_passphrase_is_refused() {
+        let error = parse_private_key(ENCRYPTED_ED25519)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("encrypted"), "{error}");
+    }
+
+    const ENCRYPTED_ED25519: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAStG4ybT\n\
+zimCw3wyarAIZxAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIMCEv27vy9OYfg3x\n\
+ug58BlE/rPWGjJjgc62dUD+fd+tVAAAAkJatU+dFQ7v3GX60RZuin+C97xB7y6yb7beHYb\n\
+Zin58uQt+X15Sqa6kfQ32vqgdf7JsvF42Xw9WdUdV/gOWEhaj2vpdXumFk9JrZQWlA6jJs\n\
+e2p/ZwcqjjzBO7VDOB8Pb24NMv0QyC7L4D4I7Biwmkek1uSYZk1VpKLw4JhBSzD45CfwJQ\n\
+Cb1JLU5yOSrN5ICQ==\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+
+    const SHORT_SCALAR_P256: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS\n\
+1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRf/wsXzZsnVOJUUgSP2VvbSX/kUf5S\n\
+CSF0Ftly5fBY1BCRfPFoDLt1NPJrvudPIsH0aAIz06NxF3ZTd2UIHgPJAAAAqKxo4o+saO\n\
+KPAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBF//CxfNmydU4lRS\n\
+BI/ZW9tJf+RR/lIJIXQW2XLl8FjUEJF88WgMu3U08mu+508iwfRoAjPTo3EXdlN3ZQgeA8\n\
+kAAAAfEyjuXeWUpv7msidZgfGP/xN7uKbH9rGvNJaQlBVk1gAAAAxzaG9ydC1zY2FsYXIB\n\
+AgMEBQ==\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+
     #[test]
     fn endpoint_parsing() {
         assert_eq!(parse_endpoint("host").unwrap(), ("host".into(), 22));
