@@ -455,6 +455,17 @@ fn guest_config_network() {
 }
 
 #[test]
+fn guest_config_network_value_with_space_is_dropped() {
+    let f = filter("net0: name=eth1,gw6=fe80::1 ,tag=40\n");
+    assert_eq!(
+        f.text,
+        "net0: name=eth1,tag=40\nunprivileged: 1\nonboot: 0\n"
+    );
+    assert_eq!(reasons(&f, "net0"), [("gw6=fe80::1 ", DropReason::Network)]);
+    assert_eq!(filter(&f.text).text, f.text);
+}
+
+#[test]
 fn guest_config_identity() {
     let uid = "abcdefghijklmnopqrst";
     assert_eq!(

@@ -703,7 +703,7 @@ fn filter_net(
         match k.as_str() {
             "hwaddr" => {}
             "firewall" => firewall = parse_boolean(&v) == Some(true),
-            _ if NET_KEEP.contains(&k.as_str()) => {
+            _ if NET_KEEP.contains(&k.as_str()) && !has_space(&v) => {
                 keep.insert(k, v);
             }
             _ => extra.push(Dropped::new(key, &format!("{k}={v}"), DropReason::Network)),
