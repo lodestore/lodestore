@@ -1,11 +1,14 @@
 import type { RecoveryWindowDto } from "@/api/gen/model";
 import { copy } from "@/copy";
-import { formatMoment } from "@/lib/format";
+import { formatClock, formatMoment, formatMonthDay } from "@/lib/format";
 import { isLive, mergedIntervals, onPath } from "@/lib/pitr";
+import { cn } from "@/lib/utils";
 
 const text = copy.sources.host.pg;
 
 const DAY_MS = 86_400_000;
+const HOURS_STEP = 6;
+const MAX_INTERIOR = 6;
 
 export type Scale = "day" | "week" | "all";
 
@@ -27,6 +30,61 @@ function domainOf(window: RecoveryWindowDto, scale: Scale, now: number) {
 	if (scale === "week") return [now - 7 * DAY_MS, now] as [number, number];
 	const first = mergedIntervals(window)[0]?.from;
 	return [first ?? now - 7 * DAY_MS, now] as [number, number];
+}
+
+/** Below a week of history the whole window is shown, not the last seven days. */
+export function defaultScale(window: RecoveryWindowDto, now: number): Scale {
+	const first = mergedIntervals(window)[0]?.from;
+	return first != null && now - first >= 7 * DAY_MS ? "week" : "all";
+}
+
+const nextHours = (ms: number) => {
+	const d = new Date(ms);
+	d.setMinutes(0, 0, 0);
+	d.setHours(d.getHours() + HOURS_STEP - (d.getHours() % HOURS_STEP));
+	return d.getTime();
+};
+
+const nextDays = (ms: number, step: number, first: boolean) => {
+	const d = new Date(ms);
+	if (first) d.setHours(0, 0, 0, 0);
+	d.setDate(d.getDate() + (first ? 1 : step));
+	return d.getTime();
+};
+
+function ticksOf(start: number, end: number, scale: Scale): Tick[] {
+	const span = end - start;
+	const hourly = scale === "day" || (scale === "all" && span < 2 * DAY_MS);
+	const step = scale === "all" ? Math.ceil(span / DAY_MS / MAX_INTERIOR) : 1;
+	const left = (ms: number) => ((ms - start) / span) * 100;
+	const ticks: Tick[] = [
+		{
+			left: 0,
+			label: hourly ? formatClock(start) : formatMonthDay(start),
+			edge: true,
+		},
+	];
+	let previous = start;
+	for (
+		let ms = hourly ? nextHours(start) : nextDays(start, step, true);
+		ms < end;
+		ms = hourly ? nextHours(ms) : nextDays(ms, step, false)
+	) {
+		if (left(ms) < 8 || left(ms) > 92) continue;
+		const sameMonth = new Date(ms).getMonth() === new Date(previous).getMonth();
+		ticks.push({
+			left: left(ms),
+			label: hourly
+				? formatClock(ms)
+				: sameMonth
+					? String(new Date(ms).getDate())
+					: formatMonthDay(ms),
+			edge: false,
+		});
+		previous = ms;
+	}
+	ticks.push({ left: 100, label: text.axisNow, edge: true });
+	return ticks;
 }
 
 /**
@@ -82,7 +140,7 @@ export function bandLayout(
 			.flatMap((m) => m.switches)
 			.filter(inside)
 			.map((ms) => percent(ms) * 100),
-		ticks: [],
+		ticks: ticksOf(start, end, scale),
 		label: parts.length > 0 ? text.bandLabel(parts) : text.bandEmpty,
 	};
 }
@@ -124,6 +182,55 @@ export function RecoveryBand({ layout }: { layout: BandLayout }) {
 					/>
 				))}
 			</div>
+			<div className="relative h-5 text-sm text-muted-foreground tabular-nums">
+				{layout.ticks.map((tick) => (
+					<span
+						key={tick.left}
+						className={cn(
+							"absolute whitespace-nowrap",
+							tick.left === 100 && "-translate-x-full",
+							tick.left > 0 && tick.left < 100 && "-translate-x-1/2",
+							!tick.edge && "hidden @min-[680px]:block",
+						)}
+						style={{ left: `${tick.left}%` }}
+					>
+						{tick.label}
+					</span>
+				))}
+			</div>
 		</div>
+	);
+}
+
+export function BandLegend() {
+	const item = "flex items-center gap-2";
+	return (
+		<ul className="flex flex-wrap gap-4 text-sm text-muted-foreground">
+			<li className={item}>
+				<span
+					aria-hidden
+					className="h-3 w-4 rounded-sm bg-[color-mix(in_srgb,var(--success)_28%,var(--card))]"
+				/>
+				{text.legend.restorable}
+			</li>
+			<li className={item}>
+				<span
+					aria-hidden
+					className={`h-3 w-4 rounded-sm border border-destructive ${hatch}`}
+				/>
+				{text.legend.gap}
+			</li>
+			<li className={item}>
+				<span aria-hidden className="h-3 w-0.5 bg-foreground/55" />
+				{text.legend.base}
+			</li>
+			<li className={item}>
+				<span
+					aria-hidden
+					className="h-3 w-0 border-l-2 border-dashed border-primary-strong"
+				/>
+				{text.legend.timeline}
+			</li>
+		</ul>
 	);
 }

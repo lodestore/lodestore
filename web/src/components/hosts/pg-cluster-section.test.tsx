@@ -571,3 +571,58 @@ describe("recovery band", () => {
 		expect(screen.queryByRole("img", { name: /Recovery window/ })).toBeNull();
 	});
 });
+
+describe("recovery band scale", () => {
+	it("opens on All for a window shorter than a week and switches to 24 h", async () => {
+		const user = userEvent.setup();
+		const short = recoveryWindow({
+			intervals: recoveryWindow().intervals.slice(1),
+			gaps: [],
+		});
+		await openSources([pgGroup()], short);
+		const box = within(await section());
+		const scale = await box.findByRole("radiogroup", { name: "Scale" });
+		expect(within(scale).getByRole("radio", { name: "All" })).toBeChecked();
+		const before = box
+			.getByRole("img", { name: /^Recovery window/ })
+			.getAttribute("aria-label");
+		await user.click(within(scale).getByRole("radio", { name: "24 h" }));
+		expect(within(scale).getByRole("radio", { name: "24 h" })).toBeChecked();
+		expect(
+			box.getByRole("img", { name: /^Recovery window/ }),
+		).not.toHaveAccessibleName(before ?? "");
+	});
+
+	it("opens on 7 days for a longer window and names the legend", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({
+				intervals: [
+					...recoveryWindow()
+						.intervals.slice(0, 1)
+						.map((i) => ({
+							...i,
+							start_time: new Date(PG_NOW - 9 * 86_400_000).toISOString(),
+						})),
+					...recoveryWindow().intervals.slice(1),
+				],
+			}),
+		);
+		const box = within(await section());
+		const scale = await box.findByRole("radiogroup", { name: "Scale" });
+		expect(within(scale).getByRole("radio", { name: "7 days" })).toBeChecked();
+		for (const name of [
+			"Restorable",
+			"Gap",
+			"Base backup",
+			"Timeline switch",
+		]) {
+			expect(box.getByText(name)).toBeInTheDocument();
+		}
+	});
+
+	it("is absent while the window loads", async () => {
+		renderSection();
+		expect(screen.queryByRole("radiogroup", { name: "Scale" })).toBeNull();
+	});
+});

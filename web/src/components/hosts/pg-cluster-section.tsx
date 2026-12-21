@@ -9,13 +9,20 @@ import type {
 } from "@/api/gen/model";
 import { CodeBlock } from "@/components/code-block";
 import { Fact } from "@/components/fact";
-import { bandLayout, RecoveryBand } from "@/components/hosts/recovery-band";
+import {
+	BandLegend,
+	bandLayout,
+	defaultScale,
+	RecoveryBand,
+	type Scale,
+} from "@/components/hosts/recovery-band";
 import { RunBackupButton } from "@/components/hosts/run-backup-button";
 import { formatRelative, RelativeTime } from "@/components/relative-time";
 import { Rich } from "@/components/rich-text";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
 import { formatBytes, formatDuration, formatMoment } from "@/lib/format";
 import { onPath, timelineSwitches } from "@/lib/pitr";
@@ -74,6 +81,39 @@ function Facts({ window }: { window: RecoveryWindowDto }) {
 			)}
 			<Fact label={text.bases}>{facts.bases}</Fact>
 		</dl>
+	);
+}
+
+function Band({ window, now }: { window: RecoveryWindowDto; now: number }) {
+	const [chosen, setChosen] = useState<Scale>();
+	const scale = chosen ?? defaultScale(window, now);
+	return (
+		<div className="flex flex-col gap-2">
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<span className="text-sm font-semibold">{text.window}</span>
+				<ToggleGroup
+					type="single"
+					variant="outline"
+					size="sm"
+					spacing={0}
+					aria-label={text.scaleLabel}
+					value={scale}
+					onValueChange={(next) => next && setChosen(next as Scale)}
+				>
+					{(["day", "week", "all"] as const).map((value) => (
+						<ToggleGroupItem
+							key={value}
+							value={value}
+							className="px-4 font-normal data-[state=on]:bg-primary-subtle data-[state=on]:font-semibold data-[state=on]:text-primary-strong"
+						>
+							{text.scale[value]}
+						</ToggleGroupItem>
+					))}
+				</ToggleGroup>
+			</div>
+			<RecoveryBand layout={bandLayout(window, scale, now)} />
+			<BandLegend />
+		</div>
 	);
 }
 
@@ -270,7 +310,7 @@ function WindowBody({
 	return (
 		<>
 			<Facts window={window} />
-			<RecoveryBand layout={bandLayout(window, "week", now.getTime())} />
+			<Band window={window} now={now.getTime()} />
 			{window.ambiguous_timeline && <Forked window={window} />}
 			<Gaps window={window} />
 			{onPath(window).intervals.length === 0 && (

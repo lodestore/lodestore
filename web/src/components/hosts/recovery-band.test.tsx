@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { bandLayout } from "@/components/hosts/recovery-band";
-import { formatMoment } from "@/lib/format";
+import { bandLayout, defaultScale } from "@/components/hosts/recovery-band";
+import { formatMoment, formatMonthDay } from "@/lib/format";
 import {
 	at,
+	interval,
 	PG_NOW,
 	recoveryWindow,
 	recoveryWindowBaseAfterGap,
@@ -64,5 +65,63 @@ describe("bandLayout", () => {
 		);
 		expect(layout.ranges).toEqual([]);
 		expect(layout.label).toBe("Recovery window: nothing restorable yet");
+	});
+});
+
+const windowOf = (days: number) =>
+	recoveryWindow({
+		intervals: [interval({ from: PG_NOW - days * DAY, to: PG_NOW - 40_000 })],
+		gaps: [],
+		timelines: [{ tli: 1, parent: null, switch_lsn: null, usable: true }],
+		timeline: 1,
+	});
+
+describe("defaultScale", () => {
+	it.each([
+		[3, "all"],
+		[4, "all"],
+		[5, "all"],
+		[6.96, "all"],
+		[7, "week"],
+		[30, "week"],
+	] as const)("a window of %s days opens on %s", (days, scale) => {
+		expect(defaultScale(windowOf(days), PG_NOW)).toBe(scale);
+	});
+
+	it("opens an empty window on All", () => {
+		expect(
+			defaultScale(recoveryWindow({ intervals: [], gaps: [] }), PG_NOW),
+		).toBe("all");
+	});
+});
+
+describe("axis ticks", () => {
+	const labels = (scale: "day" | "week" | "all", days = 3) =>
+		bandLayout(windowOf(days), scale, PG_NOW).ticks.map((t) => t.label);
+
+	it("marks the week by days, the first with its month, ending in now", () => {
+		const ticks = bandLayout(recoveryWindow(), "week", PG_NOW).ticks;
+		expect(ticks[0]).toMatchObject({ left: 0, edge: true });
+		expect(ticks[0].label).toBe(formatMonthDay(PG_NOW - 7 * DAY));
+		const days = ticks.slice(1, -1).map((t) => Number(t.label));
+		expect(days.length).toBeGreaterThanOrEqual(5);
+		expect(days).toEqual([...days].sort((x, y) => x - y));
+		expect(days.every((d) => d >= 11 && d <= 18)).toBe(true);
+		expect(ticks.at(-1)).toMatchObject({ left: 100, label: "now", edge: true });
+	});
+
+	it("marks 24 h every six hours by the clock", () => {
+		const ticks = bandLayout(recoveryWindow(), "day", PG_NOW).ticks;
+		expect(ticks.slice(1, -1).every((t) => /^\d{1,2}:00$/.test(t.label))).toBe(
+			true,
+		);
+		expect(ticks.length).toBeGreaterThanOrEqual(4);
+		expect(ticks.length).toBeLessThanOrEqual(6);
+	});
+
+	it("keeps at most eight labels on All, however long the window", () => {
+		expect(labels("all", 3).length).toBeLessThanOrEqual(8);
+		expect(labels("all", 60).length).toBeLessThanOrEqual(8);
+		expect(labels("all", 60).at(-1)).toBe("now");
 	});
 });

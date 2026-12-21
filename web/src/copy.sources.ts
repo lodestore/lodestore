@@ -99,6 +99,14 @@ export const sources = {
 			bases: "Base backups",
 			timeline: "Timeline",
 			window: "Recovery window",
+			scaleLabel: "Scale",
+			scale: { day: "24 h", week: "7 days", all: "All" },
+			legend: {
+				restorable: "Restorable",
+				gap: "Gap",
+				base: "Base backup",
+				timeline: "Timeline switch",
+			},
 			axisNow: "now",
 			bandLabel: (parts: string[]) => `Recovery window: ${parts.join(", ")}`,
 			bandRestorable: (from: string, to: string) =>
