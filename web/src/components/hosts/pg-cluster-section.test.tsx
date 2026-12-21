@@ -104,6 +104,15 @@ function renderSection(onRestoreToMoment?: () => void) {
 
 const section = () => screen.findByRole("region", { name: /postgres:5432/ });
 
+function expectRedHeadingOnly(alert: HTMLElement) {
+	const part = (slot: string) => alert.querySelector(`[data-slot="${slot}"]`);
+	expect(alert.className).not.toContain("destructive");
+	expect(alert.querySelector("svg")).toHaveClass("text-destructive");
+	expect(part("alert-title")).toHaveClass("text-destructive");
+	expect(part("alert-description")).toHaveClass("text-foreground");
+	expect(part("alert-description")?.className).not.toContain("destructive");
+}
+
 beforeEach(() => {
 	vi.setSystemTime(PG_NOW);
 });
@@ -263,6 +272,45 @@ describe("timeline and gaps", () => {
 		expect(within(alert).getByText("0000000100000003000000A7")).toHaveClass(
 			"font-mono",
 		);
+	});
+
+	it("ends the gap in the alert and in the band label where restoring is possible again", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({
+				gaps: [gap({ from: at(14, 9, 12), to: at(14, 10) })],
+			}),
+		);
+		const box = within(await section());
+		expect(await box.findByRole("alert")).toHaveTextContent(
+			`Gap: ${formatMoment(at(14, 9, 12))} → ${formatMoment(at(15, 1))}`,
+		);
+		expect(
+			box.getByRole("img", { name: /^Recovery window/ }),
+		).toHaveAccessibleName(
+			expect.stringContaining(
+				`gap ${formatMoment(at(14, 9, 12))} to ${formatMoment(at(15, 1))}`,
+			),
+		);
+	});
+
+	it("reads a gap with no interval after it as up to now", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({
+				intervals: recoveryWindow().intervals.slice(0, 1),
+			}),
+		);
+		const box = within(await section());
+		expect(await box.findByRole("alert")).toHaveTextContent(
+			`Gap: ${formatMoment(at(14, 9, 12))} → now`,
+		);
+	});
+
+	it("colours only the icon and the title of a gap alert red", async () => {
+		await openSources([pgGroup()], recoveryWindow());
+		const alert = await within(await section()).findByRole("alert");
+		expectRedHeadingOnly(alert);
 	});
 
 	it("explains a conflict and a timeline mismatch", async () => {
@@ -477,6 +525,25 @@ describe("archive not set up", () => {
 		);
 		expect(box.queryByText("Restorable from")).not.toBeInTheDocument();
 		expect(box.queryByText("WAL archive")).not.toBeInTheDocument();
+	});
+
+	it("colours only the icon and the title red", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({ archive: archiveNotSetUp() }),
+		);
+		expectRedHeadingOnly(await within(await section()).findByRole("alert"));
+	});
+
+	it("asks for a restart while archive_mode is off, before any restart is pending", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({
+				archive: archiveNotSetUp({ mode_ok: false, restart_needed: false }),
+			}),
+		);
+		const alert = await within(await section()).findByRole("alert");
+		expect(alert).toHaveTextContent("then restart PostgreSQL: archive_mode");
 	});
 
 	it("leaves the restart out when none is needed", async () => {

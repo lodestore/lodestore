@@ -25,7 +25,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
 import { formatBytes, formatDuration, formatMoment } from "@/lib/format";
-import { onPath, timelineSwitches } from "@/lib/pitr";
+import { gapRanges, onPath, timelineSwitches } from "@/lib/pitr";
 import { cn } from "@/lib/utils";
 
 const text = copy.sources.host.pg;
@@ -131,9 +131,7 @@ function Forked({ window }: { window: RecoveryWindowDto }) {
 
 function Gaps({ window }: { window: RecoveryWindowDto }) {
 	const [all, setAll] = useState(false);
-	const gaps = [...onPath(window).gaps].sort(
-		(a, b) => Date.parse(b.from_time) - Date.parse(a.from_time),
-	);
+	const gaps = gapRanges(window).sort((a, b) => b.from - a.from);
 	const shown = all ? gaps : gaps.slice(0, MAX_GAPS);
 	const reason = {
 		missing_segment: text.gap.missing,
@@ -142,19 +140,16 @@ function Gaps({ window }: { window: RecoveryWindowDto }) {
 	} as const;
 	return (
 		<>
-			{shown.map((gap) => (
-				<Alert
-					key={`${gap.tli}-${gap.name}-${gap.from_time}`}
-					variant="destructive"
-				>
-					<CircleX aria-hidden />
-					<AlertTitle>
+			{shown.map(({ gap, from, to }) => (
+				<Alert key={`${gap.tli}-${gap.name}-${gap.from_time}`}>
+					<CircleX aria-hidden className="text-destructive" />
+					<AlertTitle className="text-destructive">
 						{text.gap.title(
-							formatMoment(Date.parse(gap.from_time)),
-							formatMoment(Date.parse(gap.to_time)),
+							formatMoment(from),
+							to === undefined ? text.axisNow : formatMoment(to),
 						)}
 					</AlertTitle>
-					<AlertDescription>
+					<AlertDescription className="text-foreground">
 						<Rich
 							parts={(
 								reason[gap.reason as keyof typeof reason] ?? text.gap.missing
@@ -271,18 +266,21 @@ function ArchiveBlock({
 function NotSetUp({ archive, now }: { archive: ArchiveDto; now: Date }) {
 	const n = text.notSetUp;
 	return (
-		<Alert variant="destructive">
-			<CircleX aria-hidden />
-			<AlertTitle>{n.title}</AlertTitle>
-			<AlertDescription className="flex min-w-0 flex-col gap-2">
+		<Alert>
+			<CircleX aria-hidden className="text-destructive" />
+			<AlertTitle className="text-destructive">{n.title}</AlertTitle>
+			<AlertDescription className="flex min-w-0 flex-col gap-2 text-foreground [&_p:not(:last-child)]:mb-0">
 				<p>
-					<Rich parts={n.body(archive.restart_needed === true)} />
+					<Rich
+						parts={n.body(
+							archive.restart_needed === true || archive.mode_ok === false,
+						)}
+					/>
 				</p>
 				<CodeBlock
 					text={archive.alter_system_lines.join("\n")}
 					object={n.codeObject}
 					wrap={false}
-					className="text-foreground"
 				/>
 				<p className="text-muted-foreground">
 					{n.reported(ageOf(archive.facts_age_s, now))} {n.neverChanges}

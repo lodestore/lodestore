@@ -80,6 +80,10 @@ const ALL = "all";
 const SOURCE_CAP = "max-w-36 @min-[1040px]:max-w-48";
 const SOURCE_CAP_MIXED =
 	"max-w-28 @min-[680px]:max-w-36 @min-[1040px]:max-w-48";
+// A cluster label wraps instead of truncating; the fixed width keeps the
+// column from shrinking to its longest word beside the Contents column.
+const CLUSTER_LABEL = "min-w-0 whitespace-normal wrap-break-word";
+const CLUSTER_CAP = "w-36 @min-[1040px]:w-48";
 const REFRESH_MS = 15_000;
 const FROM_680 = "hidden @min-[680px]:table-cell";
 const FROM_840 = "hidden @min-[840px]:table-cell";
@@ -260,14 +264,20 @@ function SnapshotRow({
 	onAction: (action: SnapshotAction) => void;
 }) {
 	const label = rowLabel(snapshot, ports);
+	const cluster = snapshot.source_type === "postgres-cluster";
+	const labelText = cluster ? (
+		<span className={CLUSTER_LABEL}>{label}</span>
+	) : (
+		<Truncated text={label} className="min-w-0" />
+	);
 	return (
 		<TableRow className="h-12">
 			<TableCell className={cn("text-sm", PAD, nested && NESTED)}>
 				<RelativeTime value={new Date(snapshot.time)} />
 				{labelled && (
-					<span className="mt-1 flex max-w-44 items-center gap-2 font-semibold @min-[680px]:hidden">
+					<span className="mt-1 flex max-w-40 items-center gap-2 font-semibold @min-[680px]:hidden">
 						<TypeIcon type={snapshot.source_type} />
-						<Truncated text={label} className="min-w-0" />
+						{labelText}
 					</span>
 				)}
 			</TableCell>
@@ -287,13 +297,15 @@ function SnapshotRow({
 				<div
 					className={cn(
 						"flex flex-col items-start py-1",
-						labelled ? cn("gap-0", SOURCE_CAP_MIXED) : "gap-1",
+						labelled
+							? cn("gap-0", cluster ? CLUSTER_CAP : SOURCE_CAP_MIXED)
+							: "gap-1",
 					)}
 				>
 					{labelled && (
 						<span className="flex max-w-full items-center gap-2">
 							<TypeIcon type={snapshot.source_type} />
-							<Truncated text={label} className="min-w-0" />
+							{labelText}
 						</span>
 					)}
 					<Truncated
@@ -434,12 +446,12 @@ function WalDayRow({
 						{title}
 					</div>
 					{labelled && (
-						<span className="mt-1 flex max-w-44 items-center gap-2 font-semibold @min-[680px]:hidden">
+						<span className="mt-1 flex max-w-40 items-center gap-2 font-semibold @min-[680px]:hidden">
 							<Layers
 								aria-hidden
 								className="size-4 shrink-0 text-muted-foreground"
 							/>
-							<Truncated text={source} className="min-w-0" />
+							<span className={CLUSTER_LABEL}>{source}</span>
 						</span>
 					)}
 				</TableCell>
@@ -452,22 +464,23 @@ function WalDayRow({
 					)}
 				>
 					<div
-						className={cn(
-							"flex flex-col items-start gap-0 py-1",
-							SOURCE_CAP_MIXED,
-						)}
+						className={cn("flex flex-col items-start gap-0 py-1", CLUSTER_CAP)}
 					>
 						<span className="flex max-w-full items-center gap-2">
 							<Layers
 								aria-hidden
 								className="size-4 shrink-0 text-muted-foreground"
 							/>
-							<Truncated text={source} className="min-w-0" />
+							<span className={CLUSTER_LABEL}>{source}</span>
 						</span>
-						<Truncated
-							text={copy.snapshots.wal.batchesOf(day.batches, day.policy_name)}
-							className="max-w-full font-normal text-muted-foreground"
-						/>
+						<span
+							className={cn(
+								CLUSTER_LABEL,
+								"max-w-full font-normal text-muted-foreground",
+							)}
+						>
+							{copy.snapshots.wal.batchesOf(day.batches, day.policy_name)}
+						</span>
 					</div>
 				</TableCell>
 				<TableCell className={cn("px-4", FROM_920)} />
