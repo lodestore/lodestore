@@ -621,7 +621,8 @@ async fn sources_tab_protects_the_databases_of_a_working_physical_backup() {
         assert_eq!(protection(&other), ("unprotected", vec![]), "[{name}]");
         assert!(other["last_snapshot_at"].is_null(), "[{name}]");
 
-        let broken: [(&str, fn(&mut PgArchiveFacts)); 6] = [
+        type Change = fn(&mut PgArchiveFacts);
+        let broken: [(&str, Change); 6] = [
             ("archive_mode off", |f| f.archive_mode_on = false),
             ("a foreign archive_command", |f| {
                 f.archive_command_ours = false

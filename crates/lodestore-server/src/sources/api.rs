@@ -14,10 +14,10 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::select::{selects_db, selects_guest};
+use super::select::{cluster_key, selects_db, selects_guest};
 use super::{
     DbServer, DbType, Discovery, GuestType, SOURCE_TYPES, ScopeKind, declares, load_all,
-    parse_capabilities, parse_stored,
+    parse_capabilities, parse_stored, physical,
 };
 use crate::alerts::model::AlertType;
 use crate::auth::tokens::{HostsRead, PoliciesRead, Scoped};
@@ -62,7 +62,7 @@ pub struct SourceGroup {
 #[derive(Serialize, ToSchema, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtectionState {
-    /// A policy of the host's repository selects the instance.
+    /// A policy of the host's repository selects the instance, or physically backs up its PostgreSQL cluster.
     Protected,
     /// No policy selects the instance.
     Unprotected,
@@ -73,7 +73,7 @@ pub enum ProtectionState {
 #[derive(Serialize, ToSchema)]
 pub struct Protection {
     pub state: ProtectionState,
-    /// Names of the policies that select the instance; empty unless protected.
+    /// Names of the policies that back up the instance; empty unless protected. A physical policy counts for the databases of a PostgreSQL cluster only while it has a schedule and is the only physical one of the host, the agent reported within 10 minutes that the cluster archives to it, a base backup is restorable and no WAL archive or chain alert is open.
     pub policies: Vec<String>,
 }
 
@@ -93,7 +93,7 @@ pub struct SourceItem {
     /// The PostgreSQL database OID.
     pub oid: Option<u32>,
     pub protection: Protection,
-    /// Reception time of the latest complete, verified snapshot, in milliseconds.
+    /// Reception time of the latest complete, verified snapshot, in milliseconds. For a database of a PostgreSQL cluster with such a base backup, the base backups and WAL of the cluster count too.
     pub last_snapshot_at: Option<i64>,
     /// Names of other hosts whose agents found the same instance, like a cloned guest.
     pub shared_with: Vec<String>,
@@ -130,6 +130,8 @@ struct Context<'a> {
     shared: &'a HashMap<String, BTreeSet<String>>,
     /// Instances with an open `guest_unprotected` alert.
     unprotected: &'a HashSet<String>,
+    /// Ports of the PostgreSQL servers a physical policy protects.
+    physical: &'a HashSet<u16>,
 }
 
 /// Names of the policies whose `spec.source` selects an instance.
@@ -240,6 +242,14 @@ fn database_groups(found: &Discovery, ctx: &Context) -> (Vec<SourceGroup>, Vec<S
         let mut databases: Vec<_> = server.databases.iter().flatten().collect();
         databases.sort_by(|a, b| a.name.cmp(&b.name));
         let mut shared = BTreeSet::new();
+        let postgres = server.kind == DbType::Postgres;
+        let protected = postgres && ctx.physical.contains(&server.port);
+        // The base backup and the WAL are the cluster's; WAL without a base restores nothing.
+        let cluster = cluster_key(server).filter(|_| postgres).and_then(|base| {
+            let wal = SourceKey::postgres_wal(server.server_id.parse().ok()?).ok()?;
+            let base = ctx.snapshots.get(&base).copied()?;
+            Some(base).max(ctx.snapshots.get(wal.as_str()).copied())
+        });
         for db in databases {
             let others = ctx.shared_with(&db.key);
             shared.extend(others.iter().cloned());
@@ -259,13 +269,15 @@ fn database_groups(found: &Discovery, ctx: &Context) -> (Vec<SourceGroup>, Vec<S
                 pool: None,
                 tags: Vec::new(),
                 oid: db.oid,
-                protection: ctx.protection(source_type, |s| selects_db(s, server.kind, db)),
-                last_snapshot_at: ctx.snapshots.get(&db.key).copied(),
+                protection: ctx.protection(source_type, |s| {
+                    selects_db(s, server.kind, db)
+                        || (protected && matches!(s, Source::Postgres(d) if d.is_physical()))
+                }),
+                last_snapshot_at: ctx.snapshots.get(&db.key).copied().max(cluster),
                 shared_with: others,
                 alert_open: false,
             });
         }
-        let postgres = server.kind == DbType::Postgres;
         groups.push(SourceGroup {
             id,
             source_type: source_type.to_string(),
@@ -351,11 +363,16 @@ async fn shared_keys(
     Ok(shared)
 }
 
-async fn open_guest_alerts(state: &AppState, host_id: &str) -> Result<HashSet<String>, ApiError> {
-    let prefix = format!("{}:{host_id}:", AlertType::GuestUnprotected.as_str());
+/// What the open alerts of one type are about, as their keys name it after the host.
+pub(super) async fn open_alerts(
+    state: &AppState,
+    kind: AlertType,
+    host_id: &str,
+) -> Result<HashSet<String>, ApiError> {
+    let prefix = format!("{}:{host_id}:", kind.as_str());
     let rows =
         sqlx::query("SELECT key FROM alerts WHERE type = $1 AND host_id = $2 AND state = 'firing'")
-            .bind(AlertType::GuestUnprotected.as_str())
+            .bind(kind.as_str())
             .bind(host_id)
             .fetch_all(&state.db.pool)
             .await?;
@@ -417,14 +434,7 @@ pub(crate) async fn host_sources(
         .collect();
     let snapshots = latest_snapshots(&state, &id).await?;
     let shared = shared_keys(&state, &id).await?;
-    let unprotected = open_guest_alerts(&state, &id).await?;
-    let ctx = Context {
-        capabilities: &capabilities,
-        policies: &policies,
-        snapshots: &snapshots,
-        shared: &shared,
-        unprotected: &unprotected,
-    };
+    let unprotected = open_alerts(&state, AlertType::GuestUnprotected, &id).await?;
     let files = files_summary(&policies, &snapshots);
     let Some(stored) = stored else {
         return Ok(Json(HostSources {
@@ -437,6 +447,23 @@ pub(crate) async fn host_sources(
         }));
     };
     let found = &stored.discovery;
+    let physical = physical::protected_ports(
+        &state,
+        &id,
+        &repository_id,
+        &capabilities,
+        &policies,
+        &found.servers,
+    )
+    .await?;
+    let ctx = Context {
+        capabilities: &capabilities,
+        policies: &policies,
+        snapshots: &snapshots,
+        shared: &shared,
+        unprotected: &unprotected,
+        physical: &physical,
+    };
     let mut items = guest_items(found, &ctx);
     let (groups, databases) = database_groups(found, &ctx);
     items.extend(databases);
