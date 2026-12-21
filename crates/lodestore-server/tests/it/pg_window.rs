@@ -750,7 +750,7 @@ async fn pg_window_answers_only_what_it_should() {
     }
 }
 
-fn fact(server_id: &str) -> PgArchiveFacts {
+pub fn fact(server_id: &str) -> PgArchiveFacts {
     PgArchiveFacts {
         server_id: server_id.to_owned(),
         port: 5432,
@@ -790,7 +790,7 @@ async fn archive_rows(pg: &Pg) -> Vec<String> {
     sysids
 }
 
-async fn record(pg: &Pg, facts: &[PgArchiveFacts]) {
+pub async fn record(pg: &Pg, facts: &[PgArchiveFacts]) {
     pg_chain::record_archive(pg.ts.state(), &pg.host.id, facts)
         .await
         .unwrap();

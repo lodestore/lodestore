@@ -106,6 +106,15 @@ The agent of each host scans for sources when it starts and every five minutes, 
 
 Each row has a **Protection**: the policies that select it, **Not protected** when none does, or **Agent too old** when the agent finds the type but cannot back it up yet; an agent version that backs up the type clears it (see [Agent updates](/docs/guides/agent-updates/)). The filter **Not protected** shows what no policy covers. The table has 25 rows per page. A note names a list that the agent cut short, and a guest or database that another host also reports, such as a clone or a standby: both hosts report the same key, so `lode latest@<key>` needs `--host` (see [Which snapshot is `latest`](/docs/reference/cli/#which-snapshot-is-latest)).
 
+A policy with `mode: physical` backs up a whole PostgreSQL cluster, so it protects all the databases of the cluster, but only while the server can see that it works:
+
+- the policy has a `schedule` and is the only physical policy that covers the host;
+- the agent declares `pg_physical_v1`, and in the last 10 minutes reported that the server on that port archives to Lodestore: `archive_mode` on, the Lodestore `archive_command`, no `archive_library`, not a standby;
+- the [recovery window](/docs/guides/postgresql-pitr/#the-recovery-window) has a restorable base backup;
+- no [WAL archive failing or WAL chain gap](/docs/guides/alerts/#postgresql-wal-archive) alert is open for the cluster.
+
+If any of this is missing or unknown, the physical policy is not listed, and the database shows **Not protected** unless a dump policy selects it. That includes a host whose agent has been silent for more than 10 minutes. The last snapshot of a database in a cluster with a base backup also counts the base backups and WAL of the cluster.
+
 What the agent finds, and where it stops:
 
 | Source | Found from | Reported |
