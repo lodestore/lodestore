@@ -1,0 +1,6 @@
+io=BC:24:11:00:00:01,br;dge=vmbr0,firewall=1
+smbios1: uuid=0a1b2c3d-0000-4000-8000-000000000001
+onboot: 1
+scsi0: local-lvm:vm-104# w˜b
+boot: order=scsi0;-diwk-0,backup=0,vendoide2
+corer=A s:
