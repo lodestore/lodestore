@@ -428,3 +428,33 @@ async fn wal_days_expand_one_day_of_one_cluster() {
         ts.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_days_survive_batches_timed_past_the_limit() {
+    for backend in backends() {
+        let (ts, api, mut seed) = start(&backend, &["h1"]).await;
+        let far = 40_000_000_000_000i64;
+        seed.add(&ts, wal("h1", S1, far, TOP - 1, 1)).await;
+        seed.add(&ts, wal("h1", S1, far + DAY, TOP - 2, 1)).await;
+        let page = json(&api, "/api/v1/hosts/h1/snapshots?fold_wal=true&tz=UTC").await;
+        assert!(days(&page).is_empty());
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_days_far_page_is_empty() {
+    for backend in backends() {
+        let (ts, api, mut seed) = start(&backend, &["h1"]).await;
+        seed.add(&ts, files("h1", TOP)).await;
+        seed.add(&ts, wal("h1", S1, BASE, TOP - 1, 1)).await;
+        let page = json(
+            &api,
+            "/api/v1/hosts/h1/snapshots?fold_wal=true&tz=UTC&page=18446744073709551615",
+        )
+        .await;
+        assert!(page["items"].as_array().unwrap().is_empty());
+        assert!(days(&page).is_empty());
+        ts.stop().await;
+    }
+}

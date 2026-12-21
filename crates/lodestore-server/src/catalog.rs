@@ -1581,12 +1581,12 @@ async fn list_host_snapshots(
                     .bind(clamp(position))
                     .fetch_optional(&state.db.pool)
             };
-            let upper = if page >= 2 {
+            let upper = if page >= 2 && !past_last {
                 boundary((page - 1) * size - 1).await?
             } else {
                 None
             };
-            let lower = if page.saturating_mul(size) >= total {
+            let lower = if past_last || page.saturating_mul(size) >= total {
                 None
             } else {
                 boundary(page * size - 1).await?

@@ -135,7 +135,7 @@ pub(super) async fn wal_days(
         return Ok(Vec::new());
     };
     // shortcut: a batch timed outside 1970..3000 gets no day row, until such times are rejected at ingest.
-    let (min, max) = (min.max(0), max.clamp(0, TIME_LIMIT_MS));
+    let (min, max) = (min.clamp(0, TIME_LIMIT_MS), max.clamp(0, TIME_LIMIT_MS));
     let Some(segments) = segments(tz, min, max) else {
         return Ok(Vec::new());
     };
