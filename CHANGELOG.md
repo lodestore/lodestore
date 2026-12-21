@@ -145,6 +145,8 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - A list of sources that is over the size limit is not stored and counts as unknown; tags past the limit and over-long cluster or node names mark the list as cut short.
 - The agent runs `mysql` with `--local-infile=0` and treats a locked account like a refused login, so it does not retry at every scan. A PostgreSQL database whose name is longer than 64 bytes or is not valid UTF-8 is no longer reported under a cut name, and the saved ids of containers past the report limit are kept.
 - `agent.sock` and the new `wal.sock` no longer share a staging directory when the agent binds them at start; one of them could fail with "File exists" and, for the WAL socket, stay unbound for up to five minutes.
+- The list of sources of a host is stored with the first heartbeat that carries it, not up to 30 seconds later when the agent had not finished its first scan before its first heartbeat.
+- On SQLite the alert check and the notification fan-out no longer skip a tick with "database is locked" when other tasks of the server write at the same time.
 
 ### Security
 

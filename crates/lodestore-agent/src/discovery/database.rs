@@ -2234,7 +2234,7 @@ exit 0
             "psql",
             "",
             "sh",
-            b"trap 'rm -f \"$f/run.$$\"; exit 143' TERM\n\
+            b"trap 'kill $! 2>/dev/null; rm -f \"$f/run.$$\"; exit 143' TERM\n\
               touch \"$f/run.$$\"\n\
               ls \"$f\" | grep -c '^run\\.' >> \"$f/counts\"\n\
               echo $$ >> \"$f/pids\"\n\
