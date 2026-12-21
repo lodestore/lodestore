@@ -141,18 +141,15 @@ function Gaps({ window }: { window: RecoveryWindowDto }) {
 	return (
 		<>
 			{shown.map(({ gap, from, to }) => (
-				<Alert
-					key={`${gap.tli}-${gap.name}-${gap.from_time}`}
-					variant="destructive"
-				>
-					<CircleX aria-hidden />
-					<AlertTitle>
+				<Alert key={`${gap.tli}-${gap.name}-${gap.from_time}`}>
+					<CircleX aria-hidden className="text-destructive" />
+					<AlertTitle className="text-destructive">
 						{text.gap.title(
 							formatMoment(from),
 							to === undefined ? text.axisNow : formatMoment(to),
 						)}
 					</AlertTitle>
-					<AlertDescription>
+					<AlertDescription className="text-foreground">
 						<Rich
 							parts={(
 								reason[gap.reason as keyof typeof reason] ?? text.gap.missing
@@ -269,18 +266,21 @@ function ArchiveBlock({
 function NotSetUp({ archive, now }: { archive: ArchiveDto; now: Date }) {
 	const n = text.notSetUp;
 	return (
-		<Alert variant="destructive">
-			<CircleX aria-hidden />
-			<AlertTitle>{n.title}</AlertTitle>
-			<AlertDescription className="flex min-w-0 flex-col gap-2">
+		<Alert>
+			<CircleX aria-hidden className="text-destructive" />
+			<AlertTitle className="text-destructive">{n.title}</AlertTitle>
+			<AlertDescription className="flex min-w-0 flex-col gap-2 text-foreground">
 				<p>
-					<Rich parts={n.body(archive.restart_needed === true)} />
+					<Rich
+						parts={n.body(
+							archive.restart_needed === true || archive.mode_ok === false,
+						)}
+					/>
 				</p>
 				<CodeBlock
 					text={archive.alter_system_lines.join("\n")}
 					object={n.codeObject}
 					wrap={false}
-					className="text-foreground"
 				/>
 				<p className="text-muted-foreground">
 					{n.reported(ageOf(archive.facts_age_s, now))} {n.neverChanges}
