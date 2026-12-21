@@ -56,9 +56,10 @@ my $codec = JSON::PP->new->utf8;
 sub write_file {
     my ($path, $bytes) = @_;
     ($path) = $path =~ m{^(.*)\z}s;
-    open(my $out, '>:raw', $path) or die "cannot write $path: $!\n";
+    open(my $out, '>:raw', "$path.tmp") or die "cannot write $path: $!\n";
     print {$out} $bytes;
     close($out) or die "cannot write $path: $!\n";
+    rename("$path.tmp", $path) or die "cannot write $path: $!\n";
 }
 
 write_file($scenario->{out_argv}, $codec->encode(\@ARGV)) if $scenario->{out_argv};
