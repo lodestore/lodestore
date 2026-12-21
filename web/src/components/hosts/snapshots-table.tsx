@@ -409,7 +409,7 @@ function WalDayRow({
 	return (
 		<>
 			<TableRow className="h-12">
-				<TableCell className={cn("text-sm", PAD)}>
+				<TableCell className={cn("text-sm whitespace-normal", PAD)}>
 					<div className="flex items-center gap-1">
 						<Button
 							type="button"

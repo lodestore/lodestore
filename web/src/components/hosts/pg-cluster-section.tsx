@@ -274,7 +274,7 @@ function NotSetUp({ archive, now }: { archive: ArchiveDto; now: Date }) {
 		<Alert variant="destructive">
 			<CircleX aria-hidden />
 			<AlertTitle>{n.title}</AlertTitle>
-			<AlertDescription className="flex flex-col gap-2">
+			<AlertDescription className="flex min-w-0 flex-col gap-2">
 				<p>
 					<Rich parts={n.body(archive.restart_needed === true)} />
 				</p>
