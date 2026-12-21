@@ -664,6 +664,17 @@ describe("Job page result", () => {
 		expect(screen.queryByRole("button", { name: "Run again" })).toBeNull();
 	});
 
+	it("labels WAL archive jobs and hides Run again", async () => {
+		mockJob(makeDetail({ source: "wal", policy_name: "pg-physical" }));
+		await openJob();
+
+		expect(await screen.findByText("WAL archive")).toBeInTheDocument();
+		expect(
+			screen.getByRole("link", { name: "Policy pg-physical" }),
+		).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Run again" })).toBeNull();
+	});
+
 	it("shows a message for an unknown job", async () => {
 		server.use(
 			http.get("/api/v1/jobs/:id", () =>
