@@ -654,7 +654,10 @@ pub fn guest_config_vm(data: &[u8]) {
         if !drive {
             continue;
         }
-        assert!(!value.contains("backup=") && !value.contains("import-from"), "{line}");
+        assert!(
+            !value.contains("backup=") && !value.contains("import-from"),
+            "{line}"
+        );
         let file = value.split(',').next().expect("a split has a part");
         if value.contains(",media=cdrom") {
             match file.split_once(':') {
