@@ -1,3 +1,4 @@
+import type { Seg } from "@/copy.restore";
 import { sourceCount } from "@/lib/plural";
 
 export const sources = {
@@ -96,6 +97,33 @@ export const sources = {
 			to: "Restorable to",
 			gaps: "Gaps",
 			bases: "Base backups",
+			timeline: "Timeline",
+			timelineValue: (tli: number, since?: string) =>
+				since ? `${tli} · since ${since}` : String(tli),
+			gap: {
+				title: (from: string, to: string) => `Gap: ${from} → ${to}`,
+				missing: (name: string): Seg[] => [
+					"WAL segment ",
+					{ mono: name },
+					" is missing from the bucket. Moments in this range can't be restored; the next base backup closes the gap.",
+				],
+				conflict: (name: string): Seg[] => [
+					"Two different copies of WAL segment ",
+					{ mono: name },
+					" were archived. Moments in this range can't be restored; the next base backup closes the gap.",
+				],
+				mismatch: (name: string): Seg[] => [
+					"WAL segment ",
+					{ mono: name },
+					" holds WAL of another timeline. Moments in this range can't be restored; the next base backup closes the gap.",
+				],
+				more: (n: number) => `${n} more`,
+			},
+			forked: {
+				title: "Two timelines continue after a fork",
+				body: (leaves: number[], tli: number | null | undefined) =>
+					`Timelines ${leaves.join(" and ")} both have WAL archived after the fork. The window shows timeline ${tli}, the one that reaches furthest. To restore the other one, choose its timeline when you restore.`,
+			},
 			loadFailed: "Couldn't load the recovery window",
 			retry: "Retry loading the recovery window",
 		},

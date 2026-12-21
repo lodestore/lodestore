@@ -123,6 +123,92 @@ export const recoveryWindow = (
 	...over,
 });
 
+/** Timeline 1 stops short of the switch; timeline 2 starts at the switch segment. */
+export const recoveryWindowSwitchInGap = () =>
+	recoveryWindow({
+		intervals: [
+			interval({ from: at(11, 1), to: at(14, 9, 12) }),
+			interval({
+				from: at(15, 1),
+				to: at(16, 9, 50),
+				start_lsn: "3/B0000028",
+				end_lsn: "5/1F000000",
+			}),
+			interval({
+				tli: 2,
+				from: at(16, 10, 5),
+				to: PG_NOW - 40_000,
+				start_lsn: "5/20000000",
+				end_lsn: "6/30000000",
+			}),
+		],
+		gaps: [
+			gap({ from: at(14, 9, 12), to: at(15, 1) }),
+			gap({
+				from: at(16, 9, 50),
+				to: at(16, 10, 5),
+				name: "00000001000000050000001F",
+				after_lsn: "5/1F000000",
+				before_lsn: "5/20000000",
+			}),
+		],
+	});
+
+/** Timeline 2 only has WAL from a base backup taken after the switch point. */
+export const recoveryWindowBaseAfterGap = () =>
+	recoveryWindow({
+		intervals: [
+			interval({ from: at(11, 1), to: at(14, 9, 12) }),
+			interval({
+				from: at(15, 1),
+				to: at(16, 9, 50),
+				start_lsn: "3/B0000028",
+				end_lsn: "5/1F000000",
+			}),
+			interval({
+				tli: 2,
+				from: at(17, 1),
+				to: PG_NOW - 40_000,
+				start_lsn: "5/30000028",
+				end_lsn: "6/30000000",
+			}),
+		],
+		gaps: [gap({ from: at(14, 9, 12), to: at(15, 1) })],
+	});
+
+/** Timelines 2 and 3 both continue after a fork of timeline 1. */
+export const recoveryWindowForked = () =>
+	recoveryWindow({
+		ambiguous_timeline: true,
+		leaves: [2, 3],
+		timelines: [
+			{ tli: 1, parent: null, switch_lsn: null, usable: true },
+			{ tli: 2, parent: 1, switch_lsn: SWITCH_LSN, usable: true },
+			{ tli: 3, parent: 1, switch_lsn: "5/20000B00", usable: true },
+		],
+		intervals: [
+			...recoveryWindow().intervals,
+			interval({
+				tli: 3,
+				from: at(16, 10, 5),
+				to: at(17, 8),
+				start_lsn: "5/20000000",
+				end_lsn: "5/60000000",
+			}),
+		],
+		gaps: [
+			gap({ from: at(14, 9, 12), to: at(15, 1) }),
+			gap({
+				tli: 3,
+				from: at(16, 20),
+				to: at(17, 1),
+				name: "000000030000000500000040",
+				after_lsn: "5/40000000",
+				before_lsn: "5/41000000",
+			}),
+		],
+	});
+
 export function archiveOk(over: Partial<ArchiveDto> = {}): ArchiveDto {
 	return {
 		mode_ok: true,

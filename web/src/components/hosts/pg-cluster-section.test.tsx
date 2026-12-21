@@ -14,10 +14,14 @@ import { formatMoment } from "@/lib/format";
 import { renderApp, useSignedIn } from "@/test/app";
 import {
 	at,
+	gap,
 	mockRecoveryWindow,
 	PG_NOW,
 	pgGroup,
 	recoveryWindow,
+	recoveryWindowBaseAfterGap,
+	recoveryWindowForked,
+	SWITCH_LSN,
 } from "@/test/pg";
 import { server } from "@/test/server";
 
@@ -204,5 +208,127 @@ describe("PostgreSQL cluster section on the Sources tab", () => {
 		await waitFor(() => expect(button).toBeEnabled());
 		await user.click(button);
 		expect(open).toHaveBeenCalledOnce();
+	});
+});
+
+describe("timeline and gaps", () => {
+	const fact = (box: ReturnType<typeof within>, label: string) =>
+		box.getByText(label).nextSibling;
+
+	it("names the approximate time the timeline switched", async () => {
+		await openSources([pgGroup()], recoveryWindow());
+		const box = within(await section());
+		await box.findByText("Timeline");
+		expect(fact(box, "Timeline")).toHaveTextContent(
+			`2 · since ${formatMoment(at(16, 10, 5))}`,
+		);
+	});
+
+	it("shows only the timeline number when no WAL segment marks the switch", async () => {
+		await openSources([pgGroup()], recoveryWindowBaseAfterGap());
+		const el = await section();
+		const box = within(el);
+		await box.findByText("Timeline");
+		expect(fact(box, "Timeline")).toHaveTextContent(/^2$/);
+		expect(box.queryByText(/since/)).not.toBeInTheDocument();
+		expect(el.textContent).not.toContain(SWITCH_LSN);
+	});
+
+	it("has no Timeline fact on a single timeline", async () => {
+		await openSources(
+			[pgGroup()],
+			recoveryWindow({
+				timeline: 1,
+				timelines: [{ tli: 1, parent: null, switch_lsn: null, usable: true }],
+				intervals: recoveryWindow().intervals.slice(0, 2),
+			}),
+		);
+		const box = within(await section());
+		await box.findByText("Restorable from");
+		expect(box.queryByText("Timeline")).not.toBeInTheDocument();
+	});
+
+	it("names a missing segment in a gap alert", async () => {
+		await openSources([pgGroup()], recoveryWindow());
+		const box = within(await section());
+		const alert = await box.findByRole("alert");
+		expect(alert).toHaveTextContent(
+			`Gap: ${formatMoment(at(14, 9, 12))} → ${formatMoment(at(15, 1))}`,
+		);
+		expect(alert).toHaveTextContent(
+			"WAL segment 0000000100000003000000A7 is missing from the bucket. Moments in this range can't be restored; the next base backup closes the gap.",
+		);
+		expect(within(alert).getByText("0000000100000003000000A7")).toHaveClass(
+			"font-mono",
+		);
+	});
+
+	it("explains a conflict and a timeline mismatch", async () => {
+		const window = recoveryWindow({
+			gaps: [
+				gap({
+					from: at(12, 1),
+					to: at(12, 2),
+					reason: "conflict",
+					name: "000000010000000200000010",
+				}),
+				gap({
+					from: at(13, 1),
+					to: at(13, 2),
+					reason: "timeline_mismatch",
+					name: "000000010000000200000020",
+				}),
+			],
+		});
+		await openSources([pgGroup()], window);
+		const box = within(await section());
+		await box.findAllByRole("alert");
+		const text = box.getAllByRole("alert").map((a) => a.textContent);
+		expect(text.join("\n")).toContain(
+			"Two different copies of WAL segment 000000010000000200000010 were archived.",
+		);
+		expect(text.join("\n")).toContain(
+			"WAL segment 000000010000000200000020 holds WAL of another timeline.",
+		);
+	});
+
+	it("shows three gaps and reveals the rest on request, newest first", async () => {
+		const user = userEvent.setup();
+		const window = recoveryWindow({
+			gaps: [1, 2, 3, 4, 5].map((d) =>
+				gap({ from: at(10 + d, 1), to: at(10 + d, 2), name: `seg${d}` }),
+			),
+		});
+		await openSources([pgGroup()], window);
+		const box = within(await section());
+		await box.findByText("2 more");
+		const titles = () =>
+			box.getAllByRole("alert").map((a) => a.textContent ?? "");
+		expect(titles()).toHaveLength(3);
+		expect(titles()[0]).toContain(formatMoment(at(15, 1)));
+		await user.click(box.getByRole("button", { name: "2 more" }));
+		expect(titles()).toHaveLength(5);
+		expect(box.queryByRole("button", { name: /more/ })).not.toBeInTheDocument();
+	});
+
+	it("warns, without red, that two timelines continue after a fork", async () => {
+		await openSources([pgGroup()], recoveryWindowForked());
+		const box = within(await section());
+		const warning = await box.findByRole("status");
+		expect(warning).toHaveTextContent("Two timelines continue after a fork");
+		expect(warning).toHaveTextContent(
+			"Timelines 2 and 3 both have WAL archived after the fork. The window shows timeline 2",
+		);
+		expect(warning.className).not.toContain("destructive");
+		expect(box.getByText("Gaps").nextSibling).toHaveTextContent("1");
+		expect(box.getAllByRole("alert")).toHaveLength(1);
+		expect(box.queryByText(/000000030000000500000040/)).not.toBeInTheDocument();
+	});
+
+	it("has no fork warning on an unambiguous window", async () => {
+		await openSources([pgGroup()], recoveryWindow());
+		const box = within(await section());
+		await box.findByText("Restorable from");
+		expect(box.queryByRole("status")).not.toBeInTheDocument();
 	});
 });
