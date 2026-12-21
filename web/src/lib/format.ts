@@ -107,6 +107,10 @@ export function formatMode(mode: number) {
 
 export const formatClock = (ms: number) => clock.format(ms);
 
+/** `Dec 11, 01:00`, a moment in the recovery window. */
+export const formatMoment = (ms: number) =>
+	`${formatMonthDay(ms)}, ${formatClock(ms)}`;
+
 export function formatDay(ms: number, now = Date.now()) {
 	const startOfDay = (value: number) => new Date(value).setHours(0, 0, 0, 0);
 	const days = Math.round((startOfDay(now) - startOfDay(ms)) / 86_400_000);

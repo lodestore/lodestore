@@ -84,5 +84,20 @@ export const sources = {
 		loadFailed:
 			"Couldn't load the sources. Check that the server is reachable, then retry.",
 		retry: "Retry loading sources",
+		pg: {
+			section: (port: number, version?: string) =>
+				version
+					? `postgres:${port} · PostgreSQL ${version}`
+					: `postgres:${port}`,
+			wholeCluster: (policy: string) =>
+				`Whole cluster with WAL · ${policy} policy`,
+			restoreToMoment: "Restore to a moment",
+			from: "Restorable from",
+			to: "Restorable to",
+			gaps: "Gaps",
+			bases: "Base backups",
+			loadFailed: "Couldn't load the recovery window",
+			retry: "Retry loading the recovery window",
+		},
 	},
 };
