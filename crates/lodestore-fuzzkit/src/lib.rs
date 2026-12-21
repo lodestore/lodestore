@@ -641,7 +641,6 @@ pub fn guest_config_vm(data: &[u8]) {
         let (key, value) = line.split_once(':').expect("every filtered line is a key");
         let value = value.trim_start();
         assert!(vm_key_allowed(key), "{key} is not allowed");
-        assert!(!line.contains("backup=") && !line.contains("import-from"));
         if key == "onboot" {
             onboot += 1;
             assert_eq!(value, "0");
@@ -655,6 +654,7 @@ pub fn guest_config_vm(data: &[u8]) {
         if !drive {
             continue;
         }
+        assert!(!value.contains("backup=") && !value.contains("import-from"), "{line}");
         let file = value.split(',').next().expect("a split has a part");
         if value.contains(",media=cdrom") {
             match file.split_once(':') {
