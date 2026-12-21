@@ -15223,7 +15223,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Names of the policies that back up the instance; empty unless protected. A physical policy counts for the databases of a PostgreSQL cluster only while it has a schedule and is the only physical one of the host, the agent reported within 10 minutes that the cluster archives to it, a base backup is restorable and no WAL archive or chain alert is open."
+            "description": "Names of the policies that back up the instance; empty unless protected. A physical policy counts for the databases of a PostgreSQL cluster only while it has a schedule and is the only physical one of the host, the agent reported within 10 minutes that the cluster archives to it, a base backup is restorable on the timeline it archives and no WAL archive or chain alert is open."
           },
           "state": {
             "$ref": "#/components/schemas/ProtectionState"
@@ -17552,7 +17552,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Reception time of the latest complete, verified snapshot, in milliseconds. For a database of a PostgreSQL cluster with such a base backup, the base backups and WAL of the cluster count too."
+            "description": "Reception time of the latest complete, verified snapshot, in milliseconds. For a database of a PostgreSQL cluster the base backups of the cluster count too, and its WAL while a physical policy protects the database."
           },
           "name": {
             "type": [

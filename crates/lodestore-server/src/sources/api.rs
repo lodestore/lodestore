@@ -73,7 +73,7 @@ pub enum ProtectionState {
 #[derive(Serialize, ToSchema)]
 pub struct Protection {
     pub state: ProtectionState,
-    /// Names of the policies that back up the instance; empty unless protected. A physical policy counts for the databases of a PostgreSQL cluster only while it has a schedule and is the only physical one of the host, the agent reported within 10 minutes that the cluster archives to it, a base backup is restorable and no WAL archive or chain alert is open.
+    /// Names of the policies that back up the instance; empty unless protected. A physical policy counts for the databases of a PostgreSQL cluster only while it has a schedule and is the only physical one of the host, the agent reported within 10 minutes that the cluster archives to it, a base backup is restorable on the timeline it archives and no WAL archive or chain alert is open.
     pub policies: Vec<String>,
 }
 
@@ -93,7 +93,7 @@ pub struct SourceItem {
     /// The PostgreSQL database OID.
     pub oid: Option<u32>,
     pub protection: Protection,
-    /// Reception time of the latest complete, verified snapshot, in milliseconds. For a database of a PostgreSQL cluster with such a base backup, the base backups and WAL of the cluster count too.
+    /// Reception time of the latest complete, verified snapshot, in milliseconds. For a database of a PostgreSQL cluster the base backups of the cluster count too, and its WAL while a physical policy protects the database.
     pub last_snapshot_at: Option<i64>,
     /// Names of other hosts whose agents found the same instance, like a cloned guest.
     pub shared_with: Vec<String>,
@@ -244,11 +244,12 @@ fn database_groups(found: &Discovery, ctx: &Context) -> (Vec<SourceGroup>, Vec<S
         let mut shared = BTreeSet::new();
         let postgres = server.kind == DbType::Postgres;
         let protected = postgres && ctx.physical.contains(&server.port);
-        // The base backup and the WAL are the cluster's; WAL without a base restores nothing.
+        // WAL counts only while it extends what can be restored.
         let cluster = cluster_key(server).filter(|_| postgres).and_then(|base| {
             let wal = SourceKey::postgres_wal(server.server_id.parse().ok()?).ok()?;
             let base = ctx.snapshots.get(&base).copied()?;
-            Some(base).max(ctx.snapshots.get(wal.as_str()).copied())
+            let wal = ctx.snapshots.get(wal.as_str()).copied();
+            Some(base).max(wal.filter(|_| protected))
         });
         for db in databases {
             let others = ctx.shared_with(&db.key);

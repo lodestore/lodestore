@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lodestore_format::pg_chain::BaseStateKind;
+use lodestore_format::pg_chain::Window;
 use lodestore_policy::source::Source;
 use sqlx::Row;
 
@@ -55,6 +55,31 @@ pub async fn physical_policies(
         .collect())
 }
 
+/// Whether a base backup restores on the timeline the cluster archives now, `archived` being the
+/// last file it archived. After a failover the window can stay on the abandoned timeline, whose
+/// base is restorable while nothing written since is; no alert says so.
+fn restores_now(window: &Window, archived: &str) -> bool {
+    let Some(live) = archived
+        .get(..8)
+        .and_then(|tli| u32::from_str_radix(tli, 16).ok())
+    else {
+        return false;
+    };
+    let newest = window
+        .intervals
+        .iter()
+        .filter(|i| i.tli == live)
+        .max_by_key(|i| i.end_lsn);
+    // Without a fork `wal_chain_gap` covers a gap after the newest base, with time for late WAL.
+    newest.is_some_and(|i| {
+        !window.ambiguous_timeline
+            || !window
+                .gaps
+                .iter()
+                .any(|g| g.tli == live && g.after_lsn >= i.end_lsn)
+    })
+}
+
 /// The ports of the PostgreSQL servers of a host whose clusters a physical policy protects now.
 /// `policies` are the ones that cover the host.
 // The agent's claims are enough for a view: that a base restores is the server's own check.
@@ -100,7 +125,7 @@ pub(super) async fn protected_ports(
             continue;
         };
         let key = sysid.to_string();
-        let archiving = facts.get(&key).is_some_and(|f| {
+        let archiving = facts.get(&key).filter(|f| {
             f.port == u32::from(server.port)
                 && f.unavailable_reason.is_empty()
                 && !f.standby
@@ -108,13 +133,13 @@ pub(super) async fn protected_ports(
                 && f.archive_command_ours
                 && f.archive_library_empty
         });
-        if !archiving || failing.contains(&key) || gapped.contains(&key) {
+        let Some(archiving) = archiving else { continue };
+        if failing.contains(&key) || gapped.contains(&key) {
             continue;
         }
         match window_summary(state, repository_id, host_id, sysid).await {
             Ok(summary) => {
-                let bases = &summary.window.bases;
-                if bases.iter().any(|b| b.state == BaseStateKind::Restorable) {
+                if restores_now(&summary.window, &archiving.last_archived_wal) {
                     protected.insert(server.port);
                 }
             }

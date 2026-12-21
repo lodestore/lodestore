@@ -747,6 +747,11 @@ async fn sources_tab_protects_the_databases_of_a_working_physical_backup() {
             &format!("[{name}] dump only"),
         )
         .await;
+        let [app, _] = databases(&pg).await;
+        assert_eq!(
+            app["last_snapshot_at"], T0,
+            "[{name}] the base, not the WAL"
+        );
 
         pg.ts.stop().await;
     }
@@ -815,6 +820,83 @@ async fn sources_tab_stays_protected_after_a_gap_a_newer_base_covers() {
         assert_app(&pg, "protected", &["pg-physical"], backend.name()).await;
 
         pg.ts.stop().await;
+    }
+}
+
+/// Facts of an archive whose newest file is on timeline `tli`.
+fn archiving_on(tli: u32) -> PgArchiveFacts {
+    PgArchiveFacts {
+        last_archived_wal: format!("{tli:08X}0000000000000014"),
+        ..fact(&SYSID.to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_tab_needs_a_restorable_base_on_the_timeline_being_archived() {
+    // Timeline 2 leaves timeline 1 in segment 7. `old` ends timeline 1, `new` is on timeline 2.
+    for (case, old, new, ambiguous, state) in [
+        (
+            "only the old timeline restores",
+            7,
+            20..=21,
+            false,
+            "unprotected",
+        ),
+        (
+            "a fork with a hole in the new one",
+            9,
+            20..=21,
+            true,
+            "unprotected",
+        ),
+        (
+            "a fork whose new timeline restores",
+            9,
+            7..=12,
+            true,
+            "protected",
+        ),
+        ("a switch without a fork", 7, 7..=12, false, "protected"),
+    ] {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let case = format!("[{}] {case}", backend.name());
+            physical_host(&pg).await;
+            policy(&pg, "pg-physical", PHYSICAL).await;
+            pg.base(3, 1, T0).await;
+            pg.wal(
+                1,
+                &(3..=old).collect::<Vec<_>>(),
+                &[(start_in(3), start_in(3) + 0x200)],
+            )
+            .await;
+            pg.history(2, (1, start_in(7) + 0x100)).await;
+            pg.wal(2, &new.clone().collect::<Vec<_>>(), &[]).await;
+            let window = pg.window().await;
+            assert_eq!(window["bases"][0]["state"], "restorable", "{case} {window}");
+            assert_eq!(window["ambiguous_timeline"], ambiguous, "{case} {window}");
+
+            record(&pg, &[archiving_on(2)]).await;
+            let policies: &[&str] = if state == "protected" {
+                &["pg-physical"]
+            } else {
+                &[]
+            };
+            assert_app(&pg, state, policies, &case).await;
+
+            let mut unknown = archiving_on(2);
+            unknown.last_archived_wal.clear();
+            record(&pg, &[unknown]).await;
+            assert_app(
+                &pg,
+                "unprotected",
+                &[],
+                &format!("{case}, nothing archived"),
+            )
+            .await;
+
+            pg.ts.stop().await;
+        }
     }
 }
 
