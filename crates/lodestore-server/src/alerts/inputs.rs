@@ -484,7 +484,8 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
         };
         out.push(ChainFinding {
             gap: summary
-                .chain_gap()
+                .chain_gap
+                .as_ref()
                 .zip(summary.gap_seen_at)
                 .map(|(gap, seen)| (gap.name.clone(), seen)),
             timeline: summary.window.timeline,

@@ -678,6 +678,19 @@ async fn pg_window_gap_time_stays_while_the_first_gap_is_the_same() {
             backend.name()
         );
 
+        sqlx::query("UPDATE pg_windows SET summary_json = REPLACE(summary_json, 'chain_gap', 'x')")
+            .execute(&pg.ts.state().db.pool)
+            .await
+            .unwrap();
+        let summary = pg_chain::window_summary(pg.ts.state(), &pg.repo, &pg.host.id, SYSID)
+            .await
+            .unwrap();
+        assert!(
+            summary.chain_gap.is_some(),
+            "[{}] a summary stored without the gap is computed again",
+            backend.name()
+        );
+
         pg.wal(1, &[7], &[]).await;
         assert_eq!(
             seen(&pg).await,
@@ -696,6 +709,21 @@ async fn pg_window_gap_time_stays_while_the_first_gap_is_the_same() {
         );
         let window = pg.window().await;
         assert_eq!(window["gaps"][0]["name"], walfile_name(1, 10, SEG));
+
+        sqlx::query("UPDATE pg_windows SET gap_seen_at = 5 WHERE host_id = $1")
+            .bind(&pg.host.id)
+            .execute(&pg.ts.state().db.pool)
+            .await
+            .unwrap();
+        pg.history(2, (1, start_in(9) + 0x100)).await;
+        pg.wal(2, &[9, 11], &[]).await;
+        let (same, at) = seen(&pg).await;
+        assert_eq!(same, after, "[{}] the same position", backend.name());
+        assert!(
+            at.is_some_and(|at| at > 5),
+            "[{}] a gap of another timeline is dated now",
+            backend.name()
+        );
         pg.ts.stop().await;
     }
 }

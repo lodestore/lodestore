@@ -129,7 +129,7 @@ Four alerts watch the archive of each cluster, see [Alerts and notifications](/d
 
 - **WAL archive failing** (`wal_archive_failing`, critical): the archive is stuck: `.ready` files wait too long, the archiver keeps failing, files wait in the spool, the helper keeps being refused, or the agent cannot read the archive status. It is also raised as `archive_off` when `archive_mode` is off, `archive_command` is not the line of the agent or `archive_library` is set while a physical policy still covers the host, once the agent has accepted no file for longer than the threshold.
 - **pg_wal running out of space** (`pg_wal_size`, warning): the filesystem of `pg_wal` has less than 20 % free.
-- **WAL chain gap** (`wal_chain_gap`, warning): a WAL file is missing after the newest restorable base backup, or the newest base backup still waits for its WAL or is broken. After a restore in place or a failover, take a base backup: until then the alert can miss a gap on the new timeline.
+- **WAL chain gap** (`wal_chain_gap`, warning): a WAL file is missing on the timeline the cluster writes now after the newest base backup that restores on it, or the newest base backup still waits for its WAL or is broken. After a restore in place or a failover, take a base backup: when none restores on the new timeline, the alert does not say so.
 - **WAL archive conflict** (`wal_archive_conflict`, warning): a WAL file arrived twice with different contents, usually from a second cluster, such as a restored copy, archiving into the same repository.
 
 ## Retention
