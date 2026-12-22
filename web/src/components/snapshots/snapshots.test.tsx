@@ -61,7 +61,7 @@ function makeSnapshot(over: Partial<SnapshotItem> = {}): SnapshotItem {
 		policy_name: "etc",
 		policy_deleted: false,
 		unreliable: false,
-		received_at: Date.now() - 7_100_000,
+		received_at: TAKEN_AT + 100_000,
 		verified_by: "server",
 		source_type: "files",
 		source_label: null,
