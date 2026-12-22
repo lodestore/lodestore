@@ -3,7 +3,7 @@
 //! claims in the snapshot meta are never consulted; the rows here are the only input of the
 //! recovery window.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Context;
 use axum::Json;
@@ -1272,6 +1272,9 @@ pub struct WindowSummary {
     /// which need not be the timeline of `window`. A summary stored without the field is computed again.
     #[serde(deserialize_with = "Option::deserialize")]
     pub chain_gap: Option<Gap>,
+    /// The bases retention never forgets, see [`bases_to_keep`]; `None` keeps all of them.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub keep_bases: Option<Vec<u32>>,
     #[serde(skip)]
     pub facts_version: i64,
     /// When `chain_gap` was first seen.
@@ -1302,8 +1305,50 @@ fn window_of(facts: &ChainFacts) -> Window {
                 timeline: None,
             })
             .collect(),
+        needed_bases: BTreeMap::new(),
         last_segment: None,
     }
+}
+
+/// The timeline of the segment closed last, among the timelines `counts` accepts.
+fn written_last(facts: &ChainFacts, counts: impl Fn(u32) -> bool) -> Option<u32> {
+    facts
+        .segments
+        .iter()
+        .filter(|s| counts(s.tli))
+        .max_by_key(|s| {
+            let cap = facts
+                .batches
+                .get(s.batch as usize)
+                .map_or(0, |b| b.time_cap_ms);
+            (s.mtime_ms.min(cap), s.tli)
+        })
+        .map(|s| s.tli)
+}
+
+/// The bases needed on the leaves of the window, on the timeline written last and on the ones a
+/// switch may just have started, of which no WAL is checked yet: that of the newest base and the
+/// highest known. `None` when one of them has no usable history: which older bases it needs is
+/// then unknown.
+fn bases_to_keep(facts: &ChainFacts, window: &Window) -> Option<Vec<u32>> {
+    let newest = facts.bases.iter().max_by_key(|b| b.time_ms);
+    let timelines: BTreeSet<u32> = window
+        .timeline
+        .into_iter()
+        .chain(window.leaves.iter().copied())
+        .chain(written_last(facts, |_| true))
+        .chain(newest.map(|b| b.start_tli))
+        .chain(window.timelines.last().map(|t| t.tli))
+        .collect();
+    let usable = |tli: u32| window.timelines.iter().any(|t| t.tli == tli && t.usable);
+    timelines.iter().all(|&tli| usable(tli)).then(|| {
+        timelines
+            .iter()
+            .filter_map(|tli| window.needed_bases.get(tli))
+            .flatten()
+            .copied()
+            .collect()
+    })
 }
 
 /// The first gap after the newest base that restores on the timeline the cluster writes now: the
@@ -1318,18 +1363,7 @@ fn chain_gap(facts: &ChainFacts, shown: &Window) -> Option<Gap> {
         .filter(|t| t.usable)
         .map(|t| t.tli)
         .collect();
-    let live = facts
-        .segments
-        .iter()
-        .filter(|s| usable.contains(&s.tli))
-        .max_by_key(|s| {
-            let cap = facts
-                .batches
-                .get(s.batch as usize)
-                .map_or(0, |b| b.time_cap_ms);
-            (s.mtime_ms.min(cap), s.tli)
-        })?
-        .tli;
+    let live = written_last(facts, |tli| usable.contains(&tli))?;
     let on_live;
     let window = if shown.timeline == Some(live) {
         shown
@@ -1364,6 +1398,7 @@ pub async fn refresh_window(
     let (facts, index) = load_chain(state, repository_id, host_id, sysid).await?;
     let window = window_of(&facts);
     let chain_gap = chain_gap(&facts, &window);
+    let keep_bases = bases_to_keep(&facts, &window);
     let after = chain_gap
         .as_ref()
         .and_then(|gap| i64::try_from(gap.after_lsn.0).ok());
@@ -1404,6 +1439,7 @@ pub async fn refresh_window(
         index,
         bases,
         chain_gap,
+        keep_bases,
         facts_version: version,
         gap_seen_at,
     };

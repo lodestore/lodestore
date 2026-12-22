@@ -134,7 +134,7 @@ Four alerts watch the archive of each cluster, see [Alerts and notifications](/d
 
 ## Retention
 
-Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest restorable base backup of the window is never forgotten, whatever the rules say. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
+Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed or stored with two contents), no base backup of the cluster is forgotten. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
 
 ## Turning PITR off
 

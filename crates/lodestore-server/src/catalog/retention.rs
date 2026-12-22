@@ -84,10 +84,11 @@ pub struct RetentionPlan {
 pub(crate) enum PgBaseKeep {
     /// Restores; the rules decide.
     Restorable,
-    /// The newest base that restores on a timeline of the window; never forgotten.
+    /// The newest base that restores on a timeline of the window, or one
+    /// [`super::pg_chain::WindowSummary::keep_bases`] names; never forgotten.
     NewestRestorable,
-    /// Waits for WAL, is broken, has no facts yet or its window is unknown: kept, and it takes
-    /// no place among the bases the rules count.
+    /// Waits for WAL, is broken, has no facts yet, or its window or the history of a new timeline
+    /// is unknown: kept, and it takes no place among the bases the rules count.
     NotRestorable,
 }
 
@@ -225,6 +226,14 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
                 continue;
             }
         };
+        let Some(keep) = &summary.keep_bases else {
+            tracing::info!(
+                host_id,
+                sysid,
+                "a timeline has no usable history yet; no base backup of the cluster is forgotten"
+            );
+            continue;
+        };
         let on_window: BTreeSet<u32> = summary
             .window
             .timeline
@@ -260,6 +269,17 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
                 });
             if let Some(at) = newest {
                 rows[at].pg_keep = Some(PgBaseKeep::NewestRestorable);
+            }
+        }
+        for id in keep
+            .iter()
+            .filter_map(|&base| summary.index.bases.get(base as usize))
+        {
+            if let Some((at, _)) = restorable
+                .iter()
+                .find(|(at, _)| rows[*at].candidate.id == *id)
+            {
+                rows[*at].pg_keep = Some(PgBaseKeep::NewestRestorable);
             }
         }
     }
