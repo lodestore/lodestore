@@ -2832,52 +2832,114 @@ mod chain {
         }
     }
 
+    struct Fork {
+        case: &'static str,
+        /// The segments the base backups start in, on timeline 1.
+        bases: [u64; 2],
+        old: Vec<u64>,
+        new: Vec<u64>,
+        shown: u32,
+        /// The timeline whose segments were closed last.
+        live: u32,
+        missing: Option<u64>,
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn alerts_wal_chain_gap_after_a_fork_is_the_one_of_the_shown_timeline() {
-        // Timeline 2 leaves timeline 1 in segment 7 and reaches further.
-        for (case, old, new, missing) in [
-            (
-                "a gap on the new timeline",
-                vec![3, 4, 5, 6, 7, 8],
-                vec![7, 8, 10, 11],
-                Some(9),
-            ),
-            (
-                "a gap on the abandoned one",
-                vec![3, 4, 5, 6, 7, 9],
-                vec![7, 8, 9, 10, 11],
-                None,
-            ),
+    async fn alerts_wal_chain_gap_after_a_fork_is_the_one_of_the_timeline_written_now() {
+        // Timeline 2 leaves timeline 1 in segment 7.
+        for fork in [
+            Fork {
+                case: "a gap on the new timeline",
+                bases: [3, 5],
+                old: vec![3, 4, 5, 6, 7, 8],
+                new: vec![7, 8, 10, 11],
+                shown: 2,
+                live: 2,
+                missing: Some(9),
+            },
+            Fork {
+                case: "a gap on the abandoned one",
+                bases: [3, 5],
+                old: vec![3, 4, 5, 6, 7, 9],
+                new: vec![7, 8, 9, 10, 11],
+                shown: 2,
+                live: 2,
+                missing: None,
+            },
+            Fork {
+                case: "a gap on the new timeline, the abandoned one reaches further",
+                bases: [3, 5],
+                old: (3..=12).collect(),
+                new: vec![7, 8, 10],
+                shown: 1,
+                live: 2,
+                missing: Some(9),
+            },
+            Fork {
+                case: "a base after the fork on the abandoned timeline, a gap on the new one",
+                bases: [3, 9],
+                old: (3..=10).collect(),
+                new: vec![7, 8, 9, 10, 11, 12, 14],
+                shown: 2,
+                live: 2,
+                missing: Some(13),
+            },
+            Fork {
+                case: "a base after the fork on the abandoned timeline, a gap there",
+                bases: [3, 9],
+                old: vec![3, 4, 5, 6, 7, 8, 9, 10, 12],
+                new: (7..=14).collect(),
+                shown: 2,
+                live: 2,
+                missing: None,
+            },
+            Fork {
+                case: "the old data directory put back, a gap on its timeline",
+                bases: [3, 5],
+                old: vec![3, 4, 5, 6, 7, 8, 9, 11],
+                new: (7..=14).collect(),
+                shown: 2,
+                live: 1,
+                missing: Some(10),
+            },
+            Fork {
+                case: "the old data directory put back, a gap on the timeline it left",
+                bases: [3, 5],
+                old: (3..=14).collect(),
+                new: vec![7, 8, 10],
+                shown: 1,
+                live: 1,
+                missing: None,
+            },
         ] {
             for backend in backends() {
                 let mut pg = Pg::start(&backend).await;
-                let case = format!("[{}] {case}", backend.name());
-                pg.base(3, 1, now_ms() - 5 * HOUR).await;
-                pg.base(5, 1, now_ms() - 4 * HOUR).await;
-                pg.wal(
-                    1,
-                    &old,
-                    &[
-                        (start_in(3), start_in(3) + 0x200),
-                        (start_in(5), start_in(5) + 0x200),
-                    ],
-                )
-                .await;
+                let case = format!("[{}] {}", backend.name(), fork.case);
+                pg.base(fork.bases[0], 1, now_ms() - 5 * HOUR).await;
+                pg.base(fork.bases[1], 1, now_ms() - 4 * HOUR).await;
+                let ends = fork.bases.map(|b| (start_in(b), start_in(b) + 0x200));
+                pg.wal(1, &fork.old, &ends).await;
                 pg.history(2, (1, start_in(7) + 0x100)).await;
-                pg.wal(2, &new, &[]).await;
+                pg.wal(2, &fork.new, &[]).await;
+                sqlx::query("UPDATE pg_wal_files SET mtime_ms = mtime_ms + $1 WHERE tli = $2")
+                    .bind(HOUR)
+                    .bind(i64::from(fork.live))
+                    .execute(&pg.ts.state().db.pool)
+                    .await
+                    .unwrap();
                 let window = pg.window().await;
                 assert_eq!(window["ambiguous_timeline"], true, "{case} {window}");
-                assert_eq!(window["timeline"], 2, "{case} {window}");
+                assert_eq!(window["timeline"], fork.shown, "{case} {window}");
 
                 firing(&pg).await;
                 seen_long_ago(&pg).await;
                 let types = firing(&pg).await;
-                match missing {
+                match fork.missing {
                     Some(segno) => {
                         assert_eq!(types, ["wal_chain_gap"], "{case}");
                         let detail = firing_detail(&pg).await;
                         assert!(
-                            detail.contains(&walfile_name(2, segno, SEG)),
+                            detail.contains(&walfile_name(fork.live, segno, SEG)),
                             "{case} {detail}"
                         );
                     }

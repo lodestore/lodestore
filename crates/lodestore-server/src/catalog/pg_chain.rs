@@ -1268,9 +1268,13 @@ pub struct WindowSummary {
     pub window: Window,
     pub index: ChainIndex,
     pub bases: Vec<BaseMeta>,
+    /// The first gap after the newest base that restores on the timeline the cluster writes now,
+    /// which need not be the timeline of `window`. A summary stored without the field is computed again.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub chain_gap: Option<Gap>,
     #[serde(skip)]
     pub facts_version: i64,
-    /// When the first gap after the newest restorable base was first seen.
+    /// When `chain_gap` was first seen.
     #[serde(skip)]
     pub gap_seen_at: Option<i64>,
 }
@@ -1302,38 +1306,49 @@ fn window_of(facts: &ChainFacts) -> Window {
     }
 }
 
-/// The first gap after the newest restorable base, on the timeline the model restores it on;
-/// `time_of` gives the time of a base by its number. An interval names only the earliest base of
-/// its stretch of WAL, so the gap is found by the position where the base ends.
-fn newest_gap(window: &Window, time_of: impl Fn(u32) -> Option<i64>) -> Option<&Gap> {
-    let newest = window
+/// The first gap after the newest base that restores on the timeline the cluster writes now: the
+/// usable one of the segment closed last. Not the highest number, because a data directory put
+/// back after a restore goes on with its old timeline, and not the one of `shown`, which follows
+/// the data that reaches furthest. An interval names only the earliest base of its stretch of WAL,
+/// so the gap is found by the position where the base ends.
+fn chain_gap(facts: &ChainFacts, shown: &Window) -> Option<Gap> {
+    let usable: BTreeSet<u32> = shown
+        .timelines
+        .iter()
+        .filter(|t| t.usable)
+        .map(|t| t.tli)
+        .collect();
+    let live = facts
+        .segments
+        .iter()
+        .filter(|s| usable.contains(&s.tli))
+        .max_by_key(|s| {
+            let cap = facts
+                .batches
+                .get(s.batch as usize)
+                .map_or(0, |b| b.time_cap_ms);
+            (s.mtime_ms.min(cap), s.tli)
+        })?
+        .tli;
+    let on_live;
+    let window = if shown.timeline == Some(live) {
+        shown
+    } else {
+        on_live = lodestore_format::pg_chain::window(facts, Some(live));
+        &on_live
+    };
+    let stop = window
         .bases
         .iter()
-        .filter(|base| base.state == BaseStateKind::Restorable)
-        .max_by_key(|base| time_of(base.base))?;
-    let (stop, timeline) = (newest.stop_lsn?, newest.timeline?);
+        .filter(|base| base.state == BaseStateKind::Restorable && base.timeline == Some(live))
+        .max_by_key(|base| facts.bases.get(base.base as usize).map(|b| b.time_ms))?
+        .stop_lsn?;
     window
         .gaps
         .iter()
-        .filter(|gap| gap.tli == timeline && gap.after_lsn >= stop)
+        .filter(|gap| gap.tli == live && gap.after_lsn >= stop)
         .min_by_key(|gap| gap.after_lsn)
-}
-
-/// Where the first gap after the newest restorable base starts.
-fn first_gap_after(window: &Window, facts: &ChainFacts) -> Option<i64> {
-    let gap = newest_gap(window, |base| {
-        facts.bases.get(base as usize).map(|b| b.time_ms)
-    })?;
-    i64::try_from(gap.after_lsn.0).ok()
-}
-
-impl WindowSummary {
-    /// The gap [`WindowSummary::gap_seen_at`] dates: the first one after the newest restorable base.
-    pub fn chain_gap(&self) -> Option<&Gap> {
-        newest_gap(&self.window, |base| {
-            self.bases.get(base as usize).map(|b| b.time_ms)
-        })
-    }
+        .cloned()
 }
 
 /// Computes the window of a stream from its facts and stores it with the version the facts had
@@ -1348,7 +1363,10 @@ pub async fn refresh_window(
     let version = stream_version(state, repository_id, host_id, sysid).await?;
     let (facts, index) = load_chain(state, repository_id, host_id, sysid).await?;
     let window = window_of(&facts);
-    let after = first_gap_after(&window, &facts);
+    let chain_gap = chain_gap(&facts, &window);
+    let after = chain_gap
+        .as_ref()
+        .and_then(|gap| i64::try_from(gap.after_lsn.0).ok());
     let bases = facts
         .bases
         .iter()
@@ -1360,7 +1378,7 @@ pub async fn refresh_window(
     let text = sysid.to_string();
     let now = now_ms();
     let before = sqlx::query(
-        "SELECT gap_after_lsn, gap_seen_at FROM pg_windows \
+        "SELECT summary_json, gap_seen_at FROM pg_windows \
          WHERE repository_id = $1 AND host_id = $2 AND sysid = $3",
     )
     .bind(repository_id)
@@ -1369,19 +1387,23 @@ pub async fn refresh_window(
     .fetch_optional(&state.db.pool)
     .await?;
     let kept = match before {
-        Some(row) => row
-            .try_get::<Option<i64>, _>("gap_after_lsn")?
-            .zip(row.try_get::<Option<i64>, _>("gap_seen_at")?),
+        Some(row) => {
+            serde_json::from_str::<WindowSummary>(&row.try_get::<String, _>("summary_json")?)
+                .ok()
+                .and_then(|was| was.chain_gap)
+                .zip(row.try_get::<Option<i64>, _>("gap_seen_at")?)
+        }
         None => None,
     };
-    let gap_seen_at = after.map(|after| match kept {
-        Some((was, at)) if was == after => at,
+    let gap_seen_at = chain_gap.as_ref().map(|gap| match kept {
+        Some((was, at)) if (was.tli, was.after_lsn) == (gap.tli, gap.after_lsn) => at,
         _ => now,
     });
     let summary = WindowSummary {
         window,
         index,
         bases,
+        chain_gap,
         facts_version: version,
         gap_seen_at,
     };
