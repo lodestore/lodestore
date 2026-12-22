@@ -516,6 +516,12 @@ impl Instances {
             (start_in(segno), tli, complete),
         )
         .await;
+        sqlx::query("UPDATE pg_base_backups SET time_ms = $1 WHERE snapshot_id = $2")
+            .bind(received)
+            .bind(&id)
+            .execute(&self.ts.state().db.pool)
+            .await
+            .unwrap();
         id
     }
 
@@ -678,6 +684,94 @@ async fn retention_instances_every_leaf_of_a_fork_keeps_its_newest_restorable_ba
 
         assert_eq!(outcome.forgot, 0, "[{name}]");
         assert_eq!(inst.cluster_ids("h1").await.len(), 3, "[{name}] {a} {c}");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_the_only_base_of_a_new_timeline_outlives_the_old_ones() {
+    // Timeline 2 leaves timeline 1 in segment `fork`. The abandoned timeline 1 reaches further and has
+    // two newer bases, which fill the floor of two.
+    let after = Some(3 * DAY_MS);
+    for (case, fork, history, on_2, base_on_2) in [
+        ("a leaf", 7, true, vec![7, 8, 9], after),
+        ("only the segment of the fork", 7, true, vec![7], after),
+        ("a base and the history", 7, true, vec![], after),
+        ("only the history", 7, true, vec![], None),
+        (
+            "the history is not checked yet",
+            7,
+            false,
+            vec![7, 8],
+            after,
+        ),
+        ("nothing but a base", 7, false, vec![], after),
+        ("a base with a clock behind", 7, true, vec![], Some(-DAY_MS)),
+        (
+            "the segment of the fork is missing",
+            4,
+            true,
+            vec![5],
+            after,
+        ),
+    ] {
+        for backend in backends() {
+            let mut inst = Instances::start(&backend, &["h1"]).await;
+            let case = format!("[{}] {case}", backend.name());
+            inst.pg_wal("h1", 1, &(3..=12).collect::<Vec<_>>(), &[4, 9, 11])
+                .await;
+            if history {
+                let id = inst.seed_row("h1", WAL, T0).await;
+                let fork = (1, start_in(fork) + 0x300);
+                pg_window::history_facts(&inst.ts, &inst.repo, "h1", (SYS, &id), 2, fork).await;
+            }
+            if !on_2.is_empty() {
+                inst.pg_wal("h1", 2, &on_2, &[]).await;
+            }
+            let shared = inst.pg_base("h1", T0, 4, 1, true).await;
+            inst.pg_base("h1", T0 + DAY_MS, 9, 1, true).await;
+            inst.pg_base("h1", T0 + 2 * DAY_MS, 11, 1, true).await;
+            if let Some(age) = base_on_2 {
+                inst.pg_base("h1", T0 + age, 20, 2, true).await;
+            }
+            let rules = policy("    keepLast: 1\n");
+
+            let plan = inst.plan(&rules).await;
+            assert!(
+                inst.kept(&plan, "h1", &shared).await,
+                "{case}: the only base that restores on timeline 2"
+            );
+            inst.run(&rules, "h1").await;
+            let left = inst.cluster_ids("h1").await;
+            assert!(left.contains(&shared), "{case}: {left:?}");
+            inst.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_base_on_the_new_timeline_frees_the_ones_before_the_switch() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        inst.pg_wal("h1", 1, &(3..=7).collect::<Vec<_>>(), &[3, 4, 5])
+            .await;
+        let id = inst.seed_row("h1", WAL, T0).await;
+        let fork = (1, start_in(7) + 0x100);
+        pg_window::history_facts(&inst.ts, &inst.repo, "h1", (SYS, &id), 2, fork).await;
+        inst.pg_wal("h1", 2, &(7..=12).collect::<Vec<_>>(), &[9])
+            .await;
+        inst.pg_base("h1", T0, 3, 1, true).await;
+        inst.pg_base("h1", T0 + DAY_MS, 4, 1, true).await;
+        let floor = inst.pg_base("h1", T0 + 2 * DAY_MS, 5, 1, true).await;
+        let new = inst.pg_base("h1", T0 + 3 * DAY_MS, 9, 2, true).await;
+
+        let outcome = inst.run(&policy("    keepLast: 1\n"), "h1").await;
+
+        assert_eq!(outcome.forgot, 2, "[{name}]");
+        let mut left = vec![floor, new];
+        left.sort();
+        assert_eq!(inst.cluster_ids("h1").await, left, "[{name}]");
         inst.ts.stop().await;
     }
 }

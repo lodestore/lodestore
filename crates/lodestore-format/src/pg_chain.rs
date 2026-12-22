@@ -173,6 +173,10 @@ pub struct Window {
     pub intervals: Vec<Interval>,
     pub gaps: Vec<Gap>,
     pub bases: Vec<BaseState>,
+    /// By timeline, the newest base that restores on it and the newer ones that still wait for WAL
+    /// there: `bases` names only one timeline of a base from before a fork, though it can restore
+    /// on both. The highest timeline is here also while only its history is known.
+    pub needed_bases: BTreeMap<u32, Vec<u32>>,
     pub last_segment: Option<(String, i64)>,
 }
 
@@ -186,6 +190,7 @@ impl Window {
             intervals: Vec::new(),
             gaps: Vec::new(),
             bases: Vec::new(),
+            needed_bases: BTreeMap::new(),
             last_segment: None,
         }
     }
@@ -773,7 +778,8 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
             .map(|b| b.start_tli),
     );
     let mut evals: BTreeMap<u32, Eval> = BTreeMap::new();
-    for &t in candidates.iter().chain(timeline.iter()) {
+    let highest = ix.known.last();
+    for &t in candidates.iter().chain(timeline.iter()).chain(highest) {
         if let std::collections::btree_map::Entry::Vacant(slot) = evals.entry(t)
             && let Some(path) = ix.path(t)
         {
@@ -848,6 +854,23 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
         })
         .collect();
 
+    let needed_bases = evals
+        .iter()
+        .map(|(&tli, e)| {
+            let age = |b: &BaseInfo| (b.time_ms, b.id);
+            let on_it = || ix.bases.iter().zip(&e.applic);
+            let newest = on_it()
+                .filter(|(_, a)| matches!(a, Applic::Restorable(_)))
+                .map(|(b, _)| age(b))
+                .max();
+            let needed = on_it()
+                .filter(|(b, a)| !matches!(a, Applic::No) && Some(age(b)) >= newest)
+                .map(|(b, _)| b.id)
+                .collect();
+            (tli, needed)
+        })
+        .collect();
+
     Window {
         timeline: selected,
         ambiguous_timeline: ambiguous,
@@ -856,6 +879,7 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
         intervals,
         gaps,
         bases,
+        needed_bases,
         last_segment: selected
             .and_then(|t| evals.get(&t))
             .and_then(|e| e.last_segment.clone()),

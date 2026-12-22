@@ -309,7 +309,12 @@ async fn pve_socket_bad_token() {
     let (mine, mut session) = run.pve.register_backup(200);
     let (gone, dropped) = run.pve.register_backup(200);
     drop(dropped);
-    let lookalike = format!("{}0", &mine.expose()[..63]);
+    let last = if mine.expose().ends_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    let lookalike = format!("{}{last}", &mine.expose()[..63]);
     for token in [
         gone.expose().to_string(),
         mine.expose()[..63].to_string(),

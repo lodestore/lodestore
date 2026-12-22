@@ -55,17 +55,20 @@ type Mocks = {
 	snapshots?: SnapshotItem[];
 };
 
+// One time for all, so that the table keeps the order the tests give.
+const TAKEN_AT = Date.now() - 7_200_000;
+
 function makeSnapshot(over: Partial<SnapshotItem> = {}): SnapshotItem {
 	return {
 		id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
 		hostname: "web-1",
-		time: Date.now() - 7_200_000,
+		time: TAKEN_AT,
 		paths: ["/etc"],
 		tags: [],
 		policy_name: "etc",
 		policy_deleted: false,
 		unreliable: false,
-		received_at: Date.now() - 7_100_000,
+		received_at: TAKEN_AT + 100_000,
 		verified_by: "server",
 		source_type: "files",
 		source_label: null,
@@ -583,7 +586,7 @@ describe("Host page", () => {
 							id: "j",
 							state: "failed",
 							queued_at: Date.now() - 7_200_000,
-							finished_at: Date.now() - 3_600_000,
+							finished_at: Date.now() - 3_700_000,
 						},
 					},
 					policy("db"),
