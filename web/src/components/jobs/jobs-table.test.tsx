@@ -484,6 +484,48 @@ describe("JobsTable restore and download rows", () => {
 		).toBeInTheDocument();
 	});
 
+	it("names a cluster restore by its source port and target", async () => {
+		const pitr = {
+			sysid: "7",
+			target_kind: "latest",
+			timeline: 1,
+			action: "pause",
+			stop_lsn: "0/1",
+			min_end_lsn: "0/1",
+			end_lsn: "0/2",
+			end_time: "2026-12-18T12:00:00Z",
+			base_time: "2026-12-18T01:00:00Z",
+			directory: "/var/lib/lodestore-pitr/3f9c1a7be204",
+			port: 0,
+			source_port: 5432,
+			files: 1,
+			wal_bytes: 1,
+			other_hosts: [],
+		};
+		const base = restore().restore as NonNullable<JobRow["restore"]>;
+		renderTable({
+			jobs: [
+				restore({ id: "ok", restore: { ...base, pitr } }),
+				restore({
+					id: "replay",
+					state: "running",
+					phase: "pg_replay",
+					restore: { ...base, pitr },
+					progress: { bytes_done: 1, bytes_total: 1, scan_done: true },
+				}),
+			],
+		});
+
+		expect(
+			within(await rowOf("ok")).getByText(
+				"PostgreSQL · postgres:5432 to Latest",
+			),
+		).toBeVisible();
+		const replay = await rowOf("replay");
+		expect(within(replay).getByText("Replaying WAL")).toBeVisible();
+		expect(within(replay).queryByText(/%/)).toBeNull();
+	});
+
 	it("explains a failed restore the way the job page does", async () => {
 		renderTable({
 			jobs: [
