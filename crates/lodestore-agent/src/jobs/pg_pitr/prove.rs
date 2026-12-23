@@ -68,6 +68,9 @@ pub struct LogState {
     pub stopped_at_time: Option<String>,
     pub paused_at_end: bool,
     pub promoted: bool,
+    /// The end of recovery is done, its checkpoint too: connections for
+    /// writes are taken.
+    pub ready: bool,
     pub redo_done: bool,
     /// The setting the source raised; empty when the log did not name it.
     pub too_low: Option<String>,
@@ -140,6 +143,9 @@ impl LogState {
         if matches!(line.severity, "FATAL" | "PANIC") {
             self.fatal.get_or_insert_with(|| text.to_string());
             self.no_space |= text.contains("No space left on device");
+        }
+        if line.process == "postmaster" {
+            self.ready |= text == "database system is ready to accept connections";
         }
         if line.process != "startup" {
             return;
@@ -350,6 +356,11 @@ fn refused(code: &'static str, message: impl Into<String>) -> Verdict {
     }
 }
 
+/// Whether the copy is to stay read-only at the target; Latest has no pause.
+pub(super) fn pauses(target: &PgPitrTarget) -> bool {
+    target.kind() != PgPitrTargetKind::Latest && target.action() == PgPitrAction::Pause
+}
+
 /// What the log and the server say about the target. Every refusal comes
 /// before any success. `seen` must have been asked before the log was read to
 /// its end, so that the log holds all that led to the answer. `wal_end` is
@@ -399,6 +410,16 @@ pub fn judge(
     if log.not_reached {
         return not_reached(kind);
     }
+    let pause = pauses(target);
+    // The copy is open for writes: nothing it answers could change this.
+    if pause && (log.promoted || seen.is_some_and(|seen| !seen.in_recovery)) {
+        return refused(
+            "pitr_left_recovery",
+            "PostgreSQL finished recovery instead of pausing at the target, which it does when a \
+             transaction with more than 64 subtransactions was open. Restore with Promote, or \
+             from another base backup.",
+        );
+    }
     let (Some(seen), Some(min_end)) = (seen, Lsn::parse(&target.min_end_lsn)) else {
         return Verdict::Wait;
     };
@@ -420,15 +441,7 @@ pub fn judge(
             PgPitrTargetKind::Latest | PgPitrTargetKind::Unspecified => return Verdict::Wait,
         };
         let stopped = log.stopped == Some(expected);
-        let state = if target.action() == PgPitrAction::Pause {
-            if !seen.in_recovery {
-                return refused(
-                    "pitr_left_recovery",
-                    "PostgreSQL finished recovery instead of pausing at the target, which it does \
-                     when a transaction with more than 64 subtransactions was open. Restore with \
-                     Promote, or from another base backup.",
-                );
-            }
+        let state = if pause {
             if !(stopped && log.paused_at_end && seen.paused) {
                 return Verdict::Wait;
             }
@@ -620,6 +633,23 @@ mod tests {
     }
 
     #[test]
+    fn only_the_postmaster_says_that_writes_are_taken() {
+        const READY: &str = "database system is ready to accept connections";
+        for (line, ready) in [
+            (format!("postmaster: LOG:  {READY}"), true),
+            (format!("startup: LOG:  {READY}"), false),
+            (format!("client backend: LOG:  {READY}"), false),
+            // Hot standby.
+            (
+                "postmaster: LOG:  database system is ready to accept read-only connections".into(),
+                false,
+            ),
+        ] {
+            assert_eq!(state_of(&[&line]).ready, ready, "{line}");
+        }
+    }
+
+    #[test]
     fn lines_survive_any_cut() {
         let text = format!(
             "one\n{}\ntwo\nunfinished",
@@ -741,6 +771,7 @@ mod tests {
             prop_assert!(wal_end.is_none_or(|end| lsn >= end));
             let paused = state == PgPitrState::Paused;
             prop_assert_eq!(paused, seen.in_recovery);
+            prop_assert!(!(paused && log.promoted));
             let proved = if paused {
                 log.paused_at_end && seen.paused
             } else {

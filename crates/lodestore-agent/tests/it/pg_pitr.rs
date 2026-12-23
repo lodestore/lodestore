@@ -2182,6 +2182,93 @@ mod real {
             let message = bed.refused_and_kept(&run, "pitr_left_recovery");
             assert!(message.contains("Promote"), "{message}");
             assert!(message.contains("another base backup"), "{message}");
+
+            // The log is enough: the copy is open for writes meanwhile.
+            let mut bed = JobBed::new(&source, 58, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            hang_sql(&mut bed);
+            let run = bed.run().await;
+            bed.refused_and_kept(&run, "pitr_left_recovery");
+            let log = bed.log();
+            let open = logged_at(&log, "shutdown request") - logged_at(&log, "recovery complete");
+            assert!(open < 6_000, "open for {open} ms\n{log}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_target_database_postgres_takes_no_connections() {
+            if !systemd_root() {
+                return;
+            }
+            let mut source = Source::new();
+            let run = |sql: &str| source.pg.psql("template1", sql);
+            run("ALTER DATABASE postgres ALLOW_CONNECTIONS false");
+            source.mark = run("SELECT pg_current_wal_insert_lsn()");
+            run("ALTER DATABASE postgres ALLOW_CONNECTIONS true");
+            source.close_segment();
+            for (n, action, state) in [
+                (59, PgPitrAction::Promote, PgPitrState::Promoted),
+                (61, PgPitrAction::Pause, PgPitrState::Paused),
+            ] {
+                let mut bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, action);
+                bed.options.pitr.stall = Duration::from_secs(8);
+                bed.options.pitr.finish = Duration::from_secs(8);
+                let result = bed.succeeded(&bed.run().await);
+                assert_eq!(result.state(), state);
+                assert!(
+                    bed.log().contains("not currently accepting"),
+                    "{}",
+                    bed.log()
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_promoted_copy_that_does_not_answer() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 62, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+            bed.options.pitr.stall = Duration::from_secs(5);
+            clients_with_psql(&mut bed, "exit 2");
+            // What keeps the checkpointer of the copy at work.
+            let writes = async {
+                let port = bed.options.pitr.first_port.to_string();
+                let until = Instant::now() + Duration::from_secs(90);
+                while Instant::now() < until {
+                    let _ = tokio::process::Command::new(newest_bin().join("psql"))
+                        .args(["-X", "-q", "-d", "postgres", "-U", &source.pg.account])
+                        .arg("-h")
+                        .arg(bed.dir().join("run"))
+                        .args([
+                            "-p",
+                            &port,
+                            "-c",
+                            "INSERT INTO t VALUES (9)",
+                            "-c",
+                            "CHECKPOINT",
+                        ])
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            let run = tokio::select! {
+                run = bed.run() => run,
+                () = writes => panic!("waits without an end:\n{}", bed.log()),
+            };
+            let message = bed.refused_and_kept(&run, "pitr_stalled");
+            assert!(message.contains("finished recovery"), "{message}");
+            // The checkpoint that ends recovery is over before the time runs.
+            let log = bed.log();
+            let at = |what: &str| {
+                log.find(what)
+                    .unwrap_or_else(|| panic!("no {what}:\n{log}"))
+            };
+            assert!(at("archive recovery complete") < at("checkpoint starting: end-of-recovery"));
+            assert!(at("checkpoint complete") < at("ready to accept connections"));
         }
 
         #[tokio::test(flavor = "multi_thread")]

@@ -26,7 +26,7 @@ use self::layout::{
     FIRST_PORT, Host, NOT_ALLOWED, PitrDir, Place, choose_port, control_data, finish_layout,
     lay_out, preflight, seal, source_port,
 };
-use self::prove::{LogState, Seen, Verdict, judge, log_tail, wal_end};
+use self::prove::{LogState, Seen, Verdict, judge, log_tail, pauses, wal_end};
 use self::record::{PitrRecord, PitrRecords, Proved, RECORD_VERSION, Unusable};
 use crate::Paths;
 use crate::config::AgentSettings;
@@ -553,20 +553,88 @@ enum Answer {
     Silent,
 }
 
+/// Asks the copy over its socket.
+#[derive(Clone)]
+struct Asker {
+    logins: Vec<PgLogin>,
+    clients: PgClients,
+    /// A role that may not turn login triggers off connects without that.
+    event_triggers_off: bool,
+}
+
+impl Asker {
+    async fn ask(&mut self) -> Answer {
+        let mut denied = false;
+        for login in 0..self.logins.len() {
+            match self.ask_as(login, "postgres").await {
+                Answer::Denied => denied = true,
+                answer => return answer,
+            }
+        }
+        if denied {
+            Answer::Denied
+        } else {
+            Answer::Silent
+        }
+    }
+
+    async fn ask_as(&mut self, login: usize, dbname: &str) -> Answer {
+        const SQL: &str = "SELECT pg_is_in_recovery(), \
+            CASE WHEN pg_is_in_recovery() THEN pg_get_wal_replay_pause_state() = 'paused' \
+            ELSE false END, \
+            coalesce(pg_last_wal_replay_lsn()::text, ''), \
+            CASE WHEN pg_is_in_recovery() THEN '' \
+            ELSE substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END;\n";
+        let Ok(mut spec) = psql_spec(&self.logins[login], &self.clients, dbname) else {
+            return Answer::Silent;
+        };
+        for (name, value) in &mut spec.env {
+            if *name == "PGOPTIONS" {
+                value.push(OWN_SESSION);
+                if self.event_triggers_off {
+                    // Login triggers of the source must not run for the agent.
+                    value.push(" -c event_triggers=off");
+                }
+            }
+        }
+        let Ok(ran) = run_buffered(&spec, QUERY_TIMEOUT, Some(SQL.as_bytes())).await else {
+            return Answer::Silent;
+        };
+        if ran.code == Some(0) {
+            return seen(&ran.stdout).map_or(Answer::Silent, Answer::Seen);
+        }
+        let said = String::from_utf8_lossy(&ran.stderr);
+        if self.event_triggers_off && said.contains("event_triggers") {
+            self.event_triggers_off = false;
+            return Box::pin(self.ask_as(login, dbname)).await;
+        }
+        let closed = [
+            "database \"postgres\" does not exist",
+            "database \"postgres\" is not currently accepting connections",
+            "cannot connect to invalid database \"postgres\"",
+        ];
+        if dbname == "postgres" && closed.iter().any(|why| said.contains(why)) {
+            return Box::pin(self.ask_as(login, "template1")).await;
+        }
+        if login_refused(&ran.stderr) || said.contains("permission denied for function") {
+            Answer::Denied
+        } else {
+            Answer::Silent
+        }
+    }
+}
+
 /// The running copy: its log, its answers and its processes.
 struct Watch<'a> {
     dir: &'a PitrDir,
     cluster: Cluster,
-    logins: Vec<PgLogin>,
-    clients: PgClients,
+    asker: Asker,
     source_port: u16,
     offset: u64,
     lines: prove::Lines,
     log: LogState,
     tail: String,
     seen: Option<Seen>,
-    /// A role that may not turn login triggers off connects without that.
-    event_triggers_off: bool,
 }
 
 impl<'a> Watch<'a> {
@@ -580,9 +648,11 @@ impl<'a> Watch<'a> {
         Watch {
             dir,
             cluster,
-            logins,
-            event_triggers_off: clients.major >= 17,
-            clients,
+            asker: Asker {
+                logins,
+                event_triggers_off: clients.major >= 17,
+                clients,
+            },
             source_port,
             offset: 0,
             lines: Default::default(),
@@ -654,6 +724,17 @@ impl<'a> Watch<'a> {
         }
     }
 
+    /// Returns once the log says that the copy is open for writes.
+    async fn promotion(&mut self, poll: Duration) {
+        loop {
+            self.read_on().await;
+            if self.log.promoted {
+                return;
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
     /// Waits until the target is proved, refused, or nothing moves any more.
     async fn wait(
         &mut self,
@@ -661,13 +742,19 @@ impl<'a> Watch<'a> {
         wal_end: Option<Lsn>,
         o: &PitrOptions,
     ) -> Result<(PgPitrState, Lsn), (&'static str, String)> {
+        let mut asker = self.asker.clone();
+        let pause = pauses(target);
         let mut last = None;
         let mut since = Instant::now();
         loop {
             // A role the copy does not know yet may still be replayed; after
             // recovery stopped it never will be.
             let stopped = self.log.promoted || self.log.paused_at_end;
-            let answer = self.ask().await;
+            let answer = tokio::select! {
+                answer = asker.ask() => answer,
+                // A slow answer must not leave a copy open that was to pause.
+                () = self.promotion(o.poll), if pause => Answer::Silent,
+            };
             let drained = self.read_on().await;
             let running = self.cluster.running().await;
             if let Answer::Seen(seen) = answer {
@@ -676,19 +763,18 @@ impl<'a> Watch<'a> {
             if !running {
                 self.read_rest();
             }
-            if drained || !running {
-                let seen = match answer {
-                    Answer::Seen(seen) if running => Some(seen),
-                    _ => None,
-                };
-                match judge(target, wal_end, &self.log, seen.as_ref()) {
-                    Verdict::Reached { state, lsn } => return Ok((state, lsn)),
-                    Verdict::Refused { code, message } => return Err((code, message)),
-                    Verdict::Wait => {}
-                }
-                if running && stopped && matches!(answer, Answer::Denied) {
-                    return Err(("pitr_role_refused", self.role_refused()));
-                }
+            // An answer counts only with all of the log that led to it.
+            let seen = match answer {
+                Answer::Seen(seen) if running && drained => Some(seen),
+                _ => None,
+            };
+            match judge(target, wal_end, &self.log, seen.as_ref()) {
+                Verdict::Reached { state, lsn } => return Ok((state, lsn)),
+                Verdict::Refused { code, message } => return Err((code, message)),
+                Verdict::Wait => {}
+            }
+            if running && drained && stopped && matches!(answer, Answer::Denied) {
+                return Err(("pitr_role_refused", self.role_refused()));
             }
             if !running {
                 return Err((
@@ -701,11 +787,12 @@ impl<'a> Watch<'a> {
             }
             // Replay moves, or the processes that do it work. The log does not
             // count: any client makes it grow.
-            // A paused process still wakes up every second, so after the pause
-            // nothing counts any more. Neither does anything while the log
-            // cannot be read to its end.
+            // A paused process still wakes up every second, and a copy open for
+            // writes always works, so after either nothing counts any more.
+            // Neither does anything while the log cannot be read to its end.
             let paused = self.log.paused_at_end;
-            let now = (!paused).then(|| {
+            let settled = paused || self.log.ready;
+            let now = (!settled).then(|| {
                 (
                     self.log.replay_lsn,
                     self.seen.and_then(|s| s.replay_lsn),
@@ -718,7 +805,7 @@ impl<'a> Watch<'a> {
                 since = Instant::now();
             }
             let ended = self.log.stopped.is_some() || self.log.redo_done;
-            let limit = if ended && !paused { o.finish } else { o.stall };
+            let limit = if ended && !settled { o.finish } else { o.stall };
             if since.elapsed() >= limit {
                 let seconds = limit.as_secs();
                 return Err((
@@ -733,6 +820,11 @@ impl<'a> Watch<'a> {
                             "PostgreSQL says that it paused at the target, but for {seconds} \
                              seconds the agent could not confirm it with a query to the copy."
                         )
+                    } else if settled {
+                        format!(
+                            "PostgreSQL finished recovery, but for {seconds} seconds the agent \
+                             could not confirm the target with a query to the copy."
+                        )
                     } else {
                         format!("Replay made no progress for {seconds} seconds.")
                     },
@@ -745,7 +837,7 @@ impl<'a> Watch<'a> {
     }
 
     fn role_refused(&self) -> String {
-        let roles: Vec<&str> = self.logins.iter().map(PgLogin::user).collect();
+        let roles: Vec<&str> = self.asker.logins.iter().map(PgLogin::user).collect();
         format!(
             "Recovery reached the target, but the agent cannot log in to the copy as {} to check \
              it. Name a superuser role of the source cluster for port {} in databases.postgres of \
@@ -778,61 +870,6 @@ impl<'a> Watch<'a> {
             .lines()
             .filter_map(|line| line.split_once(": ")?.1.parse::<u64>().ok());
         Some(ticks.chain(bytes).fold(0, u64::wrapping_add))
-    }
-
-    async fn ask(&mut self) -> Answer {
-        let mut denied = false;
-        for login in 0..self.logins.len() {
-            match self.ask_as(login, "postgres").await {
-                Answer::Denied => denied = true,
-                answer => return answer,
-            }
-        }
-        if denied {
-            Answer::Denied
-        } else {
-            Answer::Silent
-        }
-    }
-
-    async fn ask_as(&mut self, login: usize, dbname: &str) -> Answer {
-        const SQL: &str = "SELECT pg_is_in_recovery(), \
-            CASE WHEN pg_is_in_recovery() THEN pg_get_wal_replay_pause_state() = 'paused' \
-            ELSE false END, \
-            coalesce(pg_last_wal_replay_lsn()::text, ''), \
-            CASE WHEN pg_is_in_recovery() THEN '' \
-            ELSE substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END;\n";
-        let Ok(mut spec) = psql_spec(&self.logins[login], &self.clients, dbname) else {
-            return Answer::Silent;
-        };
-        for (name, value) in &mut spec.env {
-            if *name == "PGOPTIONS" {
-                value.push(OWN_SESSION);
-                if self.event_triggers_off {
-                    // Login triggers of the source must not run for the agent.
-                    value.push(" -c event_triggers=off");
-                }
-            }
-        }
-        let Ok(ran) = run_buffered(&spec, QUERY_TIMEOUT, Some(SQL.as_bytes())).await else {
-            return Answer::Silent;
-        };
-        if ran.code == Some(0) {
-            return seen(&ran.stdout).map_or(Answer::Silent, Answer::Seen);
-        }
-        let said = String::from_utf8_lossy(&ran.stderr);
-        if self.event_triggers_off && said.contains("event_triggers") {
-            self.event_triggers_off = false;
-            return Box::pin(self.ask_as(login, dbname)).await;
-        }
-        if dbname == "postgres" && said.contains("database \"postgres\" does not exist") {
-            return Box::pin(self.ask_as(login, "template1")).await;
-        }
-        if login_refused(&ran.stderr) || said.contains("permission denied for function") {
-            Answer::Denied
-        } else {
-            Answer::Silent
-        }
     }
 
     /// What the result says about the copy from the log and its answers.
@@ -878,7 +915,149 @@ fn seen(stdout: &[u8]) -> Option<Seen> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    use lodestore_proto::agent::v1::PgPitrAction;
+
     use super::*;
+
+    const AT: &str = "2026-12-18 09:39:00.123 UTC [42] ";
+    const PROMOTED: &str = "startup: LOG:  archive recovery complete";
+    const READY: &str = "postmaster: LOG:  database system is ready to accept connections";
+    const STOPPED: &str =
+        r#"startup: LOG:  recovery stopping after WAL location (LSN) "0/3000060""#;
+    const SILENT: &str = "exit 2";
+    const ACTIVE: &str = "echo ActiveState=active";
+
+    /// A copy made of a log and of two scripts, `psql` and `systemctl`.
+    struct Bench {
+        root: tempfile::TempDir,
+        dir: PitrDir,
+    }
+
+    impl Bench {
+        fn new(psql: &str, systemctl: &str, log: &[&str]) -> Bench {
+            let root = tempfile::tempdir().unwrap();
+            for (name, script) in [("psql", psql), ("systemctl", systemctl)] {
+                let path = root.path().join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let account = layout::Account {
+                name: "postgres".into(),
+                uid: rustix::process::geteuid().as_raw(),
+                gid: rustix::process::getegid().as_raw(),
+            };
+            let copy = root.path().join("copy");
+            let dir = PitrDir::create_below(root.path(), &copy, &account).unwrap();
+            let bench = Bench { root, dir };
+            for line in log {
+                bench.log(line);
+            }
+            bench
+        }
+
+        fn log(&self, line: &str) {
+            let mut log = self.dir.log();
+            log.write_all(format!("{AT}{line}\n").as_bytes()).unwrap();
+        }
+
+        /// What `Watch::wait` says of a restore to a position, `None` when it
+        /// still waits after `within`.
+        async fn wait(
+            &self,
+            action: PgPitrAction,
+            within: Duration,
+        ) -> Option<Result<(PgPitrState, Lsn), (&'static str, String)>> {
+            let target = PgPitrTarget {
+                kind: PgPitrTargetKind::Lsn as i32,
+                action: action as i32,
+                min_end_lsn: "0/3000060".into(),
+                ..Default::default()
+            };
+            let options = PitrOptions {
+                poll: Duration::from_millis(20),
+                stall: Duration::from_secs(1),
+                finish: Duration::from_secs(1),
+                ..Default::default()
+            };
+            let cluster = Cluster {
+                unit: "lodestore-pitr-0123456789ab".into(),
+                dir: self.root.path().join("copy"),
+                systemd: Systemd {
+                    ctl: self.root.path().join("systemctl"),
+                    ..Systemd::default()
+                },
+            };
+            let login = PgLogin {
+                socket_dir: self.root.path().join("run"),
+                port: 5499,
+                // Runs `psql` as this process.
+                auth: PgAuth::PasswordFile {
+                    path: "/dev/null".into(),
+                    user: "postgres".into(),
+                },
+                os_user: "postgres".into(),
+            };
+            let clients = PgClients {
+                dir: self.root.path().into(),
+                major: 16,
+                version: String::new(),
+            };
+            let mut watch = Watch::new(&self.dir, cluster, vec![login], clients, 5432);
+            let verdict = watch.wait(&target, None, &options);
+            tokio::time::timeout(within, verdict).await.ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_was_ignored_is_refused_without_an_answer() {
+        for psql in [SILENT, "exec sleep 100"] {
+            let bench = Bench::new(psql, ACTIVE, &[PROMOTED]);
+            let verdict = bench.wait(PgPitrAction::Pause, Duration::from_secs(10));
+            let (code, message) = verdict.await.expect(psql).unwrap_err();
+            assert_eq!(code, "pitr_left_recovery", "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_database_postgres_is_not_what_the_copy_is_asked_in() {
+        for why in ["is not currently accepting connections", "does not exist"] {
+            let psql = format!(
+                "case \"$*\" in *template1*) printf 'f\\000f\\0000/3000060\\00000000001\\000' ;;\n\
+                 *) echo 'FATAL:  database \"postgres\" {why}' >&2; exit 2 ;; esac"
+            );
+            let bench = Bench::new(&psql, ACTIVE, &[STOPPED, PROMOTED, READY]);
+            let verdict = bench.wait(PgPitrAction::Promote, Duration::from_secs(10));
+            let reached = (PgPitrState::Promoted, Lsn(0x300_0060));
+            assert_eq!(verdict.await, Some(Ok(reached)), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn work_counts_only_until_the_copy_takes_connections() {
+        for (ready, gives_up) in [(true, true), (false, false)] {
+            let bench = Bench::new(SILENT, ACTIVE, &[STOPPED, PROMOTED]);
+            if ready {
+                bench.log(READY);
+            }
+            let work = async {
+                for n in 1..1000 {
+                    bench.log(&format!(
+                        "startup: LOG:  redo in progress, elapsed time: 1.00 s, current LSN: 0/{n:X}"
+                    ));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let verdict = tokio::select! {
+                verdict = bench.wait(PgPitrAction::Promote, Duration::from_secs(4)) => verdict,
+                () = work => None,
+            };
+            let code = verdict.map(|v| v.unwrap_err().0);
+            assert_eq!(code, gives_up.then_some("pitr_stalled"), "ready: {ready}");
+        }
+    }
 
     #[test]
     fn times_are_written_in_utc() {
