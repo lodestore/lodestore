@@ -817,7 +817,7 @@ mod real {
         use std::sync::{Arc, Mutex};
 
         use lodestore_agent::db::{ClientRoots, DbJobs};
-        use lodestore_agent::jobs::pg_pitr::SPACE_HEADROOM;
+        use lodestore_agent::jobs::pg_pitr::{SPACE_HEADROOM, keep_stopping};
         use lodestore_format::fs::restore::SpaceReserve;
         use lodestore_format::pg_chain::{
             BackupEndFact, BaseFact, BatchFact, ChainFacts, HistoryFact, SegmentFact, plan_target,
@@ -844,6 +844,7 @@ mod real {
             RestorePlanBatch, RestoreSpec,
         };
         use prost::Message;
+        use tokio_util::sync::CancellationToken;
 
         use super::*;
         use crate::db_pg::wait_all;
@@ -2579,8 +2580,33 @@ mod real {
                 let (done, _) = wait_all(&hub, &bed.job_id).await;
                 assert_told(&done, agent_stops, PgPitrState::Running);
                 assert!(active(&bed.unit), "{}", bed.log());
-                let record = PitrRecords::new(&bed.paths).load(&bed.job_id);
-                assert!(record.is_some(), "a running copy without a record");
+                let records = PitrRecords::new(&bed.paths);
+                let record = records.load(&bed.job_id);
+                assert!(record.expect("a running copy without a record").reported);
+                assert!(
+                    hub.reports().iter().all(|r| {
+                        let result = r.finished.as_ref().and_then(|f| f.restore.as_ref());
+                        result.and_then(|r| r.pitr.as_ref()).unwrap().state()
+                            != PgPitrState::Stopped
+                    }),
+                    "called stopped while it runs"
+                );
+
+                // `systemctl` works again.
+                let stop = CancellationToken::new();
+                let retries = tokio::spawn(keep_stopping(
+                    bed.paths.clone(),
+                    stop.clone(),
+                    Duration::from_millis(200),
+                ));
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while records.load(&bed.job_id).is_some() {
+                    assert!(Instant::now() < deadline, "{}", bed.log());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                bed.assert_ended();
+                stop.cancel();
+                retries.await.unwrap();
             }
         }
 

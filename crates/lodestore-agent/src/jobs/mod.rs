@@ -444,10 +444,12 @@ impl JobHub {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn persist(&self, record: &JobRecord) {
-        if let Err(e) = self.store.save(record) {
+    fn persist(&self, record: &JobRecord) -> bool {
+        let saved = self.store.save(record);
+        if let Err(e) = &saved {
             tracing::warn!(job_id = %record.job_id, error = %e, "cannot store the job state");
         }
+        saved.is_ok()
     }
 
     pub fn reports(&self) -> Vec<JobReport> {
@@ -1052,7 +1054,11 @@ impl JobHub {
         finished.last_event_seq = e.seq;
         finished.finished_at_ms = now_ms();
         e.progress = None;
+        let restore = e.record.kind == KIND_RESTORE;
         if e.forget {
+            if restore {
+                pg_pitr::settle(&self.paths, id, &finished);
+            }
             st.jobs.remove(id);
             self.store.remove(id);
             return;
@@ -1060,7 +1066,10 @@ impl JobHub {
         e.record.state = FINISHED.into();
         e.record.last_event_seq = e.seq;
         e.record.set_finished(&finished);
-        self.persist(&e.record);
+        // Before the report leaves: a record goes only once that is stored.
+        if self.persist(&e.record) && restore {
+            pg_pitr::settle(&self.paths, id, &finished);
+        }
         e.finished = Some(finished.clone());
         let last = progress_of(id, &e.shared.progress, 0, 0, None);
         st.out.push_back(message(AgentBody::JobProgress(last)));

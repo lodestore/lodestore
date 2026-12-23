@@ -24,9 +24,31 @@ pub struct PitrRecord {
     pub unit: String,
     pub dir: PathBuf,
     pub port: u16,
+    /// Set before the job is reported as done: such a copy is the user's.
+    pub proved: Option<Proved>,
+    /// The job is reported and the copy still has to be stopped.
+    pub reported: bool,
+}
+
+/// What a copy had proved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proved {
+    pub reached_lsn: String,
+    pub reached_time: String,
+    pub timeline: u32,
+    /// The `PgPitrState` it was proved in.
+    pub state: i32,
 }
 
 impl PitrRecord {
+    pub(super) fn cluster(&self, systemd: &Systemd) -> Cluster {
+        Cluster {
+            unit: self.unit.clone(),
+            dir: self.dir.clone(),
+            systemd: systemd.clone(),
+        }
+    }
+
     /// Whether `systemctl` may be told anything on the word of this record.
     fn valid(&self) -> bool {
         self.v == RECORD_VERSION
@@ -167,12 +189,7 @@ pub async fn stop_unfinished(paths: &Paths) -> Vec<Unfinished> {
 async fn stop_each(paths: &Paths, systemd: &Systemd) -> Vec<Unfinished> {
     let mut found = Vec::new();
     for record in PitrRecords::new(paths).load_all() {
-        let cluster = Cluster {
-            unit: record.unit.clone(),
-            dir: record.dir.clone(),
-            systemd: systemd.clone(),
-        };
-        let stopped = cluster.stop().await;
+        let stopped = record.cluster(systemd).stop().await;
         if let Err(e) = &stopped {
             tracing::warn!(error = %e, unit = record.unit, "cannot stop a restored cluster left behind");
         }
@@ -205,6 +222,8 @@ mod tests {
             unit: format!("lodestore-pitr-{n:012x}"),
             dir: format!("/var/lib/lodestore-pitr/{n:012x}").into(),
             port: 5499,
+            proved: None,
+            reported: false,
         }
     }
 

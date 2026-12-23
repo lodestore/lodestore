@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lodestore_format::fs::restore::SpaceReserve;
@@ -18,6 +19,7 @@ use lodestore_proto::agent::v1::{
     JobEventLevel, JobFinished, JobOutcome, JobPhaseKind, PgPitrResult, PgPitrState, PgPitrTarget,
     PgPitrTargetKind, RestoreSpec,
 };
+use tokio_util::sync::CancellationToken;
 
 use self::config::{argv_settings, settings};
 use self::launch::{Cluster, Launch, StartError, Systemd, probe, unit_name};
@@ -26,7 +28,8 @@ use self::layout::{
     seal, source_port,
 };
 use self::prove::{LogState, Seen, Verdict, judge, log_tail, wal_end};
-use self::record::{PitrRecord, PitrRecords, RECORD_VERSION};
+use self::record::{PitrRecord, PitrRecords, Proved, RECORD_VERSION};
+use crate::Paths;
 use crate::config::AgentSettings;
 use crate::db::clients::PgClients;
 use crate::db::credentials::PgAuth;
@@ -36,7 +39,7 @@ use crate::db::{Refused, refuse};
 use crate::jobs::JobCtx;
 use crate::jobs::db_restore::civil_from_days;
 use crate::jobs::fetch::PackFetcher;
-use crate::jobs::restore::{PlanSource, RestoreOptions};
+use crate::jobs::restore::{PlanSource, RestoreOptions, stopped, unless_cancelled};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of the log one step reads, and how much of it is kept for the tail.
@@ -48,6 +51,8 @@ pub const SPACE_HEADROOM: u64 = 512 << 20;
 // shortcut: what replay writes between two checks has to fit into the
 // headroom, about 2 GB/s; a quota on the folder would be the hard limit.
 const SPACE_POLL: Duration = Duration::from_millis(100);
+/// How often a copy that would not stop is tried again.
+pub(crate) const STOP_RETRY: Duration = Duration::from_secs(60);
 
 /// How a point-in-time restore is run beyond what the spec says.
 #[derive(Debug, Clone)]
@@ -138,6 +143,54 @@ pub(crate) async fn run<P: PlanSource, F: PackFetcher>(
     done
 }
 
+/// What is left of a record once the report of its job is stored: nothing,
+/// unless the copy may still run and has to be stopped.
+pub(crate) fn settle(paths: &Paths, job_id: &str, finished: &JobFinished) {
+    let records = PitrRecords::new(paths);
+    let Some(mut record) = records.load(job_id) else {
+        return;
+    };
+    let result = finished.restore.as_ref().and_then(|r| r.pitr.as_ref());
+    let done = match result {
+        Some(result) => result.state() != PgPitrState::Running,
+        // A job that broke off says nothing about its copy.
+        None => record.proved.is_some(),
+    };
+    let saved = if done {
+        records.remove(job_id)
+    } else {
+        record.reported = true;
+        records.write(&record)
+    };
+    if let Err(e) = saved {
+        tracing::warn!(job_id, error = %e, "cannot update the record of a restored cluster");
+    }
+}
+
+/// Tries again to stop the copies a report left running, and forgets each once
+/// systemd says nothing of it runs.
+pub async fn keep_stopping(paths: Paths, shutdown: CancellationToken, every: Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        let records = PitrRecords::new(&paths);
+        for record in records.load_all().into_iter().filter(|r| r.reported) {
+            let stopped = record.cluster(&Systemd::default()).stop().await;
+            if let Err(e) = stopped.and_then(|()| {
+                records
+                    .remove(&record.job_id)
+                    .map_err(|e| format!("cannot remove its record: {e}"))
+            }) {
+                tracing::warn!(unit = %record.unit, error = %e, "cannot stop the restored cluster; trying again");
+            }
+        }
+    }
+}
+
 struct Job<'a> {
     ctx: &'a JobCtx,
     spec: &'a RestoreSpec,
@@ -148,6 +201,14 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    /// Ends the job before its next step once it was told to.
+    fn go_on(&self, done: &JobFinished) -> Result<(), Refused> {
+        if self.ctx.cancel_flag().load(Ordering::Relaxed) {
+            return Err(Box::new(stopped(self.ctx, done.clone())));
+        }
+        Ok(())
+    }
+
     /// Everything from the folder on; `result` says how far it got.
     async fn restore<P: PlanSource, F: PackFetcher>(
         &self,
@@ -174,6 +235,7 @@ impl Job<'_> {
         probe(&launch).await.map_err(start_refused)?;
 
         let done = lay_out(ctx, self.spec, &dir, o.reserve, plan, fetch, self.options).await?;
+        self.go_on(&done)?;
         for warning in finish_layout(&dir, place)? {
             ctx.event(
                 JobEventLevel::Warning,
@@ -194,20 +256,23 @@ impl Job<'_> {
         let all = settings(target, place, &control);
         // The last writes of root into the folder.
         seal(&dir, place, &all)?;
-        PitrRecords::new(ctx.paths())
-            .write(&PitrRecord {
-                v: RECORD_VERSION,
-                job_id: ctx.job_id().to_string(),
-                unit: launch.unit.clone(),
-                dir: place.dir.clone(),
-                port: place.port,
-            })
-            .map_err(|e| {
-                refuse(
-                    "pitr_start_failed",
-                    &format!("The cluster cannot be recorded, so it is not started: {e}."),
-                )
-            })?;
+        self.go_on(&done)?;
+        let records = PitrRecords::new(ctx.paths());
+        let mut record = PitrRecord {
+            v: RECORD_VERSION,
+            job_id: ctx.job_id().to_string(),
+            unit: launch.unit.clone(),
+            dir: place.dir.clone(),
+            port: place.port,
+            proved: None,
+            reported: false,
+        };
+        records.write(&record).map_err(|e| {
+            refuse(
+                "pitr_start_failed",
+                &format!("The cluster cannot be recorded, so it is not started: {e}."),
+            )
+        })?;
         launch.settings = argv_settings(&all, target.kind());
 
         ctx.phase(JobPhaseKind::PgReplay, "");
@@ -226,24 +291,50 @@ impl Job<'_> {
             },
             source_port,
         );
-        if let Err(e) = Cluster::start(&launch).await {
-            // The second probe refused before `postgres` was started.
-            if e.code == "pitr_start_failed" {
-                watch.stop(result).await;
+        let cancel = ctx.cancel_flag();
+        match unless_cancelled(&cancel, Cluster::start(&launch)).await {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                // The second probe refused before `postgres` was started.
+                if e.code == "pitr_start_failed" {
+                    watch.stop(result).await;
+                }
+                return Err(failed(done, e.code, e.message));
             }
-            return Err(failed(done, e.code, e.message));
+            // Told to end while starting: it may have started all the same.
+            None => {
+                watch.stop(result).await;
+                return Err(Box::new(stopped(ctx, done)));
+            }
         }
 
-        let verdict = tokio::select! {
-            biased;
-            full = watch_space(&dir, o) => Err(("pitr_no_space", full)),
-            verdict = watch.wait(target, wal_end, o) => verdict,
+        let verdict = unless_cancelled(&cancel, async {
+            tokio::select! {
+                biased;
+                full = watch_space(&dir, o) => Err(("pitr_no_space", full)),
+                verdict = watch.wait(target, wal_end, o) => verdict,
+            }
+        })
+        .await;
+        let Some(verdict) = verdict else {
+            watch.stop(result).await;
+            return Err(Box::new(stopped(ctx, done)));
         };
         match verdict {
+            // From here on a cancel changes nothing.
             Ok((state, lsn)) => {
                 result.state = state as i32;
                 watch.describe(result);
                 result.reached_lsn = lsn.to_string();
+                record.proved = Some(Proved {
+                    reached_lsn: result.reached_lsn.clone(),
+                    reached_time: result.reached_time.clone(),
+                    timeline: result.timeline,
+                    state: result.state,
+                });
+                if let Err(e) = records.write(&record) {
+                    tracing::warn!(error = %e, "cannot record that the restored cluster reached its target");
+                }
                 Ok(done)
             }
             Err((code, message)) => {

@@ -25,6 +25,7 @@ use crate::identity::{AgentConfig, Identity, Paths, load_pair, replace_pair, wri
 use crate::jobs::JobHub;
 use crate::jobs::ct_backup::{PveCommands, PveJobs};
 use crate::jobs::parent_table::GrpcParentTables;
+use crate::jobs::pg_pitr;
 use crate::jobs::vm_restore::{ReadDeadlines, VmRestoreEnv};
 use crate::pve::ROOT_UID;
 use crate::pve::nbd::{QemuNbd, RESTORE_RUN_ROOT, clean_stale_devices};
@@ -177,6 +178,11 @@ pub async fn run_with(
         Arc::clone(&hub),
         args.shutdown.clone(),
         crate::db::recovery::REPAIR_EVERY,
+    ));
+    tokio::spawn(pg_pitr::keep_stopping(
+        args.paths.clone(),
+        args.shutdown.clone(),
+        pg_pitr::STOP_RETRY,
     ));
     let socket_stop = args.shutdown.child_token();
     let pve = Arc::new(PveSessions::new(ROOT_UID));

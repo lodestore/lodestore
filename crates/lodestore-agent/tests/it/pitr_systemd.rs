@@ -731,6 +731,8 @@ async fn pitr_systemd_unfinished_record_stops_the_copy() {
         unit: bed.launch.unit.clone(),
         dir: bed.launch.dir.clone(),
         port: bed.port,
+        proved: None,
+        reported: false,
     };
     records.write(&record).unwrap();
     let cluster = Cluster::start(&bed.launch).await.unwrap();
