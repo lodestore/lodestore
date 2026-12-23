@@ -22,6 +22,7 @@ pub struct RestoreSettings {
 }
 
 pub const DEFAULT_RESTORE_DIR: &str = "restore";
+pub const PITR_ROOT: &str = "/var/lib/lodestore-pitr";
 pub const DEFAULT_GUEST_STAGING_DIR: &str = "pve-staging";
 
 impl RestoreSettings {
@@ -30,6 +31,10 @@ impl RestoreSettings {
         self.guest_staging_dir
             .clone()
             .unwrap_or_else(|| paths.state_dir.join(DEFAULT_GUEST_STAGING_DIR))
+    }
+
+    pub fn pitr_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
 
     pub fn roots(&self, paths: &Paths) -> Vec<PathBuf> {
@@ -402,6 +407,10 @@ mod tests {
             settings.restore.roots(&paths),
             vec![paths.state_dir.join("restore")]
         );
+        assert_eq!(
+            settings.restore.pitr_roots(),
+            vec![PathBuf::from("/var/lib/lodestore-pitr")]
+        );
         assert!(!settings.restore.allow_in_place);
         assert!(!settings.restore.allow_guest_in_place);
         assert_eq!(
@@ -419,6 +428,10 @@ mod tests {
             settings.restore.roots(&paths),
             vec![PathBuf::from("/srv/r"), PathBuf::from("/mnt/x")]
         );
+        assert_eq!(
+            settings.restore.pitr_roots(),
+            settings.restore.roots(&paths)
+        );
         assert!(settings.restore.allow_in_place);
         assert!(settings.restore.allow_guest_in_place);
         assert_eq!(
@@ -428,6 +441,7 @@ mod tests {
 
         let (_tmp, paths, settings) = load("restore:\n  allowed_restore_roots: []\n");
         assert!(settings.restore.roots(&paths).is_empty());
+        assert!(settings.restore.pitr_roots().is_empty());
     }
 
     #[test]
@@ -439,6 +453,7 @@ mod tests {
             settings.restore.roots(&paths),
             vec![PathBuf::from("/srv/r")]
         );
+        assert_eq!(settings.restore.pitr_roots(), vec![PathBuf::from("/srv/r")]);
         assert_eq!(settings.socket, Some(PathBuf::from("/run/x.sock")));
         assert!(settings.hooks.allow_inline);
     }

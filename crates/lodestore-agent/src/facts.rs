@@ -132,6 +132,7 @@ pub fn restore_facts(paths: &Paths) -> RestoreFacts {
             .map(|root| root.to_string_lossy().into_owned())
             .collect(),
         allow_in_place: settings.allow_in_place,
+        pitr_roots: Vec::new(),
     }
 }
 
@@ -234,6 +235,10 @@ mod tests {
             ]
         );
         assert!(!facts.allow_in_place);
+        assert_eq!(
+            facts.pitr_roots,
+            vec!["/var/lib/lodestore-pitr".to_string()]
+        );
 
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         let file = paths.agent_yaml();
@@ -245,7 +250,12 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let facts = restore_facts(&paths);
         assert_eq!(facts.roots, vec!["/srv/r".to_string()]);
+        assert_eq!(facts.pitr_roots, vec!["/srv/r".to_string()]);
         assert!(facts.allow_in_place);
+
+        std::fs::write(&file, "restore:\n  allowed_restore_roots: []\n").unwrap();
+        let facts = restore_facts(&paths);
+        assert!(facts.roots.is_empty() && facts.pitr_roots.is_empty());
     }
 
     static RUNS: AtomicUsize = AtomicUsize::new(0);

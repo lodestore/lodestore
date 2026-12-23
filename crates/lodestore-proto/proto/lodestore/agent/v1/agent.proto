@@ -318,6 +318,8 @@ message HookFacts {
 message RestoreFacts {
   repeated string roots = 1;
   bool allow_in_place = 2;
+  // Absolute paths of the folders the agent restores PostgreSQL clusters into. An empty list allows none; an agent without pg_pitr_v1 does not know the field.
+  repeated string pitr_roots = 3;
 }
 
 message HookScript {
