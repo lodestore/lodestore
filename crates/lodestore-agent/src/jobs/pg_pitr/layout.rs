@@ -13,12 +13,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use lodestore_format::fs::restore::SpaceReserve;
 use lodestore_format::pb;
 use lodestore_format::pg_physical::{
     Lsn, MAX_TABLESPACE_MAP_SIZE, parse_tablespace_map, render_tablespace_map,
 };
 use lodestore_format::source::{self, SourceKey};
-use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTarget, PgPitrTargetKind};
+use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTarget, PgPitrTargetKind, RestoreSpec};
 use prost::Message;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
@@ -28,6 +29,9 @@ use crate::db::clients::pg_server_bin;
 use crate::db::process::{Spec, run_buffered};
 use crate::db::{ClientRoots, Refused, refuse};
 use crate::discovery::database::account;
+use crate::jobs::JobCtx;
+use crate::jobs::fetch::PackFetcher;
+use crate::jobs::restore::{PlanSource, RestoreOptions};
 
 const NOT_ALLOWED: &str = "pitr_directory_not_allowed";
 const NOT_EMPTY: &str = "pitr_directory_not_empty";
@@ -361,6 +365,18 @@ impl PitrDir {
         }
         Ok(())
     }
+}
+
+pub async fn lay_out<P: PlanSource, F: PackFetcher>(
+    _ctx: &JobCtx,
+    _spec: &RestoreSpec,
+    _dir: &PitrDir,
+    _reserve: SpaceReserve,
+    _plan: &mut P,
+    _fetch: &F,
+    _options: &RestoreOptions,
+) -> Result<(), Refused> {
+    todo!()
 }
 
 /// Turns the restored files into a directory `pg_controldata` can be run on:

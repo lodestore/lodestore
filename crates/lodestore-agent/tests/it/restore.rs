@@ -62,18 +62,18 @@ fn is_root() -> bool {
     rustix::process::getuid().is_root()
 }
 
-struct PackKey {
+pub(crate) struct PackKey {
     pack: u32,
     pack_id: BlobId,
     key: [u8; 32],
 }
 
-struct Planned {
-    batches: Vec<RestorePlanBatch>,
+pub(crate) struct Planned {
+    pub(crate) batches: Vec<RestorePlanBatch>,
     packs: Vec<PackKey>,
 }
 
-struct Fx {
+pub(crate) struct Fx {
     _tmp: tempfile::TempDir,
     agent: TestAgent,
     root: PathBuf,
@@ -84,17 +84,25 @@ struct Fx {
 
 impl Fx {
     async fn new() -> Fx {
+        Fx::of(|src| {
+            write_file(&src.join("a/x"), b"content of a/x", 0o640);
+            write_file(&src.join("a/y"), b"content of a/y", 0o644);
+            symlink("x", src.join("a/sym")).unwrap();
+            write_file(&src.join("b/z"), b"content of b/z", 0o644);
+            write_file(&src.join("b/h1"), b"shared by two names", 0o600);
+            fs::hard_link(src.join("b/h1"), src.join("b/h2")).unwrap();
+            write_file(&src.join("c/deep/w"), &noise(3 << 20, 5), 0o600);
+        })
+        .await
+    }
+
+    /// A snapshot of the tree `fill` makes.
+    pub(crate) async fn of(fill: impl FnOnce(&Path)) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let agent = local_agent(&root).await;
         let src = root.join("src");
-        write_file(&src.join("a/x"), b"content of a/x", 0o640);
-        write_file(&src.join("a/y"), b"content of a/y", 0o644);
-        symlink("x", src.join("a/sym")).unwrap();
-        write_file(&src.join("b/z"), b"content of b/z", 0o644);
-        write_file(&src.join("b/h1"), b"shared by two names", 0o600);
-        fs::hard_link(src.join("b/h1"), src.join("b/h2")).unwrap();
-        write_file(&src.join("c/deep/w"), &noise(3 << 20, 5), 0o600);
+        fill(&src);
 
         let store = LocalFsStore::new(agent.repo_root.clone());
         let repo = Repository::open(&store, agent.password.as_bytes())
@@ -120,11 +128,11 @@ impl Fx {
         }
     }
 
-    fn job_id(&self) -> String {
+    pub(crate) fn job_id(&self) -> String {
         format!("restore-{}", self.next_job.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn hub(&self) -> Arc<JobHub> {
+    pub(crate) fn hub(&self) -> Arc<JobHub> {
         JobHub::open_with_tick(&self.agent.paths, &self.agent.agent_id, PAUSE).unwrap()
     }
 
@@ -132,7 +140,7 @@ impl Fx {
         LocalFsStore::new(self.agent.repo_root.clone())
     }
 
-    fn abs(&self, rel: &str) -> Vec<u8> {
+    pub(crate) fn abs(&self, rel: &str) -> Vec<u8> {
         let mut p = self.src.as_os_str().as_encoded_bytes().to_vec();
         if !rel.is_empty() {
             p.push(b'/');
@@ -150,7 +158,7 @@ impl Fx {
         p
     }
 
-    async fn reader(&self) -> (Reader<LocalFsStore>, [u8; 16], [u8; 32]) {
+    pub(crate) async fn reader(&self) -> (Reader<LocalFsStore>, [u8; 16], [u8; 32]) {
         let store = self.store();
         let repo = Repository::open(&store, self.agent.password.as_bytes())
             .await
@@ -184,7 +192,12 @@ impl Fx {
 
     /// What the server would send for these paths, split into batches of
     /// `per_batch` items and files with more than two chunks split across items.
-    async fn plan(&self, rels: &[&str], per_batch: usize, url: Option<(&str, &str)>) -> Planned {
+    pub(crate) async fn plan(
+        &self,
+        rels: &[&str],
+        per_batch: usize,
+        url: Option<(&str, &str)>,
+    ) -> Planned {
         let selection = Selection::from_paths(rels.iter().map(|r| self.abs(r))).unwrap();
         let (mut reader, _, _) = self.reader().await;
         let mut walk = SelectionWalk::start(&mut reader, &self.snapshot, &selection)
@@ -290,14 +303,14 @@ impl Fx {
     }
 }
 
-struct MemPlan {
-    batches: Vec<RestorePlanBatch>,
+pub(crate) struct MemPlan {
+    pub(crate) batches: Vec<RestorePlanBatch>,
     pos: usize,
     breaks: VecDeque<usize>,
 }
 
 impl MemPlan {
-    fn new(planned: &Planned) -> Self {
+    pub(crate) fn new(planned: &Planned) -> Self {
         MemPlan {
             batches: planned.batches.clone(),
             pos: 0,
@@ -310,7 +323,7 @@ impl MemPlan {
         self
     }
 
-    fn map_nodes(mut self, f: impl Fn(&mut Node)) -> Self {
+    pub(crate) fn map_nodes(mut self, f: impl Fn(&mut Node)) -> Self {
         for item in self.batches.iter_mut().flat_map(|b| b.items.iter_mut()) {
             let raw = match item.kind.as_mut() {
                 Some(Kind::Enter(e)) => &mut e.node,
@@ -342,20 +355,20 @@ impl PlanSource for MemPlan {
     }
 }
 
-type Hook1 = Box<dyn Fn(usize) + Send + Sync>;
+pub(crate) type Hook1 = Box<dyn Fn(usize) + Send + Sync>;
 
-struct StoreFetcher {
+pub(crate) struct StoreFetcher {
     store: LocalFsStore,
-    calls: AtomicUsize,
-    hook: Option<Hook1>,
+    pub(crate) calls: std::sync::Arc<AtomicUsize>,
+    pub(crate) hook: Option<Hook1>,
     missing: bool,
 }
 
 impl StoreFetcher {
-    fn new(fx: &Fx) -> Self {
+    pub(crate) fn new(fx: &Fx) -> Self {
         StoreFetcher {
             store: fx.store(),
-            calls: AtomicUsize::new(0),
+            calls: Default::default(),
             hook: None,
             missing: false,
         }
