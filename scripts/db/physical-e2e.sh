@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # End-to-end test of physical PostgreSQL backups and the WAL archive on a real server.
 #
-#   scripts/db/physical-e2e.sh --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]
+#   scripts/db/physical-e2e.sh --version 15|16|17|18 --part A|B|C|P|Q [--bin-dir DIR]
 #
 # Uses the functions of scripts/db/e2e.sh (sourced with E2E_LIB=1): MinIO and the server run
 # on this machine, the agent runs as root inside the container of PostgreSQL. The image comes
 # from scripts/pins.env, by digest. The cluster keeps its pg_wal outside the data directory
 # (POSTGRES_INITDB_WALDIR, on a 512 MiB tmpfs in part B) and has a tablespace; archive_timeout
-# is 10s. Parts A, B and P run on every pull request, part C (waits more than five minutes)
-# only on a schedule.
+# is 10s. Parts A, B and P run on every pull request, part C (waits more than five minutes) only
+# on a schedule.
 #
 # Part A:
 #   1 the first base backup fails with pg_archive_not_configured; the ALTER SYSTEM lines of the
@@ -43,6 +43,14 @@
 #     its archive grew by its own segments only;
 #  13 across a CREATE TABLESPACE made after the base: refused with pitr_tablespace_outside, the
 #     source and the files of that tablespace untouched; to a moment before it: restored.
+# Part Q runs on the host of part P, autovacuum off, in this order:
+#  18 the source moves to timeline 2: while the two timelines end in the same segment, a restore
+#     without a timeline is refused; once timeline 2 goes on it is an ordinary failover, to the
+#     latest position and to a position on either timeline;
+#  14 the refusals of the server: the latest position before a hole (and the hole accepted by its
+#     name), a position after what the window promises, in the hole, before the first base, a time
+#     without offset; a .history file of a timeline with no WAL changes nothing but the number the
+#     next copy takes;
 #
 # Each scenario prints its time against its budget, and its waits end at that budget. A part
 # longer than 1500 s fails. The last line is "physical e2e (<version>, <part>) ok in <N>s".
@@ -58,11 +66,11 @@ while [ $# -gt 0 ]; do
     --version) version=${2:-}; shift 2 ;;
     --part) part=${2:-}; shift 2 ;;
     --bin-dir) lib_args+=(--bin-dir "${2:-}"); shift 2 ;;
-    *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]" >&2; exit 2 ;;
+    *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P|Q [--bin-dir DIR]" >&2; exit 2 ;;
   esac
 done
-case $version in 15 | 16 | 17 | 18) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]" >&2; exit 2 ;; esac
-case $part in A | B | C | P) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]" >&2; exit 2 ;; esac
+case $version in 15 | 16 | 17 | 18) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P|Q [--bin-dir DIR]" >&2; exit 2 ;; esac
+case $part in A | B | C | P | Q) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P|Q [--bin-dir DIR]" >&2; exit 2 ;; esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 export E2E_LOG_DIR=${E2E_LOG_DIR:-$here/../../target/physical-e2e/$version-$part}
@@ -74,6 +82,10 @@ E2E_LIB=1
 policy=physical
 waldir=/var/lib/postgresql/waldir
 [ "$part" != B ] || waldir=/pgwal/wal
+# Parts P and Q: the container as a host, under systemd.
+host_part=
+case $part in P | Q) host_part=1 ;; esac
+pgbin=/usr/lib/postgresql/$version/bin
 tsdir=/var/lib/postgresql/tablespace
 spool=/var/lib/lodestore/wal-spool
 wal_sock=/run/lodestore/wal.sock
@@ -87,6 +99,10 @@ pitr_job=
 pitr_unit=
 pitr_dir=
 pitr_port=
+pgsrc=
+# Holes of the archive the scenarios before have made on purpose.
+known_gaps=0
+gap_name=
 sc_n=
 sc_start=0
 sc_budget=0
@@ -110,7 +126,10 @@ poll() {
   local what=$1
   shift
   until "$@" >/dev/null 2>&1; do
-    [ $((SECONDS - sc_start)) -lt "$sc_budget" ] || fail "scenario $sc_n: no $what within its budget of ${sc_budget}s"
+    if [ $((SECONDS - sc_start)) -ge "$sc_budget" ]; then
+      [ ! -f "$work/window.json" ] || jq -c '{timeline, intervals, gaps, pending_verification, last_segment}' "$work/window.json" >&2
+      fail "scenario $sc_n: no $what within its budget of ${sc_budget}s"
+    fi
     sleep 2
   done
 }
@@ -331,7 +350,8 @@ window_end() {
 # The window has no gap, nothing waits for verification, and it reaches past $last_lsn.
 covers() {
   window || return 1
-  jq -e '.gaps == [] and .pending_verification == 0 and .ambiguous_timeline == false' "$work/window.json" >/dev/null || return 1
+  jq -e --argjson g "$known_gaps" '(.gaps | length) == $g and .pending_verification == 0 and .ambiguous_timeline == false' \
+    "$work/window.json" >/dev/null || return 1
   [ "$(window_end)" -gt "$(lsn "$last_lsn")" ]
 }
 
@@ -381,7 +401,7 @@ prepare() {
   start_storage
   start_server
   create_repository
-  if [ "$part" = P ]; then
+  if [ -n "$host_part" ]; then
     prepare_systemd
     install_agent_systemd
   else
@@ -395,7 +415,7 @@ prepare() {
   api POST /api/v1/policies "$(jq -n --arg y "$(policy_yaml on)" '{yaml: $y}')" >/dev/null
   [ "$part" = A ] || configure_archive
   # A row the base holds: a restore to the end of the base must have it.
-  [ "$part" != P ] || mark p-0
+  [ -z "$host_part" ] || mark p-0
   [ "$part" = A ] || base_ok
 }
 
@@ -626,15 +646,15 @@ has_gap() {
   jq -e 'any(.gaps[]; .reason == "missing_segment")' "$work/window.json"
 }
 
-s9_gap() {
-  local i name
+# A few segments PostgreSQL hands to /bin/true: they are gone from the archive, then it goes on.
+lose_segments() {
+  local i name pos
   pg "ALTER SYSTEM SET archive_command = '/bin/true'" >/dev/null
   pg 'SELECT pg_reload_conf()' >/dev/null
   for i in 1 2 3; do
     mark "lost-$i"
   done
   name=$(pg 'SELECT pg_walfile_name(pg_current_wal_lsn())')
-  local pos
   pos=$(seg_start "$name")
   poll "/bin/true to take the lost segments" archived_past "$(seg_name "$((16#${name:0:8}))" $((pos / seg - 1)))"
   pg "ALTER SYSTEM SET archive_command = '${agent_command//\'/\'\'}'" >/dev/null
@@ -644,6 +664,10 @@ s9_gap() {
   mark after-gap-2
   poll "a missing_segment gap in the window" has_gap
   jq -c '.gaps' "$work/window.json"
+}
+
+s9_gap() {
+  lose_segments
   local before
   before=$(jq -r '[.gaps[] | select(.reason == "missing_segment")] | last | .before_lsn' "$work/window.json")
   poll "wal_chain_gap" alert_on wal_chain_gap
@@ -710,20 +734,28 @@ s11_agent_offline() {
 # The container as a host: systemd first, which the unit of a restored cluster and the one of
 # the agent need, and without --privileged it drops their confinement without a word.
 prepare_systemd() {
+  # jq is for the recipe of the documentation.
   docker run -d --name "$ctr" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock "$image" sh -c \
-    'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends systemd curl >/dev/null && exec /lib/systemd/systemd' >/dev/null
+    'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends systemd curl jq >/dev/null && exec /lib/systemd/systemd' >/dev/null
   WAIT=150 wait_for "systemd in the container" systemd_up
-  local pgbin=/usr/lib/postgresql/$version/bin data
-  data=$(cx printenv PGDATA)
-  cx sh -c 'mkdir -p "$1" "$2" && chown postgres:postgres "$1" "$2" && chmod 0700 "$1" "$2"' _ "$data" "$waldir"
-  docker exec -u postgres "$ctr" "$pgbin/initdb" -D "$data" --waldir="$waldir" -U postgres \
+  pgsrc=$(cx printenv PGDATA)
+  cx sh -c 'mkdir -p "$1" "$2" && chown postgres:postgres "$1" "$2" && chmod 0700 "$1" "$2"' _ "$pgsrc" "$waldir"
+  docker exec -u postgres "$ctr" "$pgbin/initdb" -D "$pgsrc" --waldir="$waldir" -U postgres \
     --auth-local=trust --auth-host=scram-sha-256 >/dev/null
-  # SIGINT is a fast shutdown, as the units of the distributions ask for one.
-  cx systemd-run --quiet --unit=pg-source --uid=postgres --property=KillSignal=SIGINT \
-    --property=RuntimeDirectory=postgresql -- "$pgbin/postgres" -D "$data" \
-    -c archive_mode=on -c archive_timeout=10s -c checkpoint_timeout=30s
-  wait_for postgres cx pg_isready -h 127.0.0.1 -U postgres
+  start_source -c archive_timeout=10s
   setup_cluster
+}
+
+# start_source [SETTING...]: the source cluster as a unit of its own.
+start_source() {
+  local quiet=()
+  # A commit of autovacuum would reach a target of part Q that no commit of a scenario reaches.
+  [ "$part" != Q ] || quiet=(-c autovacuum=off)
+  # SIGINT is a fast shutdown, as the units of the distributions ask for one.
+  cx systemd-run --quiet --collect --unit=pg-source --uid=postgres --property=KillSignal=SIGINT \
+    --property=RuntimeDirectory=postgresql -- "$pgbin/postgres" -D "$pgsrc" \
+    -c archive_mode=on -c checkpoint_timeout=30s "${quiet[@]}" "$@"
+  wait_for postgres cx pg_isready -h 127.0.0.1 -U postgres
 }
 
 systemd_up() {
@@ -765,7 +797,7 @@ pad() {
 # The window has no gap and promises LSN: a restore to it is accepted.
 promises() {
   window || return 1
-  jq -e '.gaps == [] and .pending_verification == 0' "$work/window.json" >/dev/null || return 1
+  jq -e --argjson g "$known_gaps" '(.gaps | length) == $g and .pending_verification == 0' "$work/window.json" >/dev/null || return 1
   local best=0 m
   for m in $(jq -r '.intervals[].max_target_lsn' "$work/window.json"); do
     [ "$(lsn "$m")" -le "$best" ] || best=$(lsn "$m")
@@ -773,10 +805,10 @@ promises() {
   [ "$best" -ge "$(lsn "$1")" ]
 }
 
-# pitr TARGET_JSON [EXTRA_JSON]: asks the API for a restore of the cluster, waits for the end
-# of the job and leaves it in $work/pitr.json.
-pitr() {
-  local extra=${2:-} body code
+# post_pitr TARGET_JSON [EXTRA_JSON]: asks the API for a restore of the cluster; the status is
+# left in $code and the body in $work/resp.
+post_pitr() {
+  local extra=${2:-} body
   [ -n "$extra" ] || extra='{}'
   body=$(jq -n --arg h "$host_id" --arg s "$sysid" --argjson t "$1" --argjson x "$extra" \
     '{host_id: $h, sysid: $s, target: $t} + $x')
@@ -787,9 +819,19 @@ pitr() {
       [ $((SECONDS - sc_start)) -lt "$sc_budget" ] || break
     sleep 2
   done
+}
+
+# pitr_start TARGET_JSON [EXTRA_JSON]: the restore job is queued.
+pitr_start() {
+  local code
+  post_pitr "$@"
   [ "$code" = 201 ] || fail "the restore to $1 answered $code: $(cat "$work/resp")"
   pitr_job=$(jq -r .job_id "$work/resp")
   pitr_unit=lodestore-pitr-${pitr_job: -12}
+}
+
+# pitr_wait TARGET_JSON: the end of the job of pitr_start, left in $work/pitr.json.
+pitr_wait() {
   poll "end of the restore job $pitr_job" job_ended "$pitr_job"
   api GET "/api/v1/jobs/$pitr_job" >"$work/pitr.json"
   pitr_dir=$(result directory)
@@ -798,6 +840,22 @@ pitr() {
   jq -c --argjson t "$1" '{target: $t, state, error_code, error_message, pitr: (.restore_result.pitr | del(.log_tail)?)}' \
     "$work/pitr.json" | tee -a "$logs/pitr-jobs.jsonl"
   cx cat "$pitr_dir/postgres.log" >"$logs/pitr-$pitr_job.log" 2>/dev/null || true
+}
+
+# pitr TARGET_JSON [EXTRA_JSON]: a restore, asked for and waited for.
+pitr() {
+  pitr_start "$@"
+  pitr_wait "$1"
+}
+
+# pitr_refused CODE TARGET_JSON: the server refuses the target with CODE; the answer is in
+# $work/resp.
+pitr_refused() {
+  local code
+  post_pitr "$2"
+  [ "$code" = 422 ] && [ "$(jq -r .code "$work/resp")" = "$1" ] ||
+    fail "the restore to $2 answered $code, not 422 $1: $(cat "$work/resp")"
+  echo "ok: 422 $1 for $(jq -c . <<<"$2"): $(jq -r .message "$work/resp")"
 }
 
 # A field of what the job says about the copy.
@@ -896,13 +954,13 @@ source_restarted_state() {
   source_state "$1"
 }
 
-# source_untouched BEFORE AFTER
+# source_untouched BEFORE AFTER [TIMELINE]: the timeline the source writes, 1 when absent.
 source_untouched() {
   same "the data of the source" "$(cat "$1")" "$(cat "$2")"
   local lost foreign
   lost=$(LC_ALL=C comm -23 "$1.archive" "$2.archive")
   [ -z "$lost" ] || fail "the archive lost files: $lost"
-  foreign=$(LC_ALL=C comm -13 "$1.archive" "$2.archive" | grep -Ev '^00000001[0-9A-F]{16}(\.[0-9A-F]{8}\.backup)?$' || true)
+  foreign=$(LC_ALL=C comm -13 "$1.archive" "$2.archive" | grep -Ev "^$(printf '%08X' "${3:-1}")[0-9A-F]{16}(\.[0-9A-F]{8}\.backup)?\$" || true)
   [ -z "$foreign" ] || fail "the archive has files the source did not write: $foreign"
   echo "ok: the archive grew by segments of the source only"
 }
@@ -1019,11 +1077,181 @@ SQL
   echo "ok: a restore to before CREATE TABLESPACE succeeds"
 }
 
+# ---- part Q -------------------------------------------------------------------
+
+# A file of the name NAME is in the archive, as the server has read it.
+server_has() {
+  archive_files | grep -x "$1" >/dev/null
+}
+
+lsn_target() {
+  printf '{"kind": "lsn", "lsn": "%X/%X"}' $(($1 >> 32)) $(($1 & 0xFFFFFFFF))
+}
+
+# The timeline a copy that was opened for writes is on.
+copy_tli() {
+  copy_sql "${1:-$pitr_port}" "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int"
+}
+
+not_in_recovery() {
+  [ "$(pg 'SELECT pg_is_in_recovery()')" = f ]
+}
+
+# helper_sends PATH NAME: the archive helper run by hand, as the archiver of the source.
+helper_sends() {
+  docker exec -u postgres -w "$pgsrc" "$ctr" /usr/local/bin/lodestore-agent wal-archive "$1" "$2" ||
+    fail "the helper refused $2"
+}
+
+fork_read() {
+  server_has "$1" && server_has "$2" && server_has 00000002.history
+}
+
+s18_failover() {
+  local cold=/var/lib/postgresql/cold f1 f2 both old
+  mark f-1
+  f1=$last_lsn
+  # f-1 lies before the last two segments of timeline 1, whatever it ends with.
+  pad
+  pad
+  poll "a window that promises $f1" promises "$f1"
+  cx systemctl stop pg-source
+  # A cold copy of the stopped source, its pg_wal and tablespace too: it would write into theirs.
+  cx sh -c 'set -e
+    cp -a "$1" "$4" && rm "$4/pg_wal" && cp -a "$2" "$4/pg_wal"
+    cp -a "$3" "$4-ts"
+    for link in "$4"/pg_tblspc/*; do ln -sfnT "$4-ts" "$link"; done
+    mkdir "$4-wal" && chown postgres:postgres "$4-wal"' _ "$pgsrc" "$waldir" "$tsdir" "$cold"
+
+  # recovery.signal with nothing to restore: the source moves to timeline 2. Only pg_switch_wal
+  # closes a segment here, so timeline 2 goes no further than the steps below take it.
+  cx install -o postgres -g postgres -m 600 /dev/null "$pgsrc/recovery.signal"
+  start_source -c archive_timeout=0 -c restore_command=/bin/false
+  poll "the source on timeline 2" not_in_recovery
+  pg CHECKPOINT >/dev/null
+  both=$(pg 'SELECT pg_walfile_name(pg_switch_wal())')
+  [ "${both:0:8}" = 00000002 ] || fail "the source is not on timeline 2: it switched $both"
+
+  # The same segment on timeline 1, closed by the cold copy into a folder of its own and handed
+  # to the agent by hand. An immediate stop closes and archives nothing more.
+  old=00000001${both:8}
+  cx systemd-run --quiet --unit=pg-cold --uid=postgres --property=KillSignal=SIGQUIT -- \
+    "$pgbin/postgres" -D "$cold" -p 5499 -c listen_addresses= -c unix_socket_directories=/tmp \
+    -c archive_mode=on -c "archive_command=cp %p $cold-wal/%f"
+  wait_for "the cold copy" cx pg_isready -h /tmp -p 5499 -U postgres
+  [ "$(cx psql -X -qAt -h /tmp -p 5499 -U postgres -c 'SELECT pg_walfile_name(pg_switch_wal())')" = "$old" ] ||
+    fail "the cold copy did not close $old"
+  poll "the cold copy to archive $old" cx test -f "$cold-wal/$old"
+  cx systemctl stop pg-cold
+  helper_sends "$cold-wal/$old" "$old"
+  poll "$old, $both and 00000002.history on the server" fork_read "$old" "$both"
+  [ "$(archive_files | grep -Ec '^00000002[0-9A-F]{16}$')" = 1 ] || fail "timeline 2 has more than the segment of the fork"
+
+  pitr_refused pitr_timeline_ambiguous '{"kind": "latest"}'
+  jq -e '.timelines == [1, 2] and (.message | test("timeline 1"; "i")) and (.message | test("timeline 2"; "i"))' \
+    "$work/resp" >/dev/null || fail "the refusal does not name timelines 1 and 2: $(cat "$work/resp")"
+  pitr '{"kind": "latest", "timeline": 2}'
+  restored promoted
+  copy_rows f-1 1
+  [ "$(copy_tli)" -ge 3 ] || fail "the copy opened on timeline $(copy_tli)"
+  stop_and_remove
+  echo "ok: with both timelines ending in the fork segment, latest needs a timeline"
+
+  # Timeline 2 goes on: an ordinary failover.
+  cx systemctl stop pg-source
+  start_source -c archive_timeout=10s
+  mark f-2
+  f2=$last_lsn
+  pad
+  pad
+  poll "a window that promises $f2" promises "$f2"
+  pitr '{"kind": "latest"}'
+  restored promoted
+  [ "$(planned timeline)" = 2 ] || fail "latest went to timeline $(planned timeline)"
+  copy_rows f-1 1
+  copy_rows f-2 1
+  [ "$(copy_tli)" -ge 3 ] || fail "the copy opened on timeline $(copy_tli)"
+  stop_and_remove
+  pitr "$(jq -n --arg l "$f2" '{kind: "lsn", lsn: $l}')"
+  restored paused
+  copy_rows f-2 1
+  stop_and_remove
+  pitr "$(jq -n --arg l "$f1" '{kind: "lsn", lsn: $l, timeline: 1}')"
+  restored paused
+  copy_rows f-1 1
+  copy_rows f-2 0
+  stop_and_remove
+  echo "ok: a base of timeline 1 restores to positions of both timelines"
+}
+
+s14_refusals() {
+  local other after max end at
+  mark gap-before
+  # The segment of the row is archived before the archive is cut.
+  poll "PostgreSQL to archive gap-before" archived_past "$(pg "SELECT pg_walfile_name('$last_lsn')")"
+  lose_segments
+  known_gaps=1
+  gap_name=$(jq -r '[.gaps[] | select(.reason == "missing_segment")] | last | .name' "$work/window.json")
+
+  pitr_refused pitr_latest_before_gap '{"kind": "latest"}'
+  jq -e --arg n "$gap_name" '.gap.name == $n and (.message | contains($n))' "$work/resp" >/dev/null ||
+    fail "the refusal does not name $gap_name: $(cat "$work/resp")"
+  other=$(seg_name "$((16#${gap_name:0:8}))" $(($(seg_start "$gap_name") / seg + 1)))
+  pitr_refused pitr_latest_before_gap "$(jq -n --arg g "$other" '{kind: "latest", accept_gap: $g}')"
+  jq -e --arg n "$gap_name" '.gap.name == $n' "$work/resp" >/dev/null || fail "the refusal does not name $gap_name"
+  pitr "$(jq -n --arg g "$gap_name" '{kind: "latest", accept_gap: $g}')"
+  restored promoted
+  copy_rows gap-before 1
+  copy_rows lost-1 0
+  copy_rows after-gap-1 0
+  stop_and_remove
+  echo "ok: the accepted gap $gap_name restores what lies before it"
+
+  base_ok
+  poll "base $base_snap restorable after the gap" base_state "$base_snap" restorable
+  # Nothing reaches the archive while the agent is stopped, so the window stays as read.
+  stop_agent
+  window
+  [ "$(jq '.intervals | length' "$work/window.json")" = 2 ] || fail "two intervals expected: $(jq -c .intervals "$work/window.json")"
+  max=$(jq -r '.intervals[-1].max_target_lsn' "$work/window.json")
+  end=$(jq -r '.intervals[-1].end_lsn' "$work/window.json")
+  after=$(jq -r '.gaps[0].after_lsn' "$work/window.json")
+  at=$(date -u -d "@$(($(date -d "$(jq -r '.intervals[0].end_time' "$work/window.json")" +%s) + 1))" +%Y-%m-%dT%H:%M:%SZ)
+  [ "$(lsn "$max")" -lt "$(lsn "$end")" ] || fail "max_target_lsn $max is not before end_lsn $end"
+  pitr_refused pitr_target_outside_window "$(lsn_target $(($(lsn "$max") + 1)))"
+  pitr_refused pitr_target_in_gap "$(lsn_target $(($(lsn "$after") + 1)))"
+  pitr_refused pitr_target_in_gap "$(jq -n --arg t "$at" '{kind: "time", time: $t}')"
+  pitr_refused pitr_target_outside_window '{"kind": "time", "time": "2000-01-01T00:00:00Z"}'
+  pitr_refused pitr_time_without_offset '{"kind": "time", "time": "2026-12-23T10:00:00"}'
+  start_agent
+  pitr "$(jq -n --arg l "$max" '{kind: "lsn", lsn: $l}')"
+  restored paused
+  [ "$(lsn "$(result reached_lsn)")" -ge "$(lsn "$max")" ] || fail "reached_lsn $(result reached_lsn) is before $max"
+  stop_and_remove
+  echo "ok: max_target_lsn $max is restored"
+
+  # A .history of the next timeline with not one segment of it: the window and the latest
+  # position stay on timeline 2, and only the number the next copy takes changes.
+  cx sh -c 'mkdir -p /tmp/phantom && { cat "$1/00000002.history"; printf "2\t%s\tphantom\n" "$2"; } >/tmp/phantom/00000003.history && chown -R postgres /tmp/phantom' \
+    _ "$waldir" "$(pg 'SELECT pg_current_wal_lsn()')"
+  helper_sends /tmp/phantom/00000003.history 00000003.history
+  poll "00000003.history on the server" server_has 00000003.history
+  window
+  [ "$(jq .timeline "$work/window.json")" = 2 ] || fail "the window moved to timeline $(jq .timeline "$work/window.json")"
+  pitr '{"kind": "latest"}'
+  restored promoted
+  [ "$(planned timeline)" = 2 ] || fail "latest went to timeline $(planned timeline)"
+  copy_rows after-gap-2 1
+  [ "$(copy_tli)" -ge 4 ] || fail "the copy took the timeline $(copy_tli), which the archive knows"
+  stop_and_remove
+  echo "ok: a .history without WAL leaves the line as it is"
+}
+
 # ---- run ----------------------------------------------------------------------
 
 build
 prepare_budget=180
-if [ "$part" = P ]; then
+if [ -n "$host_part" ]; then
   trap cleanup_systemd EXIT
   start_agent() { cx systemctl start lodestore-agent; }
   stop_agent() { cx systemctl stop lodestore-agent; }
@@ -1054,6 +1282,11 @@ case $part in
   P)
     scenario 12 targets 420 s12_targets
     scenario 13 late-tablespace 300 s13_late_tablespace
+    ;;
+  Q)
+    # 18 first: it needs the archive of timeline 1 without a hole.
+    scenario 18 failover 600 s18_failover
+    scenario 14 refusals 450 s14_refusals
     ;;
 esac
 echo "physical e2e ($version, $part) ok in $((SECONDS - part_start))s"
