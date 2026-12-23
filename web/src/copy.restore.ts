@@ -273,7 +273,40 @@ export const restore = {
 		chooseTimeline:
 			"Two timelines continue after a fork. Choose the one to restore.",
 		restoreTo: "Restore to",
-		target: { latest: "Latest", time: "A moment in time" },
+		target: {
+			latest: "Latest",
+			time: "A moment in time",
+			advanced: "Advanced",
+			kindLabel: "Advanced target",
+			lsn: "WAL position (LSN)",
+			name: "Restore point",
+			immediate: "End of the base backup",
+		},
+		serverLine: "Chosen by the server",
+		lsnInvalid: "Enter a WAL position like 3/A7000028.",
+		lsnOutside: "This WAL position is outside the recovery window.",
+		nameInvalid: "Enter a name of up to 63 bytes.",
+		nameHint:
+			"PostgreSQL looks for this name while it restores and stops at the first match after the base backup. If the WAL doesn't have it, the job fails.",
+		targetText: {
+			latest: "the latest archived WAL",
+			immediate: "the end of the base backup",
+			lsn: (lsn: string) => `WAL position ${lsn}`,
+			name: (name: string) => `restore point ${name}`,
+		},
+		errors: {
+			pitr_target_in_gap: "This target is in a gap of the recovery window.",
+			pitr_target_outside_window: "This target is outside the recovery window.",
+			pitr_base_not_restorable:
+				"No base backup before this target can be restored yet.",
+			pitr_unknown_timeline: "This timeline isn't in the recovery window.",
+			pitr_time_without_offset: "The time has no zone offset.",
+			pitr_action_not_applicable:
+				"Latest always opens the restored cluster for writes, so it can't pause.",
+			pitr_target_invalid: "This target isn't valid.",
+			pitr_plan_too_large:
+				"This restore needs more WAL files than one job can take. Pick a base backup closer to the target.",
+		} as Record<string, string>,
 		date: "Date",
 		time: "Time",
 		zone: "Zone",
@@ -285,6 +318,26 @@ export const restore = {
 		opensNow:
 			"Opens for writes right away. Jobs of pg_cron and foreign servers of this cluster start working too.",
 		host: "Restore on",
+		directory: "Data folder",
+		directoryHint: (root: string, roots: string[]) =>
+			`Leave empty for a new folder under ${root}. Another folder must be empty and inside ${roots.join(", ")}.`,
+		directoryRequired: (roots: string[]) =>
+			`This host allows restores only inside ${roots.join(", ")}. Enter a folder there.`,
+		directoryInvalid: "Enter an absolute path, like /srv/pitr.",
+		directorySpelling:
+			'Use letters, digits, ".", "_", "-" and "/" without "..", at most 88 characters.',
+		directoryOutside: (roots: string[]) =>
+			`Enter a new folder inside ${roots.join(", ")}.`,
+		port: "Port",
+		portHint: "Leave empty to use the first free port from 15432.",
+		portInvalid: "Enter a port from 1024 to 65535.",
+		portValue: (port: string) => `port ${port}`,
+		otherRepository: (host: string) =>
+			`${host} writes to another repository. Pick a host of the same repository.`,
+		noRoots: (host: string) =>
+			`Restores are turned off on ${host} by allowed_restore_roots.`,
+		agentTooOld: (host: string) =>
+			`Update the agent on ${host} to restore a PostgreSQL cluster to it.`,
 		defaultDirectory: [
 			"a new folder under ",
 			{ path: "/var/lib/lodestore-pitr" },
@@ -349,6 +402,7 @@ export const restore = {
 				{ mono: lsn },
 				".",
 			],
+			onTimeline: (tli: number) => ` Follows timeline ${tli}.`,
 			start: (port: Seg[], promote: boolean): Seg[] => [
 				"Starts PostgreSQL on ",
 				...port,

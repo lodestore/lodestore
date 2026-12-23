@@ -1,6 +1,7 @@
 import type {
 	CheckResult,
 	FieldError,
+	PgPitrGapDto,
 	PreflightProblem,
 } from "@/api/gen/model";
 
@@ -11,6 +12,8 @@ export class ApiError extends Error {
 	readonly problems?: PreflightProblem[];
 	readonly errors?: FieldError[];
 	readonly check?: CheckResult;
+	readonly gap?: PgPitrGapDto;
+	readonly timelines?: number[];
 
 	constructor(
 		status: number,
@@ -21,6 +24,8 @@ export class ApiError extends Error {
 			problems?: PreflightProblem[];
 			errors?: FieldError[];
 			check?: CheckResult;
+			gap?: PgPitrGapDto;
+			timelines?: number[];
 		} = {},
 	) {
 		super(message);
@@ -31,6 +36,8 @@ export class ApiError extends Error {
 		this.problems = details.problems;
 		this.errors = details.errors;
 		this.check = details.check;
+		this.gap = details.gap;
+		this.timelines = details.timelines;
 	}
 }
 
@@ -127,6 +134,8 @@ export async function apiFetch<T>(
 			problems?: PreflightProblem[];
 			errors?: FieldError[];
 			check?: CheckResult;
+			gap?: PgPitrGapDto;
+			timelines?: number[];
 		} | null;
 		const retryAfter = Number(response.headers.get("Retry-After"));
 		const error = new ApiError(
@@ -136,7 +145,13 @@ export async function apiFetch<T>(
 				body?.errors?.map((e) => e.message).join(" ") ??
 				response.statusText,
 			Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
-			{ problems: body?.problems, errors: body?.errors, check: body?.check },
+			{
+				problems: body?.problems,
+				errors: body?.errors,
+				check: body?.check,
+				gap: body?.gap,
+				timelines: body?.timelines,
+			},
 		);
 		if (response.status === 401 && !AUTH_PATHS.includes(url)) {
 			unauthorizedHandler?.();

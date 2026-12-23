@@ -4,8 +4,10 @@ import {
 	browserOffset,
 	gapRanges,
 	isLive,
+	isLsn,
 	latestGap,
 	locate,
+	locateLsn,
 	lsnValue,
 	mergedIntervals,
 	OFFSETS,
@@ -386,5 +388,44 @@ describe("a chosen timeline of a fork", () => {
 			kind: "outside",
 			to: at(17, 8),
 		});
+	});
+});
+
+describe("isLsn", () => {
+	it("takes a position as PostgreSQL writes it", () => {
+		expect(["3/A7000028", "0/0", "ffffffff/ffffffff"].filter(isLsn)).toEqual([
+			"3/A7000028",
+			"0/0",
+			"ffffffff/ffffffff",
+		]);
+		expect(
+			["", "zz", "3/", "/3", "3/A7000028 ", "123456789/0", "3/g"].filter(isLsn),
+		).toEqual([]);
+	});
+});
+
+describe("locateLsn", () => {
+	const place = (lsn: string) => locateLsn(recoveryWindow(), lsn);
+
+	it("takes a position up to the highest the server promises", () => {
+		expect(place("1/10000028")).toBe("inside");
+		expect(place("3/A6FFFFA8")).toBe("inside");
+		expect(place("3/A6FFFFA9")).toBe("outside");
+		expect(place("1/10000027")).toBe("outside");
+	});
+
+	it("names a position in a hole until the next interval", () => {
+		expect(place("3/A7000000")).toBe("gap");
+		expect(place("3/B0000027")).toBe("gap");
+		// This interval promises no position: its limit is below its start.
+		expect(place("3/B0000028")).toBe("outside");
+		expect(place("4/0")).toBe("outside");
+	});
+
+	it("has no end to a hole nothing closes", () => {
+		const open = recoveryWindow({
+			intervals: recoveryWindow().intervals.slice(0, 1),
+		});
+		expect(locateLsn(open, "9/0")).toBe("gap");
 	});
 });
