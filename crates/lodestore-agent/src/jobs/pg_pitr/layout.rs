@@ -12,6 +12,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use lodestore_proto::agent::v1::PgPitrTarget;
+
+use super::launch::Systemd;
+use crate::db::ClientRoots;
 use lodestore_format::pg_physical::{
     MAX_TABLESPACE_MAP_SIZE, parse_tablespace_map, render_tablespace_map,
 };
@@ -45,6 +49,60 @@ pub struct Place {
     pub port: u16,
     pub account: Account,
     pub bin: PathBuf,
+}
+
+pub const FIRST_PORT: u16 = 15432;
+/// `<dir>/run/.s.PGSQL.65535` has to fit the address of a socket.
+const MAX_DIR_BYTES: usize = 88;
+
+impl Account {
+    /// The account `name`; `None` when there is none or it is root.
+    pub fn lookup(_name: &str) -> Option<Account> {
+        todo!()
+    }
+}
+
+/// What the preflight asks this host about.
+pub struct Host<'a> {
+    pub systemd: &'a Systemd,
+    pub roots: &'a [PathBuf],
+    pub state_dir: &'a Path,
+    /// The ports of the clusters the agent knows, which may be stopped now.
+    pub taken_ports: &'a [u16],
+    pub clients: &'a ClientRoots,
+    pub account: &'a str,
+}
+
+pub fn check_target(
+    _target: &PgPitrTarget,
+    _roots: &[PathBuf],
+    _state_dir: &Path,
+) -> Result<PathBuf, Refused> {
+    todo!()
+}
+
+fn check_manifest_of(_target: &PgPitrTarget) -> Result<(), Refused> {
+    todo!()
+}
+
+pub async fn preflight(target: &PgPitrTarget, host: &Host<'_>) -> Result<Place, Refused> {
+    preflight_below(Path::new("/"), target, host).await
+}
+
+async fn preflight_below(
+    _top: &Path,
+    _target: &PgPitrTarget,
+    _host: &Host<'_>,
+) -> Result<Place, Refused> {
+    todo!()
+}
+
+fn means_busy(_error: &io::Error) -> bool {
+    todo!()
+}
+
+pub fn free_port(_from: u16, _taken: &[u16]) -> Option<u16> {
+    todo!()
 }
 
 /// The directory of one copy, held open from its creation: every later step
@@ -557,4 +615,390 @@ fn check_leaf(parent: &File, name: &std::ffi::OsStr, path: &Path) -> Result<(), 
         return Err(not_empty(path));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::os::unix::fs::symlink;
+
+    use lodestore_format::pb;
+    use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTargetKind};
+    use prost::Message;
+
+    use super::*;
+
+    const SYSID: &str = "7301234567890123456";
+
+    fn manifest(sysid: &str, major: &str) -> Vec<u8> {
+        pb::Snapshot {
+            source: Some(pb::Source {
+                key: format!("postgres-cluster/{sysid}"),
+                meta: vec![pb::SourceMeta {
+                    key: "server_version".into(),
+                    value: format!("{major}.4"),
+                }],
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn target(directory: &Path) -> PgPitrTarget {
+        PgPitrTarget {
+            system_identifier: SYSID.into(),
+            major: 16,
+            timeline: 1,
+            kind: PgPitrTargetKind::Lsn as i32,
+            time: "2026-12-18 09:39:00.000000+00:00".into(),
+            lsn: "0/3000060".into(),
+            name: "before-deploy".into(),
+            action: PgPitrAction::Pause as i32,
+            stop_lsn: "0/2000100".into(),
+            min_end_lsn: "0/3000060".into(),
+            directory: directory.to_str().unwrap().into(),
+            port: 0,
+            manifest: manifest(SYSID, "16"),
+            wal_bytes: 0,
+        }
+    }
+
+    fn check(target: &PgPitrTarget) -> Result<PathBuf, (String, String)> {
+        check_target(
+            target,
+            &["/srv/pitr".into()],
+            Path::new("/var/lib/lodestore"),
+        )
+        .map_err(|r| (r.error_code, r.error_message))
+    }
+
+    #[test]
+    fn check_target_refuses_folders_a_shell_or_a_unit_would_read_differently() {
+        let long = format!("/srv/pitr/{}", "a".repeat(MAX_DIR_BYTES - 10));
+        assert_eq!(check(&target(Path::new(&long))), Ok(PathBuf::from(&long)));
+        let longer = format!("{long}a");
+        for bad in [
+            "/srv/pitr/a b",
+            "/srv/pitr/a'b",
+            "/srv/pitr/a\"b",
+            "/srv/pitr/$x",
+            "/srv/pitr/%f",
+            "/srv/pitr/a;b",
+            "/srv/pitr/a\nb",
+            "/srv/pitr/../etc",
+            "/srv/pitr/./a",
+            "/srv/pitr//a",
+            "/srv/pitr/a/",
+            "srv/pitr/a",
+            "",
+            "/",
+            "/srv/pitr",
+            "/srv/pitrx/a",
+            "/etc/a",
+            &longer,
+        ] {
+            let (code, _) = check(&target(Path::new(bad))).unwrap_err();
+            assert_eq!(code, "pitr_directory_not_allowed", "{bad:?}");
+        }
+        let good = target(Path::new("/srv/pitr/a"));
+        let state = Path::new("/var/lib/lodestore");
+        for (roots, state) in [
+            (vec![], state),
+            (vec![PathBuf::from("/srv/pitr")], Path::new("/srv/pitr")),
+            (vec![PathBuf::from("/srv/pitr")], Path::new("/srv/pitr/a/b")),
+            (vec![PathBuf::from("/var/lib")], state),
+        ] {
+            let mut target = good.clone();
+            if roots == [PathBuf::from("/var/lib")] {
+                target.directory = "/var/lib/lodestore/copy".into();
+            }
+            let refused = check_target(&target, &roots, state).unwrap_err();
+            assert_eq!(
+                refused.error_code, "pitr_directory_not_allowed",
+                "{roots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_target_names_the_field_it_refuses() {
+        type Change = fn(&mut PgPitrTarget);
+        let cases: [(&str, Change); 16] = [
+            ("system_identifier", |t| t.system_identifier = "0x1".into()),
+            ("timeline", |t| t.timeline = 0),
+            ("major", |t| t.major = 14),
+            ("major", |t| t.major = 19),
+            ("kind", |t| t.kind = 0),
+            ("kind", |t| t.kind = 99),
+            ("action", |t| t.action = 0),
+            ("lsn", |t| t.lsn = "0/3000060 ".into()),
+            ("stop_lsn", |t| t.stop_lsn = String::new()),
+            ("min_end_lsn", |t| t.min_end_lsn = "x".into()),
+            ("min_end_lsn", |t| t.min_end_lsn = "0/1".into()),
+            ("time", |t| {
+                t.kind = PgPitrTargetKind::Time as i32;
+                t.time = "2026-12-18 09:39:00+02:00".into();
+            }),
+            ("time", |t| {
+                t.kind = PgPitrTargetKind::Time as i32;
+                t.time = "2026-12-18 09:39:00.00000$+00:00".into();
+            }),
+            ("name", |t| {
+                t.kind = PgPitrTargetKind::Name as i32;
+                t.name = "a".repeat(64);
+            }),
+            ("name", |t| {
+                t.kind = PgPitrTargetKind::Name as i32;
+                t.name = "a\tb".into();
+            }),
+            ("port", |t| t.port = 65536),
+        ];
+        for (field, change) in cases {
+            let mut bad = target(Path::new("/srv/pitr/a"));
+            change(&mut bad);
+            let (code, message) = check(&bad).unwrap_err();
+            assert_eq!(code, "restore_failed", "{field}: {message}");
+            assert!(
+                message.contains(&format!(" {field} ")),
+                "{field}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_manifest_has_to_be_of_the_cluster_and_its_major_version() {
+        let good = target(Path::new("/srv/pitr/a"));
+        check_manifest_of(&good).unwrap();
+        for bad in [
+            manifest("1", "16"),
+            manifest(SYSID, "15"),
+            pb::Snapshot::default().encode_to_vec(),
+            vec![0xff; 4],
+            Vec::new(),
+        ] {
+            let target = PgPitrTarget {
+                manifest: bad,
+                ..good.clone()
+            };
+            let refused = check_manifest_of(&target).unwrap_err();
+            assert_eq!(refused.error_code, "restore_failed");
+        }
+    }
+
+    /// A host the preflight accepts, but for what a test breaks. Folders
+    /// above the temporary one are taken on trust.
+    struct Bed {
+        _tmp: tempfile::TempDir,
+        top: PathBuf,
+        clients: ClientRoots,
+        systemd: Systemd,
+        account: String,
+        taken: Vec<u16>,
+    }
+
+    impl Bed {
+        fn new() -> Bed {
+            let (tmp, top) = crate::db::testing::tempdir();
+            std::fs::set_permissions(&top, Permissions::from_mode(0o755)).unwrap();
+            let bin = top.join("usr/lib/postgresql/16/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for dir in bin.ancestors().take_while(|d| *d != top) {
+                std::fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+            }
+            for tool in ["postgres", "pg_controldata", "psql"] {
+                crate::db::testing::script(&bin, tool, "echo 'x (PostgreSQL) 16.4'");
+            }
+            let user = std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .unwrap();
+            Bed {
+                _tmp: tmp,
+                clients: ClientRoots {
+                    root: top.clone(),
+                    owner: euid(),
+                },
+                systemd: Systemd {
+                    booted: top.clone(),
+                    ..Systemd::default()
+                },
+                account: String::from_utf8(user.stdout).unwrap().trim().into(),
+                taken: Vec::new(),
+                top,
+            }
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.top.join("pitr/copy")
+        }
+
+        async fn run(&self, target: &PgPitrTarget) -> Result<Place, (String, String)> {
+            let roots = [self.top.join("pitr")];
+            let host = Host {
+                systemd: &self.systemd,
+                roots: &roots,
+                state_dir: &self.top.join("state"),
+                taken_ports: &self.taken,
+                clients: &self.clients,
+                account: &self.account,
+            };
+            preflight_below(&self.top, target, &host)
+                .await
+                .map_err(|r| (r.error_code, r.error_message))
+        }
+
+        async fn refused(&self, target: &PgPitrTarget) -> (String, String) {
+            self.run(target).await.unwrap_err()
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_asks_for_systemd_before_anything_else() {
+        let mut bed = Bed::new();
+        bed.systemd.booted = bed.top.join("no-systemd");
+        let bad = PgPitrTarget {
+            timeline: 0,
+            ..target(Path::new("relative"))
+        };
+        assert_eq!(bed.refused(&bad).await.0, "pitr_needs_systemd");
+        assert!(!bed.top.join("pitr").exists());
+    }
+
+    #[tokio::test]
+    async fn preflight_accepts_a_free_folder_and_picks_a_port() {
+        // Root has no unprivileged account to stand for postgres here.
+        if euid() == 0 {
+            return;
+        }
+        let mut bed = Bed::new();
+        bed.taken = vec![FIRST_PORT];
+        let place = bed.run(&target(&bed.dir())).await.unwrap();
+        assert_eq!(place.dir, bed.dir());
+        assert!(place.port > FIRST_PORT);
+        assert_eq!(place.account.uid, euid());
+        assert_eq!(place.bin, bed.top.join("usr/lib/postgresql/16/bin"));
+        assert!(!bed.top.join("pitr").exists(), "preflight writes nothing");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = PgPitrTarget {
+            port: listener.local_addr().unwrap().port().into(),
+            ..target(&bed.dir())
+        };
+        assert_eq!(bed.refused(&busy).await.0, "pitr_port_in_use");
+
+        let latest = PgPitrTarget {
+            kind: PgPitrTargetKind::Latest as i32,
+            ..target(&bed.dir())
+        };
+        let (code, message) = bed.refused(&latest).await;
+        assert_eq!(code, "pitr_no_server_binaries", "{message}");
+
+        let account = std::mem::replace(&mut bed.account, "no-such-account".into());
+        assert_eq!(bed.refused(&target(&bed.dir())).await.0, "pitr_no_account");
+        bed.account = "root".into();
+        assert_eq!(bed.refused(&target(&bed.dir())).await.0, "pitr_no_account");
+        bed.account = account;
+    }
+
+    #[tokio::test]
+    async fn preflight_refuses_a_folder_that_is_taken_or_could_be_swapped() {
+        if euid() == 0 {
+            return;
+        }
+        let bed = Bed::new();
+        let pitr = bed.top.join("pitr");
+        std::fs::create_dir(&pitr).unwrap();
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&pitr, 0o755);
+        std::fs::create_dir(bed.dir()).unwrap();
+        mode(&bed.dir(), 0o755);
+        bed.run(&target(&bed.dir())).await.unwrap();
+
+        std::fs::write(bed.dir().join("keep"), "mine").unwrap();
+        let (code, _) = bed.refused(&target(&bed.dir())).await;
+        assert_eq!(code, "pitr_directory_not_empty");
+        assert_eq!(std::fs::read(bed.dir().join("keep")).unwrap(), b"mine");
+        std::fs::remove_dir_all(bed.dir()).unwrap();
+
+        for bits in [0o775, 0o757, 0o644] {
+            mode(&pitr, bits);
+            let (code, message) = bed.refused(&target(&bed.dir())).await;
+            assert_eq!(code, "pitr_directory_not_allowed", "{bits:o}");
+            assert!(
+                message.starts_with(&format!("{} ", pitr.display())),
+                "{message}"
+            );
+        }
+        mode(&pitr, 0o755);
+
+        let elsewhere = bed.top.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, bed.dir()).unwrap();
+        assert_eq!(
+            bed.refused(&target(&bed.dir())).await.0,
+            "pitr_directory_not_allowed"
+        );
+        std::fs::remove_file(bed.dir()).unwrap();
+        std::fs::remove_dir(&pitr).unwrap();
+        symlink(&elsewhere, &pitr).unwrap();
+        assert_eq!(
+            bed.refused(&target(&bed.dir())).await.0,
+            "pitr_directory_not_allowed"
+        );
+    }
+
+    #[test]
+    fn a_new_folder_is_made_passable_and_is_held_open() {
+        if euid() == 0 {
+            return;
+        }
+        let bed = Bed::new();
+        let account = Account::lookup(&bed.account).unwrap();
+        let dir = PitrDir::create_below(&bed.top, &bed.dir(), &account).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&bed.top.join("pitr")), 0o755);
+        assert_eq!(mode(&bed.dir()), 0o700);
+        assert_eq!(mode(&bed.dir().join(LOG)), 0o600);
+        dir.verify().unwrap();
+        std::fs::rename(bed.dir(), bed.top.join("moved")).unwrap();
+        std::fs::create_dir(bed.dir()).unwrap();
+        assert!(dir.verify().is_err());
+        assert_eq!(
+            finish_layout(
+                &dir,
+                &Place {
+                    dir: bed.dir(),
+                    port: 1,
+                    account,
+                    bin: "/".into()
+                }
+            )
+            .unwrap_err()
+            .error_code,
+            "pitr_layout_failed"
+        );
+    }
+
+    #[test]
+    fn a_missing_ipv6_is_no_busy_port() {
+        for (error, busy) in [
+            (io::Error::from_raw_os_error(libc::EADDRNOTAVAIL), false),
+            (io::Error::from_raw_os_error(libc::EAFNOSUPPORT), false),
+            (io::Error::from_raw_os_error(libc::EADDRINUSE), true),
+            (io::Error::from_raw_os_error(libc::EACCES), true),
+        ] {
+            assert_eq!(means_busy(&error), busy, "{error}");
+        }
+    }
+
+    #[test]
+    fn free_port_skips_busy_and_reserved_ports() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(free_port(port, &[]).is_none_or(|p| p > port));
+        assert!(free_port(port, &[port + 1]).is_none_or(|p| p > port + 1));
+        assert_eq!(free_port(u16::MAX, &[u16::MAX]), None);
+    }
 }
