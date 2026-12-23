@@ -660,10 +660,7 @@ impl<'a> Watch<'a> {
             if since.elapsed() >= limit {
                 return Err((
                     "pitr_stalled",
-                    format!(
-                        "Replay made no progress for {} seconds, so the cluster was stopped.",
-                        limit.as_secs()
-                    ),
+                    format!("Replay made no progress for {} seconds.", limit.as_secs()),
                 ));
             }
             if drained {
