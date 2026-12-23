@@ -36,7 +36,7 @@ const NEW_PURPOSE: &str = "restore a database into a new database";
 const REPLACE_PURPOSE: &str = "replace an existing database";
 /// `_before_restore_`, the date `YYYY_MM_DD` and `_N`: what the agent appends to the name of the database it replaces.
 const DERIVED_SUFFIX: usize = 28;
-const MAX_MANIFEST_BYTES: usize = 64 << 10;
+pub(super) const MAX_MANIFEST_BYTES: usize = 64 << 10;
 /// The agent's report keeps at most this many roles and properties.
 const MAX_REPORTED_LIST: usize = 64;
 
@@ -771,6 +771,7 @@ pub async fn create_db_restore(
             replace,
             cross_host: opened.row.host_id.as_deref() != Some(target.id.as_str()),
         }),
+        pitr: None,
     };
     let job_id = insert_restore_job(&state, &target.id, &spec, &record).await?;
     Ok((StatusCode::CREATED, Json(RestoreCreated { job_id })))

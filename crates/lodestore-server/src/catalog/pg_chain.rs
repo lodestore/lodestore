@@ -1006,6 +1006,9 @@ pub async fn stream_known(
 pub struct ChainIndex {
     /// `BaseFact.id` is the position in this list.
     pub bases: Vec<String>,
+    /// `BatchFact.id` is the position in this list; a restore plan needs it, the window does not.
+    #[serde(skip)]
+    pub batches: Vec<String>,
 }
 
 /// The rows of a stream whose snapshot is in the catalog, was not found failing by its last
@@ -1080,7 +1083,8 @@ pub async fn load_chain(
             id,
             time_cap_ms: row.try_get("verified_at_ms")?,
         });
-        batch_of.insert(snapshot, id);
+        batch_of.insert(snapshot.clone(), id);
+        index.batches.push(snapshot);
     }
 
     let sql = format!(
@@ -1182,21 +1186,134 @@ pub async fn load_chain(
     Ok((facts, index))
 }
 
+/// The `(timeline, segment)` of every segment of a stream the server has a row for, also of
+/// snapshots [`load_chain`] leaves out: a restore must know the archive went further than what
+/// it can use.
+pub async fn known_segments(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<Vec<(u32, u64)>> {
+    sqlx::query(
+        "SELECT DISTINCT tli, segno FROM pg_wal_files \
+         WHERE repository_id = $1 AND host_id = $2 AND sysid = $3 AND kind = 'segment'",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_all(&state.db.pool)
+    .await?
+    .iter()
+    .map(|row| {
+        let segno: Option<i64> = row.try_get("segno")?;
+        Ok((
+            small(row.try_get("tli")?, "timeline")?,
+            unsigned(
+                segno.context("a stored segment has no number")?,
+                "segment number",
+            )?,
+        ))
+    })
+    .collect()
+}
+
+/// The signed PostgreSQL snapshots whose facts the server has not read; `s` is `snapshots`.
+const UNREAD_SNAPSHOTS: &str = "s.source_type IN ('postgres-wal', 'postgres-cluster') \
+     AND s.verified_by = 'server' AND s.verified_at IS NOT NULL AND s.host_id IS NOT NULL \
+     AND NOT EXISTS (SELECT 1 FROM pg_facts f WHERE f.repository_id = s.repository_id \
+     AND f.snapshot_id = s.id)";
+
+/// How many snapshots of one stream [`backfill`] has yet to read, as after a rebuild of the
+/// catalog. Until it has, the server does not know where the archive ends.
+pub async fn unread_snapshots(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<u64> {
+    let sql = format!(
+        "SELECT COUNT(*) AS n FROM snapshots s WHERE s.repository_id = $1 AND s.host_id = $2 \
+         AND s.source_ref IN ($3, $4) AND {UNREAD_SNAPSHOTS}"
+    );
+    let n = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(format!("postgres-wal/{sysid}"))
+        .bind(format!("postgres-cluster/{sysid}"))
+        .fetch_one(&state.db.pool)
+        .await?
+        .try_get("n")?;
+    unsigned(n, "count of snapshots")
+}
+
+/// Another host that archived WAL of the same cluster into the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PgOtherHostDto {
+    pub id: String,
+    pub name: String,
+}
+
+pub async fn other_hosts(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<Vec<PgOtherHostDto>> {
+    sqlx::query(
+        "SELECT p.host_id, COALESCE(a.hostname, p.host_id) AS name FROM pg_streams p \
+         LEFT JOIN agents a ON a.id = p.host_id \
+         WHERE p.repository_id = $1 AND p.host_id <> $2 AND p.sysid = $3 \
+         AND EXISTS (SELECT 1 FROM pg_wal_files f WHERE f.repository_id = p.repository_id \
+         AND f.host_id = p.host_id AND f.sysid = p.sysid) ORDER BY name, p.host_id",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_all(&state.db.pool)
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(PgOtherHostDto {
+            id: row.try_get("host_id")?,
+            name: row.try_get("name")?,
+        })
+    })
+    .collect()
+}
+
+/// Whether the server has heard of the cluster on the host: a fact of it or a report of its agent.
+pub async fn known_cluster(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "SELECT 1 FROM pg_streams WHERE repository_id = $1 AND host_id = $2 AND sysid = $3 \
+         UNION ALL SELECT 1 FROM pg_archive_status WHERE host_id = $2 AND sysid = $3",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_optional(&state.db.pool)
+    .await?
+    .is_some())
+}
+
 /// Reads the facts of the signed `postgres-wal` and `postgres-cluster` snapshots of a repository
 /// that have none, as after a rebuild of the catalog. The time of a segment is capped by the
 /// time the server signed, which the rebuilt row carries, as when the facts were first read.
 /// Stops when the verification budget is spent; the rest waits for the next pass.
 pub async fn backfill(state: &AppState, repository_id: &str) -> anyhow::Result<u64> {
-    let rows = sqlx::query(
+    let sql = format!(
         "SELECT s.id, s.host_id, s.source_ref, s.verified_at FROM snapshots s \
-         WHERE s.repository_id = $1 AND s.source_type IN ('postgres-wal', 'postgres-cluster') \
-         AND s.verified_by = 'server' AND s.verified_at IS NOT NULL AND s.host_id IS NOT NULL \
-         AND NOT EXISTS (SELECT 1 FROM pg_facts f WHERE f.repository_id = s.repository_id \
-         AND f.snapshot_id = s.id) ORDER BY s.verified_at, s.id",
-    )
-    .bind(repository_id)
-    .fetch_all(&state.db.pool)
-    .await?;
+         WHERE s.repository_id = $1 AND {UNREAD_SNAPSHOTS} ORDER BY s.verified_at, s.id"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .fetch_all(&state.db.pool)
+        .await?;
     if rows.is_empty() {
         return Ok(0);
     }
@@ -1860,6 +1977,9 @@ pub struct RecoveryWindowDto {
     pub pending_verification: u32,
     /// Absent until the agent reported the cluster.
     pub archive: Option<ArchiveDto>,
+    /// Other hosts with WAL of this cluster in the repository, as after a failover to another
+    /// machine. The window is of this host's WAL only.
+    pub other_hosts: Vec<PgOtherHostDto>,
 }
 
 fn alter_system_lines(facts: &ArchiveFacts) -> Vec<String> {
@@ -1956,6 +2076,7 @@ fn dto_of(
     summary: &WindowSummary,
     pending: u32,
     archive: Option<ArchiveDto>,
+    other_hosts: Vec<PgOtherHostDto>,
 ) -> RecoveryWindowDto {
     let window = &summary.window;
     let snapshot = |base: u32| summary.index.bases.get(base as usize).cloned();
@@ -2036,6 +2157,7 @@ fn dto_of(
             }),
         pending_verification: pending,
         archive,
+        other_hosts,
     }
 }
 
@@ -2069,17 +2191,10 @@ pub async fn recovery_window(
         .try_get("repository_id")?;
     let sysid: u64 = sysid_text.parse().map_err(|_| unknown())?;
     let sysid_text = sysid.to_string();
-    let known = sqlx::query(
-        "SELECT 1 FROM pg_streams WHERE repository_id = $1 AND host_id = $2 AND sysid = $3 \
-         UNION ALL SELECT 1 FROM pg_archive_status WHERE host_id = $2 AND sysid = $3",
-    )
-    .bind(&repository_id)
-    .bind(&id)
-    .bind(&sysid_text)
-    .fetch_optional(&state.db.pool)
-    .await?
-    .is_some();
-    if !known {
+    if !known_cluster(&state, &repository_id, &id, sysid)
+        .await
+        .map_err(ApiError::Internal)?
+    {
         return Err(unknown());
     }
     let summary = window_summary(&state, &repository_id, &id, sysid)
@@ -2101,11 +2216,15 @@ pub async fn recovery_window(
     let archive = archive_of(&state, &id, &sysid_text)
         .await
         .map_err(ApiError::Internal)?;
+    let others = other_hosts(&state, &repository_id, &id, sysid)
+        .await
+        .map_err(ApiError::Internal)?;
     Ok(Json(dto_of(
         &sysid_text,
         seg_size,
         &summary,
         u32::try_from(pending).unwrap_or(u32::MAX),
         archive,
+        others,
     )))
 }

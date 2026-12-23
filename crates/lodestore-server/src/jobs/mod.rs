@@ -1,6 +1,7 @@
 pub mod api;
 pub mod db_restore;
 pub mod guest_restore;
+pub mod pg_pitr;
 pub mod restore;
 pub mod vm_restore;
 
@@ -269,6 +270,8 @@ pub struct RestoreInfo {
     pub guest: Option<guest_restore::GuestRestoreInfo>,
     /// The database the restore creates or replaces; absent for a restore of files or a guest.
     pub database: Option<db_restore::DbRestoreInfo>,
+    /// The point-in-time restore of a PostgreSQL cluster; absent for every other restore.
+    pub pitr: Option<pg_pitr::PgPitrInfo>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Default)]
@@ -1173,6 +1176,7 @@ fn restore_info(record: RestoreRecord, target_repository: &str) -> RestoreInfo {
         .map(|d| db_restore::DbRestoreInfo::of(d, &record.source_hostname));
     RestoreInfo {
         database,
+        pitr: record.pitr.map(Into::into),
         source_host_key: record
             .source_host_id
             .clone()

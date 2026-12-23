@@ -76,6 +76,7 @@ mod net_limits;
 mod notify;
 mod notify_proxy;
 mod openapi;
+mod pg_pitr;
 mod pg_window;
 mod policies;
 mod policy_scopes;

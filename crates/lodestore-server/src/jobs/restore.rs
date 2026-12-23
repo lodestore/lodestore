@@ -57,6 +57,9 @@ pub struct RestoreRecord {
     /// The database to restore; absent for a restore of files or a guest.
     #[serde(default)]
     pub database: Option<super::db_restore::DbRestoreRecord>,
+    /// The point-in-time restore of a PostgreSQL cluster.
+    #[serde(default)]
+    pub pitr: Option<super::pg_pitr::PgPitrRecord>,
 }
 
 /// What a guest restore creates; a record without the field is a container.
@@ -390,6 +393,7 @@ pub async fn enqueue_restore_checked(
         image,
         guest: None,
         database: None,
+        pitr: None,
     };
     let spec = RestoreSpec {
         snapshot_id: req.snapshot_id,
@@ -433,18 +437,41 @@ pub(crate) async fn insert_restore_job(
     record: &RestoreRecord,
 ) -> Result<String, ApiError> {
     let id = uuid::Uuid::now_v7().to_string();
+    insert_restore_job_as(state, &id, host_id, spec, record, None).await?;
+    Ok(id)
+}
+
+/// [`insert_restore_job`] with an id the caller chose, and the plan of a point-in-time restore
+/// stored with the job: neither exists without the other.
+pub(crate) async fn insert_restore_job_as(
+    state: &AppState,
+    id: &str,
+    host_id: &str,
+    spec: &RestoreSpec,
+    record: &RestoreRecord,
+    plan: Option<&str>,
+) -> Result<(), ApiError> {
+    let mut tx = state.db.pool.begin().await?;
     sqlx::query(
         "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, restore_json) \
          VALUES ($1, $2, 'manual', 'queued', $3, $4, 'restore', $5)",
     )
-    .bind(&id)
+    .bind(id)
     .bind(host_id)
     .bind(spec.encode_to_vec())
     .bind(now_ms())
     .bind(serde_json::to_string(record).map_err(anyhow::Error::from)?)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(id)
+    if let Some(plan) = plan {
+        sqlx::query("INSERT INTO pg_pitr_plans (job_id, plan_json) VALUES ($1, $2)")
+            .bind(id)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The key the catalog row was signed with, and the disk it names.
