@@ -18,7 +18,7 @@ use lodestore_format::pg_chain::oracle::{
     reaches_lsn,
 };
 use lodestore_format::pg_chain::{
-    BackupEndFact, BaseFact, BaseStateKind, BatchFact, ChainFacts, GapReason, HistoryFact,
+    BackupEndFact, BaseFact, BaseStateKind, BatchFact, ChainFacts, Gap, GapReason, HistoryFact,
     SegmentFact, Target, TargetPlan, TargetRefusal, Window, plan_target, window,
 };
 use lodestore_format::pg_physical::{
@@ -1137,6 +1137,516 @@ fn pg_chain_plan_fixed_cases() {
         })
     );
     assert_eq!(fx.plan(&[(2, 14)], Some(1), target), Ok(plan));
+
+    plan_latest_cases();
+    plan_time_immediate_and_name_cases();
+    plan_refused_line_cases();
+    plan_accepted_line_cases();
+    plan_explicit_timeline_cases();
+}
+
+fn latest() -> Target {
+    Target::Latest { accept_gap: None }
+}
+
+fn latest_past(segment: (u32, u64)) -> Target {
+    Target::Latest {
+        accept_gap: Some(walfile_name(segment.0, segment.1, SEG)),
+    }
+}
+
+fn gap_of(result: Result<TargetPlan, TargetRefusal>, ctx: &str) -> Gap {
+    match result {
+        Err(TargetRefusal::LatestBeforeGap(gap)) => gap,
+        other => panic!("{ctx}: expected a refusal before the gap, got {other:?}"),
+    }
+}
+
+fn plan_latest_cases() {
+    // Latest: the newest base of the last series, and the last segment has to
+    // be entered for the target to count.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .base(1, 1, at(13, 100), at(13, 200));
+    let plan = fx.plan(&[], None, latest()).unwrap();
+    assert_eq!((plan.base, plan.files.clone()), (1, names(1, 13..=20)));
+    assert_eq!(
+        plan.min_end_lsn,
+        at(20, 1),
+        "Latest ends inside the last segment"
+    );
+    assert_eq!((plan.end_lsn, plan.end_time_ms), (at(21, 0), 20_000));
+    assert_eq!(fx.planned(&plan, None), Reached::Yes);
+    // Consent to a gap that is no longer there gives the plan to the real end.
+    assert_eq!(fx.plan(&[], None, latest_past((1, 15))), Ok(plan));
+    // A backup that ended further than that is the bound.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14).base(0, 1, at(10, 100), at(14, 200));
+    assert_eq!(
+        fx.plan(&[], None, latest()).unwrap().min_end_lsn,
+        at(14, 200)
+    );
+    // No interval at all.
+    let mut fx = Fx::new();
+    fx.segs(1, 11..=14).base(0, 1, at(10, 100), at(11, 200));
+    for target in [
+        latest(),
+        Target::Immediate,
+        Target::Time(100_000),
+        Target::Lsn(at(12, 0)),
+        Target::Name,
+    ] {
+        assert_eq!(
+            fx.plan(&[], None, target),
+            Err(TargetRefusal::BaseNotRestorable)
+        );
+    }
+
+    // Latest before a gap: a hole with ordinary WAL after it, the next
+    // segment twice with two contents and nothing else, the next segment with
+    // a foreign first page and nothing else.
+    let hole = |fx: &mut Fx| {
+        fx.segs(1, 16..=18);
+    };
+    let conflict = |fx: &mut Fx| {
+        fx.seg(1, 15, 0, 0, 0).seg(1, 15, 1, 1, 0);
+    };
+    let foreign = |fx: &mut Fx| {
+        fx.seg(1, 15, 0, 0, 0).page(1, 15, 7);
+    };
+    let cases: [(&dyn Fn(&mut Fx), GapReason, u64); 3] = [
+        (&hole, GapReason::MissingSegment, 16),
+        (&conflict, GapReason::Conflict, 16),
+        (&foreign, GapReason::TimelineMismatch, 16),
+    ];
+    for (beyond, reason, before) in cases {
+        let ctx = format!("Latest before a gap, {reason:?}");
+        let mut fx = Fx::new();
+        fx.segs(1, 10..=14).base(0, 1, at(10, 100), at(11, 200));
+        beyond(&mut fx);
+        let gap = gap_of(fx.plan(&[], None, latest()), &ctx);
+        assert_eq!((gap.tli, gap.reason), (1, reason), "{ctx}");
+        assert_eq!(gap.name, walfile_name(1, 15, SEG), "{ctx}");
+        assert_eq!(
+            (gap.after_lsn, gap.before_lsn, gap.from_time_ms),
+            (at(15, 0), at(before, 0), 14_000),
+            "{ctx}"
+        );
+        let plan = fx.plan(&[], None, latest_past((1, 15))).unwrap();
+        assert_eq!(plan.files, names(1, 10..=14), "{ctx}");
+        assert_eq!(plan.min_end_lsn, at(14, 1), "{ctx}");
+        assert_eq!(fx.planned(&plan, None), Reached::Yes, "{ctx}");
+    }
+
+    // Consent is to one gap: an earlier one that appeared since is refused
+    // again.
+    let mut fx = Fx::new();
+    fx.segs(1, 5..=7)
+        .segs(1, 9..=11)
+        .segs(1, 13..=20)
+        .base(0, 1, at(5, 100), at(6, 200));
+    let gap = gap_of(
+        fx.plan(&[], None, latest_past((1, 12))),
+        "Latest before a gap, consent to another one",
+    );
+    assert_eq!(gap.name, walfile_name(1, 8, SEG));
+    assert_eq!(
+        fx.plan(&[], None, latest_past((1, 8))).unwrap().files,
+        names(1, 5..=7)
+    );
+
+    // A segment the facts leave out still lies beyond the end.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14).base(0, 1, at(10, 100), at(11, 200));
+    let gap = gap_of(
+        fx.plan(&[(1, 18)], None, latest()),
+        "Latest before a gap, known to the caller only",
+    );
+    assert_eq!(gap.name, walfile_name(1, 15, SEG));
+    assert_eq!(gap.before_lsn, at(19, 0));
+    let plan = fx.plan(&[(1, 18)], None, Target::Time(2000)).unwrap();
+    assert_eq!(plan.files, names(1, 10..=14));
+}
+
+fn plan_time_immediate_and_name_cases() {
+    // The first second of the window is not reachable: the stop time of a
+    // backup is cut to the second.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .base(1, 1, at(13, 100), at(13, 200));
+    fx.h.facts.bases[1].time_ms = 5000;
+    for t in [10, 1009] {
+        assert_eq!(
+            fx.plan(&[], None, Target::Time(t)),
+            Err(TargetRefusal::OutsideWindow),
+            "first second of the window: {t}"
+        );
+    }
+    let plan = fx.plan(&[], None, Target::Time(1010)).unwrap();
+    assert_eq!(plan.base, 0, "first second of the window");
+    assert_eq!(plan.files, names(1, 10..=20));
+    assert_eq!(plan.min_end_lsn, at(11, 200));
+    // The newest base that ended a second before the moment.
+    assert_eq!(fx.plan(&[], None, Target::Time(5999)).unwrap().base, 0);
+    let plan = fx.plan(&[], None, Target::Time(6000)).unwrap();
+    assert_eq!((plan.base, plan.min_end_lsn), (1, at(13, 200)));
+    assert_eq!(fx.planned(&plan, None), Reached::Yes);
+    assert_eq!(
+        fx.plan(&[], None, Target::Time(20_001)),
+        Err(TargetRefusal::OutsideWindow)
+    );
+
+    // Immediate: the newest base, up to the segment its backup ended in.
+    let plan = fx.plan(&[], None, Target::Immediate).unwrap();
+    assert_eq!((plan.base, plan.files.clone()), (1, names(1, 13..=13)));
+    assert_eq!((plan.min_end_lsn, plan.end_lsn), (at(13, 200), at(13, 200)));
+    assert_eq!(plan.end_time_ms, 5000);
+    assert_eq!(fx.planned(&plan, None), Reached::Yes);
+
+    // Name: the earliest base of the last series, though there is a newer one,
+    // and a time between two series is in the gap.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14)
+        .segs(1, 16..=20)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .base(1, 1, at(16, 100), at(16, 200))
+        .base(2, 1, at(18, 100), at(18, 200));
+    fx.h.facts.bases[1].time_ms = 16_000;
+    fx.h.facts.bases[2].time_ms = 18_000;
+    let plan = fx.plan(&[], None, Target::Name).unwrap();
+    assert_eq!((plan.base, plan.files.clone()), (1, names(1, 16..=20)));
+    assert_eq!(plan.min_end_lsn, at(16, 200));
+    for t in [15_000, 16_999] {
+        let Err(TargetRefusal::InGap(gap)) = fx.plan(&[], None, Target::Time(t)) else {
+            panic!("a time between two series is in the gap: {t}");
+        };
+        assert_eq!(gap.name, walfile_name(1, 15, SEG));
+    }
+    assert_eq!(fx.plan(&[], None, Target::Time(17_000)).unwrap().base, 1);
+}
+
+/// The segment every fork of the line cases is in.
+const FORK_SEG: u64 = 12;
+
+fn fork(offset: u64) -> Lsn {
+    at(FORK_SEG, offset)
+}
+
+/// Timeline 1 from segment 5 up to `last`, one base at its start.
+fn line(last: u64) -> Fx {
+    let mut fx = Fx::new();
+    fx.segs(1, 5..=last).base(0, 1, at(5, 100), at(6, 200));
+    fx
+}
+
+fn every_target() -> [Target; 5] {
+    [
+        latest(),
+        Target::Immediate,
+        Target::Time(2000),
+        Target::Lsn(at(7, 0)),
+        Target::Name,
+    ]
+}
+
+/// Every target without a timeline is refused the same way, and the window of
+/// the same facts picks `selected` and calls nothing ambiguous.
+fn refused(ctx: &str, fx: &Fx, known: &[(u32, u64)], selected: u32, others: &[u32], lost: &[u32]) {
+    for target in every_target() {
+        assert_eq!(
+            fx.plan(known, None, target.clone()),
+            Err(TargetRefusal::TimelineAmbiguous {
+                selected: Some(selected),
+                others: others.to_vec(),
+                no_history: lost.to_vec(),
+            }),
+            "{ctx}: {target:?}"
+        );
+    }
+    let w = fx.window(None);
+    assert_eq!(
+        (w.timeline, w.ambiguous_timeline, w.leaves),
+        (Some(selected), false, vec![selected]),
+        "{ctx}: the window"
+    );
+}
+
+/// A2-B1 (a): the child lost, doubled or spoilt its first segment.
+fn lost_fork_segment() -> [Fx; 3] {
+    [0, 1, 2].map(|how| {
+        let mut fx = line(12);
+        fx.segs(2, 13..=20).hist(2, &[(1, fork(512))], 0);
+        match how {
+            1 => {
+                fx.seg(2, 12, 0, 0, 0).seg(2, 12, 1, 1, 0);
+            }
+            2 => {
+                fx.seg(2, 12, 0, 0, 0).page(2, 12, 7);
+            }
+            _ => {}
+        }
+        fx
+    })
+}
+
+/// A2-B1 (b): the only base ended on the parent after the fork.
+fn base_past_the_fork() -> Fx {
+    let mut fx = Fx::new();
+    fx.segs(1, 5..=12)
+        .segs(2, 12..=20)
+        .hist(2, &[(1, fork(512))], 0)
+        .base(0, 1, at(5, 100), fork(1000));
+    fx
+}
+
+/// A2-B1 (c): the child has its copy of the segment of the fork only.
+fn child_of_one_segment() -> Fx {
+    let mut fx = line(12);
+    fx.segs(2, 12..=12).hist(2, &[(1, fork(512))], 0);
+    fx
+}
+
+/// C-B1 L3: the parent lost the segment of the fork, a side line has only it.
+fn side_line_over_a_lost_parent() -> Fx {
+    let mut fx = line(11);
+    fx.segs(1, 13..=20)
+        .segs(2, 12..=12)
+        .hist(2, &[(1, fork(512))], 0);
+    fx
+}
+
+fn plan_refused_line_cases() {
+    for (i, fx) in lost_fork_segment().iter().enumerate() {
+        refused(&format!("(a) variant {i}"), fx, &[], 1, &[2], &[]);
+    }
+    refused("(b)", &base_past_the_fork(), &[], 1, &[2], &[]);
+    refused("(c)", &child_of_one_segment(), &[], 1, &[2], &[]);
+
+    let mut fx = line(12);
+    fx.segs(2, 12..=20)
+        .segs(3, 12..=12)
+        .hist(2, &[(1, fork(512))], 0)
+        .hist(3, &[(1, fork(1024))], 0);
+    refused("(d)", &fx, &[], 2, &[3], &[]);
+    let plan = fx.plan(&[], Some(2), latest()).unwrap();
+    assert_eq!(
+        plan.histories,
+        vec![
+            ("00000002.history".to_owned(), 0),
+            ("00000003.history".to_owned(), 0)
+        ],
+        "a .history off the path is in the plan"
+    );
+    assert_eq!(plan.path, vec![1, 2]);
+
+    let mut fx = line(11);
+    fx.segs(2, 13..=20)
+        .segs(3, 12..=12)
+        .hist(2, &[(1, fork(512))], 0)
+        .hist(3, &[(1, fork(512))], 0);
+    refused("L1", &fx, &[], 3, &[2], &[]);
+
+    let mut fx = Fx::new();
+    fx.segs(1, 5..=11)
+        .segs(2, 12..=20)
+        .segs(3, 12..=12)
+        .hist(2, &[(1, fork(512))], 0)
+        .hist(3, &[(1, fork(4096))], 0)
+        .base(0, 1, at(5, 100), fork(1024));
+    refused("L2", &fx, &[], 3, &[2], &[]);
+
+    refused("L3", &side_line_over_a_lost_parent(), &[], 2, &[1], &[]);
+
+    // History: a timeline with segments and no usable `.history`.
+    let mut fx = line(12);
+    fx.segs(2, 13..=20);
+    refused("history missing", &fx, &[], 1, &[2], &[2]);
+    fx.hist(2, &[(1, fork(512))], 0)
+        .hist(2, &[(1, fork(1024))], 1);
+    refused("history given twice", &fx, &[], 1, &[2], &[2]);
+    assert_eq!(
+        fx.plan(&[], Some(2), latest()),
+        Err(TargetRefusal::UnknownTimeline)
+    );
+
+    // Ancestor tail: the parent went on after the segment of the fork.
+    let child = |fx: &mut Fx| {
+        fx.segs(2, 12..=20).hist(2, &[(1, fork(512))], 0);
+    };
+    let mut fx = line(13);
+    child(&mut fx);
+    refused("ancestor tail", &fx, &[], 2, &[1], &[]);
+    fx.seg(1, 13, 1, 1, 0);
+    refused("ancestor tail, conflicting", &fx, &[], 2, &[1], &[]);
+    let mut fx = line(12);
+    child(&mut fx);
+    refused("ancestor tail, known only", &fx, &[(1, 13)], 2, &[1], &[]);
+
+    // A child has no files of its own before its fork.
+    let mut fx = line(12);
+    fx.segs(2, 8..=20).hist(2, &[(1, fork(512))], 0);
+    refused("a child before its fork", &fx, &[], 2, &[2], &[]);
+
+    // Two histories that contradict each other: every file is on the line of
+    // 4, and the window still cannot tell 3 from 4.
+    let mut fx = line(11);
+    fx.segs(3, 12..=14)
+        .segs(4, 15..=17)
+        .hist(3, &[(1, fork(512)), (2, fork(1024))], 0)
+        .hist(4, &[(1, fork(512)), (3, at(15, 512))], 0);
+    let w = fx.window(None);
+    assert!(w.ambiguous_timeline, "contradicting histories");
+    assert_eq!(w.leaves, vec![3, 4]);
+    for target in every_target() {
+        assert_eq!(
+            fx.plan(&[], None, target),
+            Err(TargetRefusal::TimelineAmbiguous {
+                selected: Some(4),
+                others: vec![3],
+                no_history: Vec::new(),
+            }),
+            "contradicting histories"
+        );
+    }
+    assert!(fx.plan(&[], Some(4), latest()).is_ok());
+}
+
+/// Every target without a timeline is planned on `tli`.
+fn accepted(ctx: &str, fx: &Fx, tli: u32) {
+    for target in every_target() {
+        let plan = fx
+            .plan(&[], None, target.clone())
+            .unwrap_or_else(|e| panic!("{ctx}: {target:?} is refused with {e:?}"));
+        assert_eq!(plan.timeline, tli, "{ctx}: {target:?}");
+        assert_eq!(fx.planned(&plan, None), Reached::Yes, "{ctx}: {target:?}");
+    }
+}
+
+fn plan_accepted_line_cases() {
+    accepted("one line accepted", &line(20), 1);
+
+    let mut fx = line(14);
+    fx.segs(1, 16..=20);
+    let plan = fx.plan(&[], None, Target::Time(2000)).unwrap();
+    assert_eq!(plan.files, names(1, 5..=14), "one line with a hole");
+
+    let mut fx = line(11);
+    fx.segs(2, 12..=20).hist(2, &[(1, fork(512))], 0);
+    accepted("ordinary failover accepted", &fx, 2);
+    fx.segs(1, 12..=12);
+    accepted("failover accepted, full fork segment on the parent", &fx, 2);
+
+    let mut fx = line(11);
+    let (a, b, c) = (fork(512), at(14, 512), at(16, 512));
+    fx.segs(2, 12..=13)
+        .segs(3, 14..=15)
+        .segs(4, 16..=20)
+        .hist(2, &[(1, a)], 0)
+        .hist(3, &[(1, a), (2, b)], 0)
+        .hist(4, &[(1, a), (2, b), (3, c)], 0);
+    accepted("three failovers accepted", &fx, 4);
+
+    let mut fx = line(11);
+    fx.segs(2, 12..=12)
+        .segs(3, 12..=20)
+        .hist(2, &[(1, fork(512))], 0)
+        .hist(3, &[(1, fork(512)), (2, fork(1024))], 0);
+    accepted("two forks in one segment", &fx, 3);
+
+    let mut fx = line(11);
+    fx.segs(2, 12..=20).hist(2, &[(1, fork(0))], 0);
+    accepted("fork on a segment boundary", &fx, 2);
+    // The whole segment on the parent is past the fork, and cannot be told
+    // from an ordinary failover: at most one segment of the parent is left.
+    fx.segs(1, 12..=12);
+    accepted("fork on a boundary, one segment past it", &fx, 2);
+
+    // An ancestor of the path needs no `.history` of its own.
+    let mut fx = line(11);
+    fx.segs(2, 12..=13)
+        .segs(3, 14..=20)
+        .hist(3, &[(1, fork(512)), (2, at(14, 512))], 0);
+    accepted("ancestor without history", &fx, 3);
+
+    // A phantom timeline: a history and no segment.
+    let mut fx = line(20);
+    let without = fx.plan(&[], None, latest()).unwrap();
+    fx.hist(2, &[(1, fork(512))], 0);
+    accepted("phantom TLI", &fx, 1);
+    let plan = fx.plan(&[], None, latest()).unwrap();
+    assert_eq!(
+        (plan.timeline, plan.files),
+        (without.timeline, without.files),
+        "phantom TLI"
+    );
+}
+
+fn plan_explicit_timeline_cases() {
+    let (lost, past, one) = (
+        lost_fork_segment(),
+        base_past_the_fork(),
+        child_of_one_segment(),
+    );
+    for fx in lost.iter().chain([&past, &one]) {
+        let plan = fx.plan(&[], Some(1), latest()).unwrap();
+        assert_eq!(plan.files, names(1, 5..=12), "timeline 1 asked for");
+    }
+    for fx in &lost {
+        let gap = gap_of(fx.plan(&[], Some(2), latest()), "(a) on timeline 2");
+        assert_eq!(gap.name, walfile_name(2, 12, SEG));
+    }
+    assert_eq!(
+        past.plan(&[], Some(2), latest()),
+        Err(TargetRefusal::BaseNotRestorable),
+        "(b) on timeline 2"
+    );
+    let plan = one.plan(&[], Some(2), latest()).unwrap();
+    let mut files = names(1, 5..=11);
+    files.extend(names(2, 12..=12));
+    assert_eq!(plan.files, files, "(c) on timeline 2");
+    let gap = gap_of(
+        side_line_over_a_lost_parent().plan(&[], Some(1), latest()),
+        "L3 on timeline 1",
+    );
+    assert_eq!(gap.name, walfile_name(1, 12, SEG));
+
+    // Data on both leaves: the plan has the path asked for alone.
+    let mut fx = line(20);
+    fx.segs(2, 12..=18).hist(2, &[(1, fork(512))], 0);
+    let plan = fx.plan(&[], Some(2), latest()).unwrap();
+    let mut files = names(1, 5..=11);
+    files.extend(names(2, 12..=18));
+    assert_eq!(plan.files, files);
+    assert_eq!((plan.timeline, plan.path.clone()), (2, vec![1, 2]));
+    assert_eq!(fx.planned(&plan, None), Reached::Yes);
+    assert_eq!(
+        fx.plan(&[], Some(9), latest()),
+        Err(TargetRefusal::UnknownTimeline)
+    );
+    assert_eq!(
+        fx.plan(&[], Some(0), latest()),
+        Err(TargetRefusal::UnknownTimeline)
+    );
+
+    // stop == switch: the base restores on the child; eight bytes later: not.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=12)
+        .segs(2, 12..=18)
+        .hist(2, &[(1, fork(4096))], 0)
+        .base(0, 1, at(10, 0), fork(4096))
+        .base(1, 1, at(10, 64), fork(4104));
+    let plan = fx.plan(&[], Some(2), latest()).unwrap();
+    assert_eq!(plan.base, 0, "stop == switch");
+    assert_eq!(fx.planned(&plan, None), Reached::Yes, "stop == switch");
+    fx.h.facts.bases.remove(0);
+    assert_eq!(
+        fx.plan(&[], Some(2), latest()),
+        Err(TargetRefusal::BaseNotRestorable),
+        "stop == switch + 1"
+    );
+    assert_eq!(fx.oracle(1, 2, None), Reached::No);
 }
 
 #[test]
