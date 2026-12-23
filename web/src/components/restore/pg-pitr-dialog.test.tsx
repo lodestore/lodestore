@@ -9,9 +9,12 @@ import type {
 	RecoveryWindowDto,
 	RestoreHost,
 } from "@/api/gen/model";
+import { formatDuration, formatMoment } from "@/lib/format";
 import { apiError, renderApp, useSignedIn } from "@/test/app";
 import {
 	at,
+	gap,
+	MISSING_SEGMENT,
 	mockRecoveryWindow,
 	PG_NOW,
 	PG_SYSID,
@@ -175,6 +178,9 @@ describe("PostgreSQL restore to a moment", { timeout: 30_000 }, () => {
 		const steps = within(view.getByRole("list")).getAllByRole("listitem");
 		expect(steps).toHaveLength(3);
 		expect(steps[0]).toHaveTextContent(
+			`Restores the base backup of ${formatMoment(at(18, 1))}`,
+		);
+		expect(steps[0]).toHaveTextContent(
 			"into a new folder under /var/lib/lodestore-pitr on db-01.",
 		);
 		expect(steps[1]).toHaveTextContent(
@@ -255,6 +261,255 @@ describe("PostgreSQL restore to a moment", { timeout: 30_000 }, () => {
 		expect(screen.getByRole("dialog")).toBeInTheDocument();
 		release();
 		await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+	});
+});
+
+/** The fixture window with a hole after its end, WAL behind it. */
+const cutShort = (name = "000000020000000600000030", from = PG_NOW - 40_000) =>
+	recoveryWindow({
+		gaps: [
+			...recoveryWindow().gaps,
+			gap({
+				tli: 2,
+				from,
+				to: from + 1000,
+				name,
+				after_lsn: "6/30000000",
+				before_lsn: "6/31000000",
+			}),
+		],
+	});
+
+async function typeMoment({ view }: Opened, ms: number) {
+	const { date, time } = fields(ms);
+	fireEvent.change(await view.findByLabelText("Date"), {
+		target: { value: date },
+	});
+	fireEvent.change(view.getByLabelText("Time"), { target: { value: time } });
+}
+
+const rows = ({ view }: Opened) => view.getAllByRole("listitem");
+const current = (opened: Opened) =>
+	rows(opened).filter((row) => row.getAttribute("aria-current") === "true");
+const text = (element: Element) => element.textContent ?? "";
+
+/** Reads the window again, as the section under the dialog does every minute. */
+async function reread(opened: Opened, window: RecoveryWindowDto) {
+	mockRecoveryWindow(ID, window);
+	await opened.app.queryClient.invalidateQueries();
+}
+
+async function toConfirm(opened: Opened) {
+	await waitFor(() => expect(button(opened, "Next")).toBeEnabled());
+	await opened.user.click(button(opened, "Next"));
+	await waitFor(() => expect(button(opened, "Next")).toBeEnabled());
+	await opened.user.click(button(opened, "Next"));
+}
+
+describe("the moment on step 1", { timeout: 30_000 }, () => {
+	it("lists the ranges and says what the moment replays", async () => {
+		const opened = await open();
+		await waitFor(() => expect(rows(opened)).toHaveLength(3));
+		expect(text(rows(opened)[0])).toContain(`${formatMoment(at(15, 1))} → now`);
+		expect(text(rows(opened)[1])).toContain(
+			`Gap · ${formatMoment(at(14, 9, 12))} → ${formatMoment(at(15, 1))}`,
+		);
+		expect(current(opened)).toEqual([rows(opened)[0]]);
+		expect(text(current(opened)[0])).toContain(
+			`From the base backup of ${formatMoment(at(18, 1))}, replays ${formatDuration(END - at(18, 1))} of WAL`,
+		);
+		expect(
+			current(opened)[0].querySelector('[aria-live="polite"]'),
+		).not.toBeEmptyDOMElement();
+		expect(opened.view.queryByRole("list")?.querySelector("button")).toBeNull();
+	});
+
+	it("refuses a moment in a gap and names the closest ones", async () => {
+		const opened = await open();
+		const { view } = opened;
+		await typeMoment(opened, at(14, 15, 30));
+
+		const error = view.getByText(
+			`This moment is in a gap. The closest you can restore to is ${formatMoment(at(14, 9, 12))} or ${formatMoment(at(15, 1, 1))}.`,
+		);
+		expect(view.getByLabelText("Time")).toHaveAttribute("aria-invalid", "true");
+		for (const label of ["Date", "Time"]) {
+			expect(view.getByLabelText(label)).toHaveAttribute(
+				"aria-describedby",
+				error.id,
+			);
+		}
+		expect(text(current(opened)[0])).toContain(
+			`Segment ${MISSING_SEGMENT} is missing`,
+		);
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it("refuses a moment outside the window", async () => {
+		const opened = await open();
+		await typeMoment(opened, at(10));
+		expect(
+			opened.view.getByText(
+				`This moment is outside the recovery window (${formatMoment(at(11, 1))} → ${formatMoment(PG_NOW - 40_000)}).`,
+			),
+		).toBeVisible();
+		expect(current(opened)).toEqual([]);
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it("has one closest moment in a gap nothing closes", async () => {
+		const opened = await open({
+			window: recoveryWindow({
+				intervals: recoveryWindow().intervals.slice(0, 1),
+				gaps: [
+					gap({
+						from: at(14, 9, 12),
+						to: at(15, 1),
+						reason: "timeline_mismatch",
+					}),
+				],
+			}),
+		});
+		await typeMoment(opened, at(17));
+		expect(
+			opened.view.getByText(
+				`This moment is in a gap. The closest you can restore to is ${formatMoment(at(14, 9, 12))}.`,
+			),
+		).toBeVisible();
+		expect(text(current(opened)[0])).toContain(
+			`Segment ${MISSING_SEGMENT} holds WAL of another timeline`,
+		);
+	});
+
+	it("restores to the latest position without an action", async () => {
+		const opened = await open();
+		const { view, user, posts } = opened;
+		await user.click(view.getByRole("radio", { name: "Latest" }));
+
+		expect(view.queryByLabelText("Date")).toBeNull();
+		expect(view.queryByRole("radio", { name: /Pause/ })).toBeNull();
+		expect(view.queryByRole("checkbox")).toBeNull();
+		expect(dialogText(opened)).toContain("Jobs of pg_cron");
+		expect(current(opened)).toEqual([rows(opened)[0]]);
+
+		await toConfirm(opened);
+		expect(dialogText(opened)).toContain(
+			`Ends at ${formatMoment(PG_NOW - 40_000)}, LSN 6/30000000.`,
+		);
+		expect(dialogText(opened)).toContain("then opens it for writes.");
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0]).toEqual({
+			host_id: ID,
+			sysid: PG_SYSID,
+			target: { kind: "latest" },
+			target_host_id: ID,
+		});
+	});
+
+	it("asks for consent to stop before a gap and sends the file's name", async () => {
+		const opened = await open({ window: cutShort() });
+		const { view, user, posts } = opened;
+		await user.click(view.getByRole("radio", { name: "Latest" }));
+
+		const end = formatMoment(PG_NOW - 40_000);
+		expect(
+			view.getByText(
+				`The archive has a gap after ${end}. Newer WAL can't be reached.`,
+			),
+		).toBeVisible();
+		expect(button(opened, "Next")).toBeDisabled();
+		await user.click(
+			view.getByRole("checkbox", { name: `Restore to ${end}, before the gap` }),
+		);
+		await toConfirm(opened);
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0].target).toEqual({
+			kind: "latest",
+			accept_gap: "000000020000000600000030",
+		});
+	});
+
+	it("drops the consent when the gap is another one", async () => {
+		const opened = await open({ window: cutShort() });
+		const { view, user } = opened;
+		await user.click(view.getByRole("radio", { name: "Latest" }));
+		await user.click(view.getByRole("checkbox"));
+
+		await reread(opened, cutShort());
+		expect(view.getByRole("checkbox")).toBeChecked();
+		await user.click(button(opened, "Next"));
+
+		const earlier = at(18, 8);
+		await reread(opened, cutShort("000000020000000600000020", earlier));
+		// Back where the new gap is shown, with nothing ticked.
+		await waitFor(() =>
+			expect(view.getByText("Step 1 of 3 · Target")).toBeVisible(),
+		);
+		expect(
+			view.getByRole("checkbox", {
+				name: `Restore to ${formatMoment(earlier)}, before the gap`,
+			}),
+		).not.toBeChecked();
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it("shows a skeleton, a failed load with Retry and an empty window", async () => {
+		const opened = await open();
+		const { view, user, app } = opened;
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		server.use(
+			http.get(
+				`/api/v1/hosts/${ID}/postgres/:sysid/recovery-window`,
+				async () => {
+					await gate;
+					return apiError(500, "internal", "boom");
+				},
+			),
+		);
+		void app.queryClient.resetQueries();
+		await waitFor(() => expect(view.queryByRole("list")).toBeNull());
+		expect(
+			opened.dialog.querySelector('[data-slot="skeleton"]'),
+		).not.toBeNull();
+		expect(button(opened, "Next")).toBeDisabled();
+
+		release();
+		await view.findByText("Couldn't load the recovery window");
+		expect(button(opened, "Next")).toBeDisabled();
+
+		mockRecoveryWindow(
+			ID,
+			recoveryWindow({ intervals: [], gaps: [], bases: [] }),
+		);
+		await user.click(button(opened, "Retry"));
+		await view.findByText("Nothing to restore yet");
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it.each([
+		[["db-02"], "db-02 also has WAL of this cluster."],
+		[["db-02", "db-03"], "db-02, db-03 also have WAL of this cluster."],
+		[[], undefined],
+	])("names other hosts with WAL of the cluster: %j", async (names, said) => {
+		const opened = await open({
+			window: recoveryWindow({
+				other_hosts: names.map((name) => ({ id: name, name })),
+			}),
+		});
+		await toConfirm(opened);
+		if (said) {
+			expect(dialogText(opened)).toContain(
+				`${said} This restore uses only the WAL of db-01.`,
+			);
+		} else {
+			expect(dialogText(opened)).not.toContain("WAL of this cluster");
+		}
+		expect(button(opened, "Restore")).toBeEnabled();
 	});
 });
 
