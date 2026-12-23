@@ -24,6 +24,7 @@ on:
       - "crates/lodestore-server/src/jobs/pg_pitr.rs"
       - "crates/lodestore-server/src/grpc/restore.rs"
       - "crates/lodestore-server/src/install/install.sh"
+      - "docs/src/content/docs/docs/guides/postgresql-pitr.mdx"
       - "scripts/db/**"
       - "scripts/pins.env"
       - ".github/workflows/db-e2e.yml"
@@ -151,6 +152,9 @@ jobs:
       matrix:
         version: [15, 16, 17, 18]
         part: [A, B, P]
+        include:
+          - version: 18
+            part: Q
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -176,6 +180,18 @@ jobs:
     needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 18
+            part: C
+          - version: 15
+            part: Q
+          - version: 16
+            part: Q
+          - version: 17
+            part: Q
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -189,10 +205,10 @@ jobs:
           name: db-e2e-bin
           path: bin
       - run: chmod 0755 bin/*
-      - run: scripts/db/physical-e2e.sh --version 18 --part C --bin-dir bin
+      - run: scripts/db/physical-e2e.sh --version ${{ matrix.version }} --part ${{ matrix.part }} --bin-dir bin
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: physical-e2e-logs-18-C
+          name: physical-e2e-logs-${{ matrix.version }}-${{ matrix.part }}
           path: target/physical-e2e/
           retention-days: 7

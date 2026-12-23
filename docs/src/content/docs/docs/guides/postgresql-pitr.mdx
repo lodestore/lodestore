@@ -167,6 +167,333 @@ SELECT pg_reload_conf();
 
 PostgreSQL then removes the waiting files at the next checkpoint, and the WAL written meanwhile is gone for good. The chain breaks: the recovery window shows a `missing_segment` gap, and **WAL chain gap** is raised; while `/bin/true` stays in place for longer than the threshold, **WAL archive failing** (`archive_off`) is raised too. No position after the gap can be restored from the base backups before it. When the archive works again, set `archive_command` back to the line of the agent, reload, and run the policy by hand to take a new base backup; a new interval starts from it.
 
+## Restoring without the server
+
+A cluster can be restored from the bucket and the repository password alone, with `lode` and the PostgreSQL programs: no Lodestore server and no agent. A CI job runs the commands below as they are against a real PostgreSQL 18 whenever this page changes, and against 15 to 18 every week.
+
+You need a Linux machine with systemd, the same major version of PostgreSQL installed, the operating system account `postgres`, `jq`, [`lode`](/docs/install/binary/), and read access to the bucket, see [Restore without the server](/docs/recipes/restore-without-server/). Run everything in one root shell of `bash`. Allow room for the base backup and three times the size of the WAL you replay. The agent watches the free space while it replays; this recipe does not.
+
+The recipe is safe next to a running cluster, because the copy has its own folder and port, has its archive turned off and is started confined to its folder. Without systemd there is no confinement: then use it only on a machine where no other PostgreSQL cluster runs. In an LXC guest, a Proxmox CT included, systemd drops the confinement: the agent refuses with `pitr_confinement_unavailable`, and the probe of this recipe refuses the same way unless the unit is confined. Restore the files of such a host on another machine, a virtual machine or bare metal, with this recipe or with an agent there.
+
+### 1. Name the repository, the cluster and the target
+
+With the four storage variables and `LODE_PASSWORD_FILE` set, `lode snapshots --source-type postgres-cluster` lists the base backups, oldest first. The line of a base backup ends with `postgres-cluster/` and the system identifier of the cluster.
+
+- `SYSID` is that system identifier and `BASE` the id in the first column. Take the newest base backup made before the moment you want: less WAL has to be restored and replayed.
+- `TLI` is the timeline to restore, in decimal: `1` unless the cluster was ever failed over or restored in place. The first eight characters of a WAL file name are its timeline in hexadecimal, and `lode --json snapshots --source-type postgres-wal` shows the last file of each WAL snapshot.
+- `TARGET` is one line of PostgreSQL configuration: `recovery_target_lsn = '0/3000060'`, `recovery_target_time = '2026-12-18 09:39:00+00'`, `recovery_target_name = 'before_deploy'` or `recovery_target = 'immediate'` (the end of the base backup). Leave it empty for the latest position. With a target the copy stops there and stays read-only; without one it replays everything and opens for writes.
+- `DIR` is a new folder. Its path holds letters, digits, `.`, `_`, `-` and `/` only, no symbolic link, and is at most 88 bytes long. `PORT` is a free port and `BIN` the folder of the PostgreSQL programs.
+
+```sh
+export LODE_REPOSITORY="s3:https://s3.eu-central-1.amazonaws.com/my-bucket"
+export AWS_ACCESS_KEY_ID=your-read-access-key
+export AWS_SECRET_ACCESS_KEY=your-read-secret-key
+export AWS_REGION=eu-central-1
+export LODE_PASSWORD_FILE=/root/repository-key
+SYSID=7123456789012345678
+BASE=1a2b3c4d
+TLI=1
+TARGET="recovery_target_lsn = '0/3000060'"
+DIR=/var/lib/lodestore-pitr/by-hand
+PORT=15432
+BIN=/usr/lib/postgresql/18/bin
+```
+
+### 2. Restore the base backup and pick the WAL snapshots
+
+This restores the base backup and writes to `$DIR/wal.list` the WAL snapshots of the cluster that reach its first segment, on the timelines up to `TLI`. A snapshot gets a source key, such as `postgres-wal/7123456789012345678`, only from a signature record, so a snapshot that nothing signed is never picked. `lode restore` checks the integrity of everything it writes.
+
+```sh
+(
+set -eu
+umask 022
+mkdir -p "$DIR"
+lode restore "$BASE" --target "$DIR"
+from=$(sed -n 's/^START WAL LOCATION: .*(file [0-9A-F]\{8\}\([0-9A-F]\{16\}\))$/\1/p' "$DIR/data/backup_label")
+[ -n "$from" ]
+tli=$(printf '%08X' "$TLI")
+lode snapshots --source-type postgres-wal |
+  awk -v key="postgres-wal/$SYSID" '{ for (i = 2; i <= NF; i++) if ($i == key) print $1 }' >"$DIR/wal.ids"
+lode --json snapshots --source-type postgres-wal >"$DIR/wal.json"
+jq -r --arg tli "$tli" --arg from "$from" '.snapshots[]
+  | select((.source_meta.wal_first // "")[0:8] <= $tli and (.source_meta.wal_last // ("F" * 24))[8:] >= $from)
+  | .short_id' "$DIR/wal.json" >"$DIR/wal.from"
+grep -Fxf "$DIR/wal.from" "$DIR/wal.ids" >"$DIR/wal.list"
+# Where to look for the .history file of the timeline: from the first snapshot that has a
+# segment of it, towards the older ones.
+jq -r --arg tli "$tli" '.snapshots[]
+  | select((.source_meta.wal_first // "")[0:8] == $tli or (.source_meta.wal_last // "")[0:8] == $tli)
+  | .short_id' "$DIR/wal.json" >"$DIR/wal.of-tli"
+first=$(grep -Fxf "$DIR/wal.of-tli" "$DIR/wal.ids" | head -n 1 || true)
+sed "/^$first\$/q" "$DIR/wal.ids" | tac >"$DIR/wal.history"
+echo "$(wc -l <"$DIR/wal.list") WAL snapshots to restore"
+)
+```
+
+### 3. Restore the WAL
+
+Each WAL snapshot is one run of `lode restore`, and a week of WAL can be thousands of them: the CI job measures 0.3 to 0.4 seconds for each on a small test repository on a local network, so allow for more on a real one. Two snapshots that hold different contents for one file stop the block: the archive then holds WAL of two clusters, and you must find out which is yours.
+
+```sh
+(
+set -eu
+mkdir -p "$DIR/wal"
+while read -r id; do
+  lode restore "$id" --target "$DIR/batch" </dev/null
+  for file in "$DIR"/batch/wal/*; do
+    to="$DIR/wal/${file##*/}"
+    if [ ! -e "$to" ]; then
+      mv "$file" "$to"
+    elif ! cmp -s "$file" "$to"; then
+      echo "two WAL snapshots hold different contents for ${file##*/}" >&2
+      exit 1
+    fi
+  done
+  rm -rf -- "$DIR/batch"
+done <"$DIR/wal.list"
+history=$(printf '%08X.history' "$TLI")
+if [ "$TLI" -gt 1 ] && [ ! -e "$DIR/wal/$history" ]; then
+  while read -r id; do
+    if lode ls "$id" </dev/null | grep -x "/wal/$history" >/dev/null; then
+      lode restore "$id:/wal/$history" --target "$DIR/wal" </dev/null
+      break
+    fi
+  done <"$DIR/wal.history"
+  [ -e "$DIR/wal/$history" ] || { echo "no WAL snapshot holds $history" >&2; exit 1; }
+fi
+)
+```
+
+### 4. Lay out the cluster
+
+This remaps the tablespaces into `$DIR/tablespaces`, removes the lines of the configuration that would read files outside the folder, turns the archive off, sets the recovery and gives the folders to `postgres`. The limits come from `pg_controldata`: a copy with a lower limit than the source pauses before the target. If the source kept `postgresql.conf` outside its data directory, the files it included are not part of the backup.
+
+```sh
+(
+set -eu
+cd "$DIR"
+control=$(LC_ALL=C "$BIN/pg_controldata" -D "$DIR/data")
+setting() { printf '%s\n' "$control" | sed -n "s/^$1 setting: *//p"; }
+[ -f data/postgresql.conf ] || cp config/postgresql.conf data/postgresql.conf
+for file in data/postgresql.conf data/postgresql.auto.conf; do
+  [ ! -f "$file" ] || sed -i -E "/^[[:space:]]*(include|include_dir|include_if_exists|data_directory)[[:space:]='\"]/Id" "$file"
+done
+rm -f data/tablespace_map
+if [ -f tablespace_map ]; then
+  while read -r oid _; do
+    printf '%s %s\n' "$oid" "$DIR/tablespaces/$oid"
+  done <tablespace_map >data/tablespace_map
+fi
+: >data/recovery.signal
+printf 'local all all trust\nhost all all 127.0.0.1/32 scram-sha-256\nhost all all ::1/128 scram-sha-256\n' >hba.conf
+: >ident.conf
+cat >>data/postgresql.auto.conf <<EOF
+
+hba_file = '$DIR/hba.conf'
+ident_file = '$DIR/ident.conf'
+external_pid_file = ''
+port = $PORT
+listen_addresses = 'localhost'
+unix_socket_directories = '$DIR/run'
+unix_socket_permissions = '0700'
+unix_socket_group = ''
+archive_mode = 'off'
+archive_command = ''
+archive_library = ''
+archive_cleanup_command = ''
+recovery_end_command = ''
+primary_conninfo = ''
+primary_slot_name = ''
+synchronous_standby_names = ''
+ssl = off
+shared_preload_libraries = ''
+shared_buffers = '128MB'
+huge_pages = off
+max_logical_replication_workers = 0
+recovery_min_apply_delay = 0
+max_connections = $(setting max_connections)
+max_worker_processes = $(setting max_worker_processes)
+max_wal_senders = $(setting max_wal_senders)
+max_prepared_transactions = $(setting max_prepared_xacts)
+max_locks_per_transaction = $(setting max_locks_per_xact)
+max_wal_size = '1GB'
+logging_collector = off
+log_destination = 'stderr'
+lc_messages = 'C'
+log_min_messages = 'warning'
+hot_standby = on
+restore_command = 'test -e $DIR/wal/%f || exit 1; cp $DIR/wal/%f %p || exit 200'
+recovery_target = ''
+recovery_target_time = ''
+recovery_target_lsn = ''
+recovery_target_name = ''
+recovery_target_xid = ''
+$TARGET
+recovery_target_inclusive = on
+recovery_target_timeline = '$TLI'
+recovery_target_action = 'pause'
+EOF
+mkdir -p run tablespaces
+chown -R postgres:postgres data tablespaces run
+chmod 0700 data run
+chown -R root:postgres wal hba.conf ident.conf
+chmod -R u=rwX,g=rX,o= wal
+chmod 0640 hba.conf ident.conf
+chown root:postgres .
+chmod 0710 .
+)
+```
+
+`restore_command` exits with a code above 125 for a file that is there and cannot be copied, which stops PostgreSQL. A plain failure would read as the end of the archive.
+
+### 5. Read the WAL before you replay it
+
+Replaying a `CREATE TABLESPACE` makes PostgreSQL write into the folder the source named, which on the source host is the folder of the running cluster. This block reads every file that can be replayed with `pg_waldump`, one run for each timeline on the way to `TLI`. A missing or damaged file, a failure of the program and a `CREATE` all stop it; only a clean pass leaves the file `$DIR/wal-checked`, without which the next step starts nothing. `pg_waldump` comes with the server package on Debian and Ubuntu, and in `postgresql-contrib` (from the PostgreSQL repository: `postgresqlNN-contrib`) on RHEL and its rebuilds.
+
+```sh
+(
+set -eu
+rm -f "$DIR/wal-checked"
+size=$(LC_ALL=C "$BIN/pg_controldata" -D "$DIR/data" | sed -n 's/^Bytes per WAL segment: *//p')
+per=$((0x100000000 / size))
+name() { printf '%08X%08X%08X' "$1" $(($2 / per)) $(($2 % per)); }
+from=$(sed -n 's/^START WAL LOCATION: .*(file [0-9A-F]\{8\}\([0-9A-F]\{16\}\))$/\1/p' "$DIR/data/backup_label")
+[ -n "$from" ]
+start=$((0x${from:0:8} * per + 0x${from:8:8}))
+# The timelines from 1 to TLI, each with the position where it was left.
+{
+  [ "$TLI" -eq 1 ] || awk '!/^[[:space:]]*(#|$)/ { print $1, $2 }' "$DIR/wal/$(printf '%08X' "$TLI").history"
+  echo "$TLI -"
+} >"$DIR/path"
+begin=0
+while read -r tli left; do
+  first=$((start > begin ? start : begin))
+  if [ "$left" = - ]; then
+    last=$(ls "$DIR/wal" | grep -E "^$(printf '%08X' "$tli")[0-9A-F]{16}$" | tail -n 1)
+    if [ -z "$last" ] || [[ "$last" < "$(name "$tli" "$first")" ]]; then
+      echo "there is no WAL of timeline $tli to replay; nothing is started" >&2
+      exit 1
+    fi
+  else
+    begin=$((((0x${left%/*} << 32) | 0x${left#*/}) / size))
+    [ "$begin" -gt "$first" ] || continue
+    last=$(name "$tli" $((begin - 1)))
+  fi
+  status=0
+  "$BIN/pg_waldump" --rmgr=Tablespace -p "$DIR/wal" "$(name "$tli" "$first")" "$last" \
+    >"$DIR/waldump.txt" 2>"$DIR/waldump.err" </dev/null || status=$?
+  if [ "$status" -ne 0 ]; then
+    cat "$DIR/waldump.err" >&2
+    echo "the WAL of timeline $tli cannot be read whole (pg_waldump exit $status); nothing is started" >&2
+    echo "if pg_waldump is not installed, it is in postgresql-contrib (PostgreSQL repository: postgresqlNN-contrib)" >&2
+    exit 1
+  fi
+  if grep -w CREATE "$DIR/waldump.txt"; then
+    echo "the WAL holds CREATE TABLESPACE; nothing is started. Choose a target before it." >&2
+    exit 1
+  fi
+done <"$DIR/path"
+touch "$DIR/wal-checked"
+echo "the WAL is whole and creates no tablespace"
+)
+```
+
+A file missing in the middle stops the block also when your target lies before it. Then delete the files in `$DIR/wal` that are newer than the missing one, and run the block again; without them the latest position is the one before the hole. A record that begins in the last segment of a timeline and ends in the first segment of the next one is not read here: if it creates a tablespace, the confinement of the next step is what stops the write.
+
+### 6. Start the copy and check where it stopped
+
+The check above is an early warning. What protects the other files of the host is the confinement: `systemd` shows the copy a file system that is read-only except for `$DIR` and private temporary folders. A short unit with the same properties prints its mount table first, and the copy starts only if that table shows it.
+
+```sh
+(
+set -eu
+[ -f "$DIR/wal-checked" ] || { echo "run the WAL check first; nothing is started" >&2; exit 1; }
+[ "$(readlink -f "$DIR")" = "$DIR" ] || { echo "$DIR is reached through a symbolic link; nothing is started" >&2; exit 1; }
+confine=(
+  --property=ProtectSystem=strict
+  --property=ProtectHome=read-only
+  "--property=ReadWritePaths=$DIR"
+  --property=PrivateTmp=yes
+  --property=NoNewPrivileges=yes
+  --property=MountFlags=private
+)
+rm -f "$DIR/probe.mountinfo"
+systemd-run --quiet --collect --uid=postgres --property=Type=oneshot "${confine[@]}" \
+  "--property=StandardOutput=file:$DIR/probe.mountinfo" -- /bin/cat /proc/self/mountinfo
+bad=$(awk -v dir="$DIR" '
+  { options[$5] = $6; for (i = 7; i < NF; i++) if ($i == "-") { type[$5] = $(i + 1); break } }
+  END {
+    for (point in options) {
+      writable = options[point] !~ /(^|,)ro(,|$)/
+      if (point == dir) { found = writable; continue }
+      if (writable && type[point] != "autofs" && point !~ /^\/(proc|sys|dev|tmp|var\/tmp)(\/|$)/) print point " is writable"
+    }
+    if (!("/" in options)) print "/ is not listed"
+    if (!found) print dir " is not writable"
+  }' "$DIR/probe.mountinfo")
+if [ -n "$bad" ]; then
+  echo "this host does not keep a unit inside its folder; nothing is started:" >&2
+  echo "$bad" >&2
+  exit 1
+fi
+unit=lodestore-pitr-by-hand-$PORT
+# The unit writes over the log without emptying it: an old "recovery stopping" must not stay.
+rm -f "$DIR/postgres.log"
+systemd-run --quiet --collect --unit="$unit" --uid=postgres \
+  --property=KillMode=mixed --property=KillSignal=SIGINT --property=TimeoutStopSec=15s \
+  "${confine[@]}" \
+  --property=OOMScoreAdjust=500 --property=IOSchedulingPriority=7 \
+  "--property=StandardOutput=file:$DIR/postgres.log" --property=StandardError=inherit \
+  -- "$BIN/postgres" -D "$DIR/data"
+sql() { "$BIN/psql" -X -qAt -h "$DIR/run" -p "$PORT" -U postgres -d postgres -c "$1"; }
+if [ -n "$TARGET" ]; then
+  arrived="SELECT pg_is_in_recovery() AND pg_get_wal_replay_pause_state() = 'paused'"
+else
+  arrived="SELECT NOT pg_is_in_recovery()"
+fi
+until [ "$(sql "$arrived" 2>/dev/null)" = t ]; do
+  if ! systemctl is-active --quiet "$unit"; then
+    tail -n 20 "$DIR/postgres.log" >&2
+    echo "PostgreSQL stopped before the target, see $DIR/postgres.log" >&2
+    exit 1
+  fi
+  sleep 2
+done
+reached=$(sql 'SELECT pg_last_wal_replay_lsn()')
+if [ -n "$TARGET" ]; then
+  if ! grep 'recovery stopping' "$DIR/postgres.log"; then
+    systemctl stop "$unit"
+    echo "paused at $reached without stopping at the target; this restore did not reach it" >&2
+    exit 1
+  fi
+else
+  last=$(ls "$DIR/wal" | grep -E "^$(printf '%08X' "$TLI")[0-9A-F]{16}$" | tail -n 1)
+  end=$("$BIN/pg_waldump" --stats -p "$DIR/wal" "$last" |
+    sed -n 's/^WAL statistics between [^ ]* and \([0-9A-F/]*\):$/\1/p')
+  [ -n "$end" ]
+  if [ "$(sql "SELECT '$reached'::pg_lsn >= '$end'::pg_lsn")" != t ]; then
+    systemctl stop "$unit"
+    echo "replay ended at $reached, before the end of $last at $end; this is not the latest position" >&2
+    exit 1
+  fi
+fi
+echo "replayed to $reached. Connect with: $BIN/psql -h $DIR/run -p $PORT -U postgres"
+)
+```
+
+A copy that is paused is not proof by itself: PostgreSQL also pauses before the target when a limit is lower than on the source. That is why the block looks for the line `recovery stopping` in the log. For the latest position it compares the position reached with the end of the last WAL file, because a replay that ends early looks like any other.
+
+### 7. Stop and remove the copy
+
+Take what you need out of the copy first, for example with `pg_dump`.
+
+```sh
+systemctl stop "lodestore-pitr-by-hand-$PORT"
+rm -rf -- "${DIR:?}"
+```
+
+Do not put a copy that was opened for writes in the place of the source with the same WAL archive. Take a new base backup from it first, into a new WAL stream. A copy takes the next timeline number it knows to be free; if a `.history` file of the cluster was lost, or this recipe did not restore it, the copy can take a number that is already used, and its WAL must not go into the same stream as the old one.
+
 ## Limits
 
 - **Primary only.** A standby is refused, and `archive_mode = always` is not used.
