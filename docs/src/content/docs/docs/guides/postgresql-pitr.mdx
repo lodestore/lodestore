@@ -1,13 +1,15 @@
 ---
 title: PostgreSQL physical backups and WAL archiving
-description: Back up whole PostgreSQL clusters with base backups and a continuous WAL archive, see the recovery window in the web interface and over the API, and turn the archive off safely.
+description: Back up whole PostgreSQL clusters with base backups and a continuous WAL archive, restore them to a moment, with or without the server, and turn the archive off safely.
 ---
 
 import ThemeImage from '../../../../components/site/ThemeImage.astro';
 import pgWindowLight from '../../../../assets/media/pg-recovery-window.light.webp';
 import pgWindowDark from '../../../../assets/media/pg-recovery-window.dark.webp';
+import pgPitrLight from '../../../../assets/media/pg-pitr-dialog.light.webp';
+import pgPitrDark from '../../../../assets/media/pg-pitr-dialog.dark.webp';
 
-A policy of type `postgres` with `mode: physical` backs up whole PostgreSQL clusters instead of single databases. The agent takes a base backup of the data directory and every tablespace on the schedule of the policy, and PostgreSQL hands each finished write-ahead log (WAL) file to the agent through `archive_command` all the time in between. Both go into the repository of the host. The server reads them back, checks them and works out the recovery window of each cluster: which base backups are restorable and up to which position the WAL reaches. Dumps of single databases are described in [PostgreSQL](/docs/guides/postgresql/); the source keys `postgres-cluster/<sysid>` and `postgres-wal/<sysid>` are in [ADR 0007](/docs/adr/0007-source-model/).
+A policy of type `postgres` with `mode: physical` backs up whole PostgreSQL clusters instead of single databases. The agent takes a base backup of the data directory and every tablespace on the schedule of the policy, and PostgreSQL hands each finished write-ahead log (WAL) file to the agent through `archive_command` all the time in between. Both go into the repository of the host. The server reads them back, checks them and works out the recovery window of each cluster: which base backups are restorable and up to which position the WAL reaches. From there you can [restore a cluster to a moment](#restoring-to-a-moment). Dumps of single databases are described in [PostgreSQL](/docs/guides/postgresql/); the source keys `postgres-cluster/<sysid>` and `postgres-wal/<sysid>` are in [ADR 0007](/docs/adr/0007-source-model/).
 
 ## Requirements
 
@@ -123,6 +125,191 @@ On the **Snapshots** tab the WAL of a day is one row, "WAL · postgres:5432", wi
 
 In the [policy form](/docs/guides/policies/) the choice **PostgreSQL backup mode** has two options. **Each database as a dump** is the default. **Whole cluster with WAL** saves `mode: physical`; the schedule then sets when base backups run, and WAL is archived continuously whatever the schedule.
 
+## Restoring to a moment
+
+Lodestore restores a cluster into a new folder on a host: it lays down a base backup, replays the archived WAL up to a target and starts PostgreSQL as a copy next to whatever already runs there. The live cluster is not touched. Start it with **Restore to a moment** in the section of the cluster on the Sources tab, or with [the API](/docs/reference/api/#point-in-time-restore). A token needs `restore:db`.
+
+<ThemeImage light={pgPitrLight} dark={pgPitrDark} alt="Step 1 of 3 of the dialog Restore db-01 · postgres:5432 to a moment. Restore to is set to A moment in time, with Date, Time and Zone fields. A list shows the two stretches that can be restored and the gap between them; the newest one is selected and names its base backup and how much WAL is replayed. Under When the target is reached the choices are Pause and Promote." />
+
+The dialog has three steps: the target, the destination (host, data folder, port) and a summary to confirm. The job page then shows how far the copy got, the commands to use it and the end of its PostgreSQL log.
+
+### The target host
+
+- **systemd.** The copy runs in a systemd unit of its own, which keeps it inside its folder. A host without systemd is refused before anything is downloaded.
+- **Not an LXC guest.** In an LXC guest, a Proxmox CT included, systemd drops that confinement and the restore is refused with `pitr_confinement_unavailable`. Restore onto a virtual machine or bare metal.
+- **An agent that can restore clusters**, on a host of the same repository and the same CPU architecture as the source.
+- **The same major version of PostgreSQL**, installed from packages so that only root can change its programs, and the account `postgres`. Latest also needs `pg_waldump`, which on RHEL and its rebuilds is in `postgresql-contrib` (from the PostgreSQL repository: `postgresqlNN-contrib`). The extensions that the source loads with `shared_preload_libraries` have to be installed too.
+- **A new or empty folder** under `/var/lib/lodestore-pitr`, or under one of [`restore.allowed_restore_roots`](/docs/install/binary/#restoring-on-the-host). If that key is set, only its folders count, so add `/var/lib/lodestore-pitr` to the list to keep the default. The path is at most 88 bytes of letters, digits, `.`, `_`, `-` and `/`. Every parent folder belongs to root and is not writable by group or others.
+- **A free port.** Left empty, the agent takes the first free one from 15432.
+- **Disk space** for the base backup and up to three times the size of the WAL to replay, above a reserve of 2 GiB or 5 % of the file system, whichever is larger. The copy is stopped with `pitr_no_space` once less than the reserve plus 512 MiB is free, so that other clusters on the disk keep room. This is a check ten times a second, not a disk quota.
+
+#### SELinux
+
+On a host with SELinux in enforcing mode, label the folder and the port before the first restore. Otherwise the agent refuses with `pitr_selinux_label` before it downloads anything. `semanage` is in the package `policycoreutils-python-utils`. As root:
+
+```sh
+mkdir -p /var/lib/lodestore-pitr
+chmod 0755 /var/lib/lodestore-pitr
+semanage fcontext -a -t postgresql_db_t '/var/lib/lodestore-pitr(/.*)?'
+restorecon -Rv /var/lib/lodestore-pitr
+semanage port -a -t postgresql_port_t -p tcp 15432
+```
+
+Then give the port you labelled in the dialog. For a folder of your own, use its parent in place of `/var/lib/lodestore-pitr`.
+
+### The target
+
+| Target | Where the copy stops | Base backup that is used |
+| --- | --- | --- |
+| **Latest** | At the end of the last continuous stretch of the recovery window. The copy always opens for writes. | The newest of that stretch |
+| **A moment in time** | Before the first transaction committed after that moment | The newest one that ended at least a second before the moment |
+| **WAL position** (LSN) | At that position | The newest one that ended at or before the position |
+| **Restore point** | At the first restore point of that name after the base backup, made with `pg_create_restore_point`. The job shows its time. | The oldest of the last continuous stretch |
+| **End of the base backup** | Where the base backup became consistent | The newest of the last continuous stretch |
+
+A WAL position can be at most `max_target_lsn` of the [recovery window](#the-recovery-window). The last segment of a stretch is not promised, because the first record after a position can start in it and continue in a segment that is not archived yet.
+
+The server checks the target, the host and the folder before there is a job, and refuses a target it cannot reach. Some things only the restore itself can tell: whether a restore point of that name exists, whether any transaction was committed after the moment you chose (if none was, take an earlier moment or Latest), and whether the files of the WAL are sound. The times of the window are those of the clock of the source host. If that clock runs ahead, take a moment a few minutes after the base backup.
+
+For a target other than Latest, choose what happens when it is reached. **Pause** keeps the copy read-only so that you can look at the data first. **Promote** opens it for writes right away.
+
+#### A hole before the end of the archive
+
+If a WAL file is missing and newer WAL exists, Latest would end before it. The server refuses with `pitr_latest_before_gap` until you accept that hole: tick **Restore to …, before the gap** in the dialog, or send the name of the missing file as `target.accept_gap`. If another hole has appeared by then, it asks again.
+
+If the last WAL file is filled by a single record that is longer than a segment, Latest ends with `pitr_short_recovery` although the archive is sound. Wait for the next file to be archived, or choose an earlier moment.
+
+#### Timelines
+
+The server picks the timeline itself only when the archive holds one line of WAL. After an ordinary failover that is so as soon as the new timeline has closed a segment past the fork. Otherwise every target is refused with `pitr_timeline_ambiguous` until you choose the timeline: in the **Timeline** field of the dialog, or as `target.timeline` with one of the numbers in the `timelines` field of the refusal.
+
+A second line of WAL comes from:
+
+- an old primary that wrote WAL after the fork, also before `pg_rewind`;
+- a cluster restored in place into the same data folder;
+- the agent [moved to a new data folder](#the-spool-and-the-batches) with the same system identifier;
+- a lost `.history` file. A timeline without a usable one cannot be chosen.
+
+The most common case is a restored copy that was made the working cluster with the same archive. WAL batches are never forgotten, so every later restore needs the timeline, and a new base backup does not change that.
+
+Two limits. When the fork segment is complete on the old timeline too, it looks like an ordinary failover: there is no refusal, and what the old primary wrote in that one segment after the fork is restored only if you choose the old timeline. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
+
+#### When the server has not read the archive yet
+
+`pitr_archive_not_read` means that the server has not read every snapshot of the cluster, for example after the catalog was rebuilt or after an update. Wait a few minutes and try again. If the refusal stays, a snapshot cannot be read: the log of the server says why. A moment or a WAL position with an explicit `target.timeline` still works through the API.
+
+A server database restored from an older copy does not know newer snapshots until it has synchronised its catalog with the bucket. Wait for that before you restore. The server also cannot count the WAL files of a batch that failed its first check or that it could not parse.
+
+#### After a failover to another host
+
+Each host has its own WAL stream, also for the same cluster. Latest of the old host ends at the failover. For a later moment restore from the new host, which needs a base backup of its own. The dialog names the other hosts that have WAL of the cluster.
+
+### While the restore runs
+
+Other backups and restores of the target host wait in the queue and start when the restore ends. One that waits longer than 24 hours is not run (`not_started`). WAL archiving goes on.
+
+### Using the copy
+
+The job page shows these commands with the folder, the port and the unit of the job. Copy them from there and run them as root on the target host.
+
+| What | Command |
+| --- | --- |
+| Connect | `psql -h <folder>/run -p <port> -U postgres` |
+| Promote a paused copy | `runuser -u postgres -- psql -h <folder>/run -p <port> -c 'SELECT pg_wal_replay_resume()'` |
+| Stop, keeping the files | `systemctl stop lodestore-pitr-<id>` |
+| Remove, after the stop | `rm -rf <folder>` |
+
+The commands to connect and to promote use the role `postgres`. If your cluster has no such role, give your superuser with `-U`. Nothing removes the folder for you.
+
+**Before you open a copy for writes**, remember that it is your production data with your production settings. Jobs of `pg_cron` start to run, and triggers or functions that reach out through foreign servers or `dblink` can reach the real systems: the copy accepts connections only from its own host, but nothing stops it from connecting out. A restore to Latest always opens the copy for writes.
+
+The copy is **not started again after a reboot** of the host, and no command of Lodestore starts it again. The files stay in the folder. Take a new restore, and take out of a copy what you need to keep, for example with `pg_dump`.
+
+#### Cancelling, and restarts of the agent
+
+- **Cancel** stops the copy and keeps the folder. Once the target is proved, cancelling changes nothing.
+- If the agent is stopped or restarted before the target is proved, the copy is stopped and the job ends `interrupted` (`agent_stopped`). If the agent is killed or the host reboots, the agent does the same at its next start (`agent_restarted`). Start a new restore.
+- A copy that has proved its target is left alone by restarts and updates of the agent. A reboot of the host ends it.
+- If the agent cannot stop a copy, the job says that PostgreSQL is running. The agent tries again every minute; you can also run the stop command.
+- A host that stays offline for 24 hours during a restore ends the job as `interrupted`. Look for a copy on it with `systemctl list-units 'lodestore-pitr-*'`.
+
+### What keeps the copy apart
+
+- It runs as `postgres` in its own unit. For that unit the file system is read-only except for the folder of the copy and private temporary folders, the state folder of the agent is hidden, and it can gain no new privileges. The agent checks on the host that this really holds, before the download and again before the start.
+- `archive_mode` is off, it replicates to and from nothing, and it listens only on `localhost` and on a socket in `<folder>/run`. It has its own `pg_hba.conf`: the socket is open to `postgres` and root without a password, TCP from the host itself needs a `scram-sha-256` password.
+- It starts with `shared_buffers = 128MB`. Its tablespaces are placed inside the folder.
+
+The copy and a production cluster on the same host run as the same account, so do not treat the confinement as a sandbox against hostile code in a backup.
+
+Two things to know about the data:
+
+- On Debian and Ubuntu the configuration lives outside the data folder, and `conf.d` is not part of the backup. The job warns with `pitr_config_incomplete`: check the settings of the copy.
+- A `CREATE TABLESPACE` after the base backup would write outside the folder, so the restore is refused with `pitr_tablespace_outside`. Take a moment before the tablespace was created, or one after the next base backup.
+
+### Reach the copy from another machine
+
+Use an SSH tunnel. It needs no change to the copy:
+
+```sh
+ssh -N -L 15432:localhost:15432 admin@restore-host.example.com
+```
+
+Then connect to `localhost` port `15432` with a role of the source cluster whose password is stored as `scram-sha-256`. Changing `listen_addresses` in the configuration files of the copy has no effect, because the agent sets it on the command line of the unit.
+
+### Bringing the data back
+
+The safest way is to move the data, not the copy: dump what you need with `pg_dump` and load it into the working cluster, or into a new cluster, which gets its own system identifier and WAL stream. If you make the copy itself the working cluster with the same WAL archive, every later restore needs the timeline, as described under [Timelines](#timelines). If a `.history` file of the cluster was lost, the copy can also take a timeline number that is already used. Take a new base backup as soon as the new cluster archives.
+
+### When a restore is refused
+
+No job is created; the dialog or the API says why.
+
+| `code` | Cause | What to do |
+| --- | --- | --- |
+| `pitr_target_invalid` | The time, position or name cannot be read | Write the time like `2026-12-18T09:39:00Z`, to the microsecond at most, the position like `0/3000060`, the name in 1 to 63 bytes |
+| `pitr_time_without_offset` | The time has no offset from UTC | Add `Z` or an offset like `+02:00` |
+| `pitr_action_not_applicable` | An action was sent with Latest | Leave it out |
+| `pitr_target_outside_window` | The target is before the first or after the last thing that can be restored | Choose a target inside the recovery window |
+| `pitr_target_in_gap` | The target falls into a hole of the archive | Choose a moment before the hole or after the next base backup |
+| `pitr_base_not_restorable` | No base backup has the WAL it needs for this target | Choose a later target, or wait for a base backup and its WAL |
+| `pitr_latest_before_gap` | The archive goes on after a hole | [Accept the hole](#a-hole-before-the-end-of-the-archive) or choose an earlier target |
+| `pitr_timeline_ambiguous` | The archive holds more than one line of WAL | Choose the [timeline](#timelines) |
+| `pitr_unknown_timeline` | The timeline has no usable `.history` file | Choose another timeline |
+| `pitr_archive_not_read` | The server has not read every snapshot yet | [Wait](#when-the-server-has-not-read-the-archive-yet) and try again |
+| `pitr_plan_too_large` | The restore needs more than a million WAL files | Take a new base backup and restore to a target after it |
+| `pitr_other_repository` | The target host writes to another repository | Choose a host of the same repository |
+| `pitr_arch_mismatch` | The target host has another CPU architecture | Choose a host of the same architecture |
+| `restore_agent_outdated` | The agent on the target host cannot restore clusters | Update it |
+| `pitr_directory_required` | No folder was given and the host does not allow the default one | Give a folder under one of its allowed folders |
+| `pitr_directory_not_allowed` | The folder is spelled wrong or is not under an allowed folder | See [the target host](#the-target-host) |
+
+### When the job fails
+
+A refusal before the download leaves nothing behind. After that, the copy is stopped and its files stay, unless the job says that PostgreSQL is still running. Remove the folder when you have read the log. A folder you named yourself has to be empty or new for the next try.
+
+| `code` | Cause | What to do |
+| --- | --- | --- |
+| `pitr_needs_systemd` | The host has no systemd | Choose another host, or [restore without the server](#restoring-without-the-server) |
+| `pitr_confinement_unavailable` | The host does not keep a unit inside its folder, as in most LXC guests | Restore on a virtual machine or bare metal |
+| `pitr_selinux_label` | The folder is not labelled for PostgreSQL | Run the [SELinux commands](#selinux) |
+| `pitr_no_account` | There is no account `postgres` | Install the PostgreSQL server packages |
+| `pitr_no_server_binaries` | The programs of this major version, or `pg_waldump` for Latest, are missing or not owned by root | Install the packages of the version the job names |
+| `pitr_port_in_use` | The port is taken, or no port from 15432 is free | Give another port |
+| `pitr_directory_not_allowed` | The folder or a parent of it breaks a rule of [the target host](#the-target-host), or overlaps the state folder of the agent | Use another folder |
+| `pitr_directory_not_empty` | The folder has files in it | Give a new or empty folder |
+| `restore_no_space` | Not enough room for the files and the replay | Free space, or restore somewhere larger |
+| `pitr_layout_failed` | The restored files are not whole or cannot be made into a cluster; the error names the first problem | Fix what it names, or restore from another base backup by choosing another target |
+| `pitr_plan_lost` | A snapshot or file the restore was planned with is gone or changed since | Start the restore again |
+| `pitr_start_failed` | PostgreSQL did not start or stopped | Read the log: a missing extension library is a common cause |
+| `pitr_no_space` | Replay was about to fill the disk | Free space, or restore somewhere larger |
+| `pitr_short_recovery` | Recovery ended before the target: WAL is damaged or missing, or one record fills the last file | Choose an earlier target, or for Latest try again after more WAL is archived |
+| `pitr_target_not_reached` | No transaction was committed after the chosen moment, or there is no restore point of that name | Take an earlier moment or Latest; check the name |
+| `pitr_settings_too_low` | `max_connections` or a similar limit was raised on the source after the base backup | Restore with Promote, or to a target after a later base backup |
+| `pitr_tablespace_outside` | The WAL creates a tablespace outside the folder | Choose a moment before it, or after the next base backup |
+| `pitr_left_recovery` | PostgreSQL did not pause at the target, which happens when a transaction with more than 64 subtransactions was open | Restore with Promote, or to a target after a later base backup |
+| `pitr_role_refused` | The target was reached, but the agent cannot sign in to the copy to check it | Name a superuser of the source cluster in `databases.postgres` of `agent.yaml` on the target host, for the port of the source. A port that was set only on the command line of `postgres` (`-p`) is not seen: the agent then takes the role given for 5432 |
+| `pitr_stalled` | Replay made no progress for 10 minutes, or for 30 minutes while it was finishing | Check the disk and the log, then start again |
+
 ## Alerts
 
 Four alerts watch the archive of each cluster, see [Alerts and notifications](/docs/guides/alerts/#postgresql-wal-archive):
@@ -135,6 +322,8 @@ Four alerts watch the archive of each cluster, see [Alerts and notifications](/d
 ## Retention
 
 Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed or stored with two contents), no base backup of the cluster is forgotten. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
+
+The base backup that a restore is using is not forgotten, by retention or by `DELETE /api/v1/snapshots/{id}`, until the job ends. A job that hangs holds it until you cancel the job; the refusal names the job.
 
 ## Turning PITR off
 
@@ -501,4 +690,4 @@ Do not put a copy that was opened for writes in the place of the source with the
 - **`archive_command` only.** `archive_library` and `pg_receivewal` are not supported.
 - **Long WAL records.** The window model does not cover a single WAL record longer than a whole segment.
 - **Approximate times.** Times in the window are the closing times of segment files, see [above](#the-recovery-window).
-- **Restore.** Restoring a cluster from these backups is not part of this release.
+- **Restore into a new folder only.** A cluster is not restored over a running one, and a copy is not started again after a reboot.
