@@ -130,6 +130,8 @@ pub fn settings(
         ("log_timezone", "UTC".into()),
         ("log_line_prefix", "%m [%p] %b: ".into()),
         ("log_startup_progress_interval", "10s".into()),
+        // Names the checkpointer, whose work counts as progress.
+        ("log_checkpoints", "on".into()),
         ("log_statement", "none".into()),
         ("log_min_duration_statement", "-1".into()),
         ("log_min_error_statement", "panic".into()),
@@ -349,6 +351,7 @@ mod tests {
             ("log_timezone", "UTC"),
             ("log_line_prefix", "%m [%p] %b: "),
             ("log_startup_progress_interval", "10s"),
+            ("log_checkpoints", "on"),
             ("log_statement", "none"),
             ("log_min_duration_statement", "-1"),
             ("log_min_error_statement", "panic"),

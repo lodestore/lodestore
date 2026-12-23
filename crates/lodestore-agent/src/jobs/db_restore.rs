@@ -530,7 +530,7 @@ pub(crate) fn today_utc() -> (i32, u32, u32) {
 }
 
 /// Howard Hinnant's days-to-civil conversion.
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
+pub(super) fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

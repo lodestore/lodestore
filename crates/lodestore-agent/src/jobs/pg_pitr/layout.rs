@@ -66,6 +66,7 @@ pub struct Place {
 }
 
 pub const FIRST_PORT: u16 = 15432;
+const DEFAULT_PORT: u16 = 5432;
 /// `<dir>/run/.s.PGSQL.65535` has to fit the address of a socket.
 const MAX_DIR_BYTES: usize = 88;
 
@@ -88,6 +89,8 @@ pub struct Host<'a> {
     pub state_dir: &'a Path,
     /// The ports of the clusters the agent knows, which may be stopped now.
     pub taken_ports: &'a [u16],
+    /// Where a port is looked for when the job names none.
+    pub first_port: u16,
     pub clients: &'a ClientRoots,
     pub account: &'a str,
 }
@@ -249,19 +252,7 @@ async fn preflight_below(
         )
     })?;
     check_place(top, &dir, &account)?;
-    let port = match u16::try_from(target.port).unwrap_or_default() {
-        0 => free_port(FIRST_PORT, host.taken_ports),
-        asked => port_free(asked).then_some(asked),
-    }
-    .ok_or_else(|| {
-        refuse(
-            "pitr_port_in_use",
-            &match target.port {
-                0 => format!("No port from {FIRST_PORT} on is free on this host."),
-                asked => format!("The port {asked} is in use on this host."),
-            },
-        )
-    })?;
+    let port = choose_port(target.port, host.first_port, host.taken_ports)?;
     let needs_waldump = target.kind() == PgPitrTargetKind::Latest;
     let bin = pg_server_bin(host.clients, target.major, needs_waldump)
         .await
@@ -272,6 +263,25 @@ async fn preflight_below(
         port,
         account,
         bin: bin.dir,
+    })
+}
+
+/// The port the job asks for, or with 0 the first one from `first` on that
+/// nothing listens on and no cluster of this host owns. Chosen before the
+/// download and again right before the start.
+pub fn choose_port(asked: u32, first: u16, taken: &[u16]) -> Result<u16, Refused> {
+    match u16::try_from(asked).unwrap_or_default() {
+        0 => free_port(first, taken),
+        asked => port_free(asked).then_some(asked),
+    }
+    .ok_or_else(|| {
+        refuse(
+            "pitr_port_in_use",
+            &match asked {
+                0 => format!("No port from {first} on is free on this host."),
+                asked => format!("The port {asked} is in use on this host."),
+            },
+        )
     })
 }
 
@@ -359,6 +369,16 @@ impl PitrDir {
         &self.log
     }
 
+    /// `NoSpace` once less than `headroom` is left above the reserve on the
+    /// file system of the folder.
+    pub fn check_space(
+        &self,
+        reserve: SpaceReserve,
+        headroom: u64,
+    ) -> lodestore_format::Result<()> {
+        reserve.check(&self.fd, headroom)
+    }
+
     /// The path still names the folder this holds.
     fn verify(&self) -> io::Result<()> {
         let held = self.fd.metadata()?;
@@ -404,6 +424,12 @@ pub async fn lay_out<P: PlanSource, F: PackFetcher>(
     if done.outcome == JobOutcome::Succeeded as i32 {
         room_for_replay(dir, reserve)?;
         return Ok(done);
+    }
+    // The server found the plan it kept no longer whole.
+    if let Some(lost) = done.error_message.strip_prefix("pitr_plan_lost: ") {
+        done.error_message = lost.to_string();
+        done.error_code = "pitr_plan_lost".into();
+        return Err(Box::new(done));
     }
     if !stopped && done.error_code != NO_SPACE {
         let first = prepared.first_problem.get().unwrap_or(&done.error_message);
@@ -605,6 +631,38 @@ pub async fn control_data(place: &Place) -> Result<ControlData, Refused> {
             "pg_controldata did not print the limits of the source",
         ))
     })
+}
+
+/// The port the cluster the copy was made of was configured to listen on, as
+/// its files have it before the settings of the copy; 5432 when they say none.
+pub fn source_port(dir: &PitrDir) -> u16 {
+    let Ok(data) = open_dir(&dir.fd, "data") else {
+        return DEFAULT_PORT;
+    };
+    // The last line of a name wins, and `auto.conf` is read after the file.
+    ["postgresql.conf", "postgresql.auto.conf"]
+        .iter()
+        .filter_map(|name| read_bounded(&data, name, MAX_CONF).ok())
+        .filter_map(|conf| configured_port(&conf))
+        .next_back()
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// The value of the last `port` line of a configuration file.
+fn configured_port(conf: &[u8]) -> Option<u16> {
+    String::from_utf8_lossy(conf)
+        .lines()
+        .filter_map(|line| {
+            let line = line.split('#').next()?.trim_start();
+            let (name, rest) = line.split_at_checked(4)?;
+            let value = rest.trim_start();
+            let value = value.strip_prefix('=').unwrap_or(value);
+            let named = name.eq_ignore_ascii_case("port") && rest.starts_with([' ', '\t', '=']);
+            named
+                .then(|| value.trim().trim_matches('\'').parse().ok())
+                .flatten()
+        })
+        .next_back()
 }
 
 /// The last writes of root into the copy, then `data/`, `tablespaces/` and
@@ -946,6 +1004,21 @@ mod tests {
     }
 
     #[test]
+    fn the_configured_port_is_the_last_one_set() {
+        for (conf, port) in [
+            ("port = 5433\n", Some(5433)),
+            ("Port='5434' # comment\n", Some(5434)),
+            ("\tport 5435\n", Some(5435)),
+            ("port = 1\nport = 5436\n", Some(5436)),
+            ("#port = 5432\nsupport_port = 7\nportable = 8\n", None),
+            ("port = 70000\n", None),
+            ("", None),
+        ] {
+            assert_eq!(configured_port(conf.as_bytes()), port, "{conf:?}");
+        }
+    }
+
+    #[test]
     fn check_target_refuses_folders_a_shell_or_a_unit_would_read_differently() {
         let long = format!("/srv/pitr/{}", "a".repeat(MAX_DIR_BYTES - 10));
         assert_eq!(check(&target(Path::new(&long))), Ok(PathBuf::from(&long)));
@@ -1112,6 +1185,7 @@ mod tests {
                 roots: &roots,
                 state_dir: &self.top.join("state"),
                 taken_ports: &self.taken,
+                first_port: FIRST_PORT,
                 clients: &self.clients,
                 account: &self.account,
             };
