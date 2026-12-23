@@ -311,7 +311,7 @@ async fn stop_each(paths: &Paths, systemd: &Systemd) -> Vec<Unfinished> {
         passes.spawn(async move {
             let pass = async {
                 if record.proved.is_some() {
-                    return cluster.ended().await;
+                    return cluster.running().await == Some(false);
                 }
                 let stopped = cluster.stop().await;
                 match &stopped {

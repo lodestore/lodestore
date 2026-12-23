@@ -2024,13 +2024,14 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
-        async fn pitr_systemd_red_disk_fills_up_while_sql_hangs() {
+        async fn pitr_systemd_red_disk_fills_up_while_nothing_answers() {
             if !systemd_root() {
                 return;
             }
             let source = source_that_bloats();
             let mut bed = two_segments_bed(&source, 18);
             hang_sql(&mut bed);
+            no_answer(&mut bed, "[2-9]*|1?*");
             assert_stopped_before_the_disk_is_full(&mut bed).await;
         }
 
@@ -2075,6 +2076,25 @@ mod real {
                      -c recovery_prefetch=off) ;;"
                 ),
             )
+        }
+
+        /// A `systemctl` that gives no answer to the questions for the state of
+        /// the copy that `which` matches, until it is told to stop the copy.
+        /// The start of the copy asks the first one.
+        fn no_answer(bed: &mut JobBed, which: &str) {
+            let ctl = bed.base.path().join("systemctl");
+            let (count, told) = (bed.base.path().join("asked"), bed.base.path().join("told"));
+            let script = format!(
+                "#!/bin/bash\ncase \"$*\" in\n  *ActiveState*|is-active*)\n    \
+                 n=$(($(cat {count} 2>/dev/null || echo 0) + 1)); echo $n > {count}\n    \
+                 [ -e {told} ] || case $n in {which}) exec sleep 60 ;; esac ;;\n  \
+                 stop*|kill*) touch {told} ;;\nesac\nexec systemctl \"$@\"\n",
+                count = count.display(),
+                told = told.display(),
+            );
+            fs::write(&ctl, script).unwrap();
+            fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+            bed.options.pitr.systemd.ctl = ctl;
         }
 
         impl Source {
@@ -2335,6 +2355,37 @@ mod real {
                 took > 2 * i64::try_from(stall.as_millis()).unwrap(),
                 "replay took {took} ms and proves nothing\n{log}"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_target_systemd_that_does_not_answer_for_a_while() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 63, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            no_answer(&mut bed, "2|3");
+            let result = bed.succeeded(&bed.run().await);
+            assert_eq!(result.state(), PgPitrState::Paused);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_systemd_that_never_answers_again() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 64, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            bed.options.pitr.stall = Duration::from_secs(9);
+            no_answer(&mut bed, "[2-9]*|1?*");
+            let run = bed.run().await;
+            // The copy paused at the target and says so: no proof without
+            // word that its unit runs.
+            assert!(bed.log().contains("pausing at the end of recovery"));
+            let message = bed.refused_and_kept(&run, "pitr_stalled");
+            assert!(message.contains("systemd"), "{message}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -2686,7 +2737,7 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
-        async fn pitr_systemd_cancel_during_replay_while_sql_hangs() {
+        async fn pitr_systemd_cancel_during_replay_while_nothing_answers() {
             if !systemd_root() {
                 return;
             }
@@ -2694,6 +2745,7 @@ mod real {
             let mut bed = JobBed::new(&source, 44, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
             bed.stand_still();
             hang_sql(&mut bed);
+            no_answer(&mut bed, "[2-9]*|1?*");
             let hub = bed.hub();
             let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
             bed.wait_replaying().await;

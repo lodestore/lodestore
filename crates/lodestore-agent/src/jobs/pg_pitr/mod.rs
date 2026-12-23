@@ -324,9 +324,11 @@ impl Job<'_> {
         // The last writes of root into the folder.
         seal(&dir, place, &all)?;
         self.go_on(&done)?;
-        unused(&launch.unit, &o.systemd)
-            .await
-            .map_err(start_refused)?;
+        let cancel = ctx.cancel_flag();
+        match unless_cancelled(&cancel, unused(&launch.unit, &o.systemd)).await {
+            Some(free) => free.map_err(start_refused)?,
+            None => return Err(Box::new(stopped(ctx, done))),
+        }
         let records = PitrRecords::new(ctx.paths());
         let mut record = PitrRecord {
             v: RECORD_VERSION,
@@ -361,7 +363,6 @@ impl Job<'_> {
             },
             source_port,
         );
-        let cancel = ctx.cancel_flag();
         match unless_cancelled(&cancel, Cluster::start(&launch)).await {
             Some(Ok(_)) => {}
             Some(Err(e)) => {
@@ -751,6 +752,7 @@ impl<'a> Watch<'a> {
         let pause = pauses(target);
         let mut last = None;
         let mut since = Instant::now();
+        let mut unanswered = None;
         loop {
             // A role the copy does not know yet may still be replayed; after
             // recovery stopped it never will be.
@@ -761,11 +763,17 @@ impl<'a> Watch<'a> {
                 () = self.promotion(o.poll), if pause => Answer::Silent,
             };
             let drained = self.read_on().await;
-            let running = self.cluster.running().await;
+            // Without word of its unit nothing is proved and nothing ended.
+            let state = self.cluster.running().await;
+            let (running, gone) = (state == Some(true), state == Some(false));
+            match state {
+                Some(_) => unanswered = None,
+                None => _ = unanswered.get_or_insert_with(Instant::now),
+            }
             if let Answer::Seen(seen) = answer {
                 self.seen = Some(seen);
             }
-            if !running {
+            if gone {
                 self.read_rest();
             }
             // An answer counts only with all of the log that led to it.
@@ -781,13 +789,23 @@ impl<'a> Watch<'a> {
             if running && drained && stopped && matches!(answer, Answer::Denied) {
                 return Err(("pitr_role_refused", self.role_refused()));
             }
-            if !running {
+            if gone {
                 return Err((
                     "pitr_start_failed",
                     match &self.log.fatal {
                         Some(why) => format!("PostgreSQL stopped: {why}"),
                         None => "PostgreSQL stopped and its log does not say why.".to_string(),
                     },
+                ));
+            }
+            if unanswered.is_some_and(|since| since.elapsed() >= o.stall) {
+                return Err((
+                    "pitr_stalled",
+                    format!(
+                        "For {} seconds systemd did not say whether the copy still runs, so the \
+                         target could not be checked.",
+                        o.stall.as_secs()
+                    ),
                 ));
             }
             // Replay moves, or the processes that do it work. The log does not
@@ -932,6 +950,7 @@ mod tests {
     const READY: &str = "postmaster: LOG:  database system is ready to accept connections";
     const STOPPED: &str =
         r#"startup: LOG:  recovery stopping after WAL location (LSN) "0/3000060""#;
+    const PAUSED: &str = "startup: LOG:  pausing at the end of recovery";
     const SILENT: &str = "exit 2";
     const ACTIVE: &str = "echo ActiveState=active";
 
@@ -1112,5 +1131,45 @@ mod tests {
         };
         assert_eq!(seen(b"f\0f\x000/3000060\x000000000A\0"), Some(promoted));
         assert_eq!(seen(b""), None);
+    }
+
+    /// `psql` of a copy that paused at the target.
+    const ANSWERS_PAUSED: &str = r"printf 't\000t\0000/3000060\000\000'";
+
+    /// A `systemctl` that fails for its first `times` calls.
+    fn silent_for(times: u32) -> String {
+        format!(
+            "n=$(($(cat \"$0.n\" 2>/dev/null || echo 0) + 1)); echo $n > \"$0.n\"\n\
+             [ $n -gt {times} ] || exit 1\n{ACTIVE}"
+        )
+    }
+
+    #[tokio::test]
+    async fn no_answer_of_systemd_is_no_end_of_the_copy() {
+        let bench = Bench::new(ANSWERS_PAUSED, &silent_for(5), &[STOPPED, PAUSED]);
+        let verdict = bench.wait(PgPitrAction::Pause, Duration::from_secs(10));
+        let reached = (PgPitrState::Paused, Lsn(0x300_0060));
+        assert_eq!(verdict.await, Some(Ok(reached)));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_proved_while_systemd_does_not_answer() {
+        for systemctl in ["exit 1", "echo ActiveState=deactivating"] {
+            let bench = Bench::new(ANSWERS_PAUSED, systemctl, &[STOPPED, PAUSED]);
+            let verdict = bench.wait(PgPitrAction::Pause, Duration::from_secs(10));
+            let (code, message) = verdict.await.expect(systemctl).unwrap_err();
+            assert_eq!(code, "pitr_stalled", "{message}");
+            assert!(message.contains("systemd"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_ended_ends_the_job() {
+        for state in ["inactive", "failed"] {
+            let systemctl = format!("echo ActiveState={state}; [ \"$1\" = show ] || exit 3");
+            let bench = Bench::new(ANSWERS_PAUSED, &systemctl, &[STOPPED, PAUSED]);
+            let verdict = bench.wait(PgPitrAction::Pause, Duration::from_secs(10));
+            assert_eq!(verdict.await.unwrap().unwrap_err().0, "pitr_start_failed");
+        }
     }
 }
