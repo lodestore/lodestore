@@ -2612,6 +2612,18 @@ describe("PostgreSQL cluster restore job page", () => {
 		expect(screen.queryByRole("alert")).toBeNull();
 	});
 
+	it("says what cancelling a running cluster restore leaves behind", async () => {
+		mockJob({ ...makePitr(), state: "running", restore_result: null });
+		await openJob();
+		const user = userEvent.setup();
+
+		await user.click(await screen.findByRole("button", { name: "Cancel job" }));
+
+		expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+			"PostgreSQL on the host is stopped. Files already downloaded stay there.",
+		);
+	});
+
 	it("names the restore point and when it was set", async () => {
 		mockJob(
 			makePitr(
