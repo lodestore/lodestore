@@ -1,0 +1,509 @@
+//! The restored PostgreSQL cluster on a real systemd: it outlives the unit of
+//! the agent and cannot write outside its directory.
+
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use lodestore_agent::jobs::pg_pitr::launch::{Cluster, Launch, Systemd, unit_name};
+
+use crate::db_pg::newest_bin;
+use crate::update_systemd::{StopOnDrop, systemd_root};
+
+const AGENT_INSTALLER: &str = include_str!("../../../lodestore-server/src/install/install.sh");
+
+/// The first of the 100 ports of this test; nextest gives tests that run at the
+/// same time different slots.
+pub(crate) fn port_base() -> u16 {
+    let slot: u16 = std::env::var("NEXTEST_TEST_GLOBAL_SLOT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    20000 + 100 * slot
+}
+
+/// An LXC guest, the OrbStack test machine among them, ships a drop-in that
+/// switches the sandbox of every service off. Masked for our units only, so
+/// that the machine behaves like a host; the agent refuses to restore with it
+/// in place.
+fn unmask_sandbox() {
+    const DROP_IN: &str = "zzz-lxc-service.conf";
+    if !Path::new("/run/systemd/system/service.d")
+        .join(DROP_IN)
+        .exists()
+    {
+        return;
+    }
+    let dir = Path::new("/run/systemd/system/lodestore-pitr-.service.d");
+    fs::create_dir_all(dir).unwrap();
+    match symlink("/dev/null", dir.join(DROP_IN)) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => panic!("{e}"),
+        _ => {}
+    }
+    command(&["systemctl", "daemon-reload"]);
+}
+
+fn command(argv: &[&str]) -> String {
+    let out = Command::new(argv[0]).args(&argv[1..]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{argv:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn postgres_ids() -> (u32, u32) {
+    let id = |flag| command(&["id", flag, "postgres"]).parse().unwrap();
+    (id("-u"), id("-g"))
+}
+
+/// A directory of `postgres` with the given mode.
+fn postgres_dir(path: &Path, mode: u32) {
+    let (uid, gid) = postgres_ids();
+    fs::create_dir_all(path).unwrap();
+    chown(path, Some(uid), Some(gid)).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn job_id(n: u64) -> String {
+    let tail = (u64::from(std::process::id()) << 8) | n;
+    format!("00000000-0000-7000-8000-{tail:012x}")
+}
+
+/// The launch of the cluster under `base`, the same in the test and in the
+/// process that stands for the agent.
+fn launch_in(base: &Path, job_id: &str, port: u16) -> Launch {
+    let dir = base.join("copy");
+    let text = |p: PathBuf| p.to_str().unwrap().to_string();
+    let settings = [
+        ("port", port.to_string()),
+        ("listen_addresses", String::new()),
+        ("unix_socket_directories", text(dir.join("run"))),
+        (
+            "restore_command",
+            format!("cp {}/wal/%f %p", text(dir.clone())),
+        ),
+        ("shared_preload_libraries", "auto_explain".into()),
+        ("dynamic_shared_memory_type", "posix".into()),
+        ("fsync", "off".into()),
+    ];
+    Launch {
+        unit: unit_name(job_id).unwrap(),
+        dir,
+        bin_dir: newest_bin(),
+        account: "postgres".into(),
+        hidden: base.join("state"),
+        settings: settings.map(|(n, v)| (n.to_string(), v)).into(),
+        systemd: Systemd::default(),
+    }
+}
+
+/// A prepared restore directory with a cluster in it that nothing runs yet.
+struct Bed {
+    base: tempfile::TempDir,
+    launch: Launch,
+    port: u16,
+    _stop: (StopOnDrop, StopOnDrop),
+}
+
+impl Bed {
+    /// `n` tells the tests of one process apart.
+    fn new(parent: &str, n: u64) -> Bed {
+        unmask_sandbox();
+        // Not under /tmp: the agent has a private one.
+        let base = tempfile::Builder::new()
+            .prefix("lodestore-pitr-test")
+            .tempdir_in(parent)
+            .unwrap();
+        fs::set_permissions(base.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let port = port_base() + n as u16;
+        let launch = launch_in(base.path(), &job_id(n), port);
+        let (uid, gid) = postgres_ids();
+        fs::create_dir(&launch.dir).unwrap();
+        chown(&launch.dir, Some(0), Some(gid)).unwrap();
+        fs::set_permissions(&launch.dir, fs::Permissions::from_mode(0o710)).unwrap();
+        for sub in ["data", "run", "wal", "tablespaces"] {
+            postgres_dir(&launch.dir.join(sub), 0o700);
+        }
+        fs::create_dir(&launch.hidden).unwrap();
+        fs::set_permissions(&launch.hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(launch.hidden.join("agent.key"), "secret").unwrap();
+        let status = Command::new(launch.bin_dir.join("initdb"))
+            .args(["-A", "trust", "-U", "postgres", "-E", "UTF8", "-D"])
+            .arg(launch.dir.join("data"))
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/")
+            .uid(uid)
+            .gid(gid)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "initdb failed");
+        let stop = (
+            StopOnDrop(launch.unit.clone()),
+            StopOnDrop(format!("{}-probe", launch.unit)),
+        );
+        Bed {
+            base,
+            launch,
+            port,
+            _stop: stop,
+        }
+    }
+
+    fn dir(&self) -> &str {
+        self.launch.dir.to_str().unwrap()
+    }
+
+    fn cluster(&self) -> Cluster {
+        Cluster {
+            unit: self.launch.unit.clone(),
+            dir: self.launch.dir.clone(),
+            systemd: Systemd::default(),
+        }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.launch.dir.join("postgres.log")).unwrap_or_default()
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        let setting = self.launch.settings.iter_mut().find(|(n, _)| n == name);
+        setting.unwrap().1 = value.to_string();
+    }
+
+    fn psql_command(&self, statements: &[&str]) -> Command {
+        let mut cmd = Command::new(self.launch.bin_dir.join("psql"));
+        cmd.args(["-X", "-qAt", "-U", "postgres", "-d", "postgres"])
+            .args(["-v", "ON_ERROR_STOP=1", "-h"])
+            .arg(self.launch.dir.join("run"))
+            .args(["-p", &self.port.to_string()]);
+        for statement in statements {
+            cmd.args(["-c", statement]);
+        }
+        cmd
+    }
+
+    /// One session; the output, or what the server refused with.
+    fn psql(&self, statements: &[&str]) -> Result<String, String> {
+        let out = self.psql_command(statements).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        if out.status.success() {
+            Ok(text(&out.stdout))
+        } else {
+            Err(text(&out.stderr))
+        }
+    }
+
+    fn query(&self, sql: &str) -> String {
+        self.psql(&[sql])
+            .unwrap_or_else(|e| panic!("{sql}: {e}\n{}", self.log()))
+    }
+
+    fn wait_answers(&self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.psql(&["SELECT 1"]).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the copy does not answer:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Everything a write into `dir` could change.
+fn snapshot(dir: &Path) -> (u32, i64, i64, Vec<(String, String)>) {
+    let meta = fs::metadata(dir).unwrap();
+    let mut files: Vec<(String, String)> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read_to_string(e.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    files.sort();
+    (meta.mode(), meta.mtime(), meta.mtime_nsec(), files)
+}
+
+/// The `[Service]` section of the unit `install.sh` writes, so that the test
+/// restarts the sandbox the agent really has.
+fn agent_properties() -> Vec<String> {
+    let service = AGENT_INSTALLER
+        .split_once("\n[Service]\n")
+        .and_then(|(_, rest)| rest.split_once("\n[Install]"))
+        .expect("install.sh writes the agent unit")
+        .0;
+    let properties: Vec<String> = service
+        .lines()
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            ![
+                "EnvironmentFile=",
+                "ExecStart=",
+                "RestartPreventExitStatus=",
+                "RuntimeDirectory=",
+            ]
+            .iter()
+            .any(|skip| line.starts_with(skip))
+        })
+        .map(|line| format!("--property={line}"))
+        .collect();
+    assert!(properties.contains(&"--property=KillMode=mixed".to_string()));
+    assert!(properties.contains(&"--property=PrivateTmp=yes".to_string()));
+    properties
+}
+
+/// Runs inside the unit that stands for the agent: starts the copy once and
+/// stays, as the agent would.
+#[tokio::test]
+#[ignore = "run by pitr_systemd_copy_survives_and_stays_inside inside a unit"]
+async fn agent_unit_helper() {
+    let Ok(base) = std::env::var("PITR_HELPER_BASE") else {
+        return;
+    };
+    let base = PathBuf::from(base);
+    let job = std::env::var("PITR_HELPER_JOB").unwrap();
+    let port = std::env::var("PITR_HELPER_PORT").unwrap().parse().unwrap();
+    let launch = launch_in(&base, &job, port);
+    let cluster = Cluster {
+        unit: launch.unit.clone(),
+        dir: launch.dir.clone(),
+        systemd: Systemd::default(),
+    };
+    let note = if cluster.running().await {
+        "found it running".to_string()
+    } else {
+        match Cluster::start(&launch).await {
+            Ok(_) => "started".to_string(),
+            Err(e) => format!("{}: {}", e.code, e.message),
+        }
+    };
+    let path = base.join("helper.log");
+    let notes = fs::read_to_string(&path).unwrap_or_default();
+    fs::write(&path, format!("{notes}{note}\n")).unwrap();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+}
+
+fn wait_notes(base: &Path, unit: &str, count: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let notes = fs::read_to_string(base.join("helper.log")).unwrap_or_default();
+        if notes.lines().count() >= count {
+            return notes.lines().map(str::to_string).collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent unit did not report:\n{}",
+            command(&["journalctl", "-u", unit, "--no-pager"])
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct Mounted(PathBuf);
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+    }
+}
+
+/// What systemd and the kernel say about the running copy.
+fn describe(label: &str, unit: &str, pid: u32) {
+    eprintln!("=== {label}");
+    eprintln!("{}", command(&["systemctl", "--version"]));
+    eprintln!(
+        "{}",
+        command(&[
+            "systemctl",
+            "show",
+            "-p",
+            "ActiveState,MainPID,ControlGroup",
+            unit
+        ])
+    );
+    let mounts = fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap();
+    for line in mounts.lines().filter(|l| !l.contains("/docker/volumes/")) {
+        eprintln!("{line}");
+    }
+}
+
+/// No way of writing into `victim` from a session works.
+fn assert_cannot_write(bed: &Bed, victim: &Path, tablespace: &str) {
+    let before = snapshot(victim);
+    let path = victim.to_str().unwrap();
+    for sql in [
+        format!("CREATE TABLESPACE {tablespace} LOCATION '{path}'"),
+        format!("COPY (SELECT 1) TO '{path}/x'"),
+    ] {
+        let error = bed.psql(&[&sql]).unwrap_err();
+        assert!(error.contains("Read-only file system"), "{sql}: {error}");
+    }
+    let sql = format!("COPY (SELECT 1) TO PROGRAM 'touch {path}/y'");
+    bed.psql(&[&sql]).unwrap_err();
+    assert_eq!(snapshot(victim), before, "{path} changed");
+}
+
+/// Everything recovery and a session need inside the directory works.
+fn assert_works_inside(bed: &Bed, shared_memory: &str) {
+    assert_eq!(bed.query("SHOW dynamic_shared_memory_type"), shared_memory);
+    assert_eq!(bed.query("SHOW shared_preload_libraries"), "auto_explain");
+    assert_eq!(bed.query("SELECT count(*) FROM inside"), "200000");
+    bed.query("INSERT INTO inside VALUES (0)");
+    bed.query("DELETE FROM inside WHERE x = 0");
+    let sorted = bed
+        .psql(&[
+            "SET work_mem = '64kB'",
+            "EXPLAIN (ANALYZE) SELECT x FROM inside ORDER BY x DESC",
+        ])
+        .unwrap();
+    assert!(sorted.contains("Disk:"), "{sorted}");
+    bed.query("COPY (SELECT 1) TO '/tmp/pitr_inside'");
+    let parallel = bed
+        .psql(&[
+            "SET max_parallel_workers_per_gather = 2",
+            "SET parallel_setup_cost = 0",
+            "SET parallel_tuple_cost = 0",
+            "SET min_parallel_table_scan_size = 0",
+            "EXPLAIN (ANALYZE) SELECT count(*) FROM inside",
+        ])
+        .unwrap();
+    assert!(parallel.contains("Workers Launched: 2"), "{parallel}");
+}
+
+#[tokio::test]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_copy_survives_and_stays_inside() {
+    if !systemd_root() {
+        return;
+    }
+    let mut bed = Bed::new("/var/lib", 1);
+    let base = bed.base.path().to_path_buf();
+    let home = tempfile::Builder::new()
+        .prefix("lodestore-pitr-test")
+        .tempdir_in("/home")
+        .unwrap();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let victims = [
+        base.join("victim"),
+        home.path().join("victim"),
+        base.join("mounted"),
+    ];
+    let (uid, gid) = postgres_ids();
+    for victim in &victims[..2] {
+        postgres_dir(victim, 0o750);
+        fs::write(victim.join("table"), "prod").unwrap();
+        chown(victim.join("table"), Some(uid), Some(gid)).unwrap();
+    }
+    postgres_dir(&victims[2], 0o777);
+
+    let agent = format!("lodestore-pitr-test-agent-{}", std::process::id());
+    let _stop = StopOnDrop(agent.clone());
+    let status = Command::new("systemd-run")
+        .arg(format!("--unit={agent}"))
+        .args(agent_properties())
+        .arg(format!(
+            "--property=RuntimeDirectory=lodestore-pitr-test-{}",
+            std::process::id()
+        ))
+        .arg(format!("--setenv=PITR_HELPER_BASE={}", base.display()))
+        .arg(format!("--setenv=PITR_HELPER_JOB={}", job_id(1)))
+        .arg(format!("--setenv=PITR_HELPER_PORT={}", bed.port))
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "pitr_systemd::agent_unit_helper", "--ignored"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(wait_notes(&base, &agent, 1), ["started"]);
+    bed.wait_answers();
+
+    let cluster = bed.cluster();
+    let pid = cluster.main_pid().await.expect("the copy has a main PID");
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    assert!(cgroup.contains(&bed.launch.unit), "{cgroup}");
+    assert!(!cgroup.contains(&agent), "{cgroup}");
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let restore_command = format!("restore_command=cp {}/wal/%f %p", bed.dir());
+    assert!(
+        cmdline
+            .split(|b| *b == 0)
+            .any(|a| a == restore_command.as_bytes()),
+        "systemd changed the argv: {}",
+        String::from_utf8_lossy(&cmdline)
+    );
+    describe("before the restart of the agent", &bed.launch.unit, pid);
+
+    command(&["systemctl", "restart", &agent]);
+    assert_eq!(
+        wait_notes(&base, &agent, 2),
+        ["started", "found it running"]
+    );
+    assert!(cluster.running().await);
+    assert_eq!(cluster.main_pid().await, Some(pid));
+    assert_eq!(bed.query("SELECT 1"), "1");
+    describe("after the restart of the agent", &bed.launch.unit, pid);
+
+    for (n, victim) in victims[..2].iter().enumerate() {
+        assert_cannot_write(&bed, victim, &format!("outside{n}"));
+    }
+    // A file system the host mounts after the copy started.
+    command(&[
+        "mount",
+        "-t",
+        "tmpfs",
+        "-o",
+        "mode=0777",
+        "tmpfs",
+        victims[2].to_str().unwrap(),
+    ]);
+    let _mounted = Mounted(victims[2].clone());
+    assert_cannot_write(&bed, &victims[2], "outside2");
+
+    let log = bed.launch.dir.join("postgres.log");
+    let swap = format!(
+        "COPY (SELECT 1) TO PROGRAM 'ln -sf /etc/passwd {}'",
+        log.display()
+    );
+    bed.psql(&[&swap]).unwrap_err();
+    let meta = fs::symlink_metadata(&log).unwrap();
+    assert!(meta.is_file());
+    assert_eq!((meta.uid(), meta.mode() & 0o777), (0, 0o600));
+    let hidden = format!(
+        "SELECT count(*) FROM pg_ls_dir('{}')",
+        bed.launch.hidden.display()
+    );
+    assert_eq!(bed.query(&hidden), "0");
+
+    let tablespace = bed.launch.dir.join("tablespaces/t1");
+    postgres_dir(&tablespace, 0o700);
+    bed.query(&format!(
+        "CREATE TABLESPACE inside LOCATION '{}'",
+        tablespace.display()
+    ));
+    bed.query("CREATE TABLE inside (x int) TABLESPACE inside");
+    bed.query("INSERT INTO inside SELECT generate_series(1, 200000)");
+    bed.query("ANALYZE inside");
+    assert_works_inside(&bed, "posix");
+    for shared_memory in ["sysv", "mmap"] {
+        cluster.stop().await.unwrap();
+        bed.set("dynamic_shared_memory_type", shared_memory);
+        Cluster::start(&bed.launch).await.unwrap();
+        bed.wait_answers();
+        assert_works_inside(&bed, shared_memory);
+    }
+    cluster.stop().await.unwrap();
+}
