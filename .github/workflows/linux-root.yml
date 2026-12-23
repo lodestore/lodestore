@@ -42,3 +42,35 @@ jobs:
       - run: BINS=lodestore-agent PKG=lodestore-agent scripts/test-linux.sh --root update_systemd_ --no-fail-fast
       - run: PKG=lodestore-agent scripts/test-linux.sh --root pve_root_ --no-fail-fast
       - run: cargo nextest run -p lodestore-format --run-ignored only --no-fail-fast -E 'test(/^[a-z0-9_]+::s3_/)'
+  pitr-systemd:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ${{ fromJSON(github.workflow == 'linux-root' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[15, 16, 17, 18]' || '[16]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        with:
+          tool: nextest@0.9.148
+      - name: Install PostgreSQL ${{ matrix.pg }} as the only one on the runner
+        env:
+          PG: ${{ matrix.pg }}
+        run: |
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries
+          sudo apt-get purge -y 'postgresql-*'
+          sudo apt-get update -q
+          sudo apt-get install -yq postgresql-common
+          apt-cache show "postgresql-$PG" >/dev/null 2>&1 || sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -yq "postgresql-$PG"
+          sudo systemctl disable --now postgresql
+          test "$(ls /usr/lib/postgresql)" = "$PG"
+          "/usr/lib/postgresql/$PG/bin/postgres" --version
+      - run: PKG=lodestore-agent scripts/test-linux.sh --root pitr_systemd_ --no-fail-fast

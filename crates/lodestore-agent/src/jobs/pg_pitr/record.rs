@@ -2,13 +2,17 @@
 //! written before `postgres` starts, so that an agent that died in between
 //! finds the copy and stops it.
 
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::launch::Systemd;
+use super::launch::{Cluster, Systemd, plain_path, unit_name};
 use crate::Paths;
+use crate::db::recovery::{MAX_RECORD_BYTES, MAX_RECORDS};
+use crate::identity::{ensure_dir, sync_dir, write_atomic};
+use crate::jobs::valid_id;
 
 pub const RECORD_VERSION: u32 = 1;
 
@@ -22,6 +26,15 @@ pub struct PitrRecord {
     pub port: u16,
 }
 
+impl PitrRecord {
+    /// Whether `systemctl` may be told anything on the word of this record.
+    fn valid(&self) -> bool {
+        self.v == RECORD_VERSION
+            && unit_name(&self.job_id).as_deref() == Some(self.unit.as_str())
+            && plain_path(&self.dir)
+    }
+}
+
 pub struct PitrRecords {
     dir: PathBuf,
 }
@@ -33,21 +46,108 @@ impl PitrRecords {
         }
     }
 
-    pub fn write(&self, _record: &PitrRecord) -> io::Result<()> {
-        todo!()
+    /// Stores the record: 0600, in a 0700 directory, file and directory
+    /// synced.
+    pub fn write(&self, record: &PitrRecord) -> io::Result<()> {
+        if !record.valid() {
+            return Err(io::Error::other("the restore record is not valid"));
+        }
+        ensure_dir(&self.dir)?;
+        let path = self.path_of(&record.job_id);
+        if !path.exists() && self.ids().len() >= MAX_RECORDS {
+            return Err(io::Error::other(
+                "too many unfinished point-in-time restores are recorded on this host",
+            ));
+        }
+        let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(io::Error::other("the restore record is too large"));
+        }
+        write_atomic(&path, &bytes, 0o600)
     }
 
-    pub fn remove(&self, _job_id: &str) -> io::Result<()> {
-        todo!()
+    pub fn remove(&self, job_id: &str) -> io::Result<()> {
+        if !valid_id(job_id) {
+            return Ok(());
+        }
+        match std::fs::remove_file(self.path_of(job_id)) {
+            Ok(()) => sync_dir(&self.dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
-    pub fn load(&self, _job_id: &str) -> Option<PitrRecord> {
-        todo!()
+    /// `None` for a job without a record and for a file that is not a record
+    /// of this job, which is set aside as `.corrupt`.
+    pub fn load(&self, job_id: &str) -> Option<PitrRecord> {
+        if !valid_id(job_id) {
+            return None;
+        }
+        let path = self.path_of(job_id);
+        match read(&path) {
+            Ok(record) if record.job_id == job_id => return Some(record),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Ok(_) => tracing::warn!(path = %path.display(), "a restore record of another job"),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "a restore record cannot be used");
+            }
+        }
+        let mut aside = path.clone().into_os_string();
+        aside.push(".corrupt");
+        if let Err(e) = std::fs::rename(&path, &aside) {
+            tracing::warn!(path = %path.display(), error = %e, "cannot set a restore record aside");
+        }
+        None
     }
 
     pub fn load_all(&self) -> Vec<PitrRecord> {
-        todo!()
+        self.ids()
+            .iter()
+            .take(MAX_RECORDS)
+            .filter_map(|id| self.load(id))
+            .collect()
     }
+
+    fn path_of(&self, job_id: &str) -> PathBuf {
+        self.dir.join(format!("{job_id}.json"))
+    }
+
+    fn ids(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let id = name.strip_suffix(".json")?;
+                valid_id(id).then(|| id.to_string())
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// Never through a link and never waiting on a FIFO.
+fn read(path: &Path) -> io::Result<PitrRecord> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(io::Error::other("the restore record is too large"));
+    }
+    let record: PitrRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if !record.valid() {
+        return Err(io::Error::other("the restore record is not valid"));
+    }
+    Ok(record)
 }
 
 /// A record found at start and whether its cluster is stopped now.
@@ -57,8 +157,31 @@ pub struct Unfinished {
     pub stopped: bool,
 }
 
-async fn stop_each(_paths: &Paths, _systemd: &Systemd) -> Vec<Unfinished> {
-    todo!()
+/// Stops the cluster of every record, for the start of the agent. The records
+/// stay until the caller has reported them; one whose cluster could not be
+/// stopped says so, and trying again is up to the caller.
+pub async fn stop_unfinished(paths: &Paths) -> Vec<Unfinished> {
+    stop_each(paths, &Systemd::default()).await
+}
+
+async fn stop_each(paths: &Paths, systemd: &Systemd) -> Vec<Unfinished> {
+    let mut found = Vec::new();
+    for record in PitrRecords::new(paths).load_all() {
+        let cluster = Cluster {
+            unit: record.unit.clone(),
+            dir: record.dir.clone(),
+            systemd: systemd.clone(),
+        };
+        let stopped = cluster.stop().await;
+        if let Err(e) = &stopped {
+            tracing::warn!(error = %e, unit = record.unit, "cannot stop a restored cluster left behind");
+        }
+        found.push(Unfinished {
+            record,
+            stopped: stopped.is_ok(),
+        });
+    }
+    found
 }
 
 #[cfg(test)]
