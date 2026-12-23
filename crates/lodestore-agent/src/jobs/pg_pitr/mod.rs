@@ -21,7 +21,7 @@ use lodestore_proto::agent::v1::{
 use tokio_util::sync::CancellationToken;
 
 use self::config::{argv_settings, settings};
-use self::launch::{Cluster, Launch, StartError, Systemd, probe, unit_name};
+use self::launch::{Cluster, Launch, StartError, Systemd, probe, unit_name, unused};
 use self::layout::{
     FIRST_PORT, Host, NOT_ALLOWED, PitrDir, Place, choose_port, control_data, finish_layout,
     lay_out, preflight, seal, source_port,
@@ -314,6 +314,9 @@ impl Job<'_> {
         // The last writes of root into the folder.
         seal(&dir, place, &all)?;
         self.go_on(&done)?;
+        unused(&launch.unit, &o.systemd)
+            .await
+            .map_err(start_refused)?;
         let records = PitrRecords::new(ctx.paths());
         let mut record = PitrRecord {
             v: RECORD_VERSION,

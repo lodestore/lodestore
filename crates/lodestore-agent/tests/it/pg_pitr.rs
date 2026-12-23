@@ -2423,6 +2423,28 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_unit_of_another_copy() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let bed = JobBed::new(&source, 51, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let unit = format!("--unit={}", bed.unit);
+            command(&["systemd-run", "--quiet", &unit, "sleep", "1000"]);
+            let pid = || command(&["systemctl", "show", "-p", "MainPID", "--value", &bed.unit]);
+            let before = pid();
+            let run = bed.run().await;
+            let message = bed.refused(&run, "pitr_start_failed");
+            assert!(message.contains(&bed.unit), "{message}");
+            assert!(active(&bed.unit), "the other copy was stopped");
+            assert_eq!(pid(), before);
+            assert_eq!(bed.result(&run).state(), PgPitrState::NotStarted);
+            assert_eq!(bed.log(), "");
+            assert_eq!(PitrRecords::new(&bed.paths).load(&bed.job_id), None);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
         async fn pitr_systemd_red_settings_file_that_cannot_be_used() {
             if !systemd_root() {
                 return;

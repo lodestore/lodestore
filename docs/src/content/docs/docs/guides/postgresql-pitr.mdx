@@ -300,7 +300,7 @@ A refusal before the download leaves nothing behind. After that, the copy is sto
 | `restore_no_space` | Not enough room for the files and the replay | Free space, or restore somewhere larger |
 | `pitr_layout_failed` | The restored files are not whole or cannot be made into a cluster; the error names the first problem | Fix what it names, or restore from another base backup by choosing another target |
 | `pitr_plan_lost` | A snapshot or file the restore was planned with is gone or changed since | Start the restore again |
-| `pitr_start_failed` | PostgreSQL did not start or stopped | Read the log: a missing extension library is a common cause |
+| `pitr_start_failed` | PostgreSQL did not start or stopped, or the host already has a systemd unit of the name this copy would get | Read the log: a missing extension library is a common cause. For the name, start the restore again |
 | `pitr_no_space` | Replay was about to fill the disk | Free space, or restore somewhere larger |
 | `pitr_short_recovery` | Recovery ended before the target: WAL is damaged or missing, or one record fills the last file | Choose an earlier target, or for Latest try again after more WAL is archived |
 | `pitr_target_not_reached` | No transaction was committed after the chosen moment, or there is no restore point of that name | Take an earlier moment or Latest; check the name |

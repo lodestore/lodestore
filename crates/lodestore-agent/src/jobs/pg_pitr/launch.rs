@@ -169,6 +169,25 @@ pub fn supervisor_ready(systemd: &Systemd) -> Result<(), StartError> {
     ))
 }
 
+/// Refuses a unit name systemd already knows, also one that failed: the unit
+/// may be the finished copy of another job, and a start that fails is stopped.
+pub async fn unused(unit: &str, systemd: &Systemd) -> Result<(), StartError> {
+    let show = systemd
+        .show(unit, "LoadState")
+        .await
+        .map_err(|e| refuse(START_FAILED, e))?;
+    if property(&show, "LoadState") == "not-found" {
+        return Ok(());
+    }
+    Err(refuse(
+        START_FAILED,
+        format!(
+            "This host already has a unit {unit}, which this restore did not start, so it is \
+             left alone. Start the restore again to get another name."
+        ),
+    ))
+}
+
 /// Proves that this host confines a unit with [`confinement_args`], by letting
 /// such a unit print what it sees mounted. What systemd was asked for proves
 /// nothing: it may drop the confinement and still report success.
@@ -674,6 +693,29 @@ mod tests {
     #[test]
     fn a_stop_fits_into_the_drain_of_the_agent() {
         assert!(STOP_WITHIN < crate::session::JOBS_DRAIN);
+    }
+
+    #[tokio::test]
+    async fn only_a_unit_systemd_does_not_know_is_unused() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let ctl = scratch.path().join("systemctl");
+        let systemd = Systemd {
+            ctl: ctl.clone(),
+            ..Systemd::default()
+        };
+        for (script, free) in [
+            ("echo LoadState=not-found", true),
+            ("echo LoadState=loaded", false),
+            ("echo LoadState=masked", false),
+            ("exit 0", false),
+            ("exit 1", false),
+        ] {
+            std::fs::write(&ctl, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let answer = unused("lodestore-pitr-0123456789ab", &systemd).await;
+            assert_eq!(answer.is_ok(), free, "{script}: {answer:?}");
+        }
     }
 
     const DIR: &str = "/var/lib/lodestore-pitr/0123456789ab";
