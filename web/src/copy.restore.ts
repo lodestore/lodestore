@@ -3,7 +3,11 @@ import { fileCount, itemCount } from "@/lib/plural";
 import { sentence } from "@/lib/sentence";
 
 /** A line made of plain text with a few words set in mono or bold. */
-export type Seg = string | { mono: string } | { strong: string };
+export type Seg =
+	| string
+	| { mono: string }
+	| { strong: string }
+	| { path: string };
 
 const guideUrl = (engine: string, anchor: string) =>
 	`https://lodestore.dev/docs/guides/${engine === "postgres" ? "postgresql" : "mysql"}/#${anchor}`;
@@ -255,6 +259,68 @@ export const restore = {
 		retry: "Retry",
 		failed: "start the restore",
 		dismiss: "Cancel",
+	},
+	pitr: {
+		title: (host: string, port: number | null | undefined) =>
+			`Restore ${host} · postgres:${port} to a moment`,
+		step: (n: number, name: string) => `Step ${n} of 3 · ${name}`,
+		stepNames: {
+			target: "Target",
+			destination: "Destination",
+			confirm: "Confirm",
+		},
+		restoreTo: "Restore to",
+		target: { latest: "Latest", time: "A moment in time" },
+		date: "Date",
+		time: "Time",
+		zone: "Zone",
+		zoneValue: (offset: string) => `UTC${offset}`,
+		onReach: "When the target is reached",
+		pause: "Pause",
+		pauseHint: "Inspect the data, then promote by hand",
+		promote: "Promote",
+		opensNow:
+			"Opens for writes right away. Jobs of pg_cron and foreign servers of this cluster start working too.",
+		host: "Restore on",
+		defaultDirectory: [
+			"a new folder under ",
+			{ path: "/var/lib/lodestore-pitr" },
+		] as Seg[],
+		defaultPort: ["the first free port from 15432"] as Seg[],
+		targetTime: (date: string, time: string, offset: string) =>
+			`${date} ${time} UTC${offset}`,
+		steps: {
+			baseChosen: (directory: Seg[], host: string): Seg[] => [
+				"Restores the base backup the server picks into ",
+				...directory,
+				" on ",
+				{ strong: host },
+				".",
+			],
+			replay: (target: string): Seg[] => [
+				"Replays WAL up to ",
+				{ strong: target },
+				".",
+			],
+			start: (port: Seg[], promote: boolean): Seg[] => [
+				"Starts PostgreSQL on ",
+				...port,
+				" with ",
+				{ mono: "archive_mode = off" },
+				promote
+					? ", then opens it for writes."
+					: ", then pauses so you can inspect the data.",
+			],
+		},
+		backupsWait: (host: string) =>
+			`While this restore runs, scheduled backups of ${host} wait. They start when it finishes.`,
+		otherHosts: (others: string[], source: string) =>
+			`${others.join(", ")} also ${others.length > 1 ? "have" : "has"} WAL of this cluster. This restore uses only the WAL of ${source}.`,
+		cancel: "Cancel",
+		next: "Next",
+		back: "Back",
+		start: "Restore",
+		failed: "start the restore",
 	},
 	browser: {
 		pathLabel: "Path in snapshot",

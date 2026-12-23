@@ -15,6 +15,7 @@ import type {
 	RestoreSnapshot,
 	TargetNode,
 } from "@/api/gen/model";
+import { Rich } from "@/components/rich-text";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -37,6 +38,8 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
+import type { Seg } from "@/copy.restore";
+import { cn } from "@/lib/utils";
 
 /** Strings that do not depend on the kind of guest live under `container`. */
 const text = copy.restore.container;
@@ -86,6 +89,37 @@ export function Section({
 			{title && <h3 className="text-sm font-semibold">{title}</h3>}
 			{children}
 		</div>
+	);
+}
+
+export type Step = { key: string; parts: Seg[] | string; pnr?: boolean };
+
+/** The numbered list of what the restore is going to do. */
+export function Steps({ title, steps }: { title: string; steps: Step[] }) {
+	return (
+		<Section title={title}>
+			<ol className="flex list-none flex-col divide-y">
+				{steps.map((step, i) => (
+					<li
+						key={step.key}
+						className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-2 py-2 text-sm first:pt-0"
+					>
+						<span
+							aria-hidden
+							className={cn(
+								"grid size-6 place-items-center rounded-full border font-semibold",
+								step.pnr ? "border-warning text-warning" : "border-input",
+							)}
+						>
+							{i + 1}
+						</span>
+						<span className="min-w-0 wrap-anywhere">
+							<Rich parts={step.parts} />
+						</span>
+					</li>
+				))}
+			</ol>
+		</Section>
 	);
 }
 

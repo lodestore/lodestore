@@ -123,3 +123,80 @@ export function mergedIntervals(window: RecoveryWindowDto): MergedInterval[] {
 
 /** The end of a range is labelled "now" when it is this close to it. */
 export const isLive = (to: number, now: number) => to >= now - 5 * 60_000;
+
+/** The offsets in use somewhere on Earth, summer time included, west to east. */
+export const OFFSETS = [
+	"-12:00",
+	"-11:00",
+	"-10:00",
+	"-09:30",
+	"-09:00",
+	"-08:00",
+	"-07:00",
+	"-06:00",
+	"-05:00",
+	"-04:00",
+	"-03:30",
+	"-03:00",
+	"-02:30",
+	"-02:00",
+	"-01:00",
+	"+00:00",
+	"+01:00",
+	"+02:00",
+	"+03:00",
+	"+03:30",
+	"+04:00",
+	"+04:30",
+	"+05:00",
+	"+05:30",
+	"+05:45",
+	"+06:00",
+	"+06:30",
+	"+07:00",
+	"+08:00",
+	"+08:45",
+	"+09:00",
+	"+09:30",
+	"+10:00",
+	"+10:30",
+	"+11:00",
+	"+12:00",
+	"+12:45",
+	"+13:00",
+	"+13:45",
+	"+14:00",
+];
+
+/** `+02:00`, the offset of the browser's zone at that instant. */
+export function browserOffset(at: Date): string {
+	const east = -at.getTimezoneOffset();
+	const two = (n: number) => String(n).padStart(2, "0");
+	const size = Math.abs(east);
+	return `${east < 0 ? "-" : "+"}${two(Math.floor(size / 60))}:${two(size % 60)}`;
+}
+
+/** The values of a date and a time input with an offset, as the API takes a moment. */
+export function toRfc3339(
+	date: string,
+	time: string,
+	offset: string,
+): string | undefined {
+	const wall = `${date}T${time.length === 5 ? `${time}:00` : time}`;
+	if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(wall)) return undefined;
+	const read = new Date(`${wall}Z`);
+	// A day or an hour out of range fails to parse or rolls over.
+	if (Number.isNaN(read.getTime()) || !read.toISOString().startsWith(wall)) {
+		return undefined;
+	}
+	return `${wall}${offset}`;
+}
+
+/** The interval of the window's timeline that reaches furthest. */
+export function lastInterval(
+	window: RecoveryWindowDto,
+): IntervalDto | undefined {
+	return onPath(window)
+		.intervals.slice()
+		.sort((a, b) => Date.parse(b.end_time) - Date.parse(a.end_time))[0];
+}

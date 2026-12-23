@@ -21,10 +21,10 @@ import {
 	FieldMessage,
 	GuestRestoreDialog,
 	RestoreAsChoice,
-	Section,
+	type Step,
+	Steps,
 	SubmitAlert,
 } from "@/components/restore/guest-restore-parts";
-import { Rich } from "@/components/rich-text";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { DialogFooter } from "@/components/ui/dialog";
@@ -41,10 +41,8 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
-import type { Seg } from "@/copy.restore";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import { shortId } from "@/lib/snapshot";
-import { cn } from "@/lib/utils";
 
 const text = copy.restore.db;
 const common = copy.restore.container;
@@ -100,36 +98,6 @@ function detailOf(t: DbTargetServer) {
 	return text.unavailableLine(
 		reasonText(t.reason, t.hostname) === text.olderThanDump ? line : "",
 		reasonText(t.reason, t.hostname),
-	);
-}
-
-type Step = { key: string; parts: Seg[] | string; pnr?: boolean };
-
-function Steps({ steps }: { steps: Step[] }) {
-	return (
-		<Section title={text.stepsTitle}>
-			<ol className="flex list-none flex-col divide-y">
-				{steps.map((step, i) => (
-					<li
-						key={step.key}
-						className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-2 py-2 text-sm first:pt-0"
-					>
-						<span
-							aria-hidden
-							className={cn(
-								"grid size-6 place-items-center rounded-full border font-semibold",
-								step.pnr ? "border-warning text-warning" : "border-input",
-							)}
-						>
-							{i + 1}
-						</span>
-						<span className="min-w-0 wrap-anywhere">
-							<Rich parts={step.parts} />
-						</span>
-					</li>
-				))}
-			</ol>
-		</Section>
 	);
 }
 
@@ -514,7 +482,7 @@ function Form({
 					)}
 				</div>
 
-				{target && <Steps steps={steps} />}
+				{target && <Steps title={text.stepsTitle} steps={steps} />}
 
 				{replacing && !postgres && target && (
 					<Alert role="status">

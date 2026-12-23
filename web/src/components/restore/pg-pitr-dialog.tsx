@@ -1,0 +1,370 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
+import { TriangleAlert } from "lucide-react";
+import { type FormEvent, useId, useState } from "react";
+import {
+	getCreatePgPitrMutationKey,
+	getListJobsQueryKey,
+	useCreatePgPitr,
+	useListRestoreHosts,
+	useRecoveryWindow,
+} from "@/api/gen/endpoints";
+import type {
+	HostDetail,
+	PgPitrActionDto,
+	PgPitrBody,
+	SourceGroup,
+} from "@/api/gen/model";
+import { OptionRow } from "@/components/option-row";
+import {
+	GuestRestoreDialog,
+	type Step,
+	Steps,
+	SubmitAlert,
+	submitMessage,
+} from "@/components/restore/guest-restore-parts";
+import { HostPicker, isRestoreTarget } from "@/components/restore/host-picker";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { DialogFooter } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { RadioGroup } from "@/components/ui/radio-group";
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { copy } from "@/copy";
+import { browserOffset, lastInterval, OFFSETS, toRfc3339 } from "@/lib/pitr";
+
+const pitr = copy.restore.pitr;
+const MINUTE = 60_000;
+
+type StepName = "target" | "destination" | "confirm";
+const STEP_NUMBER = { target: 1, destination: 2, confirm: 3 } as const;
+
+/** What the date and time fields hold; `offset` is the one a default came with. */
+type Moment = {
+	date: string;
+	time: string;
+	offset?: string;
+	typed: boolean;
+};
+
+/** The browser's wall clock at `ms`. */
+function momentAt(ms: number): Moment {
+	const at = new Date(ms);
+	const two = (n: number) => String(n).padStart(2, "0");
+	return {
+		date: `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}`,
+		time: `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`,
+		offset: browserOffset(at),
+		typed: false,
+	};
+}
+
+function offsetOf({ date, time }: Moment) {
+	const local = new Date(`${date}T${time}`);
+	return browserOffset(Number.isNaN(local.getTime()) ? new Date() : local);
+}
+
+function Form({
+	host,
+	group,
+	onDone,
+}: {
+	host: HostDetail;
+	group: SourceGroup;
+	onDone: () => void;
+}) {
+	const id = useId();
+	const navigate = useNavigate();
+	const queryClient = useQueryClient();
+	const create = useCreatePgPitr();
+	const sysid = group.server_id ?? "";
+	const recovery = useRecoveryWindow(host.id, sysid).data;
+	const hosts = useListRestoreHosts().data ?? [];
+
+	const [step, setStep] = useState<StepName>("target");
+	const [kind, setKind] = useState<"latest" | "time">("time");
+	const [moment, setMoment] = useState<Moment>();
+	const [zone, setZone] = useState<string>();
+	const [action, setAction] = useState<PgPitrActionDto>("pause");
+	const [picked, setPicked] = useState<string>();
+
+	const last = recovery && lastInterval(recovery);
+	const shown: Moment =
+		moment ??
+		(last
+			? momentAt(Math.floor(Date.parse(last.end_time) / MINUTE) * MINUTE)
+			: { date: "", time: "", typed: false });
+	const offset = zone ?? shown.offset ?? offsetOf(shown);
+	const time = toRfc3339(shown.date, shown.time, offset);
+	const targetOk =
+		last !== undefined && (kind === "latest" || time !== undefined);
+
+	const source = hosts.find((h) => h.host_id === host.id);
+	const sourceKey = source && isRestoreTarget(source) ? source.key : undefined;
+	const targetKey = picked ?? sourceKey;
+	const destination = hosts.find((h) => h.key === targetKey);
+
+	const sending = create.isPending;
+	const ready = targetOk && (step === "target" || destination !== undefined);
+	const failure =
+		create.error?.code === "step_up_required"
+			? undefined
+			: submitMessage(create.error, pitr.failed);
+
+	function type(part: Partial<Moment>) {
+		setMoment({ ...shown, ...part, offset: undefined, typed: true });
+	}
+
+	function submit(event: FormEvent) {
+		event.preventDefault();
+		if (!ready || sending) return;
+		if (step === "target") {
+			// The end of a live window moves on; what was seen is what is sent.
+			setMoment(shown);
+			setStep("destination");
+			return;
+		}
+		if (step === "destination") {
+			setStep("confirm");
+			return;
+		}
+		const data: PgPitrBody = {
+			host_id: host.id,
+			sysid,
+			target: kind === "latest" ? { kind } : { kind, time },
+			...(kind === "time" && { action }),
+			target_host_id: destination?.host_id,
+		};
+		create.mutate(
+			{ data },
+			{
+				onSuccess: ({ job_id }) => {
+					void queryClient.invalidateQueries({
+						queryKey: getListJobsQueryKey(),
+					});
+					onDone();
+					void navigate({ to: "/jobs/$id", params: { id: job_id } });
+				},
+			},
+		);
+	}
+
+	const where = destination?.hostname ?? "";
+	const steps: Step[] = [
+		{
+			key: "base",
+			parts: pitr.steps.baseChosen(pitr.defaultDirectory, where),
+		},
+		{
+			key: "replay",
+			parts: pitr.steps.replay(
+				pitr.targetTime(shown.date, time?.slice(11, 19) ?? "", offset),
+			),
+		},
+		{
+			key: "start",
+			parts: pitr.steps.start(
+				pitr.defaultPort,
+				kind === "latest" || action === "promote",
+			),
+		},
+	];
+	const others = recovery?.other_hosts ?? [];
+
+	return (
+		<form onSubmit={submit} noValidate className="flex min-h-0 flex-col gap-6">
+			<p className="-mt-4 text-sm text-muted-foreground">
+				{pitr.step(STEP_NUMBER[step], pitr.stepNames[step])}
+			</p>
+			<div className="-mx-6 -my-1 flex min-h-0 flex-col gap-4 overflow-y-auto px-6 py-1">
+				{step === "target" && (
+					<>
+						<div className="flex flex-col gap-2">
+							<Label id={`${id}-to`}>{pitr.restoreTo}</Label>
+							<ToggleGroup
+								type="single"
+								variant="outline"
+								size="lg"
+								spacing={0}
+								aria-labelledby={`${id}-to`}
+								value={kind}
+								onValueChange={(next) => next && setKind(next as typeof kind)}
+							>
+								{(["latest", "time"] as const).map((value) => (
+									<ToggleGroupItem
+										key={value}
+										value={value}
+										className="px-4 font-normal data-[state=on]:bg-primary-subtle data-[state=on]:font-semibold data-[state=on]:text-primary-strong"
+									>
+										{pitr.target[value]}
+									</ToggleGroupItem>
+								))}
+							</ToggleGroup>
+						</div>
+						{kind === "time" && (
+							<div className="grid gap-4 min-[680px]:grid-cols-3">
+								<div className="flex flex-col gap-2">
+									<Label htmlFor={`${id}-date`}>{pitr.date}</Label>
+									<Input
+										id={`${id}-date`}
+										type="date"
+										className="h-10"
+										value={shown.date}
+										onChange={(event) => type({ date: event.target.value })}
+									/>
+								</div>
+								<div className="flex flex-col gap-2">
+									<Label htmlFor={`${id}-time`}>{pitr.time}</Label>
+									<Input
+										id={`${id}-time`}
+										type="time"
+										step={1}
+										className="h-10"
+										value={shown.time}
+										onChange={(event) => type({ time: event.target.value })}
+									/>
+								</div>
+								<div className="flex flex-col gap-2">
+									<Label htmlFor={`${id}-zone`}>{pitr.zone}</Label>
+									<Select value={offset} onValueChange={setZone}>
+										<SelectTrigger id={`${id}-zone`} className="h-10 w-full">
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											{OFFSETS.map((value) => (
+												<SelectItem key={value} value={value}>
+													{pitr.zoneValue(value)}
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
+								</div>
+							</div>
+						)}
+						{kind === "time" ? (
+							<div className="flex flex-col gap-2">
+								<Label id={`${id}-reach`}>{pitr.onReach}</Label>
+								<RadioGroup
+									aria-labelledby={`${id}-reach`}
+									value={action}
+									onValueChange={(next) => setAction(next as PgPitrActionDto)}
+									className="gap-2"
+								>
+									<OptionRow
+										id={`${id}-pause`}
+										value="pause"
+										title={pitr.pause}
+										hint={pitr.pauseHint}
+									/>
+									<OptionRow
+										id={`${id}-promote`}
+										value="promote"
+										title={pitr.promote}
+										hint={pitr.opensNow}
+									/>
+								</RadioGroup>
+							</div>
+						) : (
+							<p className="text-sm text-muted-foreground">{pitr.opensNow}</p>
+						)}
+					</>
+				)}
+				{step === "destination" && (
+					<div className="flex flex-col gap-2">
+						<Label>{pitr.host}</Label>
+						<HostPicker
+							mode="target"
+							value={targetKey}
+							sourceKey={sourceKey}
+							onChange={setPicked}
+						/>
+					</div>
+				)}
+				{step === "confirm" && (
+					<>
+						<Steps title={copy.restore.db.stepsTitle} steps={steps} />
+						{others.length > 0 && (
+							<Alert role="status">
+								<TriangleAlert aria-hidden className="text-warning" />
+								<AlertDescription>
+									{pitr.otherHosts(
+										others.map((other) => other.name),
+										host.hostname,
+									)}
+								</AlertDescription>
+							</Alert>
+						)}
+						<p className="text-sm text-muted-foreground">
+							{pitr.backupsWait(where)}
+						</p>
+					</>
+				)}
+			</div>
+
+			{failure && <SubmitAlert message={failure} />}
+
+			<DialogFooter>
+				<Button
+					type="button"
+					variant="outline"
+					disabled={sending}
+					onClick={onDone}
+				>
+					{pitr.cancel}
+				</Button>
+				{step !== "target" && (
+					<Button
+						type="button"
+						variant="outline"
+						disabled={sending}
+						onClick={() => {
+							create.reset();
+							setStep(step === "confirm" ? "destination" : "target");
+						}}
+					>
+						{pitr.back}
+					</Button>
+				)}
+				<Button type="submit" disabled={!ready || sending}>
+					{sending && <Spinner />}
+					{step === "confirm" ? pitr.start : pitr.next}
+				</Button>
+			</DialogFooter>
+		</form>
+	);
+}
+
+export function PgPitrDialog({
+	host,
+	group,
+	open,
+	onOpenChange,
+	onCloseAutoFocus,
+}: {
+	host: HostDetail;
+	group: SourceGroup;
+	open: boolean;
+	onOpenChange: (open: boolean) => void;
+	onCloseAutoFocus: (event: Event) => void;
+}) {
+	return (
+		<GuestRestoreDialog
+			open={open}
+			onOpenChange={onOpenChange}
+			title={pitr.title(host.hostname, group.port)}
+			onCloseAutoFocus={onCloseAutoFocus}
+			mutationKey={getCreatePgPitrMutationKey()}
+		>
+			<Form host={host} group={group} onDone={() => onOpenChange(false)} />
+		</GuestRestoreDialog>
+	);
+}

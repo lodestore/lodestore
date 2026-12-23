@@ -1,7 +1,7 @@
 import { keepPreviousData } from "@tanstack/react-query";
 import { getRouteApi, Link } from "@tanstack/react-router";
 import { CircleX, Info, TriangleAlert } from "lucide-react";
-import { Fragment, type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useRef, useState } from "react";
 import { useHostSources } from "@/api/gen/endpoints";
 import type {
 	FilesSummary,
@@ -12,6 +12,7 @@ import type {
 } from "@/api/gen/model";
 import { PgClusterSection } from "@/components/hosts/pg-cluster-section";
 import { formatRelative, RelativeTime } from "@/components/relative-time";
+import { PgPitrDialog } from "@/components/restore/pg-pitr-dialog";
 import { StatusBadge } from "@/components/status-badge";
 import { Truncated } from "@/components/truncated";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -478,6 +479,12 @@ export function HostSources({ host }: { host: HostDetail }) {
 		},
 	});
 	const data = query.data;
+	// The group stays after closing, so the dialog can fade out and give focus back.
+	const [restore, setRestore] = useState<{
+		group: SourceGroup;
+		open: boolean;
+	}>();
+	const opener = useRef<HTMLButtonElement>(null);
 
 	if (data === undefined && query.isError) {
 		return (
@@ -552,8 +559,28 @@ export function HostSources({ host }: { host: HostDetail }) {
 	return (
 		<div className="flex flex-col gap-4 pt-4">
 			{clusters.map((group) => (
-				<PgClusterSection key={group.id} host={host} group={group} />
+				<PgClusterSection
+					key={group.id}
+					host={host}
+					group={group}
+					onRestoreToMoment={(button) => {
+						opener.current = button;
+						setRestore({ group, open: true });
+					}}
+				/>
 			))}
+			{restore && (
+				<PgPitrDialog
+					host={host}
+					group={restore.group}
+					open={restore.open}
+					onOpenChange={(open) => setRestore({ ...restore, open })}
+					onCloseAutoFocus={(event) => {
+						event.preventDefault();
+						opener.current?.focus();
+					}}
+				/>
+			)}
 			{data !== undefined && (
 				<SourcesToolbar
 					data={data}
