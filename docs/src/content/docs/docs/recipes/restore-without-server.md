@@ -89,6 +89,7 @@ lode restore latest --target ./restored --verify
 ```
 
 - `lode ls` lists the files of a snapshot, or of one path with `latest:/etc`.
+- A PostgreSQL cluster backed up with its WAL has its own steps: [restoring a cluster without the server](/docs/guides/postgresql-pitr/#restoring-without-the-server).
 - A snapshot of another source, such as a guest, a database or a disk image, is not `latest`. The server API chooses `latest_verified_id` for a source inside one host only. Name a snapshot by its id, or take the newest of one instance with `latest@<source key>`, for example `lode ls latest@postgres/7123456789012345678/16384`. If the snapshots of that key come from more than one host, as with a clone or a standby, `lode` refuses and lists the hosts; add `--host` with a host id (or a name that belongs to one host) to choose among the snapshots that host made. `lode snapshots --source-type postgres` lists the snapshots of one type.
 - `lode dump` writes one file to standard output.
 - `SNAPSHOT:PATH` restores only that path, directly into the target.

@@ -239,7 +239,7 @@ The copy is **not started again after a reboot** of the host, and no command of 
 - `archive_mode` is off, it replicates to and from nothing, and it listens only on `localhost` and on a socket in `<folder>/run`. It has its own `pg_hba.conf`: the socket is open to `postgres` and root without a password, TCP from the host itself needs a `scram-sha-256` password.
 - It starts with `shared_buffers = 128MB`. Its tablespaces are placed inside the folder.
 
-The copy and a production cluster on the same host run as the same account, so do not treat the confinement as a sandbox against hostile code in a backup.
+The copy and a production cluster on the same host run as the same account, so the confinement is not a sandbox against hostile code in a backup: see the [threat model](/docs/security/threat-model/#point-in-time-restore-of-postgresql).
 
 Two things to know about the data:
 
