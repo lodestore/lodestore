@@ -230,6 +230,7 @@ The copy is **not started again after a reboot** of the host, and no command of 
 - **Cancel** stops the copy and keeps the folder. Once the target is proved, cancelling changes nothing.
 - If the agent is stopped or restarted before the target is proved, the copy is stopped and the job ends `interrupted` (`agent_stopped`). If the agent is killed or the host reboots, the agent does the same at its next start (`agent_restarted`). Start a new restore.
 - A copy that has proved its target is left alone by restarts and updates of the agent. A reboot of the host ends it.
+- The agent keeps a record of a copy until its job is reported. If the agent finds that record damaged when it starts, it cannot tell whether the copy had proved its target. It stops the copy while the job has no outcome, because nobody has been told of a finished copy yet, and ends the job `interrupted`; the files stay. If the job had already succeeded, or the server has confirmed its outcome, the copy is left alone and the log of the agent names its unit.
 - If the agent cannot stop a copy, the job says that PostgreSQL is running. The agent tries again every minute; you can also run the stop command.
 - A host that stays offline for 24 hours during a restore ends the job as `interrupted`. Look for a copy on it with `systemctl list-units 'lodestore-pitr-*'`.
 

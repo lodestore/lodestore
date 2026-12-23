@@ -27,7 +27,7 @@ use self::layout::{
     lay_out, preflight, seal, source_port,
 };
 use self::prove::{LogState, Seen, Verdict, judge, log_tail, wal_end};
-use self::record::{PitrRecord, PitrRecords, Proved, RECORD_VERSION};
+use self::record::{PitrRecord, PitrRecords, Proved, RECORD_VERSION, Unusable};
 use crate::Paths;
 use crate::config::AgentSettings;
 use crate::db::clients::PgClients;
@@ -204,8 +204,13 @@ pub(crate) fn finished_for(record: &PitrRecord, stopped: bool, seq: u64) -> JobF
 /// unless the copy may still run and has to be stopped.
 pub(crate) fn settle(paths: &Paths, job_id: &str, finished: &JobFinished) {
     let records = PitrRecords::new(paths);
-    let Some(mut record) = records.load(job_id) else {
-        return;
+    let mut record = match records.look(job_id) {
+        Ok(record) => record,
+        Err(Unusable::Missing) => return,
+        Err(_) => match PitrRecord::of_unit(job_id) {
+            Some(record) => record,
+            None => return,
+        },
     };
     let result = finished.restore.as_ref().and_then(|r| r.pitr.as_ref());
     let done = match result {

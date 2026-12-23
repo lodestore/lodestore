@@ -321,14 +321,15 @@ impl JobHub {
             let mut finished = record.finished().filter(|_| record.state == FINISHED);
             let mut saved = true;
             if finished.is_none() {
-                let cluster = restored.load(&record.job_id);
+                let left = left.iter().find(|u| u.record.job_id == record.job_id);
+                let cluster = restored
+                    .load(&record.job_id)
+                    .or_else(|| left.map(|u| u.record.clone()));
                 let found = records.load(&record.job_id);
                 let mut interrupted = match (&cluster, &found) {
                     (Some(cluster), _) => {
                         // Without word of its unit a copy is not called stopped.
-                        let stopped = left
-                            .iter()
-                            .any(|u| u.record.job_id == record.job_id && u.stopped);
+                        let stopped = left.is_some_and(|u| u.stopped);
                         pg_pitr::finished_for(cluster, stopped, seq)
                     }
                     (None, Some(found)) => recovery::finished_for(found, seq),

@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use lodestore_proto::agent::v1::{JobOutcome, PgPitrState};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
@@ -14,6 +15,7 @@ use super::launch::{Cluster, Systemd, plain_path, unit_name};
 use crate::Paths;
 use crate::db::recovery::{MAX_RECORD_BYTES, MAX_RECORDS};
 use crate::identity::{ensure_dir, sync_dir, write_atomic};
+use crate::jobs::store::{FINISHED, JobStore};
 use crate::jobs::valid_id;
 
 pub const RECORD_VERSION: u32 = 1;
@@ -51,12 +53,38 @@ impl PitrRecord {
         }
     }
 
+    /// What is known of a copy without its record: the unit, from the id of
+    /// the job. The folder is empty and the port 0.
+    pub(super) fn of_unit(job_id: &str) -> Option<PitrRecord> {
+        Some(PitrRecord {
+            v: RECORD_VERSION,
+            job_id: job_id.to_string(),
+            unit: unit_name(job_id)?,
+            dir: PathBuf::new(),
+            port: 0,
+            proved: None,
+            reported: false,
+        })
+    }
+
     /// Whether `systemctl` may be told anything on the word of this record.
     fn valid(&self) -> bool {
         self.v == RECORD_VERSION
             && unit_name(&self.job_id).as_deref() == Some(self.unit.as_str())
-            && plain_path(&self.dir)
+            && (self.dir.as_os_str().is_empty() || plain_path(&self.dir))
     }
+}
+
+/// Why there is no record of a job.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Unusable {
+    #[error("there is none")]
+    Missing,
+    /// Reading it again gives nothing else.
+    #[error("{0}")]
+    Damaged(String),
+    #[error("cannot be read now: {0}")]
+    Unreadable(#[from] io::Error),
 }
 
 pub struct PitrRecords {
@@ -102,26 +130,67 @@ impl PitrRecords {
     }
 
     /// `None` for a job without a record and for a file that is not a record
-    /// of this job, which is set aside as `.corrupt`.
+    /// of this job; the next start of the agent deals with such a file.
     pub fn load(&self, job_id: &str) -> Option<PitrRecord> {
+        self.look(job_id).ok()
+    }
+
+    pub(super) fn look(&self, job_id: &str) -> Result<PitrRecord, Unusable> {
         if !valid_id(job_id) {
-            return None;
+            return Err(Unusable::Missing);
         }
         let path = self.path_of(job_id);
-        match read(&path) {
-            Ok(record) if record.job_id == job_id => return Some(record),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-            Ok(_) => tracing::warn!(path = %path.display(), "a restore record of another job"),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "a restore record cannot be used");
+        let found = read(&path).and_then(|record| {
+            if record.job_id == job_id {
+                Ok(record)
+            } else {
+                Err(Unusable::Damaged("it names another job".into()))
+            }
+        });
+        if let Err(e @ (Unusable::Damaged(_) | Unusable::Unreadable(_))) = &found {
+            tracing::warn!(path = %path.display(), error = %e, "a restore record cannot be used");
+        }
+        found
+    }
+
+    /// What stands for the record of `job_id` that cannot be used, `None` when
+    /// its copy is to be left alone.
+    ///
+    /// Whether the copy had proved its target is not known then, so the job
+    /// decides. Without an outcome nobody was told of a finished copy, and it
+    /// is stopped, which keeps its files. After a success, or once the server
+    /// has confirmed the outcome and the job is gone, it may be in use: it is
+    /// left alone, and the log names its unit.
+    fn stand_in(&self, jobs: &JobStore, job_id: &str, why: &Unusable) -> Option<PitrRecord> {
+        let job = jobs.load_all().into_iter().find(|j| j.job_id == job_id);
+        let to_stop = job.is_some_and(|job| {
+            let done = job.finished().filter(|_| job.state == FINISHED);
+            done.is_none_or(|done| {
+                let pitr = done.restore.as_ref().and_then(|r| r.pitr.as_ref());
+                done.outcome != JobOutcome::Succeeded as i32
+                    && pitr.is_none_or(|r| r.state() == PgPitrState::Running)
+            })
+        });
+        let record = PitrRecord::of_unit(job_id);
+        if let Some(record) = record.as_ref().filter(|_| !to_stop) {
+            tracing::warn!(
+                unit = %record.unit,
+                "a restored cluster without a usable record is left alone, since its job has \
+                 ended; if it still runs and is not needed, stop its unit"
+            );
+        }
+        let record = record.filter(|_| to_stop);
+        if let Unusable::Damaged(_) = why {
+            let path = self.path_of(job_id);
+            let mut aside = path.clone().into_os_string();
+            aside.push(".corrupt");
+            let replaced = std::fs::rename(&path, &aside)
+                .and_then(|()| record.as_ref().map_or(Ok(()), |record| self.write(record)));
+            if let Err(e) = replaced {
+                tracing::warn!(path = %path.display(), error = %e, "cannot replace a restore record");
             }
         }
-        let mut aside = path.clone().into_os_string();
-        aside.push(".corrupt");
-        if let Err(e) = std::fs::rename(&path, &aside) {
-            tracing::warn!(path = %path.display(), error = %e, "cannot set a restore record aside");
-        }
-        None
+        record
     }
 
     pub fn load_all(&self) -> Vec<PitrRecord> {
@@ -154,22 +223,28 @@ impl PitrRecords {
 }
 
 /// Never through a link and never waiting on a FIFO.
-fn read(path: &Path) -> io::Result<PitrRecord> {
+fn read(path: &Path) -> Result<PitrRecord, Unusable> {
+    let damaged = |why: &str| Unusable::Damaged(why.to_string());
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOENT) => Unusable::Missing,
+            Some(libc::ELOOP) => damaged("it is a link"),
+            _ => Unusable::Unreadable(e),
+        })?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
+        return Err(damaged("it is not a regular file"));
     }
     let mut bytes = Vec::new();
     file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(io::Error::other("the restore record is too large"));
+        return Err(damaged("it is too large"));
     }
-    let record: PitrRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let record: PitrRecord = serde_json::from_slice(&bytes).map_err(|e| damaged(&e.to_string()))?;
     if !record.valid() {
-        return Err(io::Error::other("the restore record is not valid"));
+        return Err(damaged("it is not valid"));
     }
     Ok(record)
 }
@@ -185,7 +260,8 @@ pub struct Unfinished {
 }
 
 /// Stops the cluster of every record that had proved nothing, for the start of
-/// the agent; a proved copy is only asked about. The records stay until the
+/// the agent; a proved copy is only asked about. For a record that cannot be
+/// used its job decides, see [`PitrRecords::stand_in`]. The records stay until the
 /// caller has reported them; one whose cluster could not be stopped says so,
 /// and trying again is up to the caller.
 pub async fn stop_unfinished(paths: &Paths) -> Vec<Unfinished> {
@@ -194,7 +270,19 @@ pub async fn stop_unfinished(paths: &Paths) -> Vec<Unfinished> {
 
 async fn stop_each(paths: &Paths, systemd: &Systemd) -> Vec<Unfinished> {
     let mut passes = JoinSet::new();
-    for record in PitrRecords::new(paths).load_all() {
+    let records = PitrRecords::new(paths);
+    for id in records.ids().iter().take(MAX_RECORDS) {
+        let record = match records.look(id) {
+            Ok(record) => Some(record),
+            Err(Unusable::Missing) => None,
+            // Without the jobs the agent does not start.
+            Err(why) => JobStore::open(paths.jobs_dir())
+                .ok()
+                .and_then(|jobs| records.stand_in(&jobs, id, &why)),
+        };
+        let Some(record) = record else {
+            continue;
+        };
         let cluster = record.cluster(systemd);
         passes.spawn(async move {
             let pass = async {
@@ -223,10 +311,11 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
-    use lodestore_proto::agent::v1::PgPitrState;
+    use lodestore_proto::agent::v1::{JobFinished, PgPitrResult, RestoreStats};
 
     use super::*;
     use crate::jobs::JobHub;
+    use crate::jobs::store::{JobRecord, RUNNING};
 
     fn paths(root: &Path) -> Paths {
         Paths {
@@ -311,14 +400,46 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_file_that_is_no_record_leads_to_no_systemctl() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = paths(root.path());
-        let records = PitrRecords::new(&paths);
+    fn job(n: u64, finished: Option<JobFinished>) -> JobRecord {
+        let mut job = JobRecord {
+            job_id: record(n).job_id,
+            kind: "restore".into(),
+            state: RUNNING.into(),
+            finished: None,
+            created: None,
+            last_event_seq: 0,
+        };
+        if let Some(finished) = finished {
+            job.state = FINISHED.into();
+            job.set_finished(&finished);
+        }
+        job
+    }
+
+    fn ended(outcome: JobOutcome, state: PgPitrState) -> Option<JobFinished> {
+        Some(JobFinished {
+            outcome: outcome as i32,
+            restore: Some(RestoreStats {
+                pitr: Some(PgPitrResult {
+                    state: state as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn calls(root: &Path) -> String {
+        std::fs::read_to_string(root.join("calls")).unwrap_or_default()
+    }
+
+    /// Six files that are no record of the jobs 1 to 6 they are named for;
+    /// what they say must reach no `systemctl`.
+    fn damage(paths: &Paths) {
+        let records = PitrRecords::new(paths);
         records.write(&record(9)).unwrap();
-        let dir = paths.pitr_dir();
-        let file = |n: u64| dir.join(format!("{}.json", record(n).job_id));
+        let file = |n: u64| records.path_of(&record(n).job_id);
         let json = |r: &PitrRecord| serde_json::to_vec(r).unwrap();
         std::fs::write(file(1), "{").unwrap();
         std::fs::write(file(2), vec![b' '; 70_000]).unwrap();
@@ -331,6 +452,97 @@ mod tests {
         std::fs::write(file(4), json(&foreign)).unwrap();
         symlink(file(9), file(5)).unwrap();
         std::fs::create_dir(file(6)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_record_of_an_unfinished_job_stops_the_unit_of_its_name() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        damage(&paths);
+        let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        for n in 1..=6 {
+            jobs.save(&job(n, None)).unwrap();
+        }
+        // The report said that the copy runs, and it was to be stopped.
+        std::fs::write(records.path_of(&record(7).job_id), "{").unwrap();
+        let running = ended(JobOutcome::Cancelled, PgPitrState::Running);
+        jobs.save(&job(7, running)).unwrap();
+
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "inactive")).await;
+        let units: Vec<_> = found.iter().map(|u| (&u.record.unit, u.stopped)).collect();
+        let expected = [1, 2, 3, 4, 5, 6, 7, 9].map(|n| record(n).unit);
+        assert_eq!(units, expected.each_ref().map(|unit| (unit, true)));
+        let calls = calls(root.path());
+        for call in calls.lines() {
+            assert!(expected.iter().any(|unit| call.ends_with(unit)), "{call}");
+        }
+        for unit in &expected {
+            assert!(calls.contains(&format!("stop {unit}\n")), "{calls}");
+        }
+
+        let hub = JobHub::open_after(&paths, "agent-test", &found).unwrap();
+        for report in hub.reports() {
+            let done = report.finished.unwrap();
+            let result = done.restore.unwrap().pitr.unwrap();
+            if report.job_id != record(7).job_id {
+                assert_eq!(done.error_code, "agent_restarted");
+                assert_eq!(result.state(), PgPitrState::Stopped);
+            }
+        }
+        for n in 1..=7 {
+            let file = records.path_of(&record(n).job_id);
+            let aside = file.with_extension("json.corrupt");
+            assert!(std::fs::symlink_metadata(aside).is_ok(), "{n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_with_a_damaged_record_that_cannot_be_stopped_is_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        let id = record(1).job_id;
+        records.write(&record(1)).unwrap();
+        std::fs::write(records.path_of(&id), "{").unwrap();
+        let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        jobs.save(&job(1, None)).unwrap();
+
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "deactivating")).await;
+        let hub = JobHub::open_after(&paths, "agent-test", &found).unwrap();
+        let done = hub.reports().pop().unwrap().finished.unwrap();
+        assert_eq!(done.error_code, "agent_restarted");
+        let result = done.restore.unwrap().pitr.unwrap();
+        assert_eq!(result.state(), PgPitrState::Running);
+        // What `keep_stopping` goes by.
+        let kept = records.load(&id).unwrap();
+        assert_eq!((kept.unit, kept.reported), (record(1).unit, true));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_no_record_leads_to_no_systemctl() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        // The jobs are gone: the server has their outcome, which may be a
+        // success, so the copies may be in use.
+        damage(&paths);
+        let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        for (n, outcome, state) in [
+            (7, JobOutcome::Succeeded, PgPitrState::Paused),
+            (8, JobOutcome::Failed, PgPitrState::Stopped),
+        ] {
+            std::fs::write(records.path_of(&record(n).job_id), "{").unwrap();
+            jobs.save(&job(n, ended(outcome, state))).unwrap();
+        }
+        // No id of a job, although one is stored under it.
+        let no_id = "0190f0c2-not-hex-at-all";
+        std::fs::write(records.path_of(no_id), "{").unwrap();
+        jobs.save(&JobRecord {
+            job_id: no_id.into(),
+            ..job(1, None)
+        })
+        .unwrap();
 
         let found = stop_each(&paths, &fake_systemctl(root.path(), "inactive")).await;
         assert_eq!(
@@ -340,9 +552,40 @@ mod tests {
                 stopped: true
             }]
         );
-        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        let calls = calls(root.path());
         let other = |call: &str| !call.ends_with(&record(9).unit);
         assert_eq!(calls.lines().find(|c| other(c)), None, "{calls}");
+        assert_eq!(records.load_all(), [record(9)]);
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_now_is_kept() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        let id = record(1).job_id;
+        records.write(&record(1)).unwrap();
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(records.path_of(&id), mode).unwrap();
+        };
+        mode(0);
+        let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        jobs.save(&job(1, None)).unwrap();
+
+        let systemd = fake_systemctl(root.path(), "inactive");
+        let found = stop_each(&paths, &systemd).await;
+        assert!(calls(root.path()).contains(&format!("stop {}\n", record(1).unit)));
+        mode(0o600);
+        assert_eq!(records.load(&id), Some(record(1)));
+        mode(0);
+        let hub = JobHub::open_after(&paths, "agent-test", &found).unwrap();
+        let done = hub.reports().pop().unwrap().finished.unwrap();
+        let result = done.restore.unwrap().pitr.unwrap();
+        assert_eq!(result.state(), PgPitrState::Stopped);
     }
 
     #[tokio::test]
