@@ -907,7 +907,9 @@ function Form({
 						{pitr.back}
 					</Button>
 				)}
-				<Button type="submit" disabled={!ready || sending}>
+				{/* A new button per step: focus kept on one would let a second Enter
+				    start the restore before Confirm is read. */}
+				<Button key={step} type="submit" disabled={!ready || sending}>
 					{sending && <Spinner />}
 					{step === "confirm" ? pitr.start : pitr.next}
 				</Button>
