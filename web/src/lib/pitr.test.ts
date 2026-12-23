@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+	browserOffset,
 	gapRanges,
 	isLive,
 	lsnValue,
 	mergedIntervals,
+	OFFSETS,
 	onPath,
 	timelineSwitches,
+	toRfc3339,
 } from "@/lib/pitr";
 import {
 	at,
@@ -206,5 +209,47 @@ describe("isLive", () => {
 	it("calls a range that ends within five minutes of now live", () => {
 		expect(isLive(PG_NOW - 40_000, PG_NOW)).toBe(true);
 		expect(isLive(PG_NOW - 6 * 60_000, PG_NOW)).toBe(false);
+	});
+});
+
+describe("toRfc3339", () => {
+	it("joins the three fields with an explicit offset", () => {
+		expect(toRfc3339("2026-12-18", "11:39:00", "+02:00")).toBe(
+			"2026-12-18T11:39:00+02:00",
+		);
+		// A browser leaves out seconds that are zero.
+		expect(toRfc3339("2026-12-18", "11:39", "-03:30")).toBe(
+			"2026-12-18T11:39:00-03:30",
+		);
+	});
+
+	it("is undefined for an incomplete or impossible moment", () => {
+		expect(toRfc3339("", "11:39:00", "+02:00")).toBeUndefined();
+		expect(toRfc3339("2026-12-18", "", "+02:00")).toBeUndefined();
+		expect(toRfc3339("2026-02-30", "11:39:00", "+02:00")).toBeUndefined();
+		expect(toRfc3339("2026-12-18", "25:00:00", "+02:00")).toBeUndefined();
+	});
+});
+
+describe("zone offsets", () => {
+	it.each([new Date(2026, 0, 15, 12), new Date(2026, 6, 15, 12)])(
+		"writes the offset of the browser at %s",
+		(date) => {
+			const minutes = -date.getTimezoneOffset();
+			const offset = browserOffset(date);
+			expect(offset).toMatch(/^[+-]\d\d:\d\d$/);
+			const sign = offset.startsWith("-") ? -1 : 1;
+			const [hours, rest] = offset.slice(1).split(":").map(Number);
+			expect(sign * (hours * 60 + rest) + 0).toBe(minutes + 0);
+		},
+	);
+
+	it("lists the offsets in use, west to east", () => {
+		expect(OFFSETS).toEqual(
+			expect.arrayContaining(["+00:00", "+05:45", "-09:30", "+14:00"]),
+		);
+		const value = (o: string) =>
+			Number(`${o[0]}1`) * (Number(o.slice(1, 3)) * 60 + Number(o.slice(4)));
+		expect([...OFFSETS].sort((a, b) => value(a) - value(b))).toEqual(OFFSETS);
 	});
 });
