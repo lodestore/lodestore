@@ -33,6 +33,7 @@ use utoipa::ToSchema;
 use super::api::RestoreCreated;
 use super::db_restore::MAX_MANIFEST_BYTES;
 use super::restore::{RestoreRecord, conflict_name, insert_restore_job_as};
+use crate::alerts::text::duration;
 use crate::auth::tokens::{RestoreDbWrite, Scope, Scoped};
 use crate::browse::tree::{read_error, reader};
 use crate::catalog::pg_chain::{
@@ -64,6 +65,10 @@ static PLANNING: Semaphore = Semaphore::const_new(2);
 /// How long an uploaded WAL batch may wait for its check before `latest` is refused. A batch
 /// arrives every minute at `archive_timeout = 60s`, so a fresh one is nearly always there.
 const CHECK_GRACE_MS: i64 = 10 * 60 * 1000;
+
+/// What still works when the end of the archive is not known, which can stay so for ever.
+const WITHOUT_THE_END: &str = "To restore without waiting, name the timeline (target.timeline in \
+     the API) and ask for a WAL position or a time.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -935,7 +940,7 @@ async fn base_manifest(
         (status = 400, description = "`validation`: a field the kind of target does not take, an unreadable `accept_gap` or a port outside 1024 to 65535", body = ErrorBody),
         (status = 403, description = "Missing or insufficient credentials, or CSRF check failed", body = ErrorBody),
         (status = 404, description = "Unknown host, or no data of that cluster on it", body = ErrorBody),
-        (status = 422, description = "No job is created. The target: `pitr_target_invalid`, `pitr_time_without_offset`, `pitr_action_not_applicable` (`latest` takes no action), `pitr_target_outside_window`, `pitr_target_in_gap`, `pitr_base_not_restorable`, `pitr_plan_too_large`, `pitr_unknown_timeline`, `pitr_history_in_doubt` (the WAL of a timeline whose number was given out twice). `pitr_timeline_ambiguous`: the archive holds more than one line of WAL, or a newer timeline has left the line that would be taken; send `target.timeline`, one of `timelines`. `pitr_latest_before_gap`: the archive goes on after a hole, send `gap.name` as `target.accept_gap` to stop before it. `pitr_archive_not_read`: the server has not read every snapshot of the cluster yet, or an uploaded WAL batch has waited for its check for more than 10 minutes. The host: `pitr_other_repository`, `pitr_arch_mismatch`, `restore_agent_outdated`, `pitr_directory_not_allowed`, `pitr_directory_required`", body = PgPitrErrorBody),
+        (status = 422, description = "No job is created. The target: `pitr_target_invalid`, `pitr_time_without_offset`, `pitr_action_not_applicable` (`latest` takes no action), `pitr_target_outside_window`, `pitr_target_in_gap`, `pitr_base_not_restorable`, `pitr_plan_too_large`, `pitr_unknown_timeline`, `pitr_history_in_doubt` (the WAL of a timeline whose number was given out twice). `pitr_timeline_ambiguous`: the archive holds more than one line of WAL, or a newer timeline has left the line that would be taken; send `target.timeline`, one of `timelines`. `pitr_latest_before_gap`: the archive goes on after a hole, send `gap.name` as `target.accept_gap` to stop before it. `pitr_archive_not_read`: the server has not read every snapshot of the cluster yet, or an uploaded WAL batch has waited for its check for more than 10 minutes; `lsn` and `time` with `target.timeline` are not refused for either, `immediate` with it not for the batch. The host: `pitr_other_repository`, `pitr_arch_mismatch`, `restore_agent_outdated`, `pitr_directory_not_allowed`, `pitr_directory_required`", body = PgPitrErrorBody),
     )
 )]
 pub async fn create_pg_pitr(
@@ -996,24 +1001,26 @@ pub async fn create_pg_pitr(
             "pitr_archive_not_read",
             format!(
                 "The server has not read {unread} snapshot{s} of this cluster yet, so it can't \
-                 tell where the archive ends. Try again in a few minutes."
+                 tell where the archive ends. Try again in a few minutes. {WITHOUT_THE_END}"
             ),
         )
         .into());
     }
-    if needs_all {
+    // the end of a base that restores is in what has been checked; a batch can wait for ever
+    if needs_all && !(asked.kind == PgPitrKindDto::Immediate && asked.timeline.is_some()) {
         let unchecked = unchecked_batches(&state, &body.host_id, sysid).await?;
-        let late = now_ms().saturating_sub(CHECK_GRACE_MS);
-        if unchecked.oldest_ms.is_some_and(|oldest| oldest < late) {
+        let now = now_ms();
+        let waited = unchecked.oldest_ms.map(|oldest| now.saturating_sub(oldest));
+        if let Some(waited) = waited.filter(|&ms| ms > CHECK_GRACE_MS) {
             let n = unchecked.count;
             let (es, are) = if n == 1 { ("", "is") } else { ("es", "are") };
             return Err(refused(
                 "pitr_archive_not_read",
                 format!(
                     "{n} WAL batch{es} of this cluster {are} uploaded but not verified yet, the \
-                     oldest for more than {} minutes, so the server can't tell where the archive \
-                     ends. Wait until the check ends and try again.",
-                    CHECK_GRACE_MS / 60_000
+                     oldest for {}, so the server can't tell where the archive ends. Wait until \
+                     the check ends and try again. {WITHOUT_THE_END}",
+                    duration(waited / 1000)
                 ),
             )
             .into());

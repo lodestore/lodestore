@@ -214,7 +214,7 @@ Two limits. When the new timeline has archived the fork segment and the old one 
 
 The same code comes when an uploaded WAL batch has waited for its check for more than 10 minutes. Without that batch the server would stop earlier than the archive does. A batch that arrived less than 10 minutes ago does not hold a restore back, because on a busy cluster there is nearly always one: Latest then ends before it. `pending_verification` of the recovery window counts the batches that wait.
 
-A moment or a WAL position with an explicit `target.timeline` still works through the API in both cases.
+If a batch can never be checked, because its snapshot or its data is gone from the bucket, the refusal stays. It says how long the oldest batch has waited. You can still restore: through the API, a moment or a WAL position with an explicit `target.timeline` works in both cases. The end of the base backup with `target.timeline` works while a batch waits for its check, but not while a snapshot is not read, because that could be a newer base backup or its WAL.
 
 A server database restored from an older copy does not know newer snapshots until it has synchronised its catalog with the bucket. Wait for that before you restore. The server also cannot count the WAL files of a batch that failed its first check or that it could not parse.
 
@@ -296,7 +296,7 @@ No job is created; the dialog or the API says why.
 | `pitr_timeline_ambiguous` | The archive holds more than one line of WAL, or a newer timeline has left the one the server would take | Choose the [timeline](#timelines) |
 | `pitr_unknown_timeline` | The timeline has no usable `.history` file: it is missing, does not read or has two contents | Choose another timeline |
 | `pitr_history_in_doubt` | The restore needs WAL of a timeline whose [number was given out twice](#timelines) | Choose a target after a base backup taken on a later timeline |
-| `pitr_archive_not_read` | The server has not read every snapshot yet, or a WAL batch has waited for its check for more than 10 minutes | [Wait](#when-the-server-has-not-read-the-archive-yet) and try again |
+| `pitr_archive_not_read` | The server has not read every snapshot yet, or a WAL batch has waited for its check for more than 10 minutes | [Wait](#when-the-server-has-not-read-the-archive-yet) and try again; if it stays, name the timeline and ask for a moment or a WAL position |
 | `pitr_plan_too_large` | The restore needs more than a million WAL files | Take a new base backup and restore to a target after it |
 | `pitr_other_repository` | The target host writes to another repository | Choose a host of the same repository |
 | `pitr_arch_mismatch` | The target host has another CPU architecture | Choose a host of the same architecture |

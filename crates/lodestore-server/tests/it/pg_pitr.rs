@@ -41,6 +41,9 @@ const CAPS: &str = r#"["restore_v1","restore_roots_v1","pg_pitr_v1"]"#;
 const ROOT: &str = "/var/lib/lodestore-pitr";
 /// The `.backup` file of the base of [`stream`].
 const END: (u64, u64) = (3 * SEG + 0x28, 3 * SEG + 0x228);
+/// What a refusal says to do when the archive is not read for long.
+const WAY_OUT: &str = "name the timeline (target.timeline in the API) and ask for a WAL position or \
+                       a time";
 
 /// The manifest of a base backup, in the repository `main`; returns its snapshot id.
 async fn cluster_manifest(pg: &Pg) -> String {
@@ -469,6 +472,7 @@ async fn pg_pitr_unread_snapshots_refuse_what_needs_the_end_of_the_archive() {
                 assert_eq!(body["code"], "pitr_archive_not_read", "[{name}] {target}");
                 let message = body["message"].as_str().unwrap();
                 assert!(message.contains(count), "[{name}] {message}");
+                assert!(message.contains(WAY_OUT), "[{name}] {message}");
             }
             assert_eq!(env.rows().await, before, "[{name}]");
         };
@@ -585,19 +589,30 @@ async fn pg_pitr_batches_long_in_the_check_refuse_what_needs_the_end_of_the_arch
         batch(3, &wal, 60, "verified", true).await;
         env.accepted(latest.clone()).await;
 
-        for (n, state, listed) in [(4, "running", true), (5, "pending", false)] {
-            batch(n, &wal, 11, state, listed).await;
+        for (n, state, listed, minutes, waited) in [
+            (4, "running", true, 11, "for 11 minutes"),
+            (5, "pending", false, 3 * 24 * 60 + 5, "for 3 days"),
+        ] {
+            batch(n, &wal, minutes, state, listed).await;
             for target in [
                 latest.clone(),
-                json!({ "kind": "immediate", "timeline": 1 }),
+                json!({ "kind": "latest", "timeline": 1 }),
+                json!({ "kind": "immediate" }),
+                json!({ "kind": "name", "name": "before_upgrade", "timeline": 1 }),
                 json!({ "kind": "time", "time": "2026-06-01T12:05:00Z" }),
             ] {
                 let message = env.message(target, "pitr_archive_not_read").await;
-                assert!(message.contains("2 WAL batches"), "[{name}] {message}");
-                assert!(message.contains("10 minutes"), "[{name}] {message}");
+                for part in ["2 WAL batches", waited, WAY_OUT] {
+                    assert!(message.contains(part), "[{name}] {part}: {message}");
+                }
             }
-            env.accepted(json!({ "kind": "lsn", "lsn": lsn(5 * SEG), "timeline": 1 }))
-                .await;
+            for target in [
+                json!({ "kind": "lsn", "lsn": lsn(5 * SEG), "timeline": 1 }),
+                json!({ "kind": "time", "time": "2026-06-01T12:05:00Z", "timeline": 1 }),
+                json!({ "kind": "immediate", "timeline": 1 }),
+            ] {
+                env.accepted(target).await;
+            }
             verified(n).await;
             env.accepted(latest.clone()).await;
         }

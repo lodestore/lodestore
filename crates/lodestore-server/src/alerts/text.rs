@@ -447,7 +447,7 @@ fn utc(ms: i64) -> String {
         .unwrap_or_else(|_| "at an unknown time".to_string())
 }
 
-fn duration(secs: i64) -> String {
+pub(crate) fn duration(secs: i64) -> String {
     let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
     let parts: Vec<String> = [(days, "day"), (hours, "hour"), (minutes, "minute")]
         .into_iter()
