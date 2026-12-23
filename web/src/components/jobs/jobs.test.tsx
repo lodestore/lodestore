@@ -2951,6 +2951,25 @@ describe("PostgreSQL cluster restore job page", () => {
 		expect(commands()).toEqual([REMOVE]);
 	});
 
+	it.each(["/", "/etc", "/var/lib", "/var/lib/lodestore-pitr/", PITR_DIR])(
+		"does not offer to label %s, which is not the folder above the copy",
+		async (path) => {
+			const label = LABEL.replaceAll("/var/lib/lodestore-pitr", path);
+			mockJob(
+				failedPitr(
+					"pitr_selinux_label",
+					`SELinux would keep PostgreSQL out of ${PITR_DIR}. Label the restore root and the port, then start the restore again: ${label}`,
+					{},
+					{ state: "not_started", reached_lsn: "", log_tail: "" },
+				),
+			);
+			await openJob();
+
+			expect(await screen.findByText(/restorecon/)).toBeVisible();
+			expect(commands()).toEqual([REMOVE]);
+		},
+	);
+
 	it("shows the last lines of the log as text and the rest on demand", async () => {
 		mockJob(
 			makePitr(

@@ -735,7 +735,7 @@ export function pitrTarget(info: PgPitrInfo) {
 }
 
 // The line `semanage` is run with, and nothing else: it comes from the agent
-// and is copied into a root shell.
+// and is copied into a root shell. Its path must be the folder above the copy.
 const SELINUX =
 	/: (semanage fcontext -a -t postgresql_db_t '([\w./-]+)\(\/\.\*\)\?' && restorecon -Rv \2 && semanage port -a -t postgresql_port_t -p tcp (?:\d{1,5}|PORT))$/;
 
@@ -757,7 +757,8 @@ function pitrFailure(
 	}
 	if (code === "pitr_selinux_label") {
 		const found = text.match(SELINUX);
-		if (found) {
+		const folder = job.restore?.pitr?.directory;
+		if (found && found[2] === folder?.slice(0, folder.lastIndexOf("/"))) {
 			label = found[1];
 			text = `${text.slice(0, text.indexOf(". Label "))}. ${c.labelRoot}`;
 		}
