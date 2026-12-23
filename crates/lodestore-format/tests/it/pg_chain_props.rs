@@ -661,8 +661,8 @@ fn off_line(facts: &ChainFacts, known: &[(u32, u64)], tli: Option<u32>) -> BTree
         .collect()
 }
 
-/// The timelines above `selected` that left its line before its last segment,
-/// from the facts alone: what a `.history` says, or a base backup on a
+/// The timelines above `selected` that left its line before the end of its
+/// last segment, from the facts alone: what a `.history` says, or a base backup on a
 /// timeline no `.history` places.
 fn left_line(facts: &ChainFacts, known: &[(u32, u64)], selected: u32) -> BTreeSet<u32> {
     let off = off_line(facts, known, Some(selected));
@@ -698,7 +698,26 @@ fn left_line(facts: &ChainFacts, known: &[(u32, u64)], selected: u32) -> BTreeSe
             .flatten()
             .map(|e| e.1)
             .min();
-        if at == 0 || split.is_some_and(|split| last > split) {
+        // A whole last segment of the line goes on past a fork inside it. One
+        // of the timeline before is only the first part of the segment.
+        let exits = facts.histories.iter().filter(|o| o.tli == selected);
+        let inside = at > 0
+            && exits
+                .chain([h])
+                .flat_map(|o| &o.entries)
+                .filter(|e| e.parent_tli == line[at - 1].0)
+                .map(|e| e.switch_lsn)
+                .min()
+                .is_some_and(|fork| fork.0 % facts.seg_size != 0);
+        let serves = line.iter().rev().find(|e| e.1 <= last).map(|e| e.0);
+        let whole = facts
+            .segments
+            .iter()
+            .map(|s| (s.tli, s.segno))
+            .chain(known.iter().copied())
+            .any(|s| Some(s) == serves.map(|t| (t, last)));
+        let past = |split| last > split || (last == split && inside && whole);
+        if at == 0 || split.is_some_and(past) {
             left.insert(h.tli);
         }
     }
@@ -2487,11 +2506,15 @@ fn plan_accepted_line_cases() {
         .hist(3, &[(1, fork(512)), (2, at(14, 512))], 0);
     accepted("ancestor without history", &fx, 3);
 
-    // A newer timeline is announced, and the line ends in the segment it
-    // forked in: nothing of the line is past the fork.
-    let mut fx = line(12);
+    // A newer timeline is announced, and the line ends before the segment it
+    // forked in, of which an ordinary failover leaves a `.partial` alone, or
+    // with that segment when the fork is on its start.
+    let mut fx = line(11);
     fx.hist(2, &[(1, fork(512))], 0);
     accepted("announced, nothing past the fork", &fx, 1);
+    let mut fx = line(12);
+    fx.hist(2, &[(1, fork(0))], 0);
+    accepted("announced on a segment boundary", &fx, 1);
 
     // A lower number than the line picked was given out before it: the user
     // went on from there.
@@ -2543,11 +2566,32 @@ fn plan_announced_line_cases() {
         let plan = fx.plan(&[], Some(2), target).unwrap();
         assert_eq!(plan.files, names(1, 5..=11));
     }
-    // The line is known to go on, though its segment cannot be used.
+    // The line has the whole segment of the fork, and with it what was
+    // written after the fork.
     let mut fx = line(12);
     history(&mut fx);
-    let known = [(1, 13)];
-    refused("announced, known only", &fx, &known, 1, &[2], &[]);
+    refused(
+        "announced, the fork segment is whole",
+        &fx,
+        &[],
+        1,
+        &[2],
+        &[],
+    );
+    let mut fx = line(11);
+    fx.segs(2, 12..=14).hist(2, &[(1, fork(512))], 0).hist(
+        3,
+        &[(1, fork(512)), (2, at(14, 512))],
+        0,
+    );
+    refused("announced from the second timeline", &fx, &[], 2, &[3], &[]);
+    // The line is known to go on, though its segment cannot be used.
+    let mut fx = line(11);
+    history(&mut fx);
+    for segno in [12, 13] {
+        let known = [(1, segno)];
+        refused("announced, known only", &fx, &known, 1, &[2], &[]);
+    }
 
     // A sibling of the line picked, forked later from the same parent.
     let mut fx = line(12);

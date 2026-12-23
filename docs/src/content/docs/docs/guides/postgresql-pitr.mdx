@@ -193,7 +193,7 @@ If the last WAL file is filled by a single record that is longer than a segment,
 
 The server picks the timeline itself only when the archive holds one line of WAL and nothing in the archive says that the cluster has left it. After an ordinary failover both hold: the WAL of the old timeline ends in the segment of the fork, and the new timeline goes on from there. Otherwise every target is refused with `pitr_timeline_ambiguous` until you choose the timeline: in the **Timeline** field of the dialog, or as `target.timeline` with one of the numbers in the `timelines` field of the refusal.
 
-A newer timeline is known before its first WAL segment arrives: from its `.history` file, or from a base backup taken on it. If the old timeline has WAL past the fork by then, the server refuses too. Latest would otherwise replay what you went back to undo, such as a `DROP TABLE`. If you choose the new timeline before its first segment has arrived, you can restore up to the segment of the fork, and Latest first asks you to accept that this segment is missing. If you choose the old one, you get its WAL to the end.
+A newer timeline is known before its first WAL segment arrives: from its `.history` file, or from a base backup taken on it. If the old timeline has WAL past the fork by then, be it only the rest of the segment in which the fork lies, the server refuses too. An ordinary failover leaves no more than a `.partial` file of that segment on the old timeline, so it is not refused. Latest would otherwise replay what you went back to undo, such as a `DROP TABLE`. If you choose the new timeline before its first segment has arrived, you can restore up to the segment of the fork, and Latest first asks you to accept that this segment is missing. If you choose the old one, you get its WAL to the end.
 
 A second line of WAL comes from:
 
@@ -206,7 +206,7 @@ A timeline number can be given out twice, for example when a tool restores the c
 
 The most common case is a restored copy that was made the working cluster with the same archive. WAL batches are never forgotten, so every later restore needs the timeline, and a new base backup does not change that.
 
-Two limits. When the fork segment is complete on the old timeline too, it looks like an ordinary failover and there is no refusal. Until the new timeline has archived that segment, Latest replays it from the old one, with what the old primary wrote in it after the fork; from then on that is restored only if you choose the old timeline. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
+Two limits. When the new timeline has archived the fork segment and the old one has nothing after its own copy of it, it looks like an ordinary failover: the server takes the new timeline, and what the old primary wrote in that segment after the fork is restored only if you choose the old one. The same holds, also before the new timeline has archived anything, for one segment of the old timeline when the fork lies exactly on its start; Latest replays it then. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
 
 #### When the server has not read the archive yet
 

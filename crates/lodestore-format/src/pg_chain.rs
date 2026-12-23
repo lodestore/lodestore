@@ -450,13 +450,12 @@ fn elem_for(path: &[PathElem], segno: u64) -> usize {
         .saturating_sub(1)
 }
 
-/// Where two paths split: the element they share last and the segment of the
-/// first switch out of it. `None` when they share none, or one is the other.
-fn fork_of(a: &[PathElem], b: &[PathElem], seg_size: u64) -> Option<(usize, u64)> {
+/// Where two paths split: the element they share last and the first switch out
+/// of it. `None` when they share none, or one is the other.
+fn fork_of(a: &[PathElem], b: &[PathElem]) -> Option<(usize, Lsn)> {
     let shared = a.iter().zip(b).take_while(|(x, y)| x.tli == y.tli).count();
     let j = shared.checked_sub(1)?;
-    let fork = a[j].exit.into_iter().chain(b[j].exit).min()?;
-    Some((j, segno_of(fork, seg_size)))
+    Some((j, a[j].exit.into_iter().chain(b[j].exit).min()?))
 }
 
 /// The path to `tli` by the `entries` of its `.history`.
@@ -951,9 +950,10 @@ fn choose(ix: &Index, timeline: Option<u32>) -> Choice {
     {
         for &other in own.iter().filter(|&&t| Some(t) != selected) {
             let Some(b) = evals.get(&other) else { continue };
-            let Some((j, fseg)) = fork_of(&top.path, &b.path, ix.seg_size) else {
+            let Some((j, fork)) = fork_of(&top.path, &b.path) else {
                 continue;
             };
+            let fseg = segno_of(fork, ix.seg_size);
             if ix.own_after(&top.path, j, fseg) && ix.own_after(&b.path, j, fseg) {
                 ambiguous = true;
                 leaves.push(other);
@@ -1274,23 +1274,32 @@ fn on_line(path: &[PathElem], tli: u32, segno: u64) -> bool {
 }
 
 /// The timelines above `selected` that are known to have left `path`, its
-/// line, before the segment `farthest`: by a `.history`, one of several too,
-/// or, when there is none to say where, by a base backup on them. The files of
-/// such a timeline may not be here yet, and the line picked then ends with
-/// what was undone by leaving it.
+/// line, before its end: by a `.history`, one of several too, or, when there
+/// is none to say where, by a base backup on them. The files of such a
+/// timeline may not be here yet, and the line picked then ends with what was
+/// undone by leaving it. The line ends with the segment `farthest`, and `whole`
+/// is the last one of the timeline that serves it: when the fork is inside
+/// that one, the rest of it is past the fork. A failover leaves only a
+/// `.partial` of it, which is not listed.
 fn left_behind(
     ix: &Index,
     facts: &ChainFacts,
     (selected, path): (u32, &[PathElem]),
     farthest: u64,
+    whole: Option<u64>,
 ) -> BTreeSet<u32> {
+    let past = |fork: Lsn| {
+        let segno = segno_of(fork, ix.seg_size);
+        let inside = seg_start(segno, ix.seg_size).is_some_and(|start| fork > start);
+        farthest > segno || (inside && whole == Some(segno))
+    };
     let mut left = BTreeSet::new();
     let mut placed = BTreeSet::new();
     let histories = facts.histories.iter().filter(|h| h.tli > selected);
     for h in histories.filter(|h| valid_history(h.tli, &h.entries)) {
         placed.insert(h.tli);
         let line = path_by(h.tli, &h.entries, ix.seg_size);
-        if fork_of(path, &line, ix.seg_size).is_none_or(|(_, fork)| farthest > fork) {
+        if fork_of(path, &line).is_none_or(|(_, fork)| past(fork)) {
             left.insert(h.tli);
         }
     }
@@ -1318,13 +1327,16 @@ fn one_line(
         .map_or(&[][..], |e| &e.path);
     // The lowest and the highest segment of a timeline tell for all of them.
     let mut spans: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-    let mut farthest = None;
+    let (mut farthest, mut whole) = (None, None);
     let listed = facts.segments.iter().map(|s| (s.tli, s.segno));
     for (tli, segno) in listed.chain(known.iter().copied()) {
         let span = spans.entry(tli).or_insert((segno, segno));
         *span = (span.0.min(segno), span.1.max(segno));
         if on_line(path, tli, segno) {
             farthest = farthest.max(Some(segno));
+            if tli_for(path, segno) == tli {
+                whole = whole.max(Some(segno));
+            }
         }
     }
     let mut others: BTreeSet<u32> = spans
@@ -1333,7 +1345,7 @@ fn one_line(
         .map(|(t, _)| t)
         .collect();
     if let (Some(selected), Some(farthest)) = (choice.selected, farthest) {
-        others.extend(left_behind(ix, facts, (selected, path), farthest));
+        others.extend(left_behind(ix, facts, (selected, path), farthest, whole));
     }
     if others.is_empty() && !choice.ambiguous {
         return Ok(());

@@ -981,13 +981,18 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
         );
         early.pg.ts.stop().await;
 
-        // timeline 2 is announced by its history alone, and timeline 1 went on after the fork
+        // timeline 2 is announced by its history alone; of the segment of the fork timeline 1
+        // has a .partial after a failover, and the whole one when it went on
         let mut announced = env(&backend).await;
         forked(&mut announced).await;
-        announced.pg.wal(1, &[10], &[]).await;
+        let partial = format!("{}.partial", walfile_name(1, 10, SEG));
+        announced
+            .pg
+            .wal_files(vec![wal_file(&partial, [1; 32])])
+            .await;
         announced.pg.history(2, switch).await;
         announced.accepted(json!({ "kind": "latest" })).await;
-        announced.pg.wal(1, &[11], &[]).await;
+        announced.pg.wal(1, &[10], &[]).await;
         let message = ambiguous(&announced, &[1, 2]).await;
         assert!(
             message.contains("follow timeline 1 and leave out timeline 2."),
