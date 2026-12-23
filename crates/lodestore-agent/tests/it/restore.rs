@@ -2319,11 +2319,13 @@ async fn restore_refuses_a_target_it_cannot_run() {
                     ids.repo_id,
                 )
             };
-            let options = RestoreOptions {
+            let mut options = RestoreOptions {
                 root: dest.clone(),
                 allow_in_place: true,
                 ..options()
             };
+            // A cluster restore stops at its first check, on any host.
+            options.pitr.systemd.booted = fx.root.join("no-systemd");
             let msgs = run(
                 &hub,
                 &id,
@@ -2352,8 +2354,12 @@ async fn restore_refuses_a_target_it_cannot_run() {
                     }
                 }
                 Target::Postgres(_) => {
-                    assert_eq!(f.error_code, "restore_failed", "{case}");
-                    "unsupported restore target"
+                    if by_destination || in_place {
+                        "takes neither a destination"
+                    } else {
+                        assert_eq!(f.error_code, "pitr_needs_systemd", "{case}");
+                        "needs systemd"
+                    }
                 }
             };
             assert!(

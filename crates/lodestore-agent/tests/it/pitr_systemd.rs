@@ -516,7 +516,7 @@ async fn pitr_systemd_copy_survives_and_stays_inside() {
 
 /// A `systemd-run` that is a shell script, for what a real host cannot be made
 /// to do.
-fn fake_systemd_run(base: &Path, script: &str) -> Systemd {
+pub(crate) fn fake_systemd_run(base: &Path, script: &str) -> Systemd {
     let path = base.join("systemd-run");
     fs::write(&path, format!("#!/bin/bash\n{script}")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

@@ -52,7 +52,7 @@ pub(crate) async fn wait(hub: &JobHub, id: &str) -> JobFinished {
 }
 
 /// The end of the job and everything the agent sent about it.
-async fn wait_all(hub: &JobHub, id: &str) -> (JobFinished, Vec<AgentMessage>) {
+pub(crate) async fn wait_all(hub: &JobHub, id: &str) -> (JobFinished, Vec<AgentMessage>) {
     let mut all = Vec::new();
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
