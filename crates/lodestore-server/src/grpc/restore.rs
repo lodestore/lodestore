@@ -27,8 +27,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
 use crate::catalog;
+use crate::catalog::pg_chain::{PlanLoss, lost_from_plan};
 use crate::grpc::registry::{PlanSlot, Registry};
 use crate::grpc::{internal, internal_or_unavailable};
+use crate::jobs::pg_pitr::{StoredBatch, StoredPlan, load_plan};
 use crate::jobs::restore::{IMAGE_ENQUEUE, RestoreRecord};
 use crate::repos::checks::open_store;
 use crate::repos::db::server_access_checked;
@@ -91,6 +93,33 @@ fn read_error(error: lodestore_format::Error) -> Status {
         }
         error => internal(error),
     }
+}
+
+fn not_in_its_batch(name: &[u8]) -> Status {
+    let name = String::from_utf8_lossy(name);
+    Status::data_loss(format!(
+        "the WAL file {name} of the plan is not a file of its snapshot"
+    ))
+}
+
+/// The error of a stored plan that no longer holds; the agent ends the job with its code.
+fn plan_lost(loss: PlanLoss) -> Status {
+    let what = match loss {
+        PlanLoss::Base => {
+            "The base backup of this restore is no longer in the repository.".to_owned()
+        }
+        PlanLoss::Snapshot(id) => format!(
+            "The WAL snapshot {id} of this restore was removed, failed its check or is held back \
+             by cleanup."
+        ),
+        PlanLoss::Conflict(name) => {
+            format!("The WAL file {name} of this restore now has two different contents.")
+        }
+    };
+    Status::failed_precondition(format!(
+        "pitr_plan_lost: {what} Start the restore again to check the target against the archive \
+         as it is now."
+    ))
 }
 
 async fn authorize(
@@ -311,7 +340,13 @@ impl Planner {
             files: totals.files,
             bytes: totals.bytes,
         });
-        let mut walk = SelectionWalk::start(&mut self.reader, &snapshot_id, &selection)
+        self.walk(&snapshot_id, &selection).await?;
+        self.flush(true).await
+    }
+
+    /// Sends the selected part of a snapshot, without ending the plan.
+    async fn walk(&mut self, snapshot_id: &BlobId, selection: &Selection) -> Result<(), Status> {
+        let mut walk = SelectionWalk::start(&mut self.reader, snapshot_id, selection)
             .await
             .map_err(read_error)?;
         let none = BTreeSet::new();
@@ -329,7 +364,81 @@ impl Planner {
                 PlanStep::Leave => self.push(Kind::Leave(PlanLeave {}), &none).await?,
             }
         }
+        Ok(())
+    }
+
+    /// Sends the base, then one folder `wal` with exactly the files of the stored plan. A batch
+    /// is opened only after the one before it was handed to the stream.
+    async fn run_pitr(
+        mut self,
+        base: BlobId,
+        plan: StoredPlan,
+        wal_bytes: u64,
+    ) -> Result<(), Status> {
+        let everything = Selection::all();
+        let totals = self
+            .reader
+            .selection_totals(&base, &everything)
+            .await
+            .map_err(read_error)?;
+        let wal_files: usize = plan.wal.iter().map(|batch| batch.files.len()).sum();
+        self.batch.totals = Some(RestoreTotals {
+            files: totals.files + wal_files as u64,
+            bytes: totals.bytes.saturating_add(wal_bytes),
+        });
+        self.walk(&base, &everything).await?;
+        for (n, batch) in plan.wal.iter().enumerate() {
+            self.wal_batch(batch, n == 0).await?;
+            self.flush(false).await?;
+        }
+        self.push(Kind::Leave(PlanLeave {}), &BTreeSet::new())
+            .await?;
         self.flush(true).await
+    }
+
+    /// Sends the files a plan takes from one WAL batch, after the folder `wal` of this batch
+    /// when `enter` is set.
+    async fn wal_batch(&mut self, batch: &StoredBatch, enter: bool) -> Result<(), Status> {
+        let snapshot_id =
+            parse_hex32(&batch.snapshot).ok_or_else(|| internal("the stored snapshot id"))?;
+        let paths = batch
+            .files
+            .iter()
+            .map(|name| format!("/wal/{name}").into_bytes());
+        let selection = Selection::from_paths(paths).map_err(internal)?;
+        let mut wanted: BTreeSet<&[u8]> = batch.files.iter().map(|name| name.as_bytes()).collect();
+        let mut walk = SelectionWalk::start(&mut self.reader, &snapshot_id, &selection)
+            .await
+            .map_err(read_error)?;
+        while let Some(step) = walk.next(&mut self.reader).await.map_err(read_error)? {
+            match step {
+                PlanStep::Enter {
+                    mut node,
+                    ancestor: true,
+                } => {
+                    if enter {
+                        node.subtrees.clear();
+                        let folder = PlanEnter {
+                            node: node.encode_to_vec(),
+                            ancestor: false,
+                        };
+                        self.push(Kind::Enter(folder), &BTreeSet::new()).await?;
+                    }
+                }
+                PlanStep::Entry(node) if node.r#type == pb::NodeType::File as i32 => {
+                    wanted.remove(node.name.as_slice());
+                    self.entry(node).await?;
+                }
+                PlanStep::Enter { node, .. } | PlanStep::Entry(node) => {
+                    return Err(not_in_its_batch(&node.name));
+                }
+                PlanStep::Leave => {}
+            }
+        }
+        match wanted.first() {
+            Some(name) => Err(not_in_its_batch(name)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -354,6 +463,34 @@ pub async fn restore_plan(
         .and_then(|items| Selection::from_paths(items).map_err(internal))?;
     let snapshot_id =
         parse_hex32(&record.snapshot_id).ok_or_else(|| internal("the stored snapshot id"))?;
+    let pitr = match &record.pitr {
+        Some(pitr) => {
+            let plan = load_plan(state, job_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| internal("the restore has no stored plan"))?;
+            let host = record
+                .source_host_id
+                .as_deref()
+                .ok_or_else(|| internal("the restore names no source host"))?;
+            let sysid = pitr.sysid.parse().map_err(internal)?;
+            let loss = lost_from_plan(
+                state,
+                &record.source_repository_id,
+                host,
+                sysid,
+                &record.snapshot_id,
+                &plan,
+            )
+            .await
+            .map_err(internal)?;
+            if let Some(loss) = loss {
+                return Err(plan_lost(loss));
+            }
+            Some((plan, pitr.wal_bytes))
+        }
+        None => None,
+    };
     let source = catalog::open_repository(state, &record.source_repository_id)
         .await
         .map_err(internal_or_unavailable)?;
@@ -373,9 +510,12 @@ pub async fn restore_plan(
         size: 0,
         sent: false,
     };
-    let task = match image {
-        Some((name, slot)) => tokio::spawn(planner.run_image(snapshot_id, name, slot)),
-        None => tokio::spawn(planner.run(snapshot_id, selection)),
+    let task = match (pitr, image) {
+        (Some((plan, wal_bytes)), _) => {
+            tokio::spawn(planner.run_pitr(snapshot_id, plan, wal_bytes))
+        }
+        (None, Some((name, slot))) => tokio::spawn(planner.run_image(snapshot_id, name, slot)),
+        (None, None) => tokio::spawn(planner.run(snapshot_id, selection)),
     };
     supervise(tx, job_id.to_string(), task);
     Ok(ReceiverStream::new(rx))

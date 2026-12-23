@@ -27,12 +27,14 @@ use lodestore_policy::jiff::Timestamp;
 use lodestore_proto::agent::v1::PgArchiveFacts;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use tokio_stream::StreamExt;
 use utoipa::ToSchema;
 
 use crate::auth::tokens::{Scoped, SnapshotsRead};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::dispatch::messages::clip;
+use crate::jobs::pg_pitr::StoredPlan;
 use crate::state::AppState;
 
 pub const WAL_BATCH_MALFORMED: &str = "wal_batch_malformed";
@@ -1028,6 +1030,118 @@ fn live_rows(columns: &str, table: &str) -> String {
     )
 }
 
+/// The batches whose segments are not of the size of the stream's: a chain takes nothing from
+/// them.
+async fn odd_sized(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: &str,
+    seg_size: u64,
+) -> anyhow::Result<HashSet<String>> {
+    if seg_size == 0 {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "{} AND f.kind IN ('segment', 'partial') AND f.size <> $4",
+        live_rows("DISTINCT f.snapshot_id", "pg_wal_files")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(sysid)
+        .bind(db(seg_size)?)
+        .fetch_all(&state.db.pool)
+        .await?
+        .iter()
+        .map(|row| Ok(row.try_get("snapshot_id")?))
+        .collect()
+}
+
+/// What of a stored restore plan the server would not take today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanLoss {
+    Base,
+    /// A WAL batch of the plan.
+    Snapshot(String),
+    /// A WAL file of the plan that now has two contents.
+    Conflict(String),
+}
+
+/// Compares a stored plan with the facts of today: the base and every batch are still live, and
+/// no segment of the plan and no history of its line has a second content. The choice of files is
+/// not made again. A history off the line is in the plan only to keep its timeline number taken,
+/// so it may differ.
+pub async fn lost_from_plan(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    base: &str,
+    plan: &StoredPlan,
+) -> anyhow::Result<Option<PlanLoss>> {
+    let text = sysid.to_string();
+    let sql = format!(
+        "{} AND f.snapshot_id = $4",
+        live_rows("f.snapshot_id", "pg_base_backups")
+    );
+    let live_base = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(&text)
+        .bind(base)
+        .fetch_optional(&state.db.pool)
+        .await?;
+    if live_base.is_none() {
+        return Ok(Some(PlanLoss::Base));
+    }
+
+    let line: HashSet<String> = plan
+        .path
+        .iter()
+        .map(|tli| format!("{tli:08X}.history"))
+        .collect();
+    let mut contents: HashMap<&str, Option<Vec<u8>>> = plan
+        .wal
+        .iter()
+        .flat_map(|batch| &batch.files)
+        .filter(|name| !name.ends_with(".history") || line.contains(*name))
+        .map(|name| (name.as_str(), None))
+        .collect();
+    let mut missing: BTreeSet<&str> = plan.wal.iter().map(|b| b.snapshot.as_str()).collect();
+
+    let seg_size = stream_seg_size(state, repository_id, host_id, &text)
+        .await?
+        .unwrap_or(0);
+    let odd_size = odd_sized(state, repository_id, host_id, &text, seg_size).await?;
+    let sql = live_rows("f.snapshot_id, f.name, f.digest", "pg_wal_files");
+    let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(&text)
+        .fetch(&state.db.pool);
+    let mut conflict = None;
+    while let Some(row) = rows.next().await {
+        let row = row?;
+        let snapshot: String = row.try_get("snapshot_id")?;
+        if odd_size.contains(&snapshot) {
+            continue;
+        }
+        missing.remove(snapshot.as_str());
+        let name: String = row.try_get("name")?;
+        if let Some(seen) = contents.get_mut(name.as_str()) {
+            let digest: Vec<u8> = row.try_get("digest")?;
+            if *seen.get_or_insert_with(|| digest.clone()) != digest {
+                conflict = Some(name);
+            }
+        }
+    }
+    Ok(match missing.first() {
+        Some(snapshot) => Some(PlanLoss::Snapshot((*snapshot).to_owned())),
+        None => conflict.map(PlanLoss::Conflict),
+    })
+}
+
 /// The facts of one stream, only from live, not failed and not quarantined snapshots.
 pub async fn load_chain(
     state: &AppState,
@@ -1047,21 +1161,7 @@ pub async fn load_chain(
         .await?
         .unwrap_or(0);
 
-    let odd_size: HashSet<String> = if seg_size == 0 {
-        HashSet::new()
-    } else {
-        let sql = format!(
-            "{} AND f.kind IN ('segment', 'partial') AND f.size <> $4",
-            live_rows("DISTINCT f.snapshot_id", "pg_wal_files")
-        );
-        bind(sql)
-            .bind(db(seg_size)?)
-            .fetch_all(pool)
-            .await?
-            .iter()
-            .map(|row| row.try_get("snapshot_id"))
-            .collect::<Result<_, _>>()?
-    };
+    let odd_size = odd_sized(state, repository_id, host_id, &text, seg_size).await?;
 
     let sql = format!(
         "{} ORDER BY f.snapshot_id",
