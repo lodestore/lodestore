@@ -1178,7 +1178,7 @@ struct TimeTally {
 fn check_time_seed(seed: u64, tally: &TimeTally) {
     let mut h = chain_from_seed(seed);
     let known = bend_lines(&mut h, seed);
-    let commits = keep_time(&mut h, seed);
+    let commits = keep_time(&mut h, seed, false);
     let facts = &h.facts;
     let histories = histories_of(&h);
     let cap = |batch: u32| {
@@ -1259,6 +1259,114 @@ fn pg_chain_time_plan_holds_no_later_commit() {
     ];
     for (name, counter, floor) in counters {
         println!("pg_chain_props time counters: {name}={}", get(counter));
+        assert!(
+            get(counter) >= floor,
+            "the generator stopped producing `{name}`: {}",
+            get(counter)
+        );
+    }
+}
+
+#[derive(Default)]
+struct HonestTally {
+    planned: AtomicUsize,
+    /// An older base would have been a restore of the same moment.
+    several: AtomicUsize,
+    in_doubt: AtomicUsize,
+}
+
+fn check_honest_seed(seed: u64, tally: &HonestTally) {
+    let mut h = chain_from_seed(seed);
+    let known = bend_lines(&mut h, seed);
+    keep_time(&mut h, seed, true);
+    let facts = &h.facts;
+    let subject = Subject {
+        files: files_of(&h),
+        histories: histories_of(&h),
+        h: &h,
+    };
+    let seg = facts.seg_size;
+
+    for tli in all_tlis(facts) {
+        let Some(path) = path_of(facts, tli) else {
+            continue;
+        };
+        let closed = |segno: u64| {
+            let on = path.iter().rev().find(|p| p.1 <= segno)?.0;
+            let mut files = facts.segments.iter();
+            let file = files.find(|s| s.tli == on && s.segno == segno)?;
+            Some(file.mtime_ms)
+        };
+        // Every base that restores on the line, with the moments it is good
+        // for: from its end, past the millisecond and the second its times are
+        // cut to, to the close of the last file of its replay.
+        let bases: Vec<_> = facts
+            .bases
+            .iter()
+            .filter(|b| b.complete)
+            .filter_map(|b| {
+                let EndLookup::One(end) = end_of(facts, b) else {
+                    return None;
+                };
+                let (files, histories) = (&subject.files, &subject.histories);
+                let to = replay_end(seg, files, histories, b, end, tli)?;
+                let last = segno_of(Lsn(to.0 - 1), seg);
+                let ended = closed(segno_of(Lsn(end.stop_lsn.0 - 1), seg))?;
+                let from = (ended + 1).max(end.stop_time_ms? + 1000);
+                Some((b, end.stop_lsn, from, closed(last)?, last))
+            })
+            .collect();
+        let times: BTreeSet<i64> = bases
+            .iter()
+            .flat_map(|b| [b.2, b.2 + 1, b.3 - 1, b.3])
+            .collect();
+        for t in times {
+            let good = || bases.iter().filter(|b| b.2 <= t && t <= b.3);
+            let Some(newest) = good().map(|b| b.1).max() else {
+                continue;
+            };
+            let ctx = format!("seed {seed}, timeline {tli}, time {t}");
+            match plan_target(facts, &known, Some(tli), &Target::Time(t)) {
+                Ok(plan) => {
+                    bump(&tally.planned);
+                    // A newer one is as good: that it holds no later commit is
+                    // what the test above checks.
+                    assert!(plan.stop_lsn >= newest, "{ctx}: an older base: {plan:?}");
+                    if good().any(|b| b.1 < newest) {
+                        bump(&tally.several);
+                    }
+                }
+                Err(TargetRefusal::HistoryInDoubt { .. }) => {
+                    bump(&tally.in_doubt);
+                    for (base, _, _, _, last) in good() {
+                        let past = doubted(facts, tli, base, *last);
+                        assert!(!past.is_empty(), "{ctx}: base {} is sound", base.id);
+                    }
+                }
+                Err(why) => panic!("{ctx}: refused as {why:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+/// When every clock is right, a moment the archive covers is not refused, and
+/// its restore starts from the newest base that had ended by then.
+fn pg_chain_time_plan_takes_the_newest_base_of_honest_clocks() {
+    let tally = HonestTally::default();
+    runner(4096)
+        .run(&any::<u64>(), |seed| {
+            check_honest_seed(seed, &tally);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    let counters = [
+        ("planned", &tally.planned, 4000),
+        ("several", &tally.several, 1000),
+        ("in_doubt", &tally.in_doubt, 5),
+    ];
+    for (name, counter, floor) in counters {
+        println!("pg_chain_props honest counters: {name}={}", get(counter));
         assert!(
             get(counter) >= floor,
             "the generator stopped producing `{name}`: {}",

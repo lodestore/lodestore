@@ -2325,7 +2325,8 @@ pub mod oracle {
     /// and its file says so; a few copies say later or nothing. `STOP TIME` is
     /// cut to the second and often read in a wrong zone or not at all. The
     /// server verified the batches by a clock of its own, often far behind.
-    pub fn keep_time(h: &mut Hostile, seed: u64) -> Vec<Commit> {
+    /// With `honest`, every time is there and right.
+    pub fn keep_time(h: &mut Hostile, seed: u64, honest: bool) -> Vec<Commit> {
         const HOUR: i64 = 3_600_000;
         let mut r = Rng(seed ^ 0x3C6E_F372_FE94_F82B);
         let seg_size = h.facts.seg_size;
@@ -2361,13 +2362,14 @@ pub mod oracle {
                 commit(s.tli, Lsn(start.0 + r.below(end.0.saturating_sub(start.0))));
             }
             s.mtime_ms = match r.below(100) {
+                _ if honest => clock(s.tli, end),
                 0..5 => clock(s.tli, end) + r.below(HOUR as u64) as i64,
                 5..8 => i64::MAX,
                 _ => clock(s.tli, end),
             };
         }
         for b in &mut h.facts.batches {
-            b.time_cap_ms = if r.chance(50) {
+            b.time_cap_ms = if honest || r.chance(50) {
                 top + r.below(60_000) as i64
             } else {
                 clock(1, Lsn(0)) + r.below(top.abs_diff(clock(1, Lsn(0)))) as i64
@@ -2384,6 +2386,7 @@ pub mod oracle {
             let stop = stop - stop.rem_euclid(1000);
             let zone = HOUR * (1 + r.below(3) as i64);
             e.stop_time_ms = match r.below(100) {
+                _ if honest => Some(stop),
                 0..15 => Some(stop - zone),
                 15..25 => Some(stop + zone),
                 25..35 => None,
