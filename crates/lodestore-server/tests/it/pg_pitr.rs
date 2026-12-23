@@ -9,7 +9,7 @@ use crate::pg_window::{
     Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_facts, wal_file,
 };
 
-use lodestore_format::pg_physical::{Lsn, backup_file_name, walfile_name};
+use lodestore_format::pg_physical::{HistoryEntry, Lsn, backup_file_name, walfile_name};
 use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::LocalFsStore;
@@ -22,7 +22,9 @@ use lodestore_proto::agent::v1::{
     JobAccepted, JobFinished, JobOutcome, JobPhase, JobPhaseKind, JobRejected, PgPitrAction,
     PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind, RestoreSpec, RestoreStats,
 };
-use lodestore_server::catalog::pg_chain::{self, BackupRow, BaseFacts, Derived, WalFacts, WalFile};
+use lodestore_server::catalog::pg_chain::{
+    self, BackupRow, BaseFacts, Derived, HistoryRow, WalFacts, WalFile,
+};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
@@ -1007,6 +1009,75 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
     }
 }
 
+/// Number 2 was given out twice, and timelines 3 and 4 follow the first life of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_reused_timeline_number_stops_only_what_needs_its_wal() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        forked(&mut env).await;
+        let forks = [(1, 10), (2, 12), (3, 14)].map(|(parent_tli, segno)| HistoryEntry {
+            parent_tli,
+            switch_lsn: Lsn(segno * SEG + 0x100),
+            reason: "no recovery target specified".into(),
+        });
+        for (n, tli, entries) in [
+            (1u8, 2, forks[..1].to_vec()),
+            (
+                2,
+                2,
+                vec![HistoryEntry {
+                    switch_lsn: Lsn(10 * SEG + 0x900),
+                    ..forks[0].clone()
+                }],
+            ),
+            (3, 3, forks[..2].to_vec()),
+            (4, 4, forks.to_vec()),
+        ] {
+            let id = format!("{n:064x}");
+            let source = format!("postgres-wal/{SYSID}");
+            snapshot_row(&env.pg.ts, &env.pg.repo, &env.pg.host.id, &id, &source, T0).await;
+            let derived = Derived::Wal(WalFacts {
+                sysid: SYSID,
+                files: vec![wal_file(&format!("{tli:08X}.history"), [n; 32])],
+                histories: vec![HistoryRow {
+                    tli,
+                    digest: [n; 32],
+                    entries,
+                }],
+                backups: Vec::new(),
+            });
+            let state = env.pg.ts.state();
+            pg_chain::store_facts(state, &env.pg.repo, &env.pg.host.id, &id, T0, &derived)
+                .await
+                .unwrap();
+        }
+        env.pg.wal(2, &[10, 11], &[]).await;
+        env.pg.wal(3, &[12, 13], &[]).await;
+        env.pg.wal(4, &[14, 15], &[]).await;
+        let latest = json!({ "kind": "latest", "timeline": 4 });
+        let message = env.message(latest.clone(), "pitr_history_in_doubt").await;
+        for part in ["00000002.history", "a base backup taken after"] {
+            assert!(message.contains(part), "[{name}] {part}: {message}");
+        }
+
+        let fresh = cluster_base(&env.pg, 16, 4).await;
+        let end = (start_in(16), start_in(16) + 0x200);
+        env.pg.wal(4, &[16, 17], &[end]).await;
+        let job = env.accepted(latest).await;
+        assert_eq!(env.spec(&job).await.snapshot_id, fresh, "[{name}]");
+        let window = env.pg.window().await;
+        let usable: Vec<_> = window["timelines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["usable"].as_bool().unwrap())
+            .collect();
+        assert_eq!(usable, [true, false, true, true], "[{name}] {window}");
+        env.pg.ts.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_pitr_names_why_a_target_is_not_reached() {
     for backend in backends() {
@@ -1201,6 +1272,7 @@ fn pg_pitr_every_refusal_is_documented() {
         "pitr_timeline_ambiguous",
         "pitr_latest_before_gap",
         "pitr_unknown_timeline",
+        "pitr_history_in_doubt",
         "pitr_target_in_gap",
         "pitr_target_outside_window",
         "pitr_base_not_restorable",

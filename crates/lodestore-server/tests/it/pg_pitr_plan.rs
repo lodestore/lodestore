@@ -686,6 +686,31 @@ async fn pg_pitr_plan_a_split_history_off_the_line_does_not_stop_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_split_history_of_a_timeline_without_files_does_not_stop_it() {
+    for backend in backends() {
+        let env = env(&backend).await;
+        env.base().await;
+        let mut parent = segments(1, &[3, 4, 5]);
+        parent.push(backup_file());
+        // timeline 2 began and ended in segment 6, which timeline 3 has
+        let (from, to) = (Lsn(6 * SEG + 0x100), Lsn(6 * SEG + 0x200));
+        let line = format!("1\t{from}\tone\n2\t{to}\tone\n").into_bytes();
+        env.wal(vec![
+            batch(parent),
+            batch(vec![history(2, 1, from.0, "one")]),
+            batch(vec![history(2, 1, from.0, "another")]),
+            batch(vec![("00000003.history".to_owned(), line)]),
+            batch(segments(3, &[6, 7])),
+        ])
+        .await;
+        let job = env.job(json!({ "kind": "latest", "timeline": 3 })).await;
+        assert_eq!(env.plan(&job).await.path, [1, 2, 3]);
+        env.whole(&job).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_pitr_plan_a_split_history_on_the_line_loses_the_plan() {
     for backend in backends() {
         let env = env(&backend).await;

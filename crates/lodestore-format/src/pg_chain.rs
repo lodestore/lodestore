@@ -103,9 +103,10 @@ pub struct ChainFacts {
 }
 
 /// A timeline the facts mention. `usable` is false when its `.history` is
-/// missing, malformed, given twice with different digests, when that of an
-/// ancestor is one of the last two or tells another past, or when the stream
-/// has more than [`MAX_TIMELINES`] timelines.
+/// missing, malformed, given twice with different digests or the stream has
+/// more than [`MAX_TIMELINES`] timelines. The files of its ancestors do not
+/// count: PostgreSQL reads only that of the target. [`plan_target`] looks at
+/// those a plan depends on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineInfo {
     pub tli: u32,
@@ -269,6 +270,13 @@ pub enum TargetRefusal {
     InGap(Gap),
     OutsideWindow,
     BaseNotRestorable,
+    /// The base backup or a file of the line is of timeline `tli`, whose own
+    /// `.history` exists with two contents or tells another past than that of
+    /// the timeline restored to: its number was given out twice, and which of
+    /// the two the WAL is from cannot be told.
+    HistoryInDoubt {
+        tli: u32,
+    },
     TooLarge {
         files: u64,
     },
@@ -398,20 +406,6 @@ fn valid_history(tli: u32, entries: &[HistoryEntry]) -> bool {
         last = Some(e);
     }
     true
-}
-
-/// Whether `entries` agree with the `.history` files of the ancestors they
-/// name: PostgreSQL begins the file of a timeline with a copy of its parent's.
-/// `hist` holds the lower timelines, checked before, so the nearest ancestor
-/// with a file stands for those above it.
-fn agrees_with_ancestors(hist: &BTreeMap<u32, Hist>, entries: &[HistoryEntry]) -> bool {
-    let mut parents = entries.iter().enumerate().rev();
-    parents
-        .find_map(|(i, e)| Some((i, hist.get(&e.parent_tli)?)))
-        .is_none_or(|(i, parent)| match parent {
-            Hist::Entries(parent) => entries.get(..i) == Some(parent.as_slice()),
-            Hist::Bad => false,
-        })
 }
 
 fn segno_fits(segno: u64, seg_size: u64) -> bool {
@@ -554,10 +548,7 @@ impl Index {
             let same = group
                 .iter()
                 .all(|h| h.digest == first.digest && h.entries == first.entries);
-            let state = if same
-                && valid_history(first.tli, &first.entries)
-                && agrees_with_ancestors(&hist, &first.entries)
-            {
+            let state = if same && valid_history(first.tli, &first.entries) {
                 Hist::Entries(first.entries.clone())
             } else {
                 Hist::Bad
@@ -648,6 +639,26 @@ impl Index {
             _ => return None,
         };
         Some(path_by(tli, entries, self.seg_size))
+    }
+
+    /// The positions in `path` of the timelines whose own `.history` exists
+    /// with two contents or is not what that of the last one begins with.
+    /// PostgreSQL begins the file of a timeline with a copy of its parent's,
+    /// so such a number was given out twice.
+    fn in_doubt(&self, path: &[PathElem]) -> Vec<usize> {
+        let line = match path.last().and_then(|p| self.hist.get(&p.tli)) {
+            Some(Hist::Entries(line)) => line.as_slice(),
+            _ => &[],
+        };
+        let ancestors = path.iter().take(line.len()).enumerate();
+        ancestors
+            .filter(|(i, p)| match self.hist.get(&p.tli) {
+                Some(Hist::Entries(own)) => line.get(..*i) != Some(own.as_slice()),
+                Some(Hist::Bad) => true,
+                None => false,
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     fn timeline_infos(&self) -> Vec<TimelineInfo> {
@@ -1148,6 +1159,21 @@ pub fn plan_target(
         return Err(TargetRefusal::LatestBeforeGap(gap));
     }
 
+    let in_doubt = ix.in_doubt(&eval.path);
+    // The first timeline in doubt that gives `b` or a file of its recovery.
+    let doubt = |b: &BaseInfo, stop: Lsn| {
+        let end = match target {
+            Target::Immediate => end_segment(stop, ix.seg_size).unwrap_or(run.last),
+            _ => run.last,
+        };
+        in_doubt.iter().find_map(|&i| {
+            let p = eval.path.get(i)?;
+            let next = eval.path.get(i + 1)?.begin_seg;
+            let read =
+                p.begin_seg < next && next > segno_of(b.start, ix.seg_size) && p.begin_seg <= end;
+            (read || p.tli == b.start_tli).then_some(p.tli)
+        })
+    };
     let restorable = ix
         .bases
         .iter()
@@ -1160,10 +1186,15 @@ pub fn plan_target(
         Target::Time(t) => restorable
             .filter(|(b, _)| ended_by(b, t))
             .max_by_key(newest),
-        Target::Name => restorable.min_by_key(newest),
+        // The oldest, and one that is refused only when there is no other.
+        Target::Name => restorable.min_by_key(|c| (doubt(c.0, c.1).is_some(), newest(c))),
         Target::Latest { .. } | Target::Immediate => restorable.max_by_key(newest),
     };
+    // The newest base depends on the fewest timelines of all.
     let (base, stop_lsn) = base.ok_or(TargetRefusal::BaseNotRestorable)?;
+    if let Some(tli) = doubt(base, stop_lsn) {
+        return Err(TargetRefusal::HistoryInDoubt { tli });
+    }
 
     let (last, end_lsn, end_time_ms) = match target {
         Target::Immediate => (
@@ -1754,14 +1785,9 @@ pub mod oracle {
             .collect()
     }
 
-    fn one_file(copies: &[&HistoryFact]) -> bool {
-        copies.iter().all(|f| f.digest == copies[0].digest)
-    }
-
     /// The `.history` files of a chain that exist as one file: a name given
-    /// twice with two digests is no file. The archive also refuses a history
-    /// that does not begin with every copy of the history of each ancestor,
-    /// which PostgreSQL does not look at.
+    /// twice with two digests is no file. PostgreSQL reads that of the target
+    /// alone, so they are not compared with each other.
     pub fn histories_of(h: &Hostile) -> Vec<(u32, Vec<HistoryEntry>)> {
         let mut by_tli: BTreeMap<u32, Vec<&HistoryFact>> = BTreeMap::new();
         for f in &h.facts.histories {
@@ -1769,19 +1795,7 @@ pub mod oracle {
         }
         by_tli
             .into_iter()
-            .filter(|(_, v)| one_file(v))
-            .filter(|(_, v)| {
-                let entries = &v[0].entries;
-                entries.iter().enumerate().all(|(i, e)| {
-                    let copies: Vec<&HistoryFact> = h
-                        .facts
-                        .histories
-                        .iter()
-                        .filter(|f| f.tli == e.parent_tli && f.tli >= 2)
-                        .collect();
-                    one_file(&copies) && copies.iter().all(|f| f.entries == entries[..i])
-                })
-            })
+            .filter(|(_, v)| v.iter().all(|f| f.digest == v[0].digest))
             .map(|(tli, v)| (tli, v[0].entries.clone()))
             .collect()
     }

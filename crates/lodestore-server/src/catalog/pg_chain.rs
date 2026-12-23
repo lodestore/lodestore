@@ -1085,7 +1085,7 @@ pub async fn lost_from_plan(
     let text = sysid.to_string();
     let sql = format!(
         "{} AND f.snapshot_id = $4",
-        live_rows("f.snapshot_id", "pg_base_backups")
+        live_rows("f.start_tli", "pg_base_backups")
     );
     let live_base = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(repository_id)
@@ -1094,14 +1094,19 @@ pub async fn lost_from_plan(
         .bind(base)
         .fetch_optional(&state.db.pool)
         .await?;
-    if live_base.is_none() {
+    let Some(live_base) = live_base else {
         return Ok(Some(PlanLoss::Base));
-    }
+    };
 
-    let line: HashSet<String> = plan
-        .path
-        .iter()
-        .map(|tli| format!("{tli:08X}.history"))
+    // as the planner: the timeline restored to and those the base and the segments are of
+    let base_tli = u32::try_from(live_base.try_get::<i64, _>("start_tli")?)?;
+    let files = plan.wal.iter().flat_map(|batch| &batch.files);
+    let line: HashSet<String> = files
+        .filter(|name| !name.ends_with(".history"))
+        .filter_map(|name| name.get(..8).map(str::to_owned))
+        .chain(plan.path.last().map(|tli| format!("{tli:08X}")))
+        .chain([format!("{base_tli:08X}")])
+        .map(|tli| format!("{tli}.history"))
         .collect();
     let mut contents: HashMap<&str, Option<Vec<u8>>> = plan
         .wal
@@ -1995,8 +2000,7 @@ pub struct TimelineDto {
     pub parent: Option<u32>,
     /// Where the timeline split off its parent, like `0/5000000`.
     pub switch_lsn: Option<String>,
-    /// False when its `.history` file is missing, does not read, has two contents or does not agree
-    /// with that of an earlier timeline.
+    /// False when its `.history` file is missing, does not read or has two contents.
     pub usable: bool,
 }
 

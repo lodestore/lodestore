@@ -200,7 +200,9 @@ A second line of WAL comes from:
 - an old primary that wrote WAL after the fork, also before `pg_rewind`;
 - a cluster restored in place into the same data folder;
 - the agent [moved to a new data folder](#the-spool-and-the-batches) with the same system identifier;
-- a lost `.history` file. A timeline without a usable one cannot be chosen. A file is also not usable when it was archived with two contents, or when it does not agree with the `.history` file of an earlier timeline on its line.
+- a lost `.history` file. A timeline without a usable one cannot be chosen. A file that was archived with two contents is not usable either.
+
+A timeline number can be given out twice, for example when a tool restores the cluster in place and does not see the archived `.history` files. The archive then has two pasts for that number: its `.history` file has two contents, or contradicts that of a later timeline. The WAL of the two cannot be told apart, so a restore that needs WAL of that timeline, or a base backup taken on it, is refused with `pitr_history_in_doubt`. Later timelines stay usable: take a base backup, and every target after it can be restored.
 
 The most common case is a restored copy that was made the working cluster with the same archive. WAL batches are never forgotten, so every later restore needs the timeline, and a new base backup does not change that.
 
@@ -292,7 +294,8 @@ No job is created; the dialog or the API says why.
 | `pitr_base_not_restorable` | No base backup has the WAL it needs for this target | Choose a later target, or wait for a base backup and its WAL |
 | `pitr_latest_before_gap` | The archive goes on after a hole | [Accept the hole](#a-hole-before-the-end-of-the-archive) or choose an earlier target |
 | `pitr_timeline_ambiguous` | The archive holds more than one line of WAL, or a newer timeline has left the one the server would take | Choose the [timeline](#timelines) |
-| `pitr_unknown_timeline` | The timeline has no usable `.history` file: it is missing, has two contents or contradicts that of an earlier timeline | Choose another timeline |
+| `pitr_unknown_timeline` | The timeline has no usable `.history` file: it is missing, does not read or has two contents | Choose another timeline |
+| `pitr_history_in_doubt` | The restore needs WAL of a timeline whose [number was given out twice](#timelines) | Choose a target after a base backup taken on a later timeline |
 | `pitr_archive_not_read` | The server has not read every snapshot yet, or a WAL batch has waited for its check for more than 10 minutes | [Wait](#when-the-server-has-not-read-the-archive-yet) and try again |
 | `pitr_plan_too_large` | The restore needs more than a million WAL files | Take a new base backup and restore to a target after it |
 | `pitr_other_repository` | The target host writes to another repository | Choose a host of the same repository |
@@ -339,7 +342,7 @@ Four alerts watch the archive of each cluster, see [Alerts and notifications](/d
 
 ## Retention
 
-Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed, stored with two contents or in conflict with that of an earlier timeline), no base backup of the cluster is forgotten. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
+Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed or stored with two contents), no base backup of the cluster is forgotten. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
 
 The base backup that a restore is using is not forgotten, by retention or by `DELETE /api/v1/snapshots/{id}`, until the job ends. A job that hangs holds it until you cancel the job; the refusal names the job.
 
