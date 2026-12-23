@@ -831,7 +831,7 @@ mod real {
         use lodestore_agent::jobs::JobHub;
         use lodestore_agent::jobs::pg_pitr::launch::confinement_args;
         use lodestore_agent::jobs::pg_pitr::prove::wal_end;
-        use lodestore_agent::jobs::pg_pitr::record::PitrRecords;
+        use lodestore_agent::jobs::pg_pitr::record::{PitrRecords, stop_unfinished};
         use lodestore_agent::jobs::restore::{
             PlanError, PlanSource, RestoreOptions, execute_with, run_restore_with,
         };
@@ -840,8 +840,8 @@ mod real {
         use lodestore_proto::agent::v1::restore_spec::Target;
         use lodestore_proto::agent::v1::server_message::Body as ServerBody;
         use lodestore_proto::agent::v1::{
-            JobCancel, JobFinished, JobOutcome, JobPhaseKind, PgPitrResult, PgPitrState,
-            RestorePlanBatch, RestoreSpec,
+            JobCancel, JobFinished, JobFinishedAck, JobOutcome, JobPhaseKind, PgPitrResult,
+            PgPitrState, RestorePlanBatch, RestoreSpec,
         };
         use prost::Message;
         use tokio_util::sync::CancellationToken;
@@ -2024,13 +2024,14 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
-        async fn pitr_systemd_red_disk_fills_up_while_sql_hangs() {
+        async fn pitr_systemd_red_disk_fills_up_while_nothing_answers() {
             if !systemd_root() {
                 return;
             }
             let source = source_that_bloats();
             let mut bed = two_segments_bed(&source, 18);
             hang_sql(&mut bed);
+            no_answer(&mut bed, "[2-9]*|1?*");
             assert_stopped_before_the_disk_is_full(&mut bed).await;
         }
 
@@ -2075,6 +2076,25 @@ mod real {
                      -c recovery_prefetch=off) ;;"
                 ),
             )
+        }
+
+        /// A `systemctl` that gives no answer to the questions for the state of
+        /// the copy that `which` matches, until it is told to stop the copy.
+        /// The start of the copy asks the first one.
+        fn no_answer(bed: &mut JobBed, which: &str) {
+            let ctl = bed.base.path().join("systemctl");
+            let (count, told) = (bed.base.path().join("asked"), bed.base.path().join("told"));
+            let script = format!(
+                "#!/bin/bash\ncase \"$*\" in\n  *ActiveState*|is-active*)\n    \
+                 n=$(($(cat {count} 2>/dev/null || echo 0) + 1)); echo $n > {count}\n    \
+                 [ -e {told} ] || case $n in {which}) exec sleep 60 ;; esac ;;\n  \
+                 stop*|kill*) touch {told} ;;\nesac\nexec systemctl \"$@\"\n",
+                count = count.display(),
+                told = told.display(),
+            );
+            fs::write(&ctl, script).unwrap();
+            fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+            bed.options.pitr.systemd.ctl = ctl;
         }
 
         impl Source {
@@ -2182,6 +2202,93 @@ mod real {
             let message = bed.refused_and_kept(&run, "pitr_left_recovery");
             assert!(message.contains("Promote"), "{message}");
             assert!(message.contains("another base backup"), "{message}");
+
+            // The log is enough: the copy is open for writes meanwhile.
+            let mut bed = JobBed::new(&source, 58, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            hang_sql(&mut bed);
+            let run = bed.run().await;
+            bed.refused_and_kept(&run, "pitr_left_recovery");
+            let log = bed.log();
+            let open = logged_at(&log, "shutdown request") - logged_at(&log, "recovery complete");
+            assert!(open < 6_000, "open for {open} ms\n{log}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_target_database_postgres_takes_no_connections() {
+            if !systemd_root() {
+                return;
+            }
+            let mut source = Source::new();
+            let run = |sql: &str| source.pg.psql("template1", sql);
+            run("ALTER DATABASE postgres ALLOW_CONNECTIONS false");
+            source.mark = run("SELECT pg_current_wal_insert_lsn()");
+            run("ALTER DATABASE postgres ALLOW_CONNECTIONS true");
+            source.close_segment();
+            for (n, action, state) in [
+                (59, PgPitrAction::Promote, PgPitrState::Promoted),
+                (61, PgPitrAction::Pause, PgPitrState::Paused),
+            ] {
+                let mut bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, action);
+                bed.options.pitr.stall = Duration::from_secs(8);
+                bed.options.pitr.finish = Duration::from_secs(8);
+                let result = bed.succeeded(&bed.run().await);
+                assert_eq!(result.state(), state);
+                assert!(
+                    bed.log().contains("not currently accepting"),
+                    "{}",
+                    bed.log()
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_promoted_copy_that_does_not_answer() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 62, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+            bed.options.pitr.stall = Duration::from_secs(5);
+            clients_with_psql(&mut bed, "exit 2");
+            // What keeps the checkpointer of the copy at work.
+            let writes = async {
+                let port = bed.options.pitr.first_port.to_string();
+                let until = Instant::now() + Duration::from_secs(90);
+                while Instant::now() < until {
+                    let _ = tokio::process::Command::new(newest_bin().join("psql"))
+                        .args(["-X", "-q", "-d", "postgres", "-U", &source.pg.account])
+                        .arg("-h")
+                        .arg(bed.dir().join("run"))
+                        .args([
+                            "-p",
+                            &port,
+                            "-c",
+                            "INSERT INTO t VALUES (9)",
+                            "-c",
+                            "CHECKPOINT",
+                        ])
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            let run = tokio::select! {
+                run = bed.run() => run,
+                () = writes => panic!("waits without an end:\n{}", bed.log()),
+            };
+            let message = bed.refused_and_kept(&run, "pitr_stalled");
+            assert!(message.contains("finished recovery"), "{message}");
+            // The checkpoint that ends recovery is over before the time runs.
+            let log = bed.log();
+            let at = |what: &str| {
+                log.find(what)
+                    .unwrap_or_else(|| panic!("no {what}:\n{log}"))
+            };
+            assert!(at("archive recovery complete") < at("checkpoint starting: end-of-recovery"));
+            assert!(at("checkpoint complete") < at("ready to accept connections"));
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -2248,6 +2355,37 @@ mod real {
                 took > 2 * i64::try_from(stall.as_millis()).unwrap(),
                 "replay took {took} ms and proves nothing\n{log}"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_target_systemd_that_does_not_answer_for_a_while() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 63, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            no_answer(&mut bed, "2|3");
+            let result = bed.succeeded(&bed.run().await);
+            assert_eq!(result.state(), PgPitrState::Paused);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_systemd_that_never_answers_again() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 64, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            bed.options.pitr.stall = Duration::from_secs(9);
+            no_answer(&mut bed, "[2-9]*|1?*");
+            let run = bed.run().await;
+            // The copy paused at the target and says so: no proof without
+            // word that its unit runs.
+            assert!(bed.log().contains("pausing at the end of recovery"));
+            let message = bed.refused_and_kept(&run, "pitr_stalled");
+            assert!(message.contains("systemd"), "{message}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -2599,7 +2737,7 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
-        async fn pitr_systemd_cancel_during_replay_while_sql_hangs() {
+        async fn pitr_systemd_cancel_during_replay_while_nothing_answers() {
             if !systemd_root() {
                 return;
             }
@@ -2607,6 +2745,7 @@ mod real {
             let mut bed = JobBed::new(&source, 44, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
             bed.stand_still();
             hang_sql(&mut bed);
+            no_answer(&mut bed, "[2-9]*|1?*");
             let hub = bed.hub();
             let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
             bed.wait_replaying().await;
@@ -2740,6 +2879,45 @@ mod real {
                 stop.cancel();
                 retries.await.unwrap();
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_agent_start_leaves_a_copy_whose_proof_was_not_written() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let bed = JobBed::new(&source, 65, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let records = PitrRecords::new(&bed.paths);
+            let hub = bed.hub();
+            let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while records.load(&bed.job_id).is_none() {
+                assert!(Instant::now() < deadline, "no record");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Nothing can be written any more, as on a full disk: neither the
+            // record nor the job.
+            for dir in [bed.paths.pitr_dir(), bed.paths.jobs_dir()] {
+                fs::create_dir_all(dir.join(format!(".{}.json.tmp/full", bed.job_id))).unwrap();
+            }
+            let (done, _) = wait_all(&hub, &bed.job_id).await;
+            assert_eq!(done.outcome, JobOutcome::Succeeded as i32);
+            let record = records.load(&bed.job_id).expect("a record");
+            assert_eq!(record.proved, None, "it was written after all");
+            hub.handle(ServerBody::JobFinishedAck(JobFinishedAck {
+                job_id: bed.job_id.clone(),
+            }));
+            assert_eq!(hub.reports(), []);
+            drop(hub);
+
+            let left = stop_unfinished(&bed.paths).await;
+            JobHub::open_after(&bed.paths, "pitr", &left).unwrap();
+            assert!(active(&bed.unit), "{}", bed.log());
+            let result = done.restore.unwrap().pitr.unwrap();
+            assert_eq!(bed.rows(result.port), "1,2,3");
+            assert_eq!(records.load(&bed.job_id), None);
         }
 
         #[tokio::test(flavor = "multi_thread")]

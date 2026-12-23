@@ -347,7 +347,11 @@ impl PitrDir {
     }
 
     /// The folders above `top` are taken on trust; only tests pass one.
-    fn create_below(top: &Path, path: &Path, account: &Account) -> Result<PitrDir, Refused> {
+    pub(super) fn create_below(
+        top: &Path,
+        path: &Path,
+        account: &Account,
+    ) -> Result<PitrDir, Refused> {
         let (parent, name) = split(path)?;
         let parent = open_parents(top, parent, account, true)?
             .ok_or_else(|| not_allowed(path, "has no parent folder"))?;

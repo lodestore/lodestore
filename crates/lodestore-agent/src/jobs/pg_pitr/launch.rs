@@ -16,6 +16,10 @@ use crate::jobs::valid_id;
 pub const STOP_WITHIN: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
+/// How often systemd is asked whether a unit name is free when it does not
+/// answer, and how long the agent waits in between.
+const CHECK_TRIES: u32 = 5;
+const CHECK_PAUSE: Duration = Duration::from_secs(1);
 const UNIT_PREFIX: &str = "lodestore-pitr-";
 const LOG: &str = "postgres.log";
 const MAX_MOUNTINFO: u64 = 4 << 20;
@@ -172,10 +176,16 @@ pub fn supervisor_ready(systemd: &Systemd) -> Result<(), StartError> {
 /// Refuses a unit name systemd already knows, also one that failed: the unit
 /// may be the finished copy of another job, and a start that fails is stopped.
 pub async fn unused(unit: &str, systemd: &Systemd) -> Result<(), StartError> {
-    let show = systemd
-        .show(unit, "LoadState")
-        .await
-        .map_err(|e| refuse(START_FAILED, e))?;
+    let mut show = systemd.show(unit, "LoadState").await;
+    // A reload of systemd or a stalled disk may hold the answer up.
+    for _ in 1..CHECK_TRIES {
+        if show.is_ok() {
+            break;
+        }
+        tokio::time::sleep(CHECK_PAUSE).await;
+        show = systemd.show(unit, "LoadState").await;
+    }
+    let show = show.map_err(|e| refuse(START_FAILED, e))?;
     if property(&show, "LoadState") == "not-found" {
         return Ok(());
     }
@@ -511,13 +521,11 @@ impl Cluster {
             .await
             .map_err(|e| refuse(START_FAILED, format!("systemd-run: {e}")))?;
         // `systemd-run` also succeeds when the process did not start.
-        let state = self
-            .systemd
-            .show(&self.unit, "ActiveState")
-            .await
-            .map_err(|e| refuse(START_FAILED, e))?;
-        if ran.code == Some(0) && matches!(property(&state, "ActiveState"), "active" | "activating")
-        {
+        // Without an answer whoever waits for recovery asks again.
+        let state = self.systemd.show(&self.unit, "ActiveState").await;
+        let down =
+            state.is_ok_and(|s| !matches!(property(&s, "ActiveState"), "active" | "activating"));
+        if ran.code == Some(0) && !down {
             return Ok(());
         }
         Err(self
@@ -526,20 +534,15 @@ impl Cluster {
             .await)
     }
 
-    pub async fn running(&self) -> bool {
-        matches!(
-            self.systemd
-                .ctl(&["is-active", "--quiet", &self.unit])
-                .await,
-            Ok(Ran { code: Some(0), .. })
-        )
-    }
-
-    /// True only once systemd says nothing of the unit runs; unlike
-    /// [`Cluster::running`], not when it cannot be asked.
-    pub async fn ended(&self) -> bool {
-        let show = self.systemd.show(&self.unit, "ActiveState").await;
-        show.is_ok_and(|s| matches!(property(&s, "ActiveState"), "inactive" | "failed"))
+    /// Whether the unit runs. `None` is no answer: systemd cannot be asked
+    /// now, or the unit is between two states.
+    pub async fn running(&self) -> Option<bool> {
+        let show = self.systemd.show(&self.unit, "ActiveState").await.ok()?;
+        match property(&show, "ActiveState") {
+            "active" | "reloading" => Some(true),
+            "inactive" | "failed" => Some(false),
+            _ => None,
+        }
     }
 
     pub async fn main_pid(&self) -> Option<u32> {
@@ -710,6 +713,11 @@ mod tests {
             ("echo LoadState=masked", false),
             ("exit 0", false),
             ("exit 1", false),
+            // No answer at first, as during a reload of systemd.
+            (
+                "[ -e \"$0.asked\" ] || { touch \"$0.asked\"; exit 1; }; echo LoadState=not-found",
+                true,
+            ),
         ] {
             std::fs::write(&ctl, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -986,7 +986,11 @@ impl JobHub {
         let Some(e) = st.jobs.get_mut(id) else {
             return;
         };
-        if e.finished.is_some() {
+        if let Some(done) = &e.finished {
+            // The server names the job again after the next connect.
+            if e.record.kind == KIND_RESTORE && !pg_pitr::settle(&self.paths, id, done) {
+                return;
+            }
             st.jobs.remove(id);
             self.store.remove(id);
         } else if forget {
@@ -1100,11 +1104,11 @@ impl JobHub {
         e.progress = None;
         let restore = e.record.kind == KIND_RESTORE;
         if e.forget {
-            if restore {
-                pg_pitr::settle(&self.paths, id, &finished);
+            // Left as unfinished, the job has the next start stop the copy.
+            if !restore || pg_pitr::settle(&self.paths, id, &finished) {
+                self.store.remove(id);
             }
             st.jobs.remove(id);
-            self.store.remove(id);
             return;
         }
         e.record.state = FINISHED.into();

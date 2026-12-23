@@ -108,6 +108,11 @@ impl JobStore {
         write_json_file(&self.file(&record.job_id, "json"), record)
     }
 
+    /// Whether there is a job, also one that cannot be read.
+    pub fn has(&self, id: &str) -> bool {
+        self.file(id, "json").try_exists().unwrap_or(true)
+    }
+
     pub fn load_all(&self) -> Vec<JobRecord> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();

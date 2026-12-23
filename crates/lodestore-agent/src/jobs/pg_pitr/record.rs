@@ -153,17 +153,18 @@ impl PitrRecords {
         found
     }
 
-    /// What stands for the record of `job_id` that cannot be used, `None` when
-    /// its copy is to be left alone.
+    /// Whether the copy of `job_id` is to be stopped although nothing says
+    /// whether it had proved its target: its record cannot be used, or holds
+    /// no proof, which a full disk may have kept out of it.
     ///
-    /// Whether the copy had proved its target is not known then, so the job
-    /// decides. Without an outcome nobody was told of a finished copy, and it
-    /// is stopped, which keeps its files. After a success, or once the server
-    /// has confirmed the outcome and the job is gone, it may be in use: it is
-    /// left alone, and the log names its unit.
-    fn stand_in(&self, jobs: &JobStore, job_id: &str, why: &Unusable) -> Option<PitrRecord> {
+    /// The job decides. Without an outcome nobody was told of a finished copy,
+    /// and it is stopped, which keeps its files. After a success, or once the
+    /// server has confirmed the outcome and the job is gone, it may be in use:
+    /// it is left alone, and the log names its unit.
+    fn to_stop(&self, jobs: &JobStore, job_id: &str) -> bool {
         let job = jobs.load_all().into_iter().find(|j| j.job_id == job_id);
-        let to_stop = job.is_some_and(|job| {
+        // A job that is there and cannot be read is not gone.
+        let to_stop = job.map_or(jobs.has(job_id), |job| {
             let done = job.finished().filter(|_| job.state == FINISHED);
             done.is_none_or(|done| {
                 let pitr = done.restore.as_ref().and_then(|r| r.pitr.as_ref());
@@ -171,15 +172,37 @@ impl PitrRecords {
                     && pitr.is_none_or(|r| r.state() == PgPitrState::Running)
             })
         });
-        let record = PitrRecord::of_unit(job_id);
-        if let Some(record) = record.as_ref().filter(|_| !to_stop) {
+        if let Some(unit) = unit_name(job_id).filter(|_| !to_stop) {
             tracing::warn!(
-                unit = %record.unit,
-                "a restored cluster without a usable record is left alone, since its job has \
-                 ended; if it still runs and is not needed, stop its unit"
+                unit,
+                "a restored cluster without a record of its proof is left alone, since its job \
+                 has ended; if it still runs and is not needed, stop its unit"
             );
         }
-        let record = record.filter(|_| to_stop);
+        to_stop
+    }
+
+    /// A whole record as the start of the agent takes it, `None` when its copy
+    /// is to be left alone.
+    fn unless_done(&self, jobs: Option<&JobStore>, record: PitrRecord) -> Option<PitrRecord> {
+        let id = &record.job_id;
+        if record.proved.is_some()
+            || record.reported
+            || jobs.is_none_or(|jobs| self.to_stop(jobs, id))
+        {
+            return Some(record);
+        }
+        if let Err(e) = self.remove(id) {
+            tracing::warn!(job_id = id, error = %e, "cannot remove a restore record");
+        }
+        None
+    }
+
+    /// What stands for the record of `job_id` that cannot be used, `None` when
+    /// its copy is to be left alone.
+    fn stand_in(&self, jobs: &JobStore, job_id: &str, why: &Unusable) -> Option<PitrRecord> {
+        let to_stop = self.to_stop(jobs, job_id);
+        let record = PitrRecord::of_unit(job_id).filter(|_| to_stop);
         if let Unusable::Damaged(_) = why {
             let path = self.path_of(job_id);
             let mut aside = path.clone().into_os_string();
@@ -260,8 +283,8 @@ pub struct Unfinished {
 }
 
 /// Stops the cluster of every record that had proved nothing, for the start of
-/// the agent; a proved copy is only asked about. For a record that cannot be
-/// used its job decides, see [`PitrRecords::stand_in`]. The records stay until the
+/// the agent; a proved copy is only asked about. For a record without a proof
+/// its job decides, see [`PitrRecords::to_stop`]. The records stay until the
 /// caller has reported them; one whose cluster could not be stopped says so,
 /// and trying again is up to the caller.
 pub async fn stop_unfinished(paths: &Paths) -> Vec<Unfinished> {
@@ -271,14 +294,15 @@ pub async fn stop_unfinished(paths: &Paths) -> Vec<Unfinished> {
 async fn stop_each(paths: &Paths, systemd: &Systemd) -> Vec<Unfinished> {
     let mut passes = JoinSet::new();
     let records = PitrRecords::new(paths);
+    // Without the jobs the agent does not start.
+    let jobs = JobStore::open(paths.jobs_dir()).ok();
     for id in records.ids().iter().take(MAX_RECORDS) {
         let record = match records.look(id) {
-            Ok(record) => Some(record),
+            Ok(record) => records.unless_done(jobs.as_ref(), record),
             Err(Unusable::Missing) => None,
-            // Without the jobs the agent does not start.
-            Err(why) => JobStore::open(paths.jobs_dir())
-                .ok()
-                .and_then(|jobs| records.stand_in(&jobs, id, &why)),
+            Err(why) => jobs
+                .as_ref()
+                .and_then(|jobs| records.stand_in(jobs, id, &why)),
         };
         let Some(record) = record else {
             continue;
@@ -287,11 +311,17 @@ async fn stop_each(paths: &Paths, systemd: &Systemd) -> Vec<Unfinished> {
         passes.spawn(async move {
             let pass = async {
                 if record.proved.is_some() {
-                    return cluster.ended().await;
+                    return cluster.running().await == Some(false);
                 }
                 let stopped = cluster.stop().await;
-                if let Err(e) = &stopped {
-                    tracing::warn!(error = %e, unit = record.unit, "cannot stop a restored cluster left behind");
+                match &stopped {
+                    Ok(()) => tracing::warn!(
+                        unit = record.unit,
+                        "stopped a restored cluster that had not proved its target; its files stay"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, unit = record.unit, "cannot stop a restored cluster left behind");
+                    }
                 }
                 stopped.is_ok()
             };
@@ -461,7 +491,7 @@ mod tests {
         let records = PitrRecords::new(&paths);
         damage(&paths);
         let jobs = JobStore::open(paths.jobs_dir()).unwrap();
-        for n in 1..=6 {
+        for n in [1, 2, 3, 4, 5, 6, 9] {
             jobs.save(&job(n, None)).unwrap();
         }
         // The report said that the copy runs, and it was to be stopped.
@@ -528,6 +558,7 @@ mod tests {
         // success, so the copies may be in use.
         damage(&paths);
         let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        jobs.save(&job(9, None)).unwrap();
         for (n, outcome, state) in [
             (7, JobOutcome::Succeeded, PgPitrState::Paused),
             (8, JobOutcome::Failed, PgPitrState::Stopped),
@@ -556,6 +587,98 @@ mod tests {
         let other = |call: &str| !call.ends_with(&record(9).unit);
         assert_eq!(calls.lines().find(|c| other(c)), None, "{calls}");
         assert_eq!(records.load_all(), [record(9)]);
+    }
+
+    /// Which copies a start of the agent stops when nothing says that they
+    /// had proved their target, although each record is whole.
+    #[tokio::test]
+    async fn a_record_without_a_proof_is_judged_by_its_job() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        for n in 1..=8 {
+            records.write(&record(n)).unwrap();
+        }
+        // The outcome is confirmed and the job gone (1), stored as a success
+        // (2), or stored as a failure whose copy was stopped (3).
+        let success = ended(JobOutcome::Succeeded, PgPitrState::Paused);
+        jobs.save(&job(2, success)).unwrap();
+        let stopped = ended(JobOutcome::Failed, PgPitrState::Stopped);
+        jobs.save(&job(3, stopped)).unwrap();
+        // Never ended (4), ended with the copy running (5) or without a word
+        // about it (6), told to be stopped with the job gone (7), and a job
+        // nobody can read (8).
+        jobs.save(&job(4, None)).unwrap();
+        let running = ended(JobOutcome::Failed, PgPitrState::Running);
+        jobs.save(&job(5, running)).unwrap();
+        let panicked = JobFinished {
+            outcome: JobOutcome::Failed as i32,
+            ..Default::default()
+        };
+        jobs.save(&job(6, Some(panicked))).unwrap();
+        let reported = PitrRecord {
+            reported: true,
+            ..record(7)
+        };
+        records.write(&reported).unwrap();
+        let unreadable = format!("{}.json", record(8).job_id);
+        std::fs::write(paths.jobs_dir().join(unreadable), "{").unwrap();
+
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "inactive")).await;
+        let units: Vec<_> = found.iter().map(|u| (&u.record.unit, u.stopped)).collect();
+        let expected = [4, 5, 6, 7, 8].map(|n| record(n).unit);
+        assert_eq!(units, expected.each_ref().map(|unit| (unit, true)));
+        let calls = calls(root.path());
+        for n in 1..=3 {
+            assert!(!calls.contains(&record(n).unit), "{calls}");
+            assert_eq!(records.load(&record(n).job_id), None);
+        }
+        for unit in &expected {
+            assert!(calls.contains(&format!("stop {unit}\n")), "{calls}");
+        }
+    }
+
+    /// A report that is sent while nothing can be written, as on a full disk.
+    /// The copy runs, so its record has to outlive the job or the job stays.
+    #[tokio::test]
+    async fn a_job_stays_until_its_record_says_that_the_copy_has_to_be_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        let id = record(1).job_id;
+        let hub = JobHub::open(&paths, "agent-test").unwrap();
+        let full = |dir: PathBuf| dir.join(format!(".{id}.json.tmp"));
+        let blocked = [full(paths.pitr_dir()), full(paths.jobs_dir())];
+        let (written, dirs) = (record(1), blocked.clone());
+        let own = PitrRecords::new(&paths);
+        hub.start_restore_with(id.clone(), Default::default(), move |ctx, _| {
+            own.write(&written).unwrap();
+            for dir in dirs {
+                std::fs::create_dir_all(dir.join("x")).unwrap();
+            }
+            ctx.finish(ended(JobOutcome::Failed, PgPitrState::Running).unwrap());
+        });
+        while hub.reports().iter().any(|r| r.finished.is_none()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ack = || {
+            use lodestore_proto::agent::v1::{JobFinishedAck, server_message::Body};
+            hub.handle(Body::JobFinishedAck(JobFinishedAck { job_id: id.clone() }));
+        };
+        ack();
+        assert_eq!(hub.reports().len(), 1);
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "active")).await;
+        assert_eq!(found.len(), 1, "a start would leave the copy running");
+
+        for dir in blocked {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        ack();
+        assert_eq!(hub.reports(), []);
+        assert!(records.load(&id).unwrap().reported);
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "active")).await;
+        assert_eq!(found.len(), 1);
     }
 
     #[tokio::test]
@@ -604,6 +727,8 @@ mod tests {
         };
         records.write(&proved).unwrap();
         records.write(&record(2)).unwrap();
+        let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        jobs.save(&job(2, None)).unwrap();
         let found = stop_each(&paths, &fake_systemctl(root.path(), "active")).await;
         let stopped: Vec<_> = found.iter().map(|u| (&u.record, u.stopped)).collect();
         assert_eq!(stopped, [(&proved, false), (&record(2), false)]);
@@ -650,6 +775,8 @@ mod tests {
         let paths = paths(root.path());
         let records = PitrRecords::new(&paths);
         records.write(&record(1)).unwrap();
+        let jobs = JobStore::open(paths.jobs_dir()).unwrap();
+        jobs.save(&job(1, None)).unwrap();
         let found = stop_each(&paths, &fake_systemctl(root.path(), "deactivating")).await;
         assert_eq!(
             found,

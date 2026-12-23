@@ -293,7 +293,7 @@ async fn agent_unit_helper() {
         dir: launch.dir.clone(),
         systemd: Systemd::default(),
     };
-    let note = if cluster.running().await {
+    let note = if cluster.running().await == Some(true) {
         "found it running".to_string()
     } else {
         match Cluster::start(&launch).await {
@@ -462,7 +462,7 @@ async fn pitr_systemd_copy_survives_and_stays_inside() {
         wait_notes(&base, &agent, 2),
         ["started", "found it running"]
     );
-    assert!(cluster.running().await);
+    assert_eq!(cluster.running().await, Some(true));
     assert_eq!(cluster.main_pid().await, Some(pid));
     assert_eq!(bed.query("SELECT 1"), "1");
     describe("after the restart of the agent", &bed.launch.unit, pid);
@@ -618,7 +618,7 @@ async fn pitr_systemd_unconfined_host_is_refused() {
     bed.launch.systemd = Systemd::default();
     let _ = Cluster::start(&bed.launch).await;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while bed.cluster().running().await {
+    while bed.cluster().running().await != Some(false) {
         assert!(Instant::now() < deadline, "{}", bed.log());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -658,7 +658,7 @@ async fn pitr_systemd_stop_is_fast_and_keeps_the_files() {
     eprintln!("stop with an open session took {took:?}");
     assert!(took <= STOP_WITHIN, "{took:?}");
     let _ = session.wait();
-    assert!(!cluster.running().await);
+    assert_eq!(cluster.running().await, Some(false));
     assert_eq!(cluster.main_pid().await, None);
     for kept in ["data", "wal", "postgres.log"] {
         assert!(bed.launch.dir.join(kept).exists(), "{kept}");
@@ -712,7 +712,7 @@ async fn pitr_systemd_timed_out_start_leaves_nothing_running() {
     assert_eq!(error.code, "pitr_start_failed", "{error}");
     assert!(error.message.contains("timed out"), "{error}");
     assert!(bed.log().contains("starting PostgreSQL"), "{}", bed.log());
-    assert!(!bed.cluster().running().await);
+    assert_eq!(bed.cluster().running().await, Some(false));
     assert!(!bed.launch.dir.join("data/postmaster.pid").exists());
 }
 
@@ -738,6 +738,7 @@ async fn pitr_systemd_unfinished_record_stops_the_copy() {
         proved: None,
         reported: false,
     };
+    job_left_running(&paths, 6);
     records.write(&record).unwrap();
     let cluster = Cluster::start(&bed.launch).await.unwrap();
     bed.wait_answers();
@@ -746,7 +747,7 @@ async fn pitr_systemd_unfinished_record_stops_the_copy() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].record, record);
     assert!(found[0].stopped);
-    assert!(!cluster.running().await);
+    assert_eq!(cluster.running().await, Some(false));
     assert_eq!(records.load(&record.job_id), Some(record.clone()));
     assert!(bed.launch.dir.join("data/PG_VERSION").exists());
     assert!(bed.launch.dir.join("postgres.log").exists());
@@ -756,7 +757,7 @@ async fn pitr_systemd_unfinished_record_stops_the_copy() {
     bed.wait_answers();
     records.remove(&record.job_id).unwrap();
     assert_eq!(stop_unfinished(&paths).await, []);
-    assert!(cluster.running().await);
+    assert_eq!(cluster.running().await, Some(true));
     cluster.stop().await.unwrap();
 }
 
@@ -915,8 +916,11 @@ async fn pitr_systemd_agent_start_leaves_a_proved_copy_alone() {
     records
         .write(&record_of(&proved, 11, Some(proof())))
         .unwrap();
-    // A record that proved nothing, next to it.
+    // A record that proved nothing, next to it, of a job that runs as well.
     records.write(&record_of(&other, 12, None)).unwrap();
+    let job = |n| paths.jobs_dir().join(format!("{}.json", job_id(n)));
+    let running = fs::read_to_string(job(11)).unwrap();
+    fs::write(job(12), running.replace(&job_id(11), &job_id(12))).unwrap();
     Cluster::start(&other.launch).await.unwrap();
     let cluster = Cluster::start(&proved.launch).await.unwrap();
     proved.wait_answers();
@@ -938,7 +942,7 @@ async fn pitr_systemd_agent_start_leaves_a_proved_copy_alone() {
     assert_eq!(cluster.main_pid().await, Some(pid));
     assert_eq!(proved.query(asleep), "1");
     assert!(session.try_wait().unwrap().is_none(), "the session ended");
-    assert!(!other.cluster().running().await);
+    assert_eq!(other.cluster().running().await, Some(false));
     assert_eq!(records.load_all(), []);
     assert_proved(&report(&paths, 11), &proved, PgPitrState::Paused);
     cluster.stop().await.unwrap();
@@ -961,7 +965,7 @@ async fn pitr_systemd_agent_start_stops_a_copy_that_proved_nothing() {
     let cluster = Cluster::start(&bed.launch).await.unwrap();
     bed.wait_answers();
     restart_agent(&paths).await;
-    assert!(!cluster.running().await);
+    assert_eq!(cluster.running().await, Some(false));
     assert_eq!(records.load_all(), []);
     let done = report(&paths, 13);
     assert_interrupted(&done);
@@ -1008,7 +1012,7 @@ async fn pitr_systemd_agent_start_stops_a_copy_with_a_damaged_record() {
 
     restart_agent(&paths).await;
 
-    assert!(!cluster.running().await, "the copy runs");
+    assert_eq!(cluster.running().await, Some(false), "the copy runs");
     let done = report(&paths, 17);
     assert_interrupted(&done);
     assert_eq!(pitr_result(&done).state(), PgPitrState::Stopped);
@@ -1035,7 +1039,11 @@ async fn pitr_systemd_agent_start_reports_a_proved_copy_a_reboot_ended() {
 
     restart_agent(&paths).await;
 
-    assert!(!cluster.running().await, "the agent started the copy");
+    assert_eq!(
+        cluster.running().await,
+        Some(false),
+        "the agent started the copy"
+    );
     assert_eq!(records.load_all(), []);
     assert_proved(&report(&paths, 16), &bed, PgPitrState::Stopped);
     assert!(bed.launch.dir.join("data/PG_VERSION").exists());
