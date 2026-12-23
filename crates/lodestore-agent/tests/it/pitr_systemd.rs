@@ -738,6 +738,7 @@ async fn pitr_systemd_unfinished_record_stops_the_copy() {
         proved: None,
         reported: false,
     };
+    job_left_running(&paths, 6);
     records.write(&record).unwrap();
     let cluster = Cluster::start(&bed.launch).await.unwrap();
     bed.wait_answers();
@@ -915,8 +916,11 @@ async fn pitr_systemd_agent_start_leaves_a_proved_copy_alone() {
     records
         .write(&record_of(&proved, 11, Some(proof())))
         .unwrap();
-    // A record that proved nothing, next to it.
+    // A record that proved nothing, next to it, of a job that runs as well.
     records.write(&record_of(&other, 12, None)).unwrap();
+    let job = |n| paths.jobs_dir().join(format!("{}.json", job_id(n)));
+    let running = fs::read_to_string(job(11)).unwrap();
+    fs::write(job(12), running.replace(&job_id(11), &job_id(12))).unwrap();
     Cluster::start(&other.launch).await.unwrap();
     let cluster = Cluster::start(&proved.launch).await.unwrap();
     proved.wait_answers();
@@ -1035,7 +1039,11 @@ async fn pitr_systemd_agent_start_reports_a_proved_copy_a_reboot_ended() {
 
     restart_agent(&paths).await;
 
-    assert!(!cluster.running().await, "the agent started the copy");
+    assert_eq!(
+        cluster.running().await,
+        Some(false),
+        "the agent started the copy"
+    );
     assert_eq!(records.load_all(), []);
     assert_proved(&report(&paths, 16), &bed, PgPitrState::Stopped);
     assert!(bed.launch.dir.join("data/PG_VERSION").exists());

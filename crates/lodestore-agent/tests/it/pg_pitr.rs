@@ -831,7 +831,7 @@ mod real {
         use lodestore_agent::jobs::JobHub;
         use lodestore_agent::jobs::pg_pitr::launch::confinement_args;
         use lodestore_agent::jobs::pg_pitr::prove::wal_end;
-        use lodestore_agent::jobs::pg_pitr::record::PitrRecords;
+        use lodestore_agent::jobs::pg_pitr::record::{PitrRecords, stop_unfinished};
         use lodestore_agent::jobs::restore::{
             PlanError, PlanSource, RestoreOptions, execute_with, run_restore_with,
         };
@@ -840,8 +840,8 @@ mod real {
         use lodestore_proto::agent::v1::restore_spec::Target;
         use lodestore_proto::agent::v1::server_message::Body as ServerBody;
         use lodestore_proto::agent::v1::{
-            JobCancel, JobFinished, JobOutcome, JobPhaseKind, PgPitrResult, PgPitrState,
-            RestorePlanBatch, RestoreSpec,
+            JobCancel, JobFinished, JobFinishedAck, JobOutcome, JobPhaseKind, PgPitrResult,
+            PgPitrState, RestorePlanBatch, RestoreSpec,
         };
         use prost::Message;
         use tokio_util::sync::CancellationToken;
@@ -2827,6 +2827,45 @@ mod real {
                 stop.cancel();
                 retries.await.unwrap();
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_agent_start_leaves_a_copy_whose_proof_was_not_written() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let bed = JobBed::new(&source, 65, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let records = PitrRecords::new(&bed.paths);
+            let hub = bed.hub();
+            let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while records.load(&bed.job_id).is_none() {
+                assert!(Instant::now() < deadline, "no record");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Nothing can be written any more, as on a full disk: neither the
+            // record nor the job.
+            for dir in [bed.paths.pitr_dir(), bed.paths.jobs_dir()] {
+                fs::create_dir_all(dir.join(format!(".{}.json.tmp/full", bed.job_id))).unwrap();
+            }
+            let (done, _) = wait_all(&hub, &bed.job_id).await;
+            assert_eq!(done.outcome, JobOutcome::Succeeded as i32);
+            let record = records.load(&bed.job_id).expect("a record");
+            assert_eq!(record.proved, None, "it was written after all");
+            hub.handle(ServerBody::JobFinishedAck(JobFinishedAck {
+                job_id: bed.job_id.clone(),
+            }));
+            assert_eq!(hub.reports(), []);
+            drop(hub);
+
+            let left = stop_unfinished(&bed.paths).await;
+            JobHub::open_after(&bed.paths, "pitr", &left).unwrap();
+            assert!(active(&bed.unit), "{}", bed.log());
+            let result = done.restore.unwrap().pitr.unwrap();
+            assert_eq!(bed.rows(result.port), "1,2,3");
+            assert_eq!(records.load(&bed.job_id), None);
         }
 
         #[tokio::test(flavor = "multi_thread")]

@@ -201,15 +201,17 @@ pub(crate) fn finished_for(record: &PitrRecord, stopped: bool, seq: u64) -> JobF
 }
 
 /// What is left of a record once the report of its job is stored: nothing,
-/// unless the copy may still run and has to be stopped.
-pub(crate) fn settle(paths: &Paths, job_id: &str, finished: &JobFinished) {
+/// unless the copy may still run and has to be stopped. False when the record
+/// could not be brought up to date: its job has to stay then, since a record
+/// without its job leaves the copy alone.
+pub(crate) fn settle(paths: &Paths, job_id: &str, finished: &JobFinished) -> bool {
     let records = PitrRecords::new(paths);
     let mut record = match records.look(job_id) {
         Ok(record) => record,
-        Err(Unusable::Missing) => return,
+        Err(Unusable::Missing) => return true,
         Err(_) => match PitrRecord::of_unit(job_id) {
             Some(record) => record,
-            None => return,
+            None => return true,
         },
     };
     let result = finished.restore.as_ref().and_then(|r| r.pitr.as_ref());
@@ -220,13 +222,16 @@ pub(crate) fn settle(paths: &Paths, job_id: &str, finished: &JobFinished) {
     };
     let saved = if done {
         records.remove(job_id)
+    } else if record.reported {
+        Ok(())
     } else {
         record.reported = true;
         records.write(&record)
     };
-    if let Err(e) = saved {
+    if let Err(e) = &saved {
         tracing::warn!(job_id, error = %e, "cannot update the record of a restored cluster");
     }
+    saved.is_ok()
 }
 
 /// Tries again to stop the copies a report left running, and forgets each once
