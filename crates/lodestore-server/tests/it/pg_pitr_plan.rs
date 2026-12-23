@@ -710,6 +710,54 @@ async fn pg_pitr_plan_a_split_history_on_the_line_loses_the_plan() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_new_stream_ends_the_one_before() {
+    for backend in backends() {
+        let name = backend.name();
+        let (env, _, _, job) = queued(&backend).await;
+        let (state, host) = (env.pg.ts.state(), &env.pg.host.id);
+
+        let mut old = Vec::new();
+        for wait in [0, 200, 0] {
+            old.push(restore_plan(state, host, &job).await.unwrap());
+            // with a wait the whole plan is in the stream, which nobody reads
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        env.whole(&job).await;
+        for stream in &mut old {
+            let first = stream.next().await.expect("an error, not an end");
+            let status = first.expect_err("nothing of the old plan is left");
+            assert_eq!(status.code(), Code::Aborted, "[{name}] {status}");
+            assert!(stream.next().await.is_none(), "[{name}]");
+        }
+
+        let opens = (0..20).map(|_| {
+            let (state, host, job) = (state.clone(), host.clone(), job.clone());
+            tokio::spawn(async move {
+                let mut stream = restore_plan(&state, &host, &job).await?;
+                let mut last = false;
+                while let Some(batch) = stream.next().await {
+                    last = batch?.last;
+                }
+                Ok::<_, tonic::Status>(last)
+            })
+        });
+        let mut whole = 0;
+        for open in opens.collect::<Vec<_>>() {
+            match open.await.unwrap() {
+                Ok(last) => {
+                    assert!(last, "[{name}]");
+                    whole += 1;
+                }
+                Err(status) => assert_eq!(status.code(), Code::Aborted, "[{name}] {status}"),
+            }
+        }
+        assert!(whole > 0, "[{name}] the newest stream is never refused");
+        env.whole(&job).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_pitr_plan_two_thousand_batches_are_read_as_the_stream_is_taken() {
     const BATCHES: u64 = 2000;
     // what the planner reads ahead does not depend on the database
