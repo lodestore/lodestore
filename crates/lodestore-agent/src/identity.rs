@@ -85,6 +85,9 @@ impl Paths {
     pub fn db_restore_dir(&self) -> PathBuf {
         self.state_dir.join("db-restore")
     }
+    pub fn pitr_dir(&self) -> PathBuf {
+        self.state_dir.join("pitr")
+    }
 }
 
 pub fn ensure_dir(dir: &Path) -> std::io::Result<()> {

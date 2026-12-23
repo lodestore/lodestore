@@ -10,8 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use lodestore_agent::Paths;
 use lodestore_agent::jobs::pg_pitr::launch::{
     Cluster, Launch, STOP_WITHIN, Systemd, confinement_args, probe, unit_name,
+};
+use lodestore_agent::jobs::pg_pitr::record::{
+    PitrRecord, PitrRecords, RECORD_VERSION, stop_unfinished,
 };
 
 use crate::db_pg::newest_bin;
@@ -706,4 +710,46 @@ async fn pitr_systemd_timed_out_start_leaves_nothing_running() {
     assert!(bed.log().contains("starting PostgreSQL"), "{}", bed.log());
     assert!(!bed.cluster().running().await);
     assert!(!bed.launch.dir.join("data/postmaster.pid").exists());
+}
+
+#[tokio::test]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_unfinished_record_stops_the_copy() {
+    if !systemd_root() {
+        return;
+    }
+    let bed = Bed::new("/var/lib", 6);
+    let paths = Paths {
+        config_dir: bed.base.path().join("etc"),
+        state_dir: bed.launch.hidden.clone(),
+    };
+    assert_eq!(stop_unfinished(&paths).await, []);
+    let records = PitrRecords::new(&paths);
+    let record = PitrRecord {
+        v: RECORD_VERSION,
+        job_id: job_id(6),
+        unit: bed.launch.unit.clone(),
+        dir: bed.launch.dir.clone(),
+        port: bed.port,
+    };
+    records.write(&record).unwrap();
+    let cluster = Cluster::start(&bed.launch).await.unwrap();
+    bed.wait_answers();
+
+    let found = stop_unfinished(&paths).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].record, record);
+    assert!(found[0].stopped);
+    assert!(!cluster.running().await);
+    assert_eq!(records.load(&record.job_id), Some(record.clone()));
+    assert!(bed.launch.dir.join("data/PG_VERSION").exists());
+    assert!(bed.launch.dir.join("postgres.log").exists());
+
+    // A copy whose record was removed is the user's.
+    Cluster::start(&bed.launch).await.unwrap();
+    bed.wait_answers();
+    records.remove(&record.job_id).unwrap();
+    assert_eq!(stop_unfinished(&paths).await, []);
+    assert!(cluster.running().await);
+    cluster.stop().await.unwrap();
 }
