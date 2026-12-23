@@ -859,7 +859,7 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
         lost.pg.wal(2, &[10, 11], &[]).await;
         let message = ambiguous(&lost, &[1]).await;
         for part in [
-            "follow timeline 1 and leave out WAL of timeline 2",
+            "follow timeline 1 and leave out timeline 2",
             "00000002.history",
             "timeline 2 can't be chosen",
             "may take the same timeline number",
@@ -891,15 +891,30 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
         let message = ambiguous(&early, &[2]).await;
         let own = "Timeline 2 also has WAL from before it branched off";
         assert!(message.contains(own), "[{name}] {message}");
-        assert!(!message.contains("leave out WAL of timeline"), "{message}");
+        assert!(!message.contains("leave out timeline"), "{message}");
         early.pg.wal(1, &[11], &[]).await;
         let message = ambiguous(&early, &[1, 2]).await;
         assert!(message.contains(own), "[{name}] {message}");
         assert!(
-            message.contains("follow timeline 2 and leave out WAL of timeline 1."),
+            message.contains("follow timeline 2 and leave out timeline 1."),
             "[{name}] {message}"
         );
         early.pg.ts.stop().await;
+
+        // timeline 2 is announced by its history alone, and timeline 1 went on after the fork
+        let mut announced = env(&backend).await;
+        forked(&mut announced).await;
+        announced.pg.wal(1, &[10], &[]).await;
+        announced.pg.history(2, switch).await;
+        announced.accepted(json!({ "kind": "latest" })).await;
+        announced.pg.wal(1, &[11], &[]).await;
+        let message = ambiguous(&announced, &[1, 2]).await;
+        assert!(
+            message.contains("follow timeline 1 and leave out timeline 2."),
+            "[{name}] {message}"
+        );
+        announced.accepted(on(1)).await;
+        announced.pg.ts.stop().await;
 
         // an ordinary failover: the parent has the full segment of the fork
         let mut failover = env(&backend).await;

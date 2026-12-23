@@ -537,12 +537,13 @@ struct PlanTally {
     line_tail: AtomicUsize,
     line_no_history: AtomicUsize,
     line_known_only: AtomicUsize,
+    line_announced: AtomicUsize,
     one_line: AtomicUsize,
     failover: AtomicUsize,
 }
 
 impl PlanTally {
-    fn counters(&self) -> [(&'static str, &AtomicUsize, usize); 16] {
+    fn counters(&self) -> [(&'static str, &AtomicUsize, usize); 17] {
         [
             ("accepted_lsn", &self.accepted_lsn, 1),
             ("accepted_latest", &self.accepted_latest, 1),
@@ -558,6 +559,7 @@ impl PlanTally {
             ("line_tail", &self.line_tail, 10),
             ("line_no_history", &self.line_no_history, 10),
             ("line_known_only", &self.line_known_only, 10),
+            ("line_announced", &self.line_announced, 10),
             ("one_line", &self.one_line, 10),
             ("failover", &self.failover, 10),
         ]
@@ -618,6 +620,56 @@ fn off_line(facts: &ChainFacts, known: &[(u32, u64)], tli: Option<u32>) -> BTree
         .chain(known.iter().copied())
         .filter(|&(t, segno)| !held(t, segno))
         .collect()
+}
+
+/// The timelines above `selected` that left its line before its last segment,
+/// from the facts alone: what a `.history` says, or a base backup on a
+/// timeline no `.history` places.
+fn left_line(facts: &ChainFacts, known: &[(u32, u64)], selected: u32) -> BTreeSet<u32> {
+    let off = off_line(facts, known, Some(selected));
+    let last = facts
+        .segments
+        .iter()
+        .map(|s| (s.tli, s.segno))
+        .chain(known.iter().copied())
+        .filter(|s| !off.contains(s))
+        .map(|s| s.1)
+        .max();
+    let Some(last) = last else {
+        return BTreeSet::new();
+    };
+    let line = path_of(facts, selected).expect("the line picked has a history");
+    let mut placed = BTreeSet::new();
+    let mut left = BTreeSet::new();
+    for h in facts.histories.iter().filter(|h| h.tli > selected) {
+        let alone = ChainFacts {
+            seg_size: facts.seg_size,
+            histories: vec![h.clone()],
+            ..ChainFacts::default()
+        };
+        let Some(other) = path_of(&alone, h.tli) else {
+            continue;
+        };
+        placed.insert(h.tli);
+        // The lines split where the first of the two begins its next timeline.
+        let at = (0..).find(|&i| line.get(i).map(|e| e.0) != other.get(i).map(|e| e.0));
+        let at = at.expect("two timelines have two lines");
+        let split = [line.get(at), other.get(at)]
+            .into_iter()
+            .flatten()
+            .map(|e| e.1)
+            .min();
+        if at == 0 || split.is_some_and(|split| last > split) {
+            left.insert(h.tli);
+        }
+    }
+    let based = facts.bases.iter().map(|b| b.start_tli);
+    left.extend(
+        based
+            .chain(facts.backup_ends.iter().map(|e| e.start_tli))
+            .filter(|t| *t > selected && !placed.contains(t)),
+    );
+    left
 }
 
 /// Positions, moments and the other targets around everything the window of a
@@ -837,6 +889,11 @@ fn check_plan_seed(seed: u64, tally: &PlanTally) {
                             BTreeSet::new(),
                             "{ctx}: a segment off the line of an accepted plan"
                         );
+                        assert_eq!(
+                            left_line(facts, &known, plan.timeline),
+                            BTreeSet::new(),
+                            "{ctx}: a newer timeline left the line of an accepted plan"
+                        );
                         if target == latest() {
                             bump(if plan.path.len() == 1 {
                                 &tally.one_line
@@ -857,11 +914,13 @@ fn check_plan_seed(seed: u64, tally: &PlanTally) {
                     assert_eq!(timeline, None, "{ctx}: a timeline was asked for");
                     assert_eq!(selected, none.timeline, "{ctx}");
                     let off = off_line(facts, &known, selected);
+                    let left = selected.map_or_else(BTreeSet::new, |t| left_line(facts, &known, t));
                     assert!(
-                        !off.is_empty() || none.ambiguous_timeline,
+                        !off.is_empty() || !left.is_empty() || none.ambiguous_timeline,
                         "{ctx}: refused with one line"
                     );
                     let mut expected: BTreeSet<u32> = off.iter().map(|o| o.0).collect();
+                    expected.extend(&left);
                     if none.ambiguous_timeline {
                         expected.extend(none.leaves.iter().filter(|&&t| Some(t) != selected));
                     }
@@ -872,7 +931,9 @@ fn check_plan_seed(seed: u64, tally: &PlanTally) {
                         .filter(|&t| path_of(facts, t).is_none())
                         .collect();
                     assert_eq!(no_history, lost, "{ctx}");
-                    if target == latest()
+                    if target == latest() && !none.ambiguous_timeline && off.is_empty() {
+                        bump(&tally.line_announced);
+                    } else if target == latest()
                         && !none.ambiguous_timeline
                         && let Some(selected) = selected
                     {
@@ -1603,6 +1664,7 @@ fn pg_chain_plan_fixed_cases() {
     plan_time_immediate_and_name_cases();
     plan_refused_line_cases();
     plan_accepted_line_cases();
+    plan_announced_line_cases();
     plan_explicit_timeline_cases();
 }
 
@@ -2118,17 +2180,65 @@ fn plan_accepted_line_cases() {
         .hist(3, &[(1, fork(512)), (2, at(14, 512))], 0);
     accepted("ancestor without history", &fx, 3);
 
-    // A phantom timeline: a history and no segment.
-    let mut fx = line(20);
-    let without = fx.plan(&[], None, latest()).unwrap();
+    // A newer timeline is announced, and the line ends in the segment it
+    // forked in: nothing of the line is past the fork.
+    let mut fx = line(12);
     fx.hist(2, &[(1, fork(512))], 0);
-    accepted("phantom TLI", &fx, 1);
-    let plan = fx.plan(&[], None, latest()).unwrap();
-    assert_eq!(
-        (plan.timeline, plan.files),
-        (without.timeline, without.files),
-        "phantom TLI"
-    );
+    accepted("announced, nothing past the fork", &fx, 1);
+
+    // A lower number than the line picked was given out before it: the user
+    // went on from there.
+    let mut fx = line(12);
+    fx.segs(3, 12..=20)
+        .hist(2, &[(1, at(10, 512))], 0)
+        .hist(3, &[(1, fork(512))], 0);
+    accepted("an older timeline without WAL", &fx, 3);
+}
+
+/// A timeline without a segment in the catalog yet, newer than a line that
+/// went on past the fork: the user left that line.
+fn plan_announced_line_cases() {
+    type Announce = fn(&mut Fx);
+    let history: Announce = |fx| {
+        fx.hist(2, &[(1, fork(512))], 0);
+    };
+    let twice: Announce = |fx| {
+        fx.hist(2, &[(1, fork(512))], 0)
+            .hist(2, &[(1, fork(1024))], 1);
+    };
+    let base: Announce = |fx| {
+        fx.base(1, 2, fork(4096), fork(8192));
+        fx.h.facts.backup_ends.pop();
+    };
+    let backup: Announce = |fx| {
+        fx.backup(2, fork(4096), fork(8192), 0);
+    };
+    for (what, announce, lost) in [
+        ("its history", history, &[][..]),
+        ("two histories", twice, &[2]),
+        ("a base on it", base, &[2]),
+        ("a .backup of it", backup, &[2]),
+    ] {
+        let mut fx = line(20);
+        let plan = fx.plan(&[], None, latest()).unwrap();
+        announce(&mut fx);
+        refused(&format!("announced by {what}"), &fx, &[], 1, &[2], lost);
+        // Asked for, the old line is what it was.
+        let asked = fx.plan(&[], Some(1), latest()).unwrap();
+        assert_eq!(asked.files, plan.files, "announced by {what}");
+    }
+    // The line is known to go on, though its segment cannot be used.
+    let mut fx = line(12);
+    history(&mut fx);
+    let known = [(1, 13)];
+    refused("announced, known only", &fx, &known, 1, &[2], &[]);
+
+    // A sibling of the line picked, forked later from the same parent.
+    let mut fx = line(12);
+    fx.segs(2, 12..=20)
+        .hist(2, &[(1, fork(512))], 0)
+        .hist(3, &[(1, fork(1024))], 0);
+    refused("an announced sibling", &fx, &[], 2, &[3], &[]);
 }
 
 fn plan_explicit_timeline_cases() {
