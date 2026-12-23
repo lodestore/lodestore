@@ -1257,9 +1257,10 @@ s14_refusals() {
   echo "ok: max_target_lsn $max is restored"
 
   # A .history of the next timeline with not one segment of it: the window and the latest
-  # position stay on timeline 2, and only the number the next copy takes changes.
+  # position stay on timeline 2, and only the number the next copy takes changes. The fork is
+  # three segments ahead, which archive_timeout does not reach before the restore is planned.
   cx sh -c 'mkdir -p /tmp/phantom && { cat "$1/00000002.history"; printf "2\t%s\tphantom\n" "$2"; } >/tmp/phantom/00000003.history && chown -R postgres /tmp/phantom' \
-    _ "$waldir" "$(pg 'SELECT pg_current_wal_lsn()')"
+    _ "$waldir" "$(pg "SELECT pg_current_wal_lsn() + 3 * $seg")"
   helper_sends /tmp/phantom/00000003.history 00000003.history
   poll "00000003.history on the server" server_has 00000003.history
   window
@@ -1274,7 +1275,7 @@ s14_refusals() {
 
   # Timeline 2 goes on past the fork: the archive says that the cluster left it before its end.
   mark past-fork
-  pad
+  for _ in 1 2 3 4; do pad; done
   poll "window past $last_lsn" covers
   pitr_refused pitr_timeline_ambiguous '{"kind": "latest"}'
   jq -e '.timelines == [2, 3]' "$work/resp" >/dev/null || fail "the refusal does not name timelines 2 and 3: $(cat "$work/resp")"

@@ -2,14 +2,18 @@ use crate::common;
 use crate::pg_window::{self, SEG, start_in};
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use common::{Backend, TestServer, backends, bearer_client};
 use lodestore_policy::retention::Rule;
 use lodestore_policy::{BackupPolicy, parse_yaml};
+use lodestore_server::catalog::pg_chain;
 use lodestore_server::catalog::retention::{
     ForgetOutcome, PairOutcome, after_backup, forget_snapshot, plan_policy, run_for_pair,
 };
+use lodestore_server::catalog::sync_repository;
 use lodestore_server::db::now_ms;
+use lodestore_server::maintenance::attest::verify::repo_locks;
 use sqlx::Row;
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
@@ -62,6 +66,8 @@ impl Instances {
         for host in hosts {
             common::seed_agent(&ts, &repo, host, "[]").await;
         }
+        // while the first sync runs, no base backup is forgotten
+        sync_repository(ts.state(), &repo).await.unwrap();
         Instances { ts, repo, next: 0 }
     }
 
@@ -404,6 +410,7 @@ async fn retention_instances_wal_batches_are_never_forgotten() {
             .execute(&inst.ts.state().db.pool)
             .await
             .unwrap();
+        inst.unsigned(WAL).await;
         for k in 0..4 {
             inst.pg_base("h1", T0 + k * DAY_MS, 3, 1, true).await;
         }
@@ -549,6 +556,57 @@ impl Instances {
             .collect()
     }
 
+    /// Takes the signature of the server off the snapshots of `source_ref` without facts.
+    async fn unsigned(&self, source_ref: &str) {
+        sqlx::query(
+            "UPDATE snapshots SET verified_by = NULL WHERE source_ref = $1 \
+             AND id NOT IN (SELECT snapshot_id FROM pg_facts)",
+        )
+        .bind(source_ref)
+        .execute(&self.ts.state().db.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Timeline 2 leaves timeline 1 in segment 7: its history and its first segments, in two
+    /// batches; returns the ids of their rows.
+    async fn timeline_2(&mut self) -> [String; 2] {
+        let ids = [
+            self.seed_row("h1", WAL, T0).await,
+            self.seed_row("h1", WAL, T0).await,
+        ];
+        self.timeline_2_facts(&ids).await;
+        ids
+    }
+
+    async fn timeline_2_facts(&self, [history, wal]: &[String; 2]) {
+        let fork = (1, start_in(7) + 0x300);
+        pg_window::history_facts(&self.ts, &self.repo, "h1", (SYS, history), 2, fork).await;
+        pg_window::wal_facts(&self.ts, &self.repo, "h1", (SYS, wal), 2, &[7, 8, 9], &[]).await;
+    }
+
+    async fn drop_facts(&self, ids: &[String]) {
+        let mut tx = self.ts.state().db.pool.begin().await.unwrap();
+        for id in ids {
+            pg_chain::drop_facts(&mut tx, &self.repo, id).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    /// Timeline 1 with base backups in segments 3 and 4 before the fork of [`Self::timeline_2`]
+    /// and in 9, 10 and 11 after it; returns their ids.
+    async fn five_bases(&mut self) -> Vec<String> {
+        let starts = [3, 4, 9, 10, 11];
+        self.pg_wal("h1", 1, &(3..=12).collect::<Vec<_>>(), &starts)
+            .await;
+        let mut bases = Vec::new();
+        for (day, segno) in starts.into_iter().enumerate() {
+            let at = T0 + i64::try_from(day).unwrap() * DAY_MS;
+            bases.push(self.pg_base("h1", at, segno, 1, true).await);
+        }
+        bases
+    }
+
     async fn kept(&self, plan: &BTreeMap<String, Vec<Planned>>, host: &str, id: &str) -> bool {
         plan[host].iter().find(|i| i.0 == id).unwrap().2
     }
@@ -591,6 +649,7 @@ async fn retention_instances_bases_that_cannot_restore_take_no_slot() {
         let b1 = inst.pg_base("h1", T0, 3, 1, true).await;
         let broken = inst.pg_base("h1", T0 + DAY_MS, 3, 1, false).await;
         let unchecked = inst.seed_row("h1", CLUSTER, T0 + 2 * DAY_MS).await;
+        inst.unsigned(CLUSTER).await;
         let b3 = inst.pg_base("h1", T0 + 3 * DAY_MS, 3, 1, true).await;
         let b4 = inst.pg_base("h1", T0 + 4 * DAY_MS, 3, 1, true).await;
         let rules = policy("    keepLast: 1\n");
@@ -772,6 +831,101 @@ async fn retention_instances_a_base_on_the_new_timeline_frees_the_ones_before_th
         let mut left = vec![floor, new];
         left.sort();
         assert_eq!(inst.cluster_ids("h1").await, left, "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_unread_snapshots_mean_no_base_is_forgotten() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        let bases = inst.five_bases().await;
+        let new = inst.timeline_2().await;
+        let rules = policy("    keepLast: 1\n");
+
+        // the server does not know of timeline 2 until it reads its batches again
+        for unread in [&new[..], &new[..1], &new[1..], &bases[4..]] {
+            inst.drop_facts(unread).await;
+            let plan = inst.plan(&rules).await;
+            for id in &bases {
+                assert!(inst.kept(&plan, "h1", id).await, "[{name}] {unread:?}");
+            }
+            let outcome = inst.run(&rules, "h1").await;
+            assert_eq!(outcome.forgot, 0, "[{name}] {unread:?}");
+            assert_eq!(inst.cluster_ids("h1").await, bases, "[{name}] {unread:?}");
+            if unread == &bases[4..] {
+                let at = (start_in(11), 1, true);
+                pg_window::base_facts(&inst.ts, &inst.repo, "h1", (SYS, &bases[4]), at).await;
+            } else {
+                inst.timeline_2_facts(&new).await;
+            }
+        }
+
+        // unread snapshots of another cluster or host hold nothing back
+        inst.seed_row("h1", "postgres-wal/8", T0).await;
+        common::seed_agent(&inst.ts, &inst.repo, "h2", "[]").await;
+        inst.seed_row("h2", WAL, T0).await;
+        inst.run(&rules, "h1").await;
+        let left = inst.cluster_ids("h1").await;
+        assert!(!left.contains(&bases[0]), "[{name}] {left:?}");
+        assert!(left.contains(&bases[1]), "[{name}] the base of timeline 2");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_no_base_is_forgotten_while_the_catalog_syncs() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        let bases = inst.five_bases().await;
+        let rules = policy("    keepLast: 1\n");
+
+        let sync = inst.ts.state().catalog.hold(&inst.repo).await;
+        let plan = inst.plan(&rules).await;
+        for id in &bases {
+            assert!(inst.kept(&plan, "h1", id).await, "[{name}]");
+        }
+        assert_eq!(inst.run(&rules, "h1").await.forgot, 0, "[{name}]");
+        sync.release(0);
+        assert_eq!(inst.run(&rules, "h1").await.forgot, 3, "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+/// A sync that started after retention had read the window told of timeline 2 before the only base
+/// of it was forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_base_is_checked_again_right_before_it_goes() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        let bases = inst.five_bases().await;
+        let rules = policy("    keepLast: 1\n");
+        let state = inst.ts.state().clone();
+
+        let locks = repo_locks(&inst.repo);
+        let held = locks.bases.write().await;
+        let run = tokio::spawn({
+            let state = state.clone();
+            async move { run_for_pair(&state, &rules, "h1", "no-such-job").await }
+        });
+        let read = common::wait_until(Duration::from_secs(30), async || {
+            sqlx::query("SELECT 1 FROM pg_windows")
+                .fetch_optional(&state.db.pool)
+                .await
+                .unwrap()
+                .is_some()
+        });
+        assert!(read.await, "[{name}] retention did not read the window");
+        inst.timeline_2().await;
+        drop(held);
+        run.await.unwrap().unwrap();
+
+        let left = inst.cluster_ids("h1").await;
+        assert!(left.contains(&bases[1]), "[{name}] {left:?}");
+        assert!(left.len() < bases.len(), "[{name}] {left:?}");
         inst.ts.stop().await;
     }
 }

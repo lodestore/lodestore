@@ -92,7 +92,8 @@ pub(crate) enum PgBaseKeep {
     /// [`super::pg_chain::WindowSummary::keep_bases`] names; never forgotten.
     NewestRestorable,
     /// Waits for WAL, is broken, has no facts yet, or its window or the history of a new timeline
-    /// is unknown: kept, and it takes no place among the bases the rules count.
+    /// is unknown, or a snapshot of its stream is not read yet: kept, and it takes no place among
+    /// the bases the rules count.
     NotRestorable,
 }
 
@@ -199,8 +200,38 @@ fn is_pg_base(row: &PairRow) -> bool {
     row.source_type == SourceType::PostgresCluster.as_str()
 }
 
+/// Whether the server has read every snapshot of the stream, so that a base its window does not
+/// need is not needed. A sync adds snapshots before it reads their facts, so it is asked for
+/// first, and the window has to be read after this.
+async fn all_read(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) -> bool {
+    if state.catalog.in_flight(repository_id).is_some() {
+        tracing::info!(
+            host_id,
+            sysid,
+            "the catalog is being synchronised; no base backup of the cluster is forgotten"
+        );
+        return false;
+    }
+    match super::pg_chain::unread_snapshots(state, repository_id, host_id, sysid).await {
+        Ok(0) => true,
+        Ok(unread) => {
+            tracing::warn!(
+                host_id,
+                sysid,
+                unread,
+                "snapshots of the cluster are not read yet; no base backup of it is forgotten"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, host_id, sysid, "the snapshots of the cluster cannot be counted; no base backup of it is forgotten");
+            false
+        }
+    }
+}
+
 /// Sets `pg_keep` of every base backup row from the window of its stream. A stream whose window
-/// cannot be had keeps all its bases.
+/// cannot be had, or does not show all the server has, keeps all its bases.
 async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow]) {
     let mut streams: BTreeMap<(String, u64), Vec<usize>> = BTreeMap::new();
     for (at, row) in rows
@@ -221,6 +252,9 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
         }
     }
     for ((host_id, sysid), members) in streams {
+        if !all_read(state, repository_id, &host_id, sysid).await {
+            continue;
+        }
         let summary = match super::pg_chain::window_summary(state, repository_id, &host_id, sysid)
             .await
         {
@@ -631,7 +665,8 @@ pub async fn run_for_pair(
         return Ok(outcome);
     }
     let mut changed: BTreeSet<u64> = BTreeSet::new();
-    for decision in decide(policy, &rules, &refs) {
+    let decisions = decide(policy, &rules, &refs);
+    for decision in decisions {
         if decision.keep {
             outcome.kept += u64::from(!decision.reasons.contains(&Rule::Suspicious));
             continue;
@@ -643,6 +678,16 @@ pub async fn run_for_pair(
             .and_then(|r| SourceKey::parse(&r.source_ref).ok())
             .as_ref()
             .and_then(super::pg_chain::stream_sysid);
+        if base_of.is_some() {
+            // a sync or a check may have told of a timeline that needs this base since
+            mark_pg_keep(state, &repository_id, &mut rows).await;
+            let free = |r: &PairRow| r.pg_keep == Some(PgBaseKeep::Restorable);
+            if !rows.iter().any(|r| r.candidate.id == *id && free(r)) {
+                tracing::info!(host_id, snapshot = %id, "a base backup is needed by now and is kept");
+                outcome.kept += 1;
+                continue;
+            }
+        }
         match forget_snapshot(state, &repository_id, id).await {
             Ok(ForgetOutcome::Deleted) => {
                 changed.extend(base_of);

@@ -77,7 +77,6 @@ struct Tally {
     page_tli_inherited: AtomicUsize,
     page_tli_refused: AtomicUsize,
     unusable_tli: AtomicUsize,
-    contradicted: AtomicUsize,
     multi_tli: AtomicUsize,
     ambiguous: AtomicUsize,
     zone_probes: AtomicUsize,
@@ -102,7 +101,7 @@ impl Tally {
         format!(
             "pg_chain_props counters: cases={} restorable={} waiting={} broken={} incomplete={} \
              gap_missing={} gap_conflict={} page_tli_inherited={} page_tli_refused={} \
-             unusable_tli={} contradicted={} multi_tli={} ambiguous={} \
+             unusable_tli={} multi_tli={} ambiguous={} \
              zone_probes={} zone_reached={} future_labels={} hollow={} target_probes={} \
              gap_probes={} no_end={}",
             get(&self.cases),
@@ -115,7 +114,6 @@ impl Tally {
             get(&self.page_tli_inherited),
             get(&self.page_tli_refused),
             get(&self.unusable_tli),
-            get(&self.contradicted),
             get(&self.multi_tli),
             get(&self.ambiguous),
             get(&self.zone_probes),
@@ -271,11 +269,6 @@ fn check_seed(seed: u64, tally: &Tally) {
         assert_eq!(t.usable, path_of(facts, t.tli).is_some(), "{ctx}: {t:?}");
         if !t.usable {
             bump(&tally.unusable_tli);
-            let mut alone = facts.clone();
-            alone.histories.retain(|h| h.tli == t.tli);
-            if path_of(&alone, t.tli).is_some() {
-                bump(&tally.contradicted);
-            }
         }
     }
     if none.ambiguous_timeline {
@@ -509,7 +502,6 @@ fn pg_chain_window_agrees_with_recovery_oracle() {
         ("page_tli_inherited", &tally.page_tli_inherited, 20),
         ("page_tli_refused", &tally.page_tli_refused, 10),
         ("unusable_tli", &tally.unusable_tli, 10),
-        ("contradicted", &tally.contradicted, 3),
         ("multi_tli", &tally.multi_tli, 50),
         ("ambiguous", &tally.ambiguous, 10),
         ("zone_probes", &tally.zone_probes, 100),
@@ -555,10 +547,13 @@ struct PlanTally {
     line_announced: AtomicUsize,
     one_line: AtomicUsize,
     failover: AtomicUsize,
+    in_doubt: AtomicUsize,
+    /// A plan on a line with an ancestor in doubt that it does not depend on.
+    above_doubt: AtomicUsize,
 }
 
 impl PlanTally {
-    fn counters(&self) -> [(&'static str, &AtomicUsize, usize); 17] {
+    fn counters(&self) -> [(&'static str, &AtomicUsize, usize); 19] {
         [
             ("accepted_lsn", &self.accepted_lsn, 1),
             ("accepted_latest", &self.accepted_latest, 1),
@@ -577,6 +572,8 @@ impl PlanTally {
             ("line_announced", &self.line_announced, 10),
             ("one_line", &self.one_line, 10),
             ("failover", &self.failover, 10),
+            ("in_doubt", &self.in_doubt, 10),
+            ("above_doubt", &self.above_doubt, 10),
         ]
     }
 
@@ -592,8 +589,8 @@ impl PlanTally {
 
 /// The `(timeline, first segment)` of the line of `tli`, from the `.history`
 /// facts alone. `None` when the history is missing, given twice with two
-/// contents or not one PostgreSQL writes, or when a copy of the history of an
-/// ancestor is not what it begins with.
+/// contents or not one PostgreSQL writes. What the files of its ancestors say
+/// is not looked at, see [`doubted`].
 fn path_of(facts: &ChainFacts, tli: u32) -> Option<Vec<(u32, u64)>> {
     if tli == 1 {
         return Some(vec![(1, 0)]);
@@ -609,16 +606,8 @@ fn path_of(facts: &ChainFacts, tli: u32) -> Option<Vec<(u32, u64)>> {
     }
     let mut path = Vec::new();
     let (mut parent, mut switch) = (0, Lsn(0));
-    for (i, e) in first.entries.iter().enumerate() {
+    for e in &first.entries {
         if e.parent_tli <= parent || e.parent_tli >= tli || e.switch_lsn < switch {
-            return None;
-        }
-        let mut copies = facts
-            .histories
-            .iter()
-            .filter(|h| h.tli == e.parent_tli && h.tli >= 2);
-        let digest = copies.clone().next().map(|h| h.digest);
-        if copies.any(|h| Some(h.digest) != digest || h.entries != first.entries[..i]) {
             return None;
         }
         path.push((e.parent_tli, segno_of(switch, facts.seg_size)));
@@ -626,6 +615,32 @@ fn path_of(facts: &ChainFacts, tli: u32) -> Option<Vec<(u32, u64)>> {
     }
     path.push((tli, segno_of(switch, facts.seg_size)));
     Some(path)
+}
+
+/// The ancestors of `tli` a recovery from `base` over the WAL up to segment
+/// `last` depends on although their past is in doubt: one of the timeline of
+/// the base or of a file read, with a copy of its `.history` that is not what
+/// the history of `tli` begins with or not the same as another copy.
+fn doubted(facts: &ChainFacts, tli: u32, base: &BaseFact, last: u64) -> BTreeSet<u32> {
+    let path = path_of(facts, tli).expect("a recovery is on a timeline with a line");
+    let mut used = BTreeSet::from([base.start_tli]);
+    used.extend(
+        (segno_of(base.start_lsn, facts.seg_size)..=last)
+            .filter_map(|n| path.iter().rev().find(|p| p.1 <= n).map(|p| p.0)),
+    );
+    used.remove(&tli);
+    let own = facts.histories.iter().find(|h| h.tli == tli);
+    used.retain(|&t| {
+        let past: Vec<_> = own
+            .iter()
+            .flat_map(|h| &h.entries)
+            .take_while(|e| e.parent_tli < t)
+            .collect();
+        let copies = || facts.histories.iter().filter(|h| h.tli == t && t >= 2);
+        copies().any(|h| !h.entries.iter().eq(past.iter().copied()))
+            || copies().any(|h| Some(h.digest) != copies().next().map(|c| c.digest))
+    });
+    used
 }
 
 /// The segments of `facts` and `known` that are not on the line of `tli`, or
@@ -646,8 +661,8 @@ fn off_line(facts: &ChainFacts, known: &[(u32, u64)], tli: Option<u32>) -> BTree
         .collect()
 }
 
-/// The timelines above `selected` that left its line before its last segment,
-/// from the facts alone: what a `.history` says, or a base backup on a
+/// The timelines above `selected` that left its line before the end of its
+/// last segment, from the facts alone: what a `.history` says, or a base backup on a
 /// timeline no `.history` places.
 fn left_line(facts: &ChainFacts, known: &[(u32, u64)], selected: u32) -> BTreeSet<u32> {
     let off = off_line(facts, known, Some(selected));
@@ -683,7 +698,26 @@ fn left_line(facts: &ChainFacts, known: &[(u32, u64)], selected: u32) -> BTreeSe
             .flatten()
             .map(|e| e.1)
             .min();
-        if at == 0 || split.is_some_and(|split| last > split) {
+        // A whole last segment of the line goes on past a fork inside it. One
+        // of the timeline before is only the first part of the segment.
+        let exits = facts.histories.iter().filter(|o| o.tli == selected);
+        let inside = at > 0
+            && exits
+                .chain([h])
+                .flat_map(|o| &o.entries)
+                .filter(|e| e.parent_tli == line[at - 1].0)
+                .map(|e| e.switch_lsn)
+                .min()
+                .is_some_and(|fork| fork.0 % facts.seg_size != 0);
+        let serves = line.iter().rev().find(|e| e.1 <= last).map(|e| e.0);
+        let whole = facts
+            .segments
+            .iter()
+            .map(|s| (s.tli, s.segno))
+            .chain(known.iter().copied())
+            .any(|s| Some(s) == serves.map(|t| (t, last)));
+        let past = |split| last > split || (last == split && inside && whole);
+        if at == 0 || split.is_some_and(past) {
             left.insert(h.tli);
         }
     }
@@ -783,6 +817,72 @@ fn check_plan_shape(ctx: &str, h: &Hostile, plan: &TargetPlan, target: &Target) 
     assert!(
         plan.files.len() + plan.histories.len() <= MAX_PLAN_FILES,
         "{ctx}"
+    );
+}
+
+/// Nothing an accepted plan depends on is of a timeline whose past is in
+/// doubt.
+fn check_plan_past(ctx: &str, facts: &ChainFacts, plan: &TargetPlan, tally: &PlanTally) {
+    let base = facts.bases.iter().find(|b| b.id == plan.base).unwrap();
+    let last = segno_of(base.start_lsn, facts.seg_size) + plan.files.len() as u64 - 1;
+    assert_eq!(
+        doubted(facts, plan.timeline, base, last),
+        BTreeSet::new(),
+        "{ctx}: {plan:?}"
+    );
+    let lowest = BaseFact {
+        start_lsn: Lsn(0),
+        start_tli: plan.path[0],
+        ..base.clone()
+    };
+    if !doubted(facts, plan.timeline, &lowest, last).is_empty() {
+        bump(&tally.above_doubt);
+    }
+}
+
+/// Every base the target could have been restored from depends on a timeline
+/// whose past is in doubt; for the end of a backup, the newest one does.
+fn check_doubt(ctx: &str, subject: &Subject<'_>, on: u32, target: &Target, named: u32) {
+    let facts = &subject.h.facts;
+    let seg = facts.seg_size;
+    let mut found: Vec<(u64, Lsn, &BaseFact)> = Vec::new();
+    for base in facts.bases.iter().filter(|b| b.complete) {
+        let EndLookup::One(end) = end_of(facts, base) else {
+            continue;
+        };
+        let end_of_wal = replay_end(seg, &subject.files, &subject.histories, base, end, on);
+        let Some(end_of_wal) = end_of_wal else {
+            continue;
+        };
+        if let Target::Lsn(x) = target
+            && subject.lsn(base, end, on, *x) == Reached::No
+        {
+            continue;
+        }
+        found.push((segno_of(Lsn(end_of_wal.0 - 1), seg), end.stop_lsn, base));
+    }
+    let reach = found.iter().map(|f| f.0).max();
+    match target {
+        Target::Lsn(_) => {}
+        Target::Immediate => {
+            found.retain(|f| Some(f.0) == reach);
+            let newest = found.iter().map(|f| f.1).max();
+            found.retain(|f| Some(f.1) == newest);
+            for f in &mut found {
+                f.0 = end_segment(f.1, seg).expect("a base that restores has an end");
+            }
+        }
+        Target::Time(_) => return,
+        Target::Latest { .. } | Target::Name => found.retain(|f| Some(f.0) == reach),
+    }
+    assert!(!found.is_empty(), "{ctx}: nothing to refuse");
+    let past: Vec<BTreeSet<u32>> = found
+        .iter()
+        .map(|&(last, _, base)| doubted(facts, on, base, last))
+        .collect();
+    assert!(
+        past.iter().all(|p| !p.is_empty()) && past.iter().any(|p| p.contains(&named)),
+        "{ctx}: refused for {named}, in doubt are {past:?}"
     );
 }
 
@@ -927,6 +1027,7 @@ fn check_plan_seed(seed: u64, tally: &PlanTally) {
                         }
                     }
                     check_plan_shape(&ctx, &h, &plan, &target);
+                    check_plan_past(&ctx, facts, &plan, tally);
                     check_plan_reached(&ctx, &h, &plan, &target, tally);
                 }
                 Err(TargetRefusal::TimelineAmbiguous {
@@ -964,6 +1065,11 @@ fn check_plan_seed(seed: u64, tally: &PlanTally) {
                         count_line(facts, &known, selected, tally);
                     }
                 }
+                Err(TargetRefusal::HistoryInDoubt { tli }) => {
+                    bump(&tally.in_doubt);
+                    let on = on.expect("a line in doubt is the line of a timeline");
+                    check_doubt(&ctx, &subject, on, &target, tli);
+                }
                 Err(TargetRefusal::LatestBeforeGap(gap)) => {
                     bump(&tally.before_gap);
                     let beyond = segno_of(gap.after_lsn, facts.seg_size);
@@ -984,7 +1090,10 @@ fn check_plan_seed(seed: u64, tally: &PlanTally) {
                     };
                     assert_eq!(target, latest(), "{ctx}: consent to the gap was not taken");
                     let agreed = plan_target(facts, &known, timeline, &consent);
-                    assert!(agreed.is_ok(), "{ctx}: with consent {agreed:?}");
+                    assert!(
+                        matches!(agreed, Ok(_) | Err(TargetRefusal::HistoryInDoubt { .. })),
+                        "{ctx}: with consent {agreed:?}"
+                    );
                     targets.push(consent);
                 }
                 Err(refusal) => {
@@ -1069,7 +1178,7 @@ struct TimeTally {
 fn check_time_seed(seed: u64, tally: &TimeTally) {
     let mut h = chain_from_seed(seed);
     let known = bend_lines(&mut h, seed);
-    let commits = keep_time(&mut h, seed);
+    let commits = keep_time(&mut h, seed, false);
     let facts = &h.facts;
     let histories = histories_of(&h);
     let cap = |batch: u32| {
@@ -1150,6 +1259,114 @@ fn pg_chain_time_plan_holds_no_later_commit() {
     ];
     for (name, counter, floor) in counters {
         println!("pg_chain_props time counters: {name}={}", get(counter));
+        assert!(
+            get(counter) >= floor,
+            "the generator stopped producing `{name}`: {}",
+            get(counter)
+        );
+    }
+}
+
+#[derive(Default)]
+struct HonestTally {
+    planned: AtomicUsize,
+    /// An older base would have been a restore of the same moment.
+    several: AtomicUsize,
+    in_doubt: AtomicUsize,
+}
+
+fn check_honest_seed(seed: u64, tally: &HonestTally) {
+    let mut h = chain_from_seed(seed);
+    let known = bend_lines(&mut h, seed);
+    keep_time(&mut h, seed, true);
+    let facts = &h.facts;
+    let subject = Subject {
+        files: files_of(&h),
+        histories: histories_of(&h),
+        h: &h,
+    };
+    let seg = facts.seg_size;
+
+    for tli in all_tlis(facts) {
+        let Some(path) = path_of(facts, tli) else {
+            continue;
+        };
+        let closed = |segno: u64| {
+            let on = path.iter().rev().find(|p| p.1 <= segno)?.0;
+            let mut files = facts.segments.iter();
+            let file = files.find(|s| s.tli == on && s.segno == segno)?;
+            Some(file.mtime_ms)
+        };
+        // Every base that restores on the line, with the moments it is good
+        // for: from its end, past the millisecond and the second its times are
+        // cut to, to the close of the last file of its replay.
+        let bases: Vec<_> = facts
+            .bases
+            .iter()
+            .filter(|b| b.complete)
+            .filter_map(|b| {
+                let EndLookup::One(end) = end_of(facts, b) else {
+                    return None;
+                };
+                let (files, histories) = (&subject.files, &subject.histories);
+                let to = replay_end(seg, files, histories, b, end, tli)?;
+                let last = segno_of(Lsn(to.0 - 1), seg);
+                let ended = closed(segno_of(Lsn(end.stop_lsn.0 - 1), seg))?;
+                let from = (ended + 1).max(end.stop_time_ms? + 1000);
+                Some((b, end.stop_lsn, from, closed(last)?, last))
+            })
+            .collect();
+        let times: BTreeSet<i64> = bases
+            .iter()
+            .flat_map(|b| [b.2, b.2 + 1, b.3 - 1, b.3])
+            .collect();
+        for t in times {
+            let good = || bases.iter().filter(|b| b.2 <= t && t <= b.3);
+            let Some(newest) = good().map(|b| b.1).max() else {
+                continue;
+            };
+            let ctx = format!("seed {seed}, timeline {tli}, time {t}");
+            match plan_target(facts, &known, Some(tli), &Target::Time(t)) {
+                Ok(plan) => {
+                    bump(&tally.planned);
+                    // A newer one is as good: that it holds no later commit is
+                    // what the test above checks.
+                    assert!(plan.stop_lsn >= newest, "{ctx}: an older base: {plan:?}");
+                    if good().any(|b| b.1 < newest) {
+                        bump(&tally.several);
+                    }
+                }
+                Err(TargetRefusal::HistoryInDoubt { .. }) => {
+                    bump(&tally.in_doubt);
+                    for (base, _, _, _, last) in good() {
+                        let past = doubted(facts, tli, base, *last);
+                        assert!(!past.is_empty(), "{ctx}: base {} is sound", base.id);
+                    }
+                }
+                Err(why) => panic!("{ctx}: refused as {why:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+/// When every clock is right, a moment the archive covers is not refused, and
+/// its restore starts from the newest base that had ended by then.
+fn pg_chain_time_plan_takes_the_newest_base_of_honest_clocks() {
+    let tally = HonestTally::default();
+    runner(4096)
+        .run(&any::<u64>(), |seed| {
+            check_honest_seed(seed, &tally);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    let counters = [
+        ("planned", &tally.planned, 4000),
+        ("several", &tally.several, 1000),
+        ("in_doubt", &tally.in_doubt, 5),
+    ];
+    for (name, counter, floor) in counters {
+        println!("pg_chain_props honest counters: {name}={}", get(counter));
         assert!(
             get(counter) >= floor,
             "the generator stopped producing `{name}`: {}",
@@ -2226,56 +2443,118 @@ fn plan_refused_line_cases() {
     refused("a child before its fork", &fx, &[], 2, &[2], &[]);
 
     // Two histories that contradict each other: 3 went through 2, and 4 says
-    // that 3 did not.
+    // that 3 did not. Each is judged alone until a plan needs files of both.
     let mut fx = line(11);
     fx.segs(3, 12..=14)
         .segs(4, 15..=17)
         .hist(3, &[(1, fork(512)), (2, fork(1024))], 0)
         .hist(4, &[(1, fork(512)), (3, at(15, 512))], 0);
-    refused("contradicting histories", &fx, &[], 3, &[4], &[4]);
+    refused("contradicting histories", &fx, &[], 4, &[3], &[]);
     assert_eq!(
         fx.plan(&[], Some(4), latest()),
-        Err(TargetRefusal::UnknownTimeline)
+        Err(TargetRefusal::HistoryInDoubt { tli: 3 })
     );
     assert!(fx.plan(&[], Some(3), latest()).is_ok());
+}
 
-    // The parent forked elsewhere, for another reason, or has two histories;
-    // the third timeline down inherits the fault.
-    let line_of = |second: &[(u32, Lsn)]| {
-        let mut fx = line(11);
-        fx.segs(2, 12..=13)
-            .segs(3, 14..=15)
-            .segs(4, 16..=20)
-            .hist(2, second, 0)
-            .hist(3, &[(1, fork(512)), (2, at(14, 512))], 0)
-            .hist(4, &[(1, fork(512)), (2, at(14, 512)), (3, at(16, 512))], 0);
-        fx
-    };
-    let mut twice = line_of(&[(1, fork(512))]);
-    assert!(twice.plan(&[], Some(4), latest()).is_ok());
+/// Timelines 1 to 4 on one line, the second forked where `second` says, with
+/// a base backup on timeline 1.
+fn four_timelines(second: &[(u32, Lsn)]) -> Fx {
+    let mut fx = line(11);
+    fx.segs(2, 12..=13)
+        .segs(3, 14..=15)
+        .segs(4, 16..=25)
+        .hist(2, second, 0)
+        .hist(3, &[(1, fork(512)), (2, at(14, 512))], 0)
+        .hist(4, &[(1, fork(512)), (2, at(14, 512)), (3, at(16, 512))], 0);
+    fx
+}
+
+/// The past of timeline 2 is in doubt: its number was given out twice.
+fn reused_number() -> [(&'static str, Fx); 3] {
+    let mut twice = four_timelines(&[(1, fork(512))]);
     let mut reason = twice.clone();
     reason.h.facts.histories[0].entries[0].reason = "before 2026-01-01".into();
     twice.hist(2, &[(1, fork(1024))], 1);
-    for (what, fx) in [
-        ("another fork", line_of(&[(1, fork(1024))])),
+    [
+        ("another fork", four_timelines(&[(1, fork(1024))])),
         ("another reason", reason),
         ("two contents", twice),
-    ] {
+    ]
+}
+
+#[test]
+fn a_plan_needs_no_timeline_whose_past_is_in_doubt() {
+    let sound = four_timelines(&[(1, fork(512))]);
+    assert!(sound.plan(&[], Some(4), latest()).is_ok());
+    let doubt = Err(TargetRefusal::HistoryInDoubt { tli: 2 });
+    for (what, mut fx) in reused_number() {
+        // Files of timeline 2 are needed. The end of the backup lies before.
         for tli in [3, 4] {
+            assert_eq!(fx.plan(&[], Some(tli), latest()), doubt, "{what}: {tli}");
+            assert_eq!(fx.plan(&[], Some(tli), Target::Name), doubt, "{what}");
+            let plan = fx.plan(&[], Some(tli), Target::Immediate).unwrap();
+            assert_eq!(plan.files, names(1, 5..=6), "{what}: {tli}");
+        }
+        // The window and what is kept judge a timeline by its own history.
+        let w = fx.window(Some(4));
+        assert_eq!(w.intervals.len(), 1, "{what}: {w:?}");
+        for t in &w.timelines {
+            let own = t.tli != 2 || what != "two contents";
+            assert_eq!(t.usable, own, "{what}: {t:?}");
+        }
+
+        // A base on timeline 2 may be of either life of the number.
+        let mut on_2 = fx.clone();
+        on_2.base(1, 2, at(12, 4096), at(12, 8192));
+        for target in [latest(), Target::Immediate, Target::Lsn(at(13, 0))] {
             assert_eq!(
-                fx.plan(&[], Some(tli), latest()),
-                Err(TargetRefusal::UnknownTimeline),
-                "the history of the parent has {what}: {tli}"
+                on_2.plan(&[], Some(4), target.clone()),
+                doubt,
+                "{what}: {target:?}"
             );
         }
-        let w = fx.window(Some(4));
-        assert!(w.intervals.is_empty(), "{what}: {w:?}");
-        assert!(
-            w.timelines
-                .iter()
-                .all(|t| t.usable == (t.tli < 3 && what != "two contents" || t.tli == 1))
+
+        // A base above it restores, and is taken where the target allows it.
+        fx.base(1, 4, at(18, 100), at(18, 200))
+            .base(2, 4, at(20, 100), at(20, 200));
+        for (target, base) in [
+            (latest(), 2),
+            (Target::Immediate, 2),
+            (Target::Lsn(at(19, 0)), 1),
+            (Target::Lsn(at(23, 0)), 2),
+            (Target::Name, 1),
+        ] {
+            let plan = fx.plan(&[], Some(4), target.clone());
+            let plan = plan.unwrap_or_else(|e| panic!("{what}: {target:?}: {e:?}"));
+            assert_eq!(plan.base, base, "{what}: {target:?}");
+            assert_eq!(fx.planned(&plan, None), Reached::Yes, "{what}: {target:?}");
+        }
+        assert_eq!(
+            fx.plan(&[], Some(4), Target::Lsn(at(8, 0))),
+            doubt,
+            "{what}"
         );
+        let w = fx.window(None);
+        for base in [1, 2] {
+            assert_eq!(
+                state(&w, base),
+                (BaseStateKind::Restorable, Some(4)),
+                "{what}"
+            );
+        }
+        assert_eq!(w.needed_bases[&4], [2], "{what}");
     }
+
+    // A timeline without a file of its own in the plan is not needed: 3 has
+    // the segment in which 2 began and ended.
+    let mut fx = line(11);
+    fx.segs(3, 12..=20).hist(2, &[(1, fork(256))], 0).hist(
+        3,
+        &[(1, fork(512)), (2, fork(1024))],
+        0,
+    );
+    assert!(fx.plan(&[], Some(3), latest()).is_ok());
 }
 
 /// Every target without a timeline is planned on `tli`.
@@ -2335,11 +2614,15 @@ fn plan_accepted_line_cases() {
         .hist(3, &[(1, fork(512)), (2, at(14, 512))], 0);
     accepted("ancestor without history", &fx, 3);
 
-    // A newer timeline is announced, and the line ends in the segment it
-    // forked in: nothing of the line is past the fork.
-    let mut fx = line(12);
+    // A newer timeline is announced, and the line ends before the segment it
+    // forked in, of which an ordinary failover leaves a `.partial` alone, or
+    // with that segment when the fork is on its start.
+    let mut fx = line(11);
     fx.hist(2, &[(1, fork(512))], 0);
     accepted("announced, nothing past the fork", &fx, 1);
+    let mut fx = line(12);
+    fx.hist(2, &[(1, fork(0))], 0);
+    accepted("announced on a segment boundary", &fx, 1);
 
     // A lower number than the line picked was given out before it: the user
     // went on from there.
@@ -2391,11 +2674,32 @@ fn plan_announced_line_cases() {
         let plan = fx.plan(&[], Some(2), target).unwrap();
         assert_eq!(plan.files, names(1, 5..=11));
     }
-    // The line is known to go on, though its segment cannot be used.
+    // The line has the whole segment of the fork, and with it what was
+    // written after the fork.
     let mut fx = line(12);
     history(&mut fx);
-    let known = [(1, 13)];
-    refused("announced, known only", &fx, &known, 1, &[2], &[]);
+    refused(
+        "announced, the fork segment is whole",
+        &fx,
+        &[],
+        1,
+        &[2],
+        &[],
+    );
+    let mut fx = line(11);
+    fx.segs(2, 12..=14).hist(2, &[(1, fork(512))], 0).hist(
+        3,
+        &[(1, fork(512)), (2, at(14, 512))],
+        0,
+    );
+    refused("announced from the second timeline", &fx, &[], 2, &[3], &[]);
+    // The line is known to go on, though its segment cannot be used.
+    let mut fx = line(11);
+    history(&mut fx);
+    for segno in [12, 13] {
+        let known = [(1, segno)];
+        refused("announced, known only", &fx, &known, 1, &[2], &[]);
+    }
 
     // A sibling of the line picked, forked later from the same parent.
     let mut fx = line(12);

@@ -9,7 +9,7 @@ use crate::pg_window::{
     Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_facts, wal_file,
 };
 
-use lodestore_format::pg_physical::{Lsn, backup_file_name, walfile_name};
+use lodestore_format::pg_physical::{HistoryEntry, Lsn, backup_file_name, walfile_name};
 use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::LocalFsStore;
@@ -22,7 +22,9 @@ use lodestore_proto::agent::v1::{
     JobAccepted, JobFinished, JobOutcome, JobPhase, JobPhaseKind, JobRejected, PgPitrAction,
     PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind, RestoreSpec, RestoreStats,
 };
-use lodestore_server::catalog::pg_chain::{self, BackupRow, BaseFacts, Derived, WalFacts, WalFile};
+use lodestore_server::catalog::pg_chain::{
+    self, BackupRow, BaseFacts, Derived, HistoryRow, WalFacts, WalFile,
+};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
@@ -39,6 +41,9 @@ const CAPS: &str = r#"["restore_v1","restore_roots_v1","pg_pitr_v1"]"#;
 const ROOT: &str = "/var/lib/lodestore-pitr";
 /// The `.backup` file of the base of [`stream`].
 const END: (u64, u64) = (3 * SEG + 0x28, 3 * SEG + 0x228);
+/// What a refusal says to do when the archive is not read for long.
+const WAY_OUT: &str = "name the timeline (target.timeline in the API) and ask for a WAL position or \
+                       a time";
 
 /// The manifest of a base backup, in the repository `main`; returns its snapshot id.
 async fn cluster_manifest(pg: &Pg) -> String {
@@ -467,6 +472,7 @@ async fn pg_pitr_unread_snapshots_refuse_what_needs_the_end_of_the_archive() {
                 assert_eq!(body["code"], "pitr_archive_not_read", "[{name}] {target}");
                 let message = body["message"].as_str().unwrap();
                 assert!(message.contains(count), "[{name}] {message}");
+                assert!(message.contains(WAY_OUT), "[{name}] {message}");
             }
             assert_eq!(env.rows().await, before, "[{name}]");
         };
@@ -583,19 +589,30 @@ async fn pg_pitr_batches_long_in_the_check_refuse_what_needs_the_end_of_the_arch
         batch(3, &wal, 60, "verified", true).await;
         env.accepted(latest.clone()).await;
 
-        for (n, state, listed) in [(4, "running", true), (5, "pending", false)] {
-            batch(n, &wal, 11, state, listed).await;
+        for (n, state, listed, minutes, waited) in [
+            (4, "running", true, 11, "for 11 minutes"),
+            (5, "pending", false, 3 * 24 * 60 + 5, "for 3 days"),
+        ] {
+            batch(n, &wal, minutes, state, listed).await;
             for target in [
                 latest.clone(),
-                json!({ "kind": "immediate", "timeline": 1 }),
+                json!({ "kind": "latest", "timeline": 1 }),
+                json!({ "kind": "immediate" }),
+                json!({ "kind": "name", "name": "before_upgrade", "timeline": 1 }),
                 json!({ "kind": "time", "time": "2026-06-01T12:05:00Z" }),
             ] {
                 let message = env.message(target, "pitr_archive_not_read").await;
-                assert!(message.contains("2 WAL batches"), "[{name}] {message}");
-                assert!(message.contains("10 minutes"), "[{name}] {message}");
+                for part in ["2 WAL batches", waited, WAY_OUT] {
+                    assert!(message.contains(part), "[{name}] {part}: {message}");
+                }
             }
-            env.accepted(json!({ "kind": "lsn", "lsn": lsn(5 * SEG), "timeline": 1 }))
-                .await;
+            for target in [
+                json!({ "kind": "lsn", "lsn": lsn(5 * SEG), "timeline": 1 }),
+                json!({ "kind": "time", "time": "2026-06-01T12:05:00Z", "timeline": 1 }),
+                json!({ "kind": "immediate", "timeline": 1 }),
+            ] {
+                env.accepted(target).await;
+            }
             verified(n).await;
             env.accepted(latest.clone()).await;
         }
@@ -979,13 +996,18 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
         );
         early.pg.ts.stop().await;
 
-        // timeline 2 is announced by its history alone, and timeline 1 went on after the fork
+        // timeline 2 is announced by its history alone; of the segment of the fork timeline 1
+        // has a .partial after a failover, and the whole one when it went on
         let mut announced = env(&backend).await;
         forked(&mut announced).await;
-        announced.pg.wal(1, &[10], &[]).await;
+        let partial = format!("{}.partial", walfile_name(1, 10, SEG));
+        announced
+            .pg
+            .wal_files(vec![wal_file(&partial, [1; 32])])
+            .await;
         announced.pg.history(2, switch).await;
         announced.accepted(json!({ "kind": "latest" })).await;
-        announced.pg.wal(1, &[11], &[]).await;
+        announced.pg.wal(1, &[10], &[]).await;
         let message = ambiguous(&announced, &[1, 2]).await;
         assert!(
             message.contains("follow timeline 1 and leave out timeline 2."),
@@ -1004,6 +1026,75 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
         assert_eq!(failover.info(&job).await["timeline"], 2, "[{name}]");
         assert_eq!(failover.plan(&job).await["path"], json!([1, 2]), "[{name}]");
         failover.pg.ts.stop().await;
+    }
+}
+
+/// Number 2 was given out twice, and timelines 3 and 4 follow the first life of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_reused_timeline_number_stops_only_what_needs_its_wal() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        forked(&mut env).await;
+        let forks = [(1, 10), (2, 12), (3, 14)].map(|(parent_tli, segno)| HistoryEntry {
+            parent_tli,
+            switch_lsn: Lsn(segno * SEG + 0x100),
+            reason: "no recovery target specified".into(),
+        });
+        for (n, tli, entries) in [
+            (1u8, 2, forks[..1].to_vec()),
+            (
+                2,
+                2,
+                vec![HistoryEntry {
+                    switch_lsn: Lsn(10 * SEG + 0x900),
+                    ..forks[0].clone()
+                }],
+            ),
+            (3, 3, forks[..2].to_vec()),
+            (4, 4, forks.to_vec()),
+        ] {
+            let id = format!("{n:064x}");
+            let source = format!("postgres-wal/{SYSID}");
+            snapshot_row(&env.pg.ts, &env.pg.repo, &env.pg.host.id, &id, &source, T0).await;
+            let derived = Derived::Wal(WalFacts {
+                sysid: SYSID,
+                files: vec![wal_file(&format!("{tli:08X}.history"), [n; 32])],
+                histories: vec![HistoryRow {
+                    tli,
+                    digest: [n; 32],
+                    entries,
+                }],
+                backups: Vec::new(),
+            });
+            let state = env.pg.ts.state();
+            pg_chain::store_facts(state, &env.pg.repo, &env.pg.host.id, &id, T0, &derived)
+                .await
+                .unwrap();
+        }
+        env.pg.wal(2, &[10, 11], &[]).await;
+        env.pg.wal(3, &[12, 13], &[]).await;
+        env.pg.wal(4, &[14, 15], &[]).await;
+        let latest = json!({ "kind": "latest", "timeline": 4 });
+        let message = env.message(latest.clone(), "pitr_history_in_doubt").await;
+        for part in ["00000002.history", "a base backup taken after"] {
+            assert!(message.contains(part), "[{name}] {part}: {message}");
+        }
+
+        let fresh = cluster_base(&env.pg, 16, 4).await;
+        let end = (start_in(16), start_in(16) + 0x200);
+        env.pg.wal(4, &[16, 17], &[end]).await;
+        let job = env.accepted(latest).await;
+        assert_eq!(env.spec(&job).await.snapshot_id, fresh, "[{name}]");
+        let window = env.pg.window().await;
+        let usable: Vec<_> = window["timelines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["usable"].as_bool().unwrap())
+            .collect();
+        assert_eq!(usable, [true, false, true, true], "[{name}] {window}");
+        env.pg.ts.stop().await;
     }
 }
 
@@ -1201,6 +1292,7 @@ fn pg_pitr_every_refusal_is_documented() {
         "pitr_timeline_ambiguous",
         "pitr_latest_before_gap",
         "pitr_unknown_timeline",
+        "pitr_history_in_doubt",
         "pitr_target_in_gap",
         "pitr_target_outside_window",
         "pitr_base_not_restorable",
