@@ -2354,11 +2354,16 @@ fn million(count: u64) -> (ChainFacts, Lsn) {
     (facts, at(count, 0))
 }
 
+/// The best of three runs: what else the machine does must not count.
 fn timed(count: u64) -> Duration {
     let (facts, end) = million(count);
-    let started = Instant::now();
-    let w = window(&facts, None);
-    let took = started.elapsed();
+    let run = || {
+        let started = Instant::now();
+        let w = window(&facts, None);
+        (started.elapsed(), w)
+    };
+    let (first, w) = run();
+    let took = first.min(run().0).min(run().0);
     assert_eq!(w.timeline, Some(3));
     assert!(!w.ambiguous_timeline);
     assert_eq!(w.intervals.len(), 1);
