@@ -296,7 +296,17 @@ export const restore = {
 		},
 		errors: {
 			pitr_target_in_gap: "This target is in a gap of the recovery window.",
-		},
+			pitr_target_outside_window: "This target is outside the recovery window.",
+			pitr_base_not_restorable:
+				"No base backup before this target can be restored yet.",
+			pitr_unknown_timeline: "This timeline isn't in the recovery window.",
+			pitr_time_without_offset: "The time has no zone offset.",
+			pitr_action_not_applicable:
+				"Latest always opens the restored cluster for writes, so it can't pause.",
+			pitr_target_invalid: "This target isn't valid.",
+			pitr_plan_too_large:
+				"This restore needs more WAL files than one job can take. Pick a base backup closer to the target.",
+		} as Record<string, string>,
 		date: "Date",
 		time: "Time",
 		zone: "Zone",

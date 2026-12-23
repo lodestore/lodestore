@@ -15,6 +15,7 @@ import type {
 	RestoreSnapshot,
 	TargetNode,
 } from "@/api/gen/model";
+import { TextWithPaths } from "@/components/path-text";
 import { Rich } from "@/components/rich-text";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -174,7 +175,7 @@ export function SubmitAlert({
 	return (
 		<Alert variant="destructive" role="alert">
 			<AlertDescription className="flex flex-col items-start gap-2">
-				<span>{message}</span>
+				<TextWithPaths text={message} />
 				{onRetry && (
 					<Button type="button" variant="outline" size="sm" onClick={onRetry}>
 						{text.retry}

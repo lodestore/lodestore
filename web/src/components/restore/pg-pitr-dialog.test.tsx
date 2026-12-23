@@ -1028,10 +1028,12 @@ const consent = ({ view }: Opened) =>
 	});
 
 describe("a restore the server refuses", { timeout: 30_000 }, () => {
-	const own = (code: string) =>
-		[code, `Couldn't start the restore. The server says ${code}.`] as const;
+	const own = (code: string): [string, string] => [
+		code,
+		`Couldn't start the restore. The server says ${code}.`,
+	];
 
-	it.each([
+	it.each<[string, string]>([
 		["pitr_target_invalid", "This target isn't valid."],
 		["pitr_time_without_offset", "The time has no zone offset."],
 		[

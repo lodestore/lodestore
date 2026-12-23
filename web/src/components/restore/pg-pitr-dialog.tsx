@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { TriangleAlert } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
+import type { ApiError } from "@/api/fetcher";
 import {
 	getCreatePgPitrMutationKey,
 	getListJobsQueryKey,
@@ -26,7 +27,6 @@ import {
 	type Step,
 	Steps,
 	SubmitAlert,
-	submitMessage,
 } from "@/components/restore/guest-restore-parts";
 import { HostPicker, isRestoreTarget } from "@/components/restore/host-picker";
 import { RecoveryRanges } from "@/components/restore/recovery-ranges";
@@ -143,6 +143,27 @@ function directoryProblem(directory: string, roots: string[]) {
 		: pitr.directoryOutside(roots);
 }
 
+/** What a refused restore says; `moment` is what the field says of it by now. */
+function refusalText({ code, message, status }: ApiError, moment?: string) {
+	// These name files, timelines and times only the server knows.
+	if (code === "pitr_timeline_ambiguous" || code === "pitr_latest_before_gap") {
+		return message;
+	}
+	if (
+		moment &&
+		(code === "pitr_target_in_gap" || code === "pitr_target_outside_window")
+	) {
+		return moment;
+	}
+	return (
+		pitr.errors[code] ??
+		(status >= 500 ? copy.errors.submit : copy.errors.refused)(
+			pitr.failed,
+			message,
+		)
+	);
+}
+
 /** A field described by what is wrong with it, or else by its hint. */
 function TextField({
 	label,
@@ -199,6 +220,7 @@ function TimelineSelect({
 	onChange,
 	hint,
 	auto,
+	announced,
 }: {
 	options: number[];
 	value: number | undefined;
@@ -206,6 +228,8 @@ function TimelineSelect({
 	hint?: string;
 	/** An entry, chosen by default, that leaves the timeline to the server. */
 	auto?: string;
+	/** The hint arrived as the answer to a request. */
+	announced?: boolean;
 }) {
 	const id = useId();
 	return (
@@ -234,8 +258,12 @@ function TimelineSelect({
 				</SelectContent>
 			</Select>
 			{hint && (
-				<p id={`${id}-hint`} className="text-sm text-muted-foreground">
-					{hint}
+				<p
+					id={`${id}-hint`}
+					role={announced ? "alert" : undefined}
+					className="text-sm text-muted-foreground"
+				>
+					<TextWithPaths text={hint} />
 				</p>
 			)}
 		</div>
@@ -259,9 +287,24 @@ function Form({
 	const query = useRecoveryWindow(host.id, sysid);
 	const recovery = query.data;
 	const [chosen, setChosen] = useState<number>();
-	const forks = recovery?.ambiguous_timeline ? recovery.leaves : [];
+	// What a refusal asked for instead; both last until the dialog closes.
+	const [asked, setAsked] = useState<{
+		timelines: number[];
+		message: string;
+	}>();
+	// The hole the server found, which the window may not know of.
+	const [found, setFound] = useState<{
+		name: string;
+		time: number;
+		lsn: string;
+		timeline: number | undefined;
+	}>();
+	// The timelines one of which has to be chosen.
+	const offered =
+		asked?.timelines ?? (recovery?.ambiguous_timeline ? recovery.leaves : []);
+	const required = offered.length > 0;
 	// A choice lasts as long as it is on offer.
-	if (recovery && chosen !== undefined && !forks.includes(chosen)) {
+	if (recovery && chosen !== undefined && !offered.includes(chosen)) {
 		setChosen(undefined);
 	}
 	const hosts = useListRestoreHosts().data ?? [];
@@ -290,13 +333,10 @@ function Form({
 		setManual(undefined);
 	}
 	const optional =
-		forks.length === 0 &&
-		kind === "advanced" &&
-		(recovery?.timelines.length ?? 0) > 1;
+		!required && kind === "advanced" && (recovery?.timelines.length ?? 0) > 1;
 	// The timeline the request names: never one whose select is off screen.
-	const timeline = forks.length > 0 ? chosen : optional ? manual : undefined;
-	const decided =
-		recovery !== undefined && (forks.length === 0 || chosen !== undefined);
+	const timeline = required ? chosen : optional ? manual : undefined;
+	const decided = recovery !== undefined && (!required || chosen !== undefined);
 	// The window from the timeline to be restored, if it describes that one;
 	// without it the target is the server's to check.
 	const seen =
@@ -319,8 +359,13 @@ function Form({
 		seen && kind === "time" && time
 			? locate(seen, Date.parse(time), now)
 			: undefined;
-	const cut = seen && kind === "latest" ? latestGap(seen) : undefined;
-	const consented = cut !== undefined && accepted === cut.gap.name;
+	const server = found && found.timeline === timeline ? found : undefined;
+	const hole = seen && latestGap(seen);
+	const cut =
+		kind === "latest" && decided
+			? (server ?? (hole && { name: hole.gap.name, time: hole.from }))
+			: undefined;
+	const consented = cut !== undefined && accepted === cut.name;
 	const lsnPlace = seen && isLsn(lsn) ? locateLsn(seen, lsn) : undefined;
 	const lsnProblem =
 		lsn === ""
@@ -357,9 +402,10 @@ function Form({
 
 	// Where Latest ends, as far as the window tells.
 	const end =
-		seen && last
+		server ??
+		(seen && last
 			? { time: Date.parse(last.end_time), lsn: last.end_lsn }
-			: undefined;
+			: undefined);
 	const targetMs =
 		kind === "latest"
 			? end?.time
@@ -421,16 +467,35 @@ function Form({
 
 	const sending = create.isPending;
 	const ready = targetOk && (step === "target" || destinationOk);
+	const error = create.error;
 	const failure =
-		create.error?.code === "step_up_required"
+		error === null ||
+		error.code === "step_up_required" ||
+		// The Timeline select says this one.
+		(error.code === "pitr_timeline_ambiguous" && error.timelines?.length)
 			? undefined
-			: submitMessage(create.error, pitr.failed);
+			: refusalText(error, problem);
+
+	/** A refusal is about what was sent: a change takes its message away. */
+	function forget() {
+		// Never while it runs: that would allow a second job.
+		if (!sending) create.reset();
+	}
+
+	function edit<T>(set: (value: T) => void) {
+		return (value: T) => {
+			forget();
+			set(value);
+		};
+	}
 
 	function type(part: Partial<Moment>) {
+		forget();
 		setMoment({ ...shown, ...part, offset: undefined, typed: true });
 	}
 
 	function choose(tli: number | undefined) {
+		forget();
 		setChosen(tli);
 		// The default is the end of a timeline; what the user typed stays.
 		if (!moment?.typed) setMoment(undefined);
@@ -451,7 +516,7 @@ function Form({
 		}
 		const goal: PgPitrTargetBody =
 			kind === "latest"
-				? { kind, ...(cut && { accept_gap: cut.gap.name }) }
+				? { kind, ...(cut && { accept_gap: cut.name }) }
 				: kind === "time"
 					? { kind, time }
 					: variant === "lsn"
@@ -471,6 +536,25 @@ function Form({
 		create.mutate(
 			{ data },
 			{
+				onError: ({ code, message, gap, timelines }) => {
+					if (code === "pitr_timeline_ambiguous") {
+						if (timelines?.length) setAsked({ timelines, message });
+						void query.refetch();
+						setStep("target");
+					}
+					if (code === "pitr_latest_before_gap" && gap) {
+						setFound({
+							name: gap.name,
+							time: Date.parse(gap.from_time),
+							lsn: gap.after_lsn,
+							timeline,
+						});
+						setKind("latest");
+						// Consent is to a hole as it was shown.
+						setAccepted(undefined);
+						setStep("target");
+					}
+				},
 				onSuccess: ({ job_id }) => {
 					void queryClient.invalidateQueries({
 						queryKey: getListJobsQueryKey(),
@@ -536,12 +620,13 @@ function Form({
 				)}
 				{step === "target" && !(recovery === undefined && query.isError) && (
 					<>
-						{forks.length > 0 && (
+						{required && (
 							<TimelineSelect
-								options={forks}
+								options={offered}
 								value={chosen}
 								onChange={choose}
-								hint={pitr.chooseTimeline}
+								hint={asked?.message ?? pitr.chooseTimeline}
+								announced={asked !== undefined}
 							/>
 						)}
 						<div className="flex flex-col gap-2">
@@ -553,7 +638,9 @@ function Form({
 								spacing={0}
 								aria-labelledby={`${id}-to`}
 								value={kind}
-								onValueChange={(next) => next && setKind(next as typeof kind)}
+								onValueChange={(next) =>
+									next && edit(setKind)(next as typeof kind)
+								}
 							>
 								{(["latest", "time", "advanced"] as const).map((value) => (
 									<ToggleGroupItem
@@ -594,7 +681,7 @@ function Form({
 								</div>
 								<div className="flex flex-col gap-2">
 									<Label htmlFor={`${id}-zone`}>{pitr.zone}</Label>
-									<Select value={offset} onValueChange={setZone}>
+									<Select value={offset} onValueChange={edit(setZone)}>
 										<SelectTrigger id={`${id}-zone`} className="h-10 w-full">
 											<SelectValue />
 										</SelectTrigger>
@@ -616,7 +703,7 @@ function Form({
 							<RadioGroup
 								aria-label={pitr.target.kindLabel}
 								value={variant}
-								onValueChange={(next) => setVariant(next as Variant)}
+								onValueChange={(next) => edit(setVariant)(next as Variant)}
 								className="gap-2"
 							>
 								<OptionRow
@@ -629,7 +716,7 @@ function Form({
 										unlabelled
 										label={pitr.target.lsn}
 										value={lsn}
-										onChange={(value) => setLsn(value.trim())}
+										onChange={(value) => edit(setLsn)(value.trim())}
 										problem={lsnProblem}
 									/>
 								)}
@@ -643,7 +730,7 @@ function Form({
 										unlabelled
 										label={pitr.target.name}
 										value={name ?? ""}
-										onChange={setName}
+										onChange={edit(setName)}
 										hint={pitr.nameHint}
 										problem={nameProblem}
 									/>
@@ -659,7 +746,7 @@ function Form({
 							<TimelineSelect
 								options={usable}
 								value={manual}
-								onChange={setManual}
+								onChange={edit(setManual)}
 								auto={pitr.serverLine}
 							/>
 						)}
@@ -696,15 +783,15 @@ function Form({
 								<Alert role="status">
 									<TriangleAlert aria-hidden className="text-warning" />
 									<AlertDescription className="text-foreground">
-										{pitr.gapAfter(formatMoment(cut.from))}
+										{pitr.gapAfter(formatMoment(cut.time))}
 									</AlertDescription>
 								</Alert>
 								<ConfirmCheckbox
 									checked={consented}
 									onChange={(value) =>
-										setAccepted(value ? cut.gap.name : undefined)
+										edit(setAccepted)(value ? cut.name : undefined)
 									}
-									label={pitr.acceptGap(formatMoment(cut.from))}
+									label={pitr.acceptGap(formatMoment(cut.time))}
 								/>
 							</div>
 						)}
@@ -714,7 +801,9 @@ function Form({
 								<RadioGroup
 									aria-labelledby={`${id}-reach`}
 									value={action}
-									onValueChange={(next) => setAction(next as PgPitrActionDto)}
+									onValueChange={(next) =>
+										edit(setAction)(next as PgPitrActionDto)
+									}
 									className="gap-2"
 								>
 									<OptionRow
@@ -744,7 +833,7 @@ function Form({
 								mode="target"
 								value={targetKey}
 								sourceKey={sourceKey}
-								onChange={setPicked}
+								onChange={edit(setPicked)}
 								invalid={hostProblem !== undefined}
 								describedBy={hostProblem ? `${id}-host` : undefined}
 							/>
@@ -755,7 +844,7 @@ function Form({
 						<TextField
 							label={pitr.directory}
 							value={directory}
-							onChange={setDirectory}
+							onChange={edit(setDirectory)}
 							problem={folderProblem}
 							hint={
 								folders.length > 0
@@ -766,7 +855,7 @@ function Form({
 						<TextField
 							label={pitr.port}
 							value={port}
-							onChange={setPort}
+							onChange={edit(setPort)}
 							hint={pitr.portHint}
 							problem={portProblem}
 							numeric
