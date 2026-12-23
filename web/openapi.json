@@ -13965,7 +13965,8 @@
           "snapshot",
           "restore_plan",
           "restore_files",
-          "restore_metadata"
+          "restore_metadata",
+          "pg_replay"
         ]
       },
       "JobProgressDto": {
@@ -15126,6 +15127,75 @@
           "time",
           "lsn",
           "name"
+        ]
+      },
+      "PgPitrResultDto": {
+        "type": "object",
+        "description": "What the agent reports about the copy it started. The folder and the commands are the\nserver's own; the rest is the agent's claim, bounded.",
+        "required": [
+          "directory",
+          "port",
+          "reached_lsn",
+          "timeline",
+          "state",
+          "remove_command",
+          "log_tail"
+        ],
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "log_tail": {
+            "type": "string",
+            "description": "The last lines of the PostgreSQL log."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 when the agent reports no port.",
+            "minimum": 0
+          },
+          "reached_lsn": {
+            "type": "string",
+            "description": "The last position replayed; empty when PostgreSQL reported none."
+          },
+          "reached_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339 UTC: the time of the record recovery stopped at; absent when PostgreSQL prints\nnone."
+          },
+          "remove_command": {
+            "type": "string",
+            "description": "Removes the folder of the copy."
+          },
+          "state": {
+            "$ref": "#/components/schemas/PgPitrStateDto"
+          },
+          "stop_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stops the copy; absent when it does not run."
+          },
+          "timeline": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PgPitrStateDto": {
+        "type": "string",
+        "description": "What became of the copy.",
+        "enum": [
+          "not_started",
+          "paused",
+          "promoted",
+          "stopped",
+          "running"
         ]
       },
       "PgPitrTargetBody": {
@@ -16392,6 +16462,18 @@
             "format": "int64",
             "default": 0,
             "minimum": 0
+          },
+          "pitr": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgPitrResultDto",
+                "description": "The copy of a PostgreSQL cluster a point-in-time restore made."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "skipped": {
             "type": "integer",
