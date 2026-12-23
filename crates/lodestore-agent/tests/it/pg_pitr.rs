@@ -2333,7 +2333,7 @@ mod real {
                 pg.psql(
                     "heavy",
                     "CREATE TABLE b AS SELECT repeat(md5(g::text), 30) AS s \
-                     FROM generate_series(1, 200000) g",
+                     FROM generate_series(1, 400000) g",
                 );
             });
             // One record that takes long to replay.
@@ -2345,7 +2345,7 @@ mod real {
             let mut bed = JobBed::new(&source, 29, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
             let stall = Duration::from_secs(3);
             bed.options.pitr.stall = stall;
-            bed.options.pitr.systemd = rewriting(&bed, "--) args+=(--property=CPUQuota=8% --) ;;");
+            bed.options.pitr.systemd = rewriting(&bed, "--) args+=(--property=CPUQuota=5% --) ;;");
             let result = bed.succeeded(&bed.run().await);
             assert_eq!(result.state(), PgPitrState::Promoted);
             let log = bed.log();
@@ -2462,10 +2462,11 @@ mod real {
                 pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
                 pg.psql("postgres", "CREATE TABLE u (k text PRIMARY KEY)");
                 for setting in [
-                    "shared_preload_libraries = 'auto_explain'",
-                    "auto_explain.log_min_duration = 0",
+                    "SYSTEM SET shared_preload_libraries = 'auto_explain'",
+                    // Up to 16, ALTER SYSTEM refuses settings of a library not loaded yet.
+                    "DATABASE postgres SET auto_explain.log_min_duration = 0",
                 ] {
-                    pg.psql("postgres", &format!("ALTER SYSTEM SET {setting}"));
+                    pg.psql("postgres", &format!("ALTER {setting}"));
                 }
             });
             // Replay waits for the last file, and the copy takes queries.
