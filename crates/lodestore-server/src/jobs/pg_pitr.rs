@@ -912,7 +912,7 @@ async fn base_manifest(
     tag = "Restore",
     summary = "Restore a PostgreSQL cluster to a point in time",
     description = "Restores a base backup into a new folder and replays the archived WAL up to the target. The target is checked against the WAL and base backups the server read itself: a target it can't reach is refused and no job is created. The live cluster is not touched. A token needs `restore:db`; a token with that scope learns WAL file names and timeline numbers from a refusal.",
-    security(("session" = []), ("bearer" = ["restore:db"])),
+    security(("session" = [], "csrf" = []), ("bearer" = ["restore:db"])),
     path = "/api/v1/restores/postgres-pitr",
     request_body = PgPitrBody,
     responses(
