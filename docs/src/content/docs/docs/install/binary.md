@@ -196,7 +196,7 @@ A [point-in-time restore of PostgreSQL](/docs/guides/postgresql-pitr/#restoring-
 
 A restore outside the roots fails with `restore_outside_roots`. The agent reports its roots and the `allow_in_place` flag to the server, so the web interface offers an allowed folder and the server refuses a wrong request with 400 before it reaches the host.
 
-The file belongs to root and must not be writable by group or others; otherwise the agent ignores it with a warning and uses the defaults.
+The file belongs to root and must not be writable by group or others; otherwise, or when it does not parse, the agent ignores it with a warning and uses the defaults. The one exception is the point-in-time restore of PostgreSQL: because the file may forbid it, a host whose `agent.yaml` exists and cannot be used restores no cluster. The agent then reports no folder for it, and a job fails with `pitr_directory_not_allowed` and the reason. Without the file the default folder is allowed; to forbid these restores on a host, set `allowed_restore_roots: []`, which also forbids restoring files into a new folder.
 
 The same file names the credentials of database servers, for hosts where the agent cannot sign in over the socket without a password: `databases.postgres` (a `.pgpass` file for each cluster) and `databases.mysql` (an option file for each socket). The files must be owned by root, have mode `0600` and sit below directories that only root can write. See [PostgreSQL](/docs/guides/postgresql/#credentials) and [MySQL and MariaDB](/docs/guides/mysql/#credentials).
 
@@ -213,7 +213,7 @@ wal:
 | `wal.spool_dir` | Absolute path, without `..`, `.` or a trailing `/`. Default `/var/lib/lodestore/wal-spool`. The agent creates it with mode `0700`; nobody but root can read it. Give it a filesystem of its own, not the one of `pg_wal`: on a shared filesystem a full spool also stops the database from writing WAL |
 | `wal.spool_max_bytes` | How many bytes the spool may hold before the agent refuses more files, from `268435456` (256 MiB) to `1099511627776` (1 TiB). Default `8589934592` (8 GiB). The agent also refuses when its filesystem would be left with less than the larger of 10 % and 2 GiB free. A refused file stays in `pg_wal`, and PostgreSQL retries it |
 
-An `agent.yaml` with a `wal` value outside these rules is ignored as a whole, with a warning, like a wrong `databases` entry.
+An `agent.yaml` with a `wal` value outside these rules is ignored as a whole, with a warning, like a wrong `databases` entry; such a host restores no PostgreSQL cluster to a moment until the file is corrected.
 
 To allow restores in place when installing a host, add `--allow-in-place-restore` to the install command:
 

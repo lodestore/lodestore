@@ -2373,6 +2373,25 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_settings_file_that_cannot_be_used() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let bed = JobBed::new(&source, 50, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let yaml = bed.paths.agent_yaml();
+            fs::set_permissions(&yaml, fs::Permissions::from_mode(0o666)).unwrap();
+            let run = bed.run().await;
+            let message = bed.refused(&run, "pitr_directory_not_allowed");
+            for part in [yaml.to_str().unwrap(), "writable by group or others"] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert_eq!(run.plan_calls, 0);
+            assert!(!bed.dir().exists());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
         async fn pitr_systemd_target_confinement_lost_before_the_start_is_refused() {
             if !systemd_root() {
                 return;

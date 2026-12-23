@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 use self::config::{argv_settings, settings};
 use self::launch::{Cluster, Launch, StartError, Systemd, probe, unit_name};
 use self::layout::{
-    FIRST_PORT, Host, PitrDir, Place, choose_port, control_data, finish_layout, lay_out, preflight,
-    seal, source_port,
+    FIRST_PORT, Host, NOT_ALLOWED, PitrDir, Place, choose_port, control_data, finish_layout,
+    lay_out, preflight, seal, source_port,
 };
 use self::prove::{LogState, Seen, Verdict, judge, log_tail, wal_end};
 use self::record::{PitrRecord, PitrRecords, Proved, RECORD_VERSION};
@@ -99,7 +99,20 @@ pub(crate) async fn run<P: PlanSource, F: PackFetcher>(
         );
     }
     let o = &options.pitr;
-    let settings = AgentSettings::load(ctx.paths());
+    // The defaults would allow what a file that cannot be read may forbid.
+    let settings = match AgentSettings::try_load(ctx.paths()) {
+        Ok(settings) => settings,
+        Err(why) => {
+            return *refuse(
+                NOT_ALLOWED,
+                &format!(
+                    "The settings file {} of the agent cannot be used: {why}. It may forbid the \
+                     restore of a cluster, so none is made until the file is corrected or removed.",
+                    ctx.paths().agent_yaml().display()
+                ),
+            );
+        }
+    };
     let mut taken: Vec<u16> = settings.databases.postgres.iter().map(|c| c.port).collect();
     taken.extend(
         ctx.sources()

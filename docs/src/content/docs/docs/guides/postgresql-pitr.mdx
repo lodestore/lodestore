@@ -295,7 +295,7 @@ A refusal before the download leaves nothing behind. After that, the copy is sto
 | `pitr_no_account` | There is no account `postgres` | Install the PostgreSQL server packages |
 | `pitr_no_server_binaries` | The programs of this major version, or `pg_waldump` for Latest, are missing or not owned by root | Install the packages of the version the job names |
 | `pitr_port_in_use` | The port is taken, or no port from 15432 is free | Give another port |
-| `pitr_directory_not_allowed` | The folder or a parent of it breaks a rule of [the target host](#the-target-host), or overlaps the state folder of the agent | Use another folder |
+| `pitr_directory_not_allowed` | The folder or a parent of it breaks a rule of [the target host](#the-target-host), or overlaps the state folder of the agent, or the agent cannot use its `agent.yaml` | Use another folder, or [correct the file](/docs/install/binary/#restoring-on-the-host); the error says which |
 | `pitr_directory_not_empty` | The folder has files in it | Give a new or empty folder |
 | `restore_no_space` | Not enough room for the files and the replay | Free space, or restore somewhere larger |
 | `pitr_layout_failed` | The restored files are not whole or cannot be made into a cluster; the error names the first problem | Fix what it names, or restore from another base backup by choosing another target |
