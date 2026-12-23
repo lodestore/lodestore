@@ -8,6 +8,8 @@ import pgWindowLight from '../../../../assets/media/pg-recovery-window.light.web
 import pgWindowDark from '../../../../assets/media/pg-recovery-window.dark.webp';
 import pgPitrLight from '../../../../assets/media/pg-pitr-dialog.light.webp';
 import pgPitrDark from '../../../../assets/media/pg-pitr-dialog.dark.webp';
+import pgPitrJobLight from '../../../../assets/media/pg-pitr-job.light.webp';
+import pgPitrJobDark from '../../../../assets/media/pg-pitr-job.dark.webp';
 
 A policy of type `postgres` with `mode: physical` backs up whole PostgreSQL clusters instead of single databases. The agent takes a base backup of the data directory and every tablespace on the schedule of the policy, and PostgreSQL hands each finished write-ahead log (WAL) file to the agent through `archive_command` all the time in between. Both go into the repository of the host. The server reads them back, checks them and works out the recovery window of each cluster: which base backups are restorable and up to which position the WAL reaches. From there you can [restore a cluster to a moment](#restoring-to-a-moment). Dumps of single databases are described in [PostgreSQL](/docs/guides/postgresql/); the source keys `postgres-cluster/<sysid>` and `postgres-wal/<sysid>` are in [ADR 0007](/docs/adr/0007-source-model/).
 
@@ -227,6 +229,8 @@ Other backups and restores of the target host wait in the queue and start when t
 ### Using the copy
 
 The job page shows these commands with the folder, the port and the unit of the job. Copy them from there and run them as root on the target host.
+
+<ThemeImage light={pgPitrJobLight} dark={pgPitrJobDark} alt="The page of a finished job. Under the title Restored to Dec 23, 16:52:32 it says that the copy is paused and its data is read-only until you promote it. Below are four commands, each with a button to copy it: Connect with psql, Promote, Stop with systemctl and Remove, which deletes the folder. The PostgreSQL log under them ends with recovery stopping before a commit and pausing at the end of recovery." />
 
 | What | Command |
 | --- | --- |
