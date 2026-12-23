@@ -140,13 +140,13 @@ describe("PostgreSQL cluster section on the Sources tab", () => {
 		expect(box.getByText("Base backups").nextSibling).toHaveTextContent("8");
 	});
 
-	it("has no Restore to a moment button on the Sources tab", async () => {
+	it("offers to restore to a moment on the Sources tab", async () => {
 		await openSources([pgGroup()], recoveryWindow());
 		await section();
 		await screen.findByText(formatMoment(at(11, 1)));
 		expect(
-			screen.queryByRole("button", { name: "Restore to a moment" }),
-		).not.toBeInTheDocument();
+			screen.getByRole("button", { name: "Restore to a moment" }),
+		).toBeEnabled();
 	});
 
 	it("shows no section without a cluster id, without a physical policy or for MySQL", async () => {
@@ -555,7 +555,7 @@ describe("archive not set up", () => {
 		expect(alert).not.toHaveTextContent("restart");
 	});
 
-	it("disables the restore button", async () => {
+	it("keeps the restore button while there is something to restore", async () => {
 		mockRecoveryWindow(ID, recoveryWindow({ archive: archiveNotSetUp() }));
 		renderSection(() => {});
 		await screen.findByText(
@@ -563,7 +563,7 @@ describe("archive not set up", () => {
 		);
 		expect(
 			screen.getByRole("button", { name: "Restore to a moment" }),
-		).toBeDisabled();
+		).toBeEnabled();
 	});
 });
 

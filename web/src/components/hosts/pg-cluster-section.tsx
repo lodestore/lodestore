@@ -348,7 +348,7 @@ export function PgClusterSection({
 }: {
 	host: HostDetail;
 	group: SourceGroup;
-	onRestoreToMoment?: () => void;
+	onRestoreToMoment?: (button: HTMLButtonElement) => void;
 }) {
 	const titleId = useId();
 	const query = useRecoveryWindow(host.id, group.server_id ?? "", {
@@ -382,12 +382,8 @@ export function PgClusterSection({
 				{onRestoreToMoment && (
 					<Button
 						size="lg"
-						disabled={
-							window == null ||
-							archiveBroken(window.archive) ||
-							onPath(window).intervals.length === 0
-						}
-						onClick={onRestoreToMoment}
+						disabled={window == null || onPath(window).intervals.length === 0}
+						onClick={(event) => onRestoreToMoment(event.currentTarget)}
 					>
 						<History aria-hidden />
 						{text.restoreToMoment}

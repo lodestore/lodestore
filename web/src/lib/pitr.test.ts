@@ -1,16 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+	baseFor,
+	browserOffset,
 	gapRanges,
 	isLive,
+	latestGap,
+	locate,
 	lsnValue,
 	mergedIntervals,
+	OFFSETS,
 	onPath,
+	ranges,
 	timelineSwitches,
+	toRfc3339,
 } from "@/lib/pitr";
 import {
 	at,
 	gap,
 	interval,
+	MISSING_SEGMENT,
 	PG_NOW,
 	recoveryWindow,
 	recoveryWindowAbandonedParent,
@@ -206,5 +214,177 @@ describe("isLive", () => {
 	it("calls a range that ends within five minutes of now live", () => {
 		expect(isLive(PG_NOW - 40_000, PG_NOW)).toBe(true);
 		expect(isLive(PG_NOW - 6 * 60_000, PG_NOW)).toBe(false);
+	});
+});
+
+describe("toRfc3339", () => {
+	it("joins the three fields with an explicit offset", () => {
+		expect(toRfc3339("2026-12-18", "11:39:00", "+02:00")).toBe(
+			"2026-12-18T11:39:00+02:00",
+		);
+		// A browser leaves out seconds that are zero.
+		expect(toRfc3339("2026-12-18", "11:39", "-03:30")).toBe(
+			"2026-12-18T11:39:00-03:30",
+		);
+	});
+
+	it("is undefined for an incomplete or impossible moment", () => {
+		expect(toRfc3339("", "11:39:00", "+02:00")).toBeUndefined();
+		expect(toRfc3339("2026-12-18", "", "+02:00")).toBeUndefined();
+		expect(toRfc3339("2026-02-30", "11:39:00", "+02:00")).toBeUndefined();
+		expect(toRfc3339("2026-12-18", "25:00:00", "+02:00")).toBeUndefined();
+	});
+});
+
+describe("zone offsets", () => {
+	it.each([new Date(2026, 0, 15, 12), new Date(2026, 6, 15, 12)])(
+		"writes the offset of the browser at %s",
+		(date) => {
+			const minutes = -date.getTimezoneOffset();
+			const offset = browserOffset(date);
+			expect(offset).toMatch(/^[+-]\d\d:\d\d$/);
+			const sign = offset.startsWith("-") ? -1 : 1;
+			const [hours, rest] = offset.slice(1).split(":").map(Number);
+			expect(sign * (hours * 60 + rest) + 0).toBe(minutes + 0);
+		},
+	);
+
+	it("lists the offsets in use, west to east", () => {
+		expect(OFFSETS).toEqual(
+			expect.arrayContaining(["+00:00", "+05:45", "-09:30", "+14:00"]),
+		);
+		const value = (o: string) =>
+			Number(`${o[0]}1`) * (Number(o.slice(1, 3)) * 60 + Number(o.slice(4)));
+		expect([...OFFSETS].sort((a, b) => value(a) - value(b))).toEqual(OFFSETS);
+	});
+});
+
+describe("ranges", () => {
+	it("lists restorable ranges and gaps, newest first", () => {
+		expect(ranges(recoveryWindow(), PG_NOW)).toMatchObject([
+			{ kind: "ok", from: at(15, 1), to: PG_NOW - 40_000, live: true },
+			{ kind: "gap", from: at(14, 9, 12), to: at(15, 1) },
+			{ kind: "ok", from: at(11, 1), to: at(14, 9, 12), live: false },
+		]);
+	});
+});
+
+describe("locate", () => {
+	const place = (ms: number, window = recoveryWindow()) =>
+		locate(window, ms, PG_NOW);
+
+	it("names the range a moment is in", () => {
+		expect(place(at(18, 9, 39))).toMatchObject({
+			kind: "inside",
+			range: { from: at(15, 1) },
+		});
+	});
+
+	it("names both sides of a gap", () => {
+		expect(place(at(14, 15, 30))).toMatchObject({
+			kind: "gap",
+			before: at(14, 9, 12),
+			after: at(15, 1),
+		});
+	});
+
+	it("starts a range one second in", () => {
+		expect(place(at(11, 1))).toMatchObject({ kind: "outside" });
+		expect(place(at(11, 1) + 1000)).toMatchObject({ kind: "inside" });
+		// The first moment after a gap still belongs to the gap.
+		expect(place(at(15, 1))).toMatchObject({ kind: "gap" });
+		expect(place(at(15, 1) + 1000)).toMatchObject({ kind: "inside" });
+	});
+
+	it("is outside before the window and after it", () => {
+		const bounds = { from: at(11, 1), to: PG_NOW - 40_000 };
+		expect(place(at(10))).toEqual({ kind: "outside", ...bounds });
+		expect(place(PG_NOW)).toEqual({ kind: "outside", ...bounds });
+	});
+
+	it("has no far side in a gap nothing closes", () => {
+		const open = recoveryWindow({
+			intervals: recoveryWindow().intervals.slice(0, 1),
+		});
+		expect(place(at(18), open)).toMatchObject({
+			kind: "gap",
+			before: at(14, 9, 12),
+			after: undefined,
+		});
+	});
+
+	it("reads two holes without a base backup between them as one", () => {
+		const twice = recoveryWindow({
+			gaps: [
+				gap({ from: at(14, 9, 12), to: at(14, 10) }),
+				gap({
+					from: at(14, 20),
+					to: at(14, 21),
+					name: "0000000100000003000000A9",
+					before_lsn: "3/AA000000",
+				}),
+			],
+		});
+		expect(place(at(14, 22), twice)).toMatchObject({
+			before: at(14, 9, 12),
+			after: at(15, 1),
+		});
+	});
+
+	it("is empty without intervals", () => {
+		expect(place(at(18), recoveryWindow({ intervals: [] }))).toEqual({
+			kind: "empty",
+		});
+	});
+});
+
+describe("baseFor", () => {
+	it("takes the newest restorable base backup before the moment", () => {
+		expect(baseFor(recoveryWindow(), at(18, 9, 39))).toMatchObject({
+			time: new Date(at(18, 1)).toISOString(),
+			state: "restorable",
+		});
+		expect(baseFor(recoveryWindow(), at(10))).toBeUndefined();
+	});
+
+	it("skips a base backup the parent took after the fork", () => {
+		const base = (day: number, timeline: number, start_lsn: string) => ({
+			snapshot_id: String(day).repeat(32),
+			start_lsn,
+			state: "restorable",
+			time: new Date(at(day)).toISOString(),
+			timeline,
+		});
+		const window = recoveryWindow({
+			bases: [base(12, 1, "2/10000028"), base(17, 1, "5/70000028")],
+		});
+		expect(baseFor(window, at(18))?.start_lsn).toBe("2/10000028");
+	});
+});
+
+describe("latestGap", () => {
+	it("is the first hole no base backup closes", () => {
+		expect(latestGap(recoveryWindow())).toBeUndefined();
+		const open = recoveryWindow({
+			intervals: recoveryWindow().intervals.slice(0, 1),
+		});
+		expect(latestGap(open)?.gap.name).toBe(MISSING_SEGMENT);
+	});
+});
+
+describe("a chosen timeline of a fork", () => {
+	it("is read by the same helpers", () => {
+		const third = { ...recoveryWindowForked(), timeline: 3 };
+		expect(ranges(third, PG_NOW).map((r) => r.kind)).toEqual([
+			"ok",
+			"gap",
+			"ok",
+			"gap",
+			"ok",
+		]);
+		expect(locate(third, PG_NOW - 60_000, PG_NOW)).toMatchObject({
+			kind: "outside",
+			to: at(17, 8),
+		});
 	});
 });
