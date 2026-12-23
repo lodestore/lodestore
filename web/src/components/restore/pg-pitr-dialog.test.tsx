@@ -712,20 +712,18 @@ describe("the destination on step 2", { timeout: 30_000 }, () => {
 		expect(button(opened, "Next")).toBeEnabled();
 	});
 
-	it.each([
-		"80",
-		"abc",
-		"65536",
-		"15432.5",
-	])("refuses the port %s", async (value) => {
-		const opened = await open();
-		await toDestination(opened);
-		fill(port(opened), value);
-		expect(port(opened)).toHaveAccessibleDescription(
-			"Enter a port from 1024 to 65535.",
-		);
-		expect(button(opened, "Next")).toBeDisabled();
-	});
+	it.each(["80", "abc", "65536", "15432.5"])(
+		"refuses the port %s",
+		async (value) => {
+			const opened = await open();
+			await toDestination(opened);
+			fill(port(opened), value);
+			expect(port(opened)).toHaveAccessibleDescription(
+				"Enter a port from 1024 to 65535.",
+			);
+			expect(button(opened, "Next")).toBeDisabled();
+		},
+	);
 
 	it("needs a folder where the host does not allow the default one", async () => {
 		const opened = await open({ hosts: hostsWith(["/srv"]) });

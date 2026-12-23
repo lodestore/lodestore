@@ -16,6 +16,7 @@ import type {
 	SourceGroup,
 } from "@/api/gen/model";
 import { OptionRow } from "@/components/option-row";
+import { TextWithPaths } from "@/components/path-text";
 import {
 	ConfirmCheckbox,
 	FieldMessage,
@@ -45,6 +46,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
+import type { Seg } from "@/copy.restore";
 import { formatDuration, formatMoment } from "@/lib/format";
 import {
 	baseFor,
@@ -59,6 +61,11 @@ import {
 
 const pitr = copy.restore.pitr;
 const MINUTE = 60_000;
+
+/** Where a cluster is restored when no folder is given. */
+const PITR_ROOT = "/var/lib/lodestore-pitr";
+/** The longest folder whose unix socket still fits the address of one. */
+const MAX_DIRECTORY = 88;
 
 type StepName = "target" | "destination" | "confirm";
 const STEP_NUMBER = { target: 1, destination: 2, confirm: 3 } as const;
@@ -96,6 +103,77 @@ function gapReason(reason: string) {
 function offsetOf({ date, time }: Moment) {
 	const local = new Date(`${date}T${time}`);
 	return browserOffset(Number.isNaN(local.getTime()) ? new Date() : local);
+}
+
+/** Why the server would refuse `directory` on a host that allows `roots`. */
+function directoryProblem(directory: string, roots: string[]) {
+	const bare = roots.map((root) => root.replace(/\/+$/, ""));
+	const inside = (path: string) =>
+		bare.some((root) => path.startsWith(`${root}/`));
+	if (directory === "") {
+		// The default is a new folder under PITR_ROOT.
+		return inside(`${PITR_ROOT}/new`)
+			? undefined
+			: pitr.directoryRequired(roots);
+	}
+	if (!directory.startsWith("/")) return pitr.directoryInvalid;
+	const spelled =
+		directory.length <= MAX_DIRECTORY &&
+		/^[A-Za-z0-9._/-]+$/.test(directory) &&
+		directory
+			.slice(1)
+			.split("/")
+			.every((part) => part !== "" && part !== "." && part !== "..");
+	if (!spelled) return pitr.directorySpelling;
+	return inside(directory) && !bare.includes(directory)
+		? undefined
+		: pitr.directoryOutside(roots);
+}
+
+/** A field described by what is wrong with it, or else by its hint. */
+function TextField({
+	label,
+	value,
+	onChange,
+	hint,
+	problem,
+	numeric,
+}: {
+	label: string;
+	value: string;
+	onChange: (value: string) => void;
+	hint?: string;
+	problem?: string;
+	numeric?: boolean;
+}) {
+	const id = useId();
+	return (
+		<div className="flex flex-col gap-2">
+			<Label htmlFor={id}>{label}</Label>
+			<Input
+				id={id}
+				inputMode={numeric ? "numeric" : undefined}
+				autoComplete="off"
+				spellCheck={false}
+				className="h-10 font-mono"
+				value={value}
+				aria-invalid={problem !== undefined}
+				aria-describedby={`${id}-note`}
+				onChange={(event) => onChange(event.target.value)}
+			/>
+			{problem !== undefined ? (
+				<FieldMessage id={`${id}-note`}>
+					<TextWithPaths text={problem} />
+				</FieldMessage>
+			) : (
+				hint !== undefined && (
+					<p id={`${id}-note`} className="text-sm text-muted-foreground">
+						<TextWithPaths text={hint} />
+					</p>
+				)
+			)}
+		</div>
+	);
 }
 
 function TimelineSelect({
@@ -174,6 +252,8 @@ function Form({
 	const [zone, setZone] = useState<string>();
 	const [action, setAction] = useState<PgPitrActionDto>("pause");
 	const [picked, setPicked] = useState<string>();
+	const [directory, setDirectory] = useState("");
+	const [port, setPort] = useState("");
 	// The name of the missing file the user agreed to stop before, not a yes.
 	const [accepted, setAccepted] = useState<string>();
 
@@ -233,9 +313,36 @@ function Form({
 	const sourceKey = source && isRestoreTarget(source) ? source.key : undefined;
 	const targetKey = picked ?? sourceKey;
 	const destination = hosts.find((h) => h.key === targetKey);
+	const roots = destination?.pitr_roots;
+	const hostProblem =
+		destination === undefined
+			? undefined
+			: destination.repository_id !== host.repository_id
+				? pitr.otherRepository(destination.hostname)
+				: roots == null
+					? pitr.agentTooOld(destination.hostname)
+					: roots.length === 0
+						? pitr.noRoots(destination.hostname)
+						: undefined;
+	// The folders to check against, once the host takes a restore at all.
+	const folders = hostProblem === undefined ? (roots ?? []) : [];
+	const folderProblem =
+		folders.length > 0 ? directoryProblem(directory, folders) : undefined;
+	const portProblem =
+		port === "" ||
+		(/^\d+$/.test(port) && Number(port) >= 1024 && Number(port) <= 65535)
+			? undefined
+			: pitr.portInvalid;
+	const destinationOk =
+		destination !== undefined &&
+		hostProblem === undefined &&
+		folderProblem === undefined &&
+		portProblem === undefined;
+	// The hosts were read again and the destination no longer holds.
+	if (step === "confirm" && !destinationOk) setStep("destination");
 
 	const sending = create.isPending;
-	const ready = targetOk && (step === "target" || destination !== undefined);
+	const ready = targetOk && (step === "target" || destinationOk);
 	const failure =
 		create.error?.code === "step_up_required"
 			? undefined
@@ -275,6 +382,8 @@ function Form({
 			},
 			...(kind === "time" && { action }),
 			target_host_id: destination?.host_id,
+			...(directory !== "" && { directory }),
+			...(port !== "" && { port: Number(port) }),
 		};
 		create.mutate(
 			{ data },
@@ -291,16 +400,13 @@ function Form({
 	}
 
 	const where = destination?.hostname ?? "";
+	const into: Seg[] = directory ? [{ path: directory }] : pitr.defaultDirectory;
 	const steps: Step[] = [
 		{
 			key: "base",
 			parts: base
-				? pitr.steps.base(
-						formatMoment(Date.parse(base.time)),
-						pitr.defaultDirectory,
-						where,
-					)
-				: pitr.steps.baseChosen(pitr.defaultDirectory, where),
+				? pitr.steps.base(formatMoment(Date.parse(base.time)), into, where)
+				: pitr.steps.baseChosen(into, where),
 		},
 		{
 			key: "replay",
@@ -317,7 +423,7 @@ function Form({
 		{
 			key: "start",
 			parts: pitr.steps.start(
-				pitr.defaultPort,
+				port ? [pitr.portValue(port)] : pitr.defaultPort,
 				kind === "latest" || action === "promote",
 			),
 		},
@@ -487,15 +593,41 @@ function Form({
 					</>
 				)}
 				{step === "destination" && (
-					<div className="flex flex-col gap-2">
-						<Label>{pitr.host}</Label>
-						<HostPicker
-							mode="target"
-							value={targetKey}
-							sourceKey={sourceKey}
-							onChange={setPicked}
+					<>
+						<div className="flex flex-col gap-2">
+							<Label>{pitr.host}</Label>
+							<HostPicker
+								mode="target"
+								value={targetKey}
+								sourceKey={sourceKey}
+								onChange={setPicked}
+								invalid={hostProblem !== undefined}
+								describedBy={hostProblem ? `${id}-host` : undefined}
+							/>
+							{hostProblem && (
+								<FieldMessage id={`${id}-host`}>{hostProblem}</FieldMessage>
+							)}
+						</div>
+						<TextField
+							label={pitr.directory}
+							value={directory}
+							onChange={setDirectory}
+							problem={folderProblem}
+							hint={
+								folders.length > 0
+									? pitr.directoryHint(PITR_ROOT, folders)
+									: undefined
+							}
 						/>
-					</div>
+						<TextField
+							label={pitr.port}
+							value={port}
+							onChange={setPort}
+							hint={pitr.portHint}
+							problem={portProblem}
+							numeric
+						/>
+					</>
 				)}
 				{step === "confirm" && (
 					<>

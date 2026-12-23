@@ -285,6 +285,26 @@ export const restore = {
 		opensNow:
 			"Opens for writes right away. Jobs of pg_cron and foreign servers of this cluster start working too.",
 		host: "Restore on",
+		directory: "Data folder",
+		directoryHint: (root: string, roots: string[]) =>
+			`Leave empty for a new folder under ${root}. Another folder must be empty and inside ${roots.join(", ")}.`,
+		directoryRequired: (roots: string[]) =>
+			`This host allows restores only inside ${roots.join(", ")}. Enter a folder there.`,
+		directoryInvalid: "Enter an absolute path, like /srv/pitr.",
+		directorySpelling:
+			'Use letters, digits, ".", "_", "-" and "/" without "..", at most 88 characters.',
+		directoryOutside: (roots: string[]) =>
+			`Enter a new folder inside ${roots.join(", ")}.`,
+		port: "Port",
+		portHint: "Leave empty to use the first free port from 15432.",
+		portInvalid: "Enter a port from 1024 to 65535.",
+		portValue: (port: string) => `port ${port}`,
+		otherRepository: (host: string) =>
+			`${host} writes to another repository. Pick a host of the same repository.`,
+		noRoots: (host: string) =>
+			`Restores are turned off on ${host} by allowed_restore_roots.`,
+		agentTooOld: (host: string) =>
+			`Update the agent on ${host} to restore a PostgreSQL cluster to it.`,
 		defaultDirectory: [
 			"a new folder under ",
 			{ path: "/var/lib/lodestore-pitr" },
