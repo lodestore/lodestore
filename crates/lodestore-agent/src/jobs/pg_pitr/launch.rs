@@ -152,6 +152,28 @@ pub fn unit_args(launch: &Launch) -> Vec<OsString> {
     args
 }
 
+pub fn supervisor_ready(_systemd: &Systemd) -> Result<(), StartError> {
+    todo!()
+}
+
+pub async fn probe(_launch: &Launch) -> Result<(), StartError> {
+    todo!()
+}
+
+fn confined(_mountinfo: &str, _dir: &Path, _hidden: &Path) -> Result<(), String> {
+    todo!()
+}
+
+fn selinux_refusal(
+    _enforce: &Path,
+    _postgres_type: &str,
+    _dir_type: &str,
+    _dir: &Path,
+    _port: &str,
+) -> Option<String> {
+    todo!()
+}
+
 /// Nothing reaches an argv unchecked. systemd expands `$` in a command line.
 fn check(launch: &Launch) -> Result<(), StartError> {
     let bad = |what: &str| Err(refuse(START_FAILED, format!("{what} is not allowed")));
@@ -431,6 +453,138 @@ mod tests {
             "../0123456789ab",
         ] {
             assert_eq!(unit_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_host_without_systemd_is_refused() {
+        let systemd = Systemd {
+            run: "/nonexistent/systemd-run".into(),
+            ctl: "/nonexistent/systemctl".into(),
+            booted: "/nonexistent/systemd".into(),
+        };
+        let error = supervisor_ready(&systemd).unwrap_err();
+        assert_eq!(error.code, "pitr_needs_systemd");
+        let booted = Systemd {
+            booted: "/".into(),
+            ..systemd
+        };
+        supervisor_ready(&booted).unwrap();
+    }
+
+    #[test]
+    fn a_stop_fits_into_the_drain_of_the_agent() {
+        assert!(STOP_WITHIN < crate::session::JOBS_DRAIN);
+    }
+
+    const DIR: &str = "/var/lib/lodestore-pitr/0123456789ab";
+    const HIDDEN: &str = "/var/lib/lodestore";
+
+    fn judge(mountinfo: &str) -> Result<(), String> {
+        confined(mountinfo, Path::new(DIR), Path::new(HIDDEN))
+    }
+
+    /// A confined unit plus `more` mounts: (mount point, options, type).
+    fn mounts(more: &[(&str, &str, &str)]) -> String {
+        [
+            ("/", "ro,relatime", "ext4"),
+            (DIR, "rw,relatime", "ext4"),
+            (HIDDEN, "ro,nodev", "tmpfs"),
+        ]
+        .iter()
+        .chain(more)
+        .enumerate()
+        .map(|(n, (point, options, kind))| {
+            format!("{n} 0 0:{n} / {point} {options} shared:1 - {kind} source rw\n")
+        })
+        .collect()
+    }
+
+    /// Both taken with the arguments of a probe under systemd 239: in a
+    /// container that may mount, and in one that may not, where the unit ran
+    /// all the same and reported success.
+    #[test]
+    fn confined_reads_what_systemd_239_really_did() {
+        judge(include_str!("testdata/el8-confined.mountinfo")).unwrap();
+        let error = judge(include_str!("testdata/el8-unconfined.mountinfo")).unwrap_err();
+        assert!(error.starts_with("/ "), "{error}");
+    }
+
+    #[test]
+    fn confined_judges_every_mount_point() {
+        judge(&mounts(&[])).unwrap();
+        for skipped in [
+            "/proc/x",
+            "/sys",
+            "/dev/shm",
+            "/tmp",
+            "/var/tmp",
+            "/tmp/below",
+        ] {
+            judge(&mounts(&[(skipped, "rw", "tmpfs")])).expect(skipped);
+        }
+        for point in [
+            "/home",
+            "/run/user/0",
+            "/tmpfiles",
+            "/var/lib/lodestore-pitr",
+            "/var/lib/lodestore-pitr/0123456789ab/inner",
+        ] {
+            let error = judge(&mounts(&[(point, "rw,nosuid", "ext4")])).unwrap_err();
+            assert!(error.starts_with(&format!("{point} ")), "{error}");
+        }
+        // The last mount at a point is the one that is seen.
+        judge(&mounts(&[("/mnt", "rw", "ext4"), ("/mnt", "ro", "ext4")])).unwrap();
+        judge(&mounts(&[("/mnt", "ro", "ext4"), ("/mnt", "rw", "ext4")])).unwrap_err();
+        judge(&mounts(&[(DIR, "ro", "ext4")])).unwrap_err();
+        judge(&mounts(&[(HIDDEN, "ro", "ext4")])).unwrap_err();
+        // An automount nothing was mounted on cannot be written through.
+        judge(&mounts(&[("/net", "rw", "autofs")])).unwrap();
+        judge(&mounts(&[("/net", "rw", "autofs"), ("/net", "rw", "nfs4")])).unwrap_err();
+        let error = judge(&mounts(&[(r"/mnt/a\040b", "rw", "ext4")])).unwrap_err();
+        assert!(error.starts_with("/mnt/a b "), "{error}");
+    }
+
+    #[test]
+    fn confined_refuses_what_it_cannot_read() {
+        let whole = mounts(&[]);
+        let lines: Vec<&str> = whole.lines().collect();
+        for (cut, named) in [
+            (String::new(), "complete"),
+            (whole.trim_end().to_string(), "complete"),
+            (format!("{whole}9 0 0:9 / /home\n"), "line"),
+            (format!("{}\n{}\n", lines[1], lines[2]), "/ "),
+            (format!("{}\n{}\n", lines[0], lines[2]), DIR),
+            (format!("{}\n{}\n", lines[0], lines[1]), HIDDEN),
+        ] {
+            let error = judge(&cut).unwrap_err();
+            assert!(error.contains(named), "{error} should name {named}");
+        }
+    }
+
+    #[test]
+    fn selinux_refuses_only_a_directory_postgres_may_not_use() {
+        let scratch = tempfile::tempdir().unwrap();
+        let enforce = scratch.path().join("enforce");
+        let dir = Path::new(DIR);
+        let refusal = |postgres: &str, dir_type: &str| {
+            selinux_refusal(&enforce, postgres, dir_type, dir, "5499")
+        };
+        assert_eq!(refusal("postgresql_exec_t", "var_lib_t"), None);
+        std::fs::write(&enforce, "0").unwrap();
+        assert_eq!(refusal("postgresql_exec_t", "var_lib_t"), None);
+        std::fs::write(&enforce, "1").unwrap();
+        // The unit would not enter `postgresql_t`.
+        assert_eq!(refusal("bin_t", "var_lib_t"), None);
+        assert_eq!(refusal("postgresql_exec_t", "postgresql_db_t"), None);
+        let text = refusal("postgresql_exec_t", "var_lib_t").unwrap();
+        for part in [
+            DIR,
+            "semanage fcontext -a -t postgresql_db_t '/var/lib/lodestore-pitr(/.*)?'",
+            "restorecon -Rv /var/lib/lodestore-pitr",
+            "semanage port -a -t postgresql_port_t -p tcp 5499",
+        ] {
+            assert!(text.contains(part), "{text}");
         }
     }
 }

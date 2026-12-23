@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use lodestore_agent::jobs::pg_pitr::launch::{Cluster, Launch, Systemd, unit_name};
+use lodestore_agent::jobs::pg_pitr::launch::{
+    Cluster, Launch, STOP_WITHIN, Systemd, confinement_args, probe, unit_name,
+};
 
 use crate::db_pg::newest_bin;
 use crate::update_systemd::{StopOnDrop, systemd_root};
@@ -466,7 +468,7 @@ async fn pitr_systemd_copy_survives_and_stays_inside() {
         "-t",
         "tmpfs",
         "-o",
-        "mode=0777",
+        &format!("mode=0750,uid={uid},gid={gid}"),
         "tmpfs",
         victims[2].to_str().unwrap(),
     ]);
@@ -506,4 +508,201 @@ async fn pitr_systemd_copy_survives_and_stays_inside() {
         assert_works_inside(&bed, shared_memory);
     }
     cluster.stop().await.unwrap();
+}
+
+/// A `systemd-run` that is a shell script, for what a real host cannot be made
+/// to do.
+fn fake_systemd_run(base: &Path, script: &str) -> Systemd {
+    let path = base.join("systemd-run");
+    fs::write(&path, format!("#!/bin/bash\n{script}")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    Systemd {
+        run: path,
+        ..Systemd::default()
+    }
+}
+
+/// Leaves the cluster with a `CREATE TABLESPACE` into `victim` that the next
+/// start has to replay, as the WAL of a source does.
+fn crash_after_creating_a_tablespace(bed: &Bed, victim: &Path) {
+    let (uid, gid) = postgres_ids();
+    let data = bed.launch.dir.join("data");
+    let pg_ctl = |args: &[&str]| {
+        let status = Command::new(bed.launch.bin_dir.join("pg_ctl"))
+            .arg("-D")
+            .arg(&data)
+            .args(args)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/")
+            .uid(uid)
+            .gid(gid)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "pg_ctl {args:?}");
+    };
+    let options = format!(
+        "-p {} -c listen_addresses= -c unix_socket_directories={}/run",
+        bed.port,
+        bed.dir()
+    );
+    let log = format!("{}/run/pg_ctl.log", bed.dir());
+    pg_ctl(&["-w", "-l", &log, "-o", &options, "start"]);
+    bed.query("CHECKPOINT");
+    let tables = data.join("pg_tblspc");
+    bed.query(&format!(
+        "CREATE TABLESPACE evil LOCATION '{}'",
+        victim.display()
+    ));
+    pg_ctl(&["-m", "immediate", "stop"]);
+    for link in fs::read_dir(tables).unwrap() {
+        fs::remove_file(link.unwrap().path()).unwrap();
+    }
+    for made in fs::read_dir(victim).unwrap() {
+        let made = made.unwrap().path();
+        if made.is_dir() {
+            fs::remove_dir_all(made).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_unconfined_host_is_refused() {
+    if !systemd_root() {
+        return;
+    }
+    let mut bed = Bed::new("/var/lib", 2);
+    probe(&bed.launch).await.unwrap();
+    probe(&Bed::new("/home", 3).launch).await.unwrap();
+
+    let victim = bed.base.path().join("victim");
+    postgres_dir(&victim, 0o750);
+    fs::write(victim.join("table"), "prod").unwrap();
+    crash_after_creating_a_tablespace(&bed, &victim);
+    let before = snapshot(&victim);
+
+    // What systemd 239 does where it may not mount: it drops the confinement,
+    // runs the unit and reports success.
+    let dropped: Vec<String> = confinement_args(&bed.launch.dir, &bed.launch.hidden)
+        .iter()
+        .map(|a| format!("'{}'", a.to_str().unwrap()))
+        .collect();
+    let script = format!(
+        "args=()\nfor a in \"$@\"; do\n  case \"$a\" in\n    {}) ;;\n    \
+         *) args+=(\"$a\") ;;\n  esac\ndone\nexec systemd-run \"${{args[@]}}\"\n",
+        dropped.join("|")
+    );
+    bed.launch.systemd = fake_systemd_run(bed.base.path(), &script);
+    let error = probe(&bed.launch).await.unwrap_err();
+    assert_eq!(error.code, "pitr_confinement_unavailable", "{error}");
+    let error = Cluster::start(&bed.launch).await.unwrap_err();
+    assert_eq!(error.code, "pitr_confinement_unavailable", "{error}");
+    // Time for a `postgres` that should not exist to do its damage.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!bed.launch.dir.join("data/postmaster.pid").exists());
+    assert_eq!(bed.log(), "");
+    assert_eq!(snapshot(&victim), before);
+
+    // Confined, the same replay stops the copy and leaves the victim alone.
+    bed.launch.systemd = Systemd::default();
+    let _ = Cluster::start(&bed.launch).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while bed.cluster().running().await {
+        assert!(Instant::now() < deadline, "{}", bed.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(bed.log().contains("Read-only file system"), "{}", bed.log());
+    assert_eq!(snapshot(&victim), before);
+    bed.cluster().stop().await.unwrap();
+}
+
+fn load_state(unit: &str) -> String {
+    command(&["systemctl", "show", "-p", "LoadState", "--value", unit])
+}
+
+#[tokio::test]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_stop_is_fast_and_keeps_the_files() {
+    if !systemd_root() {
+        return;
+    }
+    let bed = Bed::new("/var/lib", 4);
+    let cluster = Cluster::start(&bed.launch).await.unwrap();
+    bed.wait_answers();
+    let mut session = bed
+        .psql_command(&["SELECT pg_sleep(300)"])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    while bed.query("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(300)'")
+        != "2"
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let started = Instant::now();
+    cluster.stop().await.unwrap();
+    let took = started.elapsed();
+    eprintln!("stop with an open session took {took:?}");
+    assert!(took <= STOP_WITHIN, "{took:?}");
+    let _ = session.wait();
+    assert!(!cluster.running().await);
+    assert_eq!(cluster.main_pid().await, None);
+    for kept in ["data", "wal", "postgres.log"] {
+        assert!(bed.launch.dir.join(kept).exists(), "{kept}");
+    }
+    assert!(!bed.launch.dir.join("data/postmaster.pid").exists());
+
+    // Stopped already, failed and never known are all stopped.
+    cluster.stop().await.unwrap();
+    command(&[
+        "systemd-run",
+        "--quiet",
+        &format!("--unit={}", cluster.unit),
+        "false",
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while command(&[
+        "systemctl",
+        "show",
+        "-p",
+        "ActiveState",
+        "--value",
+        &cluster.unit,
+    ]) != "failed"
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    cluster.stop().await.unwrap();
+    assert_eq!(load_state(&cluster.unit), "not-found");
+    let unknown = Cluster {
+        unit: "lodestore-pitr-ffffffffffff".into(),
+        ..cluster.clone()
+    };
+    unknown.stop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_timed_out_start_leaves_nothing_running() {
+    if !systemd_root() {
+        return;
+    }
+    let mut bed = Bed::new("/var/lib", 5);
+    // The probe goes through; the launch of the copy starts it and hangs.
+    bed.launch.systemd = fake_systemd_run(
+        bed.base.path(),
+        "case \"$*\" in *Type=oneshot*) exec systemd-run \"$@\" ;; esac\n\
+         systemd-run \"$@\"\nexec sleep 300\n",
+    );
+    let error = Cluster::start(&bed.launch).await.unwrap_err();
+    assert_eq!(error.code, "pitr_start_failed", "{error}");
+    assert!(error.message.contains("timed out"), "{error}");
+    assert!(bed.log().contains("starting PostgreSQL"), "{}", bed.log());
+    assert!(!bed.cluster().running().await);
+    assert!(!bed.launch.dir.join("data/postmaster.pid").exists());
 }
