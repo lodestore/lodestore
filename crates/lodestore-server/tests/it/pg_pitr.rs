@@ -9,7 +9,7 @@ use crate::pg_window::{
     Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_facts, wal_file,
 };
 
-use lodestore_format::pg_physical::{Lsn, walfile_name};
+use lodestore_format::pg_physical::{Lsn, backup_file_name, walfile_name};
 use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::LocalFsStore;
@@ -22,10 +22,12 @@ use lodestore_proto::agent::v1::{
     JobAccepted, JobFinished, JobOutcome, JobPhase, JobPhaseKind, JobRejected, PgPitrAction,
     PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind, RestoreSpec, RestoreStats,
 };
-use lodestore_server::catalog::pg_chain::{self, BaseFacts, Derived};
+use lodestore_server::catalog::pg_chain::{self, BackupRow, BaseFacts, Derived, WalFacts, WalFile};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
+use lodestore_server::grpc::dispatch::messages::interrupt;
+use lodestore_server::maintenance::attest::verify::repo_locks;
 use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -374,6 +376,71 @@ async fn pg_pitr_an_lsn_target_queues_a_job_with_its_plan() {
     }
 }
 
+/// Bases at segments 3 and 7 of a source whose clock is ahead of the server's: the second backup
+/// ended at minute 7 of its clock, and the batch with its end was verified at 5:30 of the server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_base_that_ended_after_the_moment_is_not_taken() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = env(&backend).await;
+        let first = cluster_base(&env.pg, 3, 1).await;
+        let second = cluster_base(&env.pg, 7, 1).await;
+        let minute = |n: u64| T0 + i64::try_from(n).unwrap() * 60_000;
+        for (id, segs, verified_at) in [
+            ("c1".repeat(32), 3..=8, T0 + 330_000),
+            ("c2".repeat(32), 9..=10, T0 + 86_400_000),
+        ] {
+            let source = format!("postgres-wal/{SYSID}");
+            snapshot_row(&env.pg.ts, &env.pg.repo, &env.pg.host.id, &id, &source, T0).await;
+            let backups = [3, 7]
+                .into_iter()
+                .filter(|segno| segs.contains(segno))
+                .map(|segno| BackupRow {
+                    name: backup_file_name(1, Lsn(start_in(segno)), SEG),
+                    digest: [segno as u8; 32],
+                    start_lsn: Lsn(start_in(segno)),
+                    start_tli: 1,
+                    stop_lsn: Lsn(start_in(segno) + 0x200),
+                    stop_tli: 1,
+                    stop_time_ms: Some(minute(segno)),
+                })
+                .collect();
+            let files = segs
+                .map(|segno| WalFile {
+                    mtime_ms: Some(minute(segno)),
+                    ..wal_file(&walfile_name(1, segno, SEG), [segno as u8; 32])
+                })
+                .collect();
+            let derived = Derived::Wal(WalFacts {
+                sysid: SYSID,
+                files,
+                histories: Vec::new(),
+                backups,
+            });
+            let state = env.pg.ts.state();
+            pg_chain::store_facts(
+                state,
+                &env.pg.repo,
+                &env.pg.host.id,
+                &id,
+                verified_at,
+                &derived,
+            )
+            .await
+            .unwrap();
+        }
+
+        for (time, base) in [
+            ("2026-06-01T12:06:40Z", &first),
+            ("2026-06-01T12:07:01Z", &second),
+        ] {
+            let job = env.accepted(json!({ "kind": "time", "time": time })).await;
+            assert_eq!(env.spec(&job).await.snapshot_id, *base, "[{name}] {time}");
+        }
+        env.pg.ts.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_pitr_unread_snapshots_refuse_what_needs_the_end_of_the_archive() {
     for backend in backends() {
@@ -456,6 +523,82 @@ async fn pg_pitr_unread_snapshots_refuse_what_needs_the_end_of_the_archive() {
         refused(&env, &need_the_end[..1], "read 3 snapshots ").await;
         env.accepted(json!({ "kind": "lsn", "lsn": inside, "timeline": 1 }))
             .await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_batches_long_in_the_check_refuse_what_needs_the_end_of_the_archive() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let (repo, host) = (env.pg.repo.clone(), env.pg.host.id.clone());
+        let pool = env.pg.ts.state().db.pool.clone();
+        let wal = format!("postgres-wal/{SYSID}");
+        // the agent's clock is an hour ahead: only the time of the server counts
+        let batch = async |n: u32, source: &str, minutes: i64, state: &str, listed: bool| {
+            let id = format!("{n:064x}");
+            let at = now_ms() - minutes * 60_000;
+            if listed {
+                snapshot_row(&env.pg.ts, &repo, &host, &id, source, T0).await;
+                sqlx::query(
+                    "UPDATE snapshots SET received_at = $1, verified_at = NULL, \
+                     verified_by = NULL WHERE id = $2",
+                )
+                .bind(at)
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO jobs (id, host_id, source, source_ref, state, spec, queued_at, \
+                 finished_at, kind, snapshot_id, verify_state, verify_next_at) \
+                 VALUES ($1, $2, 'wal', $3, 'succeeded', $4, $5, $6, 'backup', $7, $8, $6)",
+            )
+            .bind(format!("batch-{n}"))
+            .bind(&host)
+            .bind(source)
+            .bind(Vec::<u8>::new())
+            .bind(at)
+            .bind(now_ms() + 3_600_000)
+            .bind(&id)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        let verified = async |n: u32| {
+            sqlx::query("UPDATE jobs SET verify_state = 'verified' WHERE id = $1")
+                .bind(format!("batch-{n}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        };
+        let latest = json!({ "kind": "latest" });
+
+        batch(1, &wal, 9, "pending", true).await;
+        batch(2, "postgres-wal/8", 60, "pending", true).await;
+        batch(3, &wal, 60, "verified", true).await;
+        env.accepted(latest.clone()).await;
+
+        for (n, state, listed) in [(4, "running", true), (5, "pending", false)] {
+            batch(n, &wal, 11, state, listed).await;
+            for target in [
+                latest.clone(),
+                json!({ "kind": "immediate", "timeline": 1 }),
+                json!({ "kind": "time", "time": "2026-06-01T12:05:00Z" }),
+            ] {
+                let message = env.message(target, "pitr_archive_not_read").await;
+                assert!(message.contains("2 WAL batches"), "[{name}] {message}");
+                assert!(message.contains("10 minutes"), "[{name}] {message}");
+            }
+            env.accepted(json!({ "kind": "lsn", "lsn": lsn(5 * SEG), "timeline": 1 }))
+                .await;
+            verified(n).await;
+            env.accepted(latest.clone()).await;
+        }
         env.pg.ts.stop().await;
     }
 }
@@ -794,7 +937,7 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
         lost.pg.wal(2, &[10, 11], &[]).await;
         let message = ambiguous(&lost, &[1]).await;
         for part in [
-            "follow timeline 1 and leave out WAL of timeline 2",
+            "follow timeline 1 and leave out timeline 2",
             "00000002.history",
             "timeline 2 can't be chosen",
             "may take the same timeline number",
@@ -826,15 +969,30 @@ async fn pg_pitr_needs_a_timeline_when_the_archive_holds_more_than_one_line() {
         let message = ambiguous(&early, &[2]).await;
         let own = "Timeline 2 also has WAL from before it branched off";
         assert!(message.contains(own), "[{name}] {message}");
-        assert!(!message.contains("leave out WAL of timeline"), "{message}");
+        assert!(!message.contains("leave out timeline"), "{message}");
         early.pg.wal(1, &[11], &[]).await;
         let message = ambiguous(&early, &[1, 2]).await;
         assert!(message.contains(own), "[{name}] {message}");
         assert!(
-            message.contains("follow timeline 2 and leave out WAL of timeline 1."),
+            message.contains("follow timeline 2 and leave out timeline 1."),
             "[{name}] {message}"
         );
         early.pg.ts.stop().await;
+
+        // timeline 2 is announced by its history alone, and timeline 1 went on after the fork
+        let mut announced = env(&backend).await;
+        forked(&mut announced).await;
+        announced.pg.wal(1, &[10], &[]).await;
+        announced.pg.history(2, switch).await;
+        announced.accepted(json!({ "kind": "latest" })).await;
+        announced.pg.wal(1, &[11], &[]).await;
+        let message = ambiguous(&announced, &[1, 2]).await;
+        assert!(
+            message.contains("follow timeline 1 and leave out timeline 2."),
+            "[{name}] {message}"
+        );
+        announced.accepted(on(1)).await;
+        announced.pg.ts.stop().await;
 
         // an ordinary failover: the parent has the full segment of the fork
         let mut failover = env(&backend).await;
@@ -1229,6 +1387,89 @@ async fn pg_pitr_reports_the_copy_with_the_commands_of_the_server() {
     }
 }
 
+/// Characters that reorder or hide the text around them.
+const HIDDEN: &str = "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\
+                      \u{2066}\u{2067}\u{2068}\u{2069}";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_text_of_the_agent_can_not_be_reordered() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let mut agent = env.agent().await;
+        let job = env.started(&mut agent).await;
+        let report = PgPitrResult {
+            state: PgPitrState::Stopped as i32,
+            log_tail: format!("LOG:  a{HIDDEN}b\n\tc"),
+            ..Default::default()
+        };
+        let AgentBody::JobFinished(mut finished) = ended(&job, JobOutcome::Failed, report) else {
+            unreachable!()
+        };
+        finished.error_code = "pitr_start_failed".to_owned();
+        finished.error_message = format!("a{HIDDEN}\u{1b}b\nc");
+        agent.send(AgentBody::JobFinished(finished)).await;
+
+        let done = env.wait_job(&job, "state", "failed").await;
+        assert_eq!(done["error_message"], "ab\nc", "[{name}]");
+        assert_eq!(done["restore_result"]["pitr"]["log_tail"], "LOG:  ab\n\tc");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_late_report_of_an_interrupted_restore_names_the_copy() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let mut agent = env.agent().await;
+        let job = env.started(&mut agent).await;
+        env.wait_job(&job, "state", "running").await;
+        interrupt(env.pg.ts.state(), &env.pg.host.id, &job)
+            .await
+            .unwrap();
+        let lost = env.wait_job(&job, "state", "interrupted").await;
+        assert_eq!(lost["restore_result"], Value::Null, "[{name}]");
+
+        let report = |state: PgPitrState| PgPitrResult {
+            port: 15432,
+            state: state as i32,
+            ..Default::default()
+        };
+        let late = report(PgPitrState::Paused);
+        agent.send(ended(&job, JobOutcome::Succeeded, late)).await;
+        let known = wait_until(Duration::from_secs(10), || async {
+            env.job(&job).await["restore_result"] != Value::Null
+        })
+        .await;
+        let done = env.job(&job).await;
+        assert!(known, "[{name}] {done}");
+        let pitr = &done["restore_result"]["pitr"];
+        let unit = format!("lodestore-pitr-{}", &job[job.len() - 12..]);
+        assert_eq!(pitr["state"], "paused", "[{name}]");
+        assert_eq!(pitr["stop_command"], format!("systemctl stop {unit}"));
+        for field in ["state", "error_code", "error_message", "finished_at"] {
+            assert_eq!(done[field], lost[field], "[{name}] {field}");
+        }
+
+        // a second report changes nothing, nor does one of a job that has ended
+        let again = report(PgPitrState::Stopped);
+        agent.send(ended(&job, JobOutcome::Succeeded, again)).await;
+        let next = env.started(&mut agent).await;
+        env.wait_job(&next, "state", "running").await;
+        assert_eq!(env.job(&job).await, done, "[{name}]");
+        env.set_state(&next, "cancelled").await;
+        let after = report(PgPitrState::Paused);
+        agent.send(ended(&next, JobOutcome::Succeeded, after)).await;
+        let last = env.started(&mut agent).await;
+        env.wait_job(&last, "state", "running").await;
+        assert_eq!(env.job(&next).await["restore_result"], Value::Null);
+        env.pg.ts.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_pitr_a_hostile_report_is_bounded_and_runs_nothing() {
     for backend in backends() {
@@ -1571,6 +1812,47 @@ async fn pg_pitr_a_restore_that_cannot_be_read_holds_every_base() {
         let (code, reason) = env.kept(&s.base).await;
         assert_eq!(code, "snapshot_in_use", "[{name}]");
         assert!(reason.contains(&job), "[{name}] {reason}");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_delete_delays_only_restores_of_its_own_repository() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        env.pg.wal(1, &[3, 4, 5], &[END]).await;
+        let base = cluster_base(&env.pg, 3, 1).await;
+        let kept = cluster_base(&env.pg, 3, 1).await;
+        let files = format!("{:064x}", 1);
+        let (repo, host) = (env.pg.repo.clone(), env.pg.host.id.clone());
+        snapshot_row(&env.pg.ts, &repo, &host, &files, "files", T0).await;
+        let body = env.body(json!({ "kind": "lsn", "lsn": lsn(4 * SEG), "timeline": 1 }));
+        let soon = Duration::from_secs(5);
+
+        // a base of another repository is being deleted
+        let other = repo_locks("another-repository");
+        let deleting = other.bases.read().await;
+        let (status, response) = tokio::time::timeout(soon, env.post(&body))
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] waits for another repository"));
+        assert_eq!(status, 201, "[{name}] {response}");
+        drop(deleting);
+        env.set_state(response["job_id"].as_str().unwrap(), "succeeded")
+            .await;
+
+        // a restore of this one is being queued
+        let own = repo_locks(&repo);
+        let queueing = own.bases.write().await;
+        let forgotten = tokio::time::timeout(soon, env.forget(&files)).await;
+        assert_eq!(forgotten, Ok(ForgetOutcome::Deleted), "[{name}]");
+        let mut waiting = Box::pin(env.forget(&base));
+        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+            .await
+            .expect_err("a base waits for the restore");
+        drop(queueing);
+        assert_eq!(waiting.await, ForgetOutcome::Deleted, "[{name}]");
+        assert!(env.stored(&kept), "[{name}]");
         env.pg.ts.stop().await;
     }
 }

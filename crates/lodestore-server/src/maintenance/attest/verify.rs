@@ -57,6 +57,10 @@ pub struct RepoLocks {
     /// objects it read are deleted, and by every write of a distrusted shard: a shard revoked
     /// in between would be written back into the summary. A holder never waits for `sweep`.
     pub attest: tokio::sync::Mutex<()>,
+    /// A forget of a base backup holds it shared from its look at the restores to the end of the
+    /// delete; queueing a point-in-time restore holds it alone, so a base is either seen as in
+    /// use or already gone.
+    pub bases: RwLock<()>,
 }
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<RepoLocks>>>> = LazyLock::new(Mutex::default);

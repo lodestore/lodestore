@@ -49,8 +49,8 @@
 #     latest position and to a position on either timeline;
 #  14 the refusals of the server: the latest position before a hole (and the hole accepted by its
 #     name), a position after what the window promises, in the hole, before the first base, a time
-#     without offset; a .history file of a timeline with no WAL changes nothing but the number the
-#     next copy takes;
+#     without offset; a .history file of a timeline with no WAL changes only the number the next
+#     copy takes, until timeline 2 has WAL past that fork: then a restore needs the timeline;
 #  15 two copies opened for writes from one base run side by side, on their own timelines, and
 #     the source and its archive do not change;
 #  16 a time after the last commit is red, and green once a later commit is archived;
@@ -108,6 +108,8 @@ pitr_job=
 pitr_unit=
 pitr_dir=
 pitr_port=
+# The timeline every restore asks for that names none, once the archive needs one.
+pitr_line='{}'
 pgsrc=
 by_dir=
 by_port=
@@ -825,7 +827,7 @@ post_pitr() {
   local extra=${2:-} body
   [ -n "$extra" ] || extra='{}'
   body=$(jq -n --arg h "$host_id" --arg s "$sysid" --argjson t "$1" --argjson x "$extra" \
-    '{host_id: $h, sysid: $s, target: $t} + $x')
+    --argjson l "$pitr_line" '{host_id: $h, sysid: $s, target: ($l + $t)} + $x')
   while :; do
     code=$(http POST /api/v1/restores/postgres-pitr "$body")
     # The one refusal to wait out: the server is still reading the latest WAL batch.
@@ -1269,6 +1271,14 @@ s14_refusals() {
   [ "$(copy_tli)" -ge 4 ] || fail "the copy took the timeline $(copy_tli), which the archive knows"
   stop_and_remove
   echo "ok: a .history without WAL leaves the line as it is"
+
+  # Timeline 2 goes on past the fork: the archive says that the cluster left it before its end.
+  mark past-fork
+  pad
+  poll "window past $last_lsn" covers
+  pitr_refused pitr_timeline_ambiguous '{"kind": "latest"}'
+  jq -e '.timelines == [2, 3]' "$work/resp" >/dev/null || fail "the refusal does not name timelines 2 and 3: $(cat "$work/resp")"
+  pitr_line='{"timeline": 2}'
 }
 
 s15_two_copies() {

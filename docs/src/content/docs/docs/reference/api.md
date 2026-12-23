@@ -213,7 +213,7 @@ The agent checks the flag, the identity of the database and the name again when 
 | `target.time` | For `time`: RFC 3339 with an offset, to the microsecond at most |
 | `target.lsn` | For `lsn`, like `0/3000060` |
 | `target.name` | For `name`: at most 63 bytes, no control characters |
-| `target.timeline` | Required when the archive holds more than one line of WAL |
+| `target.timeline` | Required when the archive holds more than one line of WAL, or when a newer timeline has left the line that would be taken |
 | `target.accept_gap` | For `latest`: the name of the missing WAL file from a `pitr_latest_before_gap` refusal |
 | `action` | `pause` (default) or `promote`; not allowed with `latest`, which always opens the copy |
 | `target_host_id` | Default: `host_id`. Same repository and CPU architecture, not revoked, agent with `pg_pitr_v1` |
@@ -224,7 +224,7 @@ Unknown fields are refused. `400` `validation` means a field the kind does not t
 
 The job has `kind` `restore` and shows the phase `pg_replay` while WAL is replayed. It has no time limit; queued for more than 24 hours it is not run. `restore.pitr` holds what was planned: `sysid`, `target_kind`, `target_value`, `timeline`, `accepted_gap`, `action`, `stop_lsn` and `min_end_lsn` (where the base backup ends and how far replay must get), `end_lsn` and `end_time` (approximate, the end of the data of the chosen stretch), `directory`, `port` (0 until the agent picks one), `source_port` (the port of the source, or `null`), `base_time`, `files` (WAL and history files), `wal_bytes` and `other_hosts`.
 
-After the job ends, `restore_result.pitr` holds `directory`, `port` (0 if none), `reached_lsn` (empty if none), `reached_time` (or `null`), `timeline`, `state` (`not_started`, `paused`, `promoted`, `stopped` or `running`), `stop_command` (`null` when nothing runs), `remove_command` and `log_tail`, the end of the PostgreSQL log (at most 50 lines and 16 KiB, without control characters). Errors of a job are listed in the [guide](/docs/guides/postgresql-pitr/#when-the-job-fails).
+After the job ends, `restore_result.pitr` holds `directory`, `port` (0 if none), `reached_lsn` (empty if none), `reached_time` (or `null`), `timeline`, `state` (`not_started`, `paused`, `promoted`, `stopped` or `running`), `stop_command` (`null` when nothing runs), `remove_command` and `log_tail`, the end of the PostgreSQL log (at most 50 lines and 16 KiB, without control characters and characters that change the direction of text). A job that the server gave up as `interrupted` gets its `restore_result` when the agent reports it later; its `state` does not change. Errors of a job are listed in the [guide](/docs/guides/postgresql-pitr/#when-the-job-fails).
 
 ## Find a file
 

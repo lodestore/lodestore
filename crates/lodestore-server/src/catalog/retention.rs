@@ -10,7 +10,6 @@ use lodestore_policy::retention::{Candidate, Decision, Rule, evaluate, newest_fi
 use lodestore_policy::{BackupPolicy, Retention};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use tokio::sync::RwLock;
 
 use super::anomaly;
 use super::open_repository;
@@ -19,6 +18,7 @@ use crate::find;
 use crate::grpc::dispatch::messages::{LOG_LIMIT, LOG_LIMIT_MESSAGE, clip};
 use crate::jobs::ACTIVE_STATES;
 use crate::jobs::restore::RestoreRecord;
+use crate::maintenance::attest::verify::repo_locks;
 use crate::state::AppState;
 
 const RUNNING: &str = r#"{"state":"running"}"#;
@@ -27,11 +27,6 @@ const SKIPPED: &str = r#"{"state":"skipped"}"#;
 pub const SNAPSHOT_IS_WAL: &str = "snapshot_is_wal";
 const WAL_KEPT: &str = "WAL batches are kept until WAL retention exists; nothing was deleted.";
 pub const SNAPSHOT_IN_USE: &str = "snapshot_in_use";
-
-/// A forget holds it shared from its look at the restores to the end of the delete; queueing a
-/// point-in-time restore holds it alone, so a base is either seen as in use or already gone.
-// shortcut: one lock for all repositories; split per repository if slow deletes delay restores.
-pub(crate) static BASES: RwLock<()> = RwLock::const_new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
@@ -463,7 +458,12 @@ pub async fn forget_snapshot(
             reason: WAL_KEPT.to_string(),
         });
     }
-    let _bases = BASES.read().await;
+    let locks = repo_locks(repository_id);
+    let _bases = if source_type == SourceType::PostgresCluster.as_str() {
+        Some(locks.bases.read().await)
+    } else {
+        None
+    };
     if let Some(job) = pitr_using(state, repository_id, &hex).await? {
         return Ok(ForgetOutcome::Refused {
             code: SNAPSHOT_IN_USE,

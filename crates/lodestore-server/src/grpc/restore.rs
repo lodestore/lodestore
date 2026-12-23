@@ -1,4 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use lodestore_format::crypto::{BlobId, Key32};
@@ -23,12 +26,15 @@ use lodestore_proto::agent::v1::{
 use prost::Message;
 use sqlx::Row;
 use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinHandle};
+use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 use tonic::Status;
 
 use crate::catalog;
 use crate::catalog::pg_chain::{PlanLoss, lost_from_plan};
-use crate::grpc::registry::{PlanSlot, Registry};
+use crate::grpc::registry::{OpenPlan, PlanSlot, Registry};
 use crate::grpc::{internal, internal_or_unavailable};
 use crate::jobs::pg_pitr::{StoredBatch, StoredPlan, load_plan};
 use crate::jobs::restore::{IMAGE_ENQUEUE, RestoreRecord};
@@ -207,7 +213,7 @@ impl Planner {
             .registry
             .issue_pack(&self.job_id, self.generation, number, pack_id, key.clone())
         {
-            return Err(Status::aborted("the plan was requested again"));
+            return Err(plan_replaced());
         }
         self.packs.push((pack_id, key));
         self.numbers.insert(pack_id, number);
@@ -442,21 +448,119 @@ impl Planner {
     }
 }
 
+pub type PlanStream = Pin<Box<dyn Stream<Item = Result<RestorePlanBatch, Status>> + Send>>;
+
+/// The plan of a restore job. A job has one open plan: a new one ends the one before, except that
+/// a plan of a disk image is refused while another runs.
 pub async fn restore_plan(
     state: &AppState,
     agent_id: &str,
     job_id: &str,
-) -> Result<ReceiverStream<Result<RestorePlanBatch, Status>>, Status> {
+) -> Result<PlanStream, Status> {
     let mut record = authorize(state, agent_id, job_id).await?;
-    let image = match record.image.take() {
-        Some(name) => {
-            let slot = state.registry.claim_plan(job_id).ok_or_else(|| {
-                Status::aborted("a plan of this disk image is still running; try again")
-            })?;
-            Some((name, slot))
-        }
-        None => None,
+    if let Some(name) = record.image.take() {
+        let slot = state.registry.claim_plan(job_id).ok_or_else(|| {
+            Status::aborted("a plan of this disk image is still running; try again")
+        })?;
+        let (tx, rx, task) = start_plan(state, job_id, &record, Some((name, slot))).await?;
+        supervise(tx, job_id.to_string(), task);
+        return Ok(Box::pin(ReceiverStream::new(rx)));
+    }
+    let open = state
+        .registry
+        .open_plan(job_id)
+        .await
+        .ok_or_else(plan_replaced)?;
+    let replaced = open.replaced.clone();
+    let (tx, rx, task) = tokio::select! {
+        biased;
+        () = replaced.cancelled() => return Err(plan_replaced()),
+        started = start_plan(state, job_id, &record, None) => started?,
     };
+    Ok(Box::pin(SolePlan::start(open, job_id, tx, rx, task)))
+}
+
+fn plan_replaced() -> Status {
+    Status::aborted("the plan was requested again")
+}
+
+type Batches = mpsc::Receiver<Result<RestorePlanBatch, Status>>;
+
+/// The stream of the one open plan of a job. A newer open ends the planner and drops the batches
+/// nobody has read, whether or not this stream is polled.
+struct SolePlan {
+    rx: Arc<Mutex<Option<Batches>>>,
+    replaced: Pin<Box<WaitForCancellationFutureOwned>>,
+    ended: bool,
+    _gone: DropGuard,
+}
+
+impl SolePlan {
+    fn start(
+        open: OpenPlan,
+        job_id: &str,
+        tx: Sender,
+        rx: Batches,
+        mut task: JoinHandle<Result<(), Status>>,
+    ) -> SolePlan {
+        let gone = CancellationToken::new();
+        let rx = Arc::new(Mutex::new(Some(rx)));
+        let stream = SolePlan {
+            rx: rx.clone(),
+            replaced: Box::pin(open.replaced.clone().cancelled_owned()),
+            ended: false,
+            _gone: gone.clone().drop_guard(),
+        };
+        let job_id = job_id.to_string();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = open.replaced.cancelled() => {}
+                () = gone.cancelled() => {}
+                () = async {
+                    report(tx, &job_id, (&mut task).await).await;
+                    std::future::pending().await
+                } => {}
+            }
+            rx.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if !task.is_finished() {
+                task.abort();
+                let _ = task.await;
+            }
+            drop(open);
+        });
+        stream
+    }
+}
+
+impl Stream for SolePlan {
+    type Item = Result<RestorePlanBatch, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        if self.replaced.as_mut().poll(cx).is_ready() {
+            self.ended = true;
+            return Poll::Ready(Some(Err(plan_replaced())));
+        }
+        let next = match &mut *self.rx.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(rx) => rx.poll_recv(cx),
+            None => Poll::Ready(None),
+        };
+        self.ended = matches!(next, Poll::Ready(None));
+        next
+    }
+}
+
+type Started = (Sender, Batches, JoinHandle<Result<(), Status>>);
+
+async fn start_plan(
+    state: &AppState,
+    job_id: &str,
+    record: &RestoreRecord,
+    image: Option<(String, PlanSlot)>,
+) -> Result<Started, Status> {
     let selection = record
         .items()
         .ok_or_else(|| internal("the stored selection is not base64"))
@@ -517,27 +621,32 @@ pub async fn restore_plan(
         (None, Some((name, slot))) => tokio::spawn(planner.run_image(snapshot_id, name, slot)),
         (None, None) => tokio::spawn(planner.run(snapshot_id, selection)),
     };
-    supervise(tx, job_id.to_string(), task);
-    Ok(ReceiverStream::new(rx))
+    Ok((tx, rx, task))
 }
 
 /// Sends the error a planner task ends with, or its panic, down the stream.
 fn supervise<T: Send + 'static>(
     tx: mpsc::Sender<Result<T, Status>>,
     job_id: String,
-    task: tokio::task::JoinHandle<Result<(), Status>>,
+    task: JoinHandle<Result<(), Status>>,
 ) {
-    tokio::spawn(async move {
-        let status = match task.await {
-            Ok(Ok(())) => return,
-            Ok(Err(status)) => status,
-            Err(error) => {
-                tracing::error!(%error, job_id = %job_id, "the restore planner stopped");
-                Status::internal("the restore plan stopped unexpectedly")
-            }
-        };
-        let _ = tokio::time::timeout(PLAN_SEND_TIMEOUT, tx.send(Err(status))).await;
-    });
+    tokio::spawn(async move { report(tx, &job_id, task.await).await });
+}
+
+async fn report<T>(
+    tx: mpsc::Sender<Result<T, Status>>,
+    job_id: &str,
+    ended: Result<Result<(), Status>, JoinError>,
+) {
+    let status = match ended {
+        Ok(Ok(())) => return,
+        Ok(Err(status)) => status,
+        Err(error) => {
+            tracing::error!(%error, job_id = %job_id, "the restore planner stopped");
+            Status::internal("the restore plan stopped unexpectedly")
+        }
+    };
+    let _ = tokio::time::timeout(PLAN_SEND_TIMEOUT, tx.send(Err(status))).await;
 }
 
 /// Sends one batch of a VM disk plan within [`PLAN_SEND_TIMEOUT`].

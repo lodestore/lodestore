@@ -8,7 +8,9 @@
 //! plus the time at which a batch was verified. Nothing an agent claims about
 //! a file can widen the window: the time of a segment is capped by the
 //! verification time of its batch, and the shape of the chain comes from
-//! names and positions only.
+//! names and positions only. A base is chosen for a moment by the times as
+//! they were written, without the cap: a cap would make a base with a clock
+//! ahead of the server's look older than the commits it holds.
 //!
 //! The model is deliberately conservative. A segment `s` on target timeline
 //! `T` needs the file with the exact name on the newest timeline of the path
@@ -42,6 +44,8 @@ pub struct BatchFact {
 
 /// A segment file of a batch. `page_tli` is the timeline in the header of
 /// its first page, which the server read itself; 0 when it is not known.
+/// `mtime_ms` is what the file says, not capped, and `i64::MAX` when it says
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentFact {
     pub tli: u32,
@@ -61,7 +65,8 @@ pub struct HistoryFact {
     pub batch: u32,
 }
 
-/// A `.backup` file of a batch.
+/// A `.backup` file of a batch. `stop_time_ms` is what the file says, not
+/// capped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupEndFact {
     pub name: String,
@@ -98,8 +103,9 @@ pub struct ChainFacts {
 }
 
 /// A timeline the facts mention. `usable` is false when its `.history` is
-/// missing, malformed, given twice with different digests or the stream has
-/// more than [`MAX_TIMELINES`] timelines.
+/// missing, malformed, given twice with different digests, when that of an
+/// ancestor is one of the last two or tells another past, or when the stream
+/// has more than [`MAX_TIMELINES`] timelines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineInfo {
     pub tli: u32,
@@ -117,6 +123,9 @@ pub struct TimelineInfo {
 /// `start_lsn` when the interval promises no position target: the backup
 /// stopped on a segment boundary and the segment after it, or the one after
 /// that, is not in the archive.
+///
+/// The times are capped by the verification times. With a source clock ahead
+/// of the server's, a moment soon after `start_time_ms` is not accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interval {
     pub tli: u32,
@@ -245,7 +254,8 @@ pub struct TargetPlan {
 pub enum TargetRefusal {
     /// No timeline was asked for and the stream has more than one line: the
     /// files of `others` are not all on the line of `selected`, the timeline
-    /// that would have been taken. Those in `no_history` cannot be asked for.
+    /// that would have been taken, or that line went on after a newer timeline
+    /// among them left it. Those in `no_history` cannot be asked for.
     TimelineAmbiguous {
         selected: Option<u32>,
         others: Vec<u32>,
@@ -267,6 +277,8 @@ pub enum TargetRefusal {
 struct Seg {
     segno: u64,
     label: i64,
+    /// The latest time a copy of the file gives, not capped.
+    closed_ms: i64,
     conflict: bool,
     /// 0 when copies with one digest disagree on it.
     page_tli: u32,
@@ -282,6 +294,8 @@ struct EndInfo {
     stop: Lsn,
     stop_tli: u32,
     stop_time_ms: Option<i64>,
+    /// The latest a copy of `.backup` gives, not capped.
+    raw_stop_time_ms: Option<i64>,
     conflict: bool,
 }
 
@@ -295,17 +309,6 @@ struct BaseInfo {
     broken: bool,
 }
 
-impl BaseInfo {
-    /// The time the backup ended, or the time of the base when `.backup` does
-    /// not say.
-    fn end_time_ms(&self) -> i64 {
-        self.end
-            .as_ref()
-            .and_then(|e| e.stop_time_ms)
-            .unwrap_or(self.time_ms)
-    }
-}
-
 /// One timeline of the path to a target: it serves the segments from
 /// `begin_seg` to the begin of the next element, and the positions from
 /// `begin` to `exit`.
@@ -314,6 +317,14 @@ struct PathElem {
     begin: Lsn,
     begin_seg: u64,
     exit: Option<Lsn>,
+}
+
+/// When a base backup ended.
+struct Ended {
+    /// To show, to the second and capped by the verification times.
+    shown_ms: i64,
+    /// The first moment no commit inside the base can be later than.
+    from_ms: i64,
 }
 
 struct Run {
@@ -330,28 +341,32 @@ enum Applic {
     Restorable(usize),
 }
 
+/// What is kept of every timeline to pick one: nothing that grows with its
+/// segments, which all timelines may share.
 struct Eval {
     tli: u32,
     path: Vec<PathElem>,
+    end_lsn: Option<Lsn>,
+    seg_count: usize,
+    /// A run is its position in [`Detail::runs`].
+    applic: Vec<Applic>,
+}
+
+/// The rest of an evaluation, for the timelines that were picked.
+struct Detail {
     intervals: Vec<Interval>,
     gaps: Vec<Gap>,
-    applic: Vec<Applic>,
     runs: Vec<Run>,
     /// The run of each of `intervals`.
     series: Vec<usize>,
     last_segment: Option<(String, i64)>,
-    seg_count: usize,
 }
 
 impl Eval {
-    fn end_lsn(&self) -> Option<Lsn> {
-        self.intervals.iter().map(|i| i.end_lsn).max()
-    }
-
     /// Larger is better: the data reaches further, then there is more of it,
     /// and the lower number wins a tie. The number is never the first key.
     fn rank(&self) -> (Option<Lsn>, usize, Reverse<u32>) {
-        (self.end_lsn(), self.seg_count, Reverse(self.tli))
+        (self.end_lsn, self.seg_count, Reverse(self.tli))
     }
 }
 
@@ -383,6 +398,20 @@ fn valid_history(tli: u32, entries: &[HistoryEntry]) -> bool {
         last = Some(e);
     }
     true
+}
+
+/// Whether `entries` agree with the `.history` files of the ancestors they
+/// name: PostgreSQL begins the file of a timeline with a copy of its parent's.
+/// `hist` holds the lower timelines, checked before, so the nearest ancestor
+/// with a file stands for those above it.
+fn agrees_with_ancestors(hist: &BTreeMap<u32, Hist>, entries: &[HistoryEntry]) -> bool {
+    let mut parents = entries.iter().enumerate().rev();
+    parents
+        .find_map(|(i, e)| Some((i, hist.get(&e.parent_tli)?)))
+        .is_none_or(|(i, parent)| match parent {
+            Hist::Entries(parent) => entries.get(..i) == Some(parent.as_slice()),
+            Hist::Bad => false,
+        })
 }
 
 fn segno_fits(segno: u64, seg_size: u64) -> bool {
@@ -427,9 +456,30 @@ fn elem_for(path: &[PathElem], segno: u64) -> usize {
         .saturating_sub(1)
 }
 
-/// How many leading timelines two paths share.
-fn shared_prefix(a: &[PathElem], b: &[PathElem]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x.tli == y.tli).count()
+/// Where two paths split: the element they share last and the segment of the
+/// first switch out of it. `None` when they share none, or one is the other.
+fn fork_of(a: &[PathElem], b: &[PathElem], seg_size: u64) -> Option<(usize, u64)> {
+    let shared = a.iter().zip(b).take_while(|(x, y)| x.tli == y.tli).count();
+    let j = shared.checked_sub(1)?;
+    let fork = a[j].exit.into_iter().chain(b[j].exit).min()?;
+    Some((j, segno_of(fork, seg_size)))
+}
+
+/// The path to `tli` by the `entries` of its `.history`.
+fn path_by(tli: u32, entries: &[HistoryEntry], seg_size: u64) -> Vec<PathElem> {
+    let mut path = Vec::with_capacity(entries.len() + 1);
+    let mut begin = Lsn(0);
+    let exits = entries.iter().map(|e| (e.parent_tli, Some(e.switch_lsn)));
+    for (tli, exit) in exits.chain([(tli, None)]) {
+        path.push(PathElem {
+            tli,
+            begin,
+            begin_seg: segno_of(begin, seg_size),
+            exit,
+        });
+        begin = exit.unwrap_or(begin);
+    }
+    path
 }
 
 impl Index {
@@ -459,24 +509,25 @@ impl Index {
         known.remove(&0);
         let known: BTreeSet<u32> = known.into_iter().take(MAX_TIMELINES).collect();
 
-        let mut raw: Vec<(u32, u64, [u8; 32], i64, u32)> = facts
+        let mut raw: Vec<(u32, u64, [u8; 32], i64, u32, i64)> = facts
             .segments
             .iter()
             .filter(|s| known.contains(&s.tli) && segno_fits(s.segno, seg_size))
             .map(|s| {
                 let label = s.mtime_ms.min(cap(s.batch));
-                (s.tli, s.segno, s.digest, label, s.page_tli)
+                (s.tli, s.segno, s.digest, label, s.page_tli, s.mtime_ms)
             })
             .collect();
         raw.sort_unstable();
         let mut segs: BTreeMap<u32, Vec<Seg>> = BTreeMap::new();
-        for (i, &(tli, segno, digest, label, page_tli)) in raw.iter().enumerate() {
+        for (i, &(tli, segno, digest, label, page_tli, mtime_ms)) in raw.iter().enumerate() {
             let list = segs.entry(tli).or_default();
             match list.last_mut() {
                 Some(last) if last.segno == segno => {
                     // Sorted, so copies that differ sit next to each other.
                     last.conflict |= raw[i - 1].2 != digest;
                     last.label = last.label.min(label);
+                    last.closed_ms = last.closed_ms.max(mtime_ms);
                     if last.page_tli != page_tli {
                         last.page_tli = 0;
                     }
@@ -484,6 +535,7 @@ impl Index {
                 _ => list.push(Seg {
                     segno,
                     label,
+                    closed_ms: mtime_ms,
                     conflict: false,
                     page_tli,
                 }),
@@ -502,7 +554,10 @@ impl Index {
             let same = group
                 .iter()
                 .all(|h| h.digest == first.digest && h.entries == first.entries);
-            let state = if same && valid_history(first.tli, &first.entries) {
+            let state = if same
+                && valid_history(first.tli, &first.entries)
+                && agrees_with_ancestors(&hist, &first.entries)
+            {
                 Hist::Entries(first.entries.clone())
             } else {
                 Hist::Bad
@@ -526,6 +581,7 @@ impl Index {
                                 stop: e.stop_lsn,
                                 stop_tli: e.stop_tli,
                                 stop_time_ms,
+                                raw_stop_time_ms: e.stop_time_ms,
                                 conflict: false,
                             },
                             e.digest,
@@ -541,6 +597,7 @@ impl Index {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     };
+                    info.raw_stop_time_ms = info.raw_stop_time_ms.max(e.stop_time_ms);
                 }
             }
         }
@@ -584,29 +641,13 @@ impl Index {
     }
 
     fn path(&self, tli: u32) -> Option<Vec<PathElem>> {
-        let elem = |tli, begin: Lsn, exit| PathElem {
-            tli,
-            begin,
-            begin_seg: segno_of(begin, self.seg_size),
-            exit,
+        let entries: &[HistoryEntry] = match (tli, self.hist.get(&tli)) {
+            (0, _) => return None,
+            (1, _) => &[],
+            (_, Some(Hist::Entries(entries))) => entries,
+            _ => return None,
         };
-        match tli {
-            0 => None,
-            1 => Some(vec![elem(1, Lsn(0), None)]),
-            _ => {
-                let Hist::Entries(entries) = self.hist.get(&tli)? else {
-                    return None;
-                };
-                let mut path = Vec::with_capacity(entries.len() + 1);
-                let mut begin = Lsn(0);
-                for e in entries {
-                    path.push(elem(e.parent_tli, begin, Some(e.switch_lsn)));
-                    begin = e.switch_lsn;
-                }
-                path.push(elem(tli, begin, None));
-                Some(path)
-            }
-        }
+        Some(path_by(tli, entries, self.seg_size))
     }
 
     fn timeline_infos(&self) -> Vec<TimelineInfo> {
@@ -659,15 +700,37 @@ impl Index {
         })
     }
 
+    fn seg(&self, tli: u32, segno: u64) -> Option<&Seg> {
+        let list = self.segs.get(&tli)?;
+        let i = list.binary_search_by_key(&segno, |s| s.segno).ok()?;
+        list.get(i)
+    }
+
+    /// When the backup of `b` ended, on the line of `path`. PostgreSQL closes
+    /// the segment with the end of a backup before it writes the time into
+    /// `.backup`, cut down to the second, so the two agree. The time of the
+    /// file has no zone; the text in `.backup` has one that can be misread.
+    /// The later of the two counts.
+    fn ended(&self, b: &BaseInfo, path: &[PathElem]) -> Option<Ended> {
+        let end = b.end.as_ref()?;
+        let last = end_segment(end.stop, self.seg_size)?;
+        let seg = self
+            .seg(b.start_tli, last)
+            .or_else(|| self.seg(tli_for(path, last), last))?;
+        let raw = end.raw_stop_time_ms.unwrap_or(b.time_ms);
+        let shown = end.stop_time_ms.unwrap_or(b.time_ms);
+        Some(Ended {
+            shown_ms: shown.max(seg.label.saturating_sub(999)),
+            from_ms: raw
+                .saturating_add(1000)
+                .max(seg.closed_ms.saturating_add(1)),
+        })
+    }
+
     fn missing_name(&self, path: &[PathElem], segno: u64) -> (GapReason, String) {
         let at = elem_for(path, segno);
         let tli = tli_for(path, segno);
-        let seg = self.segs.get(&tli).and_then(|list| {
-            list.binary_search_by_key(&segno, |s| s.segno)
-                .ok()
-                .and_then(|i| list.get(i))
-        });
-        let reason = match seg {
+        let reason = match self.seg(tli, segno) {
             Some(s) if s.conflict => GapReason::Conflict,
             Some(s) if !page_fits(path, at, segno, s.page_tli) => GapReason::TimelineMismatch,
             _ => GapReason::MissingSegment,
@@ -702,7 +765,11 @@ impl Index {
         }
     }
 
-    fn eval(&self, tli: u32, path: Vec<PathElem>) -> Eval {
+    fn detail(&self, tli: u32) -> Option<Detail> {
+        Some(self.eval(tli, self.path(tli)?).1)
+    }
+
+    fn eval(&self, tli: u32, path: Vec<PathElem>) -> (Eval, Detail) {
         let mut needed: Vec<(u64, i64)> = Vec::new();
         for (i, el) in path.iter().enumerate() {
             let lo = el.begin_seg;
@@ -773,7 +840,10 @@ impl Index {
                 let before_last = seg_start(run.last.saturating_sub(1), self.seg_size);
                 stop.max(before_last.unwrap_or(stop))
             };
-            let start_time_ms = self.bases[bi].end_time_ms();
+            let base = &self.bases[bi];
+            let start_time_ms = self
+                .ended(base, &path)
+                .map_or(base.time_ms, |ended| ended.shown_ms);
             series.push(at);
             let end_time_ms = start_time_ms.max(run.last_label);
             intervals.push(Interval {
@@ -804,17 +874,21 @@ impl Index {
                 r.last_label,
             )
         });
-        Eval {
+        let eval = Eval {
             tli,
             path,
+            end_lsn: intervals.iter().map(|i| i.end_lsn).max(),
+            seg_count,
+            applic,
+        };
+        let detail = Detail {
             intervals,
             gaps,
-            applic,
             runs,
             series,
             last_segment,
-            seg_count,
-        }
+        };
+        (eval, detail)
     }
 }
 
@@ -850,7 +924,7 @@ fn choose(ix: &Index, timeline: Option<u32>) -> Choice {
         if let std::collections::btree_map::Entry::Vacant(slot) = evals.entry(t)
             && let Some(path) = ix.path(t)
         {
-            slot.insert(ix.eval(t, path));
+            slot.insert(ix.eval(t, path).0);
         }
     }
 
@@ -866,13 +940,9 @@ fn choose(ix: &Index, timeline: Option<u32>) -> Choice {
     {
         for &other in own.iter().filter(|&&t| Some(t) != selected) {
             let Some(b) = evals.get(&other) else { continue };
-            let j = shared_prefix(&top.path, &b.path);
-            let Some(j) = j.checked_sub(1) else { continue };
-            let exits = [top.path[j].exit, b.path[j].exit];
-            let Some(fork) = exits.into_iter().flatten().min() else {
+            let Some((j, fseg)) = fork_of(&top.path, &b.path, ix.seg_size) else {
                 continue;
             };
-            let fseg = segno_of(fork, ix.seg_size);
             if ix.own_after(&top.path, j, fseg) && ix.own_after(&b.path, j, fseg) {
                 ambiguous = true;
                 leaves.push(other);
@@ -923,14 +993,17 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
 
     let mut intervals: Vec<Interval> = Vec::new();
     let mut gaps: Vec<Gap> = Vec::new();
-    if ambiguous {
-        for leaf in &leaves {
-            intervals.extend(evals[leaf].intervals.iter().cloned());
-            gaps.extend(evals[leaf].gaps.iter().cloned());
+    let mut last_segment = None;
+    // Without a doubt about the line, `leaves` is `selected` alone.
+    for &leaf in &leaves {
+        let Some(detail) = ix.detail(leaf) else {
+            continue;
+        };
+        intervals.extend(detail.intervals);
+        gaps.extend(detail.gaps);
+        if Some(leaf) == selected {
+            last_segment = detail.last_segment;
         }
-    } else if let Some(e) = selected.and_then(|t| evals.get(&t)) {
-        intervals.clone_from(&e.intervals);
-        gaps.clone_from(&e.gaps);
     }
 
     let mut order: Vec<u32> = selected.into_iter().collect();
@@ -987,9 +1060,7 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
         gaps,
         bases,
         needed_bases,
-        last_segment: selected
-            .and_then(|t| evals.get(&t))
-            .and_then(|e| e.last_segment.clone()),
+        last_segment,
     }
 }
 
@@ -1014,49 +1085,64 @@ pub fn plan_target(
             None => TargetRefusal::BaseNotRestorable,
         });
     };
-    if eval.intervals.is_empty() {
+    let detail = ix
+        .detail(eval.tli)
+        .ok_or(TargetRefusal::BaseNotRestorable)?;
+    if detail.intervals.is_empty() {
         return Err(TargetRefusal::BaseNotRestorable);
     }
+    let ended = |b: &BaseInfo| ix.ended(b, &eval.path);
+    // Whether the base of a series holds no commit after `t`.
+    let ended_by = |b: &BaseInfo, t: i64| ended(b).is_some_and(|e| e.from_ms <= t);
     // The interval, and so the series, the target lies in.
     let k = match *target {
         Target::Lsn(x) => {
-            let k = eval
+            let k = detail
                 .intervals
                 .iter()
                 .rposition(|i| i.start_lsn <= x)
                 .ok_or(TargetRefusal::OutsideWindow)?;
-            if eval.intervals.get(k).is_none_or(|i| x > i.max_target_lsn) {
-                return Err(beyond(eval, k));
+            if detail.intervals.get(k).is_none_or(|i| x > i.max_target_lsn) {
+                return Err(beyond(&detail, k));
             }
             k
         }
         Target::Time(t) => {
-            // A backup says when it ended to the second, cut down.
-            let began = |i: &Interval| i.start_time_ms.saturating_add(1000) <= t;
-            let held = eval
-                .intervals
+            let began: BTreeSet<usize> = ix
+                .bases
                 .iter()
-                .enumerate()
-                .filter(|(_, i)| began(i) && t <= i.end_time_ms)
-                .max_by_key(|(_, i)| i.start_time_ms);
-            match held {
-                Some((k, _)) => k,
+                .zip(&eval.applic)
+                .filter_map(|(b, a)| match *a {
+                    Applic::Restorable(run) if ended_by(b, t) => Some(run),
+                    _ => None,
+                })
+                .collect();
+            let begun = |k: usize| detail.series.get(k).is_some_and(|run| began.contains(run));
+            let last = |wanted: &dyn Fn(usize, &Interval) -> bool| {
+                let mut found = detail.intervals.iter().enumerate();
+                found.rfind(|&(k, i)| wanted(k, i)).map(|(k, _)| k)
+            };
+            match last(&|k, i| begun(k) && t <= i.end_time_ms) {
+                Some(k) => k,
                 None => {
-                    let k = eval.intervals.iter().rposition(began);
-                    return Err(beyond(eval, k.ok_or(TargetRefusal::OutsideWindow)?));
+                    let k = last(&|k, _| begun(k));
+                    return Err(beyond(&detail, k.ok_or(TargetRefusal::OutsideWindow)?));
                 }
             }
         }
         Target::Latest { .. } | Target::Immediate | Target::Name => {
-            eval.intervals.len().saturating_sub(1)
+            detail.intervals.len().saturating_sub(1)
         }
     };
-    let (Some(interval), Some(&at)) = (eval.intervals.get(k), eval.series.get(k)) else {
+    let (Some(interval), Some(&at)) = (detail.intervals.get(k), detail.series.get(k)) else {
         return Err(TargetRefusal::BaseNotRestorable);
     };
-    let run = eval.runs.get(at).ok_or(TargetRefusal::BaseNotRestorable)?;
+    let run = detail
+        .runs
+        .get(at)
+        .ok_or(TargetRefusal::BaseNotRestorable)?;
     if let Target::Latest { accept_gap } = target
-        && let Some(gap) = gap_after(&ix, eval, interval, run, facts, known)
+        && let Some(gap) = gap_after(&ix, eval, &detail, interval, run, facts, known)
         && accept_gap.as_deref() != Some(gap.name.as_str())
     {
         return Err(TargetRefusal::LatestBeforeGap(gap));
@@ -1072,7 +1158,7 @@ pub fn plan_target(
     let base = match *target {
         Target::Lsn(x) => restorable.filter(|&(_, stop)| stop <= x).max_by_key(newest),
         Target::Time(t) => restorable
-            .filter(|(b, _)| b.end_time_ms().saturating_add(1000) <= t)
+            .filter(|(b, _)| ended_by(b, t))
             .max_by_key(newest),
         Target::Name => restorable.min_by_key(newest),
         Target::Latest { .. } | Target::Immediate => restorable.max_by_key(newest),
@@ -1083,7 +1169,7 @@ pub fn plan_target(
         Target::Immediate => (
             end_segment(stop_lsn, ix.seg_size).ok_or(TargetRefusal::BaseNotRestorable)?,
             stop_lsn,
-            base.end_time_ms(),
+            ended(base).map_or(base.time_ms, |e| e.shown_ms),
         ),
         _ => (run.last, interval.end_lsn, interval.end_time_ms),
     };
@@ -1117,6 +1203,7 @@ pub fn plan_target(
 fn gap_after(
     ix: &Index,
     eval: &Eval,
+    detail: &Detail,
     interval: &Interval,
     run: &Run,
     facts: &ChainFacts,
@@ -1128,7 +1215,7 @@ fn gap_after(
         .filter(|&(tli, segno)| segno > run.last && on_line(&eval.path, tli, segno))
         .map(|(_, segno)| segno)
         .max()?;
-    let next = eval.runs.iter().find(|r| r.first > run.last);
+    let next = detail.runs.iter().find(|r| r.first > run.last);
     let resumes = next.map_or(farthest.saturating_add(1), |r| r.first);
     let (reason, name) = ix.missing_name(&eval.path, run.last.saturating_add(1));
     Some(Gap {
@@ -1155,8 +1242,39 @@ fn on_line(path: &[PathElem], tli: u32, segno: u64) -> bool {
         })
 }
 
+/// The timelines above `selected` that are known to have left `path`, its
+/// line, before the segment `farthest`: by a `.history`, one of several too,
+/// or, when there is none to say where, by a base backup on them. The files of
+/// such a timeline may not be here yet, and the line picked then ends with
+/// what was undone by leaving it.
+fn left_behind(
+    ix: &Index,
+    facts: &ChainFacts,
+    (selected, path): (u32, &[PathElem]),
+    farthest: u64,
+) -> BTreeSet<u32> {
+    let mut left = BTreeSet::new();
+    let mut placed = BTreeSet::new();
+    let histories = facts.histories.iter().filter(|h| h.tli > selected);
+    for h in histories.filter(|h| valid_history(h.tli, &h.entries)) {
+        placed.insert(h.tli);
+        let line = path_by(h.tli, &h.entries, ix.seg_size);
+        if fork_of(path, &line, ix.seg_size).is_none_or(|(_, fork)| farthest > fork) {
+            left.insert(h.tli);
+        }
+    }
+    let based = facts.bases.iter().map(|b| b.start_tli);
+    left.extend(
+        based
+            .chain(facts.backup_ends.iter().map(|e| e.start_tli))
+            .filter(|t| *t > selected && !placed.contains(t)),
+    );
+    left
+}
+
 /// Refuses to pick a line when there is more than one: every segment the
-/// stream has, usable or not, has to lie on the line of the timeline picked.
+/// stream has, usable or not, has to lie on the line of the timeline picked,
+/// and no newer timeline may have left that line before its end.
 fn one_line(
     ix: &Index,
     choice: &Choice,
@@ -1169,16 +1287,23 @@ fn one_line(
         .map_or(&[][..], |e| &e.path);
     // The lowest and the highest segment of a timeline tell for all of them.
     let mut spans: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+    let mut farthest = None;
     let listed = facts.segments.iter().map(|s| (s.tli, s.segno));
     for (tli, segno) in listed.chain(known.iter().copied()) {
         let span = spans.entry(tli).or_insert((segno, segno));
         *span = (span.0.min(segno), span.1.max(segno));
+        if on_line(path, tli, segno) {
+            farthest = farthest.max(Some(segno));
+        }
     }
     let mut others: BTreeSet<u32> = spans
         .into_iter()
         .filter(|&(t, (lo, hi))| !on_line(path, t, lo) || !on_line(path, t, hi))
         .map(|(t, _)| t)
         .collect();
+    if let (Some(selected), Some(farthest)) = (choice.selected, farthest) {
+        others.extend(left_behind(ix, facts, (selected, path), farthest));
+    }
     if others.is_empty() && !choice.ambiguous {
         return Ok(());
     }
@@ -1202,11 +1327,11 @@ fn one_line(
     })
 }
 
-/// The refusal of a target after what interval `k` of `eval` promises.
-fn beyond(eval: &Eval, k: usize) -> TargetRefusal {
+/// The refusal of a target after what interval `k` of `detail` promises.
+fn beyond(detail: &Detail, k: usize) -> TargetRefusal {
     // The gap after an interval that is not the last one has its index.
-    match eval.gaps.get(k) {
-        Some(gap) if k + 1 < eval.intervals.len() => TargetRefusal::InGap(gap.clone()),
+    match detail.gaps.get(k) {
+        Some(gap) if k + 1 < detail.intervals.len() => TargetRefusal::InGap(gap.clone()),
         _ => TargetRefusal::OutsideWindow,
     }
 }
@@ -1629,8 +1754,14 @@ pub mod oracle {
             .collect()
     }
 
+    fn one_file(copies: &[&HistoryFact]) -> bool {
+        copies.iter().all(|f| f.digest == copies[0].digest)
+    }
+
     /// The `.history` files of a chain that exist as one file: a name given
-    /// twice with two digests is no file.
+    /// twice with two digests is no file. The archive also refuses a history
+    /// that does not begin with every copy of the history of each ancestor,
+    /// which PostgreSQL does not look at.
     pub fn histories_of(h: &Hostile) -> Vec<(u32, Vec<HistoryEntry>)> {
         let mut by_tli: BTreeMap<u32, Vec<&HistoryFact>> = BTreeMap::new();
         for f in &h.facts.histories {
@@ -1638,7 +1769,19 @@ pub mod oracle {
         }
         by_tli
             .into_iter()
-            .filter(|(_, v)| v.iter().all(|f| f.digest == v[0].digest))
+            .filter(|(_, v)| one_file(v))
+            .filter(|(_, v)| {
+                let entries = &v[0].entries;
+                entries.iter().enumerate().all(|(i, e)| {
+                    let copies: Vec<&HistoryFact> = h
+                        .facts
+                        .histories
+                        .iter()
+                        .filter(|f| f.tli == e.parent_tli && f.tli >= 2)
+                        .collect();
+                    one_file(&copies) && copies.iter().all(|f| f.entries == entries[..i])
+                })
+            })
             .map(|(tli, v)| (tli, v[0].entries.clone()))
             .collect()
     }
@@ -2140,6 +2283,107 @@ pub mod oracle {
             });
         }
         known
+    }
+
+    /// A commit record of the source, at the clock of the source.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Commit {
+        pub tli: u32,
+        pub lsn: Lsn,
+        pub time_ms: i64,
+    }
+
+    /// Gives a chain the times one source would have written and returns its
+    /// commits. The clock of the source goes forward along every line. A
+    /// segment is closed at its end or by the last backup that stops in it,
+    /// and its file says so; a few copies say later or nothing. `STOP TIME` is
+    /// cut to the second and often read in a wrong zone or not at all. The
+    /// server verified the batches by a clock of its own, often far behind.
+    pub fn keep_time(h: &mut Hostile, seed: u64) -> Vec<Commit> {
+        const HOUR: i64 = 3_600_000;
+        let mut r = Rng(seed ^ 0x3C6E_F372_FE94_F82B);
+        let seg_size = h.facts.seg_size;
+        let clock = |tli: u32, lsn: Lsn| {
+            let ms = u128::from(lsn.0) * 60_000 / u128::from(seg_size);
+            1_700_000_000_000 + i64::try_from(ms).unwrap_or(0) + i64::from(tli) * 5_000
+        };
+        let mut closed: BTreeMap<(u32, u64), Lsn> = BTreeMap::new();
+        for e in &h.facts.backup_ends {
+            let last = segno_of(Lsn(e.stop_lsn.0.saturating_sub(1)), seg_size);
+            let slot = closed.entry((e.start_tli, last)).or_insert(e.stop_lsn);
+            *slot = (*slot).max(e.stop_lsn);
+        }
+        let closed_at = |tli: u32, segno: u64| {
+            let end = seg_start(segno + 1, seg_size).unwrap_or(Lsn(0));
+            closed.get(&(tli, segno)).copied().unwrap_or(end)
+        };
+
+        let mut commits = Vec::new();
+        let mut commit = |tli: u32, lsn: Lsn| {
+            commits.push(Commit {
+                tli,
+                lsn,
+                time_ms: clock(tli, lsn),
+            });
+        };
+        let mut top = 0;
+        for s in &mut h.facts.segments {
+            let start = seg_start(s.segno, seg_size).unwrap_or(Lsn(0));
+            let end = closed_at(s.tli, s.segno);
+            top = top.max(clock(s.tli, end));
+            for _ in 0..r.below(3) {
+                commit(s.tli, Lsn(start.0 + r.below(end.0.saturating_sub(start.0))));
+            }
+            s.mtime_ms = match r.below(100) {
+                0..5 => clock(s.tli, end) + r.below(HOUR as u64) as i64,
+                5..8 => i64::MAX,
+                _ => clock(s.tli, end),
+            };
+        }
+        for b in &mut h.facts.batches {
+            b.time_cap_ms = if r.chance(50) {
+                top + r.below(60_000) as i64
+            } else {
+                clock(1, Lsn(0)) + r.below(top.abs_diff(clock(1, Lsn(0)))) as i64
+            };
+        }
+        for e in &mut h.facts.backup_ends {
+            if r.chance(70) {
+                commit(e.start_tli, Lsn(e.stop_lsn.0.saturating_sub(8)));
+            }
+            if r.chance(50) {
+                commit(e.start_tli, Lsn(e.start_lsn.0.saturating_sub(8)));
+            }
+            let stop = clock(e.start_tli, e.stop_lsn);
+            let stop = stop - stop.rem_euclid(1000);
+            let zone = HOUR * (1 + r.below(3) as i64);
+            e.stop_time_ms = match r.below(100) {
+                0..15 => Some(stop - zone),
+                15..25 => Some(stop + zone),
+                25..35 => None,
+                _ => Some(stop),
+            };
+        }
+        for b in &mut h.facts.bases {
+            b.time_ms = clock(b.start_tli, b.start_lsn);
+        }
+        commits
+    }
+
+    /// The commits whose changes are in the files of `base` when a recovery
+    /// begins, or before the redo point: those on the line of `target_tli`
+    /// before the end of the backup.
+    pub fn commits_in_base<'a>(
+        histories: &[(u32, Vec<HistoryEntry>)],
+        commits: &'a [Commit],
+        end: &BackupEndFact,
+        target_tli: u32,
+    ) -> Vec<&'a Commit> {
+        let tles = expected_tles(histories, target_tli).unwrap_or_default();
+        commits
+            .iter()
+            .filter(|c| c.lsn < end.stop_lsn && tli_of_point(&tles, c.lsn) == Some(c.tli))
+            .collect()
     }
 
     fn r_time(t0: i64, id: u32, batch: u32, version: u64) -> Option<i64> {

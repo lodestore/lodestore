@@ -438,6 +438,10 @@ export const jobs = {
 			cancelled: "The restore was cancelled",
 			interrupted: "The restore was interrupted",
 			interruptedText: "The agent stopped while this restore ran.",
+			reportedLate:
+				"The server lost contact with the agent during this restore. The agent reported the copy later.",
+			unknownCopy: (host: string, unit: string) =>
+				`The server doesn't know what became of the copy, and PostgreSQL may still run on ${host}. Look for its unit there: systemctl status ${unit}`,
 			didNotStart: "The restore did not start",
 			failed: "The restore failed",
 			nameNotFound: "The restore point was not found",

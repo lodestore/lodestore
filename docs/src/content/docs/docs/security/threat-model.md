@@ -392,9 +392,13 @@ Replaying WAL does not by itself run functions or triggers. A preload library do
 
 **How to forbid it on a host.** Set `restore: { allowed_restore_roots: [] }` in `/etc/lodestore/agent.yaml`. The agent then refuses every point-in-time restore with `pitr_directory_not_allowed`, whoever asks for it. An empty list also forbids restoring files into a new folder. To keep that, list `/var/lib/lodestore/restore` alone: it lies in the state folder of the agent, where no cluster is ever restored. The server cannot change `agent.yaml` as long as no restore may write to it: leave `allow_in_place` off, which is the default, and list no restore folder that contains `/etc/lodestore`, such as `/` or `/etc`. With `allow_in_place: true` or such a folder, a server that is taken over can restore a file of its own over `agent.yaml` and so lift the ban.
 
-**The log tail.** The job keeps the last lines of the PostgreSQL log, at most 50 lines and 16 KiB. Error messages of PostgreSQL can contain names, paths and values. Everyone who can read the job sees them, including a token with `jobs:read`.
+**The log tail.** The job keeps the last lines of the PostgreSQL log, at most 50 lines and 16 KiB. Error messages of PostgreSQL can contain names, paths and values. Everyone who can read the job sees them, including a token with `jobs:read`. The server takes control characters and characters that change the direction of text out of the log and of the error message.
 
 **What the server is told.** A refusal of this endpoint names WAL files and timeline numbers, also to a token with `restore:db` alone.
+
+**What a hostile target host can do.** It can report a false state of the copy. The commands on the job page are the server's own, with one exception: the SELinux command comes from the agent, and the page offers it for copying only when it has the expected form and its path is the folder above the copy. A job has one open plan stream. A second request ends the first one, so an agent cannot make the server hold the plan many times.
+
+**What a hostile source host can do.** The files of the archive, the times in them and the `.history` files are its own. The server compares them with each other: a base backup counts for a moment only when its stop time and the time of its last WAL segment both allow it, and a `.history` file that contradicts an earlier one, or that announces a timeline the archive has gone past, makes the server refuse instead of choosing. A host that falsifies all of them consistently can still make a restore to a moment end somewhere else. It controls the data of its backups anyway.
 
 **Residual risk.** The check of free space is taken ten times a second and is not a quota. A process that is not stopped by the agent, after a failed `systemctl stop`, keeps running until the agent's next try or the next reboot.
 
