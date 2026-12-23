@@ -2342,19 +2342,26 @@ mod real {
                 "CREATE DATABASE copy TEMPLATE heavy STRATEGY file_copy",
             );
             source.mark_here();
-            let mut bed = JobBed::new(&source, 29, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
             let stall = Duration::from_secs(3);
-            bed.options.pitr.stall = stall;
-            bed.options.pitr.systemd = rewriting(&bed, "--) args+=(--property=CPUQuota=5% --) ;;");
-            let result = bed.succeeded(&bed.run().await);
-            assert_eq!(result.state(), PgPitrState::Promoted);
-            let log = bed.log();
-            let took = logged_at(&log, "redo done at") - logged_at(&log, "redo starts at");
-            eprintln!("replay took {took} ms");
-            assert!(
-                took > 2 * i64::try_from(stall.as_millis()).unwrap(),
-                "replay took {took} ms and proves nothing\n{log}"
-            );
+            // How much processor time the record takes differs a lot between
+            // machines: slow the copy down until the record outlasts the limit.
+            for (n, quota) in [(29, 20), (66, 6), (67, 3)] {
+                let mut bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+                bed.options.pitr.stall = stall;
+                let slow = format!("--) args+=(--property=CPUQuota={quota}% --) ;;");
+                bed.options.pitr.systemd = rewriting(&bed, &slow);
+                let result = bed.succeeded(&bed.run().await);
+                assert_eq!(result.state(), PgPitrState::Promoted);
+                let log = bed.log();
+                // The copy is consistent just before the long record.
+                let took =
+                    logged_at(&log, "redo done at") - logged_at(&log, "consistent recovery state");
+                eprintln!("the record took {took} ms with {quota}%");
+                if 2 * took > 3 * i64::try_from(stall.as_millis()).unwrap() {
+                    return;
+                }
+            }
+            panic!("the record never took long enough to prove anything");
         }
 
         #[tokio::test(flavor = "multi_thread")]
