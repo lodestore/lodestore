@@ -638,6 +638,23 @@ async fn mark_malformed(
     Ok(())
 }
 
+/// Reads the facts of the snapshot by their primary keys: a lookup by the key of the stream walks
+/// all of its rows.
+#[doc(hidden)]
+pub fn touch_streams_sql() -> String {
+    let streams = FACT_TABLES
+        .map(|table| {
+            format!(
+                "SELECT host_id, sysid FROM {table} WHERE repository_id = $1 AND snapshot_id = $2"
+            )
+        })
+        .join(" UNION ALL ");
+    format!(
+        "UPDATE pg_streams SET facts_version = facts_version + 1 \
+         WHERE repository_id = $1 AND (host_id, sysid) IN ({streams})"
+    )
+}
+
 /// Moves the version of every stream that has facts of these snapshots: the summary of the
 /// window is computed again when the version changes.
 pub async fn touch_streams(
@@ -645,21 +662,7 @@ pub async fn touch_streams(
     repository_id: &str,
     snapshot_ids: &[String],
 ) -> sqlx::Result<()> {
-    let present = FACT_TABLES
-        .iter()
-        .map(|table| {
-            format!(
-                "EXISTS (SELECT 1 FROM {table} t WHERE t.repository_id = pg_streams.repository_id \
-                 AND t.host_id = pg_streams.host_id AND t.sysid = pg_streams.sysid \
-                 AND t.snapshot_id = $2)"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let sql = format!(
-        "UPDATE pg_streams SET facts_version = facts_version + 1 \
-         WHERE repository_id = $1 AND ({present})"
-    );
+    let sql = touch_streams_sql();
     for snapshot_id in snapshot_ids {
         sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(repository_id)
