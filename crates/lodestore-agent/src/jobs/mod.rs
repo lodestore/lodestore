@@ -1509,6 +1509,46 @@ mod tests {
     }
 
     #[test]
+    fn a_point_in_time_restore_holds_backups_off_but_not_the_wal() {
+        let (_tmp, dir) = tempdir();
+        let hub = JobHub::open(&paths_in(&dir), "agent-test").unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let spec = RestoreSpec {
+            target: Some(restore_spec::Target::Postgres(Default::default())),
+            ..Default::default()
+        };
+        hub.start_restore_with("pitr-1".into(), spec, move |_, _| {
+            let _ = held.recv();
+        });
+        assert!(
+            !hub.db_job_running(),
+            "the repair of dump restores must not wait for it"
+        );
+        let answer = |id: &str| {
+            hub.outbound().into_iter().find_map(|m| match m.body? {
+                AgentBody::JobAccepted(a) if a.job_id == id => Some(String::new()),
+                AgentBody::JobRejected(r) if r.job_id == id => Some(r.code),
+                _ => None,
+            })
+        };
+        hub.assign("file-1".into(), JobSpec::default());
+        assert_eq!(answer("file-1").as_deref(), Some("busy"));
+        assert!(
+            hub.start_created_job("wal-1".into(), KIND_WAL, JobSpec::default(), |_| {}),
+            "a WAL job starts during the restore"
+        );
+
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while hub.job_state("pitr-1") == JobState::Live {
+            assert!(Instant::now() < until, "the restore did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        hub.assign("file-1".into(), JobSpec::default());
+        assert_eq!(answer("file-1").as_deref(), Some(""));
+    }
+
+    #[test]
     fn eta_speed_never_exceeds_the_limit() {
         assert_eq!(eta_speed(500 << 20, 2 << 20), 2 << 20);
         assert_eq!(eta_speed(1 << 20, 2 << 20), 1 << 20);

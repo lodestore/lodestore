@@ -751,6 +751,11 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_include_point_in_time_restore() {
+        assert!(CAPABILITIES.contains(&"pg_pitr_v1"));
+    }
+
+    #[test]
     fn capabilities_include_the_physical_postgres_backup() {
         assert!(CAPABILITIES.contains(&"pg_physical_v1"));
     }

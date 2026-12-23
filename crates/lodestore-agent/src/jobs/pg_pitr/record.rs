@@ -326,6 +326,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_proved_copy_is_only_asked_about() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        let proved = PitrRecord {
+            proved: Some(Proved {
+                reached_lsn: "0/3000060".into(),
+                reached_time: String::new(),
+                timeline: 1,
+                state: 2,
+            }),
+            ..record(1)
+        };
+        records.write(&proved).unwrap();
+        records.write(&record(2)).unwrap();
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "active")).await;
+        let stopped: Vec<_> = found.iter().map(|u| (&u.record, u.stopped)).collect();
+        assert_eq!(stopped, [(&proved, false), (&record(2), false)]);
+        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        let stops: Vec<&str> = calls.lines().filter(|c| c.starts_with("stop ")).collect();
+        assert_eq!(stops, [format!("stop {}", record(2).unit)]);
+
+        // Ended, by a restart of the host.
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "inactive")).await;
+        assert!(found.iter().all(|u| u.stopped), "{found:?}");
+    }
+
+    #[tokio::test]
     async fn a_copy_that_cannot_be_stopped_keeps_its_record() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
