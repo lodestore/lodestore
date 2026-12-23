@@ -19,6 +19,11 @@ on:
       - "crates/lodestore-format/src/writer/pg.rs"
       - "crates/lodestore-server/src/catalog/pg_chain.rs"
       - "crates/lodestore-server/src/alerts/**"
+      - "crates/lodestore-agent/src/jobs/pg_pitr/**"
+      - "crates/lodestore-agent/tests/it/pg_*.rs"
+      - "crates/lodestore-server/src/jobs/pg_pitr.rs"
+      - "crates/lodestore-server/src/grpc/restore.rs"
+      - "crates/lodestore-server/src/install/install.sh"
       - "scripts/db/**"
       - "scripts/pins.env"
       - ".github/workflows/db-e2e.yml"
@@ -145,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         version: [15, 16, 17, 18]
-        part: [A, B]
+        part: [A, B, P]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

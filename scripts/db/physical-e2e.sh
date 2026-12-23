@@ -40,7 +40,9 @@
 #     everything read-only but its folder, outlives a restart of the agent with the same process,
 #     and the commands of the job stop and remove it. Then to the end of the base backup and to
 #     the end of the archive (open for writes). The source is the same after a restart of it, and
-#     its archive grew by its own segments only.
+#     its archive grew by its own segments only;
+#  13 across a CREATE TABLESPACE made after the base: refused with pitr_tablespace_outside, the
+#     source and the files of that tablespace untouched; to a moment before it: restored.
 #
 # Each scenario prints its time against its budget, and its waits end at that budget. A part
 # longer than 1500 s fails. The last line is "physical e2e (<version>, <part>) ok in <N>s".
@@ -960,6 +962,63 @@ s12_targets() {
   echo "ok: latest reached the end of the archive and opened for writes"
 }
 
+# The files of a folder with their owners, modes and sizes.
+folder_state() {
+  cx find "$1" -printf '%P %y %m %u:%g %s\n' | LC_ALL=C sort
+}
+
+s13_late_tablespace() {
+  local late=/var/lib/postgresql/late before_lsn late_lsn files stop
+  mark before-late
+  before_lsn=$last_lsn
+  cx sh -c 'mkdir "$1" && chown postgres:postgres "$1" && chmod 0700 "$1"' _ "$late"
+  psqlx postgres <<SQL
+CREATE TABLESPACE late LOCATION '$late';
+CREATE TABLE late_rows (id int, v text) TABLESPACE late;
+INSERT INTO late_rows SELECT g, md5(g::text) FROM generate_series(1, 100000) g;
+SQL
+  mark late
+  late_lsn=$last_lsn
+  # The source goes on past the target: a copy that replayed into its files would take this back.
+  psqlx postgres <<'SQL'
+UPDATE late_rows SET v = 'after the target' WHERE id % 10 = 0;
+DELETE FROM late_rows WHERE id % 7 = 0;
+VACUUM late_rows;
+CHECKPOINT;
+SQL
+  pad
+  pad
+  poll "a window that promises $late_lsn" promises "$late_lsn"
+  source_state "$work/late-before"
+  files=$(folder_state "$late")
+
+  # Promote: the end of recovery is what would write the pages of the copy out.
+  pitr "$(jq -n --arg l "$late_lsn" '{kind: "lsn", lsn: $l}')" '{"action": "promote"}'
+  # What a copy holds in memory is on the disk once it stops; the source is read after that.
+  stop=$(result stop_command)
+  [ -z "$stop" ] || cx sh -c "$stop"
+  source_restarted_state "$work/late-after"
+  source_untouched "$work/late-before" "$work/late-after"
+  same "the file list of the tablespace late" "$files" "$(folder_state "$late")"
+
+  [ "$(jq -r .state "$work/pitr.json")" = failed ] || { show_job "$pitr_job"; fail "the restore across CREATE TABLESPACE did not fail"; }
+  [ "$(jq -r .error_code "$work/pitr.json")" = pitr_tablespace_outside ] ||
+    { show_job "$pitr_job"; fail "the restore across CREATE TABLESPACE ended with $(jq -r .error_code "$work/pitr.json")"; }
+  jq -e --arg p "$late" '.error_message | contains($p)' "$work/pitr.json" >/dev/null || fail "the error does not name $late"
+  [ "$(result state)" = stopped ] || fail "the refused copy is $(result state), not stopped"
+  cx test -d "$pitr_dir" || fail "the folder $pitr_dir of the refused restore is gone"
+  cx sh -c "$(result remove_command)"
+  echo "ok: a restore across CREATE TABLESPACE is refused and the source is untouched"
+
+  pitr "$(jq -n --arg l "$before_lsn" '{kind: "lsn", lsn: $l}')"
+  restored paused
+  copy_rows before-late 1
+  copy_rows late 0
+  [ "$(copy_sql "$pitr_port" "SELECT count(*) FROM pg_tablespace WHERE spcname = 'late'")" = 0 ] || fail "the copy has the tablespace late"
+  stop_and_remove
+  echo "ok: a restore to before CREATE TABLESPACE succeeds"
+}
+
 # ---- run ----------------------------------------------------------------------
 
 build
@@ -994,6 +1053,7 @@ case $part in
     ;;
   P)
     scenario 12 targets 420 s12_targets
+    scenario 13 late-tablespace 300 s13_late_tablespace
     ;;
 esac
 echo "physical e2e ($version, $part) ok in $((SECONDS - part_start))s"
