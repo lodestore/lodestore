@@ -39,7 +39,7 @@ use crate::jobs::JobCtx;
 use crate::jobs::fetch::PackFetcher;
 use crate::jobs::restore::{PlanSource, Prepared, RestoreOptions, execute_prepared};
 
-const NOT_ALLOWED: &str = "pitr_directory_not_allowed";
+pub(super) const NOT_ALLOWED: &str = "pitr_directory_not_allowed";
 const NOT_EMPTY: &str = "pitr_directory_not_empty";
 const LAYOUT: &str = "pitr_layout_failed";
 const NO_SPACE: &str = "restore_no_space";

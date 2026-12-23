@@ -125,7 +125,12 @@ pub fn hook_facts(paths: &Paths) -> HookFacts {
 }
 
 pub fn restore_facts(paths: &Paths) -> RestoreFacts {
-    let settings = AgentSettings::load(paths).restore;
+    let loaded = AgentSettings::try_load(paths);
+    // A file that cannot be used may have forbidden these restores.
+    let pitr_roots = loaded
+        .as_ref()
+        .map_or_else(|_| Vec::new(), |s| s.restore.pitr_roots());
+    let settings = loaded.unwrap_or_default().restore;
     let text = |roots: Vec<PathBuf>| {
         roots
             .iter()
@@ -135,7 +140,7 @@ pub fn restore_facts(paths: &Paths) -> RestoreFacts {
     RestoreFacts {
         roots: text(settings.roots(paths)),
         allow_in_place: settings.allow_in_place,
-        pitr_roots: text(settings.pitr_roots()),
+        pitr_roots: text(pitr_roots),
     }
 }
 
@@ -259,6 +264,12 @@ mod tests {
         std::fs::write(&file, "restore:\n  allowed_restore_roots: []\n").unwrap();
         let facts = restore_facts(&paths);
         assert!(facts.roots.is_empty() && facts.pitr_roots.is_empty());
+
+        // The rest falls back to the defaults, a cluster is restored nowhere.
+        std::fs::write(&file, "restore: [\n").unwrap();
+        let facts = restore_facts(&paths);
+        assert_eq!(facts.roots.len(), 1);
+        assert!(facts.pitr_roots.is_empty(), "{:?}", facts.pitr_roots);
     }
 
     static RUNS: AtomicUsize = AtomicUsize::new(0);

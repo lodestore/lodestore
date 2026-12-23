@@ -1276,6 +1276,52 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_target_pause_with_serializable_as_the_default() {
+            if !systemd_root() {
+                return;
+            }
+            // Hot standby refuses every query of a serializable transaction.
+            for (n, scope) in [
+                (52, "SYSTEM"),
+                (53, "ROLE postgres"),
+                (54, "DATABASE postgres"),
+            ] {
+                let source = Source::with(|pg| {
+                    pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
+                    let set = |setting: &str| {
+                        pg.psql("postgres", &format!("ALTER {scope} SET {setting}"));
+                    };
+                    set("default_transaction_isolation = 'serializable'");
+                    // On the database it would also end the queries of this test.
+                    if !scope.starts_with("DATABASE") {
+                        set("statement_timeout = '1ms'");
+                    }
+                });
+                let bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+                let result = bed.succeeded(&bed.run().await);
+                assert_eq!(result.state(), PgPitrState::Paused, "{scope}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_paused_copy_that_does_not_answer() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 55, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            // Longer than the paused startup process sleeps between two looks.
+            bed.options.pitr.stall = Duration::from_secs(8);
+            clients_with_psql(&mut bed, "exit 2");
+            let run = bed.run().await;
+            let message = bed.refused_and_kept(&run, "pitr_stalled");
+            assert!(message.contains("paused at the target"), "{message}");
+            assert!(bed.log().contains("pausing at the end of recovery"));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
         async fn pitr_systemd_target_latest_replays_the_whole_archive() {
             if !systemd_root() {
                 return;
@@ -1988,8 +2034,12 @@ mod real {
             assert_stopped_before_the_disk_is_full(&mut bed).await;
         }
 
-        /// The programs of the system, and a `psql` that never answers.
         fn hang_sql(bed: &mut JobBed) {
+            clients_with_psql(bed, "exec sleep 1000");
+        }
+
+        /// The programs of the system, and a `psql` that only runs `script`.
+        fn clients_with_psql(bed: &mut JobBed, script: &str) {
             let root = bed.base.path().join("clients");
             let real = newest_bin();
             let bin = root.join(real.strip_prefix("/").unwrap());
@@ -1997,7 +2047,7 @@ mod real {
             for program in ["postgres", "pg_controldata", "pg_waldump"] {
                 symlink(real.join(program), bin.join(program)).unwrap();
             }
-            fs::write(bin.join("psql"), "#!/bin/sh\nexec sleep 1000\n").unwrap();
+            fs::write(bin.join("psql"), format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(bin.join("psql"), fs::Permissions::from_mode(0o755)).unwrap();
             // The programs run as the account of the copy reach them.
             fs::set_permissions(bed.base.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -2373,6 +2423,47 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_unit_of_another_copy() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let bed = JobBed::new(&source, 51, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let unit = format!("--unit={}", bed.unit);
+            command(&["systemd-run", "--quiet", &unit, "sleep", "1000"]);
+            let pid = || command(&["systemctl", "show", "-p", "MainPID", "--value", &bed.unit]);
+            let before = pid();
+            let run = bed.run().await;
+            let message = bed.refused(&run, "pitr_start_failed");
+            assert!(message.contains(&bed.unit), "{message}");
+            assert!(active(&bed.unit), "the other copy was stopped");
+            assert_eq!(pid(), before);
+            assert_eq!(bed.result(&run).state(), PgPitrState::NotStarted);
+            assert_eq!(bed.log(), "");
+            assert_eq!(PitrRecords::new(&bed.paths).load(&bed.job_id), None);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_settings_file_that_cannot_be_used() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let bed = JobBed::new(&source, 50, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let yaml = bed.paths.agent_yaml();
+            fs::set_permissions(&yaml, fs::Permissions::from_mode(0o666)).unwrap();
+            let run = bed.run().await;
+            let message = bed.refused(&run, "pitr_directory_not_allowed");
+            for part in [yaml.to_str().unwrap(), "writable by group or others"] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert_eq!(run.plan_calls, 0);
+            assert!(!bed.dir().exists());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
         async fn pitr_systemd_target_confinement_lost_before_the_start_is_refused() {
             if !systemd_root() {
                 return;
@@ -2529,6 +2620,45 @@ mod real {
             );
             assert_told(&done, false, PgPitrState::Stopped);
             bed.assert_ended();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_with_a_log_made_endless() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            for (n, cancelled) in [(56, true), (57, false)] {
+                let mut bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+                bed.stand_still();
+                bed.options.pitr.stall = Duration::from_secs(if cancelled { 60 } else { 15 });
+                let hub = bed.hub();
+                let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+                bed.wait_replaying().await;
+                // What any code in the copy can do to its standard output.
+                fs::File::options()
+                    .write(true)
+                    .open(bed.dir().join("postgres.log"))
+                    .unwrap()
+                    .set_len(1 << 43)
+                    .unwrap();
+                let told = Instant::now();
+                if cancelled {
+                    cancel(&hub, &bed.job_id);
+                }
+                let (done, _) = wait_all(&hub, &bed.job_id).await;
+                let took = told.elapsed();
+                assert!(took < Duration::from_secs(40), "{took:?}");
+                if cancelled {
+                    assert_told(&done, false, PgPitrState::Stopped);
+                } else {
+                    assert_eq!(done.error_code, "pitr_stalled", "{}", done.error_message);
+                    assert!(done.error_message.contains("log"), "{}", done.error_message);
+                }
+                assert!(!active(&bed.unit));
+                assert_eq!(PitrRecords::new(&bed.paths).load(&bed.job_id), None);
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]

@@ -265,6 +265,12 @@ pub struct Lines {
 }
 
 impl Lines {
+    /// Bytes were left out: the line they end in is dropped.
+    pub fn skip(&mut self) {
+        self.partial.clear();
+        self.cut = true;
+    }
+
     /// Gives every line that `bytes` completes. A line longer than the limit
     /// is given once, cut.
     pub fn push(&mut self, bytes: &[u8], mut line: impl FnMut(&str)) {
@@ -628,6 +634,15 @@ mod tests {
             assert_eq!(lengths, [3, MAX_LINE, 3], "step {step}");
             assert_eq!((got[0].as_str(), got[2].as_str()), ("one", "two"));
         }
+    }
+
+    #[test]
+    fn a_line_that_bytes_were_left_out_of_is_dropped() {
+        let (mut lines, mut got) = (Lines::default(), Vec::new());
+        lines.push(b"one\nhalf a li", |line| got.push(line.to_string()));
+        lines.skip();
+        lines.push(b"ne of another\ntwo\n", |line| got.push(line.to_string()));
+        assert_eq!(got, ["one", "two"]);
     }
 
     #[test]

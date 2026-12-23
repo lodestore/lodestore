@@ -992,6 +992,33 @@ async fn pitr_systemd_agent_start_stops_a_copy_that_proved_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_agent_start_stops_a_copy_with_a_damaged_record() {
+    if !systemd_root() {
+        return;
+    }
+    let bed = Bed::new("/var/lib", 17);
+    let paths = agent_paths(&bed);
+    let records = PitrRecords::new(&paths);
+    job_left_running(&paths, 17);
+    records.write(&record_of(&bed, 17, None)).unwrap();
+    let file = paths.pitr_dir().join(format!("{}.json", job_id(17)));
+    fs::write(&file, "{").unwrap();
+    let cluster = Cluster::start(&bed.launch).await.unwrap();
+    bed.wait_answers();
+
+    restart_agent(&paths).await;
+
+    assert!(!cluster.running().await, "the copy runs");
+    let done = report(&paths, 17);
+    assert_interrupted(&done);
+    assert_eq!(pitr_result(&done).state(), PgPitrState::Stopped);
+    assert!(file.with_extension("json.corrupt").exists());
+    assert_eq!(records.load_all(), []);
+    assert!(bed.launch.dir.join("data/PG_VERSION").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and systemd as PID 1"]
 async fn pitr_systemd_agent_start_reports_a_proved_copy_a_reboot_ended() {
     if !systemd_root() {
         return;

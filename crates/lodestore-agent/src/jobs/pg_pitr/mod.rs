@@ -6,7 +6,6 @@ pub mod layout;
 pub mod prove;
 pub mod record;
 
-use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
@@ -22,13 +21,13 @@ use lodestore_proto::agent::v1::{
 use tokio_util::sync::CancellationToken;
 
 use self::config::{argv_settings, settings};
-use self::launch::{Cluster, Launch, StartError, Systemd, probe, unit_name};
+use self::launch::{Cluster, Launch, StartError, Systemd, probe, unit_name, unused};
 use self::layout::{
-    FIRST_PORT, Host, PitrDir, Place, choose_port, control_data, finish_layout, lay_out, preflight,
-    seal, source_port,
+    FIRST_PORT, Host, NOT_ALLOWED, PitrDir, Place, choose_port, control_data, finish_layout,
+    lay_out, preflight, seal, source_port,
 };
 use self::prove::{LogState, Seen, Verdict, judge, log_tail, wal_end};
-use self::record::{PitrRecord, PitrRecords, Proved, RECORD_VERSION};
+use self::record::{PitrRecord, PitrRecords, Proved, RECORD_VERSION, Unusable};
 use crate::Paths;
 use crate::config::AgentSettings;
 use crate::db::clients::PgClients;
@@ -42,8 +41,17 @@ use crate::jobs::restore::{PlanSource, RestoreOptions, stopped, unless_cancelled
 use crate::jobs::{JobCtx, now_ms};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Settings of the source, its roles and its databases that would refuse or
+/// break off the question; options of a connection win over all of them. Hot
+/// standby has no serializable transactions.
+const OWN_SESSION: &str =
+    r" -c default_transaction_isolation=read\ committed -c statement_timeout=0";
 /// How much of the log one step reads, and how much of it is kept for the tail.
 const LOG_STEP: usize = 1 << 20;
+/// How many steps are read before something else has its turn, and how many
+/// from the end of the log once the copy has stopped. The copy can give its log
+/// any length without writing it.
+const LOG_STEPS: u64 = 64;
 const LOG_KEPT: usize = 64 << 10;
 /// What replay may write between two checks of the free space: the copy is
 /// stopped this far above the reserve, so that the reserve itself stays free.
@@ -99,7 +107,20 @@ pub(crate) async fn run<P: PlanSource, F: PackFetcher>(
         );
     }
     let o = &options.pitr;
-    let settings = AgentSettings::load(ctx.paths());
+    // The defaults would allow what a file that cannot be read may forbid.
+    let settings = match AgentSettings::try_load(ctx.paths()) {
+        Ok(settings) => settings,
+        Err(why) => {
+            return *refuse(
+                NOT_ALLOWED,
+                &format!(
+                    "The settings file {} of the agent cannot be used: {why}. It may forbid the \
+                     restore of a cluster, so none is made until the file is corrected or removed.",
+                    ctx.paths().agent_yaml().display()
+                ),
+            );
+        }
+    };
     let mut taken: Vec<u16> = settings.databases.postgres.iter().map(|c| c.port).collect();
     taken.extend(
         ctx.sources()
@@ -183,8 +204,13 @@ pub(crate) fn finished_for(record: &PitrRecord, stopped: bool, seq: u64) -> JobF
 /// unless the copy may still run and has to be stopped.
 pub(crate) fn settle(paths: &Paths, job_id: &str, finished: &JobFinished) {
     let records = PitrRecords::new(paths);
-    let Some(mut record) = records.load(job_id) else {
-        return;
+    let mut record = match records.look(job_id) {
+        Ok(record) => record,
+        Err(Unusable::Missing) => return,
+        Err(_) => match PitrRecord::of_unit(job_id) {
+            Some(record) => record,
+            None => return,
+        },
     };
     let result = finished.restore.as_ref().and_then(|r| r.pitr.as_ref());
     let done = match result {
@@ -293,6 +319,9 @@ impl Job<'_> {
         // The last writes of root into the folder.
         seal(&dir, place, &all)?;
         self.go_on(&done)?;
+        unused(&launch.unit, &o.systemd)
+            .await
+            .map_err(start_refused)?;
         let records = PitrRecords::new(ctx.paths());
         let mut record = PitrRecord {
             v: RECORD_VERSION,
@@ -597,6 +626,34 @@ impl<'a> Watch<'a> {
         read < LOG_STEP
     }
 
+    /// Reads on, letting the rest of the job run in between; false while there
+    /// is more.
+    async fn read_on(&mut self) -> bool {
+        for _ in 0..LOG_STEPS {
+            if self.read_log() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        false
+    }
+
+    /// Reads the log to its end, leaving out all but the last steps of a part
+    /// that is longer.
+    fn read_rest(&mut self) {
+        let end = self.dir.log().metadata().map_or(0, |meta| meta.len());
+        let from = end.saturating_sub(LOG_STEPS * LOG_STEP as u64);
+        if from > self.offset {
+            self.offset = from;
+            self.lines.skip();
+        }
+        for _ in 0..=LOG_STEPS {
+            if self.read_log() {
+                break;
+            }
+        }
+    }
+
     /// Waits until the target is proved, refused, or nothing moves any more.
     async fn wait(
         &mut self,
@@ -611,13 +668,13 @@ impl<'a> Watch<'a> {
             // recovery stopped it never will be.
             let stopped = self.log.promoted || self.log.paused_at_end;
             let answer = self.ask().await;
-            let drained = self.read_log();
+            let drained = self.read_on().await;
             let running = self.cluster.running().await;
             if let Answer::Seen(seen) = answer {
                 self.seen = Some(seen);
             }
             if !running {
-                while !self.read_log() {}
+                self.read_rest();
             }
             if drained || !running {
                 let seen = match answer {
@@ -644,23 +701,41 @@ impl<'a> Watch<'a> {
             }
             // Replay moves, or the processes that do it work. The log does not
             // count: any client makes it grow.
-            let now = (
-                self.log.replay_lsn,
-                self.seen.and_then(|s| s.replay_lsn),
-                self.log.startup_pid.and_then(|pid| self.work(pid)),
-                self.log.checkpointer_pid.and_then(|pid| self.work(pid)),
-                !drained,
-            );
-            if last != Some(now) {
+            // A paused process still wakes up every second, so after the pause
+            // nothing counts any more. Neither does anything while the log
+            // cannot be read to its end.
+            let paused = self.log.paused_at_end;
+            let now = (!paused).then(|| {
+                (
+                    self.log.replay_lsn,
+                    self.seen.and_then(|s| s.replay_lsn),
+                    self.log.startup_pid.and_then(|pid| self.work(pid)),
+                    self.log.checkpointer_pid.and_then(|pid| self.work(pid)),
+                )
+            });
+            if drained && last != Some(now) {
                 last = Some(now);
                 since = Instant::now();
             }
             let ended = self.log.stopped.is_some() || self.log.redo_done;
-            let limit = if ended { o.finish } else { o.stall };
+            let limit = if ended && !paused { o.finish } else { o.stall };
             if since.elapsed() >= limit {
+                let seconds = limit.as_secs();
                 return Err((
                     "pitr_stalled",
-                    format!("Replay made no progress for {} seconds.", limit.as_secs()),
+                    if !drained {
+                        format!(
+                            "For {seconds} seconds the log of the copy grew faster than the \
+                             agent could read it, so the target could not be checked."
+                        )
+                    } else if paused {
+                        format!(
+                            "PostgreSQL says that it paused at the target, but for {seconds} \
+                             seconds the agent could not confirm it with a query to the copy."
+                        )
+                    } else {
+                        format!("Replay made no progress for {seconds} seconds.")
+                    },
                 ));
             }
             if drained {
@@ -730,11 +805,12 @@ impl<'a> Watch<'a> {
         let Ok(mut spec) = psql_spec(&self.logins[login], &self.clients, dbname) else {
             return Answer::Silent;
         };
-        if self.event_triggers_off {
-            // Login triggers of the source must not run for the agent.
-            for (name, value) in &mut spec.env {
-                if *name == "PGOPTIONS" {
-                    value.push(OsString::from(" -c event_triggers=off"));
+        for (name, value) in &mut spec.env {
+            if *name == "PGOPTIONS" {
+                value.push(OWN_SESSION);
+                if self.event_triggers_off {
+                    // Login triggers of the source must not run for the agent.
+                    value.push(" -c event_triggers=off");
                 }
             }
         }
@@ -761,7 +837,7 @@ impl<'a> Watch<'a> {
 
     /// What the result says about the copy from the log and its answers.
     fn describe(&mut self, result: &mut PgPitrResult) {
-        while !self.read_log() {}
+        self.read_rest();
         let replayed = self
             .seen
             .and_then(|s| s.replay_lsn)
