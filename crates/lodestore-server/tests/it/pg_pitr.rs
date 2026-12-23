@@ -22,7 +22,7 @@ use lodestore_proto::agent::v1::{
     JobAccepted, JobFinished, JobOutcome, JobPhase, JobPhaseKind, JobRejected, PgPitrAction,
     PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind, RestoreSpec, RestoreStats,
 };
-use lodestore_server::catalog::pg_chain;
+use lodestore_server::catalog::pg_chain::{self, BaseFacts, Derived};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
@@ -1485,14 +1485,26 @@ async fn pg_pitr_retention_keeps_the_base_a_restore_needs_and_forgets_the_others
     for backend in backends() {
         let name = backend.name();
         let mut env = env(&backend).await;
-        // the oldest base starts the window and the two newest are the floor: retention keeps
-        // those anyway, and forgets the two between them
-        let oldest = env.pg.base(3, 1, T0 - 3_600_000).await;
+        // the two newest bases are the floor of the policy; no rule keeps the two older ones
         let needed = cluster_base(&env.pg, 4, 1).await;
+        // taken before the others: of equal label times the highest snapshot id is the newest
+        env.drop_facts(&needed).await;
+        let facts = Derived::Base(BaseFacts {
+            sysid: SYSID,
+            start_lsn: Lsn(start_in(4)),
+            start_tli: 1,
+            checkpoint_lsn: Lsn(start_in(4) + 0x38),
+            label_time_ms: Some(T0 - 60_000),
+            complete: true,
+        });
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        pg_chain::store_facts(ts.state(), repo, host, &needed, T0 + 86_400_000, &facts)
+            .await
+            .unwrap();
         let middle = env.pg.base(6, 1, T0 + 1_800_000).await;
         env.pg.base(8, 1, T0 + 3_600_000).await;
         env.pg.base(9, 1, T0 + 5_400_000).await;
-        let ends = [3, 4, 6, 8, 9].map(|segno| (start_in(segno), start_in(segno) + 0x200));
+        let ends = [4, 6, 8, 9].map(|segno| (start_in(segno), start_in(segno) + 0x200));
         env.pg.wal(1, &[3, 4, 5, 6, 7, 8, 9, 10], &ends).await;
         let target = json!({ "kind": "lsn", "lsn": lsn(5 * SEG) });
         let job = env.accepted(target).await;
@@ -1510,7 +1522,6 @@ async fn pg_pitr_retention_keeps_the_base_a_restore_needs_and_forgets_the_others
         assert_eq!(run().await.forgot, 1, "[{name}]");
         assert_eq!(env.count("snapshots", &needed).await, 1, "[{name}]");
         assert_eq!(env.count("snapshots", &middle).await, 0, "[{name}]");
-        assert_eq!(env.count("snapshots", &oldest).await, 1, "[{name}]");
         let note: String = sqlx::query(
             "SELECT message FROM job_events WHERE job_id = 'backup-1' AND kind = 'snapshot_in_use'",
         )

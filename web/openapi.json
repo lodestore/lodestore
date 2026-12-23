@@ -7299,7 +7299,7 @@
             }
           },
           "409": {
-            "description": "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal)",
+            "description": "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal), or the base backup of a point-in-time restore that has not finished (code snapshot_in_use; the message names the job)",
             "content": {
               "application/json": {
                 "schema": {

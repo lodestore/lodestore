@@ -38,6 +38,7 @@ use crate::catalog::pg_chain::{
     ChainIndex, PgOtherHostDto, known_cluster, known_segments, load_chain, other_hosts,
     unread_snapshots,
 };
+use crate::catalog::retention::BASES;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::registry::CAP_PG_PITR;
 use crate::sources::parse_capabilities;
@@ -1047,6 +1048,19 @@ pub async fn create_pg_pitr(
         })),
         ..Default::default()
     };
+    // the base can have been forgotten since it was planned; none is until the job names it
+    let _bases = BASES.write().await;
+    sqlx::query("SELECT 1 FROM snapshots WHERE id = $1 AND repository_id = $2")
+        .bind(&record.snapshot_id)
+        .bind(&record.source_repository_id)
+        .fetch_optional(&state.db.pool)
+        .await?
+        .ok_or_else(|| {
+            refused(
+                "pitr_base_not_restorable",
+                "The base backup of this restore was deleted while it was planned. Try again.",
+            )
+        })?;
     insert_restore_job_as(
         &state,
         &id,
