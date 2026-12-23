@@ -20,6 +20,7 @@ import {
 	PG_SYSID,
 	pgGroup,
 	recoveryWindow,
+	recoveryWindowForked,
 } from "@/test/pg";
 import { server } from "@/test/server";
 
@@ -510,6 +511,110 @@ describe("the moment on step 1", { timeout: 30_000 }, () => {
 			expect(dialogText(opened)).not.toContain("WAL of this cluster");
 		}
 		expect(button(opened, "Restore")).toBeEnabled();
+	});
+});
+
+const HINT = "Two timelines continue after a fork. Choose the one to restore.";
+
+const timeline = ({ view }: Opened) =>
+	view.queryByRole("combobox", { name: "Timeline" });
+
+async function choose(opened: Opened, tli: number) {
+	await opened.user.click(
+		opened.view.getByRole("combobox", { name: "Timeline" }),
+	);
+	await opened.user.click(
+		await screen.findByRole("option", { name: String(tli) }),
+	);
+}
+
+describe("a forked window", { timeout: 30_000 }, () => {
+	it("takes no target until a timeline is chosen", async () => {
+		const opened = await open({ window: recoveryWindowForked() });
+		const { view, user } = opened;
+
+		const select = await view.findByRole("combobox", { name: "Timeline" });
+		expect(select).toHaveTextContent(/^$/);
+		expect(select).toHaveAccessibleDescription(HINT);
+		expect(view.getByText(HINT)).toBeVisible();
+		expect(select.compareDocumentPosition(view.getByText("Restore to"))).toBe(
+			Node.DOCUMENT_POSITION_FOLLOWING,
+		);
+		expect(view.queryByRole("list")).toBeNull();
+		expect(button(opened, "Next")).toBeDisabled();
+
+		await user.click(view.getByRole("radio", { name: "Latest" }));
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it("reads the chosen timeline from the window it has and sends it", async () => {
+		let reads = 0;
+		server.events.on("request:start", ({ request }) => {
+			if (request.url.endsWith("/recovery-window")) reads += 1;
+		});
+		const opened = await open({ window: recoveryWindowForked() });
+		const { view, posts, user } = opened;
+		await view.findByRole("combobox", { name: "Timeline" });
+		const before = reads;
+
+		await choose(opened, 3);
+		expect(rows(opened)).toHaveLength(5);
+		expect(view.getByLabelText("Date")).toHaveValue(fields(at(17, 8)).date);
+		expect(view.getByLabelText("Time")).toHaveValue(fields(at(17, 8)).time);
+		await choose(opened, 2);
+		expect(view.getByLabelText("Time")).toHaveValue(fields(END).time);
+		await choose(opened, 3);
+		expect(reads).toBe(before);
+
+		await toConfirm(opened);
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0].target).toEqual({
+			kind: "time",
+			time: fields(at(17, 8)).rfc,
+			timeline: 3,
+		});
+		server.events.removeAllListeners();
+	});
+
+	it("keeps a typed moment when the timeline changes", async () => {
+		const opened = await open({ window: recoveryWindowForked() });
+		await opened.view.findByRole("combobox", { name: "Timeline" });
+		await choose(opened, 2);
+		await typeMoment(opened, at(16, 12));
+		await choose(opened, 3);
+		expect(opened.view.getByLabelText("Time")).toHaveValue(
+			fields(at(16, 12)).time,
+		);
+		// Timeline 3 still has this moment, timeline 2 is not asked.
+		expect(text(current(opened)[0])).toContain(`${formatMoment(at(15, 1))} →`);
+	});
+
+	it("forgets the choice once the window has no fork", async () => {
+		const opened = await open({ window: recoveryWindowForked() });
+		const { view, user, posts } = opened;
+		await view.findByRole("combobox", { name: "Timeline" });
+		await choose(opened, 3);
+
+		await reread(opened, recoveryWindow());
+		await waitFor(() => expect(timeline(opened)).toBeNull());
+		await reread(opened, recoveryWindowForked());
+		await waitFor(() => expect(timeline(opened)).toHaveTextContent(/^$/));
+		await reread(opened, recoveryWindow());
+		await waitFor(() => expect(timeline(opened)).toBeNull());
+
+		await user.click(view.getByRole("radio", { name: "Latest" }));
+		await toConfirm(opened);
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0].target).toEqual({ kind: "latest" });
+	});
+
+	it("has no Timeline select without a fork", async () => {
+		const opened = await open();
+		await waitFor(() => expect(button(opened, "Next")).toBeEnabled());
+		expect(timeline(opened)).toBeNull();
+		expect(opened.view.queryByText(HINT)).toBeNull();
 	});
 });
 

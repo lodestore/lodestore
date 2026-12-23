@@ -371,3 +371,20 @@ describe("latestGap", () => {
 		expect(latestGap(open)?.gap.name).toBe(MISSING_SEGMENT);
 	});
 });
+
+describe("a chosen timeline of a fork", () => {
+	it("is read by the same helpers", () => {
+		const third = { ...recoveryWindowForked(), timeline: 3 };
+		expect(ranges(third, PG_NOW).map((r) => r.kind)).toEqual([
+			"ok",
+			"gap",
+			"ok",
+			"gap",
+			"ok",
+		]);
+		expect(locate(third, PG_NOW - 60_000, PG_NOW)).toMatchObject({
+			kind: "outside",
+			to: at(17, 8),
+		});
+	});
+});
