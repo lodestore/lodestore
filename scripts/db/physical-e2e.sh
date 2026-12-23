@@ -56,6 +56,9 @@
 #  16 a time after the last commit is red, and green once a later commit is archived;
 #  17 of two restore points of one name the first is restored; an unknown name is red;
 #  19 a file backup asked for during a restore waits in the queue and runs after it;
+#  20 the recipe of the documentation for restoring without the server, its sh blocks run as they
+#     are from the page with the server and the agent stopped, and four ways in which it must
+#     start nothing: no pg_waldump, a damaged WAL file, CREATE TABLESPACE, no confinement.
 #
 # Each scenario prints its time against its budget, and its waits end at that budget. A part
 # longer than 1500 s fails. The last line is "physical e2e (<version>, <part>) ok in <N>s".
@@ -91,6 +94,7 @@ waldir=/var/lib/postgresql/waldir
 host_part=
 case $part in P | Q) host_part=1 ;; esac
 pgbin=/usr/lib/postgresql/$version/bin
+guide=$here/../../docs/src/content/docs/docs/guides/postgresql-pitr.mdx
 tsdir=/var/lib/postgresql/tablespace
 spool=/var/lib/lodestore/wal-spool
 wal_sock=/run/lodestore/wal.sock
@@ -105,8 +109,12 @@ pitr_unit=
 pitr_dir=
 pitr_port=
 pgsrc=
+by_dir=
+by_port=
 # Holes of the archive the scenarios before have made on purpose.
 known_gaps=0
+first_base=
+failover_lsn=
 gap_name=
 sc_n=
 sc_start=0
@@ -422,6 +430,7 @@ prepare() {
   # A row the base holds: a restore to the end of the base must have it.
   [ -z "$host_part" ] || mark p-0
   [ "$part" = A ] || base_ok
+  first_base=${base_snap:-}
 }
 
 # ---- part A -------------------------------------------------------------------
@@ -1176,6 +1185,7 @@ s18_failover() {
   start_source -c archive_timeout=10s
   mark f-2
   f2=$last_lsn
+  failover_lsn=$f2
   pad
   pad
   poll "a window that promises $f2" promises "$f2"
@@ -1407,6 +1417,214 @@ SQL
   echo "ok: the file backup waited for the restore and ran after it"
 }
 
+# ---- the recipe of the documentation ------------------------------------------
+
+# The sh blocks of the section, as page-1.sh and so on; prints their number.
+guide_extract() {
+  mkdir -p "$work/guide"
+  awk -v out="$work/guide/page" '
+    /^## / && !code { inside = ($0 == "## Restoring without the server") }
+    inside && !code && /^```sh$/ { n++; code = 1; next }
+    code && /^```$/ { code = 0; next }
+    code { print > (out "-" n ".sh") }
+    END { print n + 0 }' "$guide"
+}
+
+# guide_set NAME VALUE: the line of block 1 that sets NAME, with VALUE.
+guide_set() {
+  NAME=$1 LINE="$1=$(printf '%q' "$2")" awk '
+    index($0, "export " ENVIRON["NAME"] "=") == 1 { print "export " ENVIRON["LINE"]; n++; next }
+    index($0, ENVIRON["NAME"] "=") == 1 { print ENVIRON["LINE"]; n++; next }
+    { print }
+    END { exit n != 1 }' "$work/guide/1.sh" >"$work/guide/1.new" || fail "block 1 of the guide does not set $1 once"
+  mv "$work/guide/1.new" "$work/guide/1.sh"
+}
+
+# guide_values BASE TLI TARGET NAME PORT: block 1 of the page filled in, for the folder NAME.
+guide_values() {
+  cp "$work/guide/page-1.sh" "$work/guide/1.sh"
+  guide_set LODE_REPOSITORY "s3:http://$host:9000/$bucket"
+  guide_set AWS_ACCESS_KEY_ID "$minio_user"
+  guide_set AWS_SECRET_ACCESS_KEY "$minio_password"
+  guide_set AWS_REGION us-east-1
+  guide_set LODE_PASSWORD_FILE /root/repository-key
+  guide_set SYSID "$sysid"
+  guide_set BASE "$1"
+  guide_set TLI "$2"
+  guide_set TARGET "$3"
+  by_dir=/var/lib/lodestore-pitr/$4
+  by_port=$5
+  guide_set DIR "$by_dir"
+  guide_set PORT "$5"
+  guide_set BIN "$pgbin"
+}
+
+# guide_run SHELL_ARGS BLOCKS: the blocks pasted one after another into one shell of the host.
+guide_run() {
+  local shell=$1 n
+  shift
+  for n; do
+    cat "$work/guide/$n.sh"
+  done >"$work/guide/run.sh"
+  docker cp "$work/guide/run.sh" "$ctr:/root/guide.sh"
+  # shellcheck disable=SC2086
+  cx $shell /root/guide.sh
+}
+
+# Blocks that have to succeed: the first failing command ends them.
+guide() {
+  guide_run "bash -e" "$@"
+}
+
+by_rows() {
+  local label=$1 want=$2 table n
+  for table in marks ts_marks; do
+    n=$(cx "$pgbin/psql" -X -qAt -h "$by_dir/run" -p "$by_port" -U postgres -d postgres \
+      -c "SELECT count(*) FROM $table WHERE label = '$label'")
+    [ "$n" = "$want" ] || fail "$table of the copy made by hand holds $n rows '$label', expected $want"
+  done
+}
+
+# The copy of the recipe runs confined to its folder, its tablespace inside it; then block 7.
+by_done() {
+  local at pid
+  pitr_dir=$by_dir
+  pitr_unit=lodestore-pitr-by-hand-$by_port
+  pid=$(cx systemctl show -p MainPID --value "$pitr_unit")
+  confined_copy "$pid"
+  at=$(cx "$pgbin/psql" -X -qAt -h "$by_dir/run" -p "$by_port" -U postgres -d postgres \
+    -c "SELECT pg_tablespace_location(oid) FROM pg_tablespace WHERE spcname = 'e2e_ts'")
+  [[ $at == "$by_dir/tablespaces/"* ]] || fail "the tablespace of the copy is at $at"
+  guide 1 7
+  ! cx systemctl is-active --quiet "$pitr_unit" || fail "$pitr_unit runs after block 7"
+  ! cx test -e "$by_dir" || fail "$by_dir is there after block 7"
+}
+
+# guide_refuses WHY [PATH_PREFIX]: the check and the start pasted as an administrator would, who
+# goes on after an error. Nothing of a copy comes to life and the output says why.
+guide_refuses() {
+  local why=$1 shell=bash out
+  [ -z "${2:-}" ] || shell="env PATH=$2:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash"
+  if out=$(guide_run "$shell" 1 5 6 2>&1); then
+    fail "the recipe went through instead of stopping at: $why: $out"
+  fi
+  printf '%s\n' "$out" >>"$logs/guide-refusals.log"
+  grep -F "$why" <<<"$out" >/dev/null || fail "the recipe stopped without saying '$why': $out"
+  [ "$(cx systemctl show -p LoadState --value "lodestore-pitr-by-hand-$by_port")" = not-found ] ||
+    fail "the unit of the copy was made: $why"
+  ! cx test -e "$by_dir/data/postmaster.pid" || fail "a postmaster.pid is there: $why"
+  ! cx test -s "$by_dir/postgres.log" || fail "the log of the copy is not empty: $why"
+  echo "ok: nothing is started: $why"
+}
+
+stop_server() {
+  kill "$server_pid"
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=
+}
+
+s20_by_the_guide() {
+  local blocks tli g1 bulk_at full from to count out late=/var/lib/postgresql/late
+  blocks=$(guide_extract)
+  [ "$blocks" = 7 ] || fail "the section Restoring without the server of $guide has $blocks sh blocks, not 7"
+  for out in 2 3 4 5 6 7; do
+    cp "$work/guide/page-$out.sh" "$work/guide/$out.sh"
+  done
+  bulk_at=$(pg 'SELECT pg_current_wal_lsn()')
+  psqlx postgres <<'SQL'
+CREATE TABLE guide_bulk AS SELECT g, md5(g::text) AS v FROM generate_series(1, 1000000) g;
+SQL
+  mark g-1
+  g1=$last_lsn
+  mark g-2
+  pad
+  poll "window past $last_lsn" covers
+  tli=$(pg 'SELECT timeline_id FROM pg_control_checkpoint()')
+  # A segment that the rows above fill from its first byte to its last.
+  full=$(seg_name "$tli" $(($(lsn "$bulk_at") / seg + 1)))
+  lode_repo snapshots --source-type postgres-cluster | grep "^${base_snap:0:8}  .*  postgres-cluster/$sysid" >/dev/null ||
+    fail "lode snapshots does not list the base $base_snap with the system identifier of its cluster"
+
+  stop_agent
+  stop_server
+  docker cp "$bin_dir/lode" "$ctr:/usr/local/bin/lode"
+  printf '%s' "$repo_password" | put_file /root/repository-key 0600
+
+  guide_values "$base_snap" "$tli" "recovery_target_lsn = '$g1'" guide-lsn 15432
+  guide 1 2
+  from=$(now_ms)
+  guide 1 3
+  to=$(now_ms)
+  count=$(cx sh -c 'wc -l <"$1"' _ "$by_dir/wal.list")
+  echo "lode restore: $count WAL snapshots in $((to - from)) ms, $(((to - from) / count)) ms each"
+  guide 1 4 5 6
+  by_rows g-1 1
+  by_rows g-2 0
+  by_done
+  echo "ok: the recipe restored to $g1"
+
+  guide_values "$base_snap" "$tli" "" guide-latest 15433
+  guide 1 2 3 4 5 6
+  by_rows g-1 1
+  by_rows g-2 1
+  by_done
+  echo "ok: the recipe restored to the latest position and opened for writes"
+
+  # From the base of timeline 1 to a position of timeline 2, with the hole of scenario 14 after
+  # it: the check stops at the missing file until the files after it are deleted.
+  guide_values "$first_base" 2 "recovery_target_lsn = '$failover_lsn'" guide-failover 15434
+  guide 1 2 3 4
+  if out=$(guide 1 5 2>&1); then
+    fail "the check passed over the missing file $gap_name: $out"
+  fi
+  grep -F "cannot be read whole" <<<"$out" >/dev/null || fail "the check did not stop at the missing file: $out"
+  cx bash -c 'cd "$1/wal" && for f in *; do if [[ $f =~ ^[0-9A-F]{24}$ && $f > $2 ]]; then rm -- "$f"; fi; done' \
+    _ "$by_dir" "$gap_name"
+  guide 1 5 6
+  by_rows f-1 1
+  by_rows f-2 1
+  by_rows gap-before 0
+  by_done
+  echo "ok: the recipe crossed from timeline 1 to timeline 2"
+
+  guide_values "$base_snap" "$tli" "" guide-refused 15435
+  guide 1 2 3 4 5
+  cx mv "$pgbin/pg_waldump" /root/pg_waldump.away
+  guide_refuses "postgresql-contrib"
+  cx mv /root/pg_waldump.away "$pgbin/pg_waldump"
+
+  guide 1 5
+  cx test -f "$by_dir/wal-checked" || fail "the check left no mark"
+  cx sh -c 'cp -p "$1" /root/segment.keep && head -c 64 /dev/zero | tr "\0" "\377" | dd of="$1" bs=1 seek=8388608 conv=notrunc 2>/dev/null' \
+    _ "$by_dir/wal/$full"
+  ! cx cmp -s /root/segment.keep "$by_dir/wal/$full" || fail "$full did not change"
+  guide_refuses "cannot be read whole"
+  cx cp -p /root/segment.keep "$by_dir/wal/$full"
+
+  guide 1 5
+  cx mkdir -p /root/noconfine
+  printf '%s\n' '#!/bin/bash' '# systemd-run without the confinement it is asked for.' 'args=()' \
+    'for a; do case $a in --property=Protect* | --property=ReadWritePaths=* | --property=PrivateTmp=* | --property=MountFlags=*) ;; *) args+=("$a") ;; esac; done' \
+    'exec /usr/bin/systemd-run "${args[@]}"' | put_file /root/noconfine/systemd-run 0755
+  guide_refuses "does not keep a unit inside its folder" /root/noconfine
+
+  # A tablespace made after the base reaches the archive; then the server and agent stop again.
+  start_server
+  start_agent
+  cx sh -c 'mkdir "$1" && chown postgres:postgres "$1" && chmod 0700 "$1"' _ "$late"
+  psqlx postgres <<SQL
+CREATE TABLESPACE late LOCATION '$late';
+SQL
+  mark late
+  pad
+  poll "window past $last_lsn" covers
+  stop_agent
+  stop_server
+  guide_values "$base_snap" "$tli" "" guide-tablespace 15436
+  guide 1 2 3 4
+  guide_refuses "CREATE TABLESPACE"
+}
+
 # ---- run ----------------------------------------------------------------------
 
 build
@@ -1451,6 +1669,7 @@ case $part in
     scenario 16 idle-time 360 s16_idle_time
     scenario 17 restore-point 300 s17_restore_point
     scenario 19 backup-after 300 s19_backup_after
+    scenario 20 by-the-guide 600 s20_by_the_guide
     ;;
 esac
 echo "physical e2e ($version, $part) ok in $((SECONDS - part_start))s"

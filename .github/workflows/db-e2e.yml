@@ -24,6 +24,7 @@ on:
       - "crates/lodestore-server/src/jobs/pg_pitr.rs"
       - "crates/lodestore-server/src/grpc/restore.rs"
       - "crates/lodestore-server/src/install/install.sh"
+      - "docs/src/content/docs/docs/guides/postgresql-pitr.mdx"
       - "scripts/db/**"
       - "scripts/pins.env"
       - ".github/workflows/db-e2e.yml"
