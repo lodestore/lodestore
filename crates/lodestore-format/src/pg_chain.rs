@@ -103,8 +103,9 @@ pub struct ChainFacts {
 }
 
 /// A timeline the facts mention. `usable` is false when its `.history` is
-/// missing, malformed, given twice with different digests or the stream has
-/// more than [`MAX_TIMELINES`] timelines.
+/// missing, malformed, given twice with different digests, when that of an
+/// ancestor is one of the last two or tells another past, or when the stream
+/// has more than [`MAX_TIMELINES`] timelines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineInfo {
     pub tli: u32,
@@ -399,6 +400,20 @@ fn valid_history(tli: u32, entries: &[HistoryEntry]) -> bool {
     true
 }
 
+/// Whether `entries` agree with the `.history` files of the ancestors they
+/// name: PostgreSQL begins the file of a timeline with a copy of its parent's.
+/// `hist` holds the lower timelines, checked before, so the nearest ancestor
+/// with a file stands for those above it.
+fn agrees_with_ancestors(hist: &BTreeMap<u32, Hist>, entries: &[HistoryEntry]) -> bool {
+    let mut parents = entries.iter().enumerate().rev();
+    parents
+        .find_map(|(i, e)| Some((i, hist.get(&e.parent_tli)?)))
+        .is_none_or(|(i, parent)| match parent {
+            Hist::Entries(parent) => entries.get(..i) == Some(parent.as_slice()),
+            Hist::Bad => false,
+        })
+}
+
 fn segno_fits(segno: u64, seg_size: u64) -> bool {
     segno
         .checked_add(1)
@@ -539,7 +554,10 @@ impl Index {
             let same = group
                 .iter()
                 .all(|h| h.digest == first.digest && h.entries == first.entries);
-            let state = if same && valid_history(first.tli, &first.entries) {
+            let state = if same
+                && valid_history(first.tli, &first.entries)
+                && agrees_with_ancestors(&hist, &first.entries)
+            {
                 Hist::Entries(first.entries.clone())
             } else {
                 Hist::Bad
@@ -1736,8 +1754,14 @@ pub mod oracle {
             .collect()
     }
 
+    fn one_file(copies: &[&HistoryFact]) -> bool {
+        copies.iter().all(|f| f.digest == copies[0].digest)
+    }
+
     /// The `.history` files of a chain that exist as one file: a name given
-    /// twice with two digests is no file.
+    /// twice with two digests is no file. The archive also refuses a history
+    /// that does not begin with every copy of the history of each ancestor,
+    /// which PostgreSQL does not look at.
     pub fn histories_of(h: &Hostile) -> Vec<(u32, Vec<HistoryEntry>)> {
         let mut by_tli: BTreeMap<u32, Vec<&HistoryFact>> = BTreeMap::new();
         for f in &h.facts.histories {
@@ -1745,7 +1769,19 @@ pub mod oracle {
         }
         by_tli
             .into_iter()
-            .filter(|(_, v)| v.iter().all(|f| f.digest == v[0].digest))
+            .filter(|(_, v)| one_file(v))
+            .filter(|(_, v)| {
+                let entries = &v[0].entries;
+                entries.iter().enumerate().all(|(i, e)| {
+                    let copies: Vec<&HistoryFact> = h
+                        .facts
+                        .histories
+                        .iter()
+                        .filter(|f| f.tli == e.parent_tli && f.tli >= 2)
+                        .collect();
+                    one_file(&copies) && copies.iter().all(|f| f.entries == entries[..i])
+                })
+            })
             .map(|(tli, v)| (tli, v[0].entries.clone()))
             .collect()
     }

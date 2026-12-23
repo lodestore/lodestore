@@ -564,8 +564,9 @@ fn ambiguous(selected: Option<u32>, others: &[u32], no_history: &[u32]) -> PitrF
     }
     for tli in no_history {
         message += &format!(
-            " The file {tli:08X}.history is missing or was archived with different contents, so \
-             timeline {tli} can't be chosen until it is fixed."
+            " The file {tli:08X}.history is missing, was archived with different contents or \
+             does not agree with the .history files of earlier timelines, so timeline {tli} can't \
+             be chosen until it is fixed."
         );
     }
     if !no_history.is_empty() {

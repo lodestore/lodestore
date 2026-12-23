@@ -73,6 +73,7 @@ struct Tally {
     page_tli_inherited: AtomicUsize,
     page_tli_refused: AtomicUsize,
     unusable_tli: AtomicUsize,
+    contradicted: AtomicUsize,
     multi_tli: AtomicUsize,
     ambiguous: AtomicUsize,
     zone_probes: AtomicUsize,
@@ -97,7 +98,7 @@ impl Tally {
         format!(
             "pg_chain_props counters: cases={} restorable={} waiting={} broken={} incomplete={} \
              gap_missing={} gap_conflict={} page_tli_inherited={} page_tli_refused={} \
-             unusable_tli={} multi_tli={} ambiguous={} \
+             unusable_tli={} contradicted={} multi_tli={} ambiguous={} \
              zone_probes={} zone_reached={} future_labels={} hollow={} target_probes={} \
              gap_probes={} no_end={}",
             get(&self.cases),
@@ -110,6 +111,7 @@ impl Tally {
             get(&self.page_tli_inherited),
             get(&self.page_tli_refused),
             get(&self.unusable_tli),
+            get(&self.contradicted),
             get(&self.multi_tli),
             get(&self.ambiguous),
             get(&self.zone_probes),
@@ -261,8 +263,16 @@ fn check_seed(seed: u64, tally: &Tally) {
     if none.timelines.len() >= 2 {
         bump(&tally.multi_tli);
     }
-    for _ in none.timelines.iter().filter(|t| !t.usable) {
-        bump(&tally.unusable_tli);
+    for t in &none.timelines {
+        assert_eq!(t.usable, path_of(facts, t.tli).is_some(), "{ctx}: {t:?}");
+        if !t.usable {
+            bump(&tally.unusable_tli);
+            let mut alone = facts.clone();
+            alone.histories.retain(|h| h.tli == t.tli);
+            if path_of(&alone, t.tli).is_some() {
+                bump(&tally.contradicted);
+            }
+        }
     }
     if none.ambiguous_timeline {
         bump(&tally.ambiguous);
@@ -495,6 +505,7 @@ fn pg_chain_window_agrees_with_recovery_oracle() {
         ("page_tli_inherited", &tally.page_tli_inherited, 20),
         ("page_tli_refused", &tally.page_tli_refused, 10),
         ("unusable_tli", &tally.unusable_tli, 10),
+        ("contradicted", &tally.contradicted, 3),
         ("multi_tli", &tally.multi_tli, 50),
         ("ambiguous", &tally.ambiguous, 10),
         ("zone_probes", &tally.zone_probes, 100),
@@ -577,7 +588,8 @@ impl PlanTally {
 
 /// The `(timeline, first segment)` of the line of `tli`, from the `.history`
 /// facts alone. `None` when the history is missing, given twice with two
-/// contents or not one PostgreSQL writes.
+/// contents or not one PostgreSQL writes, or when a copy of the history of an
+/// ancestor is not what it begins with.
 fn path_of(facts: &ChainFacts, tli: u32) -> Option<Vec<(u32, u64)>> {
     if tli == 1 {
         return Some(vec![(1, 0)]);
@@ -593,8 +605,16 @@ fn path_of(facts: &ChainFacts, tli: u32) -> Option<Vec<(u32, u64)>> {
     }
     let mut path = Vec::new();
     let (mut parent, mut switch) = (0, Lsn(0));
-    for e in &first.entries {
+    for (i, e) in first.entries.iter().enumerate() {
         if e.parent_tli <= parent || e.parent_tli >= tli || e.switch_lsn < switch {
+            return None;
+        }
+        let mut copies = facts
+            .histories
+            .iter()
+            .filter(|h| h.tli == e.parent_tli && h.tli >= 2);
+        let digest = copies.clone().next().map(|h| h.digest);
+        if copies.any(|h| Some(h.digest) != digest || h.entries != first.entries[..i]) {
             return None;
         }
         path.push((e.parent_tli, segno_of(switch, facts.seg_size)));
@@ -2099,28 +2119,57 @@ fn plan_refused_line_cases() {
     fx.segs(2, 8..=20).hist(2, &[(1, fork(512))], 0);
     refused("a child before its fork", &fx, &[], 2, &[2], &[]);
 
-    // Two histories that contradict each other: every file is on the line of
-    // 4, and the window still cannot tell 3 from 4.
+    // Two histories that contradict each other: 3 went through 2, and 4 says
+    // that 3 did not.
     let mut fx = line(11);
     fx.segs(3, 12..=14)
         .segs(4, 15..=17)
         .hist(3, &[(1, fork(512)), (2, fork(1024))], 0)
         .hist(4, &[(1, fork(512)), (3, at(15, 512))], 0);
-    let w = fx.window(None);
-    assert!(w.ambiguous_timeline, "contradicting histories");
-    assert_eq!(w.leaves, vec![3, 4]);
-    for target in every_target() {
-        assert_eq!(
-            fx.plan(&[], None, target),
-            Err(TargetRefusal::TimelineAmbiguous {
-                selected: Some(4),
-                others: vec![3],
-                no_history: Vec::new(),
-            }),
-            "contradicting histories"
+    refused("contradicting histories", &fx, &[], 3, &[4], &[4]);
+    assert_eq!(
+        fx.plan(&[], Some(4), latest()),
+        Err(TargetRefusal::UnknownTimeline)
+    );
+    assert!(fx.plan(&[], Some(3), latest()).is_ok());
+
+    // The parent forked elsewhere, for another reason, or has two histories;
+    // the third timeline down inherits the fault.
+    let line_of = |second: &[(u32, Lsn)]| {
+        let mut fx = line(11);
+        fx.segs(2, 12..=13)
+            .segs(3, 14..=15)
+            .segs(4, 16..=20)
+            .hist(2, second, 0)
+            .hist(3, &[(1, fork(512)), (2, at(14, 512))], 0)
+            .hist(4, &[(1, fork(512)), (2, at(14, 512)), (3, at(16, 512))], 0);
+        fx
+    };
+    let mut twice = line_of(&[(1, fork(512))]);
+    assert!(twice.plan(&[], Some(4), latest()).is_ok());
+    let mut reason = twice.clone();
+    reason.h.facts.histories[0].entries[0].reason = "before 2026-01-01".into();
+    twice.hist(2, &[(1, fork(1024))], 1);
+    for (what, fx) in [
+        ("another fork", line_of(&[(1, fork(1024))])),
+        ("another reason", reason),
+        ("two contents", twice),
+    ] {
+        for tli in [3, 4] {
+            assert_eq!(
+                fx.plan(&[], Some(tli), latest()),
+                Err(TargetRefusal::UnknownTimeline),
+                "the history of the parent has {what}: {tli}"
+            );
+        }
+        let w = fx.window(Some(4));
+        assert!(w.intervals.is_empty(), "{what}: {w:?}");
+        assert!(
+            w.timelines
+                .iter()
+                .all(|t| t.usable == (t.tli < 3 && what != "two contents" || t.tli == 1))
         );
     }
-    assert!(fx.plan(&[], Some(4), latest()).is_ok());
 }
 
 /// Every target without a timeline is planned on `tli`.

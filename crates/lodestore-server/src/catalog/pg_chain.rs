@@ -1968,7 +1968,8 @@ pub struct TimelineDto {
     pub parent: Option<u32>,
     /// Where the timeline split off its parent, like `0/5000000`.
     pub switch_lsn: Option<String>,
-    /// False when its `.history` file is missing or does not read.
+    /// False when its `.history` file is missing, does not read, has two contents or does not agree
+    /// with that of an earlier timeline.
     pub usable: bool,
 }
 
