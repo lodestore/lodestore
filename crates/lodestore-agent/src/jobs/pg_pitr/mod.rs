@@ -6,7 +6,6 @@ pub mod layout;
 pub mod prove;
 pub mod record;
 
-use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
@@ -42,6 +41,11 @@ use crate::jobs::restore::{PlanSource, RestoreOptions, stopped, unless_cancelled
 use crate::jobs::{JobCtx, now_ms};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Settings of the source, its roles and its databases that would refuse or
+/// break off the question; options of a connection win over all of them. Hot
+/// standby has no serializable transactions.
+const OWN_SESSION: &str =
+    r" -c default_transaction_isolation=read\ committed -c statement_timeout=0";
 /// How much of the log one step reads, and how much of it is kept for the tail.
 const LOG_STEP: usize = 1 << 20;
 const LOG_KEPT: usize = 64 << 10;
@@ -657,23 +661,36 @@ impl<'a> Watch<'a> {
             }
             // Replay moves, or the processes that do it work. The log does not
             // count: any client makes it grow.
-            let now = (
-                self.log.replay_lsn,
-                self.seen.and_then(|s| s.replay_lsn),
-                self.log.startup_pid.and_then(|pid| self.work(pid)),
-                self.log.checkpointer_pid.and_then(|pid| self.work(pid)),
-                !drained,
-            );
+            // A paused process still wakes up every second, so after the pause
+            // nothing counts any more.
+            let paused = self.log.paused_at_end;
+            let now = (!paused).then(|| {
+                (
+                    self.log.replay_lsn,
+                    self.seen.and_then(|s| s.replay_lsn),
+                    self.log.startup_pid.and_then(|pid| self.work(pid)),
+                    self.log.checkpointer_pid.and_then(|pid| self.work(pid)),
+                    !drained,
+                )
+            });
             if last != Some(now) {
                 last = Some(now);
                 since = Instant::now();
             }
             let ended = self.log.stopped.is_some() || self.log.redo_done;
-            let limit = if ended { o.finish } else { o.stall };
+            let limit = if ended && !paused { o.finish } else { o.stall };
             if since.elapsed() >= limit {
+                let seconds = limit.as_secs();
                 return Err((
                     "pitr_stalled",
-                    format!("Replay made no progress for {} seconds.", limit.as_secs()),
+                    if paused {
+                        format!(
+                            "PostgreSQL says that it paused at the target, but for {seconds} \
+                             seconds the agent could not confirm it with a query to the copy."
+                        )
+                    } else {
+                        format!("Replay made no progress for {seconds} seconds.")
+                    },
                 ));
             }
             if drained {
@@ -743,11 +760,12 @@ impl<'a> Watch<'a> {
         let Ok(mut spec) = psql_spec(&self.logins[login], &self.clients, dbname) else {
             return Answer::Silent;
         };
-        if self.event_triggers_off {
-            // Login triggers of the source must not run for the agent.
-            for (name, value) in &mut spec.env {
-                if *name == "PGOPTIONS" {
-                    value.push(OsString::from(" -c event_triggers=off"));
+        for (name, value) in &mut spec.env {
+            if *name == "PGOPTIONS" {
+                value.push(OWN_SESSION);
+                if self.event_triggers_off {
+                    // Login triggers of the source must not run for the agent.
+                    value.push(" -c event_triggers=off");
                 }
             }
         }
