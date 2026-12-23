@@ -1526,6 +1526,10 @@ pub struct WindowSummary {
     /// The bases retention never forgets, see [`bases_to_keep`]; `None` keeps all of them.
     #[serde(deserialize_with = "Option::deserialize")]
     pub keep_bases: Option<Vec<u32>>,
+    /// Whether the stream had snapshots the server had not read, see [`unread_snapshots`]: what
+    /// the window misses may only not be read yet.
+    #[serde(default)]
+    pub facts_unread: bool,
     #[serde(skip)]
     pub facts_version: i64,
     /// When `chain_gap` was first seen.
@@ -1646,6 +1650,7 @@ pub async fn refresh_window(
     sysid: u64,
 ) -> anyhow::Result<WindowSummary> {
     let version = stream_version(state, repository_id, host_id, sysid).await?;
+    let facts_unread = unread_snapshots(state, repository_id, host_id, sysid).await? > 0;
     let (facts, index) = load_chain(state, repository_id, host_id, sysid).await?;
     let window = window_of(&facts);
     let chain_gap = chain_gap(&facts, &window);
@@ -1691,6 +1696,7 @@ pub async fn refresh_window(
         bases,
         chain_gap,
         keep_bases,
+        facts_unread,
         facts_version: version,
         gap_seen_at,
     };

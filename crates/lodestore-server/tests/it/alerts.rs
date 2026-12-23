@@ -2663,7 +2663,7 @@ async fn alerts_wal_thresholds_are_read_from_the_settings_and_clamped() {
 
 mod chain {
     use super::*;
-    use crate::pg_window::{Pg, SEG, SYSID, start_in, wal_file};
+    use crate::pg_window::{Pg, SEG, SYSID, start_in, wal_facts, wal_file};
     use lodestore_format::pg_physical::walfile_name;
     use lodestore_server::catalog::pg_chain;
 
@@ -2994,6 +2994,59 @@ mod chain {
                 types.contains(&"wal_archive_conflict".to_string()),
                 "[{name}] {types:?}"
             );
+            pg.ts.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_chain_gap_waits_until_every_snapshot_is_read() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - 3 * HOUR).await;
+            let end = (start_in(3), start_in(3) + 0x200);
+            let first = pg.wal(1, &[3, 4, 5], &[end]).await;
+            let second = pg.wal(1, &[6, 7], &[]).await;
+            pg.wal(1, &[8, 9], &[]).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] all is read");
+
+            let pool = pg.ts.state().db.pool.clone();
+            let host = pg.host.id.clone();
+            for (unread, segs, ends) in [
+                (&first, vec![3, 4, 5], vec![end]),
+                (&second, vec![6, 7], vec![]),
+            ] {
+                let mut tx = pool.begin().await.unwrap();
+                pg_chain::drop_facts(&mut tx, &pg.repo, unread)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                for _ in 0..2 {
+                    a_minute_later(&pg).await;
+                    let types = firing(&pg).await;
+                    assert!(types.is_empty(), "[{name}] not read yet: {types:?}");
+                    seen_long_ago(&pg).await;
+                }
+                wal_facts(&pg.ts, &pg.repo, &host, (SYSID, unread), 1, &segs, &ends).await;
+                let types = firing(&pg).await;
+                assert!(types.is_empty(), "[{name}] read again: {types:?}");
+            }
+
+            // what is missing for good is told
+            let mut tx = pool.begin().await.unwrap();
+            pg_chain::drop_facts(&mut tx, &pg.repo, &second)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            sqlx::query("DELETE FROM snapshots WHERE id = $1")
+                .bind(&second)
+                .execute(&pool)
+                .await
+                .unwrap();
+            a_minute_later(&pg).await;
+            firing(&pg).await;
+            seen_long_ago(&pg).await;
+            assert_eq!(firing(&pg).await, ["wal_chain_gap"], "[{name}]");
             pg.ts.stop().await;
         }
     }

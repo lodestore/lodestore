@@ -382,6 +382,12 @@ async fn hosts_with_physical_policy(state: &AppState) -> anyhow::Result<HashSet<
         .collect())
 }
 
+/// Whether the window misses WAL an alert would tell of.
+fn lacks_wal(summary: &WindowSummary) -> bool {
+    let bases = &summary.window.bases;
+    summary.chain_gap.is_some() || bases.iter().any(|b| b.state != BaseStateKind::Restorable)
+}
+
 /// One finding per stream from the stored window summary, never from the chain itself. The
 /// streams whose window is missing or oldest come first, so the recomputes of a pass go round.
 async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
@@ -437,7 +443,7 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
         let computed_at: Option<i64> = row.try_get("computed_at")?;
         let current = stored.as_ref().is_some_and(|s| s.facts_version >= want)
             || computed_at.is_some_and(|at| at > now_ms - WINDOW_REFRESH_MS);
-        let summary = match (stored, sysid.parse::<u64>()) {
+        let mut summary = match (stored, sysid.parse::<u64>()) {
             (_, Err(_)) => continue,
             (Some(summary), _) if current || refreshed >= MAX_WINDOW_REFRESHES => summary,
             (_, Ok(number)) if refreshed < MAX_WINDOW_REFRESHES => {
@@ -452,13 +458,31 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
             }
             _ => continue,
         };
+        let mut unread = false;
+        if lacks_wal(&summary)
+            && let Ok(number) = sysid.parse::<u64>()
+        {
+            let left = pg_chain::unread_snapshots(state, &repository_id, &host_id, number).await?;
+            if left == 0 && summary.facts_unread && refreshed < MAX_WINDOW_REFRESHES {
+                refreshed += 1;
+                match refresh_window(state, &repository_id, &host_id, number).await {
+                    Ok(fresh) => summary = fresh,
+                    Err(error) => {
+                        tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for an alert");
+                    }
+                }
+            }
+            unread = left > 0 || summary.facts_unread;
+        }
         let key = (host_id.clone(), format!("postgres-wal/{sysid}"));
         let newest = summary
             .bases
             .iter()
             .zip(&summary.window.bases)
             .zip(&summary.index.bases)
-            .max_by_key(|((meta, _), _)| meta.time_ms);
+            .max_by_key(|((meta, _), _)| meta.time_ms)
+            // the WAL it waits for may be in a snapshot that is not read yet
+            .filter(|_| !unread);
         let newest_base = newest.map(|((meta, base), _)| (base.state, meta.time_ms));
         let newest_base_checked_ms = match newest {
             Some(((meta, base), snapshot))
@@ -486,6 +510,7 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
             gap: summary
                 .chain_gap
                 .as_ref()
+                .filter(|_| !unread)
                 .zip(summary.gap_seen_at)
                 .map(|(gap, seen)| (gap.name.clone(), seen)),
             timeline: summary.window.timeline,
