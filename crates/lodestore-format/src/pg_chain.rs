@@ -196,6 +196,73 @@ impl Window {
     }
 }
 
+/// The most file names, segments and `.history` together, a plan may hold.
+pub const MAX_PLAN_FILES: usize = 1_000_000;
+
+/// Where a restore is asked to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The end of the archive. When the archive goes on after a hole,
+    /// `accept_gap` has to name the missing file the caller has seen.
+    Latest {
+        accept_gap: Option<String>,
+    },
+    /// The end of the base backup.
+    Immediate,
+    /// A moment, in milliseconds UTC.
+    Time(i64),
+    Lsn(Lsn),
+    /// A restore point. Its name is not part of the model.
+    Name,
+}
+
+/// What a restore to an accepted target needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetPlan {
+    /// [`BaseFact::id`].
+    pub base: u32,
+    pub timeline: u32,
+    /// Segment names with the [`BatchFact::id`] to take each from, in WAL order.
+    pub files: Vec<(String, u32)>,
+    /// Every `.history` the stream has, not only those of the path: PostgreSQL
+    /// gives a promoted copy the first number that has none.
+    pub histories: Vec<(String, u32)>,
+    /// The timelines of the line, from the oldest ancestor to `timeline`.
+    pub path: Vec<u32>,
+    /// Where the base backup ended.
+    pub stop_lsn: Lsn,
+    /// A recovery that replayed less than this has not reached the target.
+    pub min_end_lsn: Lsn,
+    /// Where the data of the planned series ends, and when; the end of the
+    /// base backup for [`Target::Immediate`].
+    pub end_lsn: Lsn,
+    pub end_time_ms: i64,
+}
+
+/// Why a target is not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetRefusal {
+    /// No timeline was asked for and the stream has more than one line: the
+    /// files of `others` are not all on the line of `selected`, the timeline
+    /// that would have been taken. Those in `no_history` cannot be asked for.
+    TimelineAmbiguous {
+        selected: Option<u32>,
+        others: Vec<u32>,
+        no_history: Vec<u32>,
+    },
+    /// The archive goes on after a hole, and a restore to the latest position
+    /// would end before it.
+    LatestBeforeGap(Gap),
+    /// The timeline asked for has no usable `.history`.
+    UnknownTimeline,
+    InGap(Gap),
+    OutsideWindow,
+    BaseNotRestorable,
+    TooLarge {
+        files: u64,
+    },
+}
+
 struct Seg {
     segno: u64,
     label: i64,
@@ -884,6 +951,20 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
             .and_then(|t| evals.get(&t))
             .and_then(|e| e.last_segment.clone()),
     }
+}
+
+/// The files a restore of the stream in `facts` to `target` needs, or why the
+/// target is not accepted. `known` are the `(timeline, segment)` of every
+/// segment of the stream the caller knows of, also those `facts` leaves out;
+/// repeats are fine.
+pub fn plan_target(
+    facts: &ChainFacts,
+    known: &[(u32, u64)],
+    timeline: Option<u32>,
+    target: &Target,
+) -> Result<TargetPlan, TargetRefusal> {
+    let _ = (facts, known, timeline, target);
+    Err(TargetRefusal::BaseNotRestorable)
 }
 
 /// A separate simulation of how PostgreSQL finds the files of a recovery and

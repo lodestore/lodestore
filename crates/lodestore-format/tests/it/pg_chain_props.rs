@@ -19,10 +19,10 @@ use lodestore_format::pg_chain::oracle::{
 };
 use lodestore_format::pg_chain::{
     BackupEndFact, BaseFact, BaseStateKind, BatchFact, ChainFacts, GapReason, HistoryFact,
-    SegmentFact, Window, window,
+    SegmentFact, Target, TargetPlan, TargetRefusal, Window, plan_target, window,
 };
 use lodestore_format::pg_physical::{
-    HistoryEntry, Lsn, MAX_TIMELINES, backup_file_name, end_segment, seg_start, segno_of,
+    HistoryEntry, Lsn, MAX_TIMELINES, WalName, backup_file_name, end_segment, seg_start, segno_of,
     walfile_name,
 };
 use proptest::prelude::*;
@@ -637,6 +637,23 @@ impl Fx {
         window(&self.h.facts, tli)
     }
 
+    fn plan(
+        &self,
+        known: &[(u32, u64)],
+        tli: Option<u32>,
+        target: Target,
+    ) -> Result<TargetPlan, TargetRefusal> {
+        plan_target(&self.h.facts, known, tli, &target)
+    }
+
+    /// Runs the oracle on the files of the plan alone.
+    fn planned(&self, plan: &TargetPlan, lsn: Option<Lsn>) -> Reached {
+        let only = Fx {
+            h: planned_only(&self.h, plan),
+        };
+        only.oracle(plan.base, plan.timeline, lsn)
+    }
+
     fn oracle(&self, base: u32, tli: u32, lsn: Option<Lsn>) -> Reached {
         let files = files_of(&self.h);
         let histories = histories_of(&self.h);
@@ -649,6 +666,31 @@ impl Fx {
             Some(x) => reaches_lsn(SEG, &files, &histories, b, end, tli, x),
         }
     }
+}
+
+/// `h` with only the files the plan names, each from the batch it names.
+fn planned_only(h: &Hostile, plan: &TargetPlan) -> Hostile {
+    let seg_size = h.facts.seg_size;
+    let files: BTreeSet<(&str, u32)> = plan.files.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+    let histories: BTreeSet<(&str, u32)> = plan
+        .histories
+        .iter()
+        .map(|(n, b)| (n.as_str(), *b))
+        .collect();
+    let mut only = h.clone();
+    only.facts
+        .segments
+        .retain(|s| files.contains(&(walfile_name(s.tli, s.segno, seg_size).as_str(), s.batch)));
+    only.facts.histories.retain(|f| {
+        let name = WalName::History { tli: f.tli }.file_name(seg_size);
+        histories.contains(&(name.as_str(), f.batch))
+    });
+    only
+}
+
+/// The segment names of `tli` in `range`, all from batch 0.
+fn names(tli: u32, range: std::ops::RangeInclusive<u64>) -> Vec<(String, u32)> {
+    range.map(|n| (walfile_name(tli, n, SEG), 0)).collect()
 }
 
 fn state(w: &Window, base: u32) -> (BaseStateKind, Option<u32>) {
@@ -1028,6 +1070,73 @@ fn pg_chain_fixed_cases() {
     assert_eq!(w.timeline, Some(9));
     assert!(w.intervals.is_empty() && w.gaps.is_empty());
     assert!(window(&ChainFacts::default(), None).intervals.is_empty());
+}
+
+#[test]
+fn pg_chain_plan_fixed_cases() {
+    // A position between two bases: the newest base that ends before it, and
+    // every segment from its first one to the end of the series.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .base(1, 1, at(13, 100), at(13, 200));
+    let plan = fx.plan(&[], None, Target::Lsn(at(15, 0))).unwrap();
+    assert_eq!((plan.base, plan.timeline), (1, 1));
+    assert_eq!(plan.files, names(1, 13..=20));
+    assert!(plan.histories.is_empty());
+    assert_eq!(plan.path, vec![1]);
+    assert_eq!(
+        (plan.stop_lsn, plan.min_end_lsn, plan.end_lsn),
+        (at(13, 200), at(15, 0), at(21, 0))
+    );
+    assert_eq!(fx.planned(&plan, Some(at(15, 0))), Reached::Yes);
+    let plan = fx.plan(&[], None, Target::Lsn(at(12, 0))).unwrap();
+    assert_eq!(plan.base, 0);
+    assert_eq!(plan.files, names(1, 10..=20));
+    assert_eq!(fx.planned(&plan, Some(at(12, 0))), Reached::Yes);
+
+    // LSN in the last segment: the last promised position is accepted, the
+    // next byte is not.
+    let max = fx.window(None).intervals[0].max_target_lsn;
+    let plan = fx.plan(&[], None, Target::Lsn(max)).unwrap();
+    assert_eq!(fx.planned(&plan, Some(max)), Reached::Yes);
+    assert_eq!(
+        fx.plan(&[], None, Target::Lsn(Lsn(max.0 + 1))),
+        Err(TargetRefusal::OutsideWindow)
+    );
+    assert_eq!(
+        fx.plan(&[], None, Target::Lsn(at(11, 100))),
+        Err(TargetRefusal::OutsideWindow)
+    );
+
+    // LSN before a gap and inside it: the gap names the missing segment.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=14)
+        .segs(1, 16..=20)
+        .base(0, 1, at(10, 100), at(11, 200))
+        .base(1, 1, at(16, 100), at(17, 200));
+    let plan = fx.plan(&[], None, Target::Lsn(at(13, 0))).unwrap();
+    assert_eq!(plan.files, names(1, 10..=14));
+    let Err(TargetRefusal::InGap(gap)) = fx.plan(&[], None, Target::Lsn(at(15, 0))) else {
+        panic!("LSN before a gap: a position in the hole is refused with the gap");
+    };
+    assert_eq!(gap.name, walfile_name(1, 15, SEG));
+
+    // A segment of another timeline with no history, known to the caller
+    // only: the line is not the only one.
+    let mut fx = Fx::new();
+    fx.segs(1, 10..=20).base(0, 1, at(10, 100), at(11, 200));
+    let target = Target::Lsn(at(15, 0));
+    let plan = fx.plan(&[], None, target.clone()).unwrap();
+    assert_eq!(
+        fx.plan(&[(2, 14)], None, target.clone()),
+        Err(TargetRefusal::TimelineAmbiguous {
+            selected: Some(1),
+            others: vec![2],
+            no_history: vec![2],
+        })
+    );
+    assert_eq!(fx.plan(&[(2, 14)], Some(1), target), Ok(plan));
 }
 
 #[test]
