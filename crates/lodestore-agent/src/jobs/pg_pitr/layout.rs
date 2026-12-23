@@ -16,14 +16,19 @@ use std::time::Duration;
 use lodestore_format::fs::restore::SpaceReserve;
 use lodestore_format::pb;
 use lodestore_format::pg_physical::{
-    Lsn, MAX_TABLESPACE_MAP_SIZE, parse_tablespace_map, render_tablespace_map,
+    Lsn, MAX_TABLESPACE_MAP_SIZE, parse_tablespace_map, render_tablespace_map, valid_seg_size,
 };
 use lodestore_format::source::{self, SourceKey};
-use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTarget, PgPitrTargetKind, RestoreSpec};
+use lodestore_proto::agent::v1::restore_spec::Target;
+use lodestore_proto::agent::v1::{
+    JobFinished, JobOutcome, PgPitrAction, PgPitrTarget, PgPitrTargetKind, RestoreSpec,
+};
 use prost::Message;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
-use super::config::{ControlData, parse_controldata, render_auto_conf, render_hba, strip_includes};
+use super::config::{
+    ControlData, max_wal_bytes, parse_controldata, render_auto_conf, render_hba, strip_includes,
+};
 use super::launch::{Systemd, plain_path, supervisor_ready};
 use crate::db::clients::pg_server_bin;
 use crate::db::process::{Spec, run_buffered};
@@ -31,11 +36,12 @@ use crate::db::{ClientRoots, Refused, refuse};
 use crate::discovery::database::account;
 use crate::jobs::JobCtx;
 use crate::jobs::fetch::PackFetcher;
-use crate::jobs::restore::{PlanSource, RestoreOptions};
+use crate::jobs::restore::{PlanSource, Prepared, RestoreOptions, execute_prepared};
 
 const NOT_ALLOWED: &str = "pitr_directory_not_allowed";
 const NOT_EMPTY: &str = "pitr_directory_not_empty";
 const LAYOUT: &str = "pitr_layout_failed";
+const NO_SPACE: &str = "restore_no_space";
 const LOG: &str = "postgres.log";
 const MAX_CONF: usize = 8 << 20;
 const CONTROLDATA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -367,16 +373,79 @@ impl PitrDir {
     }
 }
 
+/// Writes the base and the WAL of the plan into the folder with the restorer
+/// of a file restore. A restore that left anything out refuses the copy: no
+/// server is started on files that are not whole. Gives what was restored.
 pub async fn lay_out<P: PlanSource, F: PackFetcher>(
-    _ctx: &JobCtx,
-    _spec: &RestoreSpec,
-    _dir: &PitrDir,
-    _reserve: SpaceReserve,
-    _plan: &mut P,
-    _fetch: &F,
-    _options: &RestoreOptions,
-) -> Result<(), Refused> {
-    todo!()
+    ctx: &JobCtx,
+    spec: &RestoreSpec,
+    dir: &PitrDir,
+    reserve: SpaceReserve,
+    plan: &mut P,
+    fetch: &F,
+    options: &RestoreOptions,
+) -> Result<JobFinished, Refused> {
+    let Some(Target::Postgres(target)) = &spec.target else {
+        return Err(refuse(
+            "restore_failed",
+            "The restore spec is invalid: the target is not a PostgreSQL cluster.",
+        ));
+    };
+    dir.verify().map_err(layout_failed)?;
+    // Replay writes about as much into the tables as the WAL holds, and
+    // keeps up to `max_wal_size` of it.
+    let extra = target.wal_bytes.saturating_add(max_wal_bytes(0));
+    let prepared = Prepared::cluster(spec, &dir.path, reserve, extra)
+        .map_err(|a| refuse(a.code, &a.message))?;
+    let mut done = execute_prepared(ctx, &prepared, plan, fetch, options).await;
+    let stopped = [JobOutcome::Cancelled, JobOutcome::Interrupted]
+        .map(|o| o as i32)
+        .contains(&done.outcome);
+    if done.outcome == JobOutcome::Succeeded as i32 {
+        room_for_replay(dir, reserve)?;
+        return Ok(done);
+    }
+    if !stopped && done.error_code != NO_SPACE {
+        let first = prepared.first_problem.get().unwrap_or(&done.error_message);
+        done.error_message =
+            format!("The restore is not whole, so the cluster is not started. {first}");
+        done.error_code = LAYOUT.into();
+        done.outcome = JobOutcome::Failed as i32;
+    }
+    Err(Box::new(done))
+}
+
+/// The room asked for before the download, measured again from the WAL that
+/// was written; the server only told how much there would be.
+fn room_for_replay(dir: &PitrDir, reserve: SpaceReserve) -> Result<(), Refused> {
+    let measured = || -> io::Result<(u64, u64)> {
+        let wal = open_dir(&dir.fd, "wal")?;
+        let (mut total, mut segment) = (0u64, 0);
+        for name in names(&wal)? {
+            let st = rustix::fs::statat(&wal, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let size = u64::try_from(st.st_size).unwrap_or_default();
+            total = total.saturating_add(size);
+            // A segment is 24 hex digits and as large as every other.
+            if name.as_bytes().len() == 24 && valid_seg_size(size) {
+                segment = segment.max(size);
+            }
+        }
+        Ok((total, segment))
+    };
+    let (wal, segment) = measured().map_err(layout_failed)?;
+    reserve
+        .check(&dir.fd, wal.saturating_add(max_wal_bytes(segment)))
+        .map_err(|e| match e {
+            lodestore_format::Error::NoSpace { free, reserve } => refuse(
+                NO_SPACE,
+                &format!(
+                    "Not enough free space on {} to replay the WAL: {free} bytes are free and \
+                     {reserve} bytes must stay free.",
+                    dir.path.display()
+                ),
+            ),
+            other => layout_failed(io::Error::other(other)),
+        })
 }
 
 /// Turns the restored files into a directory `pg_controldata` can be run on:

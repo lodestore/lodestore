@@ -235,6 +235,16 @@ mod real {
         async fn seal(&self, target: &PgPitrTarget) -> Launch {
             finish_layout(&self.dir, &self.place).unwrap();
             let control = control_data(&self.place).await.unwrap();
+            // `pg_controldata` runs as postgres, which can change nothing yet.
+            let data = self.path("data").display().to_string();
+            for script in [
+                format!("touch {data}/new"),
+                format!("touch {data}/global/new"),
+                format!("echo x >> {data}/global/pg_control"),
+                format!("echo x >> {data}/PG_VERSION"),
+            ] {
+                assert!(denied_to_postgres(&script), "{script}");
+            }
             let all = settings(target, &self.place, &control);
             seal(&self.dir, &self.place, &all).unwrap();
             Launch {
@@ -880,7 +890,7 @@ mod plan {
         spec: RestoreSpec,
         fetch: StoreFetcher,
         reserve: SpaceReserve,
-    ) -> (Bed, Result<(), Box<JobFinished>>) {
+    ) -> (Bed, Laid) {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let hub = fx.hub();
         hub.start_restore_with(fx.job_id(), spec, move |ctx, spec| {
@@ -897,7 +907,9 @@ mod plan {
         receiver.await.expect("the job ran to its end")
     }
 
-    fn refused(laid: Result<(), Box<JobFinished>>, code: &str) -> String {
+    type Laid = Result<JobFinished, Box<JobFinished>>;
+
+    fn refused(laid: Laid, code: &str) -> String {
         let refused = laid.unwrap_err();
         assert_eq!(refused.error_code, code, "{}", refused.error_message);
         refused.error_message
@@ -921,7 +933,7 @@ mod plan {
         let (plan, spec) = plan_of(&fx).await;
         let fetch = StoreFetcher::new(&fx);
         let (bed, laid) = run(&fx, Bed::new(), plan, spec, fetch, NO_RESERVE).await;
-        laid.unwrap();
+        assert_eq!(laid.unwrap().restore.unwrap().files, 5);
         assert_eq!(fs::read(bed.path("data/base/1/suid")).unwrap(), b"data");
         let mode = fs::metadata(bed.path("data/base/1/suid")).unwrap().mode();
         assert_eq!(mode & 0o7000, 0, "{mode:o}");
