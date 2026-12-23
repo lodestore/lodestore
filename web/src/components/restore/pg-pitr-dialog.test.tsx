@@ -216,6 +216,22 @@ describe("PostgreSQL restore to a moment", { timeout: 30_000 }, () => {
 		]);
 	});
 
+	it("does not start the restore on a second Enter at Confirm", async () => {
+		const opened = await open();
+		const { view, user, posts } = opened;
+		await waitFor(() => expect(button(opened, "Next")).toBeEnabled());
+		await user.click(button(opened, "Next"));
+		await waitFor(() => expect(button(opened, "Next")).toBeEnabled());
+		button(opened, "Next").focus();
+		await user.keyboard("{Enter}");
+		expect(view.getByText("Step 3 of 3 · Confirm")).toBeVisible();
+
+		await user.keyboard("{Enter}");
+
+		expect(button(opened, "Restore")).not.toHaveFocus();
+		expect(posts).toEqual([]);
+	});
+
 	it("keeps the input on Back and returns focus on Cancel", async () => {
 		const opened = await open();
 		const { view, user, opener } = opened;

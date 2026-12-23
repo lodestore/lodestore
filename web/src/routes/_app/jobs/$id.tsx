@@ -7,7 +7,12 @@ import {
 	CancelJobDialog,
 	useRerunAction,
 } from "@/components/jobs/cancel-job-dialog";
-import { DbSubline, GuestSubline, JobCards } from "@/components/jobs/job-cards";
+import {
+	DbSubline,
+	GuestSubline,
+	JobCards,
+	pitrTarget,
+} from "@/components/jobs/job-cards";
 import { JobLog, LOG_ANCHOR, type LogFilter } from "@/components/jobs/job-log";
 import {
 	JobProgress,
@@ -133,6 +138,13 @@ function JobSubline({ job }: { job: JobDetail }) {
 		);
 	}
 	const info = job.restore ?? job.download;
+	if (job.kind === "restore" && job.restore?.pitr) {
+		const c = copy.jobs.cards.pitr;
+		return c.subline(
+			c.cluster(job.restore.pitr.source_port),
+			pitrTarget(job.restore.pitr),
+		);
+	}
 	if (job.kind === "restore" && job.restore?.guest) {
 		return <GuestSubline job={job} />;
 	}

@@ -337,6 +337,7 @@ async fn pg_pitr_an_lsn_target_queues_a_job_with_its_plan() {
         assert_eq!(info["wal_bytes"], 8 * SEG);
         assert_eq!(info["accepted_gap"], Value::Null);
         assert_eq!(info["other_hosts"], json!([]));
+        assert_eq!(info["source_port"], Value::Null);
 
         // two requests at once are two jobs with folders of their own
         let target = env.body(json!({ "kind": "lsn", "lsn": lsn(7 * SEG) }));
@@ -494,6 +495,16 @@ async fn pg_pitr_a_revoked_source_restores_onto_another_host() {
         let spare = enroll(&env.pg.ts, &env.api, &env.pg.repo, "spare").await;
         set_capabilities(&env.pg.ts, &spare, CAPS).await;
         set_pitr_roots(&env.pg, &spare.id, json!([ROOT])).await;
+        let listed = json!({ "truncated": false, "proxmox": null, "servers": [{
+            "kind": "postgres", "server_id": SYSID.to_string(), "port": 5433,
+            "version": "16", "unreachable": false, "databases": null,
+        }] });
+        sqlx::query("UPDATE agents SET sources_json = $1 WHERE id = $2")
+            .bind(listed.to_string())
+            .bind(&env.pg.host.id)
+            .execute(&env.pg.ts.state().db.pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE agents SET status = 'revoked', capabilities_json = NULL WHERE id = $1")
             .bind(&env.pg.host.id)
             .execute(&env.pg.ts.state().db.pool)
@@ -515,6 +526,8 @@ async fn pg_pitr_a_revoked_source_restores_onto_another_host() {
             .unwrap()
             .get("host_id");
         assert_eq!(host, spare.id, "[{name}]");
+        let job = accepted["job_id"].as_str().unwrap();
+        assert_eq!(env.info(job).await["source_port"], 5433, "[{name}]");
         env.pg.ts.stop().await;
     }
 }

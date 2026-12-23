@@ -2145,7 +2145,9 @@ mod real {
             bed.options.pitr.stall = Duration::from_secs(5);
             bed.options.pitr.systemd = hanging_on(&bed, "*");
             let run = bed.run().await;
-            bed.refused_and_kept(&run, "pitr_stalled");
+            let message = bed.refused_and_kept(&run, "pitr_stalled");
+            // Whether the copy stopped is for its state to say.
+            assert!(message.ends_with("seconds."), "{message}");
             let result = bed.result(&run);
             assert_eq!(result.state(), PgPitrState::Stopped);
             // The agent asked all along, and each question grew the log.

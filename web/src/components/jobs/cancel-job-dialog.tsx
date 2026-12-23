@@ -24,7 +24,12 @@ import { copy } from "@/copy";
 
 const TOAST_MS = 8000;
 
-export type CancellableJob = { id: string; state: string; kind?: string };
+export type CancellableJob = {
+	id: string;
+	state: string;
+	kind?: string;
+	restore?: { pitr?: unknown } | null;
+};
 
 export function CancelJobDialog({
 	job,
@@ -69,7 +74,9 @@ export function CancelJobDialog({
 	const bodyText = restore
 		? queued
 			? c.restoreBodyQueued
-			: c.restoreBody
+			: job?.restore?.pitr
+				? c.pitrBody
+				: c.restoreBody
 		: queued
 			? c.bodyQueued
 			: c.body;

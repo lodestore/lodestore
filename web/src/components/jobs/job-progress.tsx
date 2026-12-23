@@ -14,6 +14,7 @@ import { copy } from "@/copy";
 import {
 	formatBytes,
 	formatCount,
+	formatDuration,
 	formatRate,
 	formatTimeLeft,
 	percent,
@@ -46,6 +47,8 @@ export function phaseLabel(
 				return p.restore_files;
 			case "restore_metadata":
 				return p.restore_metadata;
+			case "pg_replay":
+				return p.pg_replay;
 			case "restore_plan":
 			case null:
 			case undefined:
@@ -121,6 +124,8 @@ export function JobProgress({
 	const seenAt = useSeenAt(progress?.updated_at);
 	const restore = job.kind === "restore";
 	const download = job.kind === "download";
+	// PostgreSQL reports no percentage and no position while it replays.
+	const replay = running && job.phase === "pg_replay";
 	const scanned = running && (restore || progress?.scan_done === true);
 	const pct = scanned ? percent(progress ?? {}) : null;
 	const sent = progress?.bytes_done || job.download?.bytes_sent || 0;
@@ -128,6 +133,7 @@ export function JobProgress({
 	const uploadSpeed = progress?.upload_speed_bps ?? 0;
 	const stale =
 		running &&
+		!replay &&
 		job.host_online &&
 		progress != null &&
 		(progress.updated_at ?? 0) > 0 &&
@@ -175,6 +181,11 @@ export function JobProgress({
 							{warningCount(job.warnings_total)}
 						</Button>
 					)}
+					{replay && job.started_at != null && (
+						<span className="ml-auto text-sm text-muted-foreground">
+							{formatDuration(now - job.started_at)}
+						</span>
+					)}
 					{stale && progress && (
 						<span className="ml-auto text-sm text-muted-foreground">
 							{copy.jobs.detail.lastUpdate(
@@ -183,7 +194,24 @@ export function JobProgress({
 						</span>
 					)}
 				</div>
-				{running && (
+				{replay && (
+					<>
+						{/* A segment: a full bar reads as finished. */}
+						<Progress
+							value={null}
+							aria-label={phaseLabel(job)}
+							className="*:data-[slot=progress-indicator]:ml-[28%] *:data-[slot=progress-indicator]:w-1/3 *:data-[slot=progress-indicator]:flex-none"
+						/>
+						<p className="text-sm text-muted-foreground">
+							{copy.jobs.cards.pitr.replayNote(
+								job.restore?.pitr?.wal_bytes
+									? formatBytes(job.restore.pitr.wal_bytes)
+									: undefined,
+							)}
+						</p>
+					</>
+				)}
+				{running && !replay && (
 					<>
 						<div className="flex items-center gap-4">
 							<Progress
