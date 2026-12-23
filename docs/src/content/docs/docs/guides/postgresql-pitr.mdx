@@ -175,9 +175,16 @@ The server checks the target, the host and the folder before there is a job, and
 
 #### Which base backup a moment starts from
 
-A transaction that is already in the base backup cannot be taken back, so a base backup counts for a moment only when everything says that it had ended by then: the stop time in its `.backup` file, with a second to spare, and the time PostgreSQL closed the last WAL segment it needs. Both are read as the source host wrote them. The second one has no time zone, so a `log_timezone` that names an hour wrongly, such as `UTC+3`, does no harm.
+A transaction that is already in the base backup cannot be taken back, so a base backup counts for a moment only when everything says that it had ended by then: the stop time in its `.backup` file, with a second to spare, and the time PostgreSQL closed the last WAL segment it needs. Both are read as the source host wrote them. The second one has no time zone.
 
 When the two disagree, the later one counts. For a moment soon after a base backup the server then takes an older one and replays more WAL, or refuses with `pitr_target_outside_window` or `pitr_target_in_gap` when there is none, although the window may already show that moment as restorable. Take a later moment then.
+
+The stop time is written in the `log_timezone` of the source, so give that a real zone name, such as `Etc/UTC` or `Europe/Berlin`. PostgreSQL also takes POSIX names such as `UTC-3` and `UTC+3`. Their sign means the opposite of what it seems to, and the time is printed as plain `UTC` whatever the hours are:
+
+- With `UTC-3` the stop time is read three hours too late. For a moment within three hours after a base backup the server then takes an older base backup, or refuses when there is none.
+- With `UTC+3` it is read three hours too early. That does no harm, because the time of the WAL segment counts then.
+
+A new `log_timezone` helps only the base backups taken after the change.
 
 The moment is compared with the clock of the source host. If that clock was wrong, choose the moment as that clock showed it. A clock that was set back during a base backup is not noticed.
 
