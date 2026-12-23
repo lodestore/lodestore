@@ -200,6 +200,45 @@ fn is_pg_base(row: &PairRow) -> bool {
     row.source_type == SourceType::PostgresCluster.as_str()
 }
 
+/// Whether every WAL batch that was there before the newest base backup began is checked. One
+/// that is not has been waiting for long and may tell of a timeline. Later ones are waiting
+/// nearly always when retention runs, those with the WAL of the base itself among them.
+async fn none_stuck(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) -> bool {
+    let stuck = async {
+        let batches = super::pg_chain::unchecked_batches(state, host_id, sysid).await?;
+        let Some(oldest) = batches.oldest_ms else {
+            return anyhow::Ok(false);
+        };
+        let began: Option<i64> = sqlx::query(
+            "SELECT MAX(COALESCE(j.started_at, s.received_at)) AS began FROM snapshots s \
+             LEFT JOIN jobs j ON j.snapshot_id = s.id \
+             WHERE s.repository_id = $1 AND s.host_id = $2 AND s.source_ref = $3",
+        )
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(format!("postgres-cluster/{sysid}"))
+        .fetch_one(&state.db.pool)
+        .await?
+        .try_get("began")?;
+        Ok(began.is_none_or(|began| oldest <= began))
+    };
+    match stuck.await {
+        Ok(false) => true,
+        Ok(true) => {
+            tracing::warn!(
+                host_id,
+                sysid,
+                "a WAL batch from before the newest base backup is not checked yet; no base backup of the cluster is forgotten"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, host_id, sysid, "the unchecked WAL batches cannot be counted; no base backup of the cluster is forgotten");
+            false
+        }
+    }
+}
+
 /// Whether the server has read every snapshot of the stream, so that a base its window does not
 /// need is not needed. A sync adds snapshots before it reads their facts, so it is asked for
 /// first, and the window has to be read after this.
@@ -213,7 +252,7 @@ async fn all_read(state: &AppState, repository_id: &str, host_id: &str, sysid: u
         return false;
     }
     match super::pg_chain::unread_snapshots(state, repository_id, host_id, sysid).await {
-        Ok(0) => true,
+        Ok(0) => none_stuck(state, repository_id, host_id, sysid).await,
         Ok(unread) => {
             tracing::warn!(
                 host_id,

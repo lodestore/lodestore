@@ -874,6 +874,48 @@ async fn retention_instances_unread_snapshots_mean_no_base_is_forgotten() {
     }
 }
 
+/// The check of the batches of timeline 2 is stuck, so nothing tells of it yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_stuck_wal_check_means_no_base_is_forgotten() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        let bases = inst.five_bases().await;
+        let rules = policy("    keepLast: 1\n");
+        let pool = inst.ts.state().db.pool.clone();
+        let newest = T0 + 4 * DAY_MS;
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, policy_name, source, source_ref, state, spec, \
+             queued_at, verify_state) VALUES ('wal-job', 'h1', 'inst', 'wal', $1, 'succeeded', \
+             $2, $3, 'pending')",
+        )
+        .bind(WAL)
+        .bind(Vec::<u8>::new())
+        .bind(newest - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for state in ["pending", "running"] {
+            sqlx::query("UPDATE jobs SET verify_state = $1 WHERE id = 'wal-job'")
+                .bind(state)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(inst.run(&rules, "h1").await.forgot, 0, "[{name}] {state}");
+            assert_eq!(inst.cluster_ids("h1").await, bases, "[{name}] {state}");
+        }
+
+        // one that came after the newest base backup began waits nearly always
+        sqlx::query("UPDATE jobs SET queued_at = $1 WHERE id = 'wal-job'")
+            .bind(newest + 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(inst.run(&rules, "h1").await.forgot > 0, "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retention_instances_no_base_is_forgotten_while_the_catalog_syncs() {
     for backend in backends() {
