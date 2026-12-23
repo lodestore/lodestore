@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lodestore_proto::agent::v1::{Heartbeat, HookFacts, HookScript, Mount, RestoreFacts};
@@ -125,14 +126,16 @@ pub fn hook_facts(paths: &Paths) -> HookFacts {
 
 pub fn restore_facts(paths: &Paths) -> RestoreFacts {
     let settings = AgentSettings::load(paths).restore;
-    RestoreFacts {
-        roots: settings
-            .roots(paths)
+    let text = |roots: Vec<PathBuf>| {
+        roots
             .iter()
             .map(|root| root.to_string_lossy().into_owned())
-            .collect(),
+            .collect()
+    };
+    RestoreFacts {
+        roots: text(settings.roots(paths)),
         allow_in_place: settings.allow_in_place,
-        pitr_roots: Vec::new(),
+        pitr_roots: text(settings.pitr_roots()),
     }
 }
 

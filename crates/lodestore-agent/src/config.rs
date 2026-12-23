@@ -33,13 +33,19 @@ impl RestoreSettings {
             .unwrap_or_else(|| paths.state_dir.join(DEFAULT_GUEST_STAGING_DIR))
     }
 
-    pub fn pitr_roots(&self) -> Vec<PathBuf> {
-        Vec::new()
+    pub fn roots(&self, paths: &Paths) -> Vec<PathBuf> {
+        self.roots_or(paths.state_dir.join(DEFAULT_RESTORE_DIR))
     }
 
-    pub fn roots(&self, paths: &Paths) -> Vec<PathBuf> {
+    /// Where a PostgreSQL cluster may be restored. The default differs from
+    /// [`Self::roots`]: the postgres account cannot enter the state directory.
+    pub fn pitr_roots(&self) -> Vec<PathBuf> {
+        self.roots_or(PITR_ROOT.into())
+    }
+
+    fn roots_or(&self, default: PathBuf) -> Vec<PathBuf> {
         let Some(list) = &self.allowed_restore_roots else {
-            return vec![paths.state_dir.join(DEFAULT_RESTORE_DIR)];
+            return vec![default];
         };
         list.iter()
             .filter(|root| {

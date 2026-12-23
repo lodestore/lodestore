@@ -15814,6 +15814,16 @@
             "format": "int64",
             "description": "Server time of the newest signed snapshot; null when the host has none."
           },
+          "pitr_roots": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Folders the agent restores PostgreSQL clusters into, as it reports them; null when the agent cannot restore a cluster."
+          },
           "repository_id": {
             "type": [
               "string",

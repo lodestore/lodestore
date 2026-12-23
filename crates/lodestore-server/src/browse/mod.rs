@@ -54,22 +54,33 @@ pub struct RestoreHost {
     pub restore_roots: Option<Vec<String>>,
     /// Whether the agent allows restores in place; null when unknown.
     pub allow_in_place: Option<bool>,
+    /// Folders the agent restores PostgreSQL clusters into, as it reports them; null when the agent cannot restore a cluster.
+    pub pitr_roots: Option<Vec<String>>,
 }
 
-fn reported_restore_settings(facts_json: Option<&str>) -> (Option<Vec<String>>, Option<bool>) {
+/// The restore roots, the in-place switch and the cluster roots from the facts of an agent.
+type ReportedRestore = (Option<Vec<String>>, Option<bool>, Option<Vec<String>>);
+
+fn reported_restore_settings(facts_json: Option<&str>) -> ReportedRestore {
     let restore = facts_json
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
         .and_then(|facts| facts.get("restore").cloned());
     let Some(restore) = restore else {
-        return (None, None);
+        return (None, None, None);
     };
-    let roots = restore["roots"].as_array().map(|roots| {
-        roots
-            .iter()
-            .filter_map(|root| root.as_str().map(str::to_string))
-            .collect()
-    });
-    (roots, restore["allow_in_place"].as_bool())
+    let list = |key: &str| {
+        restore[key].as_array().map(|roots| {
+            roots
+                .iter()
+                .filter_map(|root| root.as_str().map(str::to_string))
+                .collect()
+        })
+    };
+    (
+        list("roots"),
+        restore["allow_in_place"].as_bool(),
+        list("pitr_roots"),
+    )
 }
 
 #[derive(Serialize, ToSchema)]
@@ -200,7 +211,7 @@ async fn list_restore_hosts(
             HostStatus::Offline
         };
         let repository_id: String = row.try_get("repository_id")?;
-        let (restore_roots, allow_in_place) =
+        let (restore_roots, allow_in_place, pitr_roots) =
             reported_restore_settings(row.try_get::<Option<String>, _>("facts_json")?.as_deref());
         hosts.push(RestoreHost {
             key: id.clone(),
@@ -217,6 +228,7 @@ async fn list_restore_hosts(
             unverified_count: count(row, "unverified")?,
             restore_roots,
             allow_in_place,
+            pitr_roots,
         });
     }
     let groups = sqlx::query(
@@ -247,6 +259,7 @@ async fn list_restore_hosts(
             unverified_count: count(row, "unverified")?,
             restore_roots: None,
             allow_in_place: None,
+            pitr_roots: None,
         });
     }
     Ok(Json(hosts))
