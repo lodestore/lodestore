@@ -108,7 +108,7 @@ pub struct WalFile {
     pub tli: u32,
     pub segno: Option<u64>,
     pub size: u64,
-    /// As the node says; capped by the verification time when stored.
+    /// As the node says.
     pub mtime_ms: Option<i64>,
     pub digest: [u8; 32],
     /// The timeline in the header of the first page, for segments and `.partial` files.
@@ -494,9 +494,6 @@ pub async fn store_facts(
     match derived {
         Derived::Wal(wal) => {
             for file in &wal.files {
-                let mtime = file
-                    .mtime_ms
-                    .map_or(verified_at_ms, |at| at.min(verified_at_ms));
                 sqlx::query(
                     "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, \
                      kind, tli, segno, size, mtime_ms, digest, page_tli) \
@@ -511,7 +508,9 @@ pub async fn store_facts(
                 .bind(i64::from(file.tli))
                 .bind(file.segno.map(db).transpose()?)
                 .bind(db(file.size)?)
-                .bind(mtime)
+                // Stored as the file says: the model caps what it shows, and needs the time
+                // itself to tell which base ended before a moment.
+                .bind(file.mtime_ms.unwrap_or(i64::MAX))
                 .bind(file.digest.to_vec())
                 .bind(file.page_tli.map(i64::from))
                 .execute(&mut *tx)
@@ -566,7 +565,7 @@ pub async fn store_facts(
                 .bind(i64::from(end.start_tli))
                 .bind(db(end.stop_lsn.0)?)
                 .bind(i64::from(end.stop_tli))
-                .bind(end.stop_time_ms.map(|at| at.min(verified_at_ms)))
+                .bind(end.stop_time_ms)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -1405,7 +1404,7 @@ pub async fn known_cluster(
 }
 
 /// Reads the facts of the signed `postgres-wal` and `postgres-cluster` snapshots of a repository
-/// that have none, as after a rebuild of the catalog. The time of a segment is capped by the
+/// that have none, as after a rebuild of the catalog. The window caps the time of a segment by the
 /// time the server signed, which the rebuilt row carries, as when the facts were first read.
 /// Stops when the verification budget is spent; the rest waits for the next pass.
 pub async fn backfill(state: &AppState, repository_id: &str) -> anyhow::Result<u64> {

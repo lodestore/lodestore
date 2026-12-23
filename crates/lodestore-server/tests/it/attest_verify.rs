@@ -4260,7 +4260,7 @@ async fn attest_verify_pg_wal_batch_that_breaks_the_layout_is_not_signed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn attest_verify_pg_wal_mtime_is_capped_by_the_signed_time() {
+async fn attest_verify_pg_wal_mtime_is_kept_and_its_batch_has_the_signed_time() {
     for backend in backends() {
         let env = Env::new(&backend).await;
         env.upgrade().await;
@@ -4289,12 +4289,10 @@ async fn attest_verify_pg_wal_mtime_is_capped_by_the_signed_time() {
         .await
         .unwrap();
         let (mtime, cap): (i64, i64) = (row.get("mtime_ms"), row.get("verified_at_ms"));
-        assert!(
-            mtime <= cap,
-            "a time a day ahead stays below the signed time"
-        );
-        assert!(mtime > cap - 3_600_000, "the cap is what holds it");
+        assert_eq!(mtime / 1000, day, "what the file says, a day ahead");
         assert!(cap <= now_ms());
+        let (facts, _) = env.loaded().await;
+        assert_eq!(facts.batches[0].time_cap_ms, cap, "what the window caps by");
         env.ts.stop().await;
     }
 }
@@ -5014,23 +5012,11 @@ async fn attest_verify_pg_facts_return_after_a_rebuild_with_the_signed_time() {
         assert_eq!(facts.bases.len(), 1);
         assert_eq!(index.bases, vec![base.clone()]);
         assert_eq!(facts.batches.len(), 1, "the unsigned batch has no facts");
-        let row =
-            sqlx::query("SELECT MAX(mtime_ms) AS latest FROM pg_wal_files WHERE snapshot_id = $1")
-                .bind(&batch)
-                .fetch_one(env.pool())
-                .await
-                .unwrap();
-        let latest: i64 = row.get("latest");
-        assert!(
-            latest <= signed,
-            "the time is capped by the signed {signed}, not by now: {latest}"
-        );
-        assert!(
-            latest > signed - 3_600_000,
-            "the cap is what holds a time a day ahead"
-        );
         assert_eq!(facts.batches[0].time_cap_ms, signed);
-        assert_eq!(first.0.segments.len(), facts.segments.len());
+        assert_eq!(
+            first.0.segments, facts.segments,
+            "the times as the files say"
+        );
 
         assert_eq!(
             pg_chain::backfill(env.ts.state(), &env.repo).await.unwrap(),

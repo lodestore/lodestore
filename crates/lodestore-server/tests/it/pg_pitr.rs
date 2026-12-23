@@ -9,7 +9,7 @@ use crate::pg_window::{
     Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_facts, wal_file,
 };
 
-use lodestore_format::pg_physical::{Lsn, walfile_name};
+use lodestore_format::pg_physical::{Lsn, backup_file_name, walfile_name};
 use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::LocalFsStore;
@@ -22,7 +22,7 @@ use lodestore_proto::agent::v1::{
     JobAccepted, JobFinished, JobOutcome, JobPhase, JobPhaseKind, JobRejected, PgPitrAction,
     PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind, RestoreSpec, RestoreStats,
 };
-use lodestore_server::catalog::pg_chain::{self, BaseFacts, Derived};
+use lodestore_server::catalog::pg_chain::{self, BackupRow, BaseFacts, Derived, WalFacts, WalFile};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
@@ -370,6 +370,71 @@ async fn pg_pitr_an_lsn_target_queues_a_job_with_its_plan() {
             (2, 2),
             "[{name}] the plan goes with the job"
         );
+        env.pg.ts.stop().await;
+    }
+}
+
+/// Bases at segments 3 and 7 of a source whose clock is ahead of the server's: the second backup
+/// ended at minute 7 of its clock, and the batch with its end was verified at 5:30 of the server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_base_that_ended_after_the_moment_is_not_taken() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = env(&backend).await;
+        let first = cluster_base(&env.pg, 3, 1).await;
+        let second = cluster_base(&env.pg, 7, 1).await;
+        let minute = |n: u64| T0 + i64::try_from(n).unwrap() * 60_000;
+        for (id, segs, verified_at) in [
+            ("c1".repeat(32), 3..=8, T0 + 330_000),
+            ("c2".repeat(32), 9..=10, T0 + 86_400_000),
+        ] {
+            let source = format!("postgres-wal/{SYSID}");
+            snapshot_row(&env.pg.ts, &env.pg.repo, &env.pg.host.id, &id, &source, T0).await;
+            let backups = [3, 7]
+                .into_iter()
+                .filter(|segno| segs.contains(segno))
+                .map(|segno| BackupRow {
+                    name: backup_file_name(1, Lsn(start_in(segno)), SEG),
+                    digest: [segno as u8; 32],
+                    start_lsn: Lsn(start_in(segno)),
+                    start_tli: 1,
+                    stop_lsn: Lsn(start_in(segno) + 0x200),
+                    stop_tli: 1,
+                    stop_time_ms: Some(minute(segno)),
+                })
+                .collect();
+            let files = segs
+                .map(|segno| WalFile {
+                    mtime_ms: Some(minute(segno)),
+                    ..wal_file(&walfile_name(1, segno, SEG), [segno as u8; 32])
+                })
+                .collect();
+            let derived = Derived::Wal(WalFacts {
+                sysid: SYSID,
+                files,
+                histories: Vec::new(),
+                backups,
+            });
+            let state = env.pg.ts.state();
+            pg_chain::store_facts(
+                state,
+                &env.pg.repo,
+                &env.pg.host.id,
+                &id,
+                verified_at,
+                &derived,
+            )
+            .await
+            .unwrap();
+        }
+
+        for (time, base) in [
+            ("2026-06-01T12:06:40Z", &first),
+            ("2026-06-01T12:07:01Z", &second),
+        ] {
+            let job = env.accepted(json!({ "kind": "time", "time": time })).await;
+            assert_eq!(env.spec(&job).await.snapshot_id, *base, "[{name}] {time}");
+        }
         env.pg.ts.stop().await;
     }
 }

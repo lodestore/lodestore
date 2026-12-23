@@ -8,7 +8,9 @@
 //! plus the time at which a batch was verified. Nothing an agent claims about
 //! a file can widen the window: the time of a segment is capped by the
 //! verification time of its batch, and the shape of the chain comes from
-//! names and positions only.
+//! names and positions only. A base is chosen for a moment by the times as
+//! they were written, without the cap: a cap would make a base with a clock
+//! ahead of the server's look older than the commits it holds.
 //!
 //! The model is deliberately conservative. A segment `s` on target timeline
 //! `T` needs the file with the exact name on the newest timeline of the path
@@ -42,6 +44,8 @@ pub struct BatchFact {
 
 /// A segment file of a batch. `page_tli` is the timeline in the header of
 /// its first page, which the server read itself; 0 when it is not known.
+/// `mtime_ms` is what the file says, not capped, and `i64::MAX` when it says
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentFact {
     pub tli: u32,
@@ -61,7 +65,8 @@ pub struct HistoryFact {
     pub batch: u32,
 }
 
-/// A `.backup` file of a batch.
+/// A `.backup` file of a batch. `stop_time_ms` is what the file says, not
+/// capped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupEndFact {
     pub name: String,
@@ -117,6 +122,9 @@ pub struct TimelineInfo {
 /// `start_lsn` when the interval promises no position target: the backup
 /// stopped on a segment boundary and the segment after it, or the one after
 /// that, is not in the archive.
+///
+/// The times are capped by the verification times. With a source clock ahead
+/// of the server's, a moment soon after `start_time_ms` is not accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interval {
     pub tli: u32,
@@ -267,6 +275,8 @@ pub enum TargetRefusal {
 struct Seg {
     segno: u64,
     label: i64,
+    /// The latest time a copy of the file gives, not capped.
+    closed_ms: i64,
     conflict: bool,
     /// 0 when copies with one digest disagree on it.
     page_tli: u32,
@@ -282,6 +292,8 @@ struct EndInfo {
     stop: Lsn,
     stop_tli: u32,
     stop_time_ms: Option<i64>,
+    /// The latest a copy of `.backup` gives, not capped.
+    raw_stop_time_ms: Option<i64>,
     conflict: bool,
 }
 
@@ -295,17 +307,6 @@ struct BaseInfo {
     broken: bool,
 }
 
-impl BaseInfo {
-    /// The time the backup ended, or the time of the base when `.backup` does
-    /// not say.
-    fn end_time_ms(&self) -> i64 {
-        self.end
-            .as_ref()
-            .and_then(|e| e.stop_time_ms)
-            .unwrap_or(self.time_ms)
-    }
-}
-
 /// One timeline of the path to a target: it serves the segments from
 /// `begin_seg` to the begin of the next element, and the positions from
 /// `begin` to `exit`.
@@ -314,6 +315,14 @@ struct PathElem {
     begin: Lsn,
     begin_seg: u64,
     exit: Option<Lsn>,
+}
+
+/// When a base backup ended.
+struct Ended {
+    /// To show, to the second and capped by the verification times.
+    shown_ms: i64,
+    /// The first moment no commit inside the base can be later than.
+    from_ms: i64,
 }
 
 struct Run {
@@ -459,24 +468,25 @@ impl Index {
         known.remove(&0);
         let known: BTreeSet<u32> = known.into_iter().take(MAX_TIMELINES).collect();
 
-        let mut raw: Vec<(u32, u64, [u8; 32], i64, u32)> = facts
+        let mut raw: Vec<(u32, u64, [u8; 32], i64, u32, i64)> = facts
             .segments
             .iter()
             .filter(|s| known.contains(&s.tli) && segno_fits(s.segno, seg_size))
             .map(|s| {
                 let label = s.mtime_ms.min(cap(s.batch));
-                (s.tli, s.segno, s.digest, label, s.page_tli)
+                (s.tli, s.segno, s.digest, label, s.page_tli, s.mtime_ms)
             })
             .collect();
         raw.sort_unstable();
         let mut segs: BTreeMap<u32, Vec<Seg>> = BTreeMap::new();
-        for (i, &(tli, segno, digest, label, page_tli)) in raw.iter().enumerate() {
+        for (i, &(tli, segno, digest, label, page_tli, mtime_ms)) in raw.iter().enumerate() {
             let list = segs.entry(tli).or_default();
             match list.last_mut() {
                 Some(last) if last.segno == segno => {
                     // Sorted, so copies that differ sit next to each other.
                     last.conflict |= raw[i - 1].2 != digest;
                     last.label = last.label.min(label);
+                    last.closed_ms = last.closed_ms.max(mtime_ms);
                     if last.page_tli != page_tli {
                         last.page_tli = 0;
                     }
@@ -484,6 +494,7 @@ impl Index {
                 _ => list.push(Seg {
                     segno,
                     label,
+                    closed_ms: mtime_ms,
                     conflict: false,
                     page_tli,
                 }),
@@ -526,6 +537,7 @@ impl Index {
                                 stop: e.stop_lsn,
                                 stop_tli: e.stop_tli,
                                 stop_time_ms,
+                                raw_stop_time_ms: e.stop_time_ms,
                                 conflict: false,
                             },
                             e.digest,
@@ -541,6 +553,7 @@ impl Index {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     };
+                    info.raw_stop_time_ms = info.raw_stop_time_ms.max(e.stop_time_ms);
                 }
             }
         }
@@ -659,15 +672,37 @@ impl Index {
         })
     }
 
+    fn seg(&self, tli: u32, segno: u64) -> Option<&Seg> {
+        let list = self.segs.get(&tli)?;
+        let i = list.binary_search_by_key(&segno, |s| s.segno).ok()?;
+        list.get(i)
+    }
+
+    /// When the backup of `b` ended, on the line of `path`. PostgreSQL closes
+    /// the segment with the end of a backup before it writes the time into
+    /// `.backup`, cut down to the second, so the two agree. The time of the
+    /// file has no zone; the text in `.backup` has one that can be misread.
+    /// The later of the two counts.
+    fn ended(&self, b: &BaseInfo, path: &[PathElem]) -> Option<Ended> {
+        let end = b.end.as_ref()?;
+        let last = end_segment(end.stop, self.seg_size)?;
+        let seg = self
+            .seg(b.start_tli, last)
+            .or_else(|| self.seg(tli_for(path, last), last))?;
+        let raw = end.raw_stop_time_ms.unwrap_or(b.time_ms);
+        let shown = end.stop_time_ms.unwrap_or(b.time_ms);
+        Some(Ended {
+            shown_ms: shown.max(seg.label.saturating_sub(999)),
+            from_ms: raw
+                .saturating_add(1000)
+                .max(seg.closed_ms.saturating_add(1)),
+        })
+    }
+
     fn missing_name(&self, path: &[PathElem], segno: u64) -> (GapReason, String) {
         let at = elem_for(path, segno);
         let tli = tli_for(path, segno);
-        let seg = self.segs.get(&tli).and_then(|list| {
-            list.binary_search_by_key(&segno, |s| s.segno)
-                .ok()
-                .and_then(|i| list.get(i))
-        });
-        let reason = match seg {
+        let reason = match self.seg(tli, segno) {
             Some(s) if s.conflict => GapReason::Conflict,
             Some(s) if !page_fits(path, at, segno, s.page_tli) => GapReason::TimelineMismatch,
             _ => GapReason::MissingSegment,
@@ -773,7 +808,10 @@ impl Index {
                 let before_last = seg_start(run.last.saturating_sub(1), self.seg_size);
                 stop.max(before_last.unwrap_or(stop))
             };
-            let start_time_ms = self.bases[bi].end_time_ms();
+            let base = &self.bases[bi];
+            let start_time_ms = self
+                .ended(base, &path)
+                .map_or(base.time_ms, |ended| ended.shown_ms);
             series.push(at);
             let end_time_ms = start_time_ms.max(run.last_label);
             intervals.push(Interval {
@@ -1017,6 +1055,9 @@ pub fn plan_target(
     if eval.intervals.is_empty() {
         return Err(TargetRefusal::BaseNotRestorable);
     }
+    let ended = |b: &BaseInfo| ix.ended(b, &eval.path);
+    // Whether the base of a series holds no commit after `t`.
+    let ended_by = |b: &BaseInfo, t: i64| ended(b).is_some_and(|e| e.from_ms <= t);
     // The interval, and so the series, the target lies in.
     let k = match *target {
         Target::Lsn(x) => {
@@ -1031,18 +1072,24 @@ pub fn plan_target(
             k
         }
         Target::Time(t) => {
-            // A backup says when it ended to the second, cut down.
-            let began = |i: &Interval| i.start_time_ms.saturating_add(1000) <= t;
-            let held = eval
-                .intervals
+            let began: BTreeSet<usize> = ix
+                .bases
                 .iter()
-                .enumerate()
-                .filter(|(_, i)| began(i) && t <= i.end_time_ms)
-                .max_by_key(|(_, i)| i.start_time_ms);
-            match held {
-                Some((k, _)) => k,
+                .zip(&eval.applic)
+                .filter_map(|(b, a)| match *a {
+                    Applic::Restorable(run) if ended_by(b, t) => Some(run),
+                    _ => None,
+                })
+                .collect();
+            let begun = |k: usize| eval.series.get(k).is_some_and(|run| began.contains(run));
+            let last = |wanted: &dyn Fn(usize, &Interval) -> bool| {
+                let mut found = eval.intervals.iter().enumerate();
+                found.rfind(|&(k, i)| wanted(k, i)).map(|(k, _)| k)
+            };
+            match last(&|k, i| begun(k) && t <= i.end_time_ms) {
+                Some(k) => k,
                 None => {
-                    let k = eval.intervals.iter().rposition(began);
+                    let k = last(&|k, _| begun(k));
                     return Err(beyond(eval, k.ok_or(TargetRefusal::OutsideWindow)?));
                 }
             }
@@ -1072,7 +1119,7 @@ pub fn plan_target(
     let base = match *target {
         Target::Lsn(x) => restorable.filter(|&(_, stop)| stop <= x).max_by_key(newest),
         Target::Time(t) => restorable
-            .filter(|(b, _)| b.end_time_ms().saturating_add(1000) <= t)
+            .filter(|(b, _)| ended_by(b, t))
             .max_by_key(newest),
         Target::Name => restorable.min_by_key(newest),
         Target::Latest { .. } | Target::Immediate => restorable.max_by_key(newest),
@@ -1083,7 +1130,7 @@ pub fn plan_target(
         Target::Immediate => (
             end_segment(stop_lsn, ix.seg_size).ok_or(TargetRefusal::BaseNotRestorable)?,
             stop_lsn,
-            base.end_time_ms(),
+            ended(base).map_or(base.time_ms, |e| e.shown_ms),
         ),
         _ => (run.last, interval.end_lsn, interval.end_time_ms),
     };

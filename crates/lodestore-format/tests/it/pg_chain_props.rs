@@ -988,6 +988,7 @@ fn digest(tli: u32, segno: u64, version: u8) -> [u8; 32] {
     d
 }
 
+#[derive(Clone)]
 struct Fx {
     h: Hostile,
 }
@@ -1726,7 +1727,7 @@ fn plan_latest_cases() {
     );
     assert_eq!(gap.name, walfile_name(1, 15, SEG));
     assert_eq!(gap.before_lsn, at(19, 0));
-    let plan = fx.plan(&[(1, 18)], None, Target::Time(2000)).unwrap();
+    let plan = fx.plan(&[(1, 18)], None, Target::Time(12_000)).unwrap();
     assert_eq!(plan.files, names(1, 10..=14));
 }
 
@@ -1737,21 +1738,22 @@ fn plan_time_immediate_and_name_cases() {
     fx.segs(1, 10..=20)
         .base(0, 1, at(10, 100), at(11, 200))
         .base(1, 1, at(13, 100), at(13, 200));
-    fx.h.facts.bases[1].time_ms = 5000;
-    for t in [10, 1009] {
+    fx.h.facts.backup_ends[0].stop_time_ms = Some(11_000);
+    fx.h.facts.backup_ends[1].stop_time_ms = Some(13_000);
+    for t in [11_000, 11_999] {
         assert_eq!(
             fx.plan(&[], None, Target::Time(t)),
             Err(TargetRefusal::OutsideWindow),
             "first second of the window: {t}"
         );
     }
-    let plan = fx.plan(&[], None, Target::Time(1010)).unwrap();
+    let plan = fx.plan(&[], None, Target::Time(12_000)).unwrap();
     assert_eq!(plan.base, 0, "first second of the window");
     assert_eq!(plan.files, names(1, 10..=20));
     assert_eq!(plan.min_end_lsn, at(11, 200));
     // The newest base that ended a second before the moment.
-    assert_eq!(fx.plan(&[], None, Target::Time(5999)).unwrap().base, 0);
-    let plan = fx.plan(&[], None, Target::Time(6000)).unwrap();
+    assert_eq!(fx.plan(&[], None, Target::Time(13_999)).unwrap().base, 0);
+    let plan = fx.plan(&[], None, Target::Time(14_000)).unwrap();
     assert_eq!((plan.base, plan.min_end_lsn), (1, at(13, 200)));
     assert_eq!(fx.planned(&plan, None), Reached::Yes);
     assert_eq!(
@@ -1763,7 +1765,7 @@ fn plan_time_immediate_and_name_cases() {
     let plan = fx.plan(&[], None, Target::Immediate).unwrap();
     assert_eq!((plan.base, plan.files.clone()), (1, names(1, 13..=13)));
     assert_eq!((plan.min_end_lsn, plan.end_lsn), (at(13, 200), at(13, 200)));
-    assert_eq!(plan.end_time_ms, 5000);
+    assert_eq!(plan.end_time_ms, 13_000);
     assert_eq!(fx.planned(&plan, None), Reached::Yes);
 
     // Name: the earliest base of the last series, though there is a newer one,
@@ -1788,6 +1790,84 @@ fn plan_time_immediate_and_name_cases() {
     assert_eq!(fx.plan(&[], None, Target::Time(17_000)).unwrap().base, 1);
 }
 
+/// Two bases on one line; the second backup ended at 1600 s, its segment was
+/// closed then too. The batch with both was verified at 1060 s, the later WAL
+/// at 1500 s: the clock of the source is ahead.
+fn clock_ahead() -> Fx {
+    let mut fx = Fx::new();
+    fx.h.facts.batches[0].time_cap_ms = 1_060_000;
+    fx.h.facts.batches[1].time_cap_ms = 1_500_000;
+    for segno in 10..=15 {
+        let closed = if segno <= 11 { 500_000 } else { 1_600_000 };
+        fx.seg(1, segno, 0, 0, closed);
+    }
+    for segno in 16..=20 {
+        fx.seg(1, segno, 0, 1, 1_700_000);
+    }
+    fx.base(0, 1, at(10, 100), at(11, 200))
+        .base(1, 1, at(15, 100), at(15, 200));
+    fx.h.facts.backup_ends[0].stop_time_ms = Some(500_000);
+    fx.h.facts.backup_ends[1].stop_time_ms = Some(1_600_000);
+    fx
+}
+
+#[test]
+fn a_base_that_ended_after_the_moment_is_not_taken() {
+    let taken = |fx: &Fx, t: i64| fx.plan(&[], None, Target::Time(t)).map(|plan| plan.base);
+    // The cap makes the second base look 540 s older than it is.
+    let fx = clock_ahead();
+    let w = fx.window(None);
+    assert_eq!(
+        (w.intervals[0].start_time_ms, w.intervals[0].end_time_ms),
+        (500_000, 1_500_000),
+        "the shown times stay capped"
+    );
+    assert_eq!(taken(&fx, 1_360_000), Ok(0), "a source clock ahead");
+
+    // `STOP TIME` in a zone that reads three hours early.
+    let mut fx = clock_ahead();
+    for batch in &mut fx.h.facts.batches {
+        batch.time_cap_ms = 100_000_000;
+    }
+    fx.h.facts.backup_ends[1].stop_time_ms = Some(1_600_000 - 3 * 3_600_000);
+    assert_eq!(taken(&fx, 1_360_000), Ok(0), "a misread zone");
+    assert_eq!(
+        taken(&fx, 1_600_000),
+        Ok(0),
+        "the moment the segment closed"
+    );
+    assert_eq!(taken(&fx, 1_600_001), Ok(1), "after the segment closed");
+    fx.h.facts.backup_ends[1].stop_time_ms = None;
+    fx.h.facts.bases[1].time_ms = 900_000;
+    assert_eq!(taken(&fx, 1_360_000), Ok(0), "no STOP TIME");
+
+    // The only base: a refusal, and the window starts where a target does.
+    fx.h.facts.bases.remove(0);
+    assert_eq!(taken(&fx, 1_360_000), Err(TargetRefusal::OutsideWindow));
+    assert_eq!(fx.window(None).intervals[0].start_time_ms, 1_599_001);
+
+    // The segment closes just before the time is taken, which is then cut to
+    // the second: the first second after the backup is all that is lost.
+    let mut fx = clock_ahead();
+    for batch in &mut fx.h.facts.batches {
+        batch.time_cap_ms = 100_000_000;
+    }
+    for s in &mut fx.h.facts.segments {
+        if s.segno == 15 {
+            s.mtime_ms = 1_600_998;
+        }
+    }
+    assert_eq!(taken(&fx, 1_600_999), Ok(0));
+    assert_eq!(taken(&fx, 1_601_000), Ok(1), "right after an honest backup");
+
+    // Copies that differ in time, and a file that says no time.
+    for time in [1_650_000, i64::MAX] {
+        let mut fx = fx.clone();
+        fx.seg(1, 15, 0, 1, time);
+        assert_eq!(taken(&fx, 1_640_000), Ok(0), "a later copy: {time}");
+    }
+}
+
 /// The segment every fork of the line cases is in.
 const FORK_SEG: u64 = 12;
 
@@ -1806,7 +1886,7 @@ fn every_target() -> [Target; 5] {
     [
         latest(),
         Target::Immediate,
-        Target::Time(2000),
+        Target::Time(8000),
         Target::Lsn(at(7, 0)),
         Target::Name,
     ]
@@ -1997,7 +2077,7 @@ fn plan_accepted_line_cases() {
 
     let mut fx = line(14);
     fx.segs(1, 16..=20);
-    let plan = fx.plan(&[], None, Target::Time(2000)).unwrap();
+    let plan = fx.plan(&[], None, Target::Time(8000)).unwrap();
     assert_eq!(plan.files, names(1, 5..=14), "one line with a hole");
 
     let mut fx = line(11);
