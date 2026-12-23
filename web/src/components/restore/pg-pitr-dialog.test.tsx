@@ -35,6 +35,7 @@ globalThis.ResizeObserver ??= class {
 };
 
 const ID = "db010000-0000-4000-8000-000000000000";
+const PITR_ROOT = "/var/lib/lodestore-pitr";
 /** The end of the fixture window, cut to the minute. */
 const END = at(18, 11, 59);
 
@@ -82,11 +83,13 @@ const restoreTarget = (id: string, hostname: string): RestoreHost => ({
 	repository_name: "main",
 	snapshot_count: 1,
 	unverified_count: 0,
+	pitr_roots: [PITR_ROOT],
 });
 
 async function open(
 	options: {
 		window?: RecoveryWindowDto | number;
+		hosts?: RestoreHost[];
 		post?: () => Response | Promise<Response>;
 	} = {},
 ) {
@@ -105,10 +108,12 @@ async function open(
 			} as HostSources),
 		),
 		http.get("/api/v1/restore/hosts", () =>
-			HttpResponse.json([
-				restoreTarget("host-db-02", "db-02"),
-				restoreTarget(ID, "db-01"),
-			]),
+			HttpResponse.json(
+				options.hosts ?? [
+					restoreTarget("host-db-02", "db-02"),
+					restoreTarget(ID, "db-01"),
+				],
+			),
 		),
 		http.post("/api/v1/restores/postgres-pitr", async ({ request }) => {
 			posts.push((await request.json()) as PgPitrBody);
@@ -617,6 +622,155 @@ describe("a forked window", { timeout: 30_000 }, () => {
 		await waitFor(() => expect(button(opened, "Next")).toBeEnabled());
 		expect(timeline(opened)).toBeNull();
 		expect(opened.view.queryByText(HINT)).toBeNull();
+	});
+});
+
+async function toDestination(opened: Opened) {
+	await waitFor(() => expect(button(opened, "Next")).toBeEnabled());
+	await opened.user.click(button(opened, "Next"));
+	await waitFor(() =>
+		expect(opened.view.getByRole("combobox")).toHaveTextContent("db-0"),
+	);
+}
+
+async function pickHost(opened: Opened, name: string) {
+	await opened.user.click(opened.view.getByRole("combobox"));
+	await opened.user.click(
+		await screen.findByRole("option", { name: new RegExp(name) }),
+	);
+}
+
+const folder = ({ view }: Opened) => view.getByLabelText("Data folder");
+const port = ({ view }: Opened) => view.getByLabelText("Port");
+const fill = (field: HTMLElement, value: string) =>
+	fireEvent.change(field, { target: { value } });
+
+/** db-01, the source, with these folders; db-02 keeps the default one. */
+const hostsWith = (
+	roots: string[] | null,
+	other: Partial<RestoreHost> = {},
+): RestoreHost[] => [
+	{ ...restoreTarget(ID, "db-01"), pitr_roots: roots },
+	{ ...restoreTarget("host-db-02", "db-02"), ...other },
+];
+
+const ONLY_SRV =
+	"This host allows restores only inside /srv. Enter a folder there.";
+
+describe("the destination on step 2", { timeout: 30_000 }, () => {
+	it("sends the folder, the port and the host and names them", async () => {
+		const opened = await open();
+		const { view, user, posts } = opened;
+		await toDestination(opened);
+		expect(folder(opened)).toHaveAccessibleDescription(
+			`Leave empty for a new folder under ${PITR_ROOT}. Another folder must be empty and inside ${PITR_ROOT}.`,
+		);
+		expect(port(opened)).toHaveAccessibleDescription(
+			"Leave empty to use the first free port from 15432.",
+		);
+		expect(port(opened)).toHaveAttribute("inputmode", "numeric");
+
+		await pickHost(opened, "db-02");
+		fill(folder(opened), `${PITR_ROOT}/copy`);
+		fill(port(opened), "15500");
+		await user.click(button(opened, "Next"));
+		const steps = within(view.getByRole("list")).getAllByRole("listitem");
+		expect(steps[0]).toHaveTextContent(`into ${PITR_ROOT}/copy on db-02.`);
+		expect(steps[2]).toHaveTextContent(
+			"Starts PostgreSQL on port 15500 with archive_mode = off",
+		);
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(1));
+		expect(posts[0]).toMatchObject({
+			target_host_id: "host-db-02",
+			directory: `${PITR_ROOT}/copy`,
+			port: 15500,
+		});
+	});
+
+	it.each([
+		["srv/pitr", "Enter an absolute path, like /srv/pitr."],
+		["/srv/my pitr", "spelled"],
+		["/srv/../etc", "spelled"],
+		["/srv/pitr/", "spelled"],
+		[`/srv/${"a".repeat(84)}`, "spelled"],
+		["/etc/pitr", "Enter a new folder inside /srv."],
+		["/srv", "Enter a new folder inside /srv."],
+		["/srvx/a", "Enter a new folder inside /srv."],
+	])("refuses the folder %s", async (value, said) => {
+		const opened = await open({ hosts: hostsWith(["/srv"]) });
+		await toDestination(opened);
+		fill(folder(opened), value);
+		expect(folder(opened)).toHaveAttribute("aria-invalid", "true");
+		expect(folder(opened)).toHaveAccessibleDescription(
+			said === "spelled"
+				? 'Use letters, digits, ".", "_", "-" and "/" without "..", at most 88 characters.'
+				: said,
+		);
+		expect(button(opened, "Next")).toBeDisabled();
+		fill(folder(opened), `/srv/${"a".repeat(83)}`);
+		expect(button(opened, "Next")).toBeEnabled();
+	});
+
+	it.each([
+		"80",
+		"abc",
+		"65536",
+		"15432.5",
+	])("refuses the port %s", async (value) => {
+		const opened = await open();
+		await toDestination(opened);
+		fill(port(opened), value);
+		expect(port(opened)).toHaveAccessibleDescription(
+			"Enter a port from 1024 to 65535.",
+		);
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it("needs a folder where the host does not allow the default one", async () => {
+		const opened = await open({ hosts: hostsWith(["/srv"]) });
+		const { user } = opened;
+		await toDestination(opened);
+		expect(folder(opened)).toHaveAccessibleDescription(ONLY_SRV);
+		expect(button(opened, "Next")).toBeDisabled();
+
+		// Another host says its own, and what was typed stays.
+		fill(folder(opened), "/srv/pitr");
+		expect(button(opened, "Next")).toBeEnabled();
+		await pickHost(opened, "db-02");
+		expect(folder(opened)).toHaveValue("/srv/pitr");
+		expect(folder(opened)).toHaveAccessibleDescription(
+			`Enter a new folder inside ${PITR_ROOT}.`,
+		);
+		fill(folder(opened), "");
+		expect(button(opened, "Next")).toBeEnabled();
+		await user.click(button(opened, "Next"));
+		expect(dialogText(opened)).toContain(`a new folder under ${PITR_ROOT}`);
+	});
+
+	it.each([
+		[[], "Restores are turned off on db-01 by allowed_restore_roots."],
+		[null, "Update the agent on db-01 to restore a PostgreSQL cluster to it."],
+	])("says why nothing restores onto a host: %j", async (roots, said) => {
+		const opened = await open({ hosts: hostsWith(roots) });
+		await toDestination(opened);
+		expect(opened.view.getByRole("combobox")).toHaveAccessibleDescription(said);
+		expect(button(opened, "Next")).toBeDisabled();
+		await pickHost(opened, "db-02");
+		expect(dialogText(opened)).not.toContain(said);
+		expect(button(opened, "Next")).toBeEnabled();
+	});
+
+	it("refuses a host of another repository", async () => {
+		const opened = await open({
+			hosts: hostsWith([PITR_ROOT], { repository_id: "repo-2" }),
+		});
+		await toDestination(opened);
+		await pickHost(opened, "db-02");
+		expect(opened.view.getByRole("combobox")).toHaveAccessibleDescription(
+			"db-02 writes to another repository. Pick a host of the same repository.",
+		);
+		expect(button(opened, "Next")).toBeDisabled();
 	});
 });
 
