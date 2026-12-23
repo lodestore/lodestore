@@ -11,9 +11,11 @@ use crate::pg_window::{
 
 use lodestore_format::pg_physical::{Lsn, walfile_name};
 use lodestore_format::repo::Repository;
+use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::writer::Writer;
-use lodestore_format::{index::hex32, pb};
+use lodestore_format::{index::hex32, index::parse_hex32, pb};
+use lodestore_policy::{BackupPolicy, parse_yaml};
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
 use lodestore_proto::agent::v1::restore_spec::Target;
 use lodestore_proto::agent::v1::{
@@ -21,6 +23,7 @@ use lodestore_proto::agent::v1::{
     PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind, RestoreSpec, RestoreStats,
 };
 use lodestore_server::catalog::pg_chain;
+use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
 use prost::Message;
@@ -1372,6 +1375,211 @@ async fn pg_pitr_the_plan_of_a_job_goes_when_the_job_ends() {
             assert_eq!(env.info(&job).await["target_kind"], "latest", "[{name}]");
             // one dispatched job per host: leave room for the next
             set("succeeded").await;
+        }
+        env.pg.ts.stop().await;
+    }
+}
+
+impl Env {
+    async fn forget(&self, snapshot: &str) -> ForgetOutcome {
+        forget_snapshot(self.pg.ts.state(), &self.pg.repo, snapshot)
+            .await
+            .unwrap()
+    }
+
+    /// Whether the manifest of the snapshot is in the storage.
+    fn stored(&self, snapshot: &str) -> bool {
+        let key = snapshot_object_key(&parse_hex32(snapshot).unwrap());
+        self.pg.ts.local_repo_root("main").join(key).exists()
+    }
+
+    async fn count(&self, table: &str, snapshot: &str) -> i64 {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) AS n FROM {table} WHERE id = $1"
+        )))
+        .bind(snapshot)
+        .fetch_one(&self.pg.ts.state().db.pool)
+        .await
+        .unwrap()
+        .get("n")
+    }
+
+    async fn set_state(&self, job: &str, state: &str) {
+        sqlx::query("UPDATE jobs SET state = $1 WHERE id = $2")
+            .bind(state)
+            .bind(job)
+            .execute(&self.pg.ts.state().db.pool)
+            .await
+            .unwrap();
+    }
+
+    /// The refusal of a forget: its code and its words.
+    async fn kept(&self, snapshot: &str) -> (&'static str, String) {
+        match self.forget(snapshot).await {
+            ForgetOutcome::Refused { code, reason } => (code, reason),
+            other => panic!("{snapshot} was not kept: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_the_base_of_an_active_restore_is_not_forgotten() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        let s = stream(&mut env).await;
+        let job = env.accepted(json!({ "kind": "latest" })).await;
+        assert!(env.stored(&s.base), "[{name}]");
+
+        for state in ["queued", "assigned", "running"] {
+            env.set_state(&job, state).await;
+            let (code, reason) = env.kept(&s.base).await;
+            assert_eq!(code, "snapshot_in_use", "[{name}] {state}");
+            assert!(reason.contains(&job), "[{name}] {state}: {reason}");
+            assert_eq!(env.count("snapshots", &s.base).await, 1, "[{name}]");
+            assert_eq!(env.count("forgotten_snapshots", &s.base).await, 0);
+            assert!(env.stored(&s.base), "[{name}] {state}");
+        }
+
+        let deleter = env.pg.token(&["snapshots:delete"]).await;
+        let url = format!("{}/api/v1/snapshots/{}", env.pg.ts.rest_url(), s.base);
+        let response = deleter.delete(&url).send().await.unwrap();
+        assert_eq!(response.status(), 409, "[{name}]");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "snapshot_in_use", "[{name}]");
+        assert!(body["message"].as_str().unwrap().contains(&job), "{body}");
+
+        // another base of the cluster is nobody's business
+        let other = cluster_base(&env.pg, 7, 1).await;
+        assert_eq!(env.forget(&other).await, ForgetOutcome::Deleted, "[{name}]");
+
+        // cleanup waits for a restore that reads this repository
+        let record: String = sqlx::query("SELECT restore_json FROM jobs WHERE id = $1")
+            .bind(&job)
+            .fetch_one(&env.pg.ts.state().db.pool)
+            .await
+            .unwrap()
+            .get("restore_json");
+        let record: Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["source_repository_id"], env.pg.repo, "[{name}]");
+
+        env.set_state(&job, "succeeded").await;
+        assert_eq!(
+            env.forget(&s.base).await,
+            ForgetOutcome::Deleted,
+            "[{name}]"
+        );
+        assert!(!env.stored(&s.base), "[{name}]");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_retention_keeps_the_base_a_restore_needs_and_forgets_the_others() {
+    let policy: BackupPolicy = parse_yaml(
+        "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: inst\n\
+         spec:\n  repository: main\n  selector:\n    matchLabels:\n      env: test\n  \
+         paths:\n    - /data\n  retention:\n      keepLast: 1\n",
+    )
+    .unwrap();
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        // the oldest base starts the window and the two newest are the floor: retention keeps
+        // those anyway, and forgets the two between them
+        let oldest = env.pg.base(3, 1, T0 - 3_600_000).await;
+        let needed = cluster_base(&env.pg, 4, 1).await;
+        let middle = env.pg.base(6, 1, T0 + 1_800_000).await;
+        env.pg.base(8, 1, T0 + 3_600_000).await;
+        env.pg.base(9, 1, T0 + 5_400_000).await;
+        let ends = [3, 4, 6, 8, 9].map(|segno| (start_in(segno), start_in(segno) + 0x200));
+        env.pg.wal(1, &[3, 4, 5, 6, 7, 8, 9, 10], &ends).await;
+        let target = json!({ "kind": "lsn", "lsn": lsn(5 * SEG) });
+        let job = env.accepted(target).await;
+        assert_eq!(env.spec(&job).await.snapshot_id, needed, "[{name}]");
+
+        let host = env.pg.host.id.clone();
+        let pool = &env.pg.ts.state().db.pool;
+        insert_job(pool, "backup-1", &host, "manual", "succeeded", now_ms()).await;
+        let run = async || {
+            run_for_pair(env.pg.ts.state(), &policy, &host, "backup-1")
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(run().await.forgot, 1, "[{name}]");
+        assert_eq!(env.count("snapshots", &needed).await, 1, "[{name}]");
+        assert_eq!(env.count("snapshots", &middle).await, 0, "[{name}]");
+        assert_eq!(env.count("snapshots", &oldest).await, 1, "[{name}]");
+        let note: String = sqlx::query(
+            "SELECT message FROM job_events WHERE job_id = 'backup-1' AND kind = 'snapshot_in_use'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get("message");
+        assert!(
+            note.starts_with(&format!("Kept snapshot {needed}: ")),
+            "[{name}] {note}"
+        );
+        assert!(note.contains(&job), "[{name}] {note}");
+
+        env.set_state(&job, "failed").await;
+        assert_eq!(run().await.forgot, 1, "[{name}]");
+        assert_eq!(env.count("snapshots", &needed).await, 0, "[{name}]");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_restore_that_cannot_be_read_holds_every_base() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        let s = stream(&mut env).await;
+        let job = env.accepted(json!({ "kind": "latest" })).await;
+        sqlx::query("UPDATE jobs SET restore_json = '{}' WHERE id = $1")
+            .bind(&job)
+            .execute(&env.pg.ts.state().db.pool)
+            .await
+            .unwrap();
+
+        let (code, reason) = env.kept(&s.base).await;
+        assert_eq!(code, "snapshot_in_use", "[{name}]");
+        assert!(reason.contains(&job), "[{name}] {reason}");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_base_forgotten_while_a_restore_is_asked_for_leaves_no_job() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        env.pg.wal(1, &[3, 4, 5], &[END]).await;
+        // the delay moves the forget across the planning of the request
+        for delay in 0..16 {
+            let base = cluster_base(&env.pg, 3, 1).await;
+            let body = env.body(json!({ "kind": "lsn", "lsn": lsn(4 * SEG), "timeline": 1 }));
+            let forget = async {
+                tokio::time::sleep(Duration::from_millis(delay * 2)).await;
+                env.forget(&base).await
+            };
+            let ((status, response), outcome) = tokio::join!(env.post(&body), forget);
+
+            if status == 201 {
+                let job = response["job_id"].as_str().unwrap().to_owned();
+                assert_eq!(env.spec(&job).await.snapshot_id, base, "[{name}]");
+                assert!(
+                    matches!(outcome, ForgetOutcome::Refused { .. }),
+                    "[{name}] after {delay}: a queued restore lost its base: {outcome:?}"
+                );
+                assert!(env.stored(&base), "[{name}]");
+                env.set_state(&job, "succeeded").await;
+                assert_eq!(env.forget(&base).await, ForgetOutcome::Deleted);
+            } else {
+                assert_eq!(outcome, ForgetOutcome::Deleted, "[{name}] {response}");
+            }
         }
         env.pg.ts.stop().await;
     }
