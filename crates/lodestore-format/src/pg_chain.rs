@@ -2285,6 +2285,107 @@ pub mod oracle {
         known
     }
 
+    /// A commit record of the source, at the clock of the source.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Commit {
+        pub tli: u32,
+        pub lsn: Lsn,
+        pub time_ms: i64,
+    }
+
+    /// Gives a chain the times one source would have written and returns its
+    /// commits. The clock of the source goes forward along every line. A
+    /// segment is closed at its end or by the last backup that stops in it,
+    /// and its file says so; a few copies say later or nothing. `STOP TIME` is
+    /// cut to the second and often read in a wrong zone or not at all. The
+    /// server verified the batches by a clock of its own, often far behind.
+    pub fn keep_time(h: &mut Hostile, seed: u64) -> Vec<Commit> {
+        const HOUR: i64 = 3_600_000;
+        let mut r = Rng(seed ^ 0x3C6E_F372_FE94_F82B);
+        let seg_size = h.facts.seg_size;
+        let clock = |tli: u32, lsn: Lsn| {
+            let ms = u128::from(lsn.0) * 60_000 / u128::from(seg_size);
+            1_700_000_000_000 + i64::try_from(ms).unwrap_or(0) + i64::from(tli) * 5_000
+        };
+        let mut closed: BTreeMap<(u32, u64), Lsn> = BTreeMap::new();
+        for e in &h.facts.backup_ends {
+            let last = segno_of(Lsn(e.stop_lsn.0.saturating_sub(1)), seg_size);
+            let slot = closed.entry((e.start_tli, last)).or_insert(e.stop_lsn);
+            *slot = (*slot).max(e.stop_lsn);
+        }
+        let closed_at = |tli: u32, segno: u64| {
+            let end = seg_start(segno + 1, seg_size).unwrap_or(Lsn(0));
+            closed.get(&(tli, segno)).copied().unwrap_or(end)
+        };
+
+        let mut commits = Vec::new();
+        let mut commit = |tli: u32, lsn: Lsn| {
+            commits.push(Commit {
+                tli,
+                lsn,
+                time_ms: clock(tli, lsn),
+            });
+        };
+        let mut top = 0;
+        for s in &mut h.facts.segments {
+            let start = seg_start(s.segno, seg_size).unwrap_or(Lsn(0));
+            let end = closed_at(s.tli, s.segno);
+            top = top.max(clock(s.tli, end));
+            for _ in 0..r.below(3) {
+                commit(s.tli, Lsn(start.0 + r.below(end.0.saturating_sub(start.0))));
+            }
+            s.mtime_ms = match r.below(100) {
+                0..5 => clock(s.tli, end) + r.below(HOUR as u64) as i64,
+                5..8 => i64::MAX,
+                _ => clock(s.tli, end),
+            };
+        }
+        for b in &mut h.facts.batches {
+            b.time_cap_ms = if r.chance(50) {
+                top + r.below(60_000) as i64
+            } else {
+                clock(1, Lsn(0)) + r.below(top.abs_diff(clock(1, Lsn(0)))) as i64
+            };
+        }
+        for e in &mut h.facts.backup_ends {
+            if r.chance(70) {
+                commit(e.start_tli, Lsn(e.stop_lsn.0.saturating_sub(8)));
+            }
+            if r.chance(50) {
+                commit(e.start_tli, Lsn(e.start_lsn.0.saturating_sub(8)));
+            }
+            let stop = clock(e.start_tli, e.stop_lsn);
+            let stop = stop - stop.rem_euclid(1000);
+            let zone = HOUR * (1 + r.below(3) as i64);
+            e.stop_time_ms = match r.below(100) {
+                0..15 => Some(stop - zone),
+                15..25 => Some(stop + zone),
+                25..35 => None,
+                _ => Some(stop),
+            };
+        }
+        for b in &mut h.facts.bases {
+            b.time_ms = clock(b.start_tli, b.start_lsn);
+        }
+        commits
+    }
+
+    /// The commits whose changes are in the files of `base` when a recovery
+    /// begins, or before the redo point: those on the line of `target_tli`
+    /// before the end of the backup.
+    pub fn commits_in_base<'a>(
+        histories: &[(u32, Vec<HistoryEntry>)],
+        commits: &'a [Commit],
+        end: &BackupEndFact,
+        target_tli: u32,
+    ) -> Vec<&'a Commit> {
+        let tles = expected_tles(histories, target_tli).unwrap_or_default();
+        commits
+            .iter()
+            .filter(|c| c.lsn < end.stop_lsn && tli_of_point(&tles, c.lsn) == Some(c.tli))
+            .collect()
+    }
+
     fn r_time(t0: i64, id: u32, batch: u32, version: u64) -> Option<i64> {
         match (u64::from(id) + u64::from(batch) + version) % 3 {
             0 => None,

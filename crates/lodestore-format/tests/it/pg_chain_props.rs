@@ -9,8 +9,12 @@
 //!
 //! The comparison is at the level of segments: a record longer than a segment
 //! is not modelled, and the times of a window are the closing times of
-//! segments, not of commits. The oracle knows neither commit times nor the
-//! names of restore points, so for a target by time or by name only the
+//! segments, not of commits. For a target by time the generator gives the
+//! source a clock, commits before and after the redo point of every base, wrong
+//! zones in `STOP TIME` and a server clock that is behind, and no commit inside
+//! the base of an accepted plan is later than the target. The clock of the
+//! source is taken not to go back during a base backup. The oracle does not
+//! know the names of restore points, so for a target by name only the
 //! consistency of the base and the completeness of the files are checked.
 //! What a real PostgreSQL does is checked by the tests of the agent and the
 //! end-to-end tests.
@@ -20,8 +24,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use lodestore_format::pg_chain::oracle::{
-    Hostile, Reached, SegFlags, bend_lines, chain_from_seed, files_of, histories_of,
-    reaches_consistency, reaches_lsn, replay_end,
+    Hostile, Reached, SegFlags, bend_lines, chain_from_seed, commits_in_base, files_of,
+    histories_of, keep_time, reaches_consistency, reaches_lsn, replay_end,
 };
 use lodestore_format::pg_chain::{
     BackupEndFact, BaseFact, BaseStateKind, BatchFact, ChainFacts, Gap, GapReason, HistoryFact,
@@ -1048,6 +1052,108 @@ fn pg_chain_plan_agrees_with_recovery_oracle() {
             get(counter) >= floor,
             "the generator stopped producing `{name}`: {}",
             tally.line()
+        );
+    }
+}
+
+#[derive(Default)]
+struct TimeTally {
+    accepted: AtomicUsize,
+    /// A newer base that ended before the target by the capped `STOP TIME`
+    /// holds a later commit.
+    dodged: AtomicUsize,
+    /// The latest commit in the base taken is from before its redo point.
+    before_redo: AtomicUsize,
+}
+
+fn check_time_seed(seed: u64, tally: &TimeTally) {
+    let mut h = chain_from_seed(seed);
+    let known = bend_lines(&mut h, seed);
+    let commits = keep_time(&mut h, seed);
+    let facts = &h.facts;
+    let histories = histories_of(&h);
+    let cap = |batch: u32| {
+        let of = facts.batches.iter().find(|b| b.id == batch);
+        of.map_or(0, |b| b.time_cap_ms)
+    };
+
+    let mut times: BTreeSet<i64> = BTreeSet::new();
+    let mut around = |t: i64| times.extend([t - 1, t, t + 1]);
+    commits.iter().for_each(|c| around(c.time_ms));
+    for e in &facts.backup_ends {
+        for stop in e.stop_time_ms.into_iter() {
+            around(stop + 1000);
+            around(stop.min(cap(e.batch)) + 1000);
+        }
+    }
+    for s in facts.segments.iter().filter(|s| s.mtime_ms < i64::MAX) {
+        around(s.mtime_ms);
+    }
+
+    for timeline in std::iter::once(None).chain(all_tlis(facts).into_iter().map(Some)) {
+        for &t in &times {
+            let Ok(plan) = plan_target(facts, &known, timeline, &Target::Time(t)) else {
+                continue;
+            };
+            let ctx = format!("seed {seed}, timeline {timeline:?}, time {t}");
+            bump(&tally.accepted);
+            let inside = |base: &BaseFact| match end_of(facts, base) {
+                EndLookup::One(end) => commits_in_base(&histories, &commits, end, plan.timeline),
+                _ => Vec::new(),
+            };
+            let base = facts.bases.iter().find(|b| b.id == plan.base).unwrap();
+            let held = inside(base);
+            if let Some(late) = held.iter().find(|c| c.time_ms > t) {
+                panic!("{ctx}: base {} already holds {late:?}", base.id);
+            }
+            if held
+                .iter()
+                .max_by_key(|c| c.time_ms)
+                .is_some_and(|c| c.lsn < base.checkpoint_lsn)
+            {
+                bump(&tally.before_redo);
+            }
+            let tempting = facts.bases.iter().any(|b| {
+                let EndLookup::One(end) = end_of(facts, b) else {
+                    return false;
+                };
+                let shown = end.stop_time_ms.unwrap_or(b.time_ms).min(cap(end.batch));
+                b.start_tli == base.start_tli
+                    && end.stop_lsn > plan.stop_lsn
+                    && shown + 1000 <= t
+                    && inside(b).iter().any(|c| c.time_ms > t)
+            });
+            if tempting {
+                bump(&tally.dodged);
+            }
+        }
+    }
+}
+
+#[test]
+/// A restore to a moment starts from a base without a single commit after the
+/// moment, whatever the clocks of the source and the server and the zone of
+/// `STOP TIME` are: PostgreSQL cannot take such a commit back and would stop at
+/// the next one as if nothing was wrong.
+fn pg_chain_time_plan_holds_no_later_commit() {
+    let tally = TimeTally::default();
+    runner(512)
+        .run(&any::<u64>(), |seed| {
+            check_time_seed(seed, &tally);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    let counters = [
+        ("accepted", &tally.accepted, 1000),
+        ("dodged", &tally.dodged, 50),
+        ("before_redo", &tally.before_redo, 50),
+    ];
+    for (name, counter, floor) in counters {
+        println!("pg_chain_props time counters: {name}={}", get(counter));
+        assert!(
+            get(counter) >= floor,
+            "the generator stopped producing `{name}`: {}",
+            get(counter)
         );
     }
 }
