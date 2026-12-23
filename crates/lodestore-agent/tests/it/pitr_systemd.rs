@@ -37,7 +37,7 @@ pub(crate) fn port_base() -> u16 {
 /// switches the sandbox of every service off. Masked for our units only, so
 /// that the machine behaves like a host; the agent refuses to restore with it
 /// in place.
-fn unmask_sandbox() {
+pub(crate) fn unmask_sandbox() {
     const DROP_IN: &str = "zzz-lxc-service.conf";
     if !Path::new("/run/systemd/system/service.d")
         .join(DROP_IN)
@@ -54,7 +54,7 @@ fn unmask_sandbox() {
     command(&["systemctl", "daemon-reload"]);
 }
 
-fn command(argv: &[&str]) -> String {
+pub(crate) fn command(argv: &[&str]) -> String {
     let out = Command::new(argv[0]).args(&argv[1..]).output().unwrap();
     assert!(
         out.status.success(),
@@ -64,7 +64,7 @@ fn command(argv: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn postgres_ids() -> (u32, u32) {
+pub(crate) fn postgres_ids() -> (u32, u32) {
     let id = |flag| command(&["id", flag, "postgres"]).parse().unwrap();
     (id("-u"), id("-g"))
 }

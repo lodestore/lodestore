@@ -37,6 +37,8 @@ pub(crate) enum ClientError {
     Missing,
     #[error("the newest database client installed here ({found}) is older than the server")]
     TooOld { found: String },
+    #[error("{0}")]
+    NoServer(String),
 }
 
 impl ClientError {
@@ -44,6 +46,7 @@ impl ClientError {
         match self {
             ClientError::Missing => "db_client_missing",
             ClientError::TooOld { .. } => "db_client_too_old",
+            ClientError::NoServer(_) => "pitr_no_server_binaries",
         }
     }
 }
@@ -71,6 +74,13 @@ impl PgClients {
     pub(crate) fn psql(&self) -> PathBuf {
         self.dir.join("psql")
     }
+}
+
+/// The server programs a restored cluster is run with.
+#[derive(Debug, Clone)]
+pub(crate) struct PgServerBin {
+    pub dir: PathBuf,
+    pub major: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +230,72 @@ pub(crate) async fn pg_clients(
         }),
         None => Err(ClientError::Missing),
     }
+}
+
+/// The server programs of exactly `major`: `postgres`, `pg_controldata`,
+/// `psql` and, with `needs_waldump`, `pg_waldump`.
+pub(crate) async fn pg_server_bin(
+    roots: &ClientRoots,
+    major: u32,
+    needs_waldump: bool,
+) -> Result<PgServerBin, ClientError> {
+    let mut tools = vec!["postgres", "pg_controldata", "psql"];
+    if needs_waldump {
+        tools.push("pg_waldump");
+    }
+    let mut found = Vec::new();
+    let mut no_waldump = None;
+    for (_, dir) in pg_candidates(roots) {
+        if !dir.join("postgres").exists() {
+            continue;
+        }
+        // Nothing here runs before it is known that only root can change it.
+        let untrusted = trusted(&dir, roots.owner, true).err().or_else(|| {
+            tools
+                .iter()
+                .map(|tool| dir.join(tool))
+                .filter(|path| path.exists())
+                .find_map(|path| trusted(&path, roots.owner, false).err())
+        });
+        if let Some(why) = untrusted {
+            tracing::warn!(dir = %dir.display(), "ignoring the PostgreSQL programs here: {why}");
+            continue;
+        }
+        let text = version_text(&dir.join("postgres")).await;
+        let Some(version) = text
+            .as_deref()
+            .and_then(|t| t.split_once("(PostgreSQL) "))
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+        else {
+            continue;
+        };
+        found.push(format!("{version} in {}", dir.display()));
+        if leading_number(version) != Some(major) {
+            continue;
+        }
+        match tools.iter().find(|tool| !dir.join(tool).exists()) {
+            None => return Ok(PgServerBin { dir, major }),
+            Some(&"pg_waldump") => no_waldump = Some(dir),
+            Some(_) => {}
+        }
+    }
+    if let Some(dir) = no_waldump {
+        return Err(ClientError::NoServer(format!(
+            "{} has no pg_waldump, which a restore to the end of the archive needs. It is in \
+             the package postgresql-contrib (from the PostgreSQL repository: \
+             postgresql{major}-contrib). Other targets work without it.",
+            dir.display()
+        )));
+    }
+    let found = if found.is_empty() {
+        "none".to_string()
+    } else {
+        found.join(", ")
+    };
+    Err(ClientError::NoServer(format!(
+        "PostgreSQL {major} server programs owned by root were not found on this host (found: \
+         {found}). Install the PostgreSQL {major} server packages."
+    )))
 }
 
 /// The version a server announces as major and minor; MariaDB prefixes its
@@ -414,6 +490,61 @@ mod tests {
         pg(&root, "usr/bin", &banner("16.4"));
         let picked = pg_clients(&roots(&root), 16, 0).await.unwrap();
         assert_eq!((picked.major, picked.dir), (16, root.join("usr/bin")));
+    }
+
+    fn server(root: &Path, relative: &str, version: &str, tools: &[&str]) -> PathBuf {
+        let dir = bin_dir(root, relative);
+        for tool in tools {
+            let banner = format!("echo '{tool} (PostgreSQL) {version} (Debian {version}-1)'");
+            script(&dir, tool, &banner);
+        }
+        dir
+    }
+
+    const TOOLS: [&str; 4] = ["postgres", "pg_controldata", "psql", "pg_waldump"];
+
+    #[tokio::test]
+    async fn pg_server_bin_takes_only_the_major_of_the_cluster_from_trusted_programs() {
+        let (_tmp, root) = tempdir();
+        let roots = roots(&root);
+        let refused = |error: ClientError| {
+            assert_eq!(error.code(), "pitr_no_server_binaries");
+            error.to_string()
+        };
+        let text = refused(pg_server_bin(&roots, 16, false).await.unwrap_err());
+        assert!(text.contains("none"), "{text}");
+
+        server(&root, "usr/lib/postgresql/17/bin", "17.1", &TOOLS);
+        let text = refused(pg_server_bin(&roots, 16, false).await.unwrap_err());
+        assert!(text.contains("17.1") && text.contains("16"), "{text}");
+
+        let dir = server(&root, "usr/lib/postgresql/16/bin", "16.4", &TOOLS);
+        let found = pg_server_bin(&roots, 16, true).await.unwrap();
+        assert_eq!((found.major, &found.dir), (16, &dir));
+
+        let program = dir.join("pg_controldata");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o775)).unwrap();
+        refused(pg_server_bin(&roots, 16, false).await.unwrap_err());
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stranger = ClientRoots {
+            owner: euid() + 1,
+            ..roots
+        };
+        refused(pg_server_bin(&stranger, 16, false).await.unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn pg_server_bin_needs_pg_waldump_only_when_asked() {
+        let (_tmp, root) = tempdir();
+        let roots = roots(&root);
+        server(&root, "usr/pgsql-16/bin", "16.4", &TOOLS[..3]);
+        assert_eq!(pg_server_bin(&roots, 16, false).await.unwrap().major, 16);
+        let error = pg_server_bin(&roots, 16, true).await.unwrap_err();
+        assert_eq!(error.code(), "pitr_no_server_binaries");
+        let text = error.to_string();
+        for part in ["pg_waldump", "postgresql-contrib", "postgresql16-contrib"] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     fn my(root: &Path, dump: &str, client: &str, banner: &str) {

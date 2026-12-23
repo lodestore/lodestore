@@ -1,0 +1,1119 @@
+//! A restored PostgreSQL cluster: its directory, its configuration and its
+//! first start, on a real PostgreSQL under a real systemd.
+
+#[cfg(target_os = "linux")]
+mod real {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use lodestore_agent::jobs::pg_pitr::config::{argv_settings, settings};
+    use lodestore_agent::jobs::pg_pitr::launch::{Cluster, Launch, Systemd, unit_name};
+    use lodestore_agent::jobs::pg_pitr::layout::{
+        Account, PitrDir, Place, control_data, finish_layout, seal,
+    };
+    use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTarget, PgPitrTargetKind};
+
+    use crate::db_pg::{PgOptions, TempPg, newest_bin};
+    use crate::pitr_systemd::{command, port_base, postgres_ids, unmask_sandbox};
+    use crate::update_systemd::{StopOnDrop, systemd_root};
+
+    /// The point a restore point of `Source` is named by.
+    const NAMED: &str = r"it's a \ point";
+
+    fn dir_in_var_lib(prefix: &str) -> tempfile::TempDir {
+        // Not under /tmp: a unit has a private one.
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in("/var/lib")
+            .unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// A cluster with a tablespace that archives its WAL, and a base backup
+    /// of it laid out as a snapshot holds one.
+    struct Source {
+        pg: TempPg,
+        dir: tempfile::TempDir,
+        oid: String,
+        /// Rows 1..=3 are committed before this point, row 4 after it.
+        mark: String,
+        /// The segment that holds row 5, after the last one a restore to
+        /// `mark` needs.
+        tail: String,
+    }
+
+    impl Source {
+        fn new() -> Source {
+            let dir = dir_in_var_lib("lodestore-pitr-source");
+            let (archive, space) = (dir.path().join("archive"), dir.path().join("ts"));
+            let stage = dir.path().join("stage");
+            for path in [&archive, &space, &stage] {
+                fs::create_dir(path).unwrap();
+                chown(path, Some(65534), Some(65534)).unwrap();
+            }
+            let pg = TempPg::start_with(PgOptions {
+                settings: vec![
+                    "archive_mode=on".into(),
+                    format!("archive_command=cp %p {}/%f", archive.display()),
+                    "autovacuum=off".into(),
+                ],
+                ..Default::default()
+            });
+            let run = |sql: &str| pg.psql("postgres", sql);
+            run(&format!(
+                "CREATE TABLESPACE ts LOCATION '{}'",
+                space.display()
+            ));
+            run("CREATE TABLE t (x int) TABLESPACE ts");
+            let oid = run("SELECT oid FROM pg_tablespace WHERE spcname = 'ts'");
+            let (uid, gid) = pg.account_ids().unwrap();
+            let status = Command::new(newest_bin().join("pg_basebackup"))
+                .arg("-h")
+                .arg(&pg.socket_dir)
+                .args(["-p", &pg.port.to_string(), "-U", &pg.account])
+                .args(["--checkpoint=fast", "--wal-method=none", "-D"])
+                .arg(stage.join("data"))
+                .arg("-T")
+                .arg(format!(
+                    "{}={}",
+                    space.display(),
+                    stage.join("tablespaces").join(&oid).display()
+                ))
+                .env_clear()
+                .env("LC_ALL", "C")
+                .current_dir("/")
+                .uid(uid)
+                .gid(gid)
+                .status()
+                .unwrap();
+            assert!(status.success(), "pg_basebackup failed");
+            // A snapshot keeps no link, and the map at its root.
+            fs::remove_file(stage.join("data/pg_tblspc").join(&oid)).unwrap();
+            fs::write(
+                stage.join("tablespace_map"),
+                format!("{oid} {}\n", space.display()),
+            )
+            .unwrap();
+
+            run("INSERT INTO t VALUES (1), (2), (3)");
+            let mark = run("SELECT pg_current_wal_insert_lsn()");
+            run(&format!("SELECT pg_create_restore_point($n${NAMED}$n$)"));
+            run("INSERT INTO t VALUES (4)");
+            run("SELECT pg_switch_wal()");
+            run("INSERT INTO t VALUES (5)");
+            let tail = run("SELECT pg_walfile_name(pg_current_wal_lsn())");
+            run("SELECT pg_switch_wal()");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !archive.join(&tail).is_file() {
+                assert!(Instant::now() < deadline, "{tail} was not archived");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            command(&[
+                "cp",
+                "-a",
+                archive.to_str().unwrap(),
+                stage.join("wal").to_str().unwrap(),
+            ]);
+            run("CHECKPOINT");
+            Source {
+                pg,
+                dir,
+                oid,
+                mark,
+                tail,
+            }
+        }
+
+        fn stage(&self) -> PathBuf {
+            self.dir.path().join("stage")
+        }
+
+        fn target(&self, kind: PgPitrTargetKind, action: PgPitrAction) -> PgPitrTarget {
+            PgPitrTarget {
+                major: 0,
+                timeline: 1,
+                kind: kind as i32,
+                action: action as i32,
+                lsn: self.mark.clone(),
+                name: NAMED.into(),
+                ..Default::default()
+            }
+        }
+
+        /// Everything a copy could change of the source: its tablespace and
+        /// its archive.
+        fn untouched(&self) -> Vec<(PathBuf, u64, i64, i64)> {
+            let mut seen = Vec::new();
+            for top in ["archive", "ts"] {
+                walk(&self.dir.path().join(top), &mut seen);
+            }
+            seen.sort();
+            seen
+        }
+    }
+
+    fn walk(path: &Path, seen: &mut Vec<(PathBuf, u64, i64, i64)>) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        seen.push((path.into(), meta.len(), meta.mtime(), meta.mtime_nsec()));
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                walk(&entry.unwrap().path(), seen);
+            }
+        }
+    }
+
+    fn account() -> Account {
+        let (uid, gid) = postgres_ids();
+        Account {
+            name: "postgres".into(),
+            uid,
+            gid,
+        }
+    }
+
+    /// One restored copy: `<dir>` filled from the stage, not yet sealed.
+    struct Copy {
+        base: tempfile::TempDir,
+        place: Place,
+        dir: PitrDir,
+        launch_unit: String,
+        superuser: String,
+        _stop: (StopOnDrop, StopOnDrop),
+    }
+
+    impl Copy {
+        /// `n` tells the copies of one test process apart; `tune` sees the
+        /// files as the restore left them.
+        fn new(source: &Source, n: u64, tune: impl FnOnce(&Path)) -> Copy {
+            unmask_sandbox();
+            let base = dir_in_var_lib("lodestore-pitr-copy");
+            let path = base.path().join("roots/copy");
+            fs::create_dir(base.path().join("state")).unwrap();
+            let dir = PitrDir::create(&path, &account()).unwrap();
+            let stage = source.stage();
+            let from = ["data", "tablespaces", "wal", "tablespace_map"].map(|p| stage.join(p));
+            let status = Command::new("cp")
+                .arg("-a")
+                .args(from)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            tune(&path);
+            let tail = (u64::from(std::process::id()) << 8) | n;
+            let unit = unit_name(&format!("00000000-0000-7000-8000-{tail:012x}")).unwrap();
+            let stop = (
+                StopOnDrop(unit.clone()),
+                StopOnDrop(format!("{unit}-probe")),
+            );
+            Copy {
+                base,
+                place: Place {
+                    dir: path,
+                    port: port_base() + n as u16,
+                    account: account(),
+                    bin: newest_bin(),
+                },
+                dir,
+                launch_unit: unit,
+                superuser: source.pg.account.clone(),
+                _stop: stop,
+            }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.place.dir.join(rel)
+        }
+
+        /// `finish_layout`, `pg_controldata` as postgres, the settings and
+        /// `seal`: the launch of what that leaves.
+        async fn seal(&self, target: &PgPitrTarget) -> Launch {
+            finish_layout(&self.dir, &self.place).unwrap();
+            let control = control_data(&self.place).await.unwrap();
+            // `pg_controldata` runs as postgres, which can change nothing yet.
+            let data = self.path("data").display().to_string();
+            for script in [
+                format!("touch {data}/new"),
+                format!("touch {data}/global/new"),
+                format!("echo x >> {data}/global/pg_control"),
+                format!("echo x >> {data}/PG_VERSION"),
+            ] {
+                assert!(denied_to_postgres(&script), "{script}");
+            }
+            let all = settings(target, &self.place, &control);
+            seal(&self.dir, &self.place, &all).unwrap();
+            Launch {
+                unit: self.launch_unit.clone(),
+                dir: self.place.dir.clone(),
+                bin_dir: self.place.bin.clone(),
+                account: "postgres".into(),
+                hidden: self.base.path().join("state"),
+                settings: argv_settings(&all, target.kind()),
+                systemd: Systemd::default(),
+            }
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.path("postgres.log")).unwrap_or_default()
+        }
+
+        fn psql(&self, sql: &str) -> Result<String, String> {
+            let out = Command::new(self.place.bin.join("psql"))
+                .args(["-X", "-qAt", "-d", "postgres", "-U", &self.superuser])
+                .arg("-h")
+                .arg(self.path("run"))
+                .args(["-p", &self.place.port.to_string(), "-c", sql])
+                .output()
+                .unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+            if out.status.success() {
+                Ok(text(&out.stdout))
+            } else {
+                Err(text(&out.stderr))
+            }
+        }
+
+        fn query(&self, sql: &str) -> String {
+            self.psql(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}\n{}", self.log()))
+        }
+
+        fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}:\n{}", self.log());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Whether `script` run by the account `postgres` fails.
+    fn denied_to_postgres(script: &str) -> bool {
+        !Command::new("runuser")
+            .args(["-u", "postgres", "--", "sh", "-c", script])
+            .current_dir("/")
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// What `postgres` must not be able to swap, before and during replay.
+    fn assert_postgres_cannot_swap(copy: &Copy) {
+        let dir = copy.place.dir.display().to_string();
+        let segment = fs::read_dir(copy.path("wal"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for script in [
+            format!("rm -f {dir}/postgres.log"),
+            format!("ln -sfn /etc/passwd {dir}/postgres.log"),
+            format!("echo x >> {dir}/postgres.log"),
+            format!("ln -sfn /etc/passwd {}", segment.display()),
+            format!("echo x >> {}", segment.display()),
+            format!("mv {dir} {dir}.moved"),
+            format!("mv {dir}/data {dir}/data.moved"),
+            format!("mv {dir}/run {dir}/run.moved"),
+            format!("echo x >> {dir}/hba.conf"),
+            format!("touch {dir}/new"),
+        ] {
+            assert!(denied_to_postgres(&script), "{script}");
+        }
+        let mut through_descriptor = vec![0; 1 << 20];
+        let read = std::os::unix::fs::FileExt::read_at(copy.dir.log(), &mut through_descriptor, 0)
+            .unwrap();
+        let by_path = fs::read(copy.path("postgres.log")).unwrap();
+        assert!(by_path.starts_with(&through_descriptor[..read]));
+        assert_eq!(
+            copy.dir.log().metadata().unwrap().ino(),
+            fs::metadata(copy.path("postgres.log")).unwrap().ino()
+        );
+    }
+
+    fn owner_and_mode(path: &Path) -> (u32, u32, u32) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        (meta.uid(), meta.gid(), meta.mode() & 0o7777)
+    }
+
+    fn assert_layout(copy: &Copy, oid: &str) {
+        let (uid, gid) = postgres_ids();
+        for (rel, want) in [
+            ("", (0, gid, 0o710)),
+            ("data", (uid, gid, 0o700)),
+            ("data/global", (uid, gid, 0o700)),
+            ("data/global/pg_control", (uid, gid, 0o600)),
+            ("data/postgresql.auto.conf", (uid, gid, 0o600)),
+            ("data/recovery.signal", (uid, gid, 0o600)),
+            ("data/tablespace_map", (uid, gid, 0o600)),
+            ("tablespaces", (uid, gid, 0o700)),
+            (&format!("tablespaces/{oid}"), (uid, gid, 0o700)),
+            ("run", (uid, gid, 0o700)),
+            ("wal", (0, gid, 0o750)),
+            ("hba.conf", (0, gid, 0o640)),
+            ("ident.conf", (0, gid, 0o640)),
+            ("postgres.log", (0, 0, 0o600)),
+        ] {
+            assert_eq!(owner_and_mode(&copy.path(rel)), want, "{rel:?}");
+        }
+        for entry in fs::read_dir(copy.path("wal")).unwrap() {
+            assert_eq!(owner_and_mode(&entry.unwrap().path()), (0, gid, 0o640));
+        }
+    }
+
+    /// The settings the source could have, all of which the copy must not
+    /// follow.
+    fn hostile_config(dir: &Path, source_data: &Path) {
+        let marker = |name: &str| format!("touch {}/run/{name}", dir.display());
+        let append = |rel: &str, text: String| {
+            let path = dir.join(rel);
+            let old = fs::read_to_string(&path).unwrap();
+            fs::write(path, format!("{old}\n{text}")).unwrap();
+        };
+        append(
+            "data/postgresql.conf",
+            format!(
+                "log_error_verbosity = verbose\n\
+                 log_timezone = 'Asia/Tokyo'\n\
+                 unix_socket_group = 'lodestore_no_such_group'\n\
+                 max_standby_archive_delay = -1\n\
+                 max_wal_size = 20GB\n\
+                 include '/nonexistent.conf'\n\
+                 data_directory = '{}'\n\
+                 listen_addresses = '*'\n\
+                 port = 5432\n\
+                 ssl = on\n\
+                 recovery_target_time = '2000-01-01 00:00:00+00'\n\
+                 archive_cleanup_command = '{}'\n\
+                 recovery_end_command = '{}'\n\
+                 primary_conninfo = 'host=127.0.0.1'\n\
+                 synchronous_standby_names = '*'\n",
+                source_data.display(),
+                marker("cleanup"),
+                marker("end"),
+            ),
+        );
+        append(
+            "data/postgresql.auto.conf",
+            format!(
+                "archive_mode = 'on'\narchive_command = '{}'\ninclude '/nonexistent2.conf'\n",
+                marker("archive")
+            ),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root and systemd as PID 1"]
+    async fn pitr_systemd_layout_starts_an_isolated_copy_at_the_mark() {
+        if !systemd_root() {
+            return;
+        }
+        let source = Source::new();
+        let copy = Copy::new(&source, 1, |dir| hostile_config(dir, source.pg.data_dir()));
+        let before = source.untouched();
+        let target = source.target(PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+        let launch = copy.seal(&target).await;
+        assert_layout(&copy, &source.oid);
+        assert_postgres_cannot_swap(&copy);
+
+        let cluster = Cluster::start(&launch).await.unwrap();
+        copy.wait_until("the copy does not pause", || {
+            copy.psql("SELECT pg_is_wal_replay_paused()").as_deref() == Ok("t")
+        });
+        assert_eq!(
+            copy.query("SELECT string_agg(x::text, ',' ORDER BY x) FROM t"),
+            "1,2,3"
+        );
+        let setting = |name: &str| {
+            copy.query(&format!(
+                "SELECT reset_val FROM pg_settings WHERE name = '{name}'"
+            ))
+        };
+        let run = copy.path("run").display().to_string();
+        for (name, want) in [
+            ("archive_mode", "off"),
+            ("archive_command", ""),
+            ("archive_library", ""),
+            ("archive_cleanup_command", ""),
+            ("recovery_end_command", ""),
+            ("primary_conninfo", ""),
+            ("synchronous_standby_names", ""),
+            ("external_pid_file", ""),
+            ("ssl", "off"),
+            ("listen_addresses", "localhost"),
+            ("unix_socket_directories", run.as_str()),
+            ("max_logical_replication_workers", "0"),
+            ("max_standby_archive_delay", "30000"),
+            ("max_wal_size", "1024"),
+            ("log_error_verbosity", "default"),
+        ] {
+            assert_eq!(setting(name), want, "{name}");
+        }
+        assert_eq!(
+            fs::read_link(copy.path("data/pg_tblspc").join(&source.oid)).unwrap(),
+            copy.path("tablespaces").join(&source.oid)
+        );
+        assert_postgres_cannot_swap(&copy);
+        cluster.stop().await.unwrap();
+
+        let log = copy.log();
+        assert!(log.contains("pausing at the end of recovery"), "{log}");
+        assert!(!log.contains("00000:"), "verbose lines:\n{log}");
+        for line in log.lines().filter(|l| l.contains(" LOG: ")) {
+            assert!(line.contains(" UTC ["), "{line}");
+        }
+        for marker in ["archive", "cleanup", "end"] {
+            assert!(!copy.path("run").join(marker).exists(), "{marker} ran");
+        }
+        assert_eq!(source.untouched(), before);
+        assert_eq!(source.pg.psql("postgres", "SELECT count(*) FROM t"), "5");
+
+        // A restart by hand reads the files alone and stays isolated.
+        for (name, want) in [
+            ("archive_mode", "off"),
+            ("archive_command", ""),
+            ("archive_cleanup_command", ""),
+            ("recovery_end_command", ""),
+            ("synchronous_standby_names", ""),
+        ] {
+            let printed = command(&[
+                "runuser",
+                "-u",
+                "postgres",
+                "--",
+                copy.place.bin.join("postgres").to_str().unwrap(),
+                "-C",
+                name,
+                "-D",
+                copy.path("data").to_str().unwrap(),
+            ]);
+            assert_eq!(printed, want, "{name}");
+        }
+    }
+
+    /// A cluster made by the Debian tools, which keep its configuration in
+    /// `/etc/postgresql`; dropped with the value.
+    struct DebianCluster {
+        major: String,
+        name: String,
+    }
+
+    impl Drop for DebianCluster {
+        fn drop(&mut self) {
+            let _ = Command::new("pg_dropcluster")
+                .args(["--stop", &self.major, &self.name])
+                .status();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root and systemd as PID 1"]
+    async fn pitr_systemd_layout_starts_a_copy_of_a_debian_cluster() {
+        if !systemd_root() {
+            return;
+        }
+        unmask_sandbox();
+        let major = newest_bin()
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cluster = DebianCluster {
+            major: major.clone(),
+            name: format!("lodestore{}", std::process::id()),
+        };
+        let port = (port_base() + 10).to_string();
+        command(&["pg_createcluster", &major, &cluster.name, "--port", &port]);
+        command(&["pg_ctlcluster", &major, &cluster.name, "start"]);
+        let etc = PathBuf::from(format!("/etc/postgresql/{major}/{}", cluster.name));
+        let original = fs::read_to_string(etc.join("postgresql.conf")).unwrap();
+        assert!(original.contains("include_dir = 'conf.d'"), "{original}");
+
+        let stage = dir_in_var_lib("lodestore-pitr-debian");
+        let (uid, gid) = postgres_ids();
+        chown(stage.path(), Some(uid), Some(gid)).unwrap();
+        let data = stage.path().join("data");
+        command(&[
+            "runuser",
+            "-u",
+            "postgres",
+            "--",
+            newest_bin().join("pg_basebackup").to_str().unwrap(),
+            "-p",
+            &port,
+            "--checkpoint=fast",
+            "--wal-method=fetch",
+            "-D",
+            data.to_str().unwrap(),
+        ]);
+        assert!(!data.join("postgresql.conf").exists());
+        // As a snapshot keeps them: the WAL apart, `pg_wal` empty, the files
+        // from outside the data directory in `config/`.
+        let wal = stage.path().join("wal");
+        fs::create_dir(&wal).unwrap();
+        for entry in fs::read_dir(data.join("pg_wal")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::rename(entry.path(), wal.join(entry.file_name())).unwrap();
+            }
+        }
+        fs::create_dir(stage.path().join("config")).unwrap();
+        for name in ["postgresql.conf", "pg_hba.conf", "pg_ident.conf"] {
+            fs::copy(etc.join(name), stage.path().join("config").join(name)).unwrap();
+        }
+        drop(cluster);
+
+        let base = dir_in_var_lib("lodestore-pitr-copy");
+        let path = base.path().join("copy");
+        fs::create_dir(base.path().join("state")).unwrap();
+        let dir = PitrDir::create(&path, &account()).unwrap();
+        let from = ["data", "wal", "config"].map(|p| stage.path().join(p));
+        let status = Command::new("cp").arg("-a").args(from).arg(&path).status();
+        assert!(status.unwrap().success());
+        let place = Place {
+            dir: path.clone(),
+            port: port_base() + 11,
+            account: account(),
+            bin: newest_bin(),
+        };
+        let tail = (u64::from(std::process::id()) << 8) | 5;
+        let unit = unit_name(&format!("00000000-0000-7000-8000-{tail:012x}")).unwrap();
+        let _stop = (
+            StopOnDrop(unit.clone()),
+            StopOnDrop(format!("{unit}-probe")),
+        );
+        let warnings = finish_layout(&dir, &place).unwrap();
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("conf.d"),
+            "{warnings:?}"
+        );
+        let control = control_data(&place).await.unwrap();
+        let target = PgPitrTarget {
+            timeline: 1,
+            kind: PgPitrTargetKind::Immediate as i32,
+            action: PgPitrAction::Promote as i32,
+            ..Default::default()
+        };
+        let all = settings(&target, &place, &control);
+        seal(&dir, &place, &all).unwrap();
+        let launch = Launch {
+            unit,
+            dir: path.clone(),
+            bin_dir: place.bin.clone(),
+            account: "postgres".into(),
+            hidden: base.path().join("state"),
+            settings: argv_settings(&all, target.kind()),
+            systemd: Systemd::default(),
+        };
+        let cluster = Cluster::start(&launch).await.unwrap();
+        let query = |sql: &str| {
+            let out = Command::new(place.bin.join("psql"))
+                .args(["-X", "-qAt", "-U", "postgres", "-d", "postgres", "-h"])
+                .arg(path.join("run"))
+                .args(["-p", &place.port.to_string(), "-c", sql])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while query("SELECT pg_is_in_recovery()") != "f" {
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                fs::read_to_string(path.join("postgres.log")).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            query("SHOW data_directory"),
+            path.join("data").display().to_string()
+        );
+        assert_eq!(query("SHOW archive_mode"), "off");
+        cluster.stop().await.unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs root and systemd as PID 1"]
+    fn pitr_systemd_layout_refuses_a_parent_its_owner_could_swap() {
+        if !systemd_root() {
+            return;
+        }
+        let base = dir_in_var_lib("lodestore-pitr-parent");
+        let parent = base.path().join("pg");
+        fs::create_dir(&parent).unwrap();
+        let (uid, gid) = postgres_ids();
+        chown(&parent, Some(uid), Some(gid)).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = match PitrDir::create(&parent.join("copy"), &account()) {
+            Ok(_) => panic!("a folder below one of postgres was taken"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.error_code, "pitr_directory_not_allowed");
+        assert!(
+            refused
+                .error_message
+                .starts_with(&format!("{} ", parent.display())),
+            "{}",
+            refused.error_message
+        );
+        assert!(!parent.join("copy").exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root and systemd as PID 1"]
+    async fn pitr_systemd_layout_leaves_root_files_alone_after_seal() {
+        if !systemd_root() {
+            return;
+        }
+        let source = Source::new();
+        let copy = Copy::new(&source, 2, |_| {});
+        let victim = copy.base.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("file"), "root only\n").unwrap();
+        fs::set_permissions(victim.join("file"), fs::Permissions::from_mode(0o600)).unwrap();
+        let state = || {
+            [victim.clone(), victim.join("file")].map(|p| {
+                let meta = fs::metadata(&p).unwrap();
+                let content = fs::read(&p).unwrap_or_default();
+                (
+                    content,
+                    meta.uid(),
+                    meta.mode(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                )
+            })
+        };
+        let before = state();
+        let target = source.target(PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+        let launch = copy.seal(&target).await;
+
+        let file = victim.join("file").display().to_string();
+        for rel in ["data/postgresql.auto.conf", "data/recovery.signal"] {
+            let path = copy.path(rel).display().to_string();
+            assert!(!denied_to_postgres(&format!("ln -sfn {file} {path}")));
+        }
+        let run = copy.path("run").display().to_string();
+        assert!(denied_to_postgres(&format!(
+            "rmdir {run} && ln -s {} {run}",
+            victim.display()
+        )));
+
+        // It may well fail to start; nothing outside the copy may change.
+        if let Ok(cluster) = Cluster::start(&launch).await {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            cluster.stop().await.unwrap();
+        }
+        assert_eq!(state(), before);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root and systemd as PID 1"]
+    async fn pitr_systemd_layout_takes_no_copy_error_for_the_end_of_the_archive() {
+        if !systemd_root() {
+            return;
+        }
+        let source = Source::new();
+
+        // A name that needs quoting; the missing `.history` of the next
+        // timeline is no error.
+        let copy = Copy::new(&source, 3, |_| {});
+        let target = source.target(PgPitrTargetKind::Name, PgPitrAction::Promote);
+        let launch = copy.seal(&target).await;
+        let cluster = Cluster::start(&launch).await.unwrap();
+        copy.wait_until("the copy does not promote", || {
+            copy.psql("SELECT pg_is_in_recovery()").as_deref() == Ok("f")
+        });
+        assert_eq!(
+            copy.query("SELECT string_agg(x::text, ',' ORDER BY x) FROM t"),
+            "1,2,3"
+        );
+        cluster.stop().await.unwrap();
+
+        // A file that is there and cannot be copied.
+        let copy = Copy::new(&source, 4, |_| {});
+        let target = source.target(PgPitrTargetKind::Latest, PgPitrAction::Promote);
+        let launch = copy.seal(&target).await;
+        let tail = copy.path("wal").join(&source.tail);
+        chown(&tail, Some(0), Some(0)).unwrap();
+        fs::set_permissions(&tail, fs::Permissions::from_mode(0o600)).unwrap();
+        let cluster = Cluster::start(&launch).await.unwrap();
+        copy.wait_until("the copy does not give up", || {
+            copy.log().contains("FATAL:")
+        });
+        let log = copy.log();
+        assert!(log.contains(&source.tail), "{log}");
+        assert!(log.contains("exit code 200"), "{log}");
+        assert!(!log.contains("archive recovery complete"), "{log}");
+        cluster.stop().await.unwrap();
+    }
+}
+
+/// The files of a plan written into the directory of a copy, and what the
+/// layout refuses. None of it starts a server.
+mod plan {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::Ordering;
+
+    use lodestore_agent::jobs::pg_pitr::layout::{
+        Account, PitrDir, Place, finish_layout, lay_out, seal,
+    };
+    use lodestore_agent::jobs::restore::RestoreOptions;
+    use lodestore_format::fs::restore::SpaceReserve;
+    use lodestore_format::pb::Node;
+    use lodestore_proto::agent::v1::plan_item::Kind;
+    use lodestore_proto::agent::v1::restore_spec::Target;
+    use lodestore_proto::agent::v1::{JobFinished, PgPitrTarget, RestoreSpec};
+    use prost::Message;
+
+    use crate::restore::{Fx, MemPlan, StoreFetcher};
+
+    const NO_RESERVE: SpaceReserve = SpaceReserve {
+        min_bytes: 0,
+        percent: 0,
+    };
+
+    /// The account the copy would run as: `postgres` under root, else whoever
+    /// runs the test.
+    fn account() -> Account {
+        let name = if cfg!(target_os = "linux") {
+            "postgres".to_string()
+        } else {
+            let out = Command::new("id").arg("-un").output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        Account::lookup(&name).expect("an account to run the copy as")
+    }
+
+    /// An empty folder of a copy, whose parents the layout accepts.
+    struct Bed {
+        _tmp: tempfile::TempDir,
+        dir: PitrDir,
+        place: Place,
+    }
+
+    impl Bed {
+        fn new() -> Bed {
+            let base = if cfg!(target_os = "linux") {
+                PathBuf::from("/var/lib")
+            } else {
+                std::env::temp_dir().canonicalize().unwrap()
+            };
+            let tmp = tempfile::Builder::new()
+                .prefix("lodestore-pitr-plan")
+                .tempdir_in(base)
+                .unwrap();
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let path = tmp.path().join("copy");
+            let dir = PitrDir::create(&path, &account()).unwrap();
+            Bed {
+                _tmp: tmp,
+                dir,
+                place: Place {
+                    dir: path,
+                    port: 1,
+                    account: account(),
+                    bin: "/nonexistent".into(),
+                },
+            }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.place.dir.join(rel)
+        }
+    }
+
+    fn put(path: &Path, content: &[u8], mode: u32) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The least a base backup and its WAL are made of.
+    fn base_tree(top: &Path) {
+        put(&top.join("data/backup_label"), b"label", 0o600);
+        put(&top.join("data/global/pg_control"), b"control", 0o600);
+        put(&top.join("data/postgresql.conf"), b"include 'x'\n", 0o600);
+        put(&top.join("data/base/1/suid"), b"data", 0o4755);
+        put(&top.join("wal/000000010000000000000001"), b"wal", 0o600);
+    }
+
+    /// The plan the server sends: the files of the base and of the WAL at the
+    /// root of the folder of the copy.
+    async fn plan_of(fx: &Fx) -> (MemPlan, RestoreSpec) {
+        let mut planned = fx.plan(&["data", "wal"], 4, None).await;
+        let mut ancestors = Vec::new();
+        for batch in &mut planned.batches {
+            batch.items.retain(|item| match &item.kind {
+                Some(Kind::Enter(enter)) => {
+                    ancestors.push(enter.ancestor);
+                    !enter.ancestor
+                }
+                Some(Kind::Leave(_)) => !ancestors.pop().unwrap(),
+                _ => true,
+            });
+        }
+        let (_, repo_id, k_id) = fx.reader().await;
+        let spec = RestoreSpec {
+            snapshot_id: "base".into(),
+            source_repo_id: repo_id.to_vec(),
+            k_id: k_id.to_vec(),
+            target: Some(Target::Postgres(PgPitrTarget::default())),
+            ..Default::default()
+        };
+        (MemPlan::new(&planned), spec)
+    }
+
+    fn set_wal_bytes(spec: &mut RestoreSpec, bytes: u64) {
+        let Some(Target::Postgres(target)) = &mut spec.target else {
+            unreachable!()
+        };
+        target.wal_bytes = bytes;
+    }
+
+    /// Runs `lay_out` as a job of the agent and returns how it refused.
+    async fn run(
+        fx: &Fx,
+        bed: Bed,
+        mut plan: MemPlan,
+        spec: RestoreSpec,
+        fetch: StoreFetcher,
+        reserve: SpaceReserve,
+    ) -> (Bed, Laid) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let hub = fx.hub();
+        hub.start_restore_with(fx.job_id(), spec, move |ctx, spec| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let options = RestoreOptions::default();
+            let laid = runtime.block_on(lay_out(
+                &ctx, &spec, &bed.dir, reserve, &mut plan, &fetch, &options,
+            ));
+            let _ = sender.send((bed, laid));
+        });
+        receiver.await.expect("the job ran to its end")
+    }
+
+    type Laid = Result<JobFinished, Box<JobFinished>>;
+
+    fn refused(laid: Laid, code: &str) -> String {
+        let refused = laid.unwrap_err();
+        assert_eq!(refused.error_code, code, "{}", refused.error_message);
+        refused.error_message
+    }
+
+    /// Nothing was started, and nothing says it was.
+    fn assert_not_started(bed: &Bed) {
+        assert!(!bed.path("data/postmaster.pid").exists());
+        let found = Command::new("pgrep")
+            .arg("-f")
+            .arg(&bed.place.dir)
+            .output()
+            .unwrap();
+        assert!(!found.status.success(), "a process names the folder");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(target_os = "linux", ignore = "needs root")]
+    async fn pitr_systemd_layout_restores_the_plan_without_privileges() {
+        let fx = Fx::of(base_tree).await;
+        let (plan, spec) = plan_of(&fx).await;
+        let fetch = StoreFetcher::new(&fx);
+        let (bed, laid) = run(&fx, Bed::new(), plan, spec, fetch, NO_RESERVE).await;
+        assert_eq!(laid.unwrap().restore.unwrap().files, 5);
+        assert_eq!(fs::read(bed.path("data/base/1/suid")).unwrap(), b"data");
+        let mode = fs::metadata(bed.path("data/base/1/suid")).unwrap().mode();
+        assert_eq!(mode & 0o7000, 0, "{mode:o}");
+        assert_eq!(
+            finish_layout(&bed.dir, &bed.place).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            fs::read_to_string(bed.path("data/postgresql.conf")).unwrap(),
+            ""
+        );
+        seal(&bed.dir, &bed.place, &[("port".into(), "1".into())]).unwrap();
+        assert_eq!(
+            fs::read_to_string(bed.path("data/postgresql.auto.conf")).unwrap(),
+            "port = '1'\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(target_os = "linux", ignore = "needs root")]
+    async fn pitr_systemd_layout_refuses_a_restore_that_is_not_whole() {
+        let fx = Fx::of(|top| {
+            base_tree(top);
+            let fifo = Command::new("mkfifo")
+                .arg(top.join("data/base/1/pipe"))
+                .status();
+            assert!(fifo.unwrap().success());
+        })
+        .await;
+        // A special file the restorer leaves out.
+        let (plan, spec) = plan_of(&fx).await;
+        let fetch = StoreFetcher::new(&fx);
+        let (bed, laid) = run(&fx, Bed::new(), plan, spec, fetch, NO_RESERVE).await;
+        let message = refused(laid, "pitr_layout_failed");
+        assert!(message.contains("special file"), "{message}");
+        assert_not_started(&bed);
+
+        let fx = Fx::of(base_tree).await;
+        // A chunk that is not what the plan says.
+        let (mut plan, spec) = plan_of(&fx).await;
+        let items = plan.batches.iter_mut().flat_map(|b| &mut b.items);
+        for item in items {
+            if let Some(Kind::Entry(entry)) = &mut item.kind
+                && Node::decode(entry.node.as_slice()).unwrap().name == b"pg_control"
+            {
+                entry.chunks[0].id = vec![7; 32];
+            }
+        }
+        let fetch = StoreFetcher::new(&fx);
+        let (bed, laid) = run(&fx, Bed::new(), plan, spec, fetch, NO_RESERVE).await;
+        let message = refused(laid, "pitr_layout_failed");
+        assert!(message.contains("was not restored"), "{message}");
+        assert_not_started(&bed);
+        assert!(bed.path("data").is_dir(), "the folder stays");
+
+        // A name that leads out of the folder.
+        let (plan, spec) = plan_of(&fx).await;
+        let plan = plan.map_nodes(|node| {
+            if node.name == b"suid" {
+                node.name = b"..".to_vec();
+            }
+        });
+        let fetch = StoreFetcher::new(&fx);
+        let (bed, laid) = run(&fx, Bed::new(), plan, spec, fetch, NO_RESERVE).await;
+        let message = refused(laid, "pitr_layout_failed");
+        assert!(message.contains("cannot be restored safely"), "{message}");
+        assert_not_started(&bed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(target_os = "linux", ignore = "needs root")]
+    async fn pitr_systemd_layout_checks_the_space_before_and_after_the_download() {
+        let fx = Fx::of(base_tree).await;
+        // The room for the WAL counts before a byte is read.
+        let (plan, mut spec) = plan_of(&fx).await;
+        set_wal_bytes(&mut spec, u64::MAX);
+        let fetch = StoreFetcher::new(&fx);
+        let calls = fetch.calls.clone();
+        let (bed, laid) = run(&fx, Bed::new(), plan, spec, fetch, NO_RESERVE).await;
+        refused(laid, "restore_no_space");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!bed.path("data").exists() && bed.place.dir.is_dir());
+
+        // The server told of less WAL than it sent: measured again, from the
+        // files. A sparse segment stands for one that would not fit.
+        let (plan, spec) = plan_of(&fx).await;
+        let bed = Bed::new();
+        let segment = bed.path("wal/000000010000000000000002");
+        let mut fetch = StoreFetcher::new(&fx);
+        fetch.hook = Some(Box::new(move |call| {
+            if call == 1 {
+                fs::create_dir_all(segment.parent().unwrap()).unwrap();
+                let file = fs::File::create(&segment).unwrap();
+                file.set_len(1 << 43).unwrap();
+            }
+        }));
+        let (bed, laid) = run(&fx, bed, plan, spec, fetch, NO_RESERVE).await;
+        refused(laid, "restore_no_space");
+        assert!(bed.path("data/backup_label").exists(), "the folder stays");
+    }
+
+    fn owner(path: &Path) -> (u32, u32, u32) {
+        let meta = fs::metadata(path).unwrap();
+        (meta.uid(), meta.gid(), meta.mode())
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "linux", ignore = "needs root")]
+    fn pitr_systemd_layout_refuses_files_no_base_backup_has() {
+        for name in ["postmaster.pid", "postmaster.opts", "standby.signal"] {
+            let bed = Bed::new();
+            base_tree(&bed.place.dir);
+            put(&bed.path("data").join(name), b"1", 0o600);
+            let refused = finish_layout(&bed.dir, &bed.place).unwrap_err();
+            assert_eq!(refused.error_code, "pitr_layout_failed");
+            assert!(
+                refused.error_message.contains(name),
+                "{}",
+                refused.error_message
+            );
+        }
+        type Spoil = fn(&Path, &Path);
+        let cases: [(&str, Spoil); 7] = [
+            ("a link", |dir, victim| {
+                symlink(victim, dir.join("data/base/1/link")).unwrap()
+            }),
+            ("a second name", |dir, victim| {
+                fs::hard_link(victim, dir.join("data/base/1/twin")).unwrap()
+            }),
+            ("a fifo", |dir, _| {
+                let path = dir.join("wal/000000010000000000000002");
+                assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+            }),
+            ("a log", |dir, victim| {
+                fs::remove_file(dir.join("postgres.log")).unwrap();
+                symlink(victim, dir.join("postgres.log")).unwrap();
+            }),
+            ("an access file", |dir, _| {
+                put(&dir.join("hba.conf"), b"x", 0o600)
+            }),
+            ("no configuration", |dir, _| {
+                fs::remove_file(dir.join("data/postgresql.conf")).unwrap()
+            }),
+            ("no label", |dir, _| {
+                fs::remove_file(dir.join("data/backup_label")).unwrap()
+            }),
+        ];
+        for (what, spoil) in cases {
+            let bed = Bed::new();
+            base_tree(&bed.place.dir);
+            let victim = bed.path("../victim");
+            put(&victim, b"mine", 0o644);
+            let before = owner(&victim);
+            spoil(&bed.place.dir, &victim);
+            let refused = finish_layout(&bed.dir, &bed.place).unwrap_err();
+            assert_eq!(refused.error_code, "pitr_layout_failed", "{what}");
+            assert_eq!(owner(&victim), before, "{what}");
+            assert_eq!(fs::read(&victim).unwrap(), b"mine", "{what}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "linux", ignore = "needs root")]
+    fn pitr_systemd_layout_gives_nothing_outside_the_folder_away() {
+        let passwd = Path::new("/etc/passwd");
+        for link in [true, false] {
+            let bed = Bed::new();
+            base_tree(&bed.place.dir);
+            finish_layout(&bed.dir, &bed.place).unwrap();
+            let victim = bed.path("../victim");
+            put(&victim, b"mine", 0o600);
+            let before = [owner(passwd), owner(&victim)];
+            if link {
+                symlink(passwd, bed.path("data/base/link")).unwrap();
+            } else {
+                fs::hard_link(&victim, bed.path("data/base/twin")).unwrap();
+            }
+            let refused = seal(&bed.dir, &bed.place, &[]).unwrap_err();
+            assert_eq!(refused.error_code, "pitr_layout_failed");
+            assert_eq!([owner(passwd), owner(&victim)], before);
+        }
+    }
+}
