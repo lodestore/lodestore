@@ -37,6 +37,7 @@ pub mod fetch;
 pub mod image_plan;
 pub(crate) mod own_shards;
 pub mod parent_table;
+pub mod pg_pitr;
 pub mod priority;
 pub mod restore;
 pub mod runner;
