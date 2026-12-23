@@ -41,7 +41,7 @@ use crate::catalog::pg_chain::{
 use crate::catalog::retention::BASES;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::registry::CAP_PG_PITR;
-use crate::sources::parse_capabilities;
+use crate::sources::{self, DbType, parse_capabilities};
 use crate::state::AppState;
 
 const PURPOSE: &str = "restore a PostgreSQL cluster";
@@ -161,6 +161,9 @@ pub struct PgPitrRecord {
     pub files: u64,
     pub wal_bytes: u64,
     pub other_hosts: Vec<PgOtherHostDto>,
+    /// Absent in jobs recorded before it was, and when the source host no longer lists the cluster.
+    #[serde(default)]
+    pub source_port: Option<u16>,
 }
 
 /// The point-in-time restore a job runs.
@@ -194,6 +197,8 @@ pub struct PgPitrInfo {
     pub wal_bytes: u64,
     /// Other hosts with WAL of this cluster in the repository when the restore was started.
     pub other_hosts: Vec<PgOtherHostDto>,
+    /// The port the source host runs the cluster on, as its agent last listed it.
+    pub source_port: Option<u16>,
 }
 
 fn rfc3339(ms: i64) -> String {
@@ -221,6 +226,7 @@ impl From<PgPitrRecord> for PgPitrInfo {
             files: r.files,
             wal_bytes: r.wal_bytes,
             other_hosts: r.other_hosts,
+            source_port: r.source_port,
         }
     }
 }
@@ -847,6 +853,18 @@ fn compose(
     })
 }
 
+/// Where the source host runs the cluster, to name it by.
+async fn source_port(state: &AppState, host_id: &str, sysid: u64) -> anyhow::Result<Option<u16>> {
+    let sysid = sysid.to_string();
+    Ok(sources::load(state, host_id).await?.and_then(|stored| {
+        let servers = stored.discovery.servers;
+        let cluster = servers
+            .iter()
+            .find(|s| s.kind == DbType::Postgres && s.server_id == sysid);
+        cluster.map(|s| s.port)
+    }))
+}
+
 /// The major version the base was taken with, and the part of its manifest the agent checks.
 async fn base_manifest(
     state: &AppState,
@@ -983,6 +1001,7 @@ pub async fn create_pg_pitr(
     let plan = planned.plan;
     let wal_bytes = (plan.files.len() as u64).saturating_mul(seg_size);
     let others = other_hosts(&state, &repository_id, &body.host_id, sysid).await?;
+    let source_port = source_port(&state, &body.host_id, sysid).await?;
 
     let value = [&asked.time, &asked.lsn, &asked.name]
         .into_iter()
@@ -1023,6 +1042,7 @@ pub async fn create_pg_pitr(
             files: (plan.files.len() + plan.histories.len()) as u64,
             wal_bytes,
             other_hosts: others,
+            source_port,
         }),
     };
     // an agent that does not know the target sees no destination and no restore in place,

@@ -2657,7 +2657,9 @@ describe("PostgreSQL cluster restore job page", () => {
 				name: /^Restored to Dec 18, \d\d:\d\d, before the gap in the archive$/,
 			}),
 		).toBeVisible();
-		expect(screen.getByText(/^Open for writes\./)).toHaveTextContent(
+		expect(
+			screen.getByText(/^Open for writes\./).closest("p"),
+		).toHaveTextContent(
 			"Open for writes. You accepted that WAL segment 0000000200000003000000A7 is missing or unusable, so later changes are not in this copy.",
 		);
 		expect(commands()).toEqual([CONNECT, STOP, REMOVE]);
@@ -2836,9 +2838,12 @@ describe("PostgreSQL cluster restore job page", () => {
 		);
 		await openJob();
 
-		expect(
-			await screen.findByText(/^SELinux would keep PostgreSQL out of \//),
-		).toHaveTextContent("then start the restore again.");
+		const heading = await screen.findByRole("heading", {
+			name: "SELinux would keep PostgreSQL out of the folder",
+		});
+		expect(heading.nextElementSibling?.textContent).toBe(
+			`SELinux would keep PostgreSQL out of ${PITR_DIR}. Label the restore root and the port, then start the restore again.`,
+		);
 		expect(commands()).toEqual([LABEL, REMOVE]);
 	});
 

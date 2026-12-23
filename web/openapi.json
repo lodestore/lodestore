@@ -15089,6 +15089,15 @@
             "description": "0 when the agent picks a free port.",
             "minimum": 0
           },
+          "source_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The port the source host runs the cluster on, as its agent last listed it.",
+            "minimum": 0
+          },
           "stop_lsn": {
             "type": "string",
             "description": "Where the base backup ended."

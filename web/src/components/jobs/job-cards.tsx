@@ -1,6 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import {
 	CalendarOff,
+	Check,
+	CircleX,
 	Copy,
 	Database,
 	Info,
@@ -12,16 +14,22 @@ import {
 	TriangleAlert,
 	UserPlus,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { useContainerPreview, useVmFacts } from "@/api/gen/endpoints";
-import type { JobDetail } from "@/api/gen/model";
+import type { JobDetail, PgPitrInfo } from "@/api/gen/model";
 import { PathText, TextWithPaths } from "@/components/path-text";
 import { DroppedKeys, KeyRows } from "@/components/restore/dropped-keys";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+	Card,
+	CardAction,
+	CardContent,
+	CardHeader,
+	CardTitle,
+} from "@/components/ui/card";
 import {
 	Tooltip,
 	TooltipContent,
@@ -35,9 +43,11 @@ import {
 	formatDuration,
 	formatRate,
 } from "@/lib/format";
+import { browserOffset } from "@/lib/pitr";
 import { itemCount } from "@/lib/plural";
 import { shortId } from "@/lib/snapshot";
 import { sourceTypeNoun } from "@/lib/source-type";
+import { cn } from "@/lib/utils";
 
 type Fact = [label: string, value: ReactNode | null | undefined];
 
@@ -56,7 +66,15 @@ function dateTime(ms?: number | null) {
 	);
 }
 
-function Facts({ title, facts }: { title: string; facts: Fact[] }) {
+function Facts({
+	title,
+	facts,
+	className,
+}: {
+	title: string;
+	facts: Fact[];
+	className?: string;
+}) {
 	return (
 		<Card>
 			<CardHeader>
@@ -65,7 +83,12 @@ function Facts({ title, facts }: { title: string; facts: Fact[] }) {
 				</CardTitle>
 			</CardHeader>
 			<CardContent>
-				<dl className="grid grid-cols-[8rem_1fr] items-center gap-x-4 gap-y-2 text-sm">
+				<dl
+					className={cn(
+						"grid grid-cols-[8rem_1fr] items-center gap-x-4 gap-y-2 text-sm",
+						className,
+					)}
+				>
 					{facts.map(([label, value]) => (
 						<div key={label} className="contents">
 							<dt className="text-muted-foreground">{label}</dt>
@@ -302,6 +325,34 @@ function restoreFacts(
 	const snapshot = restore && (
 		<SnapshotLink key="snapshot" host={source} id={restore.snapshot_id} />
 	);
+	const pitr = restore?.pitr;
+	if (pitr) {
+		const c = copy.jobs.cards.pitr;
+		const result = job.restore_result?.pitr;
+		// A copy that was promoted, as every Latest one is, has no server to
+		// ask while it replays: a failed job reports the consistency point.
+		const reached =
+			result?.reached_lsn &&
+			(job.state !== "failed" ||
+				(pitr.action !== "promote" && pitr.target_kind !== "latest"))
+				? c.reachedValue(result.reached_lsn, result.timeline)
+				: null;
+		const facts: Fact[] = [
+			[
+				copy.jobs.cards.host,
+				<HostLink key="host" id={job.host_id} name={job.hostname} />,
+			],
+			[c.base, moment(pitr.base_time, "short")],
+			[c.target, upperFirst(pitrTarget(pitr))],
+			[c.timeline, pitr.timeline],
+			[c.reached, reached],
+			[c.folder, <PathText key="folder" value={pitr.directory} />],
+			[c.port, result?.port || pitr.port || null],
+			[copy.jobs.cards.startedBy, restore.started_by],
+			[copy.jobs.cards.duration, tookText(job)],
+		];
+		return facts.filter(([, value]) => present(value));
+	}
 	if (restore && database) {
 		return [
 			[c.host, <HostLink key="host" id={job.host_id} name={job.hostname} />],
@@ -375,8 +426,17 @@ function restoreFacts(
 
 function RestoreJobCard({ job }: { job: JobDetail }) {
 	const labels = useGuestLabels(job);
+	const pitr = !!job.restore?.pitr;
 	return (
-		<Facts title={copy.jobs.cards.job} facts={restoreFacts(job, labels)} />
+		<Facts
+			title={pitr ? copy.jobs.cards.pitr.title : copy.jobs.cards.job}
+			facts={restoreFacts(job, labels)}
+			className={
+				pitr
+					? "grid-cols-[6.5rem_minmax(0,1fr)] min-[680px]:grid-cols-[8rem_minmax(0,1fr)_8rem_minmax(0,1fr)]"
+					: undefined
+			}
+		/>
 	);
 }
 
@@ -630,6 +690,81 @@ function DbFailureExtra({ job }: { job: JobDetail }) {
 	);
 }
 
+const upperFirst = (text: string) =>
+	text.charAt(0).toUpperCase() + text.slice(1);
+
+// The server writes a time target with a space, not a "T".
+const parsed = (value: string) => new Date(value.replace(" ", "T"));
+
+/** "Dec 18, 2026, 11:39:00" in the browser's zone; `short` has no year, `minute` no seconds either. */
+function moment(value: string, form: "long" | "short" | "minute") {
+	const at = parsed(value);
+	if (Number.isNaN(at.getTime())) return value;
+	return new Intl.DateTimeFormat("en", {
+		month: "short",
+		day: "numeric",
+		year: form === "long" ? "numeric" : undefined,
+		hour: "2-digit",
+		minute: "2-digit",
+		second: form === "minute" ? undefined : "2-digit",
+		hourCycle: "h23",
+	}).format(at);
+}
+
+const longTime = (value: string) =>
+	copy.jobs.cards.pitr.time(
+		moment(value, "long"),
+		browserOffset(parsed(value)),
+	);
+
+export function pitrTarget(info: PgPitrInfo) {
+	const c = copy.jobs.cards.pitr;
+	const value = info.target_value ?? "";
+	switch (info.target_kind) {
+		case "time":
+			return longTime(value);
+		case "lsn":
+			return c.lsn(value);
+		case "name":
+			return c.name(value);
+		case "immediate":
+			return c.immediate;
+		default:
+			return c.latest;
+	}
+}
+
+// The line `semanage` is run with, and nothing else: it comes from the agent
+// and is copied into a root shell.
+const SELINUX =
+	/: (semanage fcontext -a -t postgresql_db_t '([\w./-]+)\(\/\.\*\)\?' && restorecon -Rv \2 && semanage port -a -t postgresql_port_t -p tcp (?:\d{1,5}|PORT))$/;
+
+function pitrFailure(
+	job: Pick<JobDetail, "restore" | "error_code" | "error_message">,
+) {
+	const c = copy.jobs.cards.pitr;
+	const code = job.error_code ?? "";
+	const kind = job.restore?.pitr?.target_kind;
+	let title = c.failures[code] ?? c.failed;
+	if (code === "pitr_target_not_reached" && kind !== "time") {
+		title = kind === "name" ? c.nameNotFound : c.targetNotReached;
+	}
+	let text = job.error_message?.trim() ?? "";
+	let label: string | undefined;
+	if (code === "pitr_tablespace_outside") {
+		const path = text.match(/tablespace at (.+), outside the restore folder/);
+		if (path) text = c.tablespace(path[1]);
+	}
+	if (code === "pitr_selinux_label") {
+		const found = text.match(SELINUX);
+		if (found) {
+			label = found[1];
+			text = `${text.slice(0, text.indexOf(". Label "))}. ${c.labelRoot}`;
+		}
+	}
+	return { title, text, label };
+}
+
 export function restoreFailureText(
 	job: Pick<
 		JobDetail,
@@ -639,6 +774,10 @@ export function restoreFailureText(
 	const host = job.hostname;
 	const path = job.restore?.destination ?? "";
 	const e = copy.jobs.errors;
+	if (job.restore?.pitr) {
+		const failure = pitrFailure(job);
+		return failure.text || failure.title;
+	}
 	const database = dbFailureText(job);
 	if (database !== null) return database;
 	const guest = job.restore?.guest;
@@ -1076,8 +1215,295 @@ function AgentUpdateCards({ job }: { job: JobDetail }) {
 	);
 }
 
+/** A command breaks between words and after "/", never at a hyphen. */
+function CommandText({ value }: { value: string }) {
+	return value.split(" ").map((word, i) => (
+		<Fragment key={i}>
+			{i > 0 && " "}
+			<PathText value={word} />
+		</Fragment>
+	));
+}
+
+type Command = { name: string; hint: string; value: string };
+
+function CommandRow({ name, hint, value }: Command) {
+	return (
+		<li className="grid items-center gap-x-4 gap-y-2 border-t py-2 text-sm min-[680px]:grid-cols-[13rem_minmax(0,1fr)]">
+			<div>
+				<span className="block font-semibold">{name}</span>
+				<span className="block text-muted-foreground">{hint}</span>
+			</div>
+			<div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-md bg-muted py-2 pr-2 pl-4">
+				<code className="font-mono">
+					<CommandText value={value} />
+				</code>
+				<Button
+					type="button"
+					variant="outline"
+					size="icon-sm"
+					className="bg-background"
+					aria-label={copy.common.copy(copy.jobs.cards.pitr.copyName(name))}
+					onClick={async (event) => {
+						const code = event.currentTarget.previousElementSibling;
+						if (await copyText(value, code as HTMLElement)) {
+							toast.success(copy.common.copied);
+						}
+					}}
+				>
+					<Copy aria-hidden />
+				</Button>
+			</div>
+		</li>
+	);
+}
+
+// Refusals that come before the job makes the folder: it may not exist, or
+// hold somebody else's files.
+const NO_FOLDER = new Set([
+	"pitr_port_in_use",
+	"pitr_no_server_binaries",
+	"pitr_no_account",
+	"pitr_directory_not_allowed",
+	"pitr_directory_not_empty",
+]);
+
+const succeeded = (job: JobDetail) =>
+	job.state === "succeeded" || job.state === "warnings";
+
+function pitrCommands(job: JobDetail, label?: string): Command[] {
+	const c = copy.jobs.cards.pitr;
+	const n = c.commands;
+	const result = job.restore_result?.pitr;
+	if (!result) return [];
+	const done = succeeded(job);
+	const { state, directory, port, stop_command: stop } = result;
+	const psql = `psql -h ${directory}/run -p ${port}`;
+	const live = done && state !== "stopped" && state !== "not_started" && !!port;
+	const made =
+		state !== "not_started" ||
+		!NO_FOLDER.has(job.error_code ?? "") ||
+		(job.restore_result?.files ?? 0) > 0;
+	const rows: (Command | false)[] = [
+		!!label && { name: n.label, hint: c.asRoot(job.hostname), value: label },
+		live && {
+			name: n.connect,
+			hint: c.asRoot(job.hostname),
+			value: `${psql} -U postgres`,
+		},
+		live &&
+			state === "paused" && {
+				name: n.promote,
+				hint: n.promoteHint,
+				value: `runuser -u postgres -- ${psql} -c 'SELECT pg_wal_replay_resume()'`,
+			},
+		!!stop && {
+			name: done ? n.stop : n.stopFirst,
+			hint: n.stopHint,
+			value: stop,
+		},
+		made && {
+			name: n.remove,
+			hint: stop ? n.removeAfterStop : n.removeHint,
+			value: result.remove_command,
+		},
+	];
+	return rows.filter((row) => row !== false);
+}
+
+type Outcome = {
+	title: string;
+	text?: string;
+	gap?: string | null;
+	after?: string;
+	label?: string;
+};
+
+/** What a finished job came to, and why. */
+function pitrOutcome(job: JobDetail, info: PgPitrInfo): Outcome {
+	const c = copy.jobs.cards.pitr;
+	const result = job.restore_result?.pitr;
+	const value = info.target_value ?? "";
+	if (succeeded(job)) {
+		// A time target is named by itself: the time PostgreSQL prints when it
+		// stops is that of the first transaction it did not apply.
+		const target =
+			info.target_kind === "time"
+				? moment(value, "short")
+				: info.target_kind === "latest"
+					? moment(info.end_time, "minute")
+					: info.target_kind === "name"
+						? value
+						: pitrTarget(info);
+		const states = {
+			paused: c.paused,
+			promoted: c.promoted,
+			stopped: c.ended,
+			running: c.running,
+			not_started: c.notStarted,
+		};
+		return {
+			title: c.restoredTo(info.accepted_gap ? c.beforeGap(target) : target),
+			text: [
+				info.target_kind === "name" &&
+					result?.reached_time &&
+					c.setAt(longTime(result.reached_time)),
+				result && states[result.state],
+			]
+				.filter(Boolean)
+				.join(" "),
+			gap: info.accepted_gap,
+		};
+	}
+	const after =
+		result?.state === "stopped"
+			? c.stopped(result.directory)
+			: result?.state === "not_started"
+				? c.notStarted
+				: undefined;
+	switch (job.state) {
+		case "cancelled":
+			return { title: c.cancelled, after };
+		case "interrupted":
+			return { title: c.interrupted, text: c.interruptedText, after };
+		case "not_started":
+			return {
+				title: c.didNotStart,
+				text: copy.jobs.errors.restoreNotStarted(job.hostname),
+				after,
+			};
+		default:
+			return { ...pitrFailure(job), after };
+	}
+}
+
+function PitrResultCard({ job }: { job: JobDetail }) {
+	const c = copy.jobs.cards.pitr;
+	const info = job.restore?.pitr;
+	if (!info) return null;
+	const done = succeeded(job);
+	const { title, text, gap, after, label } = pitrOutcome(job, info);
+	const commands = pitrCommands(job, label);
+	const stillRuns = !done && !!job.restore_result?.pitr?.stop_command;
+	const others = info.other_hosts;
+	const Icon = done ? Check : CircleX;
+	const tone = done
+		? "text-success"
+		: job.state === "failed"
+			? "text-destructive"
+			: "text-muted-foreground";
+	return (
+		<Card>
+			<CardContent className="flex flex-col gap-4">
+				<div className="flex items-start gap-4">
+					<Icon aria-hidden className={cn("size-6 shrink-0", tone)} />
+					<div className="flex min-w-0 flex-col gap-1 text-sm">
+						<h2 className="text-2xl leading-tight font-semibold wrap-anywhere">
+							{title}
+						</h2>
+						{(text || gap) && (
+							<p className="wrap-anywhere">
+								<TextWithPaths text={text ?? ""} />
+								{gap && (
+									<>
+										{" "}
+										{c.acceptedGap[0]}
+										<span className="font-mono">{gap}</span>
+										{c.acceptedGap[1]}
+									</>
+								)}
+							</p>
+						)}
+						{after && (
+							<p className="wrap-anywhere">
+								<TextWithPaths text={after} />
+							</p>
+						)}
+					</div>
+				</div>
+				{stillRuns && (
+					<Alert>
+						<TriangleAlert aria-hidden className="text-warning" />
+						<AlertTitle>{c.stillRunning}</AlertTitle>
+					</Alert>
+				)}
+				{commands.length > 0 && (
+					<ul className="flex flex-col">
+						{commands.map((command) => (
+							<CommandRow key={command.name} {...command} />
+						))}
+					</ul>
+				)}
+				{others.length > 0 && (
+					<p className="flex gap-2 border-t pt-4 text-sm">
+						<Info
+							aria-hidden
+							className="size-4 shrink-0 translate-y-0.5 text-muted-foreground"
+						/>
+						<span className="wrap-anywhere">
+							<b className="font-semibold">
+								{others.map((host) => host.name).join(", ")}
+							</b>{" "}
+							{c.otherHosts(others.length)}{" "}
+							<b className="font-semibold">{job.restore?.source_hostname}</b>.
+						</span>
+					</p>
+				)}
+			</CardContent>
+		</Card>
+	);
+}
+
+const LOG_LINES = 3;
+
+function PitrLogCard({ log }: { log: string }) {
+	const c = copy.jobs.cards.pitr;
+	const [all, setAll] = useState(false);
+	const lines = log.split("\n");
+	return (
+		<Card>
+			<CardHeader>
+				<CardTitle>
+					<h2>{c.log}</h2>
+				</CardTitle>
+				{lines.length > LOG_LINES && (
+					<CardAction>
+						<Button
+							type="button"
+							variant="outline"
+							size="sm"
+							aria-expanded={all}
+							onClick={() => setAll(!all)}
+						>
+							{all ? c.logLast(LOG_LINES) : c.logAll(lines.length)}
+						</Button>
+					</CardAction>
+				)}
+			</CardHeader>
+			<CardContent>
+				<pre className="m-0 rounded-md bg-muted p-4 font-mono text-sm wrap-anywhere whitespace-pre-wrap">
+					{(all ? lines : lines.slice(-LOG_LINES)).join("\n")}
+				</pre>
+			</CardContent>
+		</Card>
+	);
+}
+
+/** A cluster restore reads in one column: what it came to, the log, the facts. */
+function PitrCards({ job }: { job: JobDetail }) {
+	const log = job.restore_result?.pitr?.log_tail.trimEnd();
+	return (
+		<div className="flex flex-col gap-6">
+			{!active(job) && <PitrResultCard job={job} />}
+			{log && <PitrLogCard log={log} />}
+			<RestoreJobCard job={job} />
+		</div>
+	);
+}
+
 export function JobCards({ job }: { job: JobDetail }) {
 	if (job.kind === "agent_update") return <AgentUpdateCards job={job} />;
+	if (job.restore?.pitr) return <PitrCards job={job} />;
 	const text = outcomeText(job);
 	const result = resultCard(job);
 	return (

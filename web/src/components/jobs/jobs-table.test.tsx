@@ -511,7 +511,16 @@ describe("JobsTable restore and download rows", () => {
 					state: "running",
 					phase: "pg_replay",
 					restore: { ...base, pitr },
-					progress: { bytes_done: 1, bytes_total: 1, scan_done: true },
+					progress: {
+						files_done: 1,
+						files_total: 1,
+						bytes_done: 1,
+						bytes_total: 1,
+						bytes_uploaded: 0,
+						scan_done: true,
+						speed_bps: 0,
+						updated_at: 1,
+					},
 				}),
 			],
 		});
