@@ -1033,12 +1033,37 @@ pub fn plan_target(
             }
             k
         }
-        _ => return Err(TargetRefusal::BaseNotRestorable),
+        Target::Time(t) => {
+            // A backup says when it ended to the second, cut down.
+            let began = |i: &Interval| i.start_time_ms.saturating_add(1000) <= t;
+            let held = eval
+                .intervals
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| began(i) && t <= i.end_time_ms)
+                .max_by_key(|(_, i)| i.start_time_ms);
+            match held {
+                Some((k, _)) => k,
+                None => {
+                    let k = eval.intervals.iter().rposition(began);
+                    return Err(beyond(eval, k.ok_or(TargetRefusal::OutsideWindow)?));
+                }
+            }
+        }
+        Target::Latest { .. } | Target::Immediate | Target::Name => {
+            eval.intervals.len().saturating_sub(1)
+        }
     };
     let (Some(interval), Some(&at)) = (eval.intervals.get(k), eval.series.get(k)) else {
         return Err(TargetRefusal::BaseNotRestorable);
     };
     let run = eval.runs.get(at).ok_or(TargetRefusal::BaseNotRestorable)?;
+    if let Target::Latest { accept_gap } = target
+        && let Some(gap) = gap_after(&ix, eval, interval, run, facts, known)
+        && accept_gap.as_deref() != Some(gap.name.as_str())
+    {
+        return Err(TargetRefusal::LatestBeforeGap(gap));
+    }
 
     let restorable = ix
         .bases
@@ -1049,16 +1074,33 @@ pub fn plan_target(
     let newest = |&(b, stop): &(&BaseInfo, Lsn)| (stop, b.id);
     let base = match *target {
         Target::Lsn(x) => restorable.filter(|&(_, stop)| stop <= x).max_by_key(newest),
-        _ => None,
+        Target::Time(t) => restorable
+            .filter(|(b, _)| b.end_time_ms().saturating_add(1000) <= t)
+            .max_by_key(newest),
+        Target::Name => restorable.min_by_key(newest),
+        Target::Latest { .. } | Target::Immediate => restorable.max_by_key(newest),
     };
     let (base, stop_lsn) = base.ok_or(TargetRefusal::BaseNotRestorable)?;
 
+    let (last, end_lsn, end_time_ms) = match target {
+        Target::Immediate => (
+            end_segment(stop_lsn, ix.seg_size).ok_or(TargetRefusal::BaseNotRestorable)?,
+            stop_lsn,
+            base.end_time_ms(),
+        ),
+        _ => (run.last, interval.end_lsn, interval.end_time_ms),
+    };
     let min_end_lsn = match *target {
+        // The last segment has to be entered. How far its records reach is
+        // known only to who reads the file.
+        Target::Latest { .. } => seg_start(last, ix.seg_size)
+            .map_or(Lsn(u64::MAX), |l| Lsn(l.0.saturating_add(1)))
+            .max(stop_lsn),
         Target::Lsn(x) => x,
-        _ => stop_lsn,
+        Target::Immediate | Target::Time(_) | Target::Name => stop_lsn,
     };
     let first = segno_of(base.start, ix.seg_size);
-    let (files, histories) = plan_files(facts, &eval.path, ix.seg_size, first, run.last)?;
+    let (files, histories) = plan_files(facts, &eval.path, ix.seg_size, first, last)?;
     Ok(TargetPlan {
         base: base.id,
         timeline: eval.tli,
@@ -1067,8 +1109,41 @@ pub fn plan_target(
         path: eval.path.iter().map(|p| p.tli).collect(),
         stop_lsn,
         min_end_lsn,
-        end_lsn: interval.end_lsn,
-        end_time_ms: interval.end_time_ms,
+        end_lsn,
+        end_time_ms,
+    })
+}
+
+/// The hole after series `run`: a segment of the line beyond its end, usable
+/// or not and whoever knows of it, makes one. A window reports a hole only
+/// when a series follows.
+fn gap_after(
+    ix: &Index,
+    eval: &Eval,
+    interval: &Interval,
+    run: &Run,
+    facts: &ChainFacts,
+    known: &[(u32, u64)],
+) -> Option<Gap> {
+    let listed = facts.segments.iter().map(|s| (s.tli, s.segno));
+    let farthest = listed
+        .chain(known.iter().copied())
+        .filter(|&(tli, segno)| segno > run.last && on_line(&eval.path, tli, segno))
+        .map(|(_, segno)| segno)
+        .max()?;
+    let next = eval.runs.iter().find(|r| r.first > run.last);
+    let resumes = next.map_or(farthest.saturating_add(1), |r| r.first);
+    let (reason, name) = ix.missing_name(&eval.path, run.last.saturating_add(1));
+    Some(Gap {
+        tli: eval.tli,
+        after_lsn: interval.end_lsn,
+        before_lsn: seg_start(resumes, ix.seg_size).unwrap_or(Lsn(u64::MAX)),
+        from_time_ms: interval.end_time_ms,
+        to_time_ms: next.map_or(interval.end_time_ms, |r| {
+            r.first_label.max(interval.end_time_ms)
+        }),
+        reason,
+        name,
     })
 }
 

@@ -1206,19 +1206,20 @@ fn plan_latest_cases() {
     // Latest before a gap: a hole with ordinary WAL after it, the next
     // segment twice with two contents and nothing else, the next segment with
     // a foreign first page and nothing else.
-    let hole = |fx: &mut Fx| {
+    type Beyond = fn(&mut Fx);
+    let hole: Beyond = |fx| {
         fx.segs(1, 16..=18);
     };
-    let conflict = |fx: &mut Fx| {
+    let conflict: Beyond = |fx| {
         fx.seg(1, 15, 0, 0, 0).seg(1, 15, 1, 1, 0);
     };
-    let foreign = |fx: &mut Fx| {
+    let foreign: Beyond = |fx| {
         fx.seg(1, 15, 0, 0, 0).page(1, 15, 7);
     };
-    let cases: [(&dyn Fn(&mut Fx), GapReason, u64); 3] = [
-        (&hole, GapReason::MissingSegment, 16),
-        (&conflict, GapReason::Conflict, 16),
-        (&foreign, GapReason::TimelineMismatch, 16),
+    let cases = [
+        (hole, GapReason::MissingSegment, 16),
+        (conflict, GapReason::Conflict, 16),
+        (foreign, GapReason::TimelineMismatch, 16),
     ];
     for (beyond, reason, before) in cases {
         let ctx = format!("Latest before a gap, {reason:?}");
@@ -1351,8 +1352,9 @@ fn every_target() -> [Target; 5] {
     ]
 }
 
-/// Every target without a timeline is refused the same way, and the window of
-/// the same facts picks `selected` and calls nothing ambiguous.
+/// Every target without a timeline is refused the same way. The window of the
+/// same facts is what it was before there were plans: `selected`, and
+/// ambiguous only where `leaves` names more than it.
 fn refused(ctx: &str, fx: &Fx, known: &[(u32, u64)], selected: u32, others: &[u32], lost: &[u32]) {
     for target in every_target() {
         assert_eq!(
@@ -1366,9 +1368,10 @@ fn refused(ctx: &str, fx: &Fx, known: &[(u32, u64)], selected: u32, others: &[u3
         );
     }
     let w = fx.window(None);
+    assert_eq!(w.timeline, Some(selected), "{ctx}: the window");
     assert_eq!(
-        (w.timeline, w.ambiguous_timeline, w.leaves),
-        (Some(selected), false, vec![selected]),
+        w.ambiguous_timeline,
+        w.leaves.len() > 1,
         "{ctx}: the window"
     );
 }
@@ -1477,8 +1480,13 @@ fn plan_refused_line_cases() {
     };
     let mut fx = line(13);
     child(&mut fx);
+    assert!(fx.window(None).ambiguous_timeline, "ancestor tail");
     refused("ancestor tail", &fx, &[], 2, &[1], &[]);
     fx.seg(1, 13, 1, 1, 0);
+    assert!(
+        !fx.window(None).ambiguous_timeline,
+        "ancestor tail, conflicting"
+    );
     refused("ancestor tail, conflicting", &fx, &[], 2, &[1], &[]);
     let mut fx = line(12);
     child(&mut fx);
