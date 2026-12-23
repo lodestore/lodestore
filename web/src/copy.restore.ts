@@ -269,6 +269,9 @@ export const restore = {
 			destination: "Destination",
 			confirm: "Confirm",
 		},
+		timeline: "Timeline",
+		chooseTimeline:
+			"Two timelines continue after a fork. Choose the one to restore.",
 		restoreTo: "Restore to",
 		target: { latest: "Latest", time: "A moment in time" },
 		date: "Date",

@@ -420,6 +420,8 @@ describe("the moment on step 1", { timeout: 30_000 }, () => {
 			),
 		).toBeVisible();
 		expect(button(opened, "Next")).toBeDisabled();
+		// What the highlighted range replays is shown before the consent.
+		expect(text(current(opened)[0])).toContain("From the base backup of");
 		await user.click(
 			view.getByRole("checkbox", { name: `Restore to ${end}, before the gap` }),
 		);

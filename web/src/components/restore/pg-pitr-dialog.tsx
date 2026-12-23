@@ -98,6 +98,45 @@ function offsetOf({ date, time }: Moment) {
 	return browserOffset(Number.isNaN(local.getTime()) ? new Date() : local);
 }
 
+function TimelineSelect({
+	options,
+	value,
+	onChange,
+}: {
+	options: number[];
+	value: number | undefined;
+	onChange: (tli: number) => void;
+}) {
+	const id = useId();
+	return (
+		<div className="flex flex-col gap-2">
+			<Label htmlFor={id}>{pitr.timeline}</Label>
+			<Select
+				value={value === undefined ? "" : String(value)}
+				onValueChange={(next) => onChange(Number(next))}
+			>
+				<SelectTrigger
+					id={id}
+					aria-describedby={`${id}-hint`}
+					className="h-10 w-full"
+				>
+					<SelectValue />
+				</SelectTrigger>
+				<SelectContent>
+					{options.map((tli) => (
+						<SelectItem key={tli} value={String(tli)}>
+							{tli}
+						</SelectItem>
+					))}
+				</SelectContent>
+			</Select>
+			<p id={`${id}-hint`} className="text-sm text-muted-foreground">
+				{pitr.chooseTimeline}
+			</p>
+		</div>
+	);
+}
+
 function Form({
 	host,
 	group,
@@ -114,6 +153,19 @@ function Form({
 	const sysid = group.server_id ?? "";
 	const query = useRecoveryWindow(host.id, sysid);
 	const recovery = query.data;
+	const [chosen, setChosen] = useState<number>();
+	const forks = recovery?.ambiguous_timeline ? recovery.leaves : [];
+	// A choice lasts as long as it is on offer.
+	if (recovery && chosen !== undefined && !forks.includes(chosen)) {
+		setChosen(undefined);
+	}
+	// The window as seen from the chosen timeline; unchosen, its own.
+	const view =
+		recovery && chosen !== undefined
+			? { ...recovery, timeline: chosen }
+			: recovery;
+	const decided =
+		view !== undefined && (forks.length === 0 || chosen !== undefined);
 	const hosts = useListRestoreHosts().data ?? [];
 
 	const [step, setStep] = useState<StepName>("target");
@@ -125,7 +177,7 @@ function Form({
 	// The name of the missing file the user agreed to stop before, not a yes.
 	const [accepted, setAccepted] = useState<string>();
 
-	const last = recovery && lastInterval(recovery);
+	const last = view && lastInterval(view);
 	const shown: Moment =
 		moment ??
 		(last
@@ -134,14 +186,15 @@ function Form({
 	const offset = zone ?? shown.offset ?? offsetOf(shown);
 	const time = toRfc3339(shown.date, shown.time, offset);
 	const now = Date.now();
-	const list = recovery ? ranges(recovery, now) : [];
+	const list = decided ? ranges(view, now) : [];
 	const place =
-		recovery && kind === "time" && time
-			? locate(recovery, Date.parse(time), now)
+		decided && kind === "time" && time
+			? locate(view, Date.parse(time), now)
 			: undefined;
-	const cut = recovery && kind === "latest" ? latestGap(recovery) : undefined;
+	const cut = decided && kind === "latest" ? latestGap(view) : undefined;
 	const consented = cut !== undefined && accepted === cut.gap.name;
 	const targetOk =
+		decided &&
 		last !== undefined &&
 		(kind === "latest"
 			? cut === undefined || consented
@@ -156,9 +209,7 @@ function Form({
 				? undefined
 				: Date.parse(time);
 	const base =
-		recovery && targetOk && targetMs !== undefined
-			? baseFor(recovery, targetMs)
-			: undefined;
+		decided && targetMs !== undefined ? baseFor(view, targetMs) : undefined;
 	const selected =
 		kind === "latest"
 			? list.find((r) => r.kind === "ok")
@@ -194,6 +245,12 @@ function Form({
 		setMoment({ ...shown, ...part, offset: undefined, typed: true });
 	}
 
+	function choose(tli: number) {
+		setChosen(tli);
+		// The default is the end of a timeline; what the user typed stays.
+		if (!moment?.typed) setMoment(undefined);
+	}
+
 	function submit(event: FormEvent) {
 		event.preventDefault();
 		if (!ready || sending) return;
@@ -210,10 +267,12 @@ function Form({
 		const data: PgPitrBody = {
 			host_id: host.id,
 			sysid,
-			target:
-				kind === "latest"
+			target: {
+				...(kind === "latest"
 					? { kind, ...(cut && { accept_gap: cut.gap.name }) }
-					: { kind, time },
+					: { kind, time }),
+				...(chosen !== undefined && { timeline: chosen }),
+			},
 			...(kind === "time" && { action }),
 			target_host_id: destination?.host_id,
 		};
@@ -279,6 +338,13 @@ function Form({
 				)}
 				{step === "target" && !(recovery === undefined && query.isError) && (
 					<>
+						{forks.length > 0 && (
+							<TimelineSelect
+								options={forks}
+								value={chosen}
+								onChange={choose}
+							/>
+						)}
 						<div className="flex flex-col gap-2">
 							<Label id={`${id}-to`}>{pitr.restoreTo}</Label>
 							<ToggleGroup
@@ -355,7 +421,7 @@ function Form({
 							</div>
 						) : last === undefined ? (
 							<p className="text-sm text-muted-foreground">{pitr.nothingYet}</p>
-						) : (
+						) : !decided ? null : (
 							<RecoveryRanges
 								ranges={list}
 								selected={selected}
