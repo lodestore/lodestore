@@ -637,9 +637,10 @@ async fn pitr_systemd_stop_is_fast_and_keeps_the_files() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    while bed.query("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(300)'")
-        != "2"
-    {
+    let asleep = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while bed.query(asleep) != "1" {
+        assert!(Instant::now() < deadline, "the session did not start");
         std::thread::sleep(Duration::from_millis(100));
     }
 

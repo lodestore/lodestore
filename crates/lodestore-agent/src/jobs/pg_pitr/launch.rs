@@ -1,7 +1,9 @@
 //! The restored PostgreSQL cluster runs in a transient systemd unit of its
 //! own, so it outlives the agent and cannot write outside its directory.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -16,6 +18,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const UNIT_PREFIX: &str = "lodestore-pitr-";
 const LOG: &str = "postgres.log";
+const MAX_MOUNTINFO: u64 = 4 << 20;
+const NEEDS_SYSTEMD: &str = "pitr_needs_systemd";
+const SELINUX: &str = "pitr_selinux_label";
 const CONFINEMENT: &str = "pitr_confinement_unavailable";
 const START_FAILED: &str = "pitr_start_failed";
 
@@ -152,26 +157,203 @@ pub fn unit_args(launch: &Launch) -> Vec<OsString> {
     args
 }
 
-pub fn supervisor_ready(_systemd: &Systemd) -> Result<(), StartError> {
-    todo!()
+/// Refuses a host where nothing could keep the cluster apart from the agent.
+pub fn supervisor_ready(systemd: &Systemd) -> Result<(), StartError> {
+    if systemd.booted.is_dir() {
+        return Ok(());
+    }
+    Err(refuse(
+        NEEDS_SYSTEMD,
+        "Point-in-time restore needs systemd on the target host. Choose another host, \
+         or follow the recipe for restoring without a server in the documentation.",
+    ))
 }
 
-pub async fn probe(_launch: &Launch) -> Result<(), StartError> {
-    todo!()
+/// Proves that this host confines a unit with [`confinement_args`], by letting
+/// such a unit print what it sees mounted. What systemd was asked for proves
+/// nothing: it may drop the confinement and still report success.
+pub async fn probe(launch: &Launch) -> Result<(), StartError> {
+    check(launch)?;
+    // The mount table names resolved paths.
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path).map_err(|e| {
+            refuse(
+                CONFINEMENT,
+                format!("cannot resolve {}: {e}", path.display()),
+            )
+        })
+    };
+    let (dir, hidden) = (resolve(&launch.dir)?, resolve(&launch.hidden)?);
+    if dir.starts_with(&hidden) || hidden.starts_with(&dir) {
+        return Err(refuse(
+            START_FAILED,
+            "a restore directory that overlaps the agent state is not allowed",
+        ));
+    }
+    let port = launch.settings.iter().find(|(name, _)| name == "port");
+    if let Some(message) = selinux_refusal(
+        Path::new("/sys/fs/selinux/enforce"),
+        &selinux_type(&launch.bin_dir.join("postgres")),
+        &selinux_type(&dir),
+        &dir,
+        port.map_or("PORT", |(_, port)| port),
+    ) {
+        return Err(refuse(SELINUX, message));
+    }
+    let mounts = mounts_of_a_probe(launch, &hidden).await?;
+    confined(&mounts, &dir, &hidden).map_err(|seen| {
+        refuse(
+            CONFINEMENT,
+            format!(
+                "this host does not keep a unit inside its directory: {seen}. The restored \
+                 cluster could write into the files of other servers, so it is not started. \
+                 Containers such as LXC often drop this protection; restore on a virtual \
+                 machine or on bare metal."
+            ),
+        )
+    })
 }
 
-fn confined(_mountinfo: &str, _dir: &Path, _hidden: &Path) -> Result<(), String> {
-    todo!()
+/// The `/proc/self/mountinfo` of a short unit with the confinement of the copy.
+async fn mounts_of_a_probe(launch: &Launch, hidden: &Path) -> Result<String, StartError> {
+    let unit = format!("{}-probe", launch.unit);
+    let path = hidden.join(format!("{unit}.mounts"));
+    let cannot =
+        |e: std::io::Error| refuse(CONFINEMENT, format!("cannot read what the probe saw: {e}"));
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(cannot(e)),
+        _ => {}
+    }
+    // systemd writes into this file before the unit is confined.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(cannot)?;
+
+    let mut args = run_head(&unit, &launch.account);
+    args.push("--property=Type=oneshot".into());
+    args.extend(confinement_args(&launch.dir, &launch.hidden));
+    args.push(arg("--property=StandardOutput=file:", &path));
+    args.extend(["--", "/bin/cat", "/proc/self/mountinfo"].map(OsString::from));
+    let systemd = &launch.systemd;
+    let ran = systemd.call(&systemd.run, args, CALL_TIMEOUT).await;
+    let failed = match ran {
+        Ok(Ran { code: Some(0), .. }) => None,
+        Ok(ran) => Some(systemd.failure(&unit, CONFINEMENT, &ran.excerpt).await),
+        Err(e) => Some(refuse(CONFINEMENT, format!("systemd-run: {e}"))),
+    };
+    let mut bytes = Vec::new();
+    let read = file.take(MAX_MOUNTINFO + 1).read_to_end(&mut bytes);
+    let _ = std::fs::remove_file(&path);
+    if let Some(mut error) = failed {
+        let probe = Cluster {
+            unit,
+            dir: launch.dir.clone(),
+            systemd: systemd.clone(),
+        };
+        if let Err(e) = probe.stop().await {
+            error.message = format!("{}; {e}", error.message);
+        }
+        return Err(error);
+    }
+    read.map_err(cannot)?;
+    if bytes.len() as u64 > MAX_MOUNTINFO {
+        return Err(cannot(std::io::Error::other(
+            "the mount table is too large",
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| cannot(std::io::Error::other(e)))
 }
 
+/// Whether `mountinfo` shows everything read-only but `dir`, the private
+/// temporary directories and the kernel's own trees, with `hidden` covered.
+/// The error starts with the mount point that says otherwise.
+fn confined(mountinfo: &str, dir: &Path, hidden: &Path) -> Result<(), String> {
+    const KERNEL_AND_PRIVATE: [&str; 5] = ["/proc", "/sys", "/dev", "/tmp", "/var/tmp"];
+    if !mountinfo.ends_with('\n') {
+        return Err("the mount table is not complete".to_string());
+    }
+    // The last mount at a point is the one that is seen.
+    let mut mounts = BTreeMap::new();
+    for line in mountinfo.lines() {
+        let mut fields = line.split(' ');
+        let point = fields.nth(4).map(unescape);
+        let options = fields.next();
+        let kind = fields.skip_while(|f| *f != "-").nth(1);
+        let (Some(point), Some(options), Some(kind)) = (point, options, kind) else {
+            return Err(format!("a line of the mount table is not whole: {line:?}"));
+        };
+        mounts.insert(PathBuf::from(point), (options, kind));
+    }
+    let writable = |options: &str| !options.split(',').any(|o| o == "ro");
+    for (point, (options, kind)) in &mounts {
+        // Nothing can be written through an automount that has not mounted.
+        let skipped = *kind == "autofs"
+            || point == dir
+            || KERNEL_AND_PRIVATE.iter().any(|p| point.starts_with(p));
+        if !skipped && writable(options) {
+            return Err(format!("{} is writable", point.display()));
+        }
+    }
+    if !mounts.contains_key(Path::new("/")) {
+        return Err("/ is missing from the mount table".to_string());
+    }
+    if !mounts.get(dir).is_some_and(|(o, _)| writable(o)) {
+        return Err(format!(
+            "{} is not mounted writable for the unit",
+            dir.display()
+        ));
+    }
+    if !mounts.get(hidden).is_some_and(|(_, k)| *k == "tmpfs") {
+        return Err(format!("{} is not hidden from the unit", hidden.display()));
+    }
+    Ok(())
+}
+
+/// The kernel writes a space, a tab, a newline and a backslash in octal.
+fn unescape(point: &str) -> String {
+    point
+        .replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", r"\")
+}
+
+/// The type in the SELinux label of a file; empty without one.
+fn selinux_type(path: &Path) -> String {
+    let mut label = [0u8; 256];
+    let read = rustix::fs::getxattr(path, "security.selinux", &mut label[..]).unwrap_or(0);
+    String::from_utf8_lossy(&label[..read])
+        .trim_end_matches('\0')
+        .split(':')
+        .nth(2)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Why an enforcing SELinux would keep `postgres` out of the restore directory.
+/// The probe cannot see this: `cat` does not enter the domain of the server.
 fn selinux_refusal(
-    _enforce: &Path,
-    _postgres_type: &str,
-    _dir_type: &str,
-    _dir: &Path,
-    _port: &str,
+    enforce: &Path,
+    postgres_type: &str,
+    dir_type: &str,
+    dir: &Path,
+    port: &str,
 ) -> Option<String> {
-    todo!()
+    let enforcing = std::fs::read_to_string(enforce).is_ok_and(|v| v.trim() == "1");
+    if !enforcing || postgres_type != "postgresql_exec_t" || dir_type == "postgresql_db_t" {
+        return None;
+    }
+    let root = dir.parent().unwrap_or(dir).display();
+    Some(format!(
+        "SELinux would keep PostgreSQL out of {dir}. Label the restore root and the port, then \
+         start the restore again: semanage fcontext -a -t postgresql_db_t '{root}(/.*)?' && \
+         restorecon -Rv {root} && semanage port -a -t postgresql_port_t -p tcp {port}",
+        dir = dir.display()
+    ))
 }
 
 /// Nothing reaches an argv unchecked. systemd expands `$` in a command line.
@@ -278,7 +460,7 @@ impl Cluster {
     /// Starts `postgres` and returns as soon as systemd runs it; whoever
     /// waits for recovery decides how long that may take.
     pub async fn start(launch: &Launch) -> Result<Cluster, StartError> {
-        check(launch)?;
+        probe(launch).await?;
         // postgres could not replace a log in a directory of root, and
         // systemd would create it readable by everyone.
         std::fs::OpenOptions::new()
