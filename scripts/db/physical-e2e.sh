@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # End-to-end test of physical PostgreSQL backups and the WAL archive on a real server.
 #
-#   scripts/db/physical-e2e.sh --version 15|16|17|18 --part A|B|C [--bin-dir DIR]
+#   scripts/db/physical-e2e.sh --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]
 #
 # Uses the functions of scripts/db/e2e.sh (sourced with E2E_LIB=1): MinIO and the server run
 # on this machine, the agent runs as root inside the container of PostgreSQL. The image comes
 # from scripts/pins.env, by digest. The cluster keeps its pg_wal outside the data directory
 # (POSTGRES_INITDB_WALDIR, on a 512 MiB tmpfs in part B) and has a tablespace; archive_timeout
-# is 10s. Part A and part B run on every pull request, part C (waits more than five minutes)
+# is 10s. Parts A, B and P run on every pull request, part C (waits more than five minutes)
 # only on a schedule.
 #
 # Part A:
@@ -34,6 +34,13 @@
 # Part C:
 #  11 the agent stopped longer than alerts.offline_after_s (300 s): agent_offline and no
 #     wal_archive_failing; after the start the window has no gap.
+# Part P runs the container privileged with systemd as its first process: the source cluster in
+# a unit of its own and the agent put there by install.sh. Restores are asked of the API:
+#  12 to an LSN (paused): the rows up to it and none after, in the tablespace too; the copy sees
+#     everything read-only but its folder, outlives a restart of the agent with the same process,
+#     and the commands of the job stop and remove it. Then to the end of the base backup and to
+#     the end of the archive (open for writes). The source is the same after a restart of it, and
+#     its archive grew by its own segments only.
 #
 # Each scenario prints its time against its budget, and its waits end at that budget. A part
 # longer than 1500 s fails. The last line is "physical e2e (<version>, <part>) ok in <N>s".
@@ -49,16 +56,17 @@ while [ $# -gt 0 ]; do
     --version) version=${2:-}; shift 2 ;;
     --part) part=${2:-}; shift 2 ;;
     --bin-dir) lib_args+=(--bin-dir "${2:-}"); shift 2 ;;
-    *) echo "usage: $0 --version 15|16|17|18 --part A|B|C [--bin-dir DIR]" >&2; exit 2 ;;
+    *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]" >&2; exit 2 ;;
   esac
 done
-case $version in 15 | 16 | 17 | 18) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C [--bin-dir DIR]" >&2; exit 2 ;; esac
-case $part in A | B | C) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C [--bin-dir DIR]" >&2; exit 2 ;; esac
+case $version in 15 | 16 | 17 | 18) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]" >&2; exit 2 ;; esac
+case $part in A | B | C | P) ;; *) echo "usage: $0 --version 15|16|17|18 --part A|B|C|P [--bin-dir DIR]" >&2; exit 2 ;; esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 export E2E_LOG_DIR=${E2E_LOG_DIR:-$here/../../target/physical-e2e/$version-$part}
+# shellcheck disable=SC2034
 E2E_LIB=1
-# shellcheck source=scripts/db/e2e.sh
+# shellcheck source=scripts/db/e2e.sh disable=SC1091
 . "$here/e2e.sh" --engine "postgres:$version" "${lib_args[@]}"
 
 policy=physical
@@ -73,6 +81,10 @@ pgdata=
 seg=
 agent_command=
 last_lsn=
+pitr_job=
+pitr_unit=
+pitr_dir=
+pitr_port=
 sc_n=
 sc_start=0
 sc_budget=0
@@ -147,8 +159,13 @@ start_pg() {
   [ "$part" = A ] || conf+=(-c archive_mode=on)
   docker run "${args[@]}" "$image" postgres "${conf[@]}" >/dev/null
   wait_for postgres cx pg_isready -h 127.0.0.1 -U postgres
-  cx sh -c 'mkdir -p /etc/lodestore /var/lib/lodestore && chmod 0700 /etc/lodestore /var/lib/lodestore'
   run_dir
+  setup_cluster
+}
+
+# The login of the agent, the tablespace and the tables of a cluster that runs.
+setup_cluster() {
+  cx sh -c 'mkdir -p /etc/lodestore /var/lib/lodestore && chmod 0700 /etc/lodestore /var/lib/lodestore'
   cx sh -c 'mkdir -p "$1" && chown postgres:postgres "$1" && chmod 0700 "$1"' _ "$tsdir"
   printf "CREATE ROLE backup SUPERUSER LOGIN PASSWORD '%s';\n" "$canary" | psqlx postgres
   local hba
@@ -362,14 +379,22 @@ prepare() {
   start_storage
   start_server
   create_repository
-  start_pg
-  install_agent
+  if [ "$part" = P ]; then
+    prepare_systemd
+    install_agent_systemd
+  else
+    start_pg
+    install_agent
+  fi
   if [ "$part" = B ]; then
     set_setting alerts.wal_archive_failing_s 60
     set_setting alerts.wal_chain_gap_grace_s 60
   fi
   api POST /api/v1/policies "$(jq -n --arg y "$(policy_yaml on)" '{yaml: $y}')" >/dev/null
-  [ "$part" = A ] || { configure_archive; base_ok; }
+  [ "$part" = A ] || configure_archive
+  # A row the base holds: a restore to the end of the base must have it.
+  [ "$part" != P ] || mark p-0
+  [ "$part" = A ] || base_ok
 }
 
 # ---- part A -------------------------------------------------------------------
@@ -678,11 +703,277 @@ s11_agent_offline() {
   echo "ok: no gap after the agent came back"
 }
 
+# ---- part P -------------------------------------------------------------------
+
+# The container as a host: systemd first, which the unit of a restored cluster and the one of
+# the agent need, and without --privileged it drops their confinement without a word.
+prepare_systemd() {
+  docker run -d --name "$ctr" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock "$image" sh -c \
+    'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends systemd curl >/dev/null && exec /lib/systemd/systemd' >/dev/null
+  WAIT=150 wait_for "systemd in the container" systemd_up
+  local pgbin=/usr/lib/postgresql/$version/bin data
+  data=$(cx printenv PGDATA)
+  cx sh -c 'mkdir -p "$1" "$2" && chown postgres:postgres "$1" "$2" && chmod 0700 "$1" "$2"' _ "$data" "$waldir"
+  docker exec -u postgres "$ctr" "$pgbin/initdb" -D "$data" --waldir="$waldir" -U postgres \
+    --auth-local=trust --auth-host=scram-sha-256 >/dev/null
+  # SIGINT is a fast shutdown, as the units of the distributions ask for one.
+  cx systemd-run --quiet --unit=pg-source --uid=postgres --property=KillSignal=SIGINT \
+    --property=RuntimeDirectory=postgresql -- "$pgbin/postgres" -D "$data" \
+    -c archive_mode=on -c archive_timeout=10s -c checkpoint_timeout=30s
+  wait_for postgres cx pg_isready -h 127.0.0.1 -U postgres
+  setup_cluster
+}
+
+systemd_up() {
+  case $(cx systemctl is-system-running 2>/dev/null) in
+    running | degraded) return 0 ;;
+  esac
+  return 1
+}
+
+# The agent as a user installs it.
+install_agent_systemd() {
+  write_credentials
+  write_agent_yaml false
+  local token
+  token=$(api POST /api/v1/join-tokens "$(jq -n --arg r "$repo_id" \
+    '{repository_id: $r, labels: [{key: "agent", value: "db-e2e"}]}')" | jq -r .token)
+  cx sh -c 'curl -fsSL "$1/install.sh" | sh -s -- --join "$2" --insecure' _ "$base" "$token"
+  wait_for "the host to be online" host_online
+  host_id=$(api GET /api/v1/hosts | jq -r '[.[] | select(.status == "online")][0].id')
+}
+
+# The journals of the units, before the container goes.
+cleanup_systemd() {
+  local status=$?
+  set +e
+  cx sh -c 'journalctl --no-pager -u lodestore-agent >/var/log/lodestore-agent.log'
+  cx cat /var/log/lodestore-agent.log >"$logs/agent.log" 2>&1
+  cx journalctl --no-pager -u pg-source >"$logs/pg-source.log" 2>&1
+  (exit "$status")
+  cleanup
+}
+
+# pad: WAL that touches no table, and the end of its segment; last_lsn is its position.
+pad() {
+  last_lsn=$(pg "SELECT pg_create_restore_point('pad')")
+  pg 'SELECT pg_switch_wal()' >/dev/null
+}
+
+# The window has no gap and promises LSN: a restore to it is accepted.
+promises() {
+  window || return 1
+  jq -e '.gaps == [] and .pending_verification == 0' "$work/window.json" >/dev/null || return 1
+  local best=0 m
+  for m in $(jq -r '.intervals[].max_target_lsn' "$work/window.json"); do
+    [ "$(lsn "$m")" -le "$best" ] || best=$(lsn "$m")
+  done
+  [ "$best" -ge "$(lsn "$1")" ]
+}
+
+# pitr TARGET_JSON [EXTRA_JSON]: asks the API for a restore of the cluster, waits for the end
+# of the job and leaves it in $work/pitr.json.
+pitr() {
+  local extra=${2:-} body code
+  [ -n "$extra" ] || extra='{}'
+  body=$(jq -n --arg h "$host_id" --arg s "$sysid" --argjson t "$1" --argjson x "$extra" \
+    '{host_id: $h, sysid: $s, target: $t} + $x')
+  while :; do
+    code=$(http POST /api/v1/restores/postgres-pitr "$body")
+    # The one refusal to wait out: the server is still reading the latest WAL batch.
+    [ "$code" = 422 ] && jq -e '.code == "pitr_archive_not_read"' "$work/resp" >/dev/null &&
+      [ $((SECONDS - sc_start)) -lt "$sc_budget" ] || break
+    sleep 2
+  done
+  [ "$code" = 201 ] || fail "the restore to $1 answered $code: $(cat "$work/resp")"
+  pitr_job=$(jq -r .job_id "$work/resp")
+  pitr_unit=lodestore-pitr-${pitr_job: -12}
+  poll "end of the restore job $pitr_job" job_ended "$pitr_job"
+  api GET "/api/v1/jobs/$pitr_job" >"$work/pitr.json"
+  pitr_dir=$(result directory)
+  pitr_port=$(result port)
+  # The log of the copy is left out: it is in a file of its own.
+  jq -c --argjson t "$1" '{target: $t, state, error_code, error_message, pitr: (.restore_result.pitr | del(.log_tail)?)}' \
+    "$work/pitr.json" | tee -a "$logs/pitr-jobs.jsonl"
+  cx cat "$pitr_dir/postgres.log" >"$logs/pitr-$pitr_job.log" 2>/dev/null || true
+}
+
+# A field of what the job says about the copy.
+result() {
+  jq -r ".restore_result.pitr.$1 // empty" "$work/pitr.json"
+}
+
+# A field of what the server planned for the job.
+planned() {
+  jq -r ".restore.pitr.$1" "$work/pitr.json"
+}
+
+# restored STATE: the job succeeded and left the copy in STATE.
+restored() {
+  [ "$(jq -r .state "$work/pitr.json")" = succeeded ] || { show_job "$pitr_job"; fail "the restore job $pitr_job did not succeed"; }
+  [ "$(result state)" = "$1" ] || fail "the copy is $(result state), not $1"
+}
+
+copy_sql() {
+  cxi env PGPASSWORD="$canary" psql -X -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$1" -U backup -d postgres -c "$2"
+}
+
+# copy_rows LABEL N: both tables of the copy hold N rows with LABEL.
+copy_rows() {
+  local table n
+  for table in marks ts_marks; do
+    n=$(copy_sql "$pitr_port" "SELECT count(*) FROM $table WHERE label = '$1'")
+    [ "$n" = "$2" ] || fail "$table of the copy holds $n rows '$1', expected $2"
+  done
+}
+
+# Stops and removes the copy with the commands of the job, as they are.
+stop_and_remove() {
+  cx sh -c "$(result stop_command)" || fail "the stop command of the job failed: $(result stop_command)"
+  ! cx systemctl is-active --quiet "$pitr_unit" || fail "$pitr_unit runs after its stop command"
+  cx sh -c "$(result remove_command)" || fail "the remove command of the job failed: $(result remove_command)"
+  ! cx test -e "$pitr_dir" || fail "$pitr_dir is there after the remove command"
+}
+
+# What the process of the copy sees mounted: everything read-only but its folder, the private
+# temporary folders and the trees of the kernel. The properties of the unit prove nothing.
+confined_copy() {
+  local pid=$1 bad cgroup
+  cx cat "/proc/$pid/mountinfo" >"$logs/copy.mountinfo"
+  bad=$(awk -v dir="$pitr_dir" '
+    { options[$5] = $6; for (i = 7; i < NF; i++) if ($i == "-") { type[$5] = $(i + 1); break } }
+    END {
+      for (point in options) {
+        writable = options[point] !~ /(^|,)ro(,|$)/
+        if (point == dir) { found = writable; continue }
+        if (writable && type[point] != "autofs" && point !~ /^\/(proc|sys|dev|tmp|var\/tmp)(\/|$)/) print point " is writable"
+      }
+      if (!("/" in options)) print "/ is not listed"
+      if (!found) print dir " is not writable"
+    }' "$logs/copy.mountinfo")
+  [ -z "$bad" ] || fail "the copy is not confined: $bad"
+  cgroup=$(cx cat "/proc/$pid/cgroup")
+  [[ $cgroup == *"/$pitr_unit.service"* && $cgroup != *lodestore-agent.service* ]] ||
+    fail "the copy runs in the cgroup $cgroup"
+}
+
+connections() {
+  cx journalctl --no-pager -u lodestore-agent | grep -c 'connected to the server' || true
+}
+
+# The files of the archive of the cluster, as the server has read them.
+archive_files() {
+  python3 - "$work/server/lodestore.db" "$host_id" "$sysid" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=30)
+for (name,) in db.execute("SELECT DISTINCT name FROM pg_wal_files WHERE host_id = ? AND sysid = ? ORDER BY name", sys.argv[2:]):
+    print(name)
+PY
+}
+
+# source_state FILE: the identity and every row of the source in FILE, its archive in FILE.archive.
+source_state() {
+  {
+    pg 'SELECT system_identifier FROM pg_control_system()'
+    psqlx postgres <<'SQL'
+SELECT format('SELECT %L, count(*), md5(coalesce(string_agg(x::text, E''|'' ORDER BY x::text), '''')) FROM %s x', c.oid::regclass, c.oid::regclass)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') ORDER BY c.oid::regclass::text \gexec
+SQL
+  } >"$1"
+  archive_files >"$1.archive"
+}
+
+# The same after a restart of the source, which reads its files again.
+source_restarted_state() {
+  cx systemctl restart pg-source
+  wait_for postgres cx pg_isready -h 127.0.0.1 -U postgres
+  # Whatever the spool held before this segment is in the catalog once it is.
+  pad
+  poll "the archive of the restarted source" covers
+  source_state "$1"
+}
+
+# source_untouched BEFORE AFTER
+source_untouched() {
+  same "the data of the source" "$(cat "$1")" "$(cat "$2")"
+  local lost foreign
+  lost=$(LC_ALL=C comm -23 "$1.archive" "$2.archive")
+  [ -z "$lost" ] || fail "the archive lost files: $lost"
+  foreign=$(LC_ALL=C comm -13 "$1.archive" "$2.archive" | grep -Ev '^00000001[0-9A-F]{16}(\.[0-9A-F]{8}\.backup)?$' || true)
+  [ -z "$foreign" ] || fail "the archive has files the source did not write: $foreign"
+  echo "ok: the archive grew by segments of the source only"
+}
+
+s12_targets() {
+  local target pid connects end reached
+  mark p-1
+  mark p-2
+  target=$last_lsn
+  mark p-3
+  local last_row=$last_lsn
+  pad
+  poll "a window that promises $target" promises "$target"
+  source_state "$work/source-before"
+
+  pitr "$(jq -n --arg l "$target" '{kind: "lsn", lsn: $l}')" '{"action": "pause"}'
+  restored paused
+  [ "$(lsn "$(result reached_lsn)")" -ge "$(lsn "$target")" ] || fail "reached_lsn $(result reached_lsn) is before $target"
+  copy_rows p-2 1
+  copy_rows p-3 0
+  [ "$(copy_sql "$pitr_port" 'SHOW archive_mode')" = off ] || fail "archive_mode is on in the copy"
+  pid=$(cx systemctl show -p MainPID --value "$pitr_unit")
+  confined_copy "$pid"
+  echo "ok: paused at $(result reached_lsn) with p-2 and without p-3, confined to $pitr_dir"
+
+  connects=$(connections)
+  cx systemctl restart lodestore-agent
+  poll "the agent back on the server" test_gt connections "$connects"
+  cx systemctl is-active --quiet "$pitr_unit" || fail "the copy did not outlive the restart of the agent"
+  [ "$(cx systemctl show -p MainPID --value "$pitr_unit")" = "$pid" ] || fail "the copy has another process after the restart of the agent"
+  copy_rows p-2 1
+  echo "ok: the copy kept process $pid over a restart of the agent"
+  stop_and_remove
+  source_restarted_state "$work/source-after"
+  source_untouched "$work/source-before" "$work/source-after"
+
+  pitr '{"kind": "immediate"}'
+  restored paused
+  [ "$(lsn "$(result reached_lsn)")" -ge "$(lsn "$(planned stop_lsn)")" ] || fail "reached_lsn $(result reached_lsn) is before the end of the base"
+  copy_rows p-0 1
+  copy_rows p-1 0
+  stop_and_remove
+  echo "ok: immediate is the end of the base backup"
+
+  pitr '{"kind": "latest"}'
+  restored promoted
+  reached=$(lsn "$(result reached_lsn)")
+  end=$(lsn "$(planned end_lsn)")
+  if [ "$reached" -lt "$(lsn "$last_row")" ] || [ "$reached" -le $((end - seg)) ] || [ "$reached" -gt "$end" ]; then
+    fail "reached_lsn $(result reached_lsn) is not the end of the archive $(planned end_lsn)"
+  fi
+  copy_rows p-3 1
+  copy_sql "$pitr_port" "INSERT INTO marks (label) VALUES ('on-the-copy')" >/dev/null
+  stop_and_remove
+  source_restarted_state "$work/source-after"
+  source_untouched "$work/source-before" "$work/source-after"
+  echo "ok: latest reached the end of the archive and opened for writes"
+}
+
 # ---- run ----------------------------------------------------------------------
 
 build
+prepare_budget=180
+if [ "$part" = P ]; then
+  trap cleanup_systemd EXIT
+  start_agent() { cx systemctl start lodestore-agent; }
+  stop_agent() { cx systemctl stop lodestore-agent; }
+  agent_alive() { cx systemctl is-active --quiet lodestore-agent; }
+  # The packages of the container are installed first.
+  prepare_budget=420
+fi
 part_start=$SECONDS
-scenario 0 prepare 180 prepare
+scenario 0 prepare "$prepare_budget" prepare
 case $part in
   A)
     scenario 1 first-base 240 s1_first_base
@@ -700,6 +991,9 @@ case $part in
     ;;
   C)
     scenario 11 agent-offline 600 s11_agent_offline
+    ;;
+  P)
+    scenario 12 targets 420 s12_targets
     ;;
 esac
 echo "physical e2e ($version, $part) ok in $((SECONDS - part_start))s"
