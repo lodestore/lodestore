@@ -8,8 +8,8 @@
 # on this machine, the agent runs as root inside the container of PostgreSQL. The image comes
 # from scripts/pins.env, by digest. The cluster keeps its pg_wal outside the data directory
 # (POSTGRES_INITDB_WALDIR, on a 512 MiB tmpfs in part B) and has a tablespace; archive_timeout
-# is 10s. Parts A, B and P run on every pull request, part C (waits more than five minutes) only
-# on a schedule.
+# is 10s. Parts A, B, P and Q (Q on 18 alone) run on every pull request; part C (waits more than
+# five minutes) and Q on 15 to 17 only on a schedule.
 #
 # Part A:
 #   1 the first base backup fails with pg_archive_not_configured; the ALTER SYSTEM lines of the
@@ -51,6 +51,11 @@
 #     name), a position after what the window promises, in the hole, before the first base, a time
 #     without offset; a .history file of a timeline with no WAL changes nothing but the number the
 #     next copy takes;
+#  15 two copies opened for writes from one base run side by side, on their own timelines, and
+#     the source and its archive do not change;
+#  16 a time after the last commit is red, and green once a later commit is archived;
+#  17 of two restore points of one name the first is restored; an unknown name is red;
+#  19 a file backup asked for during a restore waits in the queue and runs after it;
 #
 # Each scenario prints its time against its budget, and its waits end at that budget. A part
 # longer than 1500 s fails. The last line is "physical e2e (<version>, <part>) ok in <N>s".
@@ -1093,6 +1098,15 @@ copy_tli() {
   copy_sql "${1:-$pitr_port}" "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int"
 }
 
+# The time of the source, to the microsecond, and a time as a number of microseconds.
+db_now() {
+  pg "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
+}
+
+us() {
+  date -d "$1" +%s%6N
+}
+
 not_in_recovery() {
   [ "$(pg 'SELECT pg_is_in_recovery()')" = f ]
 }
@@ -1247,6 +1261,152 @@ s14_refusals() {
   echo "ok: a .history without WAL leaves the line as it is"
 }
 
+s15_two_copies() {
+  local one two src top t unit dir port
+  mark two-1
+  one=$last_lsn
+  mark two-2
+  two=$last_lsn
+  pad
+  pad
+  poll "a window that promises $two" promises "$two"
+  src=$(pg 'SELECT timeline_id FROM pg_control_checkpoint()')
+  top=$(archive_files | grep -E '^[0-9A-F]{8}\.history$' | tail -n 1)
+  source_state "$work/two-before"
+
+  pitr "$(jq -n --arg l "$one" '{kind: "lsn", lsn: $l}')" '{"action": "promote", "port": 15432}'
+  restored promoted
+  unit=$pitr_unit dir=$pitr_dir port=$pitr_port
+  cp "$work/pitr.json" "$work/pitr-first.json"
+  pitr "$(jq -n --arg l "$two" '{kind: "lsn", lsn: $l}')" '{"action": "promote", "port": 15433}'
+  restored promoted
+  cx systemctl is-active --quiet "$unit" || fail "the first copy is gone once the second runs"
+  [ "$port $pitr_port" = "15432 15433" ] || fail "the copies listen on $port and $pitr_port"
+  copy_sql "$port" "INSERT INTO marks (label) VALUES ('copy-a')" >/dev/null
+  copy_sql "$pitr_port" "INSERT INTO marks (label) VALUES ('copy-b')" >/dev/null
+  local rows="SELECT string_agg(label, ' ' ORDER BY label) FROM marks WHERE label IN ('two-1', 'two-2', 'copy-a', 'copy-b')"
+  [ "$(copy_sql "$port" "$rows")" = "copy-a two-1" ] || fail "the first copy holds $(copy_sql "$port" "$rows")"
+  [ "$(copy_sql "$pitr_port" "$rows")" = "copy-b two-1 two-2" ] || fail "the second copy holds $(copy_sql "$pitr_port" "$rows")"
+  for t in $(copy_tli "$port") $(copy_tli); do
+    [ "$t" -gt $((16#${top:0:8})) ] || fail "a copy took timeline $t, which the archive knows from $top"
+  done
+  echo "ok: two copies run side by side on timelines $(copy_tli "$port") and $(copy_tli)"
+  stop_and_remove
+  cp "$work/pitr-first.json" "$work/pitr.json"
+  pitr_unit=$unit pitr_dir=$dir pitr_port=$port
+  stop_and_remove
+
+  source_restarted_state "$work/two-after"
+  source_untouched "$work/two-before" "$work/two-after" "$src"
+  for t in $(cx ls "$waldir" | grep -Eo '^[0-9A-F]{8}' | sort -u); do
+    [ $((16#$t)) -le "$src" ] || fail "pg_wal of the source has files of timeline $((16#$t))"
+  done
+  [ "$(archive_files | grep -E '^[0-9A-F]{8}\.history$' | tail -n 1)" = "$top" ] || fail "the archive has a new .history"
+}
+
+# The job failed because PostgreSQL never reached the target: the copy is stopped, its folder
+# kept until the command of the job removes it.
+not_reached() {
+  [ "$(jq -r '"\(.state) \(.error_code)"' "$work/pitr.json")" = "failed pitr_target_not_reached" ] ||
+    { show_job "$pitr_job"; fail "the job $pitr_job did not end as pitr_target_not_reached"; }
+  [ "$(result state)" = stopped ] || fail "the refused copy is $(result state), not stopped"
+  ! cx systemctl is-active --quiet "$pitr_unit" || fail "$pitr_unit runs after its refusal"
+  cx test -d "$pitr_dir/data" || fail "the folder $pitr_dir of the refused restore is gone"
+  cx sh -c "$(result remove_command)"
+}
+
+ends_after() {
+  window || return 1
+  jq -e '.pending_verification == 0' "$work/window.json" >/dev/null || return 1
+  [ "$(us "$(jq -r '.intervals[-1].end_time' "$work/window.json")")" -ge "$(us "$1")" ]
+}
+
+s16_idle_time() {
+  local target time
+  psqlx postgres <<'SQL'
+BEGIN;
+INSERT INTO marks (label) VALUES ('idle-1');
+INSERT INTO ts_marks (label) VALUES ('idle-1');
+COMMIT;
+SQL
+  sleep 3
+  time=$(db_now)
+  sleep 3
+  pad
+  poll "a window that ends after $time" ends_after "$time"
+  target=$(jq -n --arg t "$time" '{kind: "time", time: $t}')
+  pitr "$target"
+  jq -e '.error_message | contains("Latest")' "$work/pitr.json" >/dev/null || fail "the refusal does not offer Latest"
+  not_reached
+  echo "ok: a time after the last commit is red"
+  mark idle-2
+  pad
+  poll "window past $last_lsn" covers
+  pitr "$target"
+  restored paused
+  copy_rows idle-1 1
+  copy_rows idle-2 0
+  stop_and_remove
+  echo "ok: the same time is green once a later commit is archived"
+}
+
+s17_restore_point() {
+  local from to reached
+  mark rp-0
+  from=$(db_now)
+  pg "SELECT pg_create_restore_point('before_deploy')" >/dev/null
+  to=$(db_now)
+  sleep 2
+  mark rp-1
+  pg "SELECT pg_create_restore_point('before_deploy')" >/dev/null
+  mark rp-2
+  poll "window past $last_lsn" covers
+  pitr '{"kind": "name", "name": "before_deploy"}'
+  restored paused
+  copy_rows rp-0 1
+  copy_rows rp-1 0
+  reached=$(result reached_time)
+  [ -n "$reached" ] && [ "$(us "$reached")" -ge "$(us "$from")" ] && [ "$(us "$reached")" -le "$(us "$to")" ] ||
+    fail "reached_time '$reached' is not the time of the first point, between $from and $to"
+  stop_and_remove
+  echo "ok: the first point of the name, at $reached"
+  pitr '{"kind": "name", "name": "no_such_point"}'
+  not_reached
+  echo "ok: an unknown name is red"
+}
+
+s19_backup_after() {
+  local target backup started finished state
+  psqlx postgres <<'SQL'
+CREATE TABLE bulk AS SELECT g, md5(g::text) AS v FROM generate_series(1, 1000000) g;
+SQL
+  mark bulk
+  target=$last_lsn
+  pad
+  pad
+  poll "a window that promises $target" promises "$target"
+  api POST /api/v1/policies "$(jq -n --arg y "$(printf 'apiVersion: lodestore.io/v1alpha2\nkind: BackupPolicy\nmetadata:\n  name: files-after\nspec:\n  repository: %s\n  selector:\n    matchLabels:\n      agent: db-e2e\n  paths:\n    - /etc\n  schedule:\n    cron: "0 3 1 1 *"\n' "$repo_name")" '{yaml: $y}')" >/dev/null
+
+  target=$(jq -n --arg l "$target" '{kind: "lsn", lsn: $l}')
+  pitr_start "$target"
+  backup=$(api POST /api/v1/policies/files-after/run '{}' | jq -r '.jobs[0].id')
+  state=$(job_state "$backup")
+  [ "$state" = queued ] || fail "the file backup asked for during the restore is $state, not queued"
+  ! job_ended "$pitr_job" || fail "the restore ended before the file backup was asked for"
+  pitr_wait "$target"
+  restored paused
+  poll "end of the file backup $backup" job_ended "$backup"
+  case $(job_state "$backup") in
+    succeeded | warnings) ;;
+    *) show_job "$backup"; fail "the file backup ended as $(job_state "$backup")" ;;
+  esac
+  started=$(api GET "/api/v1/jobs/$backup" | jq -r .started_at)
+  finished=$(jq -r .finished_at "$work/pitr.json")
+  [ "$started" -ge "$finished" ] || fail "the file backup started at $started, before the restore ended at $finished"
+  stop_and_remove
+  echo "ok: the file backup waited for the restore and ran after it"
+}
+
 # ---- run ----------------------------------------------------------------------
 
 build
@@ -1287,6 +1447,10 @@ case $part in
     # 18 first: it needs the archive of timeline 1 without a hole.
     scenario 18 failover 600 s18_failover
     scenario 14 refusals 450 s14_refusals
+    scenario 15 two-copies 300 s15_two_copies
+    scenario 16 idle-time 360 s16_idle_time
+    scenario 17 restore-point 300 s17_restore_point
+    scenario 19 backup-after 300 s19_backup_after
     ;;
 esac
 echo "physical e2e ($version, $part) ok in $((SECONDS - part_start))s"
