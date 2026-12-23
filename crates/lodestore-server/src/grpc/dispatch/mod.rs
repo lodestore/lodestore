@@ -18,11 +18,12 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::RepositoryUnavailable;
 use crate::db::now_ms;
 use crate::grpc::registry::{
-    CAP_DB_RESTORE, CAP_GC, CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM, CAP_LIMITS, CAP_RESTORE,
+    CAP_DB_RESTORE, CAP_GC, CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM, CAP_LIMITS, CAP_PG_PITR,
+    CAP_RESTORE,
 };
 use crate::jobs::guest_restore::REPLACE_TTL_MS;
 use crate::jobs::restore::{GuestRestoreKind, RestoreRecord};
-use crate::jobs::source_of;
+use crate::jobs::{ACTIVE_STATES, source_of};
 use crate::maintenance::attest::load_distrusted;
 use crate::maintenance::gc::db as gc_db;
 use crate::repos::db::server_access_checked;
@@ -249,6 +250,18 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                     &job_id,
                     "restore_agent_outdated",
                     "Update the agent on this host to restore databases to it.",
+                )
+                .await?;
+                continue;
+            }
+            if record.as_ref().is_some_and(|r| r.pitr.is_some())
+                && !state.registry.supports(&host_id, CAP_PG_PITR)
+            {
+                fail_job(
+                    state,
+                    &job_id,
+                    "restore_agent_outdated",
+                    "Update the agent on this host to restore a PostgreSQL cluster to it.",
                 )
                 .await?;
                 continue;
@@ -1272,6 +1285,14 @@ pub async fn janitor_once(state: &AppState, now_ms: i64) -> anyhow::Result<()> {
 
     fail_overdue(pool, now_ms).await?;
 
+    // only a job that has yet to run reads its plan; `restore.pitr` stays with the job
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM pg_pitr_plans WHERE job_id NOT IN \
+         (SELECT id FROM jobs WHERE state IN ({ACTIVE_STATES}))"
+    )))
+    .execute(pool)
+    .await?;
+
     sqlx::query(
         "DELETE FROM job_events WHERE job_id IN \
          (SELECT id FROM jobs WHERE finished_at < $1 AND logs_purged = 0)",
@@ -1290,9 +1311,13 @@ pub async fn janitor_once(state: &AppState, now_ms: i64) -> anyhow::Result<()> {
     .bind(now_ms - JOB_TTL_MS)
     .execute(pool)
     .await?;
-    sqlx::query("DELETE FROM jobs WHERE finished_at < $1")
-        .bind(now_ms - JOB_TTL_MS)
-        .execute(pool)
-        .await?;
+    // the check of a WAL batch goes on until it ends, however long that takes
+    sqlx::query(
+        "DELETE FROM jobs WHERE finished_at < $1 \
+         AND (verify_state IS NULL OR verify_state NOT IN ('pending', 'running'))",
+    )
+    .bind(now_ms - JOB_TTL_MS)
+    .execute(pool)
+    .await?;
     Ok(())
 }

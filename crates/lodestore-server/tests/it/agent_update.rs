@@ -1689,6 +1689,114 @@ async fn migration_0051_gives_channels_with_every_type_wal_alerts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_0056_reads_wal_facts_with_a_cut_time_again() {
+    for backend in backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, mut migrator) = match &backend {
+            Backend::Sqlite => (
+                format!("sqlite://{}/old.db?mode=rwc", dir.path().display()),
+                sqlx::migrate!("./migrations/sqlite"),
+            ),
+            Backend::Postgres(admin) => (
+                common::create_postgres_database(admin).await,
+                sqlx::migrate!("./migrations/postgres"),
+            ),
+        };
+        sqlx::any::install_default_drivers();
+        let pool = AnyPool::connect(&url).await.unwrap();
+        let all = migrator.migrations.clone();
+        migrator.migrations = all
+            .iter()
+            .filter(|m| m.version < 56)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        migrator.run(&pool).await.unwrap();
+        let blob = vec![7u8; 32];
+        for sql in [
+            "INSERT INTO secrets (id, kind, format, nonce, ciphertext, created_at) \
+             VALUES ('sec', 'master', 1, $1, $1, 0)",
+            "INSERT INTO repositories (id, name, backend, location_json, format_repo_id, \
+             config_hash, master_secret_id, created_at) \
+             VALUES ('r', 'r', 'local', '{}', $1, $1, 'sec', 0)",
+        ] {
+            sqlx::query(sql).bind(&blob).execute(&pool).await.unwrap();
+        }
+        // The server verified each at 1000.
+        for (id, mtime, stop) in [
+            ("cut", 1000i64, 900i64),
+            ("cut-end", 900, 1000),
+            ("honest", 900, 950),
+        ] {
+            sqlx::query(
+                "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, \
+                 kind, tli, segno, size, mtime_ms, digest) \
+                 VALUES ('r', 'h', '7', $1, 'f', 'segment', 1, 3, 16, $2, $3)",
+            )
+            .bind(id)
+            .bind(mtime)
+            .bind(&blob)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pg_backup_ends (repository_id, host_id, sysid, snapshot_id, name, \
+                 digest, start_lsn, start_tli, stop_lsn, stop_tli, stop_time_ms) \
+                 VALUES ('r', 'h', '7', $1, 'b', $3, 1, 1, 2, 1, $2)",
+            )
+            .bind(id)
+            .bind(stop)
+            .bind(&blob)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for id in ["cut", "cut-end", "honest", "base"] {
+            sqlx::query(
+                "INSERT INTO pg_facts (repository_id, snapshot_id, state, verified_at_ms) \
+                 VALUES ('r', $1, 'done', 1000)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO pg_streams (repository_id, host_id, sysid, facts_version) \
+             VALUES ('r', 'h', '7', 3)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrator.migrations = all;
+        migrator.run(&pool).await.unwrap();
+
+        let name = backend.name();
+        let read: Vec<String> = sqlx::query("SELECT snapshot_id FROM pg_facts ORDER BY 1")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get("snapshot_id"))
+            .collect();
+        assert_eq!(read, ["base", "honest"], "[{name}] the rest is read again");
+        let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM pg_wal_files")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(count, 3, "[{name}] a new read replaces the rows");
+        let version: i64 = sqlx::query("SELECT facts_version FROM pg_streams")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("facts_version");
+        assert_eq!(version, 4, "[{name}]");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn migration_0052_drops_wal_facts_for_a_new_read() {
     for backend in backends() {
         let dir = tempfile::tempdir().unwrap();

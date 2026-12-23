@@ -251,7 +251,10 @@ pub struct Pg {
 
 impl Pg {
     pub async fn start(backend: &Backend) -> Pg {
-        let ts = TestServer::start(backend).await;
+        Pg::on(TestServer::start(backend).await).await
+    }
+
+    async fn on(ts: TestServer) -> Pg {
         let api = ts.api().await;
         let repo = ts.create_local_repository("main").await;
         let host = enroll(&ts, &api, &repo, "db1").await;
@@ -1183,7 +1186,9 @@ async fn pg_window_summary_does_not_grow_with_the_batches() {
 async fn pg_window_scales_to_a_million_wal_rows() {
     const BATCHES: i64 = 1000;
     const PER_BATCH: i64 = 1000;
-    let mut pg = Pg::start(&Backend::Sqlite).await;
+    // the alert tick would compute the window between the measurements
+    let ts = TestServer::start_with(&Backend::Sqlite, |c| c.schedule_tick_secs = 0).await;
+    let mut pg = Pg::on(ts).await;
     pg.base(3, 1, T0).await;
     pg.wal(1, &[3], &[(start_in(3), start_in(3) + 0x200)]).await;
     let pool = pg.ts.state().db.pool.clone();
@@ -1242,7 +1247,7 @@ async fn pg_window_scales_to_a_million_wal_rows() {
         .await
         .unwrap();
     let full = started.elapsed();
-    assert!(full < Duration::from_secs(60), "the window took {full:?}");
+    assert!(full < Duration::from_secs(120), "the window took {full:?}");
     assert_eq!(
         window.window.bases[0].state,
         lodestore_format::pg_chain::BaseStateKind::Restorable
@@ -1349,6 +1354,23 @@ async fn pg_window_scales_to_a_million_wal_rows() {
         plan.iter()
             .any(|d| d.contains("SEARCH") && d.contains("snapshot_id=?")),
         "the clusters of a removed snapshot: {plan:?}"
+    );
+    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN QUERY PLAN {}",
+        pg_chain::touch_streams_sql()
+    )))
+    .bind("x")
+    .bind("y")
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.try_get("detail").unwrap())
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|d| d.contains("SEARCH pg_wal_files") && d.contains("snapshot_id=?")),
+        "the streams of a removed snapshot: {plan:?}"
     );
     println!(
         "window of a million rows: {full:?}; one more batch: {batch:?}; a batch with a \

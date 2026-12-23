@@ -81,7 +81,8 @@ jobs:
               *) echo "mutants-diff $group: cargo mutants exited with $status" >&2; failed=1 ;;
             esac
           }
-          run_group format '^crates/lodestore-format/src/' -p lodestore-format --exclude crates/lodestore-format/src/store/sftp.rs -- -E 'not test(/^(shard_split|shard_limits)::/)'
+          run_group format '^crates/lodestore-format/src/' -p lodestore-format --exclude crates/lodestore-format/src/store/sftp.rs --exclude crates/lodestore-format/src/pg_chain.rs -- -E 'not test(/^(shard_split|shard_limits)::/)'
+          run_group pg-chain '^crates/lodestore-format/src/pg_chain\.rs$' -p lodestore-format --file crates/lodestore-format/src/pg_chain.rs -- -E 'test(/pg_chain/)'
           run_group gc '^crates/lodestore-server/src/maintenance/gc/' -p lodestore-server --file 'crates/lodestore-server/src/maintenance/gc/*.rs' --exclude-re sweep_stale_tmp -- -E 'binary(it) & test(/^(adv_)?gc_[a-z0-9_]*::/)'
           run_group retention '^crates/lodestore-policy/src/retention\.rs$' -p lodestore-policy --file crates/lodestore-policy/src/retention.rs
           exit "$failed"

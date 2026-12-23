@@ -27,12 +27,14 @@ use lodestore_policy::jiff::Timestamp;
 use lodestore_proto::agent::v1::PgArchiveFacts;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use tokio_stream::StreamExt;
 use utoipa::ToSchema;
 
 use crate::auth::tokens::{Scoped, SnapshotsRead};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::dispatch::messages::clip;
+use crate::jobs::pg_pitr::StoredPlan;
 use crate::state::AppState;
 
 pub const WAL_BATCH_MALFORMED: &str = "wal_batch_malformed";
@@ -106,7 +108,7 @@ pub struct WalFile {
     pub tli: u32,
     pub segno: Option<u64>,
     pub size: u64,
-    /// As the node says; capped by the verification time when stored.
+    /// As the node says.
     pub mtime_ms: Option<i64>,
     pub digest: [u8; 32],
     /// The timeline in the header of the first page, for segments and `.partial` files.
@@ -492,9 +494,6 @@ pub async fn store_facts(
     match derived {
         Derived::Wal(wal) => {
             for file in &wal.files {
-                let mtime = file
-                    .mtime_ms
-                    .map_or(verified_at_ms, |at| at.min(verified_at_ms));
                 sqlx::query(
                     "INSERT INTO pg_wal_files (repository_id, host_id, sysid, snapshot_id, name, \
                      kind, tli, segno, size, mtime_ms, digest, page_tli) \
@@ -509,7 +508,9 @@ pub async fn store_facts(
                 .bind(i64::from(file.tli))
                 .bind(file.segno.map(db).transpose()?)
                 .bind(db(file.size)?)
-                .bind(mtime)
+                // Stored as the file says: the model caps what it shows, and needs the time
+                // itself to tell which base ended before a moment.
+                .bind(file.mtime_ms.unwrap_or(i64::MAX))
                 .bind(file.digest.to_vec())
                 .bind(file.page_tli.map(i64::from))
                 .execute(&mut *tx)
@@ -564,7 +565,7 @@ pub async fn store_facts(
                 .bind(i64::from(end.start_tli))
                 .bind(db(end.stop_lsn.0)?)
                 .bind(i64::from(end.stop_tli))
-                .bind(end.stop_time_ms.map(|at| at.min(verified_at_ms)))
+                .bind(end.stop_time_ms)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -636,6 +637,23 @@ async fn mark_malformed(
     Ok(())
 }
 
+/// Reads the facts of the snapshot by their primary keys: a lookup by the key of the stream walks
+/// all of its rows.
+#[doc(hidden)]
+pub fn touch_streams_sql() -> String {
+    let streams = FACT_TABLES
+        .map(|table| {
+            format!(
+                "SELECT host_id, sysid FROM {table} WHERE repository_id = $1 AND snapshot_id = $2"
+            )
+        })
+        .join(" UNION ALL ");
+    format!(
+        "UPDATE pg_streams SET facts_version = facts_version + 1 \
+         WHERE repository_id = $1 AND (host_id, sysid) IN ({streams})"
+    )
+}
+
 /// Moves the version of every stream that has facts of these snapshots: the summary of the
 /// window is computed again when the version changes.
 pub async fn touch_streams(
@@ -643,21 +661,7 @@ pub async fn touch_streams(
     repository_id: &str,
     snapshot_ids: &[String],
 ) -> sqlx::Result<()> {
-    let present = FACT_TABLES
-        .iter()
-        .map(|table| {
-            format!(
-                "EXISTS (SELECT 1 FROM {table} t WHERE t.repository_id = pg_streams.repository_id \
-                 AND t.host_id = pg_streams.host_id AND t.sysid = pg_streams.sysid \
-                 AND t.snapshot_id = $2)"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let sql = format!(
-        "UPDATE pg_streams SET facts_version = facts_version + 1 \
-         WHERE repository_id = $1 AND ({present})"
-    );
+    let sql = touch_streams_sql();
     for snapshot_id in snapshot_ids {
         sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
             .bind(repository_id)
@@ -1006,6 +1010,9 @@ pub async fn stream_known(
 pub struct ChainIndex {
     /// `BaseFact.id` is the position in this list.
     pub bases: Vec<String>,
+    /// `BatchFact.id` is the position in this list; a restore plan needs it, the window does not.
+    #[serde(skip)]
+    pub batches: Vec<String>,
 }
 
 /// The rows of a stream whose snapshot is in the catalog, was not found failing by its last
@@ -1023,6 +1030,123 @@ fn live_rows(columns: &str, table: &str) -> String {
          AND NOT EXISTS (SELECT 1 FROM gc_quarantine q WHERE q.repository_id = f.repository_id \
          AND q.snapshot_id = f.snapshot_id)"
     )
+}
+
+/// The batches whose segments are not of the size of the stream's: a chain takes nothing from
+/// them.
+async fn odd_sized(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: &str,
+    seg_size: u64,
+) -> anyhow::Result<HashSet<String>> {
+    if seg_size == 0 {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "{} AND f.kind IN ('segment', 'partial') AND f.size <> $4",
+        live_rows("DISTINCT f.snapshot_id", "pg_wal_files")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(sysid)
+        .bind(db(seg_size)?)
+        .fetch_all(&state.db.pool)
+        .await?
+        .iter()
+        .map(|row| Ok(row.try_get("snapshot_id")?))
+        .collect()
+}
+
+/// What of a stored restore plan the server would not take today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanLoss {
+    Base,
+    /// A WAL batch of the plan.
+    Snapshot(String),
+    /// A WAL file of the plan that now has two contents.
+    Conflict(String),
+}
+
+/// Compares a stored plan with the facts of today: the base and every batch are still live, and
+/// no segment of the plan and no history of its line has a second content. The choice of files is
+/// not made again. A history off the line is in the plan only to keep its timeline number taken,
+/// so it may differ.
+pub async fn lost_from_plan(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    base: &str,
+    plan: &StoredPlan,
+) -> anyhow::Result<Option<PlanLoss>> {
+    let text = sysid.to_string();
+    let sql = format!(
+        "{} AND f.snapshot_id = $4",
+        live_rows("f.start_tli", "pg_base_backups")
+    );
+    let live_base = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(&text)
+        .bind(base)
+        .fetch_optional(&state.db.pool)
+        .await?;
+    let Some(live_base) = live_base else {
+        return Ok(Some(PlanLoss::Base));
+    };
+
+    // as the planner: the timeline restored to and those the base and the segments are of
+    let base_tli = u32::try_from(live_base.try_get::<i64, _>("start_tli")?)?;
+    let files = plan.wal.iter().flat_map(|batch| &batch.files);
+    let line: HashSet<String> = files
+        .filter(|name| !name.ends_with(".history"))
+        .filter_map(|name| name.get(..8).map(str::to_owned))
+        .chain(plan.path.last().map(|tli| format!("{tli:08X}")))
+        .chain([format!("{base_tli:08X}")])
+        .map(|tli| format!("{tli}.history"))
+        .collect();
+    let mut contents: HashMap<&str, Option<Vec<u8>>> = plan
+        .wal
+        .iter()
+        .flat_map(|batch| &batch.files)
+        .filter(|name| !name.ends_with(".history") || line.contains(*name))
+        .map(|name| (name.as_str(), None))
+        .collect();
+    let mut missing: BTreeSet<&str> = plan.wal.iter().map(|b| b.snapshot.as_str()).collect();
+
+    let seg_size = stream_seg_size(state, repository_id, host_id, &text)
+        .await?
+        .unwrap_or(0);
+    let odd_size = odd_sized(state, repository_id, host_id, &text, seg_size).await?;
+    let sql = live_rows("f.snapshot_id, f.name, f.digest", "pg_wal_files");
+    let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(&text)
+        .fetch(&state.db.pool);
+    let mut conflict = None;
+    while let Some(row) = rows.next().await {
+        let row = row?;
+        let snapshot: String = row.try_get("snapshot_id")?;
+        if odd_size.contains(&snapshot) {
+            continue;
+        }
+        missing.remove(snapshot.as_str());
+        let name: String = row.try_get("name")?;
+        if let Some(seen) = contents.get_mut(name.as_str()) {
+            let digest: Vec<u8> = row.try_get("digest")?;
+            if *seen.get_or_insert_with(|| digest.clone()) != digest {
+                conflict = Some(name);
+            }
+        }
+    }
+    Ok(match missing.first() {
+        Some(snapshot) => Some(PlanLoss::Snapshot((*snapshot).to_owned())),
+        None => conflict.map(PlanLoss::Conflict),
+    })
 }
 
 /// The facts of one stream, only from live, not failed and not quarantined snapshots.
@@ -1044,21 +1168,7 @@ pub async fn load_chain(
         .await?
         .unwrap_or(0);
 
-    let odd_size: HashSet<String> = if seg_size == 0 {
-        HashSet::new()
-    } else {
-        let sql = format!(
-            "{} AND f.kind IN ('segment', 'partial') AND f.size <> $4",
-            live_rows("DISTINCT f.snapshot_id", "pg_wal_files")
-        );
-        bind(sql)
-            .bind(db(seg_size)?)
-            .fetch_all(pool)
-            .await?
-            .iter()
-            .map(|row| row.try_get("snapshot_id"))
-            .collect::<Result<_, _>>()?
-    };
+    let odd_size = odd_sized(state, repository_id, host_id, &text, seg_size).await?;
 
     let sql = format!(
         "{} ORDER BY f.snapshot_id",
@@ -1080,7 +1190,8 @@ pub async fn load_chain(
             id,
             time_cap_ms: row.try_get("verified_at_ms")?,
         });
-        batch_of.insert(snapshot, id);
+        batch_of.insert(snapshot.clone(), id);
+        index.batches.push(snapshot);
     }
 
     let sql = format!(
@@ -1182,21 +1293,161 @@ pub async fn load_chain(
     Ok((facts, index))
 }
 
+/// The `(timeline, segment)` of every segment of a stream the server has a row for, also of
+/// snapshots [`load_chain`] leaves out: a restore must know the archive went further than what
+/// it can use.
+pub async fn known_segments(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<Vec<(u32, u64)>> {
+    sqlx::query(
+        "SELECT DISTINCT tli, segno FROM pg_wal_files \
+         WHERE repository_id = $1 AND host_id = $2 AND sysid = $3 AND kind = 'segment'",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_all(&state.db.pool)
+    .await?
+    .iter()
+    .map(|row| {
+        let segno: Option<i64> = row.try_get("segno")?;
+        Ok((
+            small(row.try_get("tli")?, "timeline")?,
+            unsigned(
+                segno.context("a stored segment has no number")?,
+                "segment number",
+            )?,
+        ))
+    })
+    .collect()
+}
+
+/// The signed PostgreSQL snapshots whose facts the server has not read; `s` is `snapshots`.
+const UNREAD_SNAPSHOTS: &str = "s.source_type IN ('postgres-wal', 'postgres-cluster') \
+     AND s.verified_by = 'server' AND s.verified_at IS NOT NULL AND s.host_id IS NOT NULL \
+     AND NOT EXISTS (SELECT 1 FROM pg_facts f WHERE f.repository_id = s.repository_id \
+     AND f.snapshot_id = s.id)";
+
+/// How many snapshots of one stream [`backfill`] has yet to read, as after a rebuild of the
+/// catalog. Until it has, the server does not know where the archive ends.
+pub async fn unread_snapshots(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<u64> {
+    let sql = format!(
+        "SELECT COUNT(*) AS n FROM snapshots s WHERE s.repository_id = $1 AND s.host_id = $2 \
+         AND s.source_ref IN ($3, $4) AND {UNREAD_SNAPSHOTS}"
+    );
+    let n = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(format!("postgres-wal/{sysid}"))
+        .bind(format!("postgres-cluster/{sysid}"))
+        .fetch_one(&state.db.pool)
+        .await?
+        .try_get("n")?;
+    unsigned(n, "count of snapshots")
+}
+
+/// The uploaded WAL batches of a stream whose check has not ended.
+pub struct UncheckedBatches {
+    pub count: u64,
+    /// When the server learned of the oldest one; the clock of the agent does not count.
+    pub oldest_ms: Option<i64>,
+}
+
+pub async fn unchecked_batches(
+    state: &AppState,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<UncheckedBatches> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS n, MIN(COALESCE(s.received_at, j.queued_at)) AS oldest FROM jobs j \
+         LEFT JOIN snapshots s ON s.id = j.snapshot_id WHERE j.host_id = $1 \
+         AND j.source = 'wal' AND j.source_ref = $2 AND j.verify_state IN ('pending', 'running')",
+    )
+    .bind(host_id)
+    .bind(format!("postgres-wal/{sysid}"))
+    .fetch_one(&state.db.pool)
+    .await?;
+    Ok(UncheckedBatches {
+        count: unsigned(row.try_get("n")?, "count of WAL batches")?,
+        oldest_ms: row.try_get("oldest")?,
+    })
+}
+
+/// Another host that archived WAL of the same cluster into the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PgOtherHostDto {
+    pub id: String,
+    pub name: String,
+}
+
+pub async fn other_hosts(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<Vec<PgOtherHostDto>> {
+    sqlx::query(
+        "SELECT p.host_id, COALESCE(a.hostname, p.host_id) AS name FROM pg_streams p \
+         LEFT JOIN agents a ON a.id = p.host_id \
+         WHERE p.repository_id = $1 AND p.host_id <> $2 AND p.sysid = $3 \
+         AND EXISTS (SELECT 1 FROM pg_wal_files f WHERE f.repository_id = p.repository_id \
+         AND f.host_id = p.host_id AND f.sysid = p.sysid) ORDER BY name, p.host_id",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_all(&state.db.pool)
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(PgOtherHostDto {
+            id: row.try_get("host_id")?,
+            name: row.try_get("name")?,
+        })
+    })
+    .collect()
+}
+
+/// Whether the server has heard of the cluster on the host: a fact of it or a report of its agent.
+pub async fn known_cluster(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query(
+        "SELECT 1 FROM pg_streams WHERE repository_id = $1 AND host_id = $2 AND sysid = $3 \
+         UNION ALL SELECT 1 FROM pg_archive_status WHERE host_id = $2 AND sysid = $3",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_optional(&state.db.pool)
+    .await?
+    .is_some())
+}
+
 /// Reads the facts of the signed `postgres-wal` and `postgres-cluster` snapshots of a repository
-/// that have none, as after a rebuild of the catalog. The time of a segment is capped by the
+/// that have none, as after a rebuild of the catalog. The window caps the time of a segment by the
 /// time the server signed, which the rebuilt row carries, as when the facts were first read.
 /// Stops when the verification budget is spent; the rest waits for the next pass.
 pub async fn backfill(state: &AppState, repository_id: &str) -> anyhow::Result<u64> {
-    let rows = sqlx::query(
+    let sql = format!(
         "SELECT s.id, s.host_id, s.source_ref, s.verified_at FROM snapshots s \
-         WHERE s.repository_id = $1 AND s.source_type IN ('postgres-wal', 'postgres-cluster') \
-         AND s.verified_by = 'server' AND s.verified_at IS NOT NULL AND s.host_id IS NOT NULL \
-         AND NOT EXISTS (SELECT 1 FROM pg_facts f WHERE f.repository_id = s.repository_id \
-         AND f.snapshot_id = s.id) ORDER BY s.verified_at, s.id",
-    )
-    .bind(repository_id)
-    .fetch_all(&state.db.pool)
-    .await?;
+         WHERE s.repository_id = $1 AND {UNREAD_SNAPSHOTS} ORDER BY s.verified_at, s.id"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(repository_id)
+        .fetch_all(&state.db.pool)
+        .await?;
     if rows.is_empty() {
         return Ok(0);
     }
@@ -1275,6 +1526,10 @@ pub struct WindowSummary {
     /// The bases retention never forgets, see [`bases_to_keep`]; `None` keeps all of them.
     #[serde(deserialize_with = "Option::deserialize")]
     pub keep_bases: Option<Vec<u32>>,
+    /// Since when the stream has snapshots the server has not read, see [`unread_snapshots`]: what
+    /// the window misses may only not be read yet.
+    #[serde(default)]
+    pub unread_since: Option<i64>,
     #[serde(skip)]
     pub facts_version: i64,
     /// When `chain_gap` was first seen.
@@ -1395,6 +1650,7 @@ pub async fn refresh_window(
     sysid: u64,
 ) -> anyhow::Result<WindowSummary> {
     let version = stream_version(state, repository_id, host_id, sysid).await?;
+    let unread = unread_snapshots(state, repository_id, host_id, sysid).await? > 0;
     let (facts, index) = load_chain(state, repository_id, host_id, sysid).await?;
     let window = window_of(&facts);
     let chain_gap = chain_gap(&facts, &window);
@@ -1421,14 +1677,17 @@ pub async fn refresh_window(
     .bind(&text)
     .fetch_optional(&state.db.pool)
     .await?;
-    let kept = match before {
+    let (kept, unread_before) = match before {
         Some(row) => {
-            serde_json::from_str::<WindowSummary>(&row.try_get::<String, _>("summary_json")?)
-                .ok()
+            let was: Option<WindowSummary> =
+                serde_json::from_str(&row.try_get::<String, _>("summary_json")?).ok();
+            let unread_before = was.as_ref().and_then(|was| was.unread_since);
+            let kept = was
                 .and_then(|was| was.chain_gap)
-                .zip(row.try_get::<Option<i64>, _>("gap_seen_at")?)
+                .zip(row.try_get::<Option<i64>, _>("gap_seen_at")?);
+            (kept, unread_before)
         }
-        None => None,
+        None => (None, None),
     };
     let gap_seen_at = chain_gap.as_ref().map(|gap| match kept {
         Some((was, at)) if (was.tli, was.after_lsn) == (gap.tli, gap.after_lsn) => at,
@@ -1440,6 +1699,7 @@ pub async fn refresh_window(
         bases,
         chain_gap,
         keep_bases,
+        unread_since: unread.then(|| unread_before.unwrap_or(now)),
         facts_version: version,
         gap_seen_at,
     };
@@ -1749,7 +2009,7 @@ pub struct TimelineDto {
     pub parent: Option<u32>,
     /// Where the timeline split off its parent, like `0/5000000`.
     pub switch_lsn: Option<String>,
-    /// False when its `.history` file is missing or does not read.
+    /// False when its `.history` file is missing, does not read or has two contents.
     pub usable: bool,
 }
 
@@ -1860,6 +2120,9 @@ pub struct RecoveryWindowDto {
     pub pending_verification: u32,
     /// Absent until the agent reported the cluster.
     pub archive: Option<ArchiveDto>,
+    /// Other hosts with WAL of this cluster in the repository, as after a failover to another
+    /// machine. The window is of this host's WAL only.
+    pub other_hosts: Vec<PgOtherHostDto>,
 }
 
 fn alter_system_lines(facts: &ArchiveFacts) -> Vec<String> {
@@ -1956,6 +2219,7 @@ fn dto_of(
     summary: &WindowSummary,
     pending: u32,
     archive: Option<ArchiveDto>,
+    other_hosts: Vec<PgOtherHostDto>,
 ) -> RecoveryWindowDto {
     let window = &summary.window;
     let snapshot = |base: u32| summary.index.bases.get(base as usize).cloned();
@@ -2036,6 +2300,7 @@ fn dto_of(
             }),
         pending_verification: pending,
         archive,
+        other_hosts,
     }
 }
 
@@ -2069,17 +2334,10 @@ pub async fn recovery_window(
         .try_get("repository_id")?;
     let sysid: u64 = sysid_text.parse().map_err(|_| unknown())?;
     let sysid_text = sysid.to_string();
-    let known = sqlx::query(
-        "SELECT 1 FROM pg_streams WHERE repository_id = $1 AND host_id = $2 AND sysid = $3 \
-         UNION ALL SELECT 1 FROM pg_archive_status WHERE host_id = $2 AND sysid = $3",
-    )
-    .bind(&repository_id)
-    .bind(&id)
-    .bind(&sysid_text)
-    .fetch_optional(&state.db.pool)
-    .await?
-    .is_some();
-    if !known {
+    if !known_cluster(&state, &repository_id, &id, sysid)
+        .await
+        .map_err(ApiError::Internal)?
+    {
         return Err(unknown());
     }
     let summary = window_summary(&state, &repository_id, &id, sysid)
@@ -2089,16 +2347,14 @@ pub async fn recovery_window(
         .await
         .map_err(ApiError::Internal)?
         .unwrap_or(0);
-    let pending: i64 = sqlx::query(
-        "SELECT COUNT(*) AS n FROM jobs WHERE host_id = $1 AND source = 'wal' \
-         AND source_ref = $2 AND verify_state IN ('pending', 'running')",
-    )
-    .bind(&id)
-    .bind(format!("postgres-wal/{sysid_text}"))
-    .fetch_one(&state.db.pool)
-    .await?
-    .try_get("n")?;
+    let pending = unchecked_batches(&state, &id, sysid)
+        .await
+        .map_err(ApiError::Internal)?
+        .count;
     let archive = archive_of(&state, &id, &sysid_text)
+        .await
+        .map_err(ApiError::Internal)?;
+    let others = other_hosts(&state, &repository_id, &id, sysid)
         .await
         .map_err(ApiError::Internal)?;
     Ok(Json(dto_of(
@@ -2107,5 +2363,6 @@ pub async fn recovery_window(
         &summary,
         u32::try_from(pending).unwrap_or(u32::MAX),
         archive,
+        others,
     )))
 }

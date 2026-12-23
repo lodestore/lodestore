@@ -22,6 +22,7 @@ pub struct RestoreSettings {
 }
 
 pub const DEFAULT_RESTORE_DIR: &str = "restore";
+pub const PITR_ROOT: &str = "/var/lib/lodestore-pitr";
 pub const DEFAULT_GUEST_STAGING_DIR: &str = "pve-staging";
 
 impl RestoreSettings {
@@ -33,8 +34,18 @@ impl RestoreSettings {
     }
 
     pub fn roots(&self, paths: &Paths) -> Vec<PathBuf> {
+        self.roots_or(paths.state_dir.join(DEFAULT_RESTORE_DIR))
+    }
+
+    /// Where a PostgreSQL cluster may be restored. The default differs from
+    /// [`Self::roots`]: the postgres account cannot enter the state directory.
+    pub fn pitr_roots(&self) -> Vec<PathBuf> {
+        self.roots_or(PITR_ROOT.into())
+    }
+
+    fn roots_or(&self, default: PathBuf) -> Vec<PathBuf> {
         let Some(list) = &self.allowed_restore_roots else {
-            return vec![paths.state_dir.join(DEFAULT_RESTORE_DIR)];
+            return vec![default];
         };
         list.iter()
             .filter(|root| {
@@ -255,31 +266,33 @@ impl AgentSettings {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET))
     }
 
+    /// The defaults for a file that is missing or cannot be used.
     pub fn load(paths: &Paths) -> AgentSettings {
+        Self::try_load(paths).unwrap_or_default()
+    }
+
+    /// The defaults for a missing file. The error says why a file that is
+    /// there cannot be used.
+    pub fn try_load(paths: &Paths) -> Result<AgentSettings, String> {
         let path = paths.agent_yaml();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AgentSettings::default(),
-            Err(e) => {
-                tracing::warn!("ignoring {}: {e}", path.display());
-                return AgentSettings::default();
+        let read = || {
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(AgentSettings::default());
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            if !meta.is_file() {
+                return Err("not a regular file".into());
             }
+            if let Some(reason) = unsafe_reason(&meta) {
+                return Err(reason.into());
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            yaml_serde::from_str(&text).map_err(|e| e.to_string())
         };
-        if !meta.is_file() {
-            tracing::warn!("ignoring {}: not a regular file", path.display());
-            return AgentSettings::default();
-        }
-        if let Some(reason) = unsafe_reason(&meta) {
-            tracing::warn!("ignoring {}: {reason}", path.display());
-            return AgentSettings::default();
-        }
-        let parsed = std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| yaml_serde::from_str(&text).map_err(|e| e.to_string()));
-        parsed.unwrap_or_else(|e| {
-            tracing::warn!("ignoring {}: {e}", path.display());
-            AgentSettings::default()
-        })
+        read().inspect_err(|why| tracing::warn!("ignoring {}: {why}", path.display()))
     }
 }
 
@@ -402,11 +415,43 @@ mod tests {
             settings.restore.roots(&paths),
             vec![paths.state_dir.join("restore")]
         );
+        assert_eq!(
+            settings.restore.pitr_roots(),
+            vec![PathBuf::from("/var/lib/lodestore-pitr")]
+        );
         assert!(!settings.restore.allow_in_place);
         assert!(!settings.restore.allow_guest_in_place);
         assert_eq!(
             settings.restore.guest_staging_dir(&paths),
             paths.state_dir.join("pve-staging")
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_is_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let forbidden = "restore:\n  allowed_restore_roots: []\n";
+        let (_tmp, paths, _) = load(forbidden);
+        let file = paths.agent_yaml();
+        let settings = AgentSettings::try_load(&paths).unwrap();
+        assert!(settings.restore.pitr_roots().is_empty());
+
+        for mode in [0o620, 0o602] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let why = AgentSettings::try_load(&paths).unwrap_err();
+            assert_eq!(why, "writable by group or others");
+            assert_eq!(AgentSettings::load(&paths), AgentSettings::default());
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&file, format!("{forbidden}  - [")).unwrap();
+        AgentSettings::try_load(&paths).unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        AgentSettings::try_load(&paths).unwrap_err();
+        std::fs::remove_dir(&file).unwrap();
+        assert_eq!(
+            AgentSettings::try_load(&paths),
+            Ok(AgentSettings::default())
         );
     }
 
@@ -419,6 +464,10 @@ mod tests {
             settings.restore.roots(&paths),
             vec![PathBuf::from("/srv/r"), PathBuf::from("/mnt/x")]
         );
+        assert_eq!(
+            settings.restore.pitr_roots(),
+            settings.restore.roots(&paths)
+        );
         assert!(settings.restore.allow_in_place);
         assert!(settings.restore.allow_guest_in_place);
         assert_eq!(
@@ -428,6 +477,7 @@ mod tests {
 
         let (_tmp, paths, settings) = load("restore:\n  allowed_restore_roots: []\n");
         assert!(settings.restore.roots(&paths).is_empty());
+        assert!(settings.restore.pitr_roots().is_empty());
     }
 
     #[test]
@@ -439,6 +489,7 @@ mod tests {
             settings.restore.roots(&paths),
             vec![PathBuf::from("/srv/r")]
         );
+        assert_eq!(settings.restore.pitr_roots(), vec![PathBuf::from("/srv/r")]);
         assert_eq!(settings.socket, Some(PathBuf::from("/run/x.sock")));
         assert!(settings.hooks.allow_inline);
     }

@@ -1,6 +1,7 @@
 pub mod api;
 pub mod db_restore;
 pub mod guest_restore;
+pub mod pg_pitr;
 pub mod restore;
 pub mod vm_restore;
 
@@ -163,6 +164,7 @@ pub enum JobPhaseName {
     RestorePlan,
     RestoreFiles,
     RestoreMetadata,
+    PgReplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -269,6 +271,8 @@ pub struct RestoreInfo {
     pub guest: Option<guest_restore::GuestRestoreInfo>,
     /// The database the restore creates or replaces; absent for a restore of files or a guest.
     pub database: Option<db_restore::DbRestoreInfo>,
+    /// The point-in-time restore of a PostgreSQL cluster; absent for every other restore.
+    pub pitr: Option<pg_pitr::PgPitrInfo>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Default)]
@@ -283,6 +287,8 @@ pub struct RestoreResultDto {
     pub guest: Option<guest_restore::GuestResultDto>,
     /// What the agent reports about the database it restored.
     pub database: Option<db_restore::DbResultDto>,
+    /// The copy of a PostgreSQL cluster a point-in-time restore made.
+    pub pitr: Option<pg_pitr::PgPitrResultDto>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -747,6 +753,7 @@ pub(crate) fn summary_from_row(
             "restore_plan" => Some(JobPhaseName::RestorePlan),
             "restore_files" => Some(JobPhaseName::RestoreFiles),
             "restore_metadata" => Some(JobPhaseName::RestoreMetadata),
+            "pg_replay" => Some(JobPhaseName::PgReplay),
             _ => None,
         });
     let db_kind: String = row.try_get("kind")?;
@@ -1173,6 +1180,7 @@ fn restore_info(record: RestoreRecord, target_repository: &str) -> RestoreInfo {
         .map(|d| db_restore::DbRestoreInfo::of(d, &record.source_hostname));
     RestoreInfo {
         database,
+        pitr: record.pitr.map(Into::into),
         source_host_key: record
             .source_host_id
             .clone()

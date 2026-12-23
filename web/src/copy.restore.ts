@@ -3,7 +3,11 @@ import { fileCount, itemCount } from "@/lib/plural";
 import { sentence } from "@/lib/sentence";
 
 /** A line made of plain text with a few words set in mono or bold. */
-export type Seg = string | { mono: string } | { strong: string };
+export type Seg =
+	| string
+	| { mono: string }
+	| { strong: string }
+	| { path: string };
 
 const guideUrl = (engine: string, anchor: string) =>
 	`https://lodestore.dev/docs/guides/${engine === "postgres" ? "postgresql" : "mysql"}/#${anchor}`;
@@ -255,6 +259,169 @@ export const restore = {
 		retry: "Retry",
 		failed: "start the restore",
 		dismiss: "Cancel",
+	},
+	pitr: {
+		title: (host: string, port: number | null | undefined) =>
+			`Restore ${host} · postgres:${port} to a moment`,
+		step: (n: number, name: string) => `Step ${n} of 3 · ${name}`,
+		stepNames: {
+			target: "Target",
+			destination: "Destination",
+			confirm: "Confirm",
+		},
+		timeline: "Timeline",
+		chooseTimeline:
+			"Two timelines continue after a fork. Choose the one to restore.",
+		restoreTo: "Restore to",
+		target: {
+			latest: "Latest",
+			time: "A moment in time",
+			advanced: "Advanced",
+			kindLabel: "Advanced target",
+			lsn: "WAL position (LSN)",
+			name: "Restore point",
+			immediate: "End of the base backup",
+		},
+		serverLine: "Chosen by the server",
+		lsnInvalid: "Enter a WAL position like 3/A7000028.",
+		lsnOutside: "This WAL position is outside the recovery window.",
+		nameInvalid: "Enter a name of up to 63 bytes.",
+		nameHint:
+			"PostgreSQL looks for this name while it restores and stops at the first match after the base backup. If the WAL doesn't have it, the job fails.",
+		targetText: {
+			latest: "the latest archived WAL",
+			immediate: "the end of the base backup",
+			lsn: (lsn: string) => `WAL position ${lsn}`,
+			name: (name: string) => `restore point ${name}`,
+		},
+		errors: {
+			pitr_target_in_gap: "This target is in a gap of the recovery window.",
+			pitr_target_outside_window: "This target is outside the recovery window.",
+			pitr_base_not_restorable:
+				"No base backup before this target can be restored yet.",
+			pitr_unknown_timeline: "This timeline isn't in the recovery window.",
+			pitr_time_without_offset: "The time has no zone offset.",
+			pitr_action_not_applicable:
+				"Latest always opens the restored cluster for writes, so it can't pause.",
+			pitr_target_invalid: "This target isn't valid.",
+			pitr_plan_too_large:
+				"This restore needs more WAL files than one job can take. Pick a base backup closer to the target.",
+		} as Record<string, string>,
+		date: "Date",
+		time: "Time",
+		zone: "Zone",
+		zoneValue: (offset: string) => `UTC${offset}`,
+		onReach: "When the target is reached",
+		pause: "Pause",
+		pauseHint: "Inspect the data, then promote by hand",
+		promote: "Promote",
+		opensNow:
+			"Opens for writes right away. Jobs of pg_cron and foreign servers of this cluster start working too.",
+		host: "Restore on",
+		directory: "Data folder",
+		directoryHint: (root: string, roots: string[]) =>
+			`Leave empty for a new folder under ${root}. Another folder must be empty and inside ${roots.join(", ")}.`,
+		directoryRequired: (roots: string[]) =>
+			`This host allows restores only inside ${roots.join(", ")}. Enter a folder there.`,
+		directoryInvalid: "Enter an absolute path, like /srv/pitr.",
+		directorySpelling:
+			'Use letters, digits, ".", "_", "-" and "/" without "..", at most 88 characters.',
+		directoryOutside: (roots: string[]) =>
+			`Enter a new folder inside ${roots.join(", ")}.`,
+		port: "Port",
+		portHint: "Leave empty to use the first free port from 15432.",
+		portInvalid: "Enter a port from 1024 to 65535.",
+		portValue: (port: string) => `port ${port}`,
+		otherRepository: (host: string) =>
+			`${host} writes to another repository. Pick a host of the same repository.`,
+		noRoots: (host: string) =>
+			`Restores are turned off on ${host} by allowed_restore_roots.`,
+		agentTooOld: (host: string) =>
+			`Update the agent on ${host} to restore a PostgreSQL cluster to it.`,
+		defaultDirectory: [
+			"a new folder under ",
+			{ path: "/var/lib/lodestore-pitr" },
+		] as Seg[],
+		defaultPort: ["the first free port from 15432"] as Seg[],
+		targetTime: (date: string, time: string, offset: string) =>
+			`${date} ${time} UTC${offset}`,
+		range: {
+			now: "now",
+			span: (from: string, to: string) => `${from} → ${to}`,
+			gap: (from: string, to: string) => `Gap · ${from} → ${to}`,
+			replay: (base: string, duration: string) =>
+				`From the base backup of ${base}, replays ${duration} of WAL`,
+			missing: (name: string): Seg[] => [
+				"Segment ",
+				{ mono: name },
+				" is missing",
+			],
+			conflict: (name: string): Seg[] => [
+				"Two different copies of segment ",
+				{ mono: name },
+			],
+			mismatch: (name: string): Seg[] => [
+				"Segment ",
+				{ mono: name },
+				" holds WAL of another timeline",
+			],
+		},
+		inGap: (before: string, after?: string) =>
+			`This moment is in a gap. The closest you can restore to is ${before}${after ? ` or ${after}` : ""}.`,
+		outside: (from: string, to: string) =>
+			`This moment is outside the recovery window (${from} → ${to}).`,
+		gapAfter: (time: string) =>
+			`The archive has a gap after ${time}. Newer WAL can't be reached.`,
+		acceptGap: (time: string) => `Restore to ${time}, before the gap`,
+		nothingYet: "Nothing to restore yet",
+		loadFailed: "Couldn't load the recovery window",
+		steps: {
+			base: (base: string, directory: Seg[], host: string): Seg[] => [
+				`Restores the base backup of ${base} into `,
+				...directory,
+				" on ",
+				{ strong: host },
+				".",
+			],
+			baseChosen: (directory: Seg[], host: string): Seg[] => [
+				"Restores the base backup the server picks into ",
+				...directory,
+				" on ",
+				{ strong: host },
+				".",
+			],
+			replay: (target: string): Seg[] => [
+				"Replays WAL up to ",
+				{ strong: target },
+				".",
+			],
+			replayLatest: (time: string, lsn: string): Seg[] => [
+				"Replays WAL up to the latest archived WAL. Ends at ",
+				{ strong: time },
+				", LSN ",
+				{ mono: lsn },
+				".",
+			],
+			onTimeline: (tli: number) => ` Follows timeline ${tli}.`,
+			start: (port: Seg[], promote: boolean): Seg[] => [
+				"Starts PostgreSQL on ",
+				...port,
+				" with ",
+				{ mono: "archive_mode = off" },
+				promote
+					? ", then opens it for writes."
+					: ", then pauses so you can inspect the data.",
+			],
+		},
+		backupsWait: (host: string) =>
+			`While this restore runs, scheduled backups of ${host} wait. They start when it finishes.`,
+		otherHosts: (others: string[], source: string) =>
+			`${others.join(", ")} also ${others.length > 1 ? "have" : "has"} WAL of this cluster. This restore uses only the WAL of ${source}.`,
+		cancel: "Cancel",
+		next: "Next",
+		back: "Back",
+		start: "Restore",
+		failed: "start the restore",
 	},
 	browser: {
 		pathLabel: "Path in snapshot",

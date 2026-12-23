@@ -6938,6 +6938,89 @@
         ]
       }
     },
+    "/api/v1/restores/postgres-pitr": {
+      "post": {
+        "tags": [
+          "Restore"
+        ],
+        "summary": "Restore a PostgreSQL cluster to a point in time",
+        "description": "Restores a base backup into a new folder and replays the archived WAL up to the target. The target is checked against the WAL and base backups the server read itself: a target it can't reach is refused and no job is created. The live cluster is not touched. A token needs `restore:db`; a token with that scope learns WAL file names and timeline numbers from a refusal.",
+        "operationId": "create_pg_pitr",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PgPitrBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`validation`: a field the kind of target does not take, an unreadable `accept_gap` or a port outside 1024 to 65535",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing or insufficient credentials, or CSRF check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown host, or no data of that cluster on it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No job is created. The target: `pitr_target_invalid`, `pitr_time_without_offset`, `pitr_action_not_applicable` (`latest` takes no action), `pitr_target_outside_window`, `pitr_target_in_gap`, `pitr_base_not_restorable`, `pitr_plan_too_large`, `pitr_unknown_timeline`, `pitr_history_in_doubt` (the WAL of a timeline whose number was given out twice). `pitr_timeline_ambiguous`: the archive holds more than one line of WAL, or a newer timeline has left the line that would be taken; send `target.timeline`, one of `timelines`. `pitr_latest_before_gap`: the archive goes on after a hole, send `gap.name` as `target.accept_gap` to stop before it. `pitr_archive_not_read`: the server has not read every snapshot of the cluster yet, or an uploaded WAL batch has waited for its check for more than 10 minutes; `lsn` and `time` with `target.timeline` are not refused for either, `immediate` with it not for the batch. The host: `pitr_other_repository`, `pitr_arch_mismatch`, `restore_agent_outdated`, `pitr_directory_not_allowed`, `pitr_directory_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgPitrErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": []
+          },
+          {
+            "bearer": [
+              "restore:db"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/server/info": {
       "get": {
         "tags": [
@@ -7217,7 +7300,7 @@
             }
           },
           "409": {
-            "description": "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal)",
+            "description": "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal), or the base backup of a point-in-time restore that has not finished (code snapshot_in_use; the message names the job)",
             "content": {
               "application/json": {
                 "schema": {
@@ -13883,7 +13966,8 @@
           "snapshot",
           "restore_plan",
           "restore_files",
-          "restore_metadata"
+          "restore_metadata",
+          "pg_replay"
         ]
       },
       "JobProgressDto": {
@@ -14796,6 +14880,383 @@
           "physical"
         ]
       },
+      "PgOtherHostDto": {
+        "type": "object",
+        "description": "Another host that archived WAL of the same cluster into the repository.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "PgPitrActionDto": {
+        "type": "string",
+        "enum": [
+          "pause",
+          "promote"
+        ]
+      },
+      "PgPitrBody": {
+        "type": "object",
+        "required": [
+          "host_id",
+          "sysid",
+          "target"
+        ],
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgPitrActionDto",
+                "description": "What the cluster does at the target; `pause` when absent. Not for `latest`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "directory": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new folder on that host; a folder under `/var/lib/lodestore-pitr` when absent."
+          },
+          "host_id": {
+            "type": "string",
+            "description": "The host the cluster was backed up on."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The port of the restored cluster; the agent picks a free one when absent.",
+            "maximum": 65535,
+            "minimum": 1024
+          },
+          "sysid": {
+            "type": "string",
+            "description": "The system identifier of the cluster, decimal."
+          },
+          "target": {
+            "$ref": "#/components/schemas/PgPitrTargetBody"
+          },
+          "target_host_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host to restore onto; `host_id` when absent."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PgPitrErrorBody": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "gap": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgPitrGapDto",
+                "description": "Only with `pitr_latest_before_gap`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "timelines": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Only with `pitr_timeline_ambiguous`: the timelines `target.timeline` can be."
+          }
+        }
+      },
+      "PgPitrGapDto": {
+        "type": "object",
+        "description": "The hole in the archived WAL a restore to the latest position would stop before.",
+        "required": [
+          "name",
+          "after_lsn",
+          "from_time"
+        ],
+        "properties": {
+          "after_lsn": {
+            "type": "string",
+            "description": "Where the WAL before the hole ends."
+          },
+          "from_time": {
+            "type": "string",
+            "description": "RFC 3339 UTC, approximate: the last moment that can be restored before the hole."
+          },
+          "name": {
+            "type": "string",
+            "description": "The first WAL file that is missing or can't be used; `accept_gap` takes it."
+          }
+        }
+      },
+      "PgPitrInfo": {
+        "type": "object",
+        "description": "The point-in-time restore a job runs.",
+        "required": [
+          "sysid",
+          "target_kind",
+          "timeline",
+          "action",
+          "stop_lsn",
+          "min_end_lsn",
+          "end_lsn",
+          "end_time",
+          "directory",
+          "port",
+          "base_time",
+          "files",
+          "wal_bytes",
+          "other_hosts"
+        ],
+        "properties": {
+          "accepted_gap": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The missing WAL file the user accepted to stop before."
+          },
+          "action": {
+            "type": "string",
+            "description": "`pause` or `promote`."
+          },
+          "base_time": {
+            "type": "string",
+            "description": "RFC 3339 UTC: the time of the base backup."
+          },
+          "directory": {
+            "type": "string"
+          },
+          "end_lsn": {
+            "type": "string",
+            "description": "Where the planned WAL ends."
+          },
+          "end_time": {
+            "type": "string",
+            "description": "RFC 3339 UTC, approximate: when the planned WAL ends."
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "WAL and history files the restore downloads.",
+            "minimum": 0
+          },
+          "min_end_lsn": {
+            "type": "string",
+            "description": "A recovery that ends before this has not reached the target."
+          },
+          "other_hosts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PgOtherHostDto"
+            },
+            "description": "Other hosts with WAL of this cluster in the repository when the restore was started."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 when the agent picks a free port.",
+            "minimum": 0
+          },
+          "source_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The port the source host runs the cluster on, as its agent last listed it.",
+            "minimum": 0
+          },
+          "stop_lsn": {
+            "type": "string",
+            "description": "Where the base backup ended."
+          },
+          "sysid": {
+            "type": "string"
+          },
+          "target_kind": {
+            "type": "string",
+            "description": "`latest`, `immediate`, `time`, `lsn` or `name`."
+          },
+          "target_value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The time, position or name of the target; absent for `latest` and `immediate`."
+          },
+          "timeline": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "wal_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PgPitrKindDto": {
+        "type": "string",
+        "enum": [
+          "latest",
+          "immediate",
+          "time",
+          "lsn",
+          "name"
+        ]
+      },
+      "PgPitrResultDto": {
+        "type": "object",
+        "description": "What the agent reports about the copy it started. The folder and the commands are the\nserver's own; the rest is the agent's claim, bounded.",
+        "required": [
+          "directory",
+          "port",
+          "reached_lsn",
+          "timeline",
+          "state",
+          "remove_command",
+          "log_tail"
+        ],
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "log_tail": {
+            "type": "string",
+            "description": "The last lines of the PostgreSQL log."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 when the agent reports no port.",
+            "minimum": 0
+          },
+          "reached_lsn": {
+            "type": "string",
+            "description": "The last position replayed; empty when PostgreSQL reported none."
+          },
+          "reached_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339 UTC: the time of the record recovery stopped at; absent when PostgreSQL prints\nnone."
+          },
+          "remove_command": {
+            "type": "string",
+            "description": "Removes the folder of the copy."
+          },
+          "state": {
+            "$ref": "#/components/schemas/PgPitrStateDto"
+          },
+          "stop_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stops the copy; absent when it does not run."
+          },
+          "timeline": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PgPitrStateDto": {
+        "type": "string",
+        "description": "What became of the copy.",
+        "enum": [
+          "not_started",
+          "paused",
+          "promoted",
+          "stopped",
+          "running"
+        ]
+      },
+      "PgPitrTargetBody": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "accept_gap": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `latest` only: `gap.name` of a `pitr_latest_before_gap` refusal, to restore up to that\nhole although the archive goes on after it."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PgPitrKindDto"
+          },
+          "lsn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `lsn`: as PostgreSQL writes it, like `0/3000060`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `name`: the name of the restore point, at most 63 bytes."
+          },
+          "time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `time`: RFC 3339 with an offset from UTC, to the microsecond at most."
+          },
+          "timeline": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The line of WAL to follow; needed when the archive holds more than one.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "PolicyChange": {
         "type": "object",
         "required": [
@@ -15329,7 +15790,8 @@
           "intervals",
           "gaps",
           "bases",
-          "pending_verification"
+          "pending_verification",
+          "other_hosts"
         ],
         "properties": {
           "ambiguous_timeline": {
@@ -15382,6 +15844,13 @@
               "format": "int32",
               "minimum": 0
             }
+          },
+          "other_hosts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PgOtherHostDto"
+            },
+            "description": "Other hosts with WAL of this cluster in the repository, as after a failover to another\nmachine. The window is of this host's WAL only."
           },
           "pending_verification": {
             "type": "integer",
@@ -15814,6 +16283,16 @@
             "format": "int64",
             "description": "Server time of the newest signed snapshot; null when the host has none."
           },
+          "pitr_roots": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Folders the agent restores PostgreSQL clusters into, as it reports them; null when the agent cannot restore a cluster."
+          },
           "repository_id": {
             "type": [
               "string",
@@ -15914,6 +16393,17 @@
             "type": "boolean",
             "description": "The snapshot is read from a repository other than the one the target host writes to."
           },
+          "pitr": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgPitrInfo",
+                "description": "The point-in-time restore of a PostgreSQL cluster; absent for every other restore."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "restore_owners": {
             "type": "boolean"
           },
@@ -15982,6 +16472,18 @@
             "format": "int64",
             "default": 0,
             "minimum": 0
+          },
+          "pitr": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgPitrResultDto",
+                "description": "The copy of a PostgreSQL cluster a point-in-time restore made."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "skipped": {
             "type": "integer",
@@ -18017,7 +18519,7 @@
           },
           "usable": {
             "type": "boolean",
-            "description": "False when its `.history` file is missing or does not read."
+            "description": "False when its `.history` file is missing, does not read or has two contents."
           }
         }
       },

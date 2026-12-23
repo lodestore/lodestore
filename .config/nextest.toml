@@ -14,6 +14,10 @@ filter = "test(/^[a-z0-9_]+::gc_cycle_splits_legacy_/)"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.default.overrides]]
+filter = "test(/pitr_systemd_red_disk_/)"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 filter = "test(/^image_props::/)"
 slow-timeout = { period = "60s", terminate-after = 30 }
 
@@ -33,6 +37,10 @@ retries = 3
 [[profile.ci.overrides]]
 filter = "test(/^[a-z0-9_]+::gc_cycle_splits_legacy_/)"
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.ci.overrides]]
+filter = "test(/pitr_systemd_red_disk_/)"
+threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
 filter = "test(/^image_props::/)"

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use lodestore_format::crypto::{BlobId, Key32};
 use lodestore_proto::agent::v1::server_message::Body;
 use lodestore_proto::agent::v1::{Disconnect, DisconnectReason, ServerMessage};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::grpc::dispatch::live::Live;
@@ -20,6 +20,7 @@ pub const CAP_SHARD_LIMIT: &str = "shard_limit_v1";
 pub const CAP_GUEST_RESTORE_CT: &str = "guest_restore_ct_v1";
 pub const CAP_GUEST_RESTORE_VM: &str = "guest_restore_vm_v1";
 pub const CAP_DB_RESTORE: &str = "db_restore_v1";
+pub const CAP_PG_PITR: &str = "pg_pitr_v1";
 pub const ONLINE_WINDOW: Duration = Duration::from_secs(45);
 pub const CONFLICT_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const CONFLICT_REPLACEMENTS: usize = 5;
@@ -68,6 +69,14 @@ struct Issued {
     images: bool,
 }
 
+/// The newest open plan of a job.
+#[derive(Default)]
+struct PlanTurn {
+    /// Held by the one plan of the job that does any work.
+    work: Arc<tokio::sync::Mutex<()>>,
+    replaced: CancellationToken,
+}
+
 #[derive(Default)]
 struct Inner {
     next_generation: u64,
@@ -75,6 +84,7 @@ struct Inner {
     revoked: HashSet<String>,
     issued: HashMap<String, Issued>,
     planning: HashSet<String>,
+    turns: HashMap<String, PlanTurn>,
     replacements: HashMap<String, VecDeque<Instant>>,
     security: HashMap<String, SecurityEvents>,
     reject_logged: HashMap<String, Instant>,
@@ -121,6 +131,26 @@ pub struct PlanSlot {
 impl Drop for PlanSlot {
     fn drop(&mut self) {
         self.registry.lock().planning.remove(&self.job_id);
+    }
+}
+
+/// Held by the one plan of `job_id` that is read, from before it is loaded until it has ended.
+/// A newer open cancels `replaced` and waits for this to be dropped.
+pub struct OpenPlan {
+    registry: Registry,
+    job_id: String,
+    pub replaced: CancellationToken,
+    work: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for OpenPlan {
+    fn drop(&mut self) {
+        let mut inner = self.registry.lock();
+        self.work = None;
+        let last = |turn: &PlanTurn| Arc::strong_count(&turn.work) == 1;
+        if inner.turns.get(&self.job_id).is_some_and(last) {
+            inner.turns.remove(&self.job_id);
+        }
     }
 }
 
@@ -318,6 +348,33 @@ impl Registry {
         })
     }
 
+    /// Replaces the open plan of the job, as after a broken connection, and waits until its work
+    /// has ended. `None` when a newer open came meanwhile.
+    pub async fn open_plan(&self, job_id: &str) -> Option<OpenPlan> {
+        let (work, mut open) = {
+            let mut inner = self.lock();
+            let turn = inner.turns.entry(job_id.to_string()).or_default();
+            turn.replaced.cancel();
+            turn.replaced = CancellationToken::new();
+            let open = OpenPlan {
+                registry: self.clone(),
+                job_id: job_id.to_string(),
+                replaced: turn.replaced.clone(),
+                work: None,
+            };
+            (turn.work.clone(), open)
+        };
+        let replaced = open.replaced.clone();
+        tokio::select! {
+            biased;
+            () = replaced.cancelled() => None,
+            work = work.lock_owned() => {
+                open.work = Some(work);
+                Some(open)
+            }
+        }
+    }
+
     pub fn begin_plan(&self, job_id: &str) -> u64 {
         let mut inner = self.lock();
         inner.next_generation += 1;
@@ -464,6 +521,33 @@ mod tests {
         assert_eq!(reads.len(), PACK_READ_SERIALS);
         assert_eq!(reads[0], ("b".to_string(), 1));
         assert!(registry.pack_reads("other").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_plan_waits_for_the_one_it_replaces_and_nothing_stays_behind() {
+        let registry = Registry::default();
+        let first = registry.open_plan("j").await.unwrap();
+        let mut second = Box::pin(registry.open_plan("j"));
+        assert!(poll_once(&mut second).await.is_none(), "one at a time");
+        assert!(first.replaced.is_cancelled());
+        let mut third = Box::pin(registry.open_plan("j"));
+        assert!(poll_once(&mut third).await.is_none());
+        assert!(second.await.is_none(), "a newer open came");
+
+        drop(first);
+        let third = third.await.expect("the newest open is never refused");
+        assert!(!third.replaced.is_cancelled());
+        let mut given_up = Box::pin(registry.open_plan("j"));
+        assert!(poll_once(&mut given_up).await.is_none());
+        drop(given_up);
+        assert!(registry.open_plan("other").await.is_some());
+        drop(third);
+        assert!(registry.lock().turns.is_empty());
+    }
+
+    /// The output of `future` when one poll is enough.
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+        tokio::time::timeout(Duration::ZERO, future).await.ok()
     }
 
     fn ip(text: &str) -> Option<IpAddr> {

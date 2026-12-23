@@ -16,6 +16,9 @@ use super::open_repository;
 use crate::db::now_ms;
 use crate::find;
 use crate::grpc::dispatch::messages::{LOG_LIMIT, LOG_LIMIT_MESSAGE, clip};
+use crate::jobs::ACTIVE_STATES;
+use crate::jobs::restore::RestoreRecord;
+use crate::maintenance::attest::verify::repo_locks;
 use crate::state::AppState;
 
 const RUNNING: &str = r#"{"state":"running"}"#;
@@ -23,6 +26,7 @@ const SKIPPED: &str = r#"{"state":"skipped"}"#;
 
 pub const SNAPSHOT_IS_WAL: &str = "snapshot_is_wal";
 const WAL_KEPT: &str = "WAL batches are kept until WAL retention exists; nothing was deleted.";
+pub const SNAPSHOT_IN_USE: &str = "snapshot_in_use";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
@@ -88,7 +92,8 @@ pub(crate) enum PgBaseKeep {
     /// [`super::pg_chain::WindowSummary::keep_bases`] names; never forgotten.
     NewestRestorable,
     /// Waits for WAL, is broken, has no facts yet, or its window or the history of a new timeline
-    /// is unknown: kept, and it takes no place among the bases the rules count.
+    /// is unknown, or a snapshot of its stream is not read yet: kept, and it takes no place among
+    /// the bases the rules count.
     NotRestorable,
 }
 
@@ -195,8 +200,78 @@ fn is_pg_base(row: &PairRow) -> bool {
     row.source_type == SourceType::PostgresCluster.as_str()
 }
 
+/// Whether every WAL batch that was there before the newest base backup began is checked. One
+/// that is not has been waiting for long and may tell of a timeline. Later ones are waiting
+/// nearly always when retention runs, those with the WAL of the base itself among them.
+async fn none_stuck(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) -> bool {
+    let stuck = async {
+        let batches = super::pg_chain::unchecked_batches(state, host_id, sysid).await?;
+        let Some(oldest) = batches.oldest_ms else {
+            return anyhow::Ok(false);
+        };
+        // `started_at` is by the clock of the agent
+        let began: Option<i64> = sqlx::query(
+            "SELECT MAX(COALESCE(j.assigned_at, s.received_at)) AS began FROM snapshots s \
+             LEFT JOIN jobs j ON j.snapshot_id = s.id \
+             WHERE s.repository_id = $1 AND s.host_id = $2 AND s.source_ref = $3",
+        )
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(format!("postgres-cluster/{sysid}"))
+        .fetch_one(&state.db.pool)
+        .await?
+        .try_get("began")?;
+        Ok(began.is_none_or(|began| oldest <= began))
+    };
+    match stuck.await {
+        Ok(false) => true,
+        Ok(true) => {
+            tracing::warn!(
+                host_id,
+                sysid,
+                "a WAL batch from before the newest base backup is not checked yet; no base backup of the cluster is forgotten"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, host_id, sysid, "the unchecked WAL batches cannot be counted; no base backup of the cluster is forgotten");
+            false
+        }
+    }
+}
+
+/// Whether the server has read every snapshot of the stream, so that a base its window does not
+/// need is not needed. A sync adds snapshots before it reads their facts, so it is asked for
+/// first, and the window has to be read after this.
+async fn all_read(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) -> bool {
+    if state.catalog.in_flight(repository_id).is_some() {
+        tracing::info!(
+            host_id,
+            sysid,
+            "the catalog is being synchronised; no base backup of the cluster is forgotten"
+        );
+        return false;
+    }
+    match super::pg_chain::unread_snapshots(state, repository_id, host_id, sysid).await {
+        Ok(0) => none_stuck(state, repository_id, host_id, sysid).await,
+        Ok(unread) => {
+            tracing::warn!(
+                host_id,
+                sysid,
+                unread,
+                "snapshots of the cluster are not read yet; no base backup of it is forgotten"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, host_id, sysid, "the snapshots of the cluster cannot be counted; no base backup of it is forgotten");
+            false
+        }
+    }
+}
+
 /// Sets `pg_keep` of every base backup row from the window of its stream. A stream whose window
-/// cannot be had keeps all its bases.
+/// cannot be had, or does not show all the server has, keeps all its bases.
 async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow]) {
     let mut streams: BTreeMap<(String, u64), Vec<usize>> = BTreeMap::new();
     for (at, row) in rows
@@ -217,6 +292,9 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
         }
     }
     for ((host_id, sysid), members) in streams {
+        if !all_read(state, repository_id, &host_id, sysid).await {
+            continue;
+        }
         let summary = match super::pg_chain::window_summary(state, repository_id, &host_id, sysid)
             .await
         {
@@ -404,6 +482,35 @@ pub async fn plan_policy(
     Ok(RetentionPlan { hosts })
 }
 
+/// The job of an active point-in-time restore of this base backup. A restore whose record can't
+/// be read counts as using it.
+async fn pitr_using(
+    state: &AppState,
+    repository_id: &str,
+    snapshot_hex: &str,
+) -> anyhow::Result<Option<String>> {
+    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
+         ORDER BY queued_at, id"
+    )))
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in jobs {
+        let record = row
+            .try_get::<Option<String>, _>("restore_json")?
+            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
+        let uses = record.is_none_or(|r| {
+            r.pitr.is_some()
+                && r.source_repository_id == repository_id
+                && r.snapshot_id == snapshot_hex
+        });
+        if uses {
+            return Ok(Some(row.try_get("id")?));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn forget_snapshot(
     state: &AppState,
     repository_id: &str,
@@ -423,6 +530,21 @@ pub async fn forget_snapshot(
         return Ok(ForgetOutcome::Refused {
             code: SNAPSHOT_IS_WAL,
             reason: WAL_KEPT.to_string(),
+        });
+    }
+    let locks = repo_locks(repository_id);
+    let _bases = if source_type == SourceType::PostgresCluster.as_str() {
+        Some(locks.bases.read().await)
+    } else {
+        None
+    };
+    if let Some(job) = pitr_using(state, repository_id, &hex).await? {
+        return Ok(ForgetOutcome::Refused {
+            code: SNAPSHOT_IN_USE,
+            reason: format!(
+                "A point-in-time restore (job {job}) is using this base backup. Try again when \
+                 it has finished."
+            ),
         });
     }
     let source = open_repository(state, repository_id).await?;
@@ -583,7 +705,8 @@ pub async fn run_for_pair(
         return Ok(outcome);
     }
     let mut changed: BTreeSet<u64> = BTreeSet::new();
-    for decision in decide(policy, &rules, &refs) {
+    let decisions = decide(policy, &rules, &refs);
+    for decision in decisions {
         if decision.keep {
             outcome.kept += u64::from(!decision.reasons.contains(&Rule::Suspicious));
             continue;
@@ -595,6 +718,16 @@ pub async fn run_for_pair(
             .and_then(|r| SourceKey::parse(&r.source_ref).ok())
             .as_ref()
             .and_then(super::pg_chain::stream_sysid);
+        if base_of.is_some() {
+            // a sync or a check may have told of a timeline that needs this base since
+            mark_pg_keep(state, &repository_id, &mut rows).await;
+            let free = |r: &PairRow| r.pg_keep == Some(PgBaseKeep::Restorable);
+            if !rows.iter().any(|r| r.candidate.id == *id && free(r)) {
+                tracing::info!(host_id, snapshot = %id, "a base backup is needed by now and is kept");
+                outcome.kept += 1;
+                continue;
+            }
+        }
         match forget_snapshot(state, &repository_id, id).await {
             Ok(ForgetOutcome::Deleted) => {
                 changed.extend(base_of);

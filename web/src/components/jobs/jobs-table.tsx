@@ -10,6 +10,7 @@ import type { JobKind, JobSummary } from "@/api/gen/model";
 import {
 	backupFailureCopy,
 	backupFailureShort,
+	pitrTarget,
 	restoreFailureText,
 } from "@/components/jobs/job-cards";
 import { TextWithPaths } from "@/components/path-text";
@@ -176,6 +177,9 @@ function OtherJobResult({ job }: { job: JobRow }) {
 				return (
 					<span className="text-sm">{copy.jobs.phases.download_stream}</span>
 				);
+			}
+			if (job.phase === "pg_replay") {
+				return <span className="text-sm">{copy.jobs.phases.pg_replay}</span>;
 			}
 			return (
 				<div className="flex items-center gap-2">
@@ -623,12 +627,22 @@ function PolicyLine({ job }: { job: JobRow }) {
 		);
 	}
 	if (job.kind === "restore" || job.kind === "download") {
-		const line =
-			job.kind === "restore"
+		const pitr = job.restore?.pitr;
+		const line = pitr
+			? copy.jobs.cards.pitr.line(pitr.source_port, pitrTarget(pitr))
+			: job.kind === "restore"
 				? copy.jobs.restoreLine(shortId(job.restore?.snapshot_id ?? ""))
 				: copy.jobs.downloadLine(archiveFormat(job));
 		return (
-			<div className="text-sm whitespace-nowrap text-muted-foreground">
+			<div
+				className={cn(
+					"text-sm text-muted-foreground",
+					// The target of a cluster restore is too long for a phone.
+					pitr
+						? "max-w-56 whitespace-normal @min-[1024px]:max-w-none @min-[1024px]:whitespace-nowrap"
+						: "whitespace-nowrap",
+				)}
+			>
 				{line}
 			</div>
 		);

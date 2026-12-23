@@ -1,7 +1,10 @@
 use crate::common;
 
+use common::fake_agent::{Fake, Host};
 use common::{AgentEnv, WAIT, backends, bearer_client, wait_until};
 use data_encoding::BASE64URL_NOPAD;
+use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
+use lodestore_proto::agent::v1::{Heartbeat, RestoreFacts};
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -248,10 +251,9 @@ async fn restore_roots_listed_for_restore_hosts() {
         .await;
         assert!(stored, "[{}]", backend.name());
         let host = listed_host(&env).await;
-        assert_eq!(
-            host["restore_roots"],
-            json!([env.work.path().to_string_lossy()])
-        );
+        let configured = json!([env.work.path().to_string_lossy()]);
+        assert_eq!(host["restore_roots"], configured);
+        assert_eq!(host["pitr_roots"], configured);
         assert_eq!(host["allow_in_place"], true);
 
         set_facts(&env, None).await;
@@ -267,6 +269,52 @@ async fn restore_roots_listed_for_restore_hosts() {
         let host = listed_host(&env).await;
         assert_eq!(host["restore_roots"], json!([]));
         assert_eq!(host["allow_in_place"], false);
+        env.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_roots_pitr_folders_come_only_from_a_capable_agent() {
+    for backend in backends() {
+        let env = AgentEnv::enrolled(&backend).await;
+        let agent = Host {
+            id: env.host.clone(),
+            paths: env.paths.clone(),
+        };
+        let default = "/var/lib/lodestore-pitr".to_string();
+        // Each case is a new session, whose first heartbeat is written at once.
+        let cases: [(&[&str], Vec<String>, Value); 3] = [
+            (&["pg_pitr_v1"], vec![default.clone()], json!([default])),
+            (&["pg_pitr_v1"], vec![], json!([])),
+            (&[], vec![], Value::Null),
+        ];
+        for (i, (capabilities, pitr_roots, expected)) in cases.into_iter().enumerate() {
+            let marker = format!("/srv/case{i}");
+            let fake = Fake::connect_with(env.ts(), &agent, capabilities).await;
+            fake.send(AgentBody::Heartbeat(Heartbeat {
+                restore_facts: Some(RestoreFacts {
+                    roots: vec![marker.clone()],
+                    allow_in_place: false,
+                    pitr_roots,
+                }),
+                ..Default::default()
+            }))
+            .await;
+            let stored = wait_until(WAIT, || async {
+                facts(&env)
+                    .await
+                    .is_some_and(|f| f["restore"]["roots"] == json!([marker]))
+            })
+            .await;
+            assert!(stored, "[{}] case {i}", backend.name());
+            let host = listed_host(&env).await;
+            assert_eq!(
+                host["pitr_roots"],
+                expected,
+                "[{}] case {i}",
+                backend.name()
+            );
+        }
         env.stop().await;
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lodestore_proto::agent::v1::{Heartbeat, HookFacts, HookScript, Mount, RestoreFacts};
@@ -124,14 +125,22 @@ pub fn hook_facts(paths: &Paths) -> HookFacts {
 }
 
 pub fn restore_facts(paths: &Paths) -> RestoreFacts {
-    let settings = AgentSettings::load(paths).restore;
-    RestoreFacts {
-        roots: settings
-            .roots(paths)
+    let loaded = AgentSettings::try_load(paths);
+    // A file that cannot be used may have forbidden these restores.
+    let pitr_roots = loaded
+        .as_ref()
+        .map_or_else(|_| Vec::new(), |s| s.restore.pitr_roots());
+    let settings = loaded.unwrap_or_default().restore;
+    let text = |roots: Vec<PathBuf>| {
+        roots
             .iter()
             .map(|root| root.to_string_lossy().into_owned())
-            .collect(),
+            .collect()
+    };
+    RestoreFacts {
+        roots: text(settings.roots(paths)),
         allow_in_place: settings.allow_in_place,
+        pitr_roots: text(pitr_roots),
     }
 }
 
@@ -234,6 +243,10 @@ mod tests {
             ]
         );
         assert!(!facts.allow_in_place);
+        assert_eq!(
+            facts.pitr_roots,
+            vec!["/var/lib/lodestore-pitr".to_string()]
+        );
 
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         let file = paths.agent_yaml();
@@ -245,7 +258,18 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let facts = restore_facts(&paths);
         assert_eq!(facts.roots, vec!["/srv/r".to_string()]);
+        assert_eq!(facts.pitr_roots, vec!["/srv/r".to_string()]);
         assert!(facts.allow_in_place);
+
+        std::fs::write(&file, "restore:\n  allowed_restore_roots: []\n").unwrap();
+        let facts = restore_facts(&paths);
+        assert!(facts.roots.is_empty() && facts.pitr_roots.is_empty());
+
+        // The rest falls back to the defaults, a cluster is restored nowhere.
+        std::fs::write(&file, "restore: [\n").unwrap();
+        let facts = restore_facts(&paths);
+        assert_eq!(facts.roots.len(), 1);
+        assert!(facts.pitr_roots.is_empty(), "{:?}", facts.pitr_roots);
     }
 
     static RUNS: AtomicUsize = AtomicUsize::new(0);

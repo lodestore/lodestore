@@ -374,7 +374,7 @@ fn own_error_text(store: &Store) -> bool {
 const SHOWN_MAX_CHARS: usize = 300;
 
 /// Bidi controls and zero-width characters: they reorder or hide text.
-fn is_invisible_format(c: char) -> bool {
+pub fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'

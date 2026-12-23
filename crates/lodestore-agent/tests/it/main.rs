@@ -13,6 +13,8 @@ mod hooks;
 mod jobs;
 mod limits;
 mod pg_physical;
+mod pg_pitr;
+mod pitr_systemd;
 mod pve_qmp;
 mod pve_socket;
 mod restore;

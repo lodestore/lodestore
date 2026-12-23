@@ -25,7 +25,7 @@ fn agent_bin() -> PathBuf {
     bin
 }
 
-fn systemd_root() -> bool {
+pub(crate) fn systemd_root() -> bool {
     let missing = if rustix::process::geteuid().as_raw() != 0 {
         "not running as root"
     } else if !Path::new("/run/systemd/system").is_dir() {
@@ -38,7 +38,7 @@ fn systemd_root() -> bool {
     false
 }
 
-struct StopOnDrop(String);
+pub(crate) struct StopOnDrop(pub(crate) String);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {

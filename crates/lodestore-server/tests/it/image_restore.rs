@@ -725,6 +725,7 @@ async fn restore_job(env: &VmEnv, host: &Host, snapshot: &str, guest: bool) -> S
             confirm_other_guest: None,
         }),
         database: None,
+        pitr: None,
     };
     sqlx::query(
         "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, restore_json) \

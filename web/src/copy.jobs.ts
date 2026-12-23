@@ -228,6 +228,7 @@ export const jobs = {
 		restore_files: "Restoring files",
 		restore_metadata: "Applying permissions and times",
 		restore_finishing: "Finishing",
+		pg_replay: "Replaying WAL",
 		download_queued: "Waiting for the browser to start the download",
 		download_stream: "Streaming the archive",
 	},
@@ -375,6 +376,103 @@ export const jobs = {
 		skipped: "Skipped",
 		warnings: "Warnings",
 		sent: "Sent",
+		pitr: {
+			title: "Restore",
+			base: "Base backup",
+			target: "Target",
+			timeline: "Timeline",
+			reached: "Reached",
+			reachedValue: (lsn: string, timeline: number) =>
+				timeline ? `${lsn} on timeline ${timeline}` : lsn,
+			folder: "Folder",
+			port: "Port",
+			latest: "Latest",
+			immediate: "the end of the base backup",
+			lsn: (lsn: string) => `WAL position ${lsn}`,
+			name: (name: string) => `restore point ${name}`,
+			time: (wall: string, offset: string) => `${wall} UTC${offset}`,
+			cluster: (port?: number | null) =>
+				port ? `postgres:${port}` : "a PostgreSQL cluster",
+			subline: (cluster: string, target: string) =>
+				`Restore of ${cluster} to ${target}`,
+			line: (port: number | null | undefined, target: string) =>
+				`PostgreSQL · ${port ? `postgres:${port}` : "cluster"} to ${target}`,
+			restoredTo: (target: string) => `Restored to ${target}`,
+			beforeGap: (time: string) => `${time}, before the gap in the archive`,
+			setAt: (time: string) => `Set at ${time}.`,
+			paused: "Paused. The data is read-only until you promote it.",
+			promoted: "Open for writes.",
+			running: "PostgreSQL is running.",
+			ended:
+				"The restore finished, but PostgreSQL is not running anymore. The host may have restarted.",
+			acceptedGap: [
+				"You accepted that WAL segment ",
+				" is missing or unusable, so later changes are not in this copy.",
+			],
+			stopped: (folder: string) =>
+				`PostgreSQL is stopped. The files are kept in ${folder}.`,
+			notStarted: "PostgreSQL was not started.",
+			stillRunning:
+				"PostgreSQL is still running. Stop it before you remove the files.",
+			otherHosts: (n: number) =>
+				`${n === 1 ? "also has" : "also have"} WAL of this cluster. This restore used only the WAL of`,
+			asRoot: (host: string) => `As root on ${host}`,
+			commands: {
+				connect: "Connect",
+				promote: "Promote",
+				promoteHint: "Opens the copy for writes",
+				stop: "Stop",
+				stopFirst: "Stop first",
+				stopHint: "Keeps the files",
+				remove: "Remove",
+				removeAfterStop: "Deletes the folder. Stop the copy first.",
+				removeHint: "Deletes the folder when you no longer need it",
+				label: "Label",
+			},
+			copyName: (command: string) => `${command.toLowerCase()} command`,
+			log: "PostgreSQL log",
+			logAll: (n: number) => `Show all ${n} lines`,
+			logLast: (n: number) => `Show last ${n} lines`,
+			replayNote: (wal?: string) =>
+				`All files are downloaded. PostgreSQL replays ${wal ? `up to ${wal} of WAL` : "the WAL"} and reports no percentage.`,
+			cancelled: "The restore was cancelled",
+			interrupted: "The restore was interrupted",
+			interruptedText: "The agent stopped while this restore ran.",
+			reportedLate:
+				"The server lost contact with the agent during this restore. The agent reported the copy later.",
+			unknownCopy: (host: string, unit: string) =>
+				`The server doesn't know what became of the copy, and PostgreSQL may still run on ${host}. Look for its unit there: systemctl status ${unit}`,
+			didNotStart: "The restore did not start",
+			failed: "The restore failed",
+			nameNotFound: "The restore point was not found",
+			targetNotReached: "The target was not reached",
+			tablespace: (path: string) =>
+				`The WAL creates a tablespace at ${path}, outside the restore folder, which the copy is not allowed to write to. Pick a moment before the tablespace was created, or a base backup taken after it.`,
+			labelRoot:
+				"Label the restore root and the port, then start the restore again.",
+			failures: {
+				pitr_needs_systemd: "The host has no systemd",
+				pitr_selinux_label: "SELinux would keep PostgreSQL out of the folder",
+				pitr_confinement_unavailable: "The host can't confine the copy",
+				pitr_start_failed: "PostgreSQL could not run the copy",
+				pitr_no_server_binaries: "PostgreSQL programs are missing on the host",
+				pitr_no_account: "The host has no account to run PostgreSQL",
+				pitr_port_in_use: "The port is in use",
+				pitr_directory_not_allowed: "This folder can't be used",
+				pitr_directory_not_empty: "The folder is not empty",
+				pitr_layout_failed: "The files can't be made into a cluster",
+				pitr_plan_lost: "The planned backups are no longer whole",
+				pitr_no_space: "The disk ran out of space",
+				restore_no_space: "The disk ran out of space",
+				pitr_short_recovery: "Recovery ended before the target",
+				pitr_role_refused: "The agent can't sign in to the copy",
+				pitr_stalled: "Replay stalled",
+				pitr_settings_too_low: "A limit was raised after the base backup",
+				pitr_tablespace_outside: "A tablespace would be outside the folder",
+				pitr_left_recovery: "PostgreSQL did not pause at the target",
+				pitr_target_not_reached: "The chosen moment was not reached",
+			} as Record<string, string | undefined>,
+		},
 	},
 	cancel: {
 		title: "Cancel job",
@@ -388,6 +486,8 @@ export const jobs = {
 		restoreBody:
 			"The host stops writing. Files already written stay on the host, so run it again to finish.",
 		restoreBodyQueued: "The restore is removed from the queue.",
+		pitrBody:
+			"PostgreSQL on the host is stopped. Files already downloaded stay there.",
 	},
 	log: {
 		title: "Log",

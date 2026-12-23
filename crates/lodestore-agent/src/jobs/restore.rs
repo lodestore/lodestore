@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Component, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use lodestore_format::Error;
@@ -36,6 +36,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::fetch::{FetchError, Fetchers, PackAccess, PackFetcher, Span, coalesce};
 use super::image_plan::GrpcImagePlan;
+use super::pg_pitr::{self, PitrOptions};
 use super::{JobCtx, ProgressCell, ct_restore, db_restore, failed, now_ms, vm_restore};
 use crate::config::AgentSettings;
 use crate::shared_channel::SharedChannel;
@@ -147,6 +148,8 @@ pub struct RestoreOptions {
     pub allow_in_place: bool,
     /// Free space a restore of a container snapshot's files leaves.
     pub space_reserve: SpaceReserve,
+    /// How a restore of a PostgreSQL cluster is run.
+    pub pitr: PitrOptions,
 }
 
 impl Default for RestoreOptions {
@@ -157,6 +160,7 @@ impl Default for RestoreOptions {
             roots: Vec::new(),
             allow_in_place: false,
             space_reserve: SpaceReserve::DEFAULT,
+            pitr: PitrOptions::default(),
         }
     }
 }
@@ -228,6 +232,12 @@ pub(super) struct Prepared {
     precheck_space: bool,
     /// The topmost folder of the target that did not exist before the restore.
     created: Option<PathBuf>,
+    /// What the precheck asks room for beyond the files of the plan.
+    extra_bytes: u64,
+    /// The first entry that could not be restored as it was.
+    pub(super) first_problem: OnceLock<String>,
+    /// A plan read again has part of its files on disk already.
+    prechecked: AtomicBool,
 }
 
 fn invalid(what: &str) -> Abort {
@@ -280,6 +290,44 @@ impl Prepared {
             guest: Some((SkipSpecial::Devices, reserve)),
             precheck_space: true,
             created: None,
+            extra_bytes: 0,
+            first_problem: OnceLock::new(),
+            prechecked: AtomicBool::new(false),
+        })
+    }
+
+    /// The base and the WAL of a cluster written into its folder `dir`, as
+    /// whoever runs the agent: no owners, no privileges, no special files,
+    /// and `extra_bytes` of room beyond the files. The folder stays when the
+    /// restore fails.
+    pub(super) fn cluster(
+        spec: &RestoreSpec,
+        dir: &std::path::Path,
+        reserve: SpaceReserve,
+        extra_bytes: u64,
+    ) -> Result<Self, Abort> {
+        let (repo_id, k_id) = repo_keys(spec)?;
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Err(invalid("the folder of the cluster"));
+        };
+        Ok(Prepared {
+            snapshot: spec.snapshot_id.clone(),
+            repo_id,
+            k_id,
+            target: dir.to_path_buf(),
+            confined: Some((parent.to_path_buf(), name.into())),
+            in_place: false,
+            overwrite: Overwrite::IfChanged,
+            restore_owners: false,
+            stop_if_not_empty: false,
+            keep_privileges: false,
+            id_shift: None,
+            guest: Some((SkipSpecial::All, reserve)),
+            precheck_space: true,
+            created: None,
+            extra_bytes,
+            first_problem: OnceLock::new(),
+            prechecked: AtomicBool::new(false),
         })
     }
 
@@ -391,6 +439,9 @@ impl Prepared {
                 .then_some((SkipSpecial::All, options.space_reserve)),
             precheck_space: false,
             created,
+            extra_bytes: 0,
+            first_problem: OnceLock::new(),
+            prechecked: AtomicBool::new(false),
         })
     }
 
@@ -575,11 +626,18 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
         let (Some((_, reserve)), true) = (self.prepared.guest, self.prepared.precheck_space) else {
             return Ok(());
         };
+        if self.prepared.prechecked.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let bytes = bytes.saturating_add(self.prepared.extra_bytes);
         let target = &self.prepared.target;
         let dir = std::fs::File::open(target)
             .map_err(|e| io_abort(&e, &format!("cannot open {}", target.display())))?;
         match reserve.check(&dir, bytes) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.prepared.prechecked.store(true, Ordering::Relaxed);
+                Ok(())
+            }
             Err(Error::NoSpace { free, reserve }) => Err(no_space(target, free, reserve)),
             Err(Error::Io(e)) => Err(io_abort(
                 &e,
@@ -679,6 +737,10 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
             return false;
         }
         self.errors += 1;
+        self.note(
+            &self.restorer.path_of(&node.name),
+            "the entry cannot be restored safely",
+        );
         self.ctx.event(
             JobEventLevel::Warning,
             "unsafe_path_rejected",
@@ -687,6 +749,15 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
             "the plan names an entry that cannot be restored safely; it was skipped",
         );
         true
+    }
+
+    fn note(&self, path: &[u8], problem: &str) {
+        let path = String::from_utf8_lossy(path);
+        // Only the first one is kept.
+        let _ = self
+            .prepared
+            .first_problem
+            .set(format!("{path}: {problem}"));
     }
 
     /// A problem with one entry becomes a warning and the restore goes on;
@@ -708,6 +779,7 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
             other => return Err(abort("restore_failed", other.to_string()).into()),
         };
         self.errors += 1;
+        self.note(&path, &format!("{err}; it was not restored"));
         self.ctx.event(
             JobEventLevel::Warning,
             kind,
@@ -727,6 +799,7 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
                 self.special_reported += 1;
             }
             self.warnings += 1;
+            self.note(&u.path, &format!("{}: {}", u.what, u.error));
             self.ctx.event(
                 JobEventLevel::Warning,
                 unapplied_kind(&u.what),
@@ -737,6 +810,7 @@ impl<'a, F: PackFetcher> Attempt<'a, F> {
         }
         for f in self.restorer.take_failures() {
             self.errors += 1;
+            self.note(&f.path, &f.error);
             let kind = if f.error.contains("parent folder") {
                 "unsafe_path_rejected"
             } else {
@@ -1039,6 +1113,9 @@ pub async fn execute_with<P: PlanSource, F: PackFetcher>(
     }
     if let Some(Target::Guest(guest)) = &spec.target {
         return ct_restore::run(ctx, spec, guest, plan, fetch, options).await;
+    }
+    if let Some(Target::Postgres(target)) = &spec.target {
+        return pg_pitr::run(ctx, spec, target, plan, fetch, options).await;
     }
     let prepared = match Prepared::new(spec, options).and_then(|p| p.check_empty().map(|()| p)) {
         Ok(p) => p,

@@ -120,6 +120,7 @@ export const recoveryWindow = (
 	},
 	pending_verification: 0,
 	archive: archiveOk(),
+	other_hosts: [],
 	...over,
 });
 

@@ -19,6 +19,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::db::now_ms;
+use crate::grpc::registry::CAP_PG_PITR;
 use crate::grpc::{internal, parent_table, peer_agent_id, restore, select_version, status_with};
 use crate::maintenance::attest::load_distrusted;
 use crate::repos::db::writer_material;
@@ -256,10 +257,21 @@ async fn write_seen(
                 facts["hooks"] = hooks;
             }
             if let Some(restore) = &hb.restore_facts {
+                let bounded = |roots: &[String]| {
+                    roots
+                        .iter()
+                        .take(MAX_RESTORE_ROOTS)
+                        .map(|r| clip(r))
+                        .collect::<Vec<_>>()
+                };
                 facts["restore"] = serde_json::json!({
-                    "roots": restore.roots.iter().take(MAX_RESTORE_ROOTS).map(|r| clip(r)).collect::<Vec<_>>(),
+                    "roots": bounded(&restore.roots),
                     "allow_in_place": restore.allow_in_place,
                 });
+                // An empty list and a field the agent does not know look the same on the wire.
+                if state.registry.supports(agent_id, CAP_PG_PITR) {
+                    facts["restore"]["pitr_roots"] = bounded(&restore.pitr_roots).into();
+                }
             }
             sqlx::query(
                 "UPDATE agents SET last_seen_at = $1, kernel = $2, distro = $3, facts_json = $4 WHERE id = $5",
