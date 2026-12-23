@@ -815,7 +815,6 @@ mod real {
         use std::os::unix::fs::symlink;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
-        use std::time::{SystemTime, UNIX_EPOCH};
 
         use lodestore_agent::db::{ClientRoots, DbJobs};
         use lodestore_agent::jobs::pg_pitr::SPACE_HEADROOM;
@@ -1093,15 +1092,7 @@ mod real {
             /// files and log are kept.
             fn refused_and_kept(&self, run: &Run, code: &str) -> String {
                 let message = self.refused(run, code);
-                let state = command(&[
-                    "systemctl",
-                    "show",
-                    "-p",
-                    "ActiveState",
-                    "--value",
-                    &self.unit,
-                ]);
-                assert!(matches!(state.as_str(), "inactive" | "failed"), "{state}");
+                assert!(!active(&self.unit), "the unit is active");
                 let running = Command::new("pgrep")
                     .args(["-f", "--", &format!("-D {}/data", self.dir().display())])
                     .output()
@@ -1123,6 +1114,11 @@ mod real {
                 );
                 run.done.error_message.clone()
             }
+        }
+
+        fn active(unit: &str) -> bool {
+            let state = command(&["systemctl", "show", "-p", "ActiveState", "--value", unit]);
+            !matches!(state.as_str(), "inactive" | "failed")
         }
 
         fn segment_start(name: &str) -> u64 {
@@ -1900,33 +1896,29 @@ mod real {
             let watched = roots.clone();
             let done = Arc::new(AtomicBool::new(false));
             let ended = done.clone();
-            // When the free space went below what replay is stopped at.
-            let crossed = std::thread::spawn(move || {
+            let unit = bed.unit.clone();
+            // How long the copy went on after the free space went below what
+            // replay is stopped at.
+            let late = std::thread::spawn(move || {
+                let mut crossed = None;
                 while !ended.load(Ordering::Relaxed) {
-                    if Tmpfs::free(&watched) < limit {
-                        return Some(SystemTime::now());
+                    match crossed {
+                        None if Tmpfs::free(&watched) < limit => crossed = Some(Instant::now()),
+                        Some(at) if !active(&unit) => return Some(Instant::elapsed(&at)),
+                        _ => {}
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                None
+                crossed.map(|at| Instant::elapsed(&at))
             });
             let run = bed.run().await;
             done.store(true, Ordering::Relaxed);
             bed.refused_and_kept(&run, "pitr_no_space");
-            let crossed = crossed.join().unwrap().expect("the disk never filled");
+            let late = late.join().unwrap().expect("the disk never filled");
             assert_eq!(bed.result(&run).state(), PgPitrState::Stopped);
             assert!(Tmpfs::free(&roots) >= RESERVE, "{}", Tmpfs::free(&roots));
-
-            let log = bed.log();
-            let asked = log
-                .lines()
-                .find(|line| line.ends_with("received fast shutdown request"))
-                .unwrap_or_else(|| panic!("never asked to stop:\n{log}"));
-            let at = parse_pg_time(&asked[..asked.find(" [").unwrap()]).unwrap();
-            let crossed = crossed.duration_since(UNIX_EPOCH).unwrap().as_millis();
-            let late = at - i64::try_from(crossed).unwrap();
-            let allowed = 2 * i64::try_from(bed.options.pitr.poll.as_millis()).unwrap() + 1000;
-            assert!(late <= allowed, "{late} ms after the threshold");
+            let allowed = 2 * bed.options.pitr.poll + Duration::from_secs(1);
+            assert!(late <= allowed, "{late:?} after the threshold");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1962,6 +1954,322 @@ mod real {
             fs::set_permissions(bed.base.path(), fs::Permissions::from_mode(0o755)).unwrap();
             bed.clients = Some(ClientRoots { root, owner: 0 });
             assert_stopped_before_the_disk_is_full(&mut bed).await;
+        }
+
+        /// A `systemd-run` that changes the arguments that match `cases`, the
+        /// branches of a shell `case`.
+        fn rewriting(bed: &JobBed, cases: &str) -> Systemd {
+            let script = format!(
+                "args=()\nfor a in \"$@\"; do\n  case \"$a\" in\n    {cases}\n    \
+                 *) args+=(\"$a\") ;;\n  esac\ndone\nexec systemd-run \"${{args[@]}}\"\n"
+            );
+            fake_systemd_run(bed.base.path(), &script)
+        }
+
+        /// A `restore_command` that never returns for the file `name` matches.
+        fn hanging_on(bed: &JobBed, name: &str) -> Systemd {
+            let wal = bed.dir().join("wal").display().to_string();
+            rewriting(
+                bed,
+                &format!(
+                    "restore_command=*) args+=('restore_command=test -e {wal}/%f || exit 1; \
+                     case %f in {name}) sleep 100000 ;; esac; cp {wal}/%f %p || exit 200' \
+                     -c recovery_prefetch=off) ;;"
+                ),
+            )
+        }
+
+        impl Source {
+            /// Makes what was done until now the target of a restore to a
+            /// position.
+            fn mark_here(&mut self) {
+                self.mark = self
+                    .pg
+                    .psql("postgres", "SELECT pg_current_wal_insert_lsn()");
+                self.close_segment();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_raised_max_connections() {
+            if !systemd_root() {
+                return;
+            }
+            // Neither setting of the source may change what the log says.
+            for (n, verbosity) in [(21, "verbose"), (23, "terse")] {
+                let mut source = Source::with(|pg| {
+                    pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
+                    pg.psql(
+                        "postgres",
+                        &format!("ALTER SYSTEM SET log_error_verbosity = '{verbosity}'"),
+                    );
+                });
+                source
+                    .pg
+                    .psql("postgres", "ALTER SYSTEM SET max_connections = 150");
+                source.pg.restart();
+                source.pg.psql("postgres", "INSERT INTO t VALUES (8)");
+                source.mark_here();
+
+                let bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+                let run = bed.run().await;
+                let message = bed.refused_and_kept(&run, "pitr_settings_too_low");
+                assert!(message.contains("raised max_connections"), "{message}");
+                assert!(message.contains("Promote"), "{message}");
+                assert!(message.contains("later base backup"), "{message}");
+                assert_eq!(bed.result(&run).state(), PgPitrState::Stopped);
+
+                // Without hot standby there is nothing to compare.
+                let bed = JobBed::new(&source, n + 1, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+                let result = bed.succeeded(&bed.run().await);
+                assert_eq!(bed.rows(result.port), "1,2,3,4,5,8");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_target_not_in_the_archive() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 25, PgPitrTargetKind::Time, PgPitrAction::Promote);
+            bed.target.time = source.pg.psql(
+                "postgres",
+                "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD HH24:MI:SS.US') || '+00:00'",
+            );
+            let run = bed.run().await;
+            let message = bed.refused_and_kept(&run, "pitr_target_not_reached");
+            assert!(message.contains("Latest"), "{message}");
+
+            let mut bed = JobBed::new(&source, 26, PgPitrTargetKind::Name, PgPitrAction::Pause);
+            bed.target.name = "no such point".into();
+            let run = bed.run().await;
+            bed.refused_and_kept(&run, "pitr_target_not_reached");
+            assert!(!bed.result(&run).log_tail.is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_left_recovery_instead_of_pausing() {
+            if !systemd_root() {
+                return;
+            }
+            // A transaction with 100 subtransactions, open while the base
+            // backup is taken and at the target.
+            let mut open = None;
+            let source = Source::with(|pg| {
+                pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
+                pg.psql("postgres", "CREATE TABLE sp (x int)");
+                open = Some(pg.psql_background(
+                    "postgres",
+                    "BEGIN; DO $$ BEGIN FOR i IN 1..100 LOOP BEGIN \
+                     INSERT INTO sp VALUES (i); EXCEPTION WHEN unique_violation THEN NULL; \
+                     END; END LOOP; END $$; SELECT pg_sleep(600)",
+                ));
+                let asleep = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while pg.psql("postgres", asleep) != "1" {
+                    assert!(Instant::now() < deadline, "the transaction did not start");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let bed = JobBed::new(&source, 27, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let run = bed.run().await;
+            let mut open = open.unwrap();
+            let _ = open.kill();
+            let _ = open.wait();
+            let message = bed.refused_and_kept(&run, "pitr_left_recovery");
+            assert!(message.contains("Promote"), "{message}");
+            assert!(message.contains("another base backup"), "{message}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_replay_that_stands_still_is_stopped() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 28, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+            bed.options.pitr.stall = Duration::from_secs(5);
+            bed.options.pitr.systemd = hanging_on(&bed, "*");
+            let run = bed.run().await;
+            bed.refused_and_kept(&run, "pitr_stalled");
+            let result = bed.result(&run);
+            assert_eq!(result.state(), PgPitrState::Stopped);
+            // The agent asked all along, and each question grew the log.
+            let asked = bed.log().matches("the database system is").count();
+            assert!(asked > 5, "{}", bed.log());
+        }
+
+        /// The UTC time of the first line of the log that holds `what`.
+        fn logged_at(log: &str, what: &str) -> i64 {
+            let line = log
+                .lines()
+                .find(|line| line.contains(what))
+                .unwrap_or_else(|| panic!("no {what:?}:\n{log}"));
+            parse_pg_time(&line[..line.find(" [").unwrap()]).unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_target_busy_replay_without_new_records_is_no_stall() {
+            if !systemd_root() {
+                return;
+            }
+            let mut source = Source::with(|pg| {
+                pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
+                pg.psql("postgres", "CREATE DATABASE heavy");
+                pg.psql(
+                    "heavy",
+                    "CREATE TABLE b AS SELECT repeat(md5(g::text), 30) AS s \
+                     FROM generate_series(1, 200000) g",
+                );
+            });
+            // One record that takes long to replay.
+            source.pg.psql(
+                "postgres",
+                "CREATE DATABASE copy TEMPLATE heavy STRATEGY file_copy",
+            );
+            source.mark_here();
+            let mut bed = JobBed::new(&source, 29, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+            let stall = Duration::from_secs(3);
+            bed.options.pitr.stall = stall;
+            bed.options.pitr.systemd = rewriting(&bed, "--) args+=(--property=CPUQuota=8% --) ;;");
+            let result = bed.succeeded(&bed.run().await);
+            assert_eq!(result.state(), PgPitrState::Promoted);
+            let log = bed.log();
+            let took = logged_at(&log, "redo done at") - logged_at(&log, "redo starts at");
+            eprintln!("replay took {took} ms");
+            assert!(
+                took > 2 * i64::try_from(stall.as_millis()).unwrap(),
+                "replay took {took} ms and proves nothing\n{log}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_postgres_that_exits_at_once() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 30, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            let busy = port_base() + 80;
+            let _held = [
+                TcpListener::bind(("127.0.0.1", busy)).unwrap(),
+                TcpListener::bind(("::1", busy)).unwrap(),
+            ];
+            bed.options.pitr.systemd = rewriting(&bed, &format!("port=*) args+=(port={busy}) ;;"));
+            let run = bed.run().await;
+            let message = bed.refused_and_kept(&run, "pitr_start_failed");
+            assert!(message.contains("TCP/IP sockets"), "{message}");
+            let tail = bed.result(&run).log_tail;
+            assert!(tail.contains("Address already in use"), "{tail}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_role_that_the_target_does_not_have() {
+            if !systemd_root() {
+                return;
+            }
+            // No role `postgres`; the one the agent is told of is made after
+            // the base backup.
+            let mut source = Source::with(|_| {});
+            let before = source.mark.clone();
+            source
+                .pg
+                .psql("postgres", "CREATE ROLE checker SUPERUSER LOGIN");
+            source.mark_here();
+            let checker = |bed: &JobBed| {
+                let yaml = fs::read_to_string(bed.paths.agent_yaml()).unwrap();
+                fs::write(
+                    bed.paths.agent_yaml(),
+                    format!(
+                        "{yaml}databases:\n  postgres:\n    - port: 5432\n      \
+                         user: checker\n      password_file: /nonexistent\n"
+                    ),
+                )
+                .unwrap();
+            };
+
+            let mut bed = JobBed::new(&source, 31, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            bed.target.lsn = before.clone();
+            bed.target.min_end_lsn = before;
+            checker(&bed);
+            let run = bed.run().await;
+            let message = bed.refused_and_kept(&run, "pitr_role_refused");
+            assert!(message.contains("checker or postgres"), "{message}");
+            assert!(message.contains("port 5432"), "{message}");
+            assert_eq!(bed.result(&run).state(), PgPitrState::Stopped);
+
+            // Replay gets to the role before it gets to the target.
+            let bed = JobBed::new(&source, 32, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            checker(&bed);
+            let result = bed.succeeded(&bed.run().await);
+            assert_eq!(result.state(), PgPitrState::Paused);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_log_tail_holds_nothing_of_a_session() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::with(|pg| {
+                pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
+                pg.psql("postgres", "CREATE TABLE u (k text PRIMARY KEY)");
+                for setting in [
+                    "shared_preload_libraries = 'auto_explain'",
+                    "auto_explain.log_min_duration = 0",
+                ] {
+                    pg.psql("postgres", &format!("ALTER SYSTEM SET {setting}"));
+                }
+            });
+            // Replay waits for the last file, and the copy takes queries.
+            let mut bed = JobBed::new(&source, 33, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+            bed.target.lsn = "1/0".into();
+            bed.target.min_end_lsn = "1/0".into();
+            bed.options.pitr.stall = Duration::from_secs(8);
+            bed.options.pitr.systemd = hanging_on(&bed, &source.tail);
+            let port = u32::from(bed.options.pitr.first_port);
+            let sessions = async {
+                let deadline = Instant::now() + Duration::from_secs(120);
+                let psql = |sql: &str| {
+                    Command::new(newest_bin().join("psql"))
+                        .args(["-X", "-qAt", "-d", "postgres", "-U", &source.pg.account])
+                        .arg("-h")
+                        .arg(bed.dir().join("run"))
+                        .args(["-p", &port.to_string(), "-c", sql])
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                };
+                while !psql("SELECT 1") {
+                    assert!(Instant::now() < deadline, "{}", bed.log());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(psql("SELECT * FROM u WHERE k = 'SECRET-IN-A-QUERY'"));
+                assert!(!psql("SELECT 'SECRET-IN-AN-ERROR'::int"));
+            };
+            let (run, ()) = tokio::join!(bed.run(), sessions);
+            bed.refused_and_kept(&run, "pitr_stalled");
+            let log = bed.log();
+            for secret in ["SECRET-IN-A-QUERY", "SECRET-IN-AN-ERROR"] {
+                assert!(log.contains(secret), "{log}");
+            }
+            assert!(log.contains("plan:"), "auto_explain did not run:\n{log}");
+            let tail = bed.result(&run).log_tail;
+            assert!(tail.contains("startup: "), "{tail}");
+            assert!(
+                !tail.contains("SECRET") && !tail.contains("plan:"),
+                "{tail}"
+            );
         }
 
         /// A `systemd-run` that loses the confinement of a probe from the
@@ -2045,12 +2353,12 @@ mod plan {
     use lodestore_agent::jobs::pg_pitr::layout::{
         Account, PitrDir, Place, finish_layout, lay_out, seal,
     };
-    use lodestore_agent::jobs::restore::RestoreOptions;
+    use lodestore_agent::jobs::restore::{PlanError, PlanSource, RestoreOptions};
     use lodestore_format::fs::restore::SpaceReserve;
     use lodestore_format::pb::Node;
     use lodestore_proto::agent::v1::plan_item::Kind;
     use lodestore_proto::agent::v1::restore_spec::Target;
-    use lodestore_proto::agent::v1::{JobFinished, PgPitrTarget, RestoreSpec};
+    use lodestore_proto::agent::v1::{JobFinished, PgPitrTarget, RestorePlanBatch, RestoreSpec};
     use prost::Message;
 
     use crate::restore::{Fx, MemPlan, StoreFetcher};
@@ -2166,7 +2474,7 @@ mod plan {
     async fn run(
         fx: &Fx,
         bed: Bed,
-        mut plan: MemPlan,
+        mut plan: impl PlanSource + Send + 'static,
         spec: RestoreSpec,
         fetch: StoreFetcher,
         reserve: SpaceReserve,
@@ -2280,6 +2588,32 @@ mod plan {
         let (bed, laid) = run(&fx, Bed::new(), plan, spec, fetch, NO_RESERVE).await;
         let message = refused(laid, "pitr_layout_failed");
         assert!(message.contains("cannot be restored safely"), "{message}");
+        assert_not_started(&bed);
+    }
+
+    /// The server no longer has the whole plan it made.
+    struct LostPlan;
+
+    impl PlanSource for LostPlan {
+        async fn next(&mut self) -> Result<Option<RestorePlanBatch>, PlanError> {
+            let why = "pitr_plan_lost: ask for the restore again";
+            Err(PlanError::Fatal(why.into()))
+        }
+
+        async fn reopen(&mut self) -> Result<(), PlanError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(target_os = "linux", ignore = "needs root")]
+    async fn pitr_systemd_layout_reports_a_plan_the_server_lost() {
+        let fx = Fx::of(base_tree).await;
+        let (_, spec) = plan_of(&fx).await;
+        let fetch = StoreFetcher::new(&fx);
+        let (bed, laid) = run(&fx, Bed::new(), LostPlan, spec, fetch, NO_RESERVE).await;
+        let message = refused(laid, "pitr_plan_lost");
+        assert_eq!(message, "ask for the restore again");
         assert_not_started(&bed);
     }
 
