@@ -386,9 +386,13 @@ Replaying WAL does not by itself run functions or triggers. A preload library do
 
 **A hostile backup.** Whoever controls the source cluster, or could write its files before the base backup, controls what the copy runs. Restore a cluster whose source you do not trust on a host where no other PostgreSQL cluster runs.
 
-**The log tail.** The job keeps the last lines of the PostgreSQL log, at most 50 lines and 16 KiB. Error messages of PostgreSQL can contain names, paths and values. Everyone who can read the job sees them, including a token with `jobs:read`.
+**The log tail.** The job keeps the last lines of the PostgreSQL log, at most 50 lines and 16 KiB. Error messages of PostgreSQL can contain names, paths and values. Everyone who can read the job sees them, including a token with `jobs:read`. The server takes control characters and characters that change the direction of text out of the log and of the error message.
 
 **What the server is told.** A refusal of this endpoint names WAL files and timeline numbers, also to a token with `restore:db` alone.
+
+**What a hostile target host can do.** It can report a false state of the copy. The commands on the job page are the server's own, with one exception: the SELinux command comes from the agent, and the page offers it for copying only when it has the expected form and its path is the folder above the copy. A job has one open plan stream. A second request ends the first one, so an agent cannot make the server hold the plan many times.
+
+**What a hostile source host can do.** The files of the archive, the times in them and the `.history` files are its own. The server compares them with each other: a base backup counts for a moment only when its stop time and the time of its last WAL segment both allow it, and a `.history` file that contradicts an earlier one, or that announces a timeline the archive has gone past, makes the server refuse instead of choosing. A host that falsifies all of them consistently can still make a restore to a moment end somewhere else. It controls the data of its backups anyway.
 
 **Residual risk.** The check of free space is taken ten times a second and is not a quota. A process that is not stopped by the agent, after a failed `systemctl stop`, keeps running until the agent's next try or the next reboot.
 

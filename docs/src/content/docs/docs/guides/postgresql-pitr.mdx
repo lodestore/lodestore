@@ -162,14 +162,22 @@ Then give the port you labelled in the dialog. For a folder of your own, use its
 | Target | Where the copy stops | Base backup that is used |
 | --- | --- | --- |
 | **Latest** | At the end of the last continuous stretch of the recovery window. The copy always opens for writes. | The newest of that stretch |
-| **A moment in time** | Before the first transaction committed after that moment | The newest one that ended at least a second before the moment |
+| **A moment in time** | Before the first transaction committed after that moment | The newest one that surely ended before the moment, see [below](#which-base-backup-a-moment-starts-from) |
 | **WAL position** (LSN) | At that position | The newest one that ended at or before the position |
 | **Restore point** | At the first restore point of that name after the base backup, made with `pg_create_restore_point`. The job shows its time. | The oldest of the last continuous stretch |
 | **End of the base backup** | Where the base backup became consistent | The newest of the last continuous stretch |
 
 A WAL position can be at most `max_target_lsn` of the [recovery window](#the-recovery-window). The last segment of a stretch is not promised, because the first record after a position can start in it and continue in a segment that is not archived yet.
 
-The server checks the target, the host and the folder before there is a job, and refuses a target it cannot reach. Some things only the restore itself can tell: whether a restore point of that name exists, whether any transaction was committed after the moment you chose (if none was, take an earlier moment or Latest), and whether the files of the WAL are sound. The times of the window are those of the clock of the source host. If that clock runs ahead, take a moment a few minutes after the base backup.
+The server checks the target, the host and the folder before there is a job, and refuses a target it cannot reach. Some things only the restore itself can tell: whether a restore point of that name exists, whether any transaction was committed after the moment you chose (if none was, take an earlier moment or Latest), and whether the files of the WAL are sound.
+
+#### Which base backup a moment starts from
+
+A transaction that is already in the base backup cannot be taken back, so a base backup counts for a moment only when everything says that it had ended by then: the stop time in its `.backup` file, with a second to spare, and the time PostgreSQL closed the last WAL segment it needs. Both are read as the source host wrote them. The second one has no time zone, so a `log_timezone` that names an hour wrongly, such as `UTC+3`, does no harm.
+
+When the two disagree, the later one counts. For a moment soon after a base backup the server then takes an older one and replays more WAL, or refuses with `pitr_target_outside_window` or `pitr_target_in_gap` when there is none, although the window may already show that moment as restorable. Take a later moment then.
+
+The moment is compared with the clock of the source host. If that clock was wrong, choose the moment as that clock showed it. A clock that was set back during a base backup is not noticed.
 
 For a target other than Latest, choose what happens when it is reached. **Pause** keeps the copy read-only so that you can look at the data first. **Promote** opens it for writes right away.
 
@@ -181,22 +189,28 @@ If the last WAL file is filled by a single record that is longer than a segment,
 
 #### Timelines
 
-The server picks the timeline itself only when the archive holds one line of WAL. After an ordinary failover that is so as soon as the new timeline has closed a segment past the fork. Otherwise every target is refused with `pitr_timeline_ambiguous` until you choose the timeline: in the **Timeline** field of the dialog, or as `target.timeline` with one of the numbers in the `timelines` field of the refusal.
+The server picks the timeline itself only when the archive holds one line of WAL and nothing in the archive says that the cluster has left it. After an ordinary failover both hold: the WAL of the old timeline ends in the segment of the fork, and the new timeline goes on from there. Otherwise every target is refused with `pitr_timeline_ambiguous` until you choose the timeline: in the **Timeline** field of the dialog, or as `target.timeline` with one of the numbers in the `timelines` field of the refusal.
+
+A newer timeline is known before its first WAL segment arrives: from its `.history` file, or from a base backup taken on it. If the old timeline has WAL past the fork by then, the server refuses too. Latest would otherwise replay what you went back to undo, such as a `DROP TABLE`. If you choose the new timeline before its first segment has arrived, you can restore up to the segment of the fork, and Latest first asks you to accept that this segment is missing. If you choose the old one, you get its WAL to the end.
 
 A second line of WAL comes from:
 
 - an old primary that wrote WAL after the fork, also before `pg_rewind`;
 - a cluster restored in place into the same data folder;
 - the agent [moved to a new data folder](#the-spool-and-the-batches) with the same system identifier;
-- a lost `.history` file. A timeline without a usable one cannot be chosen.
+- a lost `.history` file. A timeline without a usable one cannot be chosen. A file is also not usable when it was archived with two contents, or when it does not agree with the `.history` file of an earlier timeline on its line.
 
 The most common case is a restored copy that was made the working cluster with the same archive. WAL batches are never forgotten, so every later restore needs the timeline, and a new base backup does not change that.
 
-Two limits. When the fork segment is complete on the old timeline too, it looks like an ordinary failover: there is no refusal, and what the old primary wrote in that one segment after the fork is restored only if you choose the old timeline. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
+Two limits. When the fork segment is complete on the old timeline too, it looks like an ordinary failover and there is no refusal. Until the new timeline has archived that segment, Latest replays it from the old one, with what the old primary wrote in it after the fork; from then on that is restored only if you choose the old timeline. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
 
 #### When the server has not read the archive yet
 
-`pitr_archive_not_read` means that the server has not read every snapshot of the cluster, for example after the catalog was rebuilt or after an update. Wait a few minutes and try again. If the refusal stays, a snapshot cannot be read: the log of the server says why. A moment or a WAL position with an explicit `target.timeline` still works through the API.
+`pitr_archive_not_read` means that the server has not read every snapshot of the cluster, for example after the catalog was rebuilt or after an update. Wait a few minutes and try again. If the refusal stays, a snapshot cannot be read: the log of the server says why.
+
+The same code comes when an uploaded WAL batch has waited for its check for more than 10 minutes. Without that batch the server would stop earlier than the archive does. A batch that arrived less than 10 minutes ago does not hold a restore back, because on a busy cluster there is nearly always one: Latest then ends before it. `pending_verification` of the recovery window counts the batches that wait.
+
+A moment or a WAL position with an explicit `target.timeline` still works through the API in both cases.
 
 A server database restored from an older copy does not know newer snapshots until it has synchronised its catalog with the bucket. Wait for that before you restore. The server also cannot count the WAL files of a batch that failed its first check or that it could not parse.
 
@@ -231,7 +245,7 @@ The copy is **not started again after a reboot** of the host, and no command of 
 - If the agent is stopped or restarted before the target is proved, the copy is stopped and the job ends `interrupted` (`agent_stopped`). If the agent is killed or the host reboots, the agent does the same at its next start (`agent_restarted`). Start a new restore.
 - A copy that has proved its target is left alone by restarts and updates of the agent. A reboot of the host ends it.
 - If the agent cannot stop a copy, the job says that PostgreSQL is running. The agent tries again every minute; you can also run the stop command.
-- A host that stays offline for 24 hours during a restore ends the job as `interrupted`. Look for a copy on it with `systemctl list-units 'lodestore-pitr-*'`.
+- A host that stays offline for 24 hours during a restore ends the job as `interrupted`. When the agent reports the restore later, the job stays `interrupted`, and its page shows what became of the copy and the command that stops it. Until then the page names the unit to look for; `systemctl list-units 'lodestore-pitr-*'` on the host lists every copy.
 
 ### What keeps the copy apart
 
@@ -273,9 +287,9 @@ No job is created; the dialog or the API says why.
 | `pitr_target_in_gap` | The target falls into a hole of the archive | Choose a moment before the hole or after the next base backup |
 | `pitr_base_not_restorable` | No base backup has the WAL it needs for this target | Choose a later target, or wait for a base backup and its WAL |
 | `pitr_latest_before_gap` | The archive goes on after a hole | [Accept the hole](#a-hole-before-the-end-of-the-archive) or choose an earlier target |
-| `pitr_timeline_ambiguous` | The archive holds more than one line of WAL | Choose the [timeline](#timelines) |
-| `pitr_unknown_timeline` | The timeline has no usable `.history` file | Choose another timeline |
-| `pitr_archive_not_read` | The server has not read every snapshot yet | [Wait](#when-the-server-has-not-read-the-archive-yet) and try again |
+| `pitr_timeline_ambiguous` | The archive holds more than one line of WAL, or a newer timeline has left the one the server would take | Choose the [timeline](#timelines) |
+| `pitr_unknown_timeline` | The timeline has no usable `.history` file: it is missing, has two contents or contradicts that of an earlier timeline | Choose another timeline |
+| `pitr_archive_not_read` | The server has not read every snapshot yet, or a WAL batch has waited for its check for more than 10 minutes | [Wait](#when-the-server-has-not-read-the-archive-yet) and try again |
 | `pitr_plan_too_large` | The restore needs more than a million WAL files | Take a new base backup and restore to a target after it |
 | `pitr_other_repository` | The target host writes to another repository | Choose a host of the same repository |
 | `pitr_arch_mismatch` | The target host has another CPU architecture | Choose a host of the same architecture |
@@ -321,7 +335,7 @@ Four alerts watch the archive of each cluster, see [Alerts and notifications](/d
 
 ## Retention
 
-Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed or stored with two contents), no base backup of the cluster is forgotten. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
+Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed, stored with two contents or in conflict with that of an earlier timeline), no base backup of the cluster is forgotten. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
 
 The base backup that a restore is using is not forgotten, by retention or by `DELETE /api/v1/snapshots/{id}`, until the job ends. A job that hangs holds it until you cancel the job; the refusal names the job.
 
