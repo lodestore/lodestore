@@ -21,6 +21,7 @@ import {
 	pgGroup,
 	recoveryWindow,
 	recoveryWindowForked,
+	SWITCH_LSN,
 } from "@/test/pg";
 import { server } from "@/test/server";
 
@@ -769,6 +770,223 @@ describe("the destination on step 2", { timeout: 30_000 }, () => {
 			"db-02 writes to another repository. Pick a host of the same repository.",
 		);
 		expect(button(opened, "Next")).toBeDisabled();
+	});
+});
+
+async function advanced(opened: Opened, variant?: RegExp) {
+	await opened.view.findByRole("list");
+	await opened.user.click(opened.view.getByRole("radio", { name: "Advanced" }));
+	if (variant) {
+		await opened.user.click(opened.view.getByRole("radio", { name: variant }));
+	}
+}
+
+const lsnField = ({ view }: Opened) =>
+	view.getByRole("textbox", { name: "WAL position (LSN)" });
+const nameField = ({ view }: Opened) =>
+	view.getByRole("textbox", { name: "Restore point" });
+
+async function send(opened: Opened) {
+	await toConfirm(opened);
+	await opened.user.click(button(opened, "Restore"));
+	await waitFor(() => expect(opened.posts).toHaveLength(1));
+	return opened.posts[0];
+}
+
+const step = ({ view }: Opened, n: number) =>
+	within(view.getByRole("list")).getAllByRole("listitem")[n];
+
+const NAME_HINT =
+	"PostgreSQL looks for this name while it restores and stops at the first match after the base backup. If the WAL doesn't have it, the job fails.";
+const SERVER_LINE = "Chosen by the server";
+
+async function chooseLine(opened: Opened, name: string) {
+	await opened.user.click(
+		opened.view.getByRole("combobox", { name: "Timeline" }),
+	);
+	await opened.user.click(await screen.findByRole("option", { name }));
+}
+
+describe("the advanced targets", { timeout: 30_000 }, () => {
+	it.each([
+		[
+			"a WAL position",
+			/WAL position/,
+			(opened: Opened) => fill(lsnField(opened), "3/A0000028"),
+			{ kind: "lsn", lsn: "3/A0000028" },
+			"Replays WAL up to WAL position 3/A0000028.",
+		],
+		[
+			"a restore point",
+			/Restore point/,
+			(opened: Opened) => fill(nameField(opened), "before_migration"),
+			{ kind: "name", name: "before_migration" },
+			"Replays WAL up to restore point before_migration.",
+		],
+		[
+			"the end of the base backup",
+			/End of the base backup/,
+			() => {},
+			{ kind: "immediate" },
+			"Replays WAL up to the end of the base backup.",
+		],
+	])("sends %s", async (_, variant, enter, target, said) => {
+		const opened = await open();
+		await advanced(opened, variant);
+		enter(opened);
+		await toConfirm(opened);
+		expect(step(opened, 0)).toHaveTextContent(
+			"Restores the base backup the server picks",
+		);
+		expect(step(opened, 1)).toHaveTextContent(said);
+		await opened.user.click(button(opened, "Restore"));
+		await waitFor(() => expect(opened.posts).toHaveLength(1));
+		expect(opened.posts[0]).toEqual({
+			host_id: ID,
+			sysid: PG_SYSID,
+			target,
+			action: "pause",
+			target_host_id: ID,
+		});
+	});
+
+	it("shows no position outside Advanced", async () => {
+		const opened = await open();
+		await advanced(opened);
+		expect(lsnField(opened)).toHaveValue("");
+		expect(button(opened, "Next")).toBeDisabled();
+		await opened.user.click(
+			opened.view.getByRole("radio", { name: "A moment in time" }),
+		);
+		expect(opened.view.queryByRole("textbox")).toBeNull();
+		expect(dialogText(opened)).not.toMatch(/LSN|[0-9A-F]\/[0-9A-F]{6}/);
+	});
+
+	it.each([
+		["3/A6FFFFA8", undefined],
+		["zz", "Enter a WAL position like 3/A7000028."],
+		["3/A6FFFFA9", "This WAL position is outside the recovery window."],
+		["4/0", "This WAL position is outside the recovery window."],
+		["3/A8000000", "This target is in a gap of the recovery window."],
+	])("checks the position %s", async (lsn, said) => {
+		const opened = await open();
+		await advanced(opened);
+		fill(lsnField(opened), lsn);
+		if (said) {
+			expect(lsnField(opened)).toHaveAccessibleDescription(said);
+			expect(lsnField(opened)).toHaveAttribute("aria-invalid", "true");
+			expect(button(opened, "Next")).toBeDisabled();
+		} else {
+			expect(lsnField(opened)).not.toHaveAttribute("aria-invalid", "true");
+			expect(button(opened, "Next")).toBeEnabled();
+		}
+	});
+
+	it("takes a name of 1 to 63 bytes", async () => {
+		const opened = await open();
+		await advanced(opened, /Restore point/);
+		expect(nameField(opened)).toHaveAccessibleDescription(NAME_HINT);
+		expect(button(opened, "Next")).toBeDisabled();
+		const invalid = "Enter a name of up to 63 bytes.";
+		for (const value of ["a".repeat(64), "é".repeat(32)]) {
+			fill(nameField(opened), value);
+			expect(nameField(opened)).toHaveAccessibleDescription(invalid);
+			expect(button(opened, "Next")).toBeDisabled();
+		}
+		fill(nameField(opened), `${"é".repeat(31)}a`);
+		expect(nameField(opened)).toHaveAccessibleDescription(NAME_HINT);
+		expect(button(opened, "Next")).toBeEnabled();
+		fill(nameField(opened), "");
+		expect(nameField(opened)).toHaveAccessibleDescription(invalid);
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it("sends a timeline only while one is chosen", async () => {
+		const opened = await open();
+		await advanced(opened, /End of the base backup/);
+		expect(timeline(opened)).toHaveTextContent(SERVER_LINE);
+		await chooseLine(opened, "1");
+		await toConfirm(opened);
+		expect(step(opened, 1)).toHaveTextContent("Follows timeline 1.");
+		await opened.user.click(button(opened, "Back"));
+		await opened.user.click(button(opened, "Back"));
+		await chooseLine(opened, SERVER_LINE);
+		await toConfirm(opened);
+		expect(step(opened, 1)).not.toHaveTextContent("timeline");
+		await opened.user.click(button(opened, "Restore"));
+		await waitFor(() => expect(opened.posts).toHaveLength(1));
+		expect(opened.posts[0].target).toEqual({ kind: "immediate" });
+	});
+
+	it("sends the chosen timeline", async () => {
+		const opened = await open();
+		await advanced(opened, /End of the base backup/);
+		await chooseLine(opened, "1");
+		expect((await send(opened)).target).toEqual({
+			kind: "immediate",
+			timeline: 1,
+		});
+	});
+
+	it("drops the advanced timeline on Latest", async () => {
+		const opened = await open();
+		await advanced(opened);
+		await chooseLine(opened, "1");
+		await opened.user.click(opened.view.getByRole("radio", { name: "Latest" }));
+		expect(timeline(opened)).toBeNull();
+		expect((await send(opened)).target).toEqual({ kind: "latest" });
+	});
+
+	it("leaves a timeline the window does not describe to the server", async () => {
+		const opened = await open();
+		await advanced(opened);
+		fill(lsnField(opened), "3/A8000000");
+		expect(button(opened, "Next")).toBeDisabled();
+		await chooseLine(opened, "1");
+		expect(lsnField(opened)).not.toHaveAttribute("aria-invalid", "true");
+		expect(opened.view.queryByRole("list")).toBeNull();
+		expect(button(opened, "Next")).toBeEnabled();
+		fill(lsnField(opened), "zz");
+		expect(button(opened, "Next")).toBeDisabled();
+		// The window's own timeline is checked as before.
+		await chooseLine(opened, "2");
+		fill(lsnField(opened), "3/A8000000");
+		expect(opened.view.getByRole("list")).toBeVisible();
+		expect(button(opened, "Next")).toBeDisabled();
+	});
+
+	it("does not offer a timeline without a usable history", async () => {
+		const opened = await open({
+			window: recoveryWindow({
+				timelines: [
+					...recoveryWindow().timelines,
+					{ tli: 3, parent: 1, switch_lsn: SWITCH_LSN, usable: false },
+				],
+			}),
+		});
+		await advanced(opened);
+		await opened.user.click(
+			opened.view.getByRole("combobox", { name: "Timeline" }),
+		);
+		const options = await screen.findAllByRole("option");
+		expect(options.map((option) => option.textContent)).toEqual([
+			SERVER_LINE,
+			"1",
+			"2",
+		]);
+	});
+
+	it("has one Timeline select with a fork", async () => {
+		const opened = await open({ window: recoveryWindowForked() });
+		await opened.view.findByRole("combobox", { name: "Timeline" });
+		await choose(opened, 2);
+		await opened.user.click(
+			opened.view.getByRole("radio", { name: "Advanced" }),
+		);
+		expect(
+			opened.view.getAllByRole("combobox", { name: "Timeline" }),
+		).toHaveLength(1);
+		expect(opened.view.queryByText(SERVER_LINE)).toBeNull();
 	});
 });
 
