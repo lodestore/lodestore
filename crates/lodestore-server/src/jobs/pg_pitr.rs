@@ -20,7 +20,8 @@ use lodestore_policy::jiff::Timestamp;
 use lodestore_policy::jiff::civil::DateTime;
 use lodestore_proto::agent::v1::restore_spec::Target as SpecTarget;
 use lodestore_proto::agent::v1::{
-    ConflictPolicy, PgPitrAction, PgPitrTarget, PgPitrTargetKind, RestoreSpec,
+    ConflictPolicy, PgPitrAction, PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind,
+    RestoreSpec,
 };
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ use crate::catalog::pg_chain::{
     ChainIndex, PgOtherHostDto, known_cluster, known_segments, load_chain, other_hosts,
     unread_snapshots,
 };
+use crate::catalog::retention::BASES;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::registry::CAP_PG_PITR;
 use crate::sources::parse_capabilities;
@@ -50,6 +52,9 @@ pub const PITR_ROOT: &str = "/var/lib/lodestore-pitr";
 /// address.
 pub const MAX_PITR_DIR: usize = 88;
 const MAX_POINT_NAME: usize = 63;
+/// The most of the PostgreSQL log a job keeps, in bytes and in lines.
+pub const MAX_LOG_TAIL: usize = 16 << 10;
+pub const MAX_LOG_LINES: usize = 50;
 
 /// Facts of a stream and a plan of up to a million files are read and computed for every request.
 static PLANNING: Semaphore = Semaphore::const_new(2);
@@ -254,6 +259,91 @@ pub fn short_id(job_id: &str) -> Option<&str> {
     job_id
         .get(job_id.len().checked_sub(12)?..)
         .filter(|tail| tail.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// What became of the copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PgPitrStateDto {
+    NotStarted,
+    /// The copy runs, read-only at the target.
+    Paused,
+    /// The copy runs and accepts writes.
+    Promoted,
+    Stopped,
+    /// The agent could not stop the copy: it may still run.
+    Running,
+}
+
+/// What the agent reports about the copy it started. The folder and the commands are the
+/// server's own; the rest is the agent's claim, bounded.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PgPitrResultDto {
+    pub directory: String,
+    /// 0 when the agent reports no port.
+    pub port: u16,
+    /// The last position replayed; empty when PostgreSQL reported none.
+    pub reached_lsn: String,
+    /// RFC 3339 UTC: the time of the record recovery stopped at; absent when PostgreSQL prints
+    /// none.
+    pub reached_time: Option<String>,
+    pub timeline: u32,
+    pub state: PgPitrStateDto,
+    /// Stops the copy; absent when it does not run.
+    pub stop_command: Option<String>,
+    /// Removes the folder of the copy.
+    pub remove_command: String,
+    /// The last lines of the PostgreSQL log.
+    pub log_tail: String,
+}
+
+/// The report of a finished job as it is stored. `record` is what the server asked for: nothing
+/// the agent says reaches a command.
+pub fn pitr_result(report: &PgPitrResult, job_id: &str, record: &PgPitrRecord) -> PgPitrResultDto {
+    // a state the server can't read may be a copy that runs
+    let state = match PgPitrState::try_from(report.state) {
+        Ok(PgPitrState::NotStarted) => PgPitrStateDto::NotStarted,
+        Ok(PgPitrState::Paused) => PgPitrStateDto::Paused,
+        Ok(PgPitrState::Promoted) => PgPitrStateDto::Promoted,
+        Ok(PgPitrState::Stopped) => PgPitrStateDto::Stopped,
+        _ => PgPitrStateDto::Running,
+    };
+    let stop_command = match state {
+        PgPitrStateDto::NotStarted | PgPitrStateDto::Stopped => None,
+        _ => short_id(job_id).map(|id| format!("systemctl stop lodestore-pitr-{id}")),
+    };
+    PgPitrResultDto {
+        directory: record.directory.clone(),
+        port: u16::try_from(report.port).unwrap_or(0),
+        reached_lsn: Lsn::parse(&report.reached_lsn)
+            .map(|lsn| lsn.to_string())
+            .unwrap_or_default(),
+        reached_time: report
+            .reached_time
+            .parse::<Timestamp>()
+            .ok()
+            .map(|at| at.to_string()),
+        timeline: report.timeline,
+        state,
+        stop_command,
+        remove_command: format!("rm -rf {}", record.directory),
+        log_tail: clip_log_tail(&report.log_tail),
+    }
+}
+
+/// The end of a log, without control characters other than line breaks and tabs.
+fn clip_log_tail(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    let clean = clean.trim_end_matches('\n');
+    let tail = &clean[clean.ceil_char_boundary(clean.len().saturating_sub(MAX_LOG_TAIL))..];
+    match tail.rmatch_indices('\n').nth(MAX_LOG_LINES - 1) {
+        Some((at, _)) => &tail[at + 1..],
+        None => tail,
+    }
+    .to_owned()
 }
 
 /// The hole in the archived WAL a restore to the latest position would stop before.
@@ -958,6 +1048,19 @@ pub async fn create_pg_pitr(
         })),
         ..Default::default()
     };
+    // the base can have been forgotten since it was planned; none is until the job names it
+    let _bases = BASES.write().await;
+    sqlx::query("SELECT 1 FROM snapshots WHERE id = $1 AND repository_id = $2")
+        .bind(&record.snapshot_id)
+        .bind(&record.source_repository_id)
+        .fetch_optional(&state.db.pool)
+        .await?
+        .ok_or_else(|| {
+            refused(
+                "pitr_base_not_restorable",
+                "The base backup of this restore was deleted while it was planned. Try again.",
+            )
+        })?;
     insert_restore_job_as(
         &state,
         &id,

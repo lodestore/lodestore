@@ -164,6 +164,7 @@ pub enum JobPhaseName {
     RestorePlan,
     RestoreFiles,
     RestoreMetadata,
+    PgReplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -286,6 +287,8 @@ pub struct RestoreResultDto {
     pub guest: Option<guest_restore::GuestResultDto>,
     /// What the agent reports about the database it restored.
     pub database: Option<db_restore::DbResultDto>,
+    /// The copy of a PostgreSQL cluster a point-in-time restore made.
+    pub pitr: Option<pg_pitr::PgPitrResultDto>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -750,6 +753,7 @@ pub(crate) fn summary_from_row(
             "restore_plan" => Some(JobPhaseName::RestorePlan),
             "restore_files" => Some(JobPhaseName::RestoreFiles),
             "restore_metadata" => Some(JobPhaseName::RestoreMetadata),
+            "pg_replay" => Some(JobPhaseName::PgReplay),
             _ => None,
         });
     let db_kind: String = row.try_get("kind")?;

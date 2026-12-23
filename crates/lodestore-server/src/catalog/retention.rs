@@ -10,12 +10,15 @@ use lodestore_policy::retention::{Candidate, Decision, Rule, evaluate, newest_fi
 use lodestore_policy::{BackupPolicy, Retention};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use tokio::sync::RwLock;
 
 use super::anomaly;
 use super::open_repository;
 use crate::db::now_ms;
 use crate::find;
 use crate::grpc::dispatch::messages::{LOG_LIMIT, LOG_LIMIT_MESSAGE, clip};
+use crate::jobs::ACTIVE_STATES;
+use crate::jobs::restore::RestoreRecord;
 use crate::state::AppState;
 
 const RUNNING: &str = r#"{"state":"running"}"#;
@@ -23,6 +26,12 @@ const SKIPPED: &str = r#"{"state":"skipped"}"#;
 
 pub const SNAPSHOT_IS_WAL: &str = "snapshot_is_wal";
 const WAL_KEPT: &str = "WAL batches are kept until WAL retention exists; nothing was deleted.";
+pub const SNAPSHOT_IN_USE: &str = "snapshot_in_use";
+
+/// A forget holds it shared from its look at the restores to the end of the delete; queueing a
+/// point-in-time restore holds it alone, so a base is either seen as in use or already gone.
+// shortcut: one lock for all repositories; split per repository if slow deletes delay restores.
+pub(crate) static BASES: RwLock<()> = RwLock::const_new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
@@ -404,6 +413,35 @@ pub async fn plan_policy(
     Ok(RetentionPlan { hosts })
 }
 
+/// The job of an active point-in-time restore of this base backup. A restore whose record can't
+/// be read counts as using it.
+async fn pitr_using(
+    state: &AppState,
+    repository_id: &str,
+    snapshot_hex: &str,
+) -> anyhow::Result<Option<String>> {
+    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
+         ORDER BY queued_at, id"
+    )))
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in jobs {
+        let record = row
+            .try_get::<Option<String>, _>("restore_json")?
+            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
+        let uses = record.is_none_or(|r| {
+            r.pitr.is_some()
+                && r.source_repository_id == repository_id
+                && r.snapshot_id == snapshot_hex
+        });
+        if uses {
+            return Ok(Some(row.try_get("id")?));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn forget_snapshot(
     state: &AppState,
     repository_id: &str,
@@ -423,6 +461,16 @@ pub async fn forget_snapshot(
         return Ok(ForgetOutcome::Refused {
             code: SNAPSHOT_IS_WAL,
             reason: WAL_KEPT.to_string(),
+        });
+    }
+    let _bases = BASES.read().await;
+    if let Some(job) = pitr_using(state, repository_id, &hex).await? {
+        return Ok(ForgetOutcome::Refused {
+            code: SNAPSHOT_IN_USE,
+            reason: format!(
+                "A point-in-time restore (job {job}) is using this base backup. Try again when \
+                 it has finished."
+            ),
         });
     }
     let source = open_repository(state, repository_id).await?;
