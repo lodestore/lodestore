@@ -308,7 +308,7 @@ A refusal before the download leaves nothing behind. After that, the copy is sto
 | `pitr_tablespace_outside` | The WAL creates a tablespace outside the folder | Choose a moment before it, or after the next base backup |
 | `pitr_left_recovery` | PostgreSQL did not pause at the target, which happens when a transaction with more than 64 subtransactions was open | Restore with Promote, or to a target after a later base backup |
 | `pitr_role_refused` | The target was reached, but the agent cannot sign in to the copy to check it | Name a superuser of the source cluster in `databases.postgres` of `agent.yaml` on the target host, for the port of the source. A port that was set only on the command line of `postgres` (`-p`) is not seen: the agent then takes the role given for 5432 |
-| `pitr_stalled` | Replay made no progress for 10 minutes, or for 30 minutes while it was finishing. Also when PostgreSQL paused, but the copy answered no query of the agent for 10 minutes, so the pause could not be confirmed | Check the disk and the log, then start again |
+| `pitr_stalled` | Replay made no progress for 10 minutes, or for 30 minutes while it was finishing. Also when PostgreSQL paused, but the copy answered no query of the agent for 10 minutes, so the pause could not be confirmed, and when the log of the copy grew faster than the agent could read it | Check the disk and the log, then start again |
 
 ## Alerts
 

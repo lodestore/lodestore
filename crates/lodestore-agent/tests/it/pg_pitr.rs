@@ -2602,6 +2602,45 @@ mod real {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_with_a_log_made_endless() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            for (n, cancelled) in [(56, true), (57, false)] {
+                let mut bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+                bed.stand_still();
+                bed.options.pitr.stall = Duration::from_secs(if cancelled { 60 } else { 15 });
+                let hub = bed.hub();
+                let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+                bed.wait_replaying().await;
+                // What any code in the copy can do to its standard output.
+                fs::File::options()
+                    .write(true)
+                    .open(bed.dir().join("postgres.log"))
+                    .unwrap()
+                    .set_len(1 << 43)
+                    .unwrap();
+                let told = Instant::now();
+                if cancelled {
+                    cancel(&hub, &bed.job_id);
+                }
+                let (done, _) = wait_all(&hub, &bed.job_id).await;
+                let took = told.elapsed();
+                assert!(took < Duration::from_secs(40), "{took:?}");
+                if cancelled {
+                    assert_told(&done, false, PgPitrState::Stopped);
+                } else {
+                    assert_eq!(done.error_code, "pitr_stalled", "{}", done.error_message);
+                    assert!(done.error_message.contains("log"), "{}", done.error_message);
+                }
+                assert!(!active(&bed.unit));
+                assert_eq!(PitrRecords::new(&bed.paths).load(&bed.job_id), None);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
         async fn pitr_systemd_cancel_by_an_agent_stop_during_replay() {
             if !systemd_root() {
                 return;

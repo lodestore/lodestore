@@ -48,6 +48,10 @@ const OWN_SESSION: &str =
     r" -c default_transaction_isolation=read\ committed -c statement_timeout=0";
 /// How much of the log one step reads, and how much of it is kept for the tail.
 const LOG_STEP: usize = 1 << 20;
+/// How many steps are read before something else has its turn, and how many
+/// from the end of the log once the copy has stopped. The copy can give its log
+/// any length without writing it.
+const LOG_STEPS: u64 = 64;
 const LOG_KEPT: usize = 64 << 10;
 /// What replay may write between two checks of the free space: the copy is
 /// stopped this far above the reserve, so that the reserve itself stays free.
@@ -614,6 +618,34 @@ impl<'a> Watch<'a> {
         read < LOG_STEP
     }
 
+    /// Reads on, letting the rest of the job run in between; false while there
+    /// is more.
+    async fn read_on(&mut self) -> bool {
+        for _ in 0..LOG_STEPS {
+            if self.read_log() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        false
+    }
+
+    /// Reads the log to its end, leaving out all but the last steps of a part
+    /// that is longer.
+    fn read_rest(&mut self) {
+        let end = self.dir.log().metadata().map_or(0, |meta| meta.len());
+        let from = end.saturating_sub(LOG_STEPS * LOG_STEP as u64);
+        if from > self.offset {
+            self.offset = from;
+            self.lines.skip();
+        }
+        for _ in 0..=LOG_STEPS {
+            if self.read_log() {
+                break;
+            }
+        }
+    }
+
     /// Waits until the target is proved, refused, or nothing moves any more.
     async fn wait(
         &mut self,
@@ -628,13 +660,13 @@ impl<'a> Watch<'a> {
             // recovery stopped it never will be.
             let stopped = self.log.promoted || self.log.paused_at_end;
             let answer = self.ask().await;
-            let drained = self.read_log();
+            let drained = self.read_on().await;
             let running = self.cluster.running().await;
             if let Answer::Seen(seen) = answer {
                 self.seen = Some(seen);
             }
             if !running {
-                while !self.read_log() {}
+                self.read_rest();
             }
             if drained || !running {
                 let seen = match answer {
@@ -662,7 +694,8 @@ impl<'a> Watch<'a> {
             // Replay moves, or the processes that do it work. The log does not
             // count: any client makes it grow.
             // A paused process still wakes up every second, so after the pause
-            // nothing counts any more.
+            // nothing counts any more. Neither does anything while the log
+            // cannot be read to its end.
             let paused = self.log.paused_at_end;
             let now = (!paused).then(|| {
                 (
@@ -670,10 +703,9 @@ impl<'a> Watch<'a> {
                     self.seen.and_then(|s| s.replay_lsn),
                     self.log.startup_pid.and_then(|pid| self.work(pid)),
                     self.log.checkpointer_pid.and_then(|pid| self.work(pid)),
-                    !drained,
                 )
             });
-            if last != Some(now) {
+            if drained && last != Some(now) {
                 last = Some(now);
                 since = Instant::now();
             }
@@ -683,7 +715,12 @@ impl<'a> Watch<'a> {
                 let seconds = limit.as_secs();
                 return Err((
                     "pitr_stalled",
-                    if paused {
+                    if !drained {
+                        format!(
+                            "For {seconds} seconds the log of the copy grew faster than the \
+                             agent could read it, so the target could not be checked."
+                        )
+                    } else if paused {
                         format!(
                             "PostgreSQL says that it paused at the target, but for {seconds} \
                              seconds the agent could not confirm it with a query to the copy."
@@ -792,7 +829,7 @@ impl<'a> Watch<'a> {
 
     /// What the result says about the copy from the log and its answers.
     fn describe(&mut self, result: &mut PgPitrResult) {
-        while !self.read_log() {}
+        self.read_rest();
         let replayed = self
             .seen
             .and_then(|s| s.replay_lsn)
