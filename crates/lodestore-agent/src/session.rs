@@ -44,7 +44,7 @@ const STABLE_STREAM: Duration = Duration::from_secs(60);
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_SKEW_SECS: i64 = 300;
 pub(crate) const JOBS_DRAIN: Duration = Duration::from_secs(30);
-pub const CAPABILITIES: [&str; 17] = [
+pub const CAPABILITIES: [&str; 18] = [
     "restore_v1",
     "limits_v1",
     "gc_v1",
@@ -62,6 +62,7 @@ pub const CAPABILITIES: [&str; 17] = [
     "guest_restore_vm_v1",
     "db_restore_v1",
     "pg_physical_v1",
+    "pg_pitr_v1",
 ];
 const CAP_UPDATE: &str = "update_v1";
 const QM: &str = "/usr/sbin/qm";
@@ -170,7 +171,9 @@ pub async fn run_with(
         crate::db::recovery::REPAIR_AT_START,
     )
     .await;
-    let hub = JobHub::open(&args.paths, &first.agent_id)?;
+    // Before the hub: it reports each unfinished restore with what was found.
+    let left = pg_pitr::record::stop_unfinished(&args.paths).await;
+    let hub = JobHub::open_after(&args.paths, &first.agent_id, &left)?;
     hub.set_db(DbJobs::system());
     hub.set_net(args.net.clone());
     tokio::spawn(crate::db::recovery::repair_loop(

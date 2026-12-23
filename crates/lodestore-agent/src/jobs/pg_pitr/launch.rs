@@ -516,6 +516,13 @@ impl Cluster {
         )
     }
 
+    /// True only once systemd says nothing of the unit runs; unlike
+    /// [`Cluster::running`], not when it cannot be asked.
+    pub async fn ended(&self) -> bool {
+        let show = self.systemd.show(&self.unit, "ActiveState").await;
+        show.is_ok_and(|s| matches!(property(&s, "ActiveState"), "inactive" | "failed"))
+    }
+
     pub async fn main_pid(&self) -> Option<u32> {
         let show = self.systemd.show(&self.unit, "MainPID").await.ok()?;
         property(&show, "MainPID")

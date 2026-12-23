@@ -17,7 +17,7 @@ use lodestore_format::fs::restore::SpaceReserve;
 use lodestore_format::pg_physical::Lsn;
 use lodestore_proto::agent::v1::{
     JobEventLevel, JobFinished, JobOutcome, JobPhaseKind, PgPitrResult, PgPitrState, PgPitrTarget,
-    PgPitrTargetKind, RestoreSpec,
+    PgPitrTargetKind, RestoreSpec, RestoreStats,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -36,10 +36,10 @@ use crate::db::credentials::PgAuth;
 use crate::db::pg::{PgLogin, login_refused, psql_spec};
 use crate::db::process::run_buffered;
 use crate::db::{Refused, refuse};
-use crate::jobs::JobCtx;
 use crate::jobs::db_restore::civil_from_days;
 use crate::jobs::fetch::PackFetcher;
 use crate::jobs::restore::{PlanSource, RestoreOptions, stopped, unless_cancelled};
+use crate::jobs::{JobCtx, now_ms};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of the log one step reads, and how much of it is kept for the tail.
@@ -140,6 +140,42 @@ pub(crate) async fn run<P: PlanSource, F: PackFetcher>(
         Err(done) => *done,
     };
     done.restore.get_or_insert_default().pitr = Some(result);
+    done
+}
+
+/// The report of a job the agent did not live to end. `stopped`: systemd said
+/// the unit had ended. A copy that had proved its target makes a success;
+/// without that knowledge no copy is called stopped.
+pub(crate) fn finished_for(record: &PitrRecord, stopped: bool, seq: u64) -> JobFinished {
+    let mut result = PgPitrResult {
+        directory: record.dir.display().to_string(),
+        port: record.port.into(),
+        state: PgPitrState::Running as i32,
+        ..Default::default()
+    };
+    let mut done = JobFinished {
+        finished_at_ms: now_ms(),
+        last_event_seq: seq,
+        ..Default::default()
+    };
+    if let Some(proved) = &record.proved {
+        result.reached_lsn = proved.reached_lsn.clone();
+        result.reached_time = proved.reached_time.clone();
+        result.timeline = proved.timeline;
+        result.state = proved.state;
+        done.outcome = JobOutcome::Succeeded as i32;
+    } else {
+        done.outcome = JobOutcome::Interrupted as i32;
+        done.error_code = "agent_restarted".into();
+        done.error_message = "the agent stopped while the job was running".into();
+    }
+    if stopped {
+        result.state = PgPitrState::Stopped as i32;
+    }
+    done.restore = Some(RestoreStats {
+        pitr: Some(result),
+        ..Default::default()
+    });
     done
 }
 
