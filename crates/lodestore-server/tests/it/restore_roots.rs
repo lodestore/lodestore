@@ -251,12 +251,10 @@ async fn restore_roots_listed_for_restore_hosts() {
         .await;
         assert!(stored, "[{}]", backend.name());
         let host = listed_host(&env).await;
-        assert_eq!(
-            host["restore_roots"],
-            json!([env.work.path().to_string_lossy()])
-        );
+        let configured = json!([env.work.path().to_string_lossy()]);
+        assert_eq!(host["restore_roots"], configured);
+        assert_eq!(host["pitr_roots"], configured);
         assert_eq!(host["allow_in_place"], true);
-        assert!(host["pitr_roots"].is_null(), "no pg_pitr_v1: {host}");
 
         set_facts(&env, None).await;
         let host = listed_host(&env).await;
