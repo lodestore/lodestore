@@ -474,12 +474,8 @@ impl Index {
             let list = segs.entry(tli).or_default();
             match list.last_mut() {
                 Some(last) if last.segno == segno => {
-                    let first_of_name = raw[..i]
-                        .iter()
-                        .rev()
-                        .take_while(|r| r.0 == tli && r.1 == segno)
-                        .any(|r| r.2 != digest);
-                    last.conflict |= first_of_name;
+                    // Sorted, so copies that differ sit next to each other.
+                    last.conflict |= raw[i - 1].2 != digest;
                     last.label = last.label.min(label);
                     if last.page_tli != page_tli {
                         last.page_tli = 0;
