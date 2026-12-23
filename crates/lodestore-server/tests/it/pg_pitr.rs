@@ -26,6 +26,7 @@ use lodestore_server::catalog::pg_chain::{self, BackupRow, BaseFacts, Derived, W
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
+use lodestore_server::maintenance::attest::verify::repo_locks;
 use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -1727,6 +1728,47 @@ async fn pg_pitr_a_restore_that_cannot_be_read_holds_every_base() {
         let (code, reason) = env.kept(&s.base).await;
         assert_eq!(code, "snapshot_in_use", "[{name}]");
         assert!(reason.contains(&job), "[{name}] {reason}");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_delete_delays_only_restores_of_its_own_repository() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        env.pg.wal(1, &[3, 4, 5], &[END]).await;
+        let base = cluster_base(&env.pg, 3, 1).await;
+        let kept = cluster_base(&env.pg, 3, 1).await;
+        let files = format!("{:064x}", 1);
+        let (repo, host) = (env.pg.repo.clone(), env.pg.host.id.clone());
+        snapshot_row(&env.pg.ts, &repo, &host, &files, "files", T0).await;
+        let body = env.body(json!({ "kind": "lsn", "lsn": lsn(4 * SEG), "timeline": 1 }));
+        let soon = Duration::from_secs(5);
+
+        // a base of another repository is being deleted
+        let other = repo_locks("another-repository");
+        let deleting = other.bases.read().await;
+        let (status, response) = tokio::time::timeout(soon, env.post(&body))
+            .await
+            .unwrap_or_else(|_| panic!("[{name}] waits for another repository"));
+        assert_eq!(status, 201, "[{name}] {response}");
+        drop(deleting);
+        env.set_state(response["job_id"].as_str().unwrap(), "succeeded")
+            .await;
+
+        // a restore of this one is being queued
+        let own = repo_locks(&repo);
+        let queueing = own.bases.write().await;
+        let forgotten = tokio::time::timeout(soon, env.forget(&files)).await;
+        assert_eq!(forgotten, Ok(ForgetOutcome::Deleted), "[{name}]");
+        let mut waiting = Box::pin(env.forget(&base));
+        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+            .await
+            .expect_err("a base waits for the restore");
+        drop(queueing);
+        assert_eq!(waiting.await, ForgetOutcome::Deleted, "[{name}]");
+        assert!(env.stored(&kept), "[{name}]");
         env.pg.ts.stop().await;
     }
 }
