@@ -27,6 +27,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
 use crate::catalog;
+use crate::catalog::pg_chain::{PlanLoss, lost_from_plan};
 use crate::grpc::registry::{PlanSlot, Registry};
 use crate::grpc::{internal, internal_or_unavailable};
 use crate::jobs::pg_pitr::{StoredBatch, StoredPlan, load_plan};
@@ -98,6 +99,26 @@ fn not_in_its_batch(name: &[u8]) -> Status {
     let name = String::from_utf8_lossy(name);
     Status::data_loss(format!(
         "the WAL file {name} of the plan is not a file of its snapshot"
+    ))
+}
+
+/// The error of a stored plan that no longer holds; the agent ends the job with its code.
+fn plan_lost(loss: PlanLoss) -> Status {
+    let what = match loss {
+        PlanLoss::Base => {
+            "The base backup of this restore is no longer in the repository.".to_owned()
+        }
+        PlanLoss::Snapshot(id) => format!(
+            "The WAL snapshot {id} of this restore was removed, failed its check or is held back \
+             by cleanup."
+        ),
+        PlanLoss::Conflict(name) => {
+            format!("The WAL file {name} of this restore now has two different contents.")
+        }
+    };
+    Status::failed_precondition(format!(
+        "pitr_plan_lost: {what} Start the restore again to check the target against the archive \
+         as it is now."
     ))
 }
 
@@ -448,6 +469,24 @@ pub async fn restore_plan(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| internal("the restore has no stored plan"))?;
+            let host = record
+                .source_host_id
+                .as_deref()
+                .ok_or_else(|| internal("the restore names no source host"))?;
+            let sysid = pitr.sysid.parse().map_err(internal)?;
+            let loss = lost_from_plan(
+                state,
+                &record.source_repository_id,
+                host,
+                sysid,
+                &record.snapshot_id,
+                &plan,
+            )
+            .await
+            .map_err(internal)?;
+            if let Some(loss) = loss {
+                return Err(plan_lost(loss));
+            }
             Some((plan, pitr.wal_bytes))
         }
         None => None,
