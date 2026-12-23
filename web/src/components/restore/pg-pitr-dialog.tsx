@@ -17,6 +17,8 @@ import type {
 } from "@/api/gen/model";
 import { OptionRow } from "@/components/option-row";
 import {
+	ConfirmCheckbox,
+	FieldMessage,
 	GuestRestoreDialog,
 	type Step,
 	Steps,
@@ -24,6 +26,8 @@ import {
 	submitMessage,
 } from "@/components/restore/guest-restore-parts";
 import { HostPicker, isRestoreTarget } from "@/components/restore/host-picker";
+import { RecoveryRanges } from "@/components/restore/recovery-ranges";
+import { Rich } from "@/components/rich-text";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { DialogFooter } from "@/components/ui/dialog";
@@ -37,10 +41,21 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
-import { browserOffset, lastInterval, OFFSETS, toRfc3339 } from "@/lib/pitr";
+import { formatDuration, formatMoment } from "@/lib/format";
+import {
+	baseFor,
+	browserOffset,
+	lastInterval,
+	latestGap,
+	locate,
+	OFFSETS,
+	ranges,
+	toRfc3339,
+} from "@/lib/pitr";
 
 const pitr = copy.restore.pitr;
 const MINUTE = 60_000;
@@ -68,6 +83,16 @@ function momentAt(ms: number): Moment {
 	};
 }
 
+/** The first whole minute a range that starts at `ms` can be restored to. */
+const firstMinuteAfter = (ms: number) =>
+	Math.ceil((ms + 1000) / MINUTE) * MINUTE;
+
+function gapReason(reason: string) {
+	if (reason === "conflict") return pitr.range.conflict;
+	if (reason === "timeline_mismatch") return pitr.range.mismatch;
+	return pitr.range.missing;
+}
+
 function offsetOf({ date, time }: Moment) {
 	const local = new Date(`${date}T${time}`);
 	return browserOffset(Number.isNaN(local.getTime()) ? new Date() : local);
@@ -87,7 +112,8 @@ function Form({
 	const queryClient = useQueryClient();
 	const create = useCreatePgPitr();
 	const sysid = group.server_id ?? "";
-	const recovery = useRecoveryWindow(host.id, sysid).data;
+	const query = useRecoveryWindow(host.id, sysid);
+	const recovery = query.data;
 	const hosts = useListRestoreHosts().data ?? [];
 
 	const [step, setStep] = useState<StepName>("target");
@@ -96,6 +122,8 @@ function Form({
 	const [zone, setZone] = useState<string>();
 	const [action, setAction] = useState<PgPitrActionDto>("pause");
 	const [picked, setPicked] = useState<string>();
+	// The name of the missing file the user agreed to stop before, not a yes.
+	const [accepted, setAccepted] = useState<string>();
 
 	const last = recovery && lastInterval(recovery);
 	const shown: Moment =
@@ -105,8 +133,50 @@ function Form({
 			: { date: "", time: "", typed: false });
 	const offset = zone ?? shown.offset ?? offsetOf(shown);
 	const time = toRfc3339(shown.date, shown.time, offset);
+	const now = Date.now();
+	const list = recovery ? ranges(recovery, now) : [];
+	const place =
+		recovery && kind === "time" && time
+			? locate(recovery, Date.parse(time), now)
+			: undefined;
+	const cut = recovery && kind === "latest" ? latestGap(recovery) : undefined;
+	const consented = cut !== undefined && accepted === cut.gap.name;
 	const targetOk =
-		last !== undefined && (kind === "latest" || time !== undefined);
+		last !== undefined &&
+		(kind === "latest"
+			? cut === undefined || consented
+			: place?.kind === "inside");
+	// The window was read again and the target no longer holds: show why.
+	if (step !== "target" && recovery && !targetOk) setStep("target");
+
+	const targetMs =
+		kind === "latest"
+			? last && Date.parse(last.end_time)
+			: time === undefined
+				? undefined
+				: Date.parse(time);
+	const base =
+		recovery && targetOk && targetMs !== undefined
+			? baseFor(recovery, targetMs)
+			: undefined;
+	const selected =
+		kind === "latest"
+			? list.find((r) => r.kind === "ok")
+			: place && "range" in place
+				? place.range
+				: undefined;
+	const problem =
+		place?.kind === "gap"
+			? pitr.inGap(
+					formatMoment(place.before),
+					place.after === undefined
+						? undefined
+						: formatMoment(firstMinuteAfter(place.after)),
+				)
+			: place?.kind === "outside"
+				? pitr.outside(formatMoment(place.from), formatMoment(place.to))
+				: undefined;
+	const describedBy = problem ? `${id}-problem` : undefined;
 
 	const source = hosts.find((h) => h.host_id === host.id);
 	const sourceKey = source && isRestoreTarget(source) ? source.key : undefined;
@@ -140,7 +210,10 @@ function Form({
 		const data: PgPitrBody = {
 			host_id: host.id,
 			sysid,
-			target: kind === "latest" ? { kind } : { kind, time },
+			target:
+				kind === "latest"
+					? { kind, ...(cut && { accept_gap: cut.gap.name }) }
+					: { kind, time },
 			...(kind === "time" && { action }),
 			target_host_id: destination?.host_id,
 		};
@@ -162,13 +235,25 @@ function Form({
 	const steps: Step[] = [
 		{
 			key: "base",
-			parts: pitr.steps.baseChosen(pitr.defaultDirectory, where),
+			parts: base
+				? pitr.steps.base(
+						formatMoment(Date.parse(base.time)),
+						pitr.defaultDirectory,
+						where,
+					)
+				: pitr.steps.baseChosen(pitr.defaultDirectory, where),
 		},
 		{
 			key: "replay",
-			parts: pitr.steps.replay(
-				pitr.targetTime(shown.date, time?.slice(11, 19) ?? "", offset),
-			),
+			parts:
+				kind === "latest" && last
+					? pitr.steps.replayLatest(
+							formatMoment(Date.parse(last.end_time)),
+							last.end_lsn,
+						)
+					: pitr.steps.replay(
+							pitr.targetTime(shown.date, time?.slice(11, 19) ?? "", offset),
+						),
 		},
 		{
 			key: "start",
@@ -186,7 +271,13 @@ function Form({
 				{pitr.step(STEP_NUMBER[step], pitr.stepNames[step])}
 			</p>
 			<div className="-mx-6 -my-1 flex min-h-0 flex-col gap-4 overflow-y-auto px-6 py-1">
-				{step === "target" && (
+				{step === "target" && recovery === undefined && query.isError && (
+					<SubmitAlert
+						message={pitr.loadFailed}
+						onRetry={() => void query.refetch()}
+					/>
+				)}
+				{step === "target" && !(recovery === undefined && query.isError) && (
 					<>
 						<div className="flex flex-col gap-2">
 							<Label id={`${id}-to`}>{pitr.restoreTo}</Label>
@@ -219,6 +310,7 @@ function Form({
 										type="date"
 										className="h-10"
 										value={shown.date}
+										aria-describedby={describedBy}
 										onChange={(event) => type({ date: event.target.value })}
 									/>
 								</div>
@@ -230,6 +322,8 @@ function Form({
 										step={1}
 										className="h-10"
 										value={shown.time}
+										aria-invalid={problem !== undefined}
+										aria-describedby={describedBy}
 										onChange={(event) => type({ time: event.target.value })}
 									/>
 								</div>
@@ -248,6 +342,54 @@ function Form({
 										</SelectContent>
 									</Select>
 								</div>
+							</div>
+						)}
+						{problem && (
+							<FieldMessage id={`${id}-problem`}>{problem}</FieldMessage>
+						)}
+						{recovery === undefined ? (
+							<div aria-hidden className="flex flex-col gap-4">
+								<Skeleton className="h-10 w-full" />
+								<Skeleton className="h-10 w-full" />
+								<Skeleton className="h-10 w-full" />
+							</div>
+						) : last === undefined ? (
+							<p className="text-sm text-muted-foreground">{pitr.nothingYet}</p>
+						) : (
+							<RecoveryRanges
+								ranges={list}
+								selected={selected}
+								detail={
+									selected?.kind === "gap" ? (
+										<Rich
+											parts={gapReason(selected.gap.reason)(selected.gap.name)}
+										/>
+									) : (
+										base &&
+										targetMs !== undefined &&
+										pitr.range.replay(
+											formatMoment(Date.parse(base.time)),
+											formatDuration(targetMs - Date.parse(base.time)),
+										)
+									)
+								}
+							/>
+						)}
+						{cut && (
+							<div className="flex flex-col gap-2">
+								<Alert role="status">
+									<TriangleAlert aria-hidden className="text-warning" />
+									<AlertDescription className="text-foreground">
+										{pitr.gapAfter(formatMoment(cut.from))}
+									</AlertDescription>
+								</Alert>
+								<ConfirmCheckbox
+									checked={consented}
+									onChange={(value) =>
+										setAccepted(value ? cut.gap.name : undefined)
+									}
+									label={pitr.acceptGap(formatMoment(cut.from))}
+								/>
 							</div>
 						)}
 						{kind === "time" ? (

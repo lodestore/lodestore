@@ -289,7 +289,44 @@ export const restore = {
 		defaultPort: ["the first free port from 15432"] as Seg[],
 		targetTime: (date: string, time: string, offset: string) =>
 			`${date} ${time} UTC${offset}`,
+		range: {
+			now: "now",
+			span: (from: string, to: string) => `${from} → ${to}`,
+			gap: (from: string, to: string) => `Gap · ${from} → ${to}`,
+			replay: (base: string, duration: string) =>
+				`From the base backup of ${base}, replays ${duration} of WAL`,
+			missing: (name: string): Seg[] => [
+				"Segment ",
+				{ mono: name },
+				" is missing",
+			],
+			conflict: (name: string): Seg[] => [
+				"Two different copies of segment ",
+				{ mono: name },
+			],
+			mismatch: (name: string): Seg[] => [
+				"Segment ",
+				{ mono: name },
+				" holds WAL of another timeline",
+			],
+		},
+		inGap: (before: string, after?: string) =>
+			`This moment is in a gap. The closest you can restore to is ${before}${after ? ` or ${after}` : ""}.`,
+		outside: (from: string, to: string) =>
+			`This moment is outside the recovery window (${from} → ${to}).`,
+		gapAfter: (time: string) =>
+			`The archive has a gap after ${time}. Newer WAL can't be reached.`,
+		acceptGap: (time: string) => `Restore to ${time}, before the gap`,
+		nothingYet: "Nothing to restore yet",
+		loadFailed: "Couldn't load the recovery window",
 		steps: {
+			base: (base: string, directory: Seg[], host: string): Seg[] => [
+				`Restores the base backup of ${base} into `,
+				...directory,
+				" on ",
+				{ strong: host },
+				".",
+			],
 			baseChosen: (directory: Seg[], host: string): Seg[] => [
 				"Restores the base backup the server picks into ",
 				...directory,
@@ -300,6 +337,13 @@ export const restore = {
 			replay: (target: string): Seg[] => [
 				"Replays WAL up to ",
 				{ strong: target },
+				".",
+			],
+			replayLatest: (time: string, lsn: string): Seg[] => [
+				"Replays WAL up to the latest archived WAL. Ends at ",
+				{ strong: time },
+				", LSN ",
+				{ mono: lsn },
 				".",
 			],
 			start: (port: Seg[], promote: boolean): Seg[] => [

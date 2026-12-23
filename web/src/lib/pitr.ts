@@ -1,4 +1,9 @@
-import type { GapDto, IntervalDto, RecoveryWindowDto } from "@/api/gen/model";
+import type {
+	BaseDto,
+	GapDto,
+	IntervalDto,
+	RecoveryWindowDto,
+} from "@/api/gen/model";
 
 export const lsnValue = (lsn: string): bigint => {
 	const [high, low] = lsn.split("/");
@@ -199,4 +204,88 @@ export function lastInterval(
 	return onPath(window)
 		.intervals.slice()
 		.sort((a, b) => Date.parse(b.end_time) - Date.parse(a.end_time))[0];
+}
+
+export type Range =
+	| { kind: "ok"; from: number; to: number; live: boolean }
+	| { kind: "gap"; from: number; to?: number; gap: GapDto };
+
+/** The ranges and gaps of the window's timeline, newest first. */
+export function ranges(window: RecoveryWindowDto, now: number): Range[] {
+	const ok: Range[] = mergedIntervals(window).map(({ from, to }) => ({
+		kind: "ok",
+		from,
+		to,
+		live: isLive(to, now),
+	}));
+	const holes: Range[] = gapRanges(window).map((r) => ({ kind: "gap", ...r }));
+	return [...ok, ...holes].sort((a, b) => b.from - a.from);
+}
+
+export type Place =
+	| { kind: "inside"; range: Range }
+	| { kind: "gap"; range: Range; before: number; after?: number }
+	| { kind: "outside"; from: number; to: number }
+	| { kind: "empty" };
+
+/** A stop time is cut to the second: a range is reachable from one second in. */
+const FIRST_SECOND = 1000;
+
+export function locate(
+	window: RecoveryWindowDto,
+	ms: number,
+	now: number,
+): Place {
+	const all = ranges(window, now);
+	const ok = all.filter((r) => r.kind === "ok");
+	if (ok.length === 0) return { kind: "empty" };
+	// The oldest first: WAL between two holes has no base backup of its own.
+	const hole = all
+		.filter((r) => r.kind === "gap")
+		.reverse()
+		.find(
+			(r) =>
+				ms > r.from && ms < (r.to ?? Number.POSITIVE_INFINITY) + FIRST_SECOND,
+		);
+	if (hole) {
+		return { kind: "gap", range: hole, before: hole.from, after: hole.to };
+	}
+	const range = ok.find((r) => ms >= r.from + FIRST_SECOND && ms <= r.to);
+	return range
+		? { kind: "inside", range }
+		: { kind: "outside", from: ok[ok.length - 1].from, to: ok[0].to };
+}
+
+/** The base backup a restore to `ms` starts from, as far as the window tells. */
+export function baseFor(
+	window: RecoveryWindowDto,
+	ms: number,
+): BaseDto | undefined {
+	const path = pathOf(window);
+	// Where the path leaves each parent: a later base of the parent is off it.
+	const left = new Map(
+		window.timelines.flatMap((t) =>
+			path.has(t.tli) && t.parent != null && t.switch_lsn != null
+				? [[t.parent, lsnValue(t.switch_lsn)] as const]
+				: [],
+		),
+	);
+	return window.bases
+		.filter((b) => {
+			if (b.state !== "restorable" || Date.parse(b.time) > ms) return false;
+			if (b.timeline == null) return true;
+			const fork = left.get(b.timeline);
+			return (
+				path.has(b.timeline) &&
+				(fork === undefined || lsnValue(b.start_lsn) < fork)
+			);
+		})
+		.sort((a, b) => Date.parse(b.time) - Date.parse(a.time))[0];
+}
+
+/** The hole a restore to the latest position stops before, with WAL behind it. */
+export function latestGap(window: RecoveryWindowDto): GapRange | undefined {
+	return gapRanges(window)
+		.filter((r) => r.to === undefined)
+		.sort((a, b) => a.from - b.from)[0];
 }
