@@ -31,7 +31,7 @@ use lodestore_proto::agent::v1::{
     JobOutcome, JobSpec, PlanChunks, PlanEnter, PlanEntry, PlanItem, PlanLeave, RestorePlanBatch,
     RestoreSpec, RestoreTotals,
 };
-use lodestore_proto::agent::v1::{DatabaseTarget, GuestTarget, restore_spec::Target};
+use lodestore_proto::agent::v1::{DatabaseTarget, GuestTarget, PgPitrTarget, restore_spec::Target};
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2280,6 +2280,10 @@ async fn restore_refuses_a_target_it_cannot_run() {
             in_place: false,
             ..Default::default()
         }),
+        Target::Postgres(PgPitrTarget {
+            directory: fx.root.join("cluster").to_string_lossy().into_owned(),
+            ..Default::default()
+        }),
     ] {
         for (by_destination, in_place) in [(true, false), (true, true), (false, false)] {
             n += 1;
@@ -2311,12 +2315,17 @@ async fn restore_refuses_a_target_it_cannot_run() {
                 &hub,
                 &id,
                 spec,
-                MemPlan::new(&planned),
+                // Reading the plan would report the break as `plan_restarted`.
+                MemPlan::new(&planned).breaking(&[0]),
                 StoreFetcher::new(&fx),
                 options,
             )
             .await;
             let f = finished_of(&msgs, &id).unwrap();
+            assert!(
+                events(&msgs).iter().all(|e| e.kind != "plan_restarted"),
+                "{msgs:?}"
+            );
             let case = format!("{target:?} destination={by_destination} in_place={in_place}");
             assert_eq!(f.outcome, JobOutcome::Failed as i32, "{case} {msgs:?}");
             // A guest target goes to the container restore, which this hub is not set up for.
@@ -2329,6 +2338,10 @@ async fn restore_refuses_a_target_it_cannot_run() {
                         "manifest"
                     }
                 }
+                Target::Postgres(_) => {
+                    assert_eq!(f.error_code, "restore_failed", "{case}");
+                    "unsupported restore target"
+                }
             };
             assert!(
                 f.error_message.contains(expected),
@@ -2338,4 +2351,31 @@ async fn restore_refuses_a_target_it_cannot_run() {
             assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "{case}");
         }
     }
+    assert!(!fx.root.join("cluster").exists());
+
+    // An agent built before a target existed decodes none: the empty destination refuses it.
+    let id = fx.job_id();
+    let spec = RestoreSpec {
+        destination: String::new(),
+        ..fx.spec(
+            &fx.root,
+            ConflictPolicy::SkipExisting,
+            false,
+            false,
+            ids.k_id,
+            ids.repo_id,
+        )
+    };
+    let msgs = run(
+        &hub,
+        &id,
+        spec,
+        MemPlan::new(&planned),
+        StoreFetcher::new(&fx),
+        options(),
+    )
+    .await;
+    let f = finished_of(&msgs, &id).unwrap();
+    assert_eq!(f.outcome, JobOutcome::Failed as i32, "{msgs:?}");
+    assert!(f.error_message.contains("absolute path"), "{f:?}");
 }
