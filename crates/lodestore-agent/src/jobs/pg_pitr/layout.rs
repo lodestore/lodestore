@@ -6,24 +6,28 @@
 
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lodestore_proto::agent::v1::PgPitrTarget;
-
-use super::launch::Systemd;
-use crate::db::ClientRoots;
+use lodestore_format::pb;
 use lodestore_format::pg_physical::{
-    MAX_TABLESPACE_MAP_SIZE, parse_tablespace_map, render_tablespace_map,
+    Lsn, MAX_TABLESPACE_MAP_SIZE, parse_tablespace_map, render_tablespace_map,
 };
+use lodestore_format::source::{self, SourceKey};
+use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTarget, PgPitrTargetKind};
+use prost::Message;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use super::config::{ControlData, parse_controldata, render_auto_conf, render_hba, strip_includes};
+use super::launch::{Systemd, plain_path, supervisor_ready};
+use crate::db::clients::pg_server_bin;
 use crate::db::process::{Spec, run_buffered};
-use crate::db::{Refused, refuse};
+use crate::db::{ClientRoots, Refused, refuse};
+use crate::discovery::database::account;
 
 const NOT_ALLOWED: &str = "pitr_directory_not_allowed";
 const NOT_EMPTY: &str = "pitr_directory_not_empty";
@@ -57,8 +61,13 @@ const MAX_DIR_BYTES: usize = 88;
 
 impl Account {
     /// The account `name`; `None` when there is none or it is root.
-    pub fn lookup(_name: &str) -> Option<Account> {
-        todo!()
+    pub fn lookup(name: &str) -> Option<Account> {
+        let (uid, gid) = account(name).filter(|(uid, _)| *uid != 0)?;
+        Some(Account {
+            name: name.to_string(),
+            uid,
+            gid,
+        })
     }
 }
 
@@ -73,36 +82,218 @@ pub struct Host<'a> {
     pub account: &'a str,
 }
 
+/// Refuses a request no copy could be made from, and gives the folder it
+/// names: the server is not trusted with what reaches a shell or an argv.
 pub fn check_target(
-    _target: &PgPitrTarget,
-    _roots: &[PathBuf],
-    _state_dir: &Path,
+    target: &PgPitrTarget,
+    roots: &[PathBuf],
+    state_dir: &Path,
 ) -> Result<PathBuf, Refused> {
-    todo!()
+    let kind = PgPitrTargetKind::try_from(target.kind).unwrap_or_default();
+    let action = PgPitrAction::try_from(target.action).unwrap_or_default();
+    let stop = Lsn::parse(&target.stop_lsn);
+    let min_end = Lsn::parse(&target.min_end_lsn);
+    let sysid = &target.system_identifier;
+    let fields = [
+        (
+            "system_identifier",
+            sysid.bytes().all(|b| b.is_ascii_digit()) && sysid.parse::<u64>().is_ok(),
+        ),
+        ("major", (15..=18).contains(&target.major)),
+        ("timeline", target.timeline != 0),
+        ("kind", kind != PgPitrTargetKind::Unspecified),
+        ("action", action != PgPitrAction::Unspecified),
+        ("stop_lsn", stop.is_some()),
+        ("min_end_lsn", min_end.is_some() && min_end >= stop),
+        (
+            "time",
+            kind != PgPitrTargetKind::Time || is_utc_time(&target.time),
+        ),
+        (
+            "lsn",
+            kind != PgPitrTargetKind::Lsn || Lsn::parse(&target.lsn).is_some(),
+        ),
+        (
+            "name",
+            kind != PgPitrTargetKind::Name
+                || (1..=63).contains(&target.name.len())
+                    && !target.name.chars().any(char::is_control),
+        ),
+        ("port", target.port <= u32::from(u16::MAX)),
+    ];
+    if let Some((field, _)) = fields.iter().find(|(_, valid)| !valid) {
+        return Err(refuse(
+            "restore_failed",
+            &format!("The restore spec is invalid: the field {field} is not acceptable."),
+        ));
+    }
+
+    let dir = Path::new(&target.directory);
+    // A part that is empty, `.` or `..` would name another folder than the
+    // text says.
+    let plain = plain_path(dir)
+        && target
+            .directory
+            .split('/')
+            .skip(1)
+            .all(|part| !matches!(part, "" | "." | ".."));
+    if !plain || target.directory.len() > MAX_DIR_BYTES {
+        return Err(not_allowed(
+            dir,
+            &format!(
+                "is not allowed: the folder of a cluster is an absolute path of at most \
+                 {MAX_DIR_BYTES} bytes, made of letters, digits, \".\", \"_\", \"-\" and \"/\""
+            ),
+        ));
+    }
+    if dir.starts_with(state_dir) || state_dir.starts_with(dir) {
+        return Err(not_allowed(
+            dir,
+            "overlaps the state directory of the agent",
+        ));
+    }
+    if !roots
+        .iter()
+        .any(|root| dir.starts_with(root) && dir != root)
+    {
+        let roots: Vec<_> = roots.iter().map(|r| r.display().to_string()).collect();
+        return Err(not_allowed(
+            dir,
+            &format!(
+                "is not below a folder this host restores clusters into ({})",
+                if roots.is_empty() {
+                    "none is allowed".to_string()
+                } else {
+                    roots.join(", ")
+                }
+            ),
+        ));
+    }
+    Ok(dir.to_path_buf())
 }
 
-fn check_manifest_of(_target: &PgPitrTarget) -> Result<(), Refused> {
-    todo!()
+/// `YYYY-MM-DD HH:MM:SS.ffffff+00:00`.
+fn is_utc_time(text: &str) -> bool {
+    const SHAPE: &[u8] = b"0000-00-00 00:00:00.000000+00:00";
+    text.len() == SHAPE.len()
+        && text
+            .bytes()
+            .zip(SHAPE)
+            .enumerate()
+            .all(|(at, (byte, shape))| {
+                // The offset is written out, not a digit.
+                if *shape == b'0' && at < SHAPE.len() - 6 {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == *shape
+                }
+            })
 }
 
+/// The manifest of the base is of the cluster and the version the job names.
+fn check_manifest_of(target: &PgPitrTarget) -> Result<(), Refused> {
+    let cluster = target
+        .system_identifier
+        .parse()
+        .ok()
+        .and_then(|id| SourceKey::postgres_cluster(id).ok());
+    let described = pb::Snapshot::decode(target.manifest.as_slice())
+        .ok()
+        .and_then(|snapshot| source::decode(snapshot.source.as_ref()).ok())
+        .filter(|(key, meta)| {
+            let major = meta.get("server_version").and_then(|v| v.split('.').next());
+            cluster.as_ref() == Some(key) && major == Some(target.major.to_string().as_str())
+        });
+    if described.is_none() {
+        return Err(refuse(
+            "restore_failed",
+            "The restore spec is invalid: the manifest is not of a base backup of this cluster \
+             and major version.",
+        ));
+    }
+    Ok(())
+}
+
+/// Every check that needs no byte of the plan, the cheap ones first.
 pub async fn preflight(target: &PgPitrTarget, host: &Host<'_>) -> Result<Place, Refused> {
     preflight_below(Path::new("/"), target, host).await
 }
 
+/// The folders above `top` are taken on trust; only tests pass one.
 async fn preflight_below(
-    _top: &Path,
-    _target: &PgPitrTarget,
-    _host: &Host<'_>,
+    top: &Path,
+    target: &PgPitrTarget,
+    host: &Host<'_>,
 ) -> Result<Place, Refused> {
-    todo!()
+    supervisor_ready(host.systemd).map_err(|e| refuse(e.code, &e.message))?;
+    let dir = check_target(target, host.roots, host.state_dir)?;
+    check_manifest_of(target)?;
+    let account = Account::lookup(host.account).ok_or_else(|| {
+        refuse(
+            "pitr_no_account",
+            &format!(
+                "This host has no account {}, other than root, to run the cluster as. Install \
+                 the PostgreSQL server packages.",
+                host.account
+            ),
+        )
+    })?;
+    check_place(top, &dir, &account)?;
+    let port = match u16::try_from(target.port).unwrap_or_default() {
+        0 => free_port(FIRST_PORT, host.taken_ports),
+        asked => port_free(asked).then_some(asked),
+    }
+    .ok_or_else(|| {
+        refuse(
+            "pitr_port_in_use",
+            &match target.port {
+                0 => format!("No port from {FIRST_PORT} on is free on this host."),
+                asked => format!("The port {asked} is in use on this host."),
+            },
+        )
+    })?;
+    let needs_waldump = target.kind() == PgPitrTargetKind::Latest;
+    let bin = pg_server_bin(host.clients, target.major, needs_waldump)
+        .await
+        .map_err(|e| refuse(e.code(), &e.to_string()))?;
+    tracing::info!(major = bin.major, dir = %bin.dir.display(), "PostgreSQL programs chosen");
+    Ok(Place {
+        dir,
+        port,
+        account,
+        bin: bin.dir,
+    })
 }
 
-fn means_busy(_error: &io::Error) -> bool {
-    todo!()
+/// The folder can be made, or is there and empty. Writes nothing.
+fn check_place(top: &Path, path: &Path, account: &Account) -> Result<(), Refused> {
+    let (parent, name) = split(path)?;
+    match open_parents(top, parent, account, false)? {
+        Some(parent) => check_leaf(&parent, name, path),
+        None => Ok(()),
+    }
 }
 
-pub fn free_port(_from: u16, _taken: &[u16]) -> Option<u16> {
-    todo!()
+fn means_busy(error: &io::Error) -> bool {
+    // A host without IPv6 has no `::1` to be busy.
+    error.kind() != io::ErrorKind::AddrNotAvailable
+        && error.raw_os_error() != Some(libc::EAFNOSUPPORT)
+}
+
+fn port_free(port: u16) -> bool {
+    let addresses = [
+        IpAddr::from(Ipv4Addr::LOCALHOST),
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    ];
+    addresses
+        .into_iter()
+        .all(|ip| !TcpListener::bind((ip, port)).is_err_and(|e| means_busy(&e)))
+}
+
+/// The first port from `from` on that nothing listens on and no cluster of
+/// this host owns.
+pub fn free_port(from: u16, taken: &[u16]) -> Option<u16> {
+    (from..=u16::MAX).find(|port| !taken.contains(port) && port_free(*port))
 }
 
 /// The directory of one copy, held open from its creation: every later step
@@ -243,7 +434,7 @@ fn check_top(dir: &PitrDir) -> io::Result<()> {
             }
             b"tablespaces" | b"config" => kind == FileType::Directory,
             b"tablespace_map" => kind == FileType::RegularFile,
-            b"postgres.log" => u64::from(meta.st_ino) == log,
+            b"postgres.log" => meta.st_ino == log,
             _ => false,
         };
         if !expected {
@@ -619,12 +810,7 @@ fn check_leaf(parent: &File, name: &std::ffi::OsStr, path: &Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
     use std::os::unix::fs::symlink;
-
-    use lodestore_format::pb;
-    use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTargetKind};
-    use prost::Message;
 
     use super::*;
 

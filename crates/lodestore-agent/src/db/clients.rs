@@ -232,12 +232,70 @@ pub(crate) async fn pg_clients(
     }
 }
 
+/// The server programs of exactly `major`: `postgres`, `pg_controldata`,
+/// `psql` and, with `needs_waldump`, `pg_waldump`.
 pub(crate) async fn pg_server_bin(
-    _roots: &ClientRoots,
-    _major: u32,
-    _needs_waldump: bool,
+    roots: &ClientRoots,
+    major: u32,
+    needs_waldump: bool,
 ) -> Result<PgServerBin, ClientError> {
-    todo!()
+    let mut tools = vec!["postgres", "pg_controldata", "psql"];
+    if needs_waldump {
+        tools.push("pg_waldump");
+    }
+    let mut found = Vec::new();
+    let mut no_waldump = None;
+    for (_, dir) in pg_candidates(roots) {
+        if !dir.join("postgres").exists() {
+            continue;
+        }
+        // Nothing here runs before it is known that only root can change it.
+        let untrusted = trusted(&dir, roots.owner, true).err().or_else(|| {
+            tools
+                .iter()
+                .map(|tool| dir.join(tool))
+                .filter(|path| path.exists())
+                .find_map(|path| trusted(&path, roots.owner, false).err())
+        });
+        if let Some(why) = untrusted {
+            tracing::warn!(dir = %dir.display(), "ignoring the PostgreSQL programs here: {why}");
+            continue;
+        }
+        let text = version_text(&dir.join("postgres")).await;
+        let Some(version) = text
+            .as_deref()
+            .and_then(|t| t.split_once("(PostgreSQL) "))
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+        else {
+            continue;
+        };
+        found.push(format!("{version} in {}", dir.display()));
+        if leading_number(version) != Some(major) {
+            continue;
+        }
+        match tools.iter().find(|tool| !dir.join(tool).exists()) {
+            None => return Ok(PgServerBin { dir, major }),
+            Some(&"pg_waldump") => no_waldump = Some(dir),
+            Some(_) => {}
+        }
+    }
+    if let Some(dir) = no_waldump {
+        return Err(ClientError::NoServer(format!(
+            "{} has no pg_waldump, which a restore to the end of the archive needs. It is in \
+             the package postgresql-contrib (from the PostgreSQL repository: \
+             postgresql{major}-contrib). Other targets work without it.",
+            dir.display()
+        )));
+    }
+    let found = if found.is_empty() {
+        "none".to_string()
+    } else {
+        found.join(", ")
+    };
+    Err(ClientError::NoServer(format!(
+        "PostgreSQL {major} server programs owned by root were not found on this host (found: \
+         {found}). Install the PostgreSQL {major} server packages."
+    )))
 }
 
 /// The version a server announces as major and minor; MariaDB prefixes its
