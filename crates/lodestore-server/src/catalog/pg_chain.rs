@@ -1349,6 +1349,33 @@ pub async fn unread_snapshots(
     unsigned(n, "count of snapshots")
 }
 
+/// The uploaded WAL batches of a stream whose check has not ended.
+pub struct UncheckedBatches {
+    pub count: u64,
+    /// When the server learned of the oldest one; the clock of the agent does not count.
+    pub oldest_ms: Option<i64>,
+}
+
+pub async fn unchecked_batches(
+    state: &AppState,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<UncheckedBatches> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS n, MIN(COALESCE(s.received_at, j.queued_at)) AS oldest FROM jobs j \
+         LEFT JOIN snapshots s ON s.id = j.snapshot_id WHERE j.host_id = $1 \
+         AND j.source = 'wal' AND j.source_ref = $2 AND j.verify_state IN ('pending', 'running')",
+    )
+    .bind(host_id)
+    .bind(format!("postgres-wal/{sysid}"))
+    .fetch_one(&state.db.pool)
+    .await?;
+    Ok(UncheckedBatches {
+        count: unsigned(row.try_get("n")?, "count of WAL batches")?,
+        oldest_ms: row.try_get("oldest")?,
+    })
+}
+
 /// Another host that archived WAL of the same cluster into the repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PgOtherHostDto {
@@ -2307,15 +2334,10 @@ pub async fn recovery_window(
         .await
         .map_err(ApiError::Internal)?
         .unwrap_or(0);
-    let pending: i64 = sqlx::query(
-        "SELECT COUNT(*) AS n FROM jobs WHERE host_id = $1 AND source = 'wal' \
-         AND source_ref = $2 AND verify_state IN ('pending', 'running')",
-    )
-    .bind(&id)
-    .bind(format!("postgres-wal/{sysid_text}"))
-    .fetch_one(&state.db.pool)
-    .await?
-    .try_get("n")?;
+    let pending = unchecked_batches(&state, &id, sysid)
+        .await
+        .map_err(ApiError::Internal)?
+        .count;
     let archive = archive_of(&state, &id, &sysid_text)
         .await
         .map_err(ApiError::Internal)?;

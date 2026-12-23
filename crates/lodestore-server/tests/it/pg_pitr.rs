@@ -526,6 +526,82 @@ async fn pg_pitr_unread_snapshots_refuse_what_needs_the_end_of_the_archive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_batches_long_in_the_check_refuse_what_needs_the_end_of_the_archive() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let (repo, host) = (env.pg.repo.clone(), env.pg.host.id.clone());
+        let pool = env.pg.ts.state().db.pool.clone();
+        let wal = format!("postgres-wal/{SYSID}");
+        // the agent's clock is an hour ahead: only the time of the server counts
+        let batch = async |n: u32, source: &str, minutes: i64, state: &str, listed: bool| {
+            let id = format!("{n:064x}");
+            let at = now_ms() - minutes * 60_000;
+            if listed {
+                snapshot_row(&env.pg.ts, &repo, &host, &id, source, T0).await;
+                sqlx::query(
+                    "UPDATE snapshots SET received_at = $1, verified_at = NULL, \
+                     verified_by = NULL WHERE id = $2",
+                )
+                .bind(at)
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO jobs (id, host_id, source, source_ref, state, spec, queued_at, \
+                 finished_at, kind, snapshot_id, verify_state, verify_next_at) \
+                 VALUES ($1, $2, 'wal', $3, 'succeeded', $4, $5, $6, 'backup', $7, $8, $6)",
+            )
+            .bind(format!("batch-{n}"))
+            .bind(&host)
+            .bind(source)
+            .bind(Vec::<u8>::new())
+            .bind(at)
+            .bind(now_ms() + 3_600_000)
+            .bind(&id)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        let verified = async |n: u32| {
+            sqlx::query("UPDATE jobs SET verify_state = 'verified' WHERE id = $1")
+                .bind(format!("batch-{n}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        };
+        let latest = json!({ "kind": "latest" });
+
+        batch(1, &wal, 9, "pending", true).await;
+        batch(2, "postgres-wal/8", 60, "pending", true).await;
+        batch(3, &wal, 60, "verified", true).await;
+        env.accepted(latest.clone()).await;
+
+        for (n, state, listed) in [(4, "running", true), (5, "pending", false)] {
+            batch(n, &wal, 11, state, listed).await;
+            for target in [
+                latest.clone(),
+                json!({ "kind": "immediate", "timeline": 1 }),
+                json!({ "kind": "time", "time": "2026-06-01T12:05:00Z" }),
+            ] {
+                let message = env.message(target, "pitr_archive_not_read").await;
+                assert!(message.contains("2 WAL batches"), "[{name}] {message}");
+                assert!(message.contains("10 minutes"), "[{name}] {message}");
+            }
+            env.accepted(json!({ "kind": "lsn", "lsn": lsn(5 * SEG), "timeline": 1 }))
+                .await;
+            verified(n).await;
+            env.accepted(latest.clone()).await;
+        }
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_pitr_names_the_other_hosts_of_the_cluster() {
     for backend in backends() {
         let name = backend.name();

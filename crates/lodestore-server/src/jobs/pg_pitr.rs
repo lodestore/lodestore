@@ -36,9 +36,10 @@ use crate::auth::tokens::{RestoreDbWrite, Scope, Scoped};
 use crate::browse::tree::{read_error, reader};
 use crate::catalog::pg_chain::{
     ChainIndex, PgOtherHostDto, known_cluster, known_segments, load_chain, other_hosts,
-    unread_snapshots,
+    unchecked_batches, unread_snapshots,
 };
 use crate::catalog::retention::BASES;
+use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::registry::CAP_PG_PITR;
 use crate::sources::{self, DbType, parse_capabilities};
@@ -58,6 +59,10 @@ pub const MAX_LOG_LINES: usize = 50;
 
 /// Facts of a stream and a plan of up to a million files are read and computed for every request.
 static PLANNING: Semaphore = Semaphore::const_new(2);
+
+/// How long an uploaded WAL batch may wait for its check before `latest` is refused. A batch
+/// arrives every minute at `archive_timeout = 60s`, so a fresh one is nearly always there.
+const CHECK_GRACE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -915,7 +920,7 @@ async fn base_manifest(
         (status = 400, description = "`validation`: a field the kind of target does not take, an unreadable `accept_gap` or a port outside 1024 to 65535", body = ErrorBody),
         (status = 403, description = "Missing or insufficient credentials, or CSRF check failed", body = ErrorBody),
         (status = 404, description = "Unknown host, or no data of that cluster on it", body = ErrorBody),
-        (status = 422, description = "No job is created. The target: `pitr_target_invalid`, `pitr_time_without_offset`, `pitr_action_not_applicable` (`latest` takes no action), `pitr_target_outside_window`, `pitr_target_in_gap`, `pitr_base_not_restorable`, `pitr_plan_too_large`, `pitr_unknown_timeline`. `pitr_timeline_ambiguous`: the archive holds more than one line of WAL, or a newer timeline has left the line that would be taken; send `target.timeline`, one of `timelines`. `pitr_latest_before_gap`: the archive goes on after a hole, send `gap.name` as `target.accept_gap` to stop before it. `pitr_archive_not_read`: the server has not read every snapshot of the cluster yet. The host: `pitr_other_repository`, `pitr_arch_mismatch`, `restore_agent_outdated`, `pitr_directory_not_allowed`, `pitr_directory_required`", body = PgPitrErrorBody),
+        (status = 422, description = "No job is created. The target: `pitr_target_invalid`, `pitr_time_without_offset`, `pitr_action_not_applicable` (`latest` takes no action), `pitr_target_outside_window`, `pitr_target_in_gap`, `pitr_base_not_restorable`, `pitr_plan_too_large`, `pitr_unknown_timeline`. `pitr_timeline_ambiguous`: the archive holds more than one line of WAL, or a newer timeline has left the line that would be taken; send `target.timeline`, one of `timelines`. `pitr_latest_before_gap`: the archive goes on after a hole, send `gap.name` as `target.accept_gap` to stop before it. `pitr_archive_not_read`: the server has not read every snapshot of the cluster yet, or an uploaded WAL batch has waited for its check for more than 10 minutes. The host: `pitr_other_repository`, `pitr_arch_mismatch`, `restore_agent_outdated`, `pitr_directory_not_allowed`, `pitr_directory_required`", body = PgPitrErrorBody),
     )
 )]
 pub async fn create_pg_pitr(
@@ -980,6 +985,24 @@ pub async fn create_pg_pitr(
             ),
         )
         .into());
+    }
+    if needs_all {
+        let unchecked = unchecked_batches(&state, &body.host_id, sysid).await?;
+        let late = now_ms().saturating_sub(CHECK_GRACE_MS);
+        if unchecked.oldest_ms.is_some_and(|oldest| oldest < late) {
+            let n = unchecked.count;
+            let (es, are) = if n == 1 { ("", "is") } else { ("es", "are") };
+            return Err(refused(
+                "pitr_archive_not_read",
+                format!(
+                    "{n} WAL batch{es} of this cluster {are} uploaded but not verified yet, the \
+                     oldest for more than {} minutes, so the server can't tell where the archive \
+                     ends. Wait until the check ends and try again.",
+                    CHECK_GRACE_MS / 60_000
+                ),
+            )
+            .into());
+        }
     }
     // before the facts: a batch that arrives between the two is in the facts, and one that stops
     // being usable is still in the list
