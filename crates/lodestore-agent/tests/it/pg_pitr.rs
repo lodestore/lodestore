@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 mod real {
     use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -65,7 +65,10 @@ mod real {
                 ..Default::default()
             });
             let run = |sql: &str| pg.psql("postgres", sql);
-            run(&format!("CREATE TABLESPACE ts LOCATION '{}'", space.display()));
+            run(&format!(
+                "CREATE TABLESPACE ts LOCATION '{}'",
+                space.display()
+            ));
             run("CREATE TABLE t (x int) TABLESPACE ts");
             let oid = run("SELECT oid FROM pg_tablespace WHERE spcname = 'ts'");
             let (uid, gid) = pg.account_ids().unwrap();
