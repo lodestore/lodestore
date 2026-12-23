@@ -3086,7 +3086,11 @@ mod chain {
                     .execute(&pool)
                     .await
                     .unwrap();
-                // a new computation keeps the time
+                // a new computation, as after every new WAL batch, keeps the time
+                sqlx::query("UPDATE pg_streams SET facts_version = facts_version + 1")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                 a_minute_later(&pg).await;
                 assert_eq!(firing(&pg).await, expected, "[{name}] {ago} minutes");
             }

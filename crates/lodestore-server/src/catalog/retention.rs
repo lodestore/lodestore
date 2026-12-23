@@ -209,8 +209,9 @@ async fn none_stuck(state: &AppState, repository_id: &str, host_id: &str, sysid:
         let Some(oldest) = batches.oldest_ms else {
             return anyhow::Ok(false);
         };
+        // `started_at` is by the clock of the agent
         let began: Option<i64> = sqlx::query(
-            "SELECT MAX(COALESCE(j.started_at, s.received_at)) AS began FROM snapshots s \
+            "SELECT MAX(COALESCE(j.assigned_at, s.received_at)) AS began FROM snapshots s \
              LEFT JOIN jobs j ON j.snapshot_id = s.id \
              WHERE s.repository_id = $1 AND s.host_id = $2 AND s.source_ref = $3",
         )

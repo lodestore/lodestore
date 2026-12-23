@@ -905,6 +905,22 @@ async fn retention_instances_a_stuck_wal_check_means_no_base_is_forgotten() {
             assert_eq!(inst.cluster_ids("h1").await, bases, "[{name}] {state}");
         }
 
+        // the clock of the agent, hours behind here, does not count
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, policy_name, source, source_ref, state, spec, \
+             queued_at, assigned_at, started_at, snapshot_id) VALUES ('base-job', 'h1', 'inst', \
+             'schedule', $1, 'succeeded', $2, $3, $3, $4, $5)",
+        )
+        .bind(CLUSTER)
+        .bind(Vec::<u8>::new())
+        .bind(newest)
+        .bind(newest - DAY_MS / 2)
+        .bind(&bases[4])
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(inst.run(&rules, "h1").await.forgot, 0, "[{name}] clock");
+
         // one that came after the newest base backup began waits nearly always
         sqlx::query("UPDATE jobs SET queued_at = $1 WHERE id = 'wal-job'")
             .bind(newest + 1)

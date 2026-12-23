@@ -1311,9 +1311,13 @@ pub async fn janitor_once(state: &AppState, now_ms: i64) -> anyhow::Result<()> {
     .bind(now_ms - JOB_TTL_MS)
     .execute(pool)
     .await?;
-    sqlx::query("DELETE FROM jobs WHERE finished_at < $1")
-        .bind(now_ms - JOB_TTL_MS)
-        .execute(pool)
-        .await?;
+    // the check of a WAL batch goes on until it ends, however long that takes
+    sqlx::query(
+        "DELETE FROM jobs WHERE finished_at < $1 \
+         AND (verify_state IS NULL OR verify_state NOT IN ('pending', 'running'))",
+    )
+    .bind(now_ms - JOB_TTL_MS)
+    .execute(pool)
+    .await?;
     Ok(())
 }

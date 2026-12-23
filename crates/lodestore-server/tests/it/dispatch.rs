@@ -1167,6 +1167,7 @@ async fn dispatch_janitor_rules() {
             ("old-failed", 31, "failed"),
             ("older-done", 91, "succeeded"),
             ("old-interrupted", 40, "interrupted"),
+            ("old-unchecked", 91, "succeeded"),
         ] {
             insert_job(pool, id, &host.id, "cli", state, now - age_days * DAY_MS).await;
             sqlx::query("UPDATE jobs SET finished_at = $1 WHERE id = $2")
@@ -1185,9 +1186,15 @@ async fn dispatch_janitor_rules() {
             .unwrap();
         }
 
+        sqlx::query("UPDATE jobs SET verify_state = 'pending' WHERE id = 'old-unchecked'")
+            .execute(pool)
+            .await
+            .unwrap();
+
         janitor_once(ts.state(), now).await.unwrap();
         let tag = backend.name();
 
+        assert_eq!(state_of(pool, "old-unchecked").await, "succeeded");
         assert_eq!(
             state_of(pool, "stale-queued").await,
             "not_started",
