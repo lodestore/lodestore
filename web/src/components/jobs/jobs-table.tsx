@@ -634,7 +634,15 @@ function PolicyLine({ job }: { job: JobRow }) {
 				? copy.jobs.restoreLine(shortId(job.restore?.snapshot_id ?? ""))
 				: copy.jobs.downloadLine(archiveFormat(job));
 		return (
-			<div className="text-sm whitespace-nowrap text-muted-foreground">
+			<div
+				className={cn(
+					"text-sm text-muted-foreground",
+					// The target of a cluster restore is too long for a phone.
+					pitr
+						? "max-w-56 whitespace-normal @min-[1024px]:max-w-none @min-[1024px]:whitespace-nowrap"
+						: "whitespace-nowrap",
+				)}
+			>
 				{line}
 			</div>
 		);

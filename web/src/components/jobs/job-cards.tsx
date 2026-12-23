@@ -1235,7 +1235,8 @@ function CommandRow({ name, hint, value }: Command) {
 				<span className="block text-muted-foreground">{hint}</span>
 			</div>
 			<div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 rounded-md bg-muted py-2 pr-2 pl-4">
-				<code className="font-mono">
+				{/* Smaller on a phone, so the name of the unit is not broken at a hyphen. */}
+				<code className="font-mono max-[679px]:text-[0.8125rem]">
 					<CommandText value={value} />
 				</code>
 				<Button
@@ -1327,11 +1328,14 @@ function pitrOutcome(job: JobDetail, info: PgPitrInfo): Outcome {
 	if (succeeded(job)) {
 		// A time target is named by itself: the time PostgreSQL prints when it
 		// stops is that of the first transaction it did not apply.
+		// A headline that wraps keeps the month with its day.
+		const headline = (at: string, form: "short" | "minute") =>
+			moment(at, form).replace(" ", "\u00a0");
 		const target =
 			info.target_kind === "time"
-				? moment(value, "short")
+				? headline(value, "short")
 				: info.target_kind === "latest"
-					? moment(info.end_time, "minute")
+					? headline(info.end_time, "minute")
 					: info.target_kind === "name"
 						? value
 						: pitrTarget(info);

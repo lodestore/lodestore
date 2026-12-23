@@ -196,7 +196,12 @@ export function JobProgress({
 				</div>
 				{replay && (
 					<>
-						<Progress value={null} aria-label={phaseLabel(job)} />
+						{/* A segment: a full bar reads as finished. */}
+						<Progress
+							value={null}
+							aria-label={phaseLabel(job)}
+							className="*:data-[slot=progress-indicator]:ml-[28%] *:data-[slot=progress-indicator]:w-1/3 *:data-[slot=progress-indicator]:flex-none"
+						/>
 						<p className="text-sm text-muted-foreground">
 							{copy.jobs.cards.pitr.replayNote(
 								job.restore?.pitr?.wal_bytes

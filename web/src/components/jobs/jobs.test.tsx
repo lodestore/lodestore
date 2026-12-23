@@ -2597,7 +2597,7 @@ describe("PostgreSQL cluster restore job page", () => {
 		await openJob();
 
 		expect(
-			await screen.findByRole("heading", { name: /^Restored to Dec 18, / }),
+			await screen.findByRole("heading", { name: /^Restored to Dec\s18, / }),
 		).toBeVisible();
 		expect(
 			screen.getByText("Paused. The data is read-only until you promote it."),
@@ -2634,7 +2634,7 @@ describe("PostgreSQL cluster restore job page", () => {
 		mockJob(makePitr({}, {}, { reached_time: "2027-01-01T00:00:00+00:00" }));
 		await openJob();
 
-		await screen.findByRole("heading", { name: /^Restored to Dec 18, / });
+		await screen.findByRole("heading", { name: /^Restored to Dec\s18, / });
 		expect(screen.queryByText(/2027|Set at|Jan 1/)).toBeNull();
 	});
 
@@ -2654,7 +2654,7 @@ describe("PostgreSQL cluster restore job page", () => {
 
 		expect(
 			await screen.findByRole("heading", {
-				name: /^Restored to Dec 18, \d\d:\d\d, before the gap in the archive$/,
+				name: /^Restored to Dec\s18, \d\d:\d\d, before the gap in the archive$/,
 			}),
 		).toBeVisible();
 		expect(
