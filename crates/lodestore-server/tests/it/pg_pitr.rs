@@ -2,7 +2,8 @@
 //! against the facts the server read, and only an accepted one leaves a job and the list of files
 //! it restores from.
 
-use crate::common::{Api, Backend, backends, bearer_client};
+use crate::common::fake_agent::{Fake, finished, insert_job, is_assign};
+use crate::common::{Api, Backend, backends, bearer_client, wait_until};
 use crate::guest_restore::{enroll, set_capabilities};
 use crate::pg_window::{
     Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_facts, wal_file,
@@ -13,12 +14,19 @@ use lodestore_format::repo::Repository;
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::writer::Writer;
 use lodestore_format::{index::hex32, pb};
+use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
 use lodestore_proto::agent::v1::restore_spec::Target;
-use lodestore_proto::agent::v1::{PgPitrAction, PgPitrTarget, PgPitrTargetKind, RestoreSpec};
+use lodestore_proto::agent::v1::{
+    JobAccepted, JobFinished, JobOutcome, JobPhase, JobPhaseKind, JobRejected, PgPitrAction,
+    PgPitrResult, PgPitrState, PgPitrTarget, PgPitrTargetKind, RestoreSpec, RestoreStats,
+};
 use lodestore_server::catalog::pg_chain;
+use lodestore_server::db::now_ms;
+use lodestore_server::grpc::dispatch::janitor_once;
 use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::time::Duration;
 
 const PASSWORD: &[u8] = b"test-password";
 const URL: &str = "/api/v1/restores/postgres-pitr";
@@ -1039,5 +1047,332 @@ fn pg_pitr_every_refusal_is_documented() {
             .find("\"/api/v1/")
             .map_or(path.len(), |end| end + 1)];
         assert!(path.contains(code), "{code}");
+    }
+}
+
+const AGENT_CAPS: [&str; 3] = ["restore_v1", "restore_roots_v1", "pg_pitr_v1"];
+
+impl Env {
+    async fn agent(&self) -> Fake {
+        Fake::connect_with(&self.pg.ts, &self.pg.host, &AGENT_CAPS).await
+    }
+
+    async fn job(&self, id: &str) -> Value {
+        self.api
+            .get(&format!("/api/v1/jobs/{id}"))
+            .await
+            .json()
+            .await
+            .unwrap()
+    }
+
+    /// `GET /jobs/{id}` once it says `want` in `field`.
+    async fn wait_job(&self, id: &str, field: &str, want: &str) -> Value {
+        let reached = wait_until(Duration::from_secs(10), || async {
+            self.job(id).await[field] == want
+        })
+        .await;
+        let job = self.job(id).await;
+        assert!(reached, "{field} is not {want}: {job}");
+        job
+    }
+
+    /// A restore to the latest position, taken and started by `agent`.
+    async fn started(&self, agent: &mut Fake) -> String {
+        let job = self.accepted(json!({ "kind": "latest" })).await;
+        assert_eq!(agent.recv(is_assign).await, job);
+        agent.send(accept(&job)).await;
+        job
+    }
+}
+
+fn accept(job: &str) -> AgentBody {
+    AgentBody::JobAccepted(JobAccepted {
+        job_id: job.to_owned(),
+        started_at_ms: now_ms(),
+    })
+}
+
+fn ended(job: &str, outcome: JobOutcome, pitr: PgPitrResult) -> AgentBody {
+    AgentBody::JobFinished(JobFinished {
+        restore: Some(RestoreStats {
+            pitr: Some(pitr),
+            ..Default::default()
+        }),
+        ..finished(job, outcome, "")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_an_agent_rolled_back_after_the_request_gets_no_target() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let job = env.accepted(json!({ "kind": "latest" })).await;
+
+        let old = &AGENT_CAPS[..2];
+        let mut agent = Fake::connect_with(&env.pg.ts, &env.pg.host, old).await;
+
+        let failed = env.wait_job(&job, "state", "failed").await;
+        assert_eq!(failed["error_code"], "restore_agent_outdated", "[{name}]");
+        assert_eq!(
+            failed["error_message"],
+            "Update the agent on this host to restore a PostgreSQL cluster to it.",
+            "[{name}]"
+        );
+        let sent = agent.drain(Duration::from_millis(1500)).await;
+        assert!(sent.into_iter().all(|b| is_assign(b).is_none()), "[{name}]");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_reports_the_copy_with_the_commands_of_the_server() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let mut agent = env.agent().await;
+
+        for (n, (state, outcome, shown, runs)) in [
+            (PgPitrState::Paused, JobOutcome::Succeeded, "paused", true),
+            (
+                PgPitrState::Promoted,
+                JobOutcome::Succeeded,
+                "promoted",
+                true,
+            ),
+            (PgPitrState::Stopped, JobOutcome::Failed, "stopped", false),
+            (
+                PgPitrState::NotStarted,
+                JobOutcome::Failed,
+                "not_started",
+                false,
+            ),
+            (PgPitrState::Running, JobOutcome::Failed, "running", true),
+            // a state the server can't read may be a copy that runs
+            (
+                PgPitrState::Unspecified,
+                JobOutcome::Failed,
+                "running",
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let job = env.started(&mut agent).await;
+            if n == 0 {
+                agent
+                    .send(AgentBody::JobPhase(JobPhase {
+                        job_id: job.clone(),
+                        phase: JobPhaseKind::PgReplay as i32,
+                        ..Default::default()
+                    }))
+                    .await;
+                env.wait_job(&job, "phase", "pg_replay").await;
+            }
+            let directory = env.target(&job).await.directory;
+            let report = PgPitrResult {
+                directory: directory.clone(),
+                port: 15432,
+                reached_lsn: lsn(7 * SEG),
+                timeline: 1,
+                state: state as i32,
+                reached_time: "2026-06-01T14:05:00.123456+02:00".to_owned(),
+                log_tail: "LOG:  recovery stopping\nLOG:  pausing\n".to_owned(),
+            };
+            agent.send(ended(&job, outcome, report)).await;
+
+            let want = if outcome == JobOutcome::Succeeded {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            let done = env.wait_job(&job, "state", want).await;
+            let unit = format!("lodestore-pitr-{}", &job[job.len() - 12..]);
+            let stop = runs.then(|| format!("systemctl stop {unit}"));
+            assert_eq!(
+                done["restore_result"]["pitr"],
+                json!({
+                    "directory": directory,
+                    "port": 15432,
+                    "reached_lsn": lsn(7 * SEG),
+                    "reached_time": "2026-06-01T12:05:00.123456Z",
+                    "timeline": 1,
+                    "state": shown,
+                    "stop_command": stop,
+                    "remove_command": format!("rm -rf {directory}"),
+                    "log_tail": "LOG:  recovery stopping\nLOG:  pausing",
+                }),
+                "[{name}] {shown} {done}"
+            );
+        }
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_hostile_report_is_bounded_and_runs_nothing() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let mut agent = env.agent().await;
+
+        let long: String = format!("é\u{1b}[2J\0\r{}\n", "é".repeat(500)).repeat(2000);
+        let short: String = (0..10_000).map(|n| format!("line {n}\u{1b}\n")).collect();
+        let last_fifty: Vec<String> = (9950..10_000).map(|n| format!("line {n}")).collect();
+        for log_tail in [format!("{long}\tlast line\n"), short] {
+            let job = env.started(&mut agent).await;
+            let directory = env.target(&job).await.directory;
+            let report = PgPitrResult {
+                directory: "/".to_owned(),
+                port: 70_000,
+                reached_lsn: "F".repeat(1 << 20),
+                timeline: 1,
+                state: 99,
+                reached_time: "2026-06-01T12:00:00Z\nrm -rf /".to_owned(),
+                log_tail,
+            };
+            agent.send(ended(&job, JobOutcome::Failed, report)).await;
+
+            let done = env.wait_job(&job, "state", "failed").await;
+            let pitr = &done["restore_result"]["pitr"];
+            let unit = format!("lodestore-pitr-{}", &job[job.len() - 12..]);
+            assert_eq!(pitr["directory"], directory, "[{name}]");
+            assert_eq!(pitr["port"], 0, "[{name}]");
+            assert_eq!(pitr["reached_lsn"], "", "[{name}]");
+            assert_eq!(pitr["reached_time"], Value::Null, "[{name}]");
+            assert_eq!(pitr["state"], "running", "[{name}]");
+            assert_eq!(pitr["stop_command"], format!("systemctl stop {unit}"));
+            assert_eq!(pitr["remove_command"], format!("rm -rf {directory}"));
+            let tail = pitr["log_tail"].as_str().unwrap();
+            assert!(tail.len() <= 16 << 10, "[{name}] {} bytes", tail.len());
+            assert!(tail.lines().count() <= 50, "[{name}]");
+            assert!(
+                tail.chars()
+                    .all(|c| !c.is_control() || c == '\n' || c == '\t'),
+                "[{name}]"
+            );
+            if tail.starts_with("line ") {
+                assert_eq!(tail, last_fifty.join("\n"), "[{name}]");
+            } else {
+                assert!(tail.len() > 15 << 10, "[{name}] {} bytes", tail.len());
+                assert!(tail.ends_with("é\n\tlast line"), "[{name}]");
+            }
+        }
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_backup_refused_as_busy_runs_after_the_restore() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let mut agent = env.agent().await;
+        let pool = &env.pg.ts.state().db.pool;
+        // a due backup was on its way when the restore was asked for
+        let later = now_ms() + 60_000;
+        insert_job(pool, "backup", &env.pg.host.id, "manual", "assigned", later).await;
+        let restore = env.accepted(json!({ "kind": "latest" })).await;
+
+        agent
+            .send(AgentBody::JobRejected(JobRejected {
+                job_id: "backup".to_owned(),
+                code: "busy".to_owned(),
+                message: "another backup or restore is running".to_owned(),
+            }))
+            .await;
+        env.wait_job("backup", "state", "queued").await;
+        assert_eq!(agent.recv(is_assign).await, restore, "[{name}]");
+        agent.send(accept(&restore)).await;
+        env.wait_job(&restore, "state", "running").await;
+
+        // the server keeps the backup in the queue while the restore runs
+        let sent = agent.drain(Duration::from_millis(1500)).await;
+        assert!(sent.into_iter().all(|b| is_assign(b).is_none()), "[{name}]");
+        env.wait_job("backup", "state", "queued").await;
+
+        let report = PgPitrResult {
+            state: PgPitrState::Promoted as i32,
+            ..Default::default()
+        };
+        agent
+            .send(ended(&restore, JobOutcome::Succeeded, report))
+            .await;
+
+        assert_eq!(agent.recv(is_assign).await, "backup", "[{name}]");
+        agent.send(accept("backup")).await;
+        agent
+            .send(AgentBody::JobFinished(finished(
+                "backup",
+                JobOutcome::Succeeded,
+                "",
+            )))
+            .await;
+        env.wait_job("backup", "state", "succeeded").await;
+        let backups: i64 = sqlx::query("SELECT COUNT(*) AS n FROM jobs WHERE kind = 'backup'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(backups, 1, "[{name}] no new run of the schedule was needed");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_the_plan_of_a_job_goes_when_the_job_ends() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let pool = &env.pg.ts.state().db.pool;
+        // a host that was never seen would have its running job interrupted
+        sqlx::query("UPDATE agents SET last_seen_at = $1")
+            .bind(now_ms())
+            .execute(pool)
+            .await
+            .unwrap();
+        for state in [
+            "queued",
+            "assigned",
+            "running",
+            "failed",
+            "cancelled",
+            "succeeded",
+            "interrupted",
+        ] {
+            let job = env.accepted(json!({ "kind": "latest" })).await;
+            let set = async |state: &str| {
+                sqlx::query("UPDATE jobs SET state = $1 WHERE id = $2")
+                    .bind(state.to_owned())
+                    .bind(&job)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            };
+            set(state).await;
+
+            janitor_once(env.pg.ts.state(), now_ms()).await.unwrap();
+
+            let kept: i64 =
+                sqlx::query("SELECT COUNT(*) AS n FROM pg_pitr_plans WHERE job_id = $1")
+                    .bind(&job)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+                    .get("n");
+            let active = ["queued", "assigned", "running"].contains(&state);
+            assert_eq!(kept, i64::from(active), "[{name}] {state}");
+            assert_eq!(env.info(&job).await["target_kind"], "latest", "[{name}]");
+            // one dispatched job per host: leave room for the next
+            set("succeeded").await;
+        }
+        env.pg.ts.stop().await;
     }
 }
