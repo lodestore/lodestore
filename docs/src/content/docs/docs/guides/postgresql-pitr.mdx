@@ -215,7 +215,7 @@ A timeline number can be given out twice, for example when a tool restores the c
 
 The most common case is a restored copy that was made the working cluster with the same archive. WAL batches are never forgotten, so every later restore needs the timeline, and a new base backup does not change that.
 
-Two limits. When the new timeline has archived the fork segment and the old one has nothing after its own copy of it, it looks like an ordinary failover: the server takes the new timeline, and what the old primary wrote in that segment after the fork is restored only if you choose the old one. The same holds, also before the new timeline has archived anything, for one segment of the old timeline when the fork lies exactly on its start; Latest replays it then. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
+Two limits. When the new timeline has archived the fork segment and the old one has nothing after its own copy of it, it looks like an ordinary failover: the server takes the new timeline, and what the old primary wrote in that segment after the fork is restored only if you choose the old one. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
 
 #### When the server has not read the archive yet
 

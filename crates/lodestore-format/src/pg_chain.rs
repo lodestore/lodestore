@@ -1278,8 +1278,8 @@ fn on_line(path: &[PathElem], tli: u32, segno: u64) -> bool {
 /// is none to say where, by a base backup on them. The files of such a
 /// timeline may not be here yet, and the line picked then ends with what was
 /// undone by leaving it. The line ends with the segment `farthest`, and `whole`
-/// is the last one of the timeline that serves it: when the fork is inside
-/// that one, the rest of it is past the fork. A failover leaves only a
+/// is the last one of the timeline that serves it: when the fork is in that
+/// one, the rest of it is past the fork. A failover leaves only a
 /// `.partial` of it, which is not listed.
 fn left_behind(
     ix: &Index,
@@ -1290,8 +1290,7 @@ fn left_behind(
 ) -> BTreeSet<u32> {
     let past = |fork: Lsn| {
         let segno = segno_of(fork, ix.seg_size);
-        let inside = seg_start(segno, ix.seg_size).is_some_and(|start| fork > start);
-        farthest > segno || (inside && whole == Some(segno))
+        farthest > segno || whole == Some(segno)
     };
     let mut left = BTreeSet::new();
     let mut placed = BTreeSet::new();

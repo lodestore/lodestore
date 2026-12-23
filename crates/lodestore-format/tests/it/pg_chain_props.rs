@@ -698,17 +698,8 @@ fn left_line(facts: &ChainFacts, known: &[(u32, u64)], selected: u32) -> BTreeSe
             .flatten()
             .map(|e| e.1)
             .min();
-        // A whole last segment of the line goes on past a fork inside it. One
-        // of the timeline before is only the first part of the segment.
-        let exits = facts.histories.iter().filter(|o| o.tli == selected);
-        let inside = at > 0
-            && exits
-                .chain([h])
-                .flat_map(|o| &o.entries)
-                .filter(|e| e.parent_tli == line[at - 1].0)
-                .map(|e| e.switch_lsn)
-                .min()
-                .is_some_and(|fork| fork.0 % facts.seg_size != 0);
+        // A whole last segment of the line goes on past a fork in it. One of
+        // the timeline before is only the first part of the segment.
         let serves = line.iter().rev().find(|e| e.1 <= last).map(|e| e.0);
         let whole = facts
             .segments
@@ -716,7 +707,7 @@ fn left_line(facts: &ChainFacts, known: &[(u32, u64)], selected: u32) -> BTreeSe
             .map(|s| (s.tli, s.segno))
             .chain(known.iter().copied())
             .any(|s| Some(s) == serves.map(|t| (t, last)));
-        let past = |split| last > split || (last == split && inside && whole);
+        let past = |split| last > split || (last == split && whole);
         if at == 0 || split.is_some_and(past) {
             left.insert(h.tli);
         }
@@ -2615,14 +2606,17 @@ fn plan_accepted_line_cases() {
     accepted("ancestor without history", &fx, 3);
 
     // A newer timeline is announced, and the line ends before the segment it
-    // forked in, of which an ordinary failover leaves a `.partial` alone, or
-    // with that segment when the fork is on its start.
+    // forked in, of which an ordinary failover leaves a `.partial` alone.
     let mut fx = line(11);
     fx.hist(2, &[(1, fork(512))], 0);
     accepted("announced, nothing past the fork", &fx, 1);
-    let mut fx = line(12);
+    let mut fx = line(11);
     fx.hist(2, &[(1, fork(0))], 0);
     accepted("announced on a segment boundary", &fx, 1);
+    // Segment 12 of the parent, whole, was written after a fork on its start.
+    let mut fx = line(12);
+    fx.hist(2, &[(1, fork(0))], 0);
+    refused("a whole segment past a boundary", &fx, &[], 1, &[2], &[]);
 
     // A lower number than the line picked was given out before it: the user
     // went on from there.
