@@ -2,6 +2,7 @@
 //! server stored for the job. The trees are real, the job and its plan are those the API makes.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use crate::common::{Api, Backend, backends};
 use crate::guest_restore::set_capabilities;
@@ -18,6 +19,7 @@ use lodestore_format::tree::encode_tree;
 use lodestore_format::writer::Writer;
 use lodestore_proto::agent::v1::plan_item::Kind;
 use lodestore_server::catalog::pg_chain::{self, BackupRow, Derived, HistoryRow, WalFacts};
+use lodestore_server::db::now_ms;
 use lodestore_server::grpc::restore::restore_plan;
 use lodestore_server::jobs::pg_pitr::{StoredPlan, load_plan};
 use prost::Message;
@@ -168,6 +170,14 @@ impl Env {
     async fn row(&self, id: &str, kind: &str) {
         let (ts, repo, host) = (&self.pg.ts, &self.pg.repo, &self.pg.host.id);
         snapshot_row(ts, repo, host, id, &format!("{kind}/{SYSID}"), T0).await;
+        // received now: a catalog sync that listed the bucket before the object was written
+        // would else take the row for a snapshot that vanished long ago
+        sqlx::query("UPDATE snapshots SET received_at = $1 WHERE id = $2")
+            .bind(now_ms())
+            .bind(id)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
     }
 
     /// A base backup that starts in segment 3.
@@ -265,6 +275,13 @@ impl Env {
         let body: Value = response.json().await.unwrap();
         assert_eq!(status, 201, "{body}");
         let job = body["job_id"].as_str().unwrap().to_owned();
+        // the janitor takes a running job of a host it has not heard of for lost
+        sqlx::query("UPDATE agents SET last_seen_at = $1 WHERE id = $2")
+            .bind(now_ms() + 3_600_000)
+            .bind(&self.pg.host.id)
+            .execute(&self.pg.ts.state().db.pool)
+            .await
+            .unwrap();
         self.set_state(&job, "running").await;
         job
     }
@@ -478,4 +495,260 @@ async fn pg_pitr_plan_only_the_agent_of_an_active_job_reads_it() {
         assert_eq!(over.error.unwrap().0, Code::PermissionDenied, "[{name}]");
         env.pg.ts.stop().await;
     }
+}
+
+impl Env {
+    /// A verification of the snapshot that found it failing.
+    async fn fail_check(&self, snapshot: &str) {
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, snapshot_id, \
+             verify_state) VALUES ($1, $2, 'wal', 'succeeded', $3, 0, 'backup', $4, 'failed')",
+        )
+        .bind(format!("check-{snapshot}"))
+        .bind(&self.pg.host.id)
+        .bind(Vec::<u8>::new())
+        .bind(snapshot)
+        .execute(&self.pg.ts.state().db.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn quarantine(&self, snapshot: &str) {
+        sqlx::query(
+            "INSERT INTO gc_quarantine (repository_id, snapshot_id, object_key, reason, \
+             confirmable, detected_at) VALUES ($1, $2, 'k', 'test', 0, 0)",
+        )
+        .bind(&self.pg.repo)
+        .bind(snapshot)
+        .execute(&self.pg.ts.state().db.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Takes the snapshot out of the catalog, as retention does.
+    async fn forget(&self, snapshot: &str) {
+        sqlx::query("DELETE FROM snapshots WHERE id = $1")
+            .bind(snapshot)
+            .execute(&self.pg.ts.state().db.pool)
+            .await
+            .unwrap();
+    }
+
+    /// The stream ends before its first item with `pitr_plan_lost` and a message with `named`.
+    async fn lost(&self, job: &str, named: &str) -> String {
+        let got = self.read(job).await;
+        assert_eq!(got.items, Vec::<String>::new(), "{got:?}");
+        assert!(!got.last);
+        let (code, message) = got.error.expect("an error");
+        assert_eq!(code, Code::FailedPrecondition, "{message}");
+        assert!(message.starts_with("pitr_plan_lost: "), "{message}");
+        assert!(message.contains(named), "{message}");
+        assert!(message.contains("Start the restore again"), "{message}");
+        message
+    }
+
+    /// The stream runs to its end.
+    async fn whole(&self, job: &str) -> Got {
+        let got = self.read(job).await;
+        assert_eq!(got.error, None);
+        assert!(got.last);
+        got
+    }
+}
+
+const BASE_LOST: &str = "The base backup of this restore is no longer in the repository.";
+
+/// An accepted job over [`three_batches`].
+async fn queued(backend: &Backend) -> (Env, String, Vec<String>, String) {
+    let env = env(backend).await;
+    let (base, ids) = three_batches(&env).await;
+    let job = env.job(latest()).await;
+    (env, base, ids, job)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_batch_that_failed_its_check_loses_the_plan() {
+    for backend in backends() {
+        let (env, _, ids, job) = queued(&backend).await;
+        // an agent that broke off asks again, and the plan is compared again
+        let mut broken_off = restore_plan(env.pg.ts.state(), &env.pg.host.id, &job)
+            .await
+            .unwrap();
+        broken_off.next().await.unwrap().unwrap();
+        drop(broken_off);
+
+        env.fail_check(&ids[1]).await;
+        env.lost(&job, &ids[1]).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_quarantined_batch_loses_the_plan() {
+    for backend in backends() {
+        let (env, _, ids, job) = queued(&backend).await;
+        env.quarantine(&ids[2]).await;
+        env.lost(&job, &ids[2]).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_second_content_of_a_segment_loses_the_plan() {
+    for backend in backends() {
+        let (mut env, _, _, job) = queued(&backend).await;
+        let name = walfile_name(1, 6, SEG);
+        env.pg.wal_files(vec![wal_file(&name, [9; 32])]).await;
+        env.lost(&job, &name).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_base_that_failed_its_check_loses_the_plan() {
+    for backend in backends() {
+        let (env, base, _, job) = queued(&backend).await;
+        env.fail_check(&base).await;
+        env.lost(&job, BASE_LOST).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_forgotten_base_loses_the_plan() {
+    for backend in backends() {
+        let (env, base, _, job) = queued(&backend).await;
+        env.forget(&base).await;
+        env.lost(&job, BASE_LOST).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_what_leaves_the_files_usable_does_not_stop_it() {
+    for backend in backends() {
+        let name = backend.name();
+        let (mut env, _, _, job) = queued(&backend).await;
+        let before = env.whole(&job).await;
+
+        env.pg.wal(1, &[9, 10], &[]).await;
+        let other = env.pg.base(9, 1, T0 + 3_600_000).await;
+        env.forget(&other).await;
+        let same = walfile_name(1, 6, SEG);
+        let digest = *blake3::hash(same.as_bytes()).as_bytes();
+        env.pg.wal_files(vec![wal_file(&same, digest)]).await;
+        // a batch whose segments are of another size is no part of the chain, so its copy of a
+        // planned name makes no conflict
+        let odd = "f".repeat(64);
+        env.row(&odd, "postgres-wal").await;
+        let mut file = wal_file(&same, [9; 32]);
+        file.size = SEG / 2;
+        let derived = Derived::Wal(WalFacts {
+            sysid: SYSID,
+            files: vec![file],
+            histories: Vec::new(),
+            backups: Vec::new(),
+        });
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        pg_chain::store_facts(ts.state(), repo, host, &odd, T0 + 2 * 86_400_000, &derived)
+            .await
+            .unwrap();
+
+        assert_eq!(env.whole(&job).await, before, "[{name}]");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_split_history_off_the_line_does_not_stop_it() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = env(&backend).await;
+        env.base().await;
+        let mut wal = segments(1, &[3, 4, 5]);
+        wal.push(backup_file());
+        env.wal(vec![
+            batch(wal),
+            batch(vec![history(2, 1, 4 * SEG + 0x100, "one")]),
+            batch(vec![history(2, 1, 4 * SEG + 0x100, "another")]),
+        ])
+        .await;
+        let job = env.job(json!({ "kind": "latest", "timeline": 1 })).await;
+
+        let got = env.whole(&job).await;
+        assert!(
+            got.wal().contains(&"00000002.history".to_owned()),
+            "[{name}] {:?}",
+            got.items
+        );
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_a_split_history_on_the_line_loses_the_plan() {
+    for backend in backends() {
+        let env = env(&backend).await;
+        env.base().await;
+        let mut parent = segments(1, &[3, 4, 5, 6]);
+        parent.push(backup_file());
+        env.wal(vec![
+            batch(parent),
+            batch(vec![history(2, 1, 6 * SEG + 0x100, "one")]),
+            batch(segments(2, &[6, 7])),
+        ])
+        .await;
+        let job = env.job(json!({ "kind": "latest", "timeline": 2 })).await;
+        assert_eq!(env.plan(&job).await.path, [1, 2]);
+        env.whole(&job).await;
+
+        env.wal(vec![batch(vec![history(2, 1, 6 * SEG + 0x100, "another")])])
+            .await;
+        env.lost(&job, "00000002.history").await;
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_plan_two_thousand_batches_are_read_as_the_stream_is_taken() {
+    const BATCHES: u64 = 2000;
+    // what the planner reads ahead does not depend on the database
+    let env = env(&Backend::Sqlite).await;
+    env.base().await;
+    let batches = (3..3 + BATCHES)
+        .map(|segno| {
+            let mut files = segments(1, &[segno]);
+            if segno == 3 {
+                files.push(backup_file());
+            }
+            batch(files)
+        })
+        .collect();
+    env.wal(batches).await;
+    let job = env.job(latest()).await;
+    let registry = &env.pg.ts.state().registry;
+
+    let mut stream = restore_plan(env.pg.ts.state(), &env.pg.host.id, &job)
+        .await
+        .unwrap();
+    // each batch has a data pack of its own, so the packs given out are the batches opened
+    let mut opened = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = registry.issued_count(&job);
+        if now > 0 && now == opened {
+            break;
+        }
+        opened = now;
+    }
+    assert!(opened <= 8, "{opened} packs before the first read");
+
+    let mut got = Got::default();
+    while let Some(message) = stream.next().await {
+        got.take(message.unwrap());
+    }
+    assert!(got.last);
+    assert_eq!(got.wal().len() as u64, BATCHES);
+    assert_eq!(registry.issued_count(&job) as u64, BATCHES + 1);
+    env.pg.ts.stop().await;
 }
