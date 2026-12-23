@@ -339,28 +339,32 @@ enum Applic {
     Restorable(usize),
 }
 
+/// What is kept of every timeline to pick one: nothing that grows with its
+/// segments, which all timelines may share.
 struct Eval {
     tli: u32,
     path: Vec<PathElem>,
+    end_lsn: Option<Lsn>,
+    seg_count: usize,
+    /// A run is its position in [`Detail::runs`].
+    applic: Vec<Applic>,
+}
+
+/// The rest of an evaluation, for the timelines that were picked.
+struct Detail {
     intervals: Vec<Interval>,
     gaps: Vec<Gap>,
-    applic: Vec<Applic>,
     runs: Vec<Run>,
     /// The run of each of `intervals`.
     series: Vec<usize>,
     last_segment: Option<(String, i64)>,
-    seg_count: usize,
 }
 
 impl Eval {
-    fn end_lsn(&self) -> Option<Lsn> {
-        self.intervals.iter().map(|i| i.end_lsn).max()
-    }
-
     /// Larger is better: the data reaches further, then there is more of it,
     /// and the lower number wins a tie. The number is never the first key.
     fn rank(&self) -> (Option<Lsn>, usize, Reverse<u32>) {
-        (self.end_lsn(), self.seg_count, Reverse(self.tli))
+        (self.end_lsn, self.seg_count, Reverse(self.tli))
     }
 }
 
@@ -737,7 +741,11 @@ impl Index {
         }
     }
 
-    fn eval(&self, tli: u32, path: Vec<PathElem>) -> Eval {
+    fn detail(&self, tli: u32) -> Option<Detail> {
+        Some(self.eval(tli, self.path(tli)?).1)
+    }
+
+    fn eval(&self, tli: u32, path: Vec<PathElem>) -> (Eval, Detail) {
         let mut needed: Vec<(u64, i64)> = Vec::new();
         for (i, el) in path.iter().enumerate() {
             let lo = el.begin_seg;
@@ -842,17 +850,21 @@ impl Index {
                 r.last_label,
             )
         });
-        Eval {
+        let eval = Eval {
             tli,
             path,
+            end_lsn: intervals.iter().map(|i| i.end_lsn).max(),
+            seg_count,
+            applic,
+        };
+        let detail = Detail {
             intervals,
             gaps,
-            applic,
             runs,
             series,
             last_segment,
-            seg_count,
-        }
+        };
+        (eval, detail)
     }
 }
 
@@ -888,7 +900,7 @@ fn choose(ix: &Index, timeline: Option<u32>) -> Choice {
         if let std::collections::btree_map::Entry::Vacant(slot) = evals.entry(t)
             && let Some(path) = ix.path(t)
         {
-            slot.insert(ix.eval(t, path));
+            slot.insert(ix.eval(t, path).0);
         }
     }
 
@@ -961,14 +973,17 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
 
     let mut intervals: Vec<Interval> = Vec::new();
     let mut gaps: Vec<Gap> = Vec::new();
-    if ambiguous {
-        for leaf in &leaves {
-            intervals.extend(evals[leaf].intervals.iter().cloned());
-            gaps.extend(evals[leaf].gaps.iter().cloned());
+    let mut last_segment = None;
+    // Without a doubt about the line, `leaves` is `selected` alone.
+    for &leaf in &leaves {
+        let Some(detail) = ix.detail(leaf) else {
+            continue;
+        };
+        intervals.extend(detail.intervals);
+        gaps.extend(detail.gaps);
+        if Some(leaf) == selected {
+            last_segment = detail.last_segment;
         }
-    } else if let Some(e) = selected.and_then(|t| evals.get(&t)) {
-        intervals.clone_from(&e.intervals);
-        gaps.clone_from(&e.gaps);
     }
 
     let mut order: Vec<u32> = selected.into_iter().collect();
@@ -1025,9 +1040,7 @@ pub fn window(facts: &ChainFacts, timeline: Option<u32>) -> Window {
         gaps,
         bases,
         needed_bases,
-        last_segment: selected
-            .and_then(|t| evals.get(&t))
-            .and_then(|e| e.last_segment.clone()),
+        last_segment,
     }
 }
 
@@ -1052,7 +1065,10 @@ pub fn plan_target(
             None => TargetRefusal::BaseNotRestorable,
         });
     };
-    if eval.intervals.is_empty() {
+    let detail = ix
+        .detail(eval.tli)
+        .ok_or(TargetRefusal::BaseNotRestorable)?;
+    if detail.intervals.is_empty() {
         return Err(TargetRefusal::BaseNotRestorable);
     }
     let ended = |b: &BaseInfo| ix.ended(b, &eval.path);
@@ -1061,13 +1077,13 @@ pub fn plan_target(
     // The interval, and so the series, the target lies in.
     let k = match *target {
         Target::Lsn(x) => {
-            let k = eval
+            let k = detail
                 .intervals
                 .iter()
                 .rposition(|i| i.start_lsn <= x)
                 .ok_or(TargetRefusal::OutsideWindow)?;
-            if eval.intervals.get(k).is_none_or(|i| x > i.max_target_lsn) {
-                return Err(beyond(eval, k));
+            if detail.intervals.get(k).is_none_or(|i| x > i.max_target_lsn) {
+                return Err(beyond(&detail, k));
             }
             k
         }
@@ -1081,29 +1097,32 @@ pub fn plan_target(
                     _ => None,
                 })
                 .collect();
-            let begun = |k: usize| eval.series.get(k).is_some_and(|run| began.contains(run));
+            let begun = |k: usize| detail.series.get(k).is_some_and(|run| began.contains(run));
             let last = |wanted: &dyn Fn(usize, &Interval) -> bool| {
-                let mut found = eval.intervals.iter().enumerate();
+                let mut found = detail.intervals.iter().enumerate();
                 found.rfind(|&(k, i)| wanted(k, i)).map(|(k, _)| k)
             };
             match last(&|k, i| begun(k) && t <= i.end_time_ms) {
                 Some(k) => k,
                 None => {
                     let k = last(&|k, _| begun(k));
-                    return Err(beyond(eval, k.ok_or(TargetRefusal::OutsideWindow)?));
+                    return Err(beyond(&detail, k.ok_or(TargetRefusal::OutsideWindow)?));
                 }
             }
         }
         Target::Latest { .. } | Target::Immediate | Target::Name => {
-            eval.intervals.len().saturating_sub(1)
+            detail.intervals.len().saturating_sub(1)
         }
     };
-    let (Some(interval), Some(&at)) = (eval.intervals.get(k), eval.series.get(k)) else {
+    let (Some(interval), Some(&at)) = (detail.intervals.get(k), detail.series.get(k)) else {
         return Err(TargetRefusal::BaseNotRestorable);
     };
-    let run = eval.runs.get(at).ok_or(TargetRefusal::BaseNotRestorable)?;
+    let run = detail
+        .runs
+        .get(at)
+        .ok_or(TargetRefusal::BaseNotRestorable)?;
     if let Target::Latest { accept_gap } = target
-        && let Some(gap) = gap_after(&ix, eval, interval, run, facts, known)
+        && let Some(gap) = gap_after(&ix, eval, &detail, interval, run, facts, known)
         && accept_gap.as_deref() != Some(gap.name.as_str())
     {
         return Err(TargetRefusal::LatestBeforeGap(gap));
@@ -1164,6 +1183,7 @@ pub fn plan_target(
 fn gap_after(
     ix: &Index,
     eval: &Eval,
+    detail: &Detail,
     interval: &Interval,
     run: &Run,
     facts: &ChainFacts,
@@ -1175,7 +1195,7 @@ fn gap_after(
         .filter(|&(tli, segno)| segno > run.last && on_line(&eval.path, tli, segno))
         .map(|(_, segno)| segno)
         .max()?;
-    let next = eval.runs.iter().find(|r| r.first > run.last);
+    let next = detail.runs.iter().find(|r| r.first > run.last);
     let resumes = next.map_or(farthest.saturating_add(1), |r| r.first);
     let (reason, name) = ix.missing_name(&eval.path, run.last.saturating_add(1));
     Some(Gap {
@@ -1249,11 +1269,11 @@ fn one_line(
     })
 }
 
-/// The refusal of a target after what interval `k` of `eval` promises.
-fn beyond(eval: &Eval, k: usize) -> TargetRefusal {
+/// The refusal of a target after what interval `k` of `detail` promises.
+fn beyond(detail: &Detail, k: usize) -> TargetRefusal {
     // The gap after an interval that is not the last one has its index.
-    match eval.gaps.get(k) {
-        Some(gap) if k + 1 < eval.intervals.len() => TargetRefusal::InGap(gap.clone()),
+    match detail.gaps.get(k) {
+        Some(gap) if k + 1 < detail.intervals.len() => TargetRefusal::InGap(gap.clone()),
         _ => TargetRefusal::OutsideWindow,
     }
 }
