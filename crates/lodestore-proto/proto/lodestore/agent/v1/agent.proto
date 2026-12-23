@@ -437,6 +437,8 @@ enum JobPhaseKind {
   JOB_PHASE_KIND_RESTORE_PLAN = 5;
   JOB_PHASE_KIND_RESTORE_FILES = 6;
   JOB_PHASE_KIND_RESTORE_METADATA = 7;
+  // PostgreSQL replays WAL in the restored cluster.
+  JOB_PHASE_KIND_PG_REPLAY = 8;
 }
 
 message JobPhase {
@@ -555,10 +557,12 @@ message RestoreSpec {
   bool in_place = 5;
   ConflictPolicy conflict = 6;
   bool restore_owners = 7;
-  // Unset for a files restore by destination and in_place. The server sends a guest or database target with an empty destination and in_place false, so an agent that cannot run it refuses it.
+  // Unset for a files restore by destination and in_place. The server sends a guest, database or PostgreSQL cluster target with an empty destination and in_place false, so an agent that cannot run it refuses it.
   oneof target {
     GuestTarget guest = 8;
     DatabaseTarget database = 9;
+    // A point-in-time restore into a new cluster; snapshot_id names the base backup.
+    PgPitrTarget postgres = 12;
   }
   // The canonical idmap of a container snapshot, from its metadata. Set for a files restore with owners; the agent shifts owners by it.
   string ct_idmap = 10;
@@ -627,6 +631,78 @@ message DatabaseTarget {
   bytes manifest = 11;
 }
 
+enum PgPitrTargetKind {
+  PG_PITR_TARGET_KIND_UNSPECIFIED = 0;
+  // The end of the archived WAL.
+  PG_PITR_TARGET_KIND_LATEST = 1;
+  // The end of the base backup.
+  PG_PITR_TARGET_KIND_IMMEDIATE = 2;
+  PG_PITR_TARGET_KIND_TIME = 3;
+  PG_PITR_TARGET_KIND_LSN = 4;
+  PG_PITR_TARGET_KIND_NAME = 5;
+}
+
+// What the cluster does when it reaches the target.
+enum PgPitrAction {
+  PG_PITR_ACTION_UNSPECIFIED = 0;
+  PG_PITR_ACTION_PAUSE = 1;
+  PG_PITR_ACTION_PROMOTE = 2;
+}
+
+// A new PostgreSQL cluster replayed to a point in time. The WAL is not listed here: the server keeps the composition of the plan and streams its files.
+message PgPitrTarget {
+  // The system identifier of the source cluster, in decimal.
+  string system_identifier = 1;
+  uint32 major = 2;
+  uint32 timeline = 3;
+  PgPitrTargetKind kind = 4;
+  // For TIME, in UTC: "2026-12-18 09:39:00.000000+00:00".
+  string time = 5;
+  // For LSN, as PostgreSQL writes it: "0/3000060".
+  string lsn = 6;
+  // For NAME: the name of the restore point.
+  string name = 7;
+  PgPitrAction action = 8;
+  // The stop LSN of the base backup.
+  string stop_lsn = 9;
+  // Replay that ends before this LSN did not reach the target.
+  string min_end_lsn = 10;
+  // The absolute path of the folder for the new cluster. The server always sets it; the agent checks it itself.
+  string directory = 11;
+  // 0: the agent picks a free port.
+  uint32 port = 12;
+  // The snapshot manifest of the base backup, as DatabaseTarget.manifest.
+  bytes manifest = 13;
+  // Bytes of WAL in the plan, a hint for the free space check before the download; the agent measures again once the files are written.
+  uint64 wal_bytes = 14;
+}
+
+enum PgPitrState {
+  PG_PITR_STATE_UNSPECIFIED = 0;
+  PG_PITR_STATE_NOT_STARTED = 1;
+  // The cluster runs, paused at the target.
+  PG_PITR_STATE_PAUSED = 2;
+  // The cluster runs and accepts writes.
+  PG_PITR_STATE_PROMOTED = 3;
+  PG_PITR_STATE_STOPPED = 4;
+  // The job ended but the agent could not stop the cluster; it may still run.
+  PG_PITR_STATE_RUNNING = 5;
+}
+
+// Sent after a failed restore too.
+message PgPitrResult {
+  string directory = 1;
+  uint32 port = 2;
+  // The last LSN replayed; empty when PostgreSQL reported none.
+  string reached_lsn = 3;
+  uint32 timeline = 4;
+  PgPitrState state = 5;
+  // The time of the record recovery stopped at, in UTC, from the "recovery stopping ..." line of the log. Empty when PostgreSQL prints no time.
+  string reached_time = 6;
+  // The last lines of the PostgreSQL log.
+  string log_tail = 7;
+}
+
 message RestoreStats {
   uint64 created = 1;
   uint64 overwritten = 2;
@@ -639,6 +715,8 @@ message RestoreStats {
   uint64 special_skipped = 7;
   // Set by a database restore.
   DatabaseRestoreResult database = 8;
+  // Set by a point-in-time restore of a PostgreSQL cluster.
+  PgPitrResult pitr = 9;
 }
 
 message DroppedConfigKey {
