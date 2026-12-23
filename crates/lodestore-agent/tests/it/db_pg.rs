@@ -126,7 +126,7 @@ fn spawn_postgres(
     cmd.spawn().unwrap()
 }
 
-fn newest_bin() -> PathBuf {
+pub(crate) fn newest_bin() -> PathBuf {
     let mut versions: Vec<(u32, PathBuf)> = std::fs::read_dir("/usr/lib/postgresql")
         .into_iter()
         .flatten()

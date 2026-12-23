@@ -42,7 +42,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const STABLE_STREAM: Duration = Duration::from_secs(60);
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 const MAX_SKEW_SECS: i64 = 300;
-const JOBS_DRAIN: Duration = Duration::from_secs(30);
+pub(crate) const JOBS_DRAIN: Duration = Duration::from_secs(30);
 pub const CAPABILITIES: [&str; 17] = [
     "restore_v1",
     "limits_v1",
