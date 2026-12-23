@@ -289,3 +289,33 @@ export function latestGap(window: RecoveryWindowDto): GapRange | undefined {
 		.filter((r) => r.to === undefined)
 		.sort((a, b) => a.from - b.from)[0];
 }
+
+/** A position as PostgreSQL writes it. */
+export const isLsn = (value: string) =>
+	/^[0-9A-Fa-f]{1,8}\/[0-9A-Fa-f]{1,8}$/.test(value);
+
+/** Whether the window's timeline promises to reach the position. */
+export function locateLsn(
+	window: RecoveryWindowDto,
+	lsn: string,
+): "inside" | "gap" | "outside" {
+	const at = lsnValue(lsn);
+	const { intervals, gaps } = onPath(window);
+	if (
+		intervals.some(
+			(i) => lsnValue(i.start_lsn) <= at && at <= lsnValue(i.max_target_lsn),
+		)
+	) {
+		return "inside";
+	}
+	// A hole lasts until the next interval starts, as in `gapRanges`.
+	const held = gaps.some(
+		(gap) =>
+			at >= lsnValue(gap.after_lsn) &&
+			!intervals.some((i) => {
+				const start = lsnValue(i.start_lsn);
+				return start >= lsnValue(gap.before_lsn) && start <= at;
+			}),
+	);
+	return held ? "gap" : "outside";
+}

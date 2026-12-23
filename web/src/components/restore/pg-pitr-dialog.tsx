@@ -13,6 +13,8 @@ import type {
 	HostDetail,
 	PgPitrActionDto,
 	PgPitrBody,
+	PgPitrTargetBody,
+	RecoveryWindowDto,
 	SourceGroup,
 } from "@/api/gen/model";
 import { OptionRow } from "@/components/option-row";
@@ -51,9 +53,11 @@ import { formatDuration, formatMoment } from "@/lib/format";
 import {
 	baseFor,
 	browserOffset,
+	isLsn,
 	lastInterval,
 	latestGap,
 	locate,
+	locateLsn,
 	OFFSETS,
 	ranges,
 	toRfc3339,
@@ -66,6 +70,15 @@ const MINUTE = 60_000;
 const PITR_ROOT = "/var/lib/lodestore-pitr";
 /** The longest folder whose unix socket still fits the address of one. */
 const MAX_DIRECTORY = 88;
+/** The longest name PostgreSQL gives a restore point, in bytes. */
+const MAX_POINT_NAME = 63;
+
+type Variant = "lsn" | "name" | "immediate";
+
+/** Whether the window says what can be restored on `tli`: its own or a leaf of a fork. */
+const describes = (window: RecoveryWindowDto, tli: number) =>
+	tli === window.timeline ||
+	(window.ambiguous_timeline && window.leaves.includes(tli));
 
 type StepName = "target" | "destination" | "confirm";
 const STEP_NUMBER = { target: 1, destination: 2, confirm: 3 } as const;
@@ -138,6 +151,7 @@ function TextField({
 	hint,
 	problem,
 	numeric,
+	unlabelled,
 }: {
 	label: string;
 	value: string;
@@ -145,13 +159,16 @@ function TextField({
 	hint?: string;
 	problem?: string;
 	numeric?: boolean;
+	/** The row above already shows the label. */
+	unlabelled?: boolean;
 }) {
 	const id = useId();
 	return (
 		<div className="flex flex-col gap-2">
-			<Label htmlFor={id}>{label}</Label>
+			{!unlabelled && <Label htmlFor={id}>{label}</Label>}
 			<Input
 				id={id}
+				aria-label={unlabelled ? label : undefined}
 				inputMode={numeric ? "numeric" : undefined}
 				autoComplete="off"
 				spellCheck={false}
@@ -180,27 +197,35 @@ function TimelineSelect({
 	options,
 	value,
 	onChange,
+	hint,
+	auto,
 }: {
 	options: number[];
 	value: number | undefined;
-	onChange: (tli: number) => void;
+	onChange: (tli: number | undefined) => void;
+	hint?: string;
+	/** An entry, chosen by default, that leaves the timeline to the server. */
+	auto?: string;
 }) {
 	const id = useId();
 	return (
 		<div className="flex flex-col gap-2">
 			<Label htmlFor={id}>{pitr.timeline}</Label>
 			<Select
-				value={value === undefined ? "" : String(value)}
-				onValueChange={(next) => onChange(Number(next))}
+				value={value !== undefined ? String(value) : auto ? "auto" : ""}
+				onValueChange={(next) =>
+					onChange(next === "auto" ? undefined : Number(next))
+				}
 			>
 				<SelectTrigger
 					id={id}
-					aria-describedby={`${id}-hint`}
+					aria-describedby={hint ? `${id}-hint` : undefined}
 					className="h-10 w-full"
 				>
 					<SelectValue />
 				</SelectTrigger>
 				<SelectContent>
+					{auto && <SelectItem value="auto">{auto}</SelectItem>}
 					{options.map((tli) => (
 						<SelectItem key={tli} value={String(tli)}>
 							{tli}
@@ -208,9 +233,11 @@ function TimelineSelect({
 					))}
 				</SelectContent>
 			</Select>
-			<p id={`${id}-hint`} className="text-sm text-muted-foreground">
-				{pitr.chooseTimeline}
-			</p>
+			{hint && (
+				<p id={`${id}-hint`} className="text-sm text-muted-foreground">
+					{hint}
+				</p>
+			)}
 		</div>
 	);
 }
@@ -237,17 +264,16 @@ function Form({
 	if (recovery && chosen !== undefined && !forks.includes(chosen)) {
 		setChosen(undefined);
 	}
-	// The window as seen from the chosen timeline; unchosen, its own.
-	const view =
-		recovery && chosen !== undefined
-			? { ...recovery, timeline: chosen }
-			: recovery;
-	const decided =
-		view !== undefined && (forks.length === 0 || chosen !== undefined);
 	const hosts = useListRestoreHosts().data ?? [];
 
 	const [step, setStep] = useState<StepName>("target");
-	const [kind, setKind] = useState<"latest" | "time">("time");
+	const [kind, setKind] = useState<"latest" | "time" | "advanced">("time");
+	const [variant, setVariant] = useState<Variant>("lsn");
+	const [lsn, setLsn] = useState("");
+	// Absent until something is typed: an untouched field has nothing to refuse.
+	const [name, setName] = useState<string>();
+	// The timeline picked in Advanced; it counts only while that select shows.
+	const [manual, setManual] = useState<number>();
 	const [moment, setMoment] = useState<Moment>();
 	const [zone, setZone] = useState<string>();
 	const [action, setAction] = useState<PgPitrActionDto>("pause");
@@ -256,6 +282,28 @@ function Form({
 	const [port, setPort] = useState("");
 	// The name of the missing file the user agreed to stop before, not a yes.
 	const [accepted, setAccepted] = useState<string>();
+
+	const usable = (recovery?.timelines ?? [])
+		.filter((t) => t.usable)
+		.map((t) => t.tli);
+	if (recovery && manual !== undefined && !usable.includes(manual)) {
+		setManual(undefined);
+	}
+	const optional =
+		forks.length === 0 &&
+		kind === "advanced" &&
+		(recovery?.timelines.length ?? 0) > 1;
+	// The timeline the request names: never one whose select is off screen.
+	const timeline = forks.length > 0 ? chosen : optional ? manual : undefined;
+	const decided =
+		recovery !== undefined && (forks.length === 0 || chosen !== undefined);
+	// The window from the timeline to be restored, if it describes that one;
+	// without it the target is the server's to check.
+	const seen =
+		decided && (timeline === undefined || describes(recovery, timeline))
+			? { ...recovery, timeline: timeline ?? recovery.timeline }
+			: undefined;
+	const view = seen ?? recovery;
 
 	const last = view && lastInterval(view);
 	const shown: Moment =
@@ -266,30 +314,60 @@ function Form({
 	const offset = zone ?? shown.offset ?? offsetOf(shown);
 	const time = toRfc3339(shown.date, shown.time, offset);
 	const now = Date.now();
-	const list = decided ? ranges(view, now) : [];
+	const list = seen ? ranges(seen, now) : [];
 	const place =
-		decided && kind === "time" && time
-			? locate(view, Date.parse(time), now)
+		seen && kind === "time" && time
+			? locate(seen, Date.parse(time), now)
 			: undefined;
-	const cut = decided && kind === "latest" ? latestGap(view) : undefined;
+	const cut = seen && kind === "latest" ? latestGap(seen) : undefined;
 	const consented = cut !== undefined && accepted === cut.gap.name;
+	const lsnPlace = seen && isLsn(lsn) ? locateLsn(seen, lsn) : undefined;
+	const lsnProblem =
+		lsn === ""
+			? undefined
+			: !isLsn(lsn)
+				? pitr.lsnInvalid
+				: lsnPlace === "gap"
+					? pitr.errors.pitr_target_in_gap
+					: lsnPlace === "outside"
+						? pitr.lsnOutside
+						: undefined;
+	const nameProblem =
+		name === "" || new TextEncoder().encode(name).length > MAX_POINT_NAME
+			? pitr.nameInvalid
+			: undefined;
+	const advancedOk =
+		variant === "lsn"
+			? lsn !== "" && lsnProblem === undefined
+			: variant === "name"
+				? name !== undefined && nameProblem === undefined
+				: true;
 	const targetOk =
 		decided &&
 		last !== undefined &&
 		(kind === "latest"
 			? cut === undefined || consented
-			: place?.kind === "inside");
+			: kind === "advanced"
+				? advancedOk
+				: seen
+					? place?.kind === "inside"
+					: time !== undefined);
 	// The window was read again and the target no longer holds: show why.
 	if (step !== "target" && recovery && !targetOk) setStep("target");
 
+	// Where Latest ends, as far as the window tells.
+	const end =
+		seen && last
+			? { time: Date.parse(last.end_time), lsn: last.end_lsn }
+			: undefined;
 	const targetMs =
 		kind === "latest"
-			? last && Date.parse(last.end_time)
-			: time === undefined
-				? undefined
-				: Date.parse(time);
+			? end?.time
+			: kind === "time" && time !== undefined
+				? Date.parse(time)
+				: undefined;
 	const base =
-		decided && targetMs !== undefined ? baseFor(view, targetMs) : undefined;
+		seen && targetMs !== undefined ? baseFor(seen, targetMs) : undefined;
 	const selected =
 		kind === "latest"
 			? list.find((r) => r.kind === "ok")
@@ -352,7 +430,7 @@ function Form({
 		setMoment({ ...shown, ...part, offset: undefined, typed: true });
 	}
 
-	function choose(tli: number) {
+	function choose(tli: number | undefined) {
 		setChosen(tli);
 		// The default is the end of a timeline; what the user typed stays.
 		if (!moment?.typed) setMoment(undefined);
@@ -371,16 +449,21 @@ function Form({
 			setStep("confirm");
 			return;
 		}
+		const goal: PgPitrTargetBody =
+			kind === "latest"
+				? { kind, ...(cut && { accept_gap: cut.gap.name }) }
+				: kind === "time"
+					? { kind, time }
+					: variant === "lsn"
+						? { kind: variant, lsn }
+						: variant === "name"
+							? { kind: variant, name }
+							: { kind: variant };
 		const data: PgPitrBody = {
 			host_id: host.id,
 			sysid,
-			target: {
-				...(kind === "latest"
-					? { kind, ...(cut && { accept_gap: cut.gap.name }) }
-					: { kind, time }),
-				...(chosen !== undefined && { timeline: chosen }),
-			},
-			...(kind === "time" && { action }),
+			target: { ...goal, ...(timeline !== undefined && { timeline }) },
+			...(kind !== "latest" && { action }),
 			target_host_id: destination?.host_id,
 			...(directory !== "" && { directory }),
 			...(port !== "" && { port: Number(port) }),
@@ -401,6 +484,20 @@ function Form({
 
 	const where = destination?.hostname ?? "";
 	const into: Seg[] = directory ? [{ path: directory }] : pitr.defaultDirectory;
+	const goalText =
+		kind === "latest"
+			? pitr.targetText.latest
+			: kind === "time"
+				? pitr.targetTime(shown.date, time?.slice(11, 19) ?? "", offset)
+				: variant === "lsn"
+					? pitr.targetText.lsn(lsn)
+					: variant === "name"
+						? pitr.targetText.name(name ?? "")
+						: pitr.targetText.immediate;
+	const replay =
+		kind === "latest" && end
+			? pitr.steps.replayLatest(formatMoment(end.time), end.lsn)
+			: pitr.steps.replay(goalText);
 	const steps: Step[] = [
 		{
 			key: "base",
@@ -411,14 +508,9 @@ function Form({
 		{
 			key: "replay",
 			parts:
-				kind === "latest" && last
-					? pitr.steps.replayLatest(
-							formatMoment(Date.parse(last.end_time)),
-							last.end_lsn,
-						)
-					: pitr.steps.replay(
-							pitr.targetTime(shown.date, time?.slice(11, 19) ?? "", offset),
-						),
+				timeline === undefined
+					? replay
+					: [...replay, pitr.steps.onTimeline(timeline)],
 		},
 		{
 			key: "start",
@@ -449,6 +541,7 @@ function Form({
 								options={forks}
 								value={chosen}
 								onChange={choose}
+								hint={pitr.chooseTimeline}
 							/>
 						)}
 						<div className="flex flex-col gap-2">
@@ -462,7 +555,7 @@ function Form({
 								value={kind}
 								onValueChange={(next) => next && setKind(next as typeof kind)}
 							>
-								{(["latest", "time"] as const).map((value) => (
+								{(["latest", "time", "advanced"] as const).map((value) => (
 									<ToggleGroupItem
 										key={value}
 										value={value}
@@ -519,6 +612,57 @@ function Form({
 						{problem && (
 							<FieldMessage id={`${id}-problem`}>{problem}</FieldMessage>
 						)}
+						{kind === "advanced" && (
+							<RadioGroup
+								aria-label={pitr.target.kindLabel}
+								value={variant}
+								onValueChange={(next) => setVariant(next as Variant)}
+								className="gap-2"
+							>
+								<OptionRow
+									id={`${id}-lsn`}
+									value="lsn"
+									title={pitr.target.lsn}
+								/>
+								{variant === "lsn" && (
+									<TextField
+										unlabelled
+										label={pitr.target.lsn}
+										value={lsn}
+										onChange={(value) => setLsn(value.trim())}
+										problem={lsnProblem}
+									/>
+								)}
+								<OptionRow
+									id={`${id}-name`}
+									value="name"
+									title={pitr.target.name}
+								/>
+								{variant === "name" && (
+									<TextField
+										unlabelled
+										label={pitr.target.name}
+										value={name ?? ""}
+										onChange={setName}
+										hint={pitr.nameHint}
+										problem={nameProblem}
+									/>
+								)}
+								<OptionRow
+									id={`${id}-immediate`}
+									value="immediate"
+									title={pitr.target.immediate}
+								/>
+							</RadioGroup>
+						)}
+						{optional && (
+							<TimelineSelect
+								options={usable}
+								value={manual}
+								onChange={setManual}
+								auto={pitr.serverLine}
+							/>
+						)}
 						{recovery === undefined ? (
 							<div aria-hidden className="flex flex-col gap-4">
 								<Skeleton className="h-10 w-full" />
@@ -527,7 +671,7 @@ function Form({
 							</div>
 						) : last === undefined ? (
 							<p className="text-sm text-muted-foreground">{pitr.nothingYet}</p>
-						) : !decided ? null : (
+						) : !seen ? null : (
 							<RecoveryRanges
 								ranges={list}
 								selected={selected}
@@ -564,7 +708,7 @@ function Form({
 								/>
 							</div>
 						)}
-						{kind === "time" ? (
+						{kind !== "latest" ? (
 							<div className="flex flex-col gap-2">
 								<Label id={`${id}-reach`}>{pitr.onReach}</Label>
 								<RadioGroup

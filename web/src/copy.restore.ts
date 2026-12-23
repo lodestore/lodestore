@@ -273,7 +273,30 @@ export const restore = {
 		chooseTimeline:
 			"Two timelines continue after a fork. Choose the one to restore.",
 		restoreTo: "Restore to",
-		target: { latest: "Latest", time: "A moment in time" },
+		target: {
+			latest: "Latest",
+			time: "A moment in time",
+			advanced: "Advanced",
+			kindLabel: "Advanced target",
+			lsn: "WAL position (LSN)",
+			name: "Restore point",
+			immediate: "End of the base backup",
+		},
+		serverLine: "Chosen by the server",
+		lsnInvalid: "Enter a WAL position like 3/A7000028.",
+		lsnOutside: "This WAL position is outside the recovery window.",
+		nameInvalid: "Enter a name of up to 63 bytes.",
+		nameHint:
+			"PostgreSQL looks for this name while it restores and stops at the first match after the base backup. If the WAL doesn't have it, the job fails.",
+		targetText: {
+			latest: "the latest archived WAL",
+			immediate: "the end of the base backup",
+			lsn: (lsn: string) => `WAL position ${lsn}`,
+			name: (name: string) => `restore point ${name}`,
+		},
+		errors: {
+			pitr_target_in_gap: "This target is in a gap of the recovery window.",
+		},
 		date: "Date",
 		time: "Time",
 		zone: "Zone",
@@ -369,6 +392,7 @@ export const restore = {
 				{ mono: lsn },
 				".",
 			],
+			onTimeline: (tli: number) => ` Follows timeline ${tli}.`,
 			start: (port: Seg[], promote: boolean): Seg[] => [
 				"Starts PostgreSQL on ",
 				...port,
