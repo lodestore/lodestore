@@ -524,6 +524,16 @@ impl Cluster {
             .filter(|pid| *pid > 0)
     }
 
+    /// Ends every process of the copy at once, for a disk that is filling up:
+    /// a shutdown would let the record being replayed, which may copy a whole
+    /// database, be written to its end. `stop` still has to follow.
+    pub async fn kill(&self) {
+        let _ = self
+            .systemd
+            .ctl(&["kill", "--signal=SIGKILL", &self.unit])
+            .await;
+    }
+
     /// Stops the unit and forgets its failure, keeping every file. Success
     /// means systemd says nothing of it runs.
     pub async fn stop(&self) -> Result<(), String> {

@@ -347,7 +347,7 @@ impl QueryError {
 
 /// A refused login. libpq prints no SQLSTATE for a failed connection, so
 /// this matches the English server messages.
-fn login_refused(stderr: &[u8]) -> bool {
+pub(crate) fn login_refused(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
     [
         "authentication failed",

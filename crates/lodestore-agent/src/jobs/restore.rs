@@ -36,6 +36,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::fetch::{FetchError, Fetchers, PackAccess, PackFetcher, Span, coalesce};
 use super::image_plan::GrpcImagePlan;
+use super::pg_pitr::{self, PitrOptions};
 use super::{JobCtx, ProgressCell, ct_restore, db_restore, failed, now_ms, vm_restore};
 use crate::config::AgentSettings;
 use crate::shared_channel::SharedChannel;
@@ -147,6 +148,8 @@ pub struct RestoreOptions {
     pub allow_in_place: bool,
     /// Free space a restore of a container snapshot's files leaves.
     pub space_reserve: SpaceReserve,
+    /// How a restore of a PostgreSQL cluster is run.
+    pub pitr: PitrOptions,
 }
 
 impl Default for RestoreOptions {
@@ -157,6 +160,7 @@ impl Default for RestoreOptions {
             roots: Vec::new(),
             allow_in_place: false,
             space_reserve: SpaceReserve::DEFAULT,
+            pitr: PitrOptions::default(),
         }
     }
 }
@@ -1109,6 +1113,9 @@ pub async fn execute_with<P: PlanSource, F: PackFetcher>(
     }
     if let Some(Target::Guest(guest)) = &spec.target {
         return ct_restore::run(ctx, spec, guest, plan, fetch, options).await;
+    }
+    if let Some(Target::Postgres(target)) = &spec.target {
+        return pg_pitr::run(ctx, spec, target, plan, fetch, options).await;
     }
     let prepared = match Prepared::new(spec, options).and_then(|p| p.check_empty().map(|()| p)) {
         Ok(p) => p,
