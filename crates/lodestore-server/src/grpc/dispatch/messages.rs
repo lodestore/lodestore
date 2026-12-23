@@ -700,7 +700,10 @@ async fn apply_finished(
     } else {
         non_empty(&f.error_code)
     };
-    let error_message = refusal.clone().or_else(|| non_empty(&f.error_message));
+    let mut error_message = refusal.clone().or_else(|| non_empty(&f.error_message));
+    if asked_cluster.is_some() {
+        error_message = error_message.map(|text| crate::jobs::pg_pitr::plain_text(&text));
+    }
     let verify_state =
         (snapshot_id.is_some() && matches!(outcome, "succeeded" | "warnings")).then_some("pending");
     let done = sqlx::query(
@@ -713,7 +716,7 @@ async fn apply_finished(
     .bind(outcome)
     .bind(&snapshot_id)
     .bind(non_empty(&f.parent_id))
-    .bind(stats)
+    .bind(&stats)
     .bind(i64::from(f.incomplete))
     .bind(clamp(f.errors_total))
     .bind(clamp(f.warnings_total))
@@ -740,6 +743,18 @@ async fn apply_finished(
             .is_some();
         if own_final {
             state.registry.clear_issued(job_id);
+            // the job was given up, but the copy it started may run: the report names it
+            if f.restore.as_ref().is_some_and(|r| r.pitr.is_some()) && asked_cluster.is_some() {
+                sqlx::query(
+                    "UPDATE jobs SET stats_json = $1 WHERE id = $2 AND host_id = $3 \
+                     AND state = 'interrupted' AND stats_json IS NULL",
+                )
+                .bind(&stats)
+                .bind(job_id)
+                .bind(agent_id)
+                .execute(&state.db.pool)
+                .await?;
+            }
         }
         return Ok(own_final);
     }

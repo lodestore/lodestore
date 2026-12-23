@@ -1369,7 +1369,21 @@ function pitrOutcome(job: JobDetail, info: PgPitrInfo): Outcome {
 		case "cancelled":
 			return { title: c.cancelled, after };
 		case "interrupted":
-			return { title: c.interrupted, text: c.interruptedText, after };
+			return {
+				title: c.interrupted,
+				text: result
+					? [
+							job.error_code === "agent_restarted"
+								? c.interruptedText
+								: c.reportedLate,
+							result.state === "paused" && c.paused,
+							result.state === "promoted" && c.promoted,
+						]
+							.filter(Boolean)
+							.join(" ")
+					: c.unknownCopy(job.hostname, `lodestore-pitr-${job.id.slice(-12)}`),
+				after,
+			};
 		case "not_started":
 			return {
 				title: c.didNotStart,

@@ -2729,6 +2729,78 @@ describe("PostgreSQL cluster restore job page", () => {
 		expect(screen.queryByText(/is stopped/)).toBeNull();
 	});
 
+	const lost = {
+		id: "01a2a4c5-3bca-7039-b7ef-3f9c1a7be204",
+		state: "interrupted",
+		error_code: "interrupted",
+		error_message: "The agent lost track of the job.",
+	} as const;
+
+	it.each([
+		[
+			{ state: "paused" },
+			"The server lost contact with the agent during this restore. The agent reported the copy later. Paused. The data is read-only until you promote it.",
+		],
+		[
+			{ state: "promoted" },
+			"The server lost contact with the agent during this restore. The agent reported the copy later. Open for writes.",
+		],
+		[
+			{ state: "running" },
+			"The server lost contact with the agent during this restore. The agent reported the copy later.",
+		],
+	] as const)(
+		"names the copy an interrupted restore left ($state)",
+		async (result, text) => {
+			mockJob(makePitr(lost, {}, result));
+			await openJob();
+
+			const heading = await screen.findByRole("heading", {
+				name: "The restore was interrupted",
+			});
+			expect(heading.nextElementSibling?.textContent).toBe(text);
+			expect(screen.getByRole("alert")).toHaveTextContent(
+				"PostgreSQL is still running. Stop it before you remove the files.",
+			);
+			expect(commands()).toEqual([STOP, REMOVE]);
+			expect(screen.getByText("Stop first")).toBeVisible();
+		},
+	);
+
+	it("says that the copy of an interrupted restore ended", async () => {
+		mockJob(makePitr(lost, {}, { state: "stopped", stop_command: null }));
+		await openJob();
+
+		expect(await screen.findByText(/^PostgreSQL is stopped\./)).toBeVisible();
+		expect(screen.queryByRole("alert")).toBeNull();
+		expect(commands()).toEqual([REMOVE]);
+	});
+
+	it("says that the agent stopped only when the agent says so", async () => {
+		const own = { ...lost, error_code: "agent_restarted" };
+		mockJob(makePitr(own, {}, { state: "running" }));
+		await openJob();
+
+		expect(
+			await screen.findByText("The agent stopped while this restore ran."),
+		).toBeVisible();
+		expect(commands()).toEqual([STOP, REMOVE]);
+	});
+
+	it("sends to the unit when nobody knows what an interrupted restore left", async () => {
+		mockJob(makePitr(lost, {}, null));
+		await openJob();
+
+		const heading = await screen.findByRole("heading", {
+			name: "The restore was interrupted",
+		});
+		expect(heading.nextElementSibling?.textContent).toBe(
+			"The server doesn't know what became of the copy, and PostgreSQL may still run on db-01. Look for its unit there: systemctl status lodestore-pitr-3f9c1a7be204",
+		);
+		expect(screen.queryByText(/agent stopped/)).toBeNull();
+		expect(commands()).toEqual([]);
+	});
+
 	it.each([
 		["a promote job", { action: "promote" }],
 		["a Latest job", { target_kind: "latest", target_value: null }],

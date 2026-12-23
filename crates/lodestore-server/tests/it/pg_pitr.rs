@@ -26,6 +26,7 @@ use lodestore_server::catalog::pg_chain::{self, BackupRow, BaseFacts, Derived, W
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::db::now_ms;
 use lodestore_server::grpc::dispatch::janitor_once;
+use lodestore_server::grpc::dispatch::messages::interrupt;
 use lodestore_server::maintenance::attest::verify::repo_locks;
 use prost::Message;
 use serde_json::{Value, json};
@@ -1382,6 +1383,89 @@ async fn pg_pitr_reports_the_copy_with_the_commands_of_the_server() {
                 "[{name}] {shown} {done}"
             );
         }
+        env.pg.ts.stop().await;
+    }
+}
+
+/// Characters that reorder or hide the text around them.
+const HIDDEN: &str = "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\
+                      \u{2066}\u{2067}\u{2068}\u{2069}";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_text_of_the_agent_can_not_be_reordered() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let mut agent = env.agent().await;
+        let job = env.started(&mut agent).await;
+        let report = PgPitrResult {
+            state: PgPitrState::Stopped as i32,
+            log_tail: format!("LOG:  a{HIDDEN}b\n\tc"),
+            ..Default::default()
+        };
+        let AgentBody::JobFinished(mut finished) = ended(&job, JobOutcome::Failed, report) else {
+            unreachable!()
+        };
+        finished.error_code = "pitr_start_failed".to_owned();
+        finished.error_message = format!("a{HIDDEN}\u{1b}b\nc");
+        agent.send(AgentBody::JobFinished(finished)).await;
+
+        let done = env.wait_job(&job, "state", "failed").await;
+        assert_eq!(done["error_message"], "ab\nc", "[{name}]");
+        assert_eq!(done["restore_result"]["pitr"]["log_tail"], "LOG:  ab\n\tc");
+        env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_pitr_a_late_report_of_an_interrupted_restore_names_the_copy() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut env = env(&backend).await;
+        stream(&mut env).await;
+        let mut agent = env.agent().await;
+        let job = env.started(&mut agent).await;
+        env.wait_job(&job, "state", "running").await;
+        interrupt(env.pg.ts.state(), &env.pg.host.id, &job)
+            .await
+            .unwrap();
+        let lost = env.wait_job(&job, "state", "interrupted").await;
+        assert_eq!(lost["restore_result"], Value::Null, "[{name}]");
+
+        let report = |state: PgPitrState| PgPitrResult {
+            port: 15432,
+            state: state as i32,
+            ..Default::default()
+        };
+        let late = report(PgPitrState::Paused);
+        agent.send(ended(&job, JobOutcome::Succeeded, late)).await;
+        let known = wait_until(Duration::from_secs(10), || async {
+            env.job(&job).await["restore_result"] != Value::Null
+        })
+        .await;
+        let done = env.job(&job).await;
+        assert!(known, "[{name}] {done}");
+        let pitr = &done["restore_result"]["pitr"];
+        let unit = format!("lodestore-pitr-{}", &job[job.len() - 12..]);
+        assert_eq!(pitr["state"], "paused", "[{name}]");
+        assert_eq!(pitr["stop_command"], format!("systemctl stop {unit}"));
+        for field in ["state", "error_code", "error_message", "finished_at"] {
+            assert_eq!(done[field], lost[field], "[{name}] {field}");
+        }
+
+        // a second report changes nothing, nor does one of a job that has ended
+        let again = report(PgPitrState::Stopped);
+        agent.send(ended(&job, JobOutcome::Succeeded, again)).await;
+        let next = env.started(&mut agent).await;
+        env.wait_job(&next, "state", "running").await;
+        assert_eq!(env.job(&job).await, done, "[{name}]");
+        env.set_state(&next, "cancelled").await;
+        let after = report(PgPitrState::Paused);
+        agent.send(ended(&next, JobOutcome::Succeeded, after)).await;
+        let last = env.started(&mut agent).await;
+        env.wait_job(&last, "state", "running").await;
+        assert_eq!(env.job(&next).await["restore_result"], Value::Null);
         env.pg.ts.stop().await;
     }
 }

@@ -16,6 +16,7 @@ use lodestore_format::pb;
 use lodestore_format::pg_chain::{ChainFacts, Gap, Target, TargetPlan, TargetRefusal, plan_target};
 use lodestore_format::pg_physical::Lsn;
 use lodestore_format::source;
+use lodestore_format::store::probe::is_invisible_format;
 use lodestore_policy::jiff::Timestamp;
 use lodestore_policy::jiff::civil::DateTime;
 use lodestore_proto::agent::v1::restore_spec::Target as SpecTarget;
@@ -342,12 +343,17 @@ pub fn pitr_result(report: &PgPitrResult, job_id: &str, record: &PgPitrRecord) -
     }
 }
 
-/// The end of a log, without control characters other than line breaks and tabs.
+/// Text of the agent without what could reorder or hide a part of it: control characters other
+/// than line breaks and tabs, direction overrides and characters of no width.
+pub fn plain_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !(c.is_control() || is_invisible_format(c)) || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// The end of a log as [`plain_text`].
 fn clip_log_tail(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect();
+    let clean = plain_text(raw);
     let clean = clean.trim_end_matches('\n');
     let tail = &clean[clean.ceil_char_boundary(clean.len().saturating_sub(MAX_LOG_TAIL))..];
     match tail.rmatch_indices('\n').nth(MAX_LOG_LINES - 1) {
