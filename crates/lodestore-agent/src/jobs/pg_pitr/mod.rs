@@ -45,6 +45,9 @@ const LOG_KEPT: usize = 64 << 10;
 /// What replay may write between two checks of the free space: the copy is
 /// stopped this far above the reserve, so that the reserve itself stays free.
 pub const SPACE_HEADROOM: u64 = 512 << 20;
+// shortcut: what replay writes between two checks has to fit into the
+// headroom, about 2 GB/s; a quota on the folder would be the hard limit.
+const SPACE_POLL: Duration = Duration::from_millis(100);
 
 /// How a point-in-time restore is run beyond what the spec says.
 #[derive(Debug, Clone)]
@@ -244,6 +247,9 @@ impl Job<'_> {
                 Ok(done)
             }
             Err((code, message)) => {
+                if code == "pitr_no_space" {
+                    watch.cluster.kill().await;
+                }
                 watch.stop(result).await;
                 Err(failed(done, code, message))
             }
@@ -371,7 +377,7 @@ fn utc_minute(seconds: i64) -> String {
 /// Returns once the free space is down to the reserve. It has a timer of its
 /// own: a query that hangs must not delay it.
 async fn watch_space(dir: &PitrDir, o: &PitrOptions) -> String {
-    let mut tick = tokio::time::interval(o.poll);
+    let mut tick = tokio::time::interval(o.poll.min(SPACE_POLL));
     loop {
         tick.tick().await;
         if let Err(e) = dir.check_space(o.reserve, SPACE_HEADROOM) {

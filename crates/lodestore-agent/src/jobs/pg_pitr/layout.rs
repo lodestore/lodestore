@@ -21,7 +21,8 @@ use lodestore_format::pg_physical::{
 use lodestore_format::source::{self, SourceKey};
 use lodestore_proto::agent::v1::restore_spec::Target;
 use lodestore_proto::agent::v1::{
-    JobFinished, JobOutcome, PgPitrAction, PgPitrTarget, PgPitrTargetKind, RestoreSpec,
+    JobFinished, JobOutcome, PgPitrAction, PgPitrResult, PgPitrState, PgPitrTarget,
+    PgPitrTargetKind, RestoreSpec,
 };
 use prost::Message;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -252,11 +253,25 @@ async fn preflight_below(
         )
     })?;
     check_place(top, &dir, &account)?;
-    let port = choose_port(target.port, host.first_port, host.taken_ports)?;
-    let needs_waldump = target.kind() == PgPitrTargetKind::Latest;
-    let bin = pg_server_bin(host.clients, target.major, needs_waldump)
-        .await
-        .map_err(|e| refuse(e.code(), &e.to_string()))?;
+    let programs = async {
+        let port = choose_port(target.port, host.first_port, host.taken_ports)?;
+        let needs_waldump = target.kind() == PgPitrTargetKind::Latest;
+        let bin = pg_server_bin(host.clients, target.major, needs_waldump)
+            .await
+            .map_err(|e| refuse(e.code(), &e.to_string()))?;
+        Ok::<_, Refused>((port, bin))
+    };
+    // From here on the job says which folder it did not restore into.
+    let (port, bin) = programs.await.map_err(|mut refused| {
+        refused.restore.get_or_insert_default().pitr = Some(PgPitrResult {
+            directory: dir.display().to_string(),
+            port: target.port,
+            timeline: target.timeline,
+            state: PgPitrState::NotStarted as i32,
+            ..Default::default()
+        });
+        refused
+    })?;
     tracing::info!(major = bin.major, dir = %bin.dir.display(), "PostgreSQL programs chosen");
     Ok(Place {
         dir,
@@ -1179,6 +1194,12 @@ mod tests {
         }
 
         async fn run(&self, target: &PgPitrTarget) -> Result<Place, (String, String)> {
+            self.preflight(target)
+                .await
+                .map_err(|r| (r.error_code, r.error_message))
+        }
+
+        async fn preflight(&self, target: &PgPitrTarget) -> Result<Place, Refused> {
             let roots = [self.top.join("pitr")];
             let host = Host {
                 systemd: &self.systemd,
@@ -1189,9 +1210,7 @@ mod tests {
                 clients: &self.clients,
                 account: &self.account,
             };
-            preflight_below(&self.top, target, &host)
-                .await
-                .map_err(|r| (r.error_code, r.error_message))
+            preflight_below(&self.top, target, &host).await
         }
 
         async fn refused(&self, target: &PgPitrTarget) -> (String, String) {
@@ -1232,6 +1251,11 @@ mod tests {
             ..target(&bed.dir())
         };
         assert_eq!(bed.refused(&busy).await.0, "pitr_port_in_use");
+        // The folder had passed its check by then.
+        let refused = bed.preflight(&busy).await.unwrap_err();
+        let result = refused.restore.and_then(|r| r.pitr).unwrap();
+        assert_eq!(result.directory, busy.directory);
+        assert_eq!(result.state(), PgPitrState::NotStarted);
 
         let latest = PgPitrTarget {
             kind: PgPitrTargetKind::Latest as i32,
