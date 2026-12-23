@@ -2382,6 +2382,15 @@ fn plan_announced_line_cases() {
         let asked = fx.plan(&[], Some(1), latest()).unwrap();
         assert_eq!(asked.files, plan.files, "announced by {what}");
     }
+    // Asked for before it has a segment, the new line ends before the fork.
+    let mut fx = line(20);
+    history(&mut fx);
+    let gap = gap_of(fx.plan(&[], Some(2), latest()), "a line without files");
+    assert_eq!(gap.name, walfile_name(2, 12, SEG));
+    for target in [Target::Lsn(at(7, 0)), latest_past((2, 12))] {
+        let plan = fx.plan(&[], Some(2), target).unwrap();
+        assert_eq!(plan.files, names(1, 5..=11));
+    }
     // The line is known to go on, though its segment cannot be used.
     let mut fx = line(12);
     history(&mut fx);
