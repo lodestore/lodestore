@@ -374,6 +374,8 @@ A [restore to a moment](/docs/guides/postgresql-pitr/#restoring-to-a-moment) sta
 
 **What comes from the backup and runs on the target.** The copy starts with the configuration of the source. The agent overrides the archive, replication, network, directory and logging settings and removes `include` lines, but it keeps the rest, among them `shared_preload_libraries` and `session_preload_libraries`. A setting can name a library by path, also one inside the restored folder. A paused copy runs the server and those libraries. A copy that is opened for writes also runs what is stored in the database: jobs of `pg_cron`, triggers, functions, foreign servers.
 
+**A pause that turns into a promotion.** PostgreSQL can pause only while hot standby is active. When it is not at the target, which happens when a transaction with more than 64 subtransactions was open, PostgreSQL ignores the pause and opens the copy for writes. The agent sees this when it next asks the copy, normally within about a second and later if the copy is slow to answer, stops the copy and fails the job with `pitr_left_recovery`. Until then the copy is writable, and background workers such as `pg_cron` can act, also on other systems. Pause lowers this risk but does not exclude it.
+
 **What confines the copy.** It runs as `postgres` in a transient systemd unit with `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp` and `NoNewPrivileges`. Only its folder is writable, and the state folder of the agent is hidden. Before the download and again before the start, the agent starts a probe unit with the same settings and refuses the restore unless its mount table shows that nothing else is writable (`pitr_confinement_unavailable`, as in most LXC guests). The parent folders of the restore folder belong to root, and the agent opens the log of the copy itself before PostgreSQL starts. `archive_mode` is off and `listen_addresses` is `localhost`.
 
 **What the confinement does not close.** It protects files, and it is not a sandbox against hostile code:
@@ -385,6 +387,10 @@ A [restore to a moment](/docs/guides/postgresql-pitr/#restoring-to-a-moment) sta
 Replaying WAL does not by itself run functions or triggers. A preload library does run.
 
 **A hostile backup.** Whoever controls the source cluster, or could write its files before the base backup, controls what the copy runs. Restore a cluster whose source you do not trust on a host where no other PostgreSQL cluster runs.
+
+**A server that is taken over.** The agent checks no signature on the backup it is told to restore. The server sends the list of files, the manifest, the links and the keys; the agent checks each chunk against its id with the key from the server, and compares the cluster and the major version with the manifest from the server. This finds damage, not a forgery by the server. A compromised server is therefore not limited to the hostile backups that exist: it can most likely compose one of its own, and so run code of its choosing as `postgres` in the confined copy, with everything the confinement does not close. This applies to every host with systemd, the server programs of PostgreSQL and an agent with `pg_pitr_v1`, unless the host forbids it.
+
+**How to forbid it on a host.** Set `restore: { allowed_restore_roots: [] }` in `/etc/lodestore/agent.yaml`. The agent then refuses every point-in-time restore with `pitr_directory_not_allowed`, whoever asks for it, and the server cannot change the file. An empty list also forbids restoring files into a new folder. To keep that, list `/var/lib/lodestore/restore` alone: it lies in the state folder of the agent, where no cluster is ever restored.
 
 **The log tail.** The job keeps the last lines of the PostgreSQL log, at most 50 lines and 16 KiB. Error messages of PostgreSQL can contain names, paths and values. Everyone who can read the job sees them, including a token with `jobs:read`.
 

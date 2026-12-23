@@ -221,7 +221,7 @@ The job page shows these commands with the folder, the port and the unit of the 
 
 The commands to connect and to promote use the role `postgres`. If your cluster has no such role, give your superuser with `-U`. Nothing removes the folder for you.
 
-**Before you open a copy for writes**, remember that it is your production data with your production settings. Jobs of `pg_cron` start to run, and triggers or functions that reach out through foreign servers or `dblink` can reach the real systems: the copy accepts connections only from its own host, but nothing stops it from connecting out. A restore to Latest always opens the copy for writes.
+**Before you open a copy for writes**, remember that it is your production data with your production settings. Jobs of `pg_cron` start to run, and triggers or functions that reach out through foreign servers or `dblink` can reach the real systems: the copy accepts connections only from its own host, but nothing stops it from connecting out. A restore to Latest always opens the copy for writes. **Pause** can fail to hold it back: if PostgreSQL cannot pause at the target (`pitr_left_recovery` [below](#when-the-job-fails)), it opens the copy, and jobs of `pg_cron` can run for about a second until the agent stops it. If that must not happen, restore on a host that cannot reach the real systems.
 
 The copy is **not started again after a reboot** of the host, and no command of Lodestore starts it again. The files stay in the folder. Take a new restore, and take out of a copy what you need to keep, for example with `pg_dump`.
 
@@ -240,7 +240,7 @@ The copy is **not started again after a reboot** of the host, and no command of 
 - `archive_mode` is off, it replicates to and from nothing, and it listens only on `localhost` and on a socket in `<folder>/run`. It has its own `pg_hba.conf`: the socket is open to `postgres` and root without a password, TCP from the host itself needs a `scram-sha-256` password.
 - It starts with `shared_buffers = 128MB`. Its tablespaces are placed inside the folder.
 
-The copy and a production cluster on the same host run as the same account, so the confinement is not a sandbox against hostile code in a backup: see the [threat model](/docs/security/threat-model/#point-in-time-restore-of-postgresql).
+The copy and a production cluster on the same host run as the same account, so the confinement is not a sandbox against hostile code in a backup: see the [threat model](/docs/security/threat-model/#point-in-time-restore-of-postgresql). A Lodestore server that is taken over can start such a restore too, most likely with a backup of its own making. On a host that is never meant to be a target, forbid it with [`allowed_restore_roots: []`](/docs/install/binary/#restoring-on-the-host).
 
 Two things to know about the data:
 
@@ -307,7 +307,7 @@ A refusal before the download leaves nothing behind. After that, the copy is sto
 | `pitr_target_not_reached` | No transaction was committed after the chosen moment, or there is no restore point of that name | Take an earlier moment or Latest; check the name |
 | `pitr_settings_too_low` | `max_connections` or a similar limit was raised on the source after the base backup | Restore with Promote, or to a target after a later base backup |
 | `pitr_tablespace_outside` | The WAL creates a tablespace outside the folder | Choose a moment before it, or after the next base backup |
-| `pitr_left_recovery` | PostgreSQL did not pause at the target, which happens when a transaction with more than 64 subtransactions was open | Restore with Promote, or to a target after a later base backup |
+| `pitr_left_recovery` | PostgreSQL did not pause at the target, which happens when a transaction with more than 64 subtransactions was open. The copy was open for writes until the agent stopped it, normally about a second | Restore with Promote, or to a target after a later base backup |
 | `pitr_role_refused` | The target was reached, but the agent cannot sign in to the copy to check it | Name a superuser of the source cluster in `databases.postgres` of `agent.yaml` on the target host, for the port of the source. A port that was set only on the command line of `postgres` (`-p`) is not seen: the agent then takes the role given for 5432 |
 | `pitr_stalled` | Replay made no progress for 10 minutes, or for 30 minutes while it was finishing. Also when PostgreSQL paused, but the copy answered no query of the agent for 10 minutes, so the pause could not be confirmed, and when the log of the copy grew faster than the agent could read it | Check the disk and the log, then start again |
 
