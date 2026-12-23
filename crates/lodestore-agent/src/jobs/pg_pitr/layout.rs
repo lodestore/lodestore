@@ -859,6 +859,8 @@ fn check_parent(meta: &Metadata, path: &Path, account: &Account) -> Result<(), R
             "can be written by its group or by others",
         ));
     }
+    // shortcut: supplementary groups and ACLs are not looked at, so a folder
+    // passable only through them is refused; read them if a host needs it.
     let pass = if meta.uid() == account.uid {
         0o100
     } else if meta.gid() == account.gid {
