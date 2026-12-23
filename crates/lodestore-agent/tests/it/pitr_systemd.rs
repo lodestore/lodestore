@@ -10,13 +10,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use lodestore_agent::Paths;
+use lodestore_agent::identity::{AgentConfig, Identity, Trust, TrustMode};
+use lodestore_agent::jobs::JobHub;
 use lodestore_agent::jobs::pg_pitr::launch::{
     Cluster, Launch, STOP_WITHIN, Systemd, confinement_args, probe, unit_name,
 };
 use lodestore_agent::jobs::pg_pitr::record::{
-    PitrRecord, PitrRecords, RECORD_VERSION, stop_unfinished,
+    PitrRecord, PitrRecords, Proved, RECORD_VERSION, stop_unfinished,
 };
+use lodestore_agent::{NetOptions, Paths, RunArgs};
+use lodestore_proto::agent::v1::{JobFinished, JobOutcome, PgPitrResult, PgPitrState, RestoreSpec};
+use tokio_util::sync::CancellationToken;
 
 use crate::db_pg::newest_bin;
 use crate::update_systemd::{StopOnDrop, systemd_root};
@@ -731,6 +735,8 @@ async fn pitr_systemd_unfinished_record_stops_the_copy() {
         unit: bed.launch.unit.clone(),
         dir: bed.launch.dir.clone(),
         port: bed.port,
+        proved: None,
+        reported: false,
     };
     records.write(&record).unwrap();
     let cluster = Cluster::start(&bed.launch).await.unwrap();
@@ -752,4 +758,258 @@ async fn pitr_systemd_unfinished_record_stops_the_copy() {
     assert_eq!(stop_unfinished(&paths).await, []);
     assert!(cluster.running().await);
     cluster.stop().await.unwrap();
+}
+
+const AGENT_ID: &str = "agent-test";
+
+fn agent_paths(bed: &Bed) -> Paths {
+    Paths {
+        config_dir: bed.base.path().join("etc"),
+        state_dir: bed.launch.hidden.clone(),
+    }
+}
+
+/// The record the job of `n` writes before it starts the copy of `bed`.
+fn record_of(bed: &Bed, n: u64, proved: Option<Proved>) -> PitrRecord {
+    PitrRecord {
+        v: RECORD_VERSION,
+        job_id: job_id(n),
+        unit: unit_name(&job_id(n)).unwrap(),
+        dir: bed.launch.dir.clone(),
+        port: bed.port,
+        proved,
+        reported: false,
+    }
+}
+
+fn proof() -> Proved {
+    Proved {
+        reached_lsn: "0/3000060".into(),
+        reached_time: "2026-12-23T10:00:00.000000+00:00".into(),
+        timeline: 1,
+        state: PgPitrState::Paused as i32,
+    }
+}
+
+/// What a dead agent leaves of a restore: stored as running, never reported.
+fn job_left_running(paths: &Paths, n: u64) {
+    let hub = JobHub::open(paths, AGENT_ID).unwrap();
+    let (running, started) = std::sync::mpsc::channel();
+    hub.start_restore_with(job_id(n), RestoreSpec::default(), move |_, _| {
+        running.send(()).unwrap();
+        loop {
+            std::thread::park();
+        }
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+/// Starts the agent as the host does, and stops it once it is up.
+async fn restart_agent(paths: &Paths) {
+    let sockets = tempfile::tempdir().unwrap();
+    let socket = sockets.path().join("agent.sock");
+    AgentConfig {
+        grpc_address: "127.0.0.1:1".into(),
+        server_name: "localhost".into(),
+        trust: Trust {
+            mode: TrustMode::System,
+            ca_sha256: None,
+            ca_bundle: None,
+        },
+    }
+    .save(paths)
+    .unwrap();
+    Identity {
+        agent_id: AGENT_ID.into(),
+        repository_id: "test".into(),
+        issued_at: 0,
+        expires_at: i64::MAX / 2,
+    }
+    .save(paths)
+    .unwrap();
+    fs::write(
+        paths.agent_yaml(),
+        format!(
+            "socket: {}\nwal:\n  spool_dir: {}\n",
+            socket.display(),
+            paths.state_dir.join("wal-spool").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(paths.agent_yaml(), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let shutdown = CancellationToken::new();
+    let agent = tokio::spawn(lodestore_agent::run(RunArgs {
+        paths: paths.clone(),
+        net: NetOptions::default(),
+        heartbeat: Duration::from_secs(15),
+        shutdown: shutdown.clone(),
+    }));
+    // The socket opens after what was left behind is dealt with.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        assert!(!agent.is_finished(), "the agent ended");
+        assert!(Instant::now() < deadline, "the agent does not come up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    shutdown.cancel();
+    agent.await.unwrap().unwrap();
+}
+
+/// What the agent will report of the job of `n`.
+fn report(paths: &Paths, n: u64) -> JobFinished {
+    let reports = JobHub::open(paths, AGENT_ID).unwrap().reports();
+    let report = reports.into_iter().find(|r| r.job_id == job_id(n));
+    report.and_then(|r| r.finished).expect("a finished job")
+}
+
+fn pitr_result(done: &JobFinished) -> PgPitrResult {
+    let result = done.restore.as_ref().and_then(|r| r.pitr.clone());
+    result.expect("a result of a point-in-time restore")
+}
+
+/// The job of `n` ended as the restart of the agent ends one that had proved
+/// nothing.
+fn assert_interrupted(done: &JobFinished) {
+    assert_eq!(
+        (done.outcome, done.error_code.as_str()),
+        (JobOutcome::Interrupted as i32, "agent_restarted"),
+        "{}",
+        done.error_message
+    );
+}
+
+fn assert_proved(done: &JobFinished, bed: &Bed, state: PgPitrState) {
+    assert_eq!(
+        done.outcome,
+        JobOutcome::Succeeded as i32,
+        "{}",
+        done.error_message
+    );
+    let proof = proof();
+    assert_eq!(
+        pitr_result(done),
+        PgPitrResult {
+            directory: bed.dir().into(),
+            port: bed.port.into(),
+            timeline: proof.timeline,
+            state: state as i32,
+            reached_lsn: proof.reached_lsn,
+            reached_time: proof.reached_time,
+            log_tail: String::new(),
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_agent_start_leaves_a_proved_copy_alone() {
+    if !systemd_root() {
+        return;
+    }
+    let proved = Bed::new("/var/lib", 11);
+    let other = Bed::new("/var/lib", 12);
+    let paths = agent_paths(&proved);
+    let records = PitrRecords::new(&paths);
+    job_left_running(&paths, 11);
+    records
+        .write(&record_of(&proved, 11, Some(proof())))
+        .unwrap();
+    // A record that proved nothing, next to it.
+    records.write(&record_of(&other, 12, None)).unwrap();
+    Cluster::start(&other.launch).await.unwrap();
+    let cluster = Cluster::start(&proved.launch).await.unwrap();
+    proved.wait_answers();
+    let pid = cluster.main_pid().await.expect("the copy has a main PID");
+    let mut session = proved
+        .psql_command(&["SELECT pg_sleep(300)"])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let asleep = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while proved.query(asleep) != "1" {
+        assert!(Instant::now() < deadline, "the session did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    restart_agent(&paths).await;
+
+    assert_eq!(cluster.main_pid().await, Some(pid));
+    assert_eq!(proved.query(asleep), "1");
+    assert!(session.try_wait().unwrap().is_none(), "the session ended");
+    assert!(!other.cluster().running().await);
+    assert_eq!(records.load_all(), []);
+    assert_proved(&report(&paths, 11), &proved, PgPitrState::Paused);
+    cluster.stop().await.unwrap();
+    let _ = session.wait();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_agent_start_stops_a_copy_that_proved_nothing() {
+    if !systemd_root() {
+        return;
+    }
+    let bed = Bed::new("/var/lib", 13);
+    let paths = agent_paths(&bed);
+    let records = PitrRecords::new(&paths);
+
+    // Killed during replay.
+    job_left_running(&paths, 13);
+    records.write(&record_of(&bed, 13, None)).unwrap();
+    let cluster = Cluster::start(&bed.launch).await.unwrap();
+    bed.wait_answers();
+    restart_agent(&paths).await;
+    assert!(!cluster.running().await);
+    assert_eq!(records.load_all(), []);
+    let done = report(&paths, 13);
+    assert_interrupted(&done);
+    let result = pitr_result(&done);
+    assert_eq!(result.state(), PgPitrState::Stopped);
+    assert_eq!(result.directory, bed.dir());
+    assert_eq!(result.port, u32::from(bed.port));
+    for kept in ["data", "wal", "postgres.log"] {
+        assert!(bed.launch.dir.join(kept).exists(), "{kept}");
+    }
+
+    // Killed after the record and before `postgres` was started.
+    job_left_running(&paths, 14);
+    records.write(&record_of(&bed, 14, None)).unwrap();
+    restart_agent(&paths).await;
+    assert_eq!(records.load_all(), []);
+    let done = report(&paths, 14);
+    assert_interrupted(&done);
+    assert_eq!(pitr_result(&done).state(), PgPitrState::Stopped);
+
+    // Killed before there was anything to record.
+    job_left_running(&paths, 15);
+    restart_agent(&paths).await;
+    let done = report(&paths, 15);
+    assert_interrupted(&done);
+    assert_eq!(done.restore, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root and systemd as PID 1"]
+async fn pitr_systemd_agent_start_reports_a_proved_copy_a_reboot_ended() {
+    if !systemd_root() {
+        return;
+    }
+    let bed = Bed::new("/var/lib", 16);
+    let paths = agent_paths(&bed);
+    let records = PitrRecords::new(&paths);
+    job_left_running(&paths, 16);
+    records.write(&record_of(&bed, 16, Some(proof()))).unwrap();
+    let cluster = Cluster::start(&bed.launch).await.unwrap();
+    bed.wait_answers();
+    // A restart of the host leaves no transient unit.
+    cluster.stop().await.unwrap();
+
+    restart_agent(&paths).await;
+
+    assert!(!cluster.running().await, "the agent started the copy");
+    assert_eq!(records.load_all(), []);
+    assert_proved(&report(&paths, 16), &bed, PgPitrState::Stopped);
+    assert!(bed.launch.dir.join("data/PG_VERSION").exists());
 }

@@ -1,12 +1,14 @@
 //! What the agent keeps about a restored cluster it has not reported on:
 //! written before `postgres` starts, so that an agent that died in between
-//! finds the copy and stops it.
+//! finds the copy, and stops it unless it had proved its target.
 
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 use super::launch::{Cluster, Systemd, plain_path, unit_name};
 use crate::Paths;
@@ -24,9 +26,31 @@ pub struct PitrRecord {
     pub unit: String,
     pub dir: PathBuf,
     pub port: u16,
+    /// Set before the job is reported as done: such a copy is the user's.
+    pub proved: Option<Proved>,
+    /// The job is reported and the copy still has to be stopped.
+    pub reported: bool,
+}
+
+/// What a copy had proved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proved {
+    pub reached_lsn: String,
+    pub reached_time: String,
+    pub timeline: u32,
+    /// The `PgPitrState` it was proved in.
+    pub state: i32,
 }
 
 impl PitrRecord {
+    pub(super) fn cluster(&self, systemd: &Systemd) -> Cluster {
+        Cluster {
+            unit: self.unit.clone(),
+            dir: self.dir.clone(),
+            systemd: systemd.clone(),
+        }
+    }
+
     /// Whether `systemctl` may be told anything on the word of this record.
     fn valid(&self) -> bool {
         self.v == RECORD_VERSION
@@ -150,37 +174,47 @@ fn read(path: &Path) -> io::Result<PitrRecord> {
     Ok(record)
 }
 
-/// A record found at start and whether its cluster is stopped now.
+/// How long the start of the agent gives one record; all run at once.
+const START_WITHIN: Duration = Duration::from_secs(60);
+
+/// A record found at start and whether systemd says its unit has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unfinished {
     pub record: PitrRecord,
     pub stopped: bool,
 }
 
-/// Stops the cluster of every record, for the start of the agent. The records
-/// stay until the caller has reported them; one whose cluster could not be
-/// stopped says so, and trying again is up to the caller.
+/// Stops the cluster of every record that had proved nothing, for the start of
+/// the agent; a proved copy is only asked about. The records stay until the
+/// caller has reported them; one whose cluster could not be stopped says so,
+/// and trying again is up to the caller.
 pub async fn stop_unfinished(paths: &Paths) -> Vec<Unfinished> {
     stop_each(paths, &Systemd::default()).await
 }
 
 async fn stop_each(paths: &Paths, systemd: &Systemd) -> Vec<Unfinished> {
-    let mut found = Vec::new();
+    let mut passes = JoinSet::new();
     for record in PitrRecords::new(paths).load_all() {
-        let cluster = Cluster {
-            unit: record.unit.clone(),
-            dir: record.dir.clone(),
-            systemd: systemd.clone(),
-        };
-        let stopped = cluster.stop().await;
-        if let Err(e) = &stopped {
-            tracing::warn!(error = %e, unit = record.unit, "cannot stop a restored cluster left behind");
-        }
-        found.push(Unfinished {
-            record,
-            stopped: stopped.is_ok(),
+        let cluster = record.cluster(systemd);
+        passes.spawn(async move {
+            let pass = async {
+                if record.proved.is_some() {
+                    return cluster.ended().await;
+                }
+                let stopped = cluster.stop().await;
+                if let Err(e) = &stopped {
+                    tracing::warn!(error = %e, unit = record.unit, "cannot stop a restored cluster left behind");
+                }
+                stopped.is_ok()
+            };
+            let stopped = tokio::time::timeout(START_WITHIN, pass)
+                .await
+                .unwrap_or(false);
+            Unfinished { record, stopped }
         });
     }
+    let mut found = passes.join_all().await;
+    found.sort_by(|a, b| a.record.job_id.cmp(&b.record.job_id));
     found
 }
 
@@ -189,7 +223,10 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
+    use lodestore_proto::agent::v1::PgPitrState;
+
     use super::*;
+    use crate::jobs::JobHub;
 
     fn paths(root: &Path) -> Paths {
         Paths {
@@ -205,6 +242,8 @@ mod tests {
             unit: format!("lodestore-pitr-{n:012x}"),
             dir: format!("/var/lib/lodestore-pitr/{n:012x}").into(),
             port: 5499,
+            proved: None,
+            reported: false,
         }
     }
 
@@ -304,6 +343,62 @@ mod tests {
         let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
         let other = |call: &str| !call.ends_with(&record(9).unit);
         assert_eq!(calls.lines().find(|c| other(c)), None, "{calls}");
+    }
+
+    #[tokio::test]
+    async fn a_proved_copy_is_only_asked_about() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        let proved = PitrRecord {
+            proved: Some(Proved {
+                reached_lsn: "0/3000060".into(),
+                reached_time: String::new(),
+                timeline: 1,
+                state: 2,
+            }),
+            ..record(1)
+        };
+        records.write(&proved).unwrap();
+        records.write(&record(2)).unwrap();
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "active")).await;
+        let stopped: Vec<_> = found.iter().map(|u| (&u.record, u.stopped)).collect();
+        assert_eq!(stopped, [(&proved, false), (&record(2), false)]);
+        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        let stops: Vec<&str> = calls.lines().filter(|c| c.starts_with("stop ")).collect();
+        assert_eq!(stops, [format!("stop {}", record(2).unit)]);
+
+        // Ended, by a restart of the host.
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "inactive")).await;
+        assert!(found.iter().all(|u| u.stopped), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_cannot_be_stopped_at_start_is_reported_as_running() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let records = PitrRecords::new(&paths);
+        let job = record(1).job_id;
+        // A dead agent: its job is stored as running and never reports.
+        let (running, started) = std::sync::mpsc::channel();
+        let (_keep, parked) = std::sync::mpsc::channel::<()>();
+        JobHub::open(&paths, "agent-test")
+            .unwrap()
+            .start_restore_with(job.clone(), Default::default(), move |_, _| {
+                running.send(()).unwrap();
+                let _ = parked.recv();
+            });
+        started.recv().unwrap();
+        records.write(&record(1)).unwrap();
+
+        let found = stop_each(&paths, &fake_systemctl(root.path(), "deactivating")).await;
+        let hub = JobHub::open_after(&paths, "agent-test", &found).unwrap();
+
+        let done = hub.reports().pop().unwrap().finished.unwrap();
+        assert_eq!(done.error_code, "agent_restarted");
+        let result = done.restore.unwrap().pitr.unwrap();
+        assert_eq!(result.state(), PgPitrState::Running);
+        assert!(records.load(&job).unwrap().reported);
     }
 
     #[tokio::test]

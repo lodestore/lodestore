@@ -24,6 +24,7 @@ use tokio::sync::Notify;
 use crate::db::DbJobs;
 use crate::db::recovery::{self, JobState, Records};
 use crate::discovery::Discovery;
+use crate::jobs::pg_pitr::record::{PitrRecords, Unfinished};
 use crate::shared_channel::SharedChannel;
 use crate::socket::StdinHeader;
 use crate::{AgentError, NetOptions, Paths};
@@ -286,7 +287,26 @@ impl JobHub {
         agent_id: &str,
         tick: Duration,
     ) -> Result<Arc<JobHub>, AgentError> {
+        Self::open_over(paths, agent_id, tick, &[])
+    }
+
+    /// `open` for the start of the agent, told what `stop_unfinished` found.
+    pub fn open_after(
+        paths: &Paths,
+        agent_id: &str,
+        left: &[Unfinished],
+    ) -> Result<Arc<JobHub>, AgentError> {
+        Self::open_over(paths, agent_id, SAMPLE_TICK, left)
+    }
+
+    fn open_over(
+        paths: &Paths,
+        agent_id: &str,
+        tick: Duration,
+        left: &[Unfinished],
+    ) -> Result<Arc<JobHub>, AgentError> {
         let store = JobStore::open(paths.jobs_dir())?;
+        let restored = PitrRecords::new(paths);
         let records = Records::new(paths);
         let mut jobs = HashMap::new();
         for mut record in store.load_all() {
@@ -299,11 +319,20 @@ impl JobHub {
                 .map_or(0, |e| e.seq)
                 .max(record.last_event_seq);
             let mut finished = record.finished().filter(|_| record.state == FINISHED);
+            let mut saved = true;
             if finished.is_none() {
+                let cluster = restored.load(&record.job_id);
                 let found = records.load(&record.job_id);
-                let mut interrupted = match &found {
-                    Some(found) => recovery::finished_for(found, seq),
-                    None => JobFinished {
+                let mut interrupted = match (&cluster, &found) {
+                    (Some(cluster), _) => {
+                        // Without word of its unit a copy is not called stopped.
+                        let stopped = left
+                            .iter()
+                            .any(|u| u.record.job_id == record.job_id && u.stopped);
+                        pg_pitr::finished_for(cluster, stopped, seq)
+                    }
+                    (None, Some(found)) => recovery::finished_for(found, seq),
+                    (None, None) => JobFinished {
                         outcome: JobOutcome::Interrupted as i32,
                         error_code: "agent_restarted".into(),
                         error_message: "the agent stopped while the job was running".into(),
@@ -318,6 +347,7 @@ impl JobHub {
                 record.set_finished(&interrupted);
                 if let Err(e) = store.save(&record) {
                     tracing::warn!(job_id = %record.job_id, error = %e, "cannot store the interrupted job");
+                    saved = false;
                 }
                 // Only a repair that ended lets the record go; without an
                 // outcome it stays for the repair loop.
@@ -327,6 +357,10 @@ impl JobHub {
                     tracing::warn!(job_id = %found.job_id, error = %e, "cannot remove a database restore record");
                 }
                 finished = Some(interrupted);
+            }
+            // Also for a job that was stored and not settled.
+            if let Some(done) = finished.as_ref().filter(|_| saved) {
+                pg_pitr::settle(paths, &record.job_id, done);
             }
             jobs.insert(
                 record.job_id.clone(),
@@ -341,6 +375,13 @@ impl JobHub {
                     progress: None,
                 },
             );
+        }
+        // A record whose job is gone is settled all the same.
+        for found in left {
+            if !jobs.contains_key(&found.record.job_id) {
+                let done = pg_pitr::finished_for(&found.record, found.stopped, 0);
+                pg_pitr::settle(paths, &found.record.job_id, &done);
+            }
         }
         Ok(Arc::new(JobHub {
             paths: paths.clone(),
@@ -444,10 +485,12 @@ impl JobHub {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn persist(&self, record: &JobRecord) {
-        if let Err(e) = self.store.save(record) {
+    fn persist(&self, record: &JobRecord) -> bool {
+        let saved = self.store.save(record);
+        if let Err(e) = &saved {
             tracing::warn!(job_id = %record.job_id, error = %e, "cannot store the job state");
         }
+        saved.is_ok()
     }
 
     pub fn reports(&self) -> Vec<JobReport> {
@@ -689,6 +732,8 @@ impl JobHub {
         R: FnOnce(JobCtx, RestoreSpec) + Send + 'static,
     {
         if let Some(ctx) = self.accept(&job_id, KIND_RESTORE, None) {
+            // Not a point-in-time restore: the flag holds back the repair of
+            // dump restores, which it never touches, and it runs for hours.
             let db = matches!(spec.target, Some(restore_spec::Target::Database(_)));
             ctx.shared.db.store(db, Ordering::Relaxed);
             self.spawn_task(ctx, "restore", move |ctx| run(ctx, spec));
@@ -1052,7 +1097,11 @@ impl JobHub {
         finished.last_event_seq = e.seq;
         finished.finished_at_ms = now_ms();
         e.progress = None;
+        let restore = e.record.kind == KIND_RESTORE;
         if e.forget {
+            if restore {
+                pg_pitr::settle(&self.paths, id, &finished);
+            }
             st.jobs.remove(id);
             self.store.remove(id);
             return;
@@ -1060,7 +1109,10 @@ impl JobHub {
         e.record.state = FINISHED.into();
         e.record.last_event_seq = e.seq;
         e.record.set_finished(&finished);
-        self.persist(&e.record);
+        // Before the report leaves: a record goes only once that is stored.
+        if self.persist(&e.record) && restore {
+            pg_pitr::settle(&self.paths, id, &finished);
+        }
         e.finished = Some(finished.clone());
         let last = progress_of(id, &e.shared.progress, 0, 0, None);
         st.out.push_back(message(AgentBody::JobProgress(last)));
@@ -1497,6 +1549,46 @@ mod tests {
         );
         assert_eq!(hub.job_state("wal-1"), JobState::Live);
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_point_in_time_restore_holds_backups_off_but_not_the_wal() {
+        let (_tmp, dir) = tempdir();
+        let hub = JobHub::open(&paths_in(&dir), "agent-test").unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let spec = RestoreSpec {
+            target: Some(restore_spec::Target::Postgres(Default::default())),
+            ..Default::default()
+        };
+        hub.start_restore_with("pitr-1".into(), spec, move |_, _| {
+            let _ = held.recv();
+        });
+        assert!(
+            !hub.db_job_running(),
+            "the repair of dump restores must not wait for it"
+        );
+        let answer = |id: &str| {
+            hub.outbound().into_iter().find_map(|m| match m.body? {
+                AgentBody::JobAccepted(a) if a.job_id == id => Some(String::new()),
+                AgentBody::JobRejected(r) if r.job_id == id => Some(r.code),
+                _ => None,
+            })
+        };
+        hub.assign("file-1".into(), JobSpec::default());
+        assert_eq!(answer("file-1").as_deref(), Some("busy"));
+        assert!(
+            hub.start_created_job("wal-1".into(), KIND_WAL, JobSpec::default(), |_| {}),
+            "a WAL job starts during the restore"
+        );
+
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while hub.job_state("pitr-1") == JobState::Live {
+            assert!(Instant::now() < until, "the restore did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        hub.assign("file-1".into(), JobSpec::default());
+        assert_eq!(answer("file-1").as_deref(), Some(""));
     }
 
     #[test]
