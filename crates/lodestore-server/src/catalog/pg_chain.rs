@@ -1526,10 +1526,10 @@ pub struct WindowSummary {
     /// The bases retention never forgets, see [`bases_to_keep`]; `None` keeps all of them.
     #[serde(deserialize_with = "Option::deserialize")]
     pub keep_bases: Option<Vec<u32>>,
-    /// Whether the stream had snapshots the server had not read, see [`unread_snapshots`]: what
+    /// Since when the stream has snapshots the server has not read, see [`unread_snapshots`]: what
     /// the window misses may only not be read yet.
     #[serde(default)]
-    pub facts_unread: bool,
+    pub unread_since: Option<i64>,
     #[serde(skip)]
     pub facts_version: i64,
     /// When `chain_gap` was first seen.
@@ -1650,7 +1650,7 @@ pub async fn refresh_window(
     sysid: u64,
 ) -> anyhow::Result<WindowSummary> {
     let version = stream_version(state, repository_id, host_id, sysid).await?;
-    let facts_unread = unread_snapshots(state, repository_id, host_id, sysid).await? > 0;
+    let unread = unread_snapshots(state, repository_id, host_id, sysid).await? > 0;
     let (facts, index) = load_chain(state, repository_id, host_id, sysid).await?;
     let window = window_of(&facts);
     let chain_gap = chain_gap(&facts, &window);
@@ -1677,14 +1677,17 @@ pub async fn refresh_window(
     .bind(&text)
     .fetch_optional(&state.db.pool)
     .await?;
-    let kept = match before {
+    let (kept, unread_before) = match before {
         Some(row) => {
-            serde_json::from_str::<WindowSummary>(&row.try_get::<String, _>("summary_json")?)
-                .ok()
+            let was: Option<WindowSummary> =
+                serde_json::from_str(&row.try_get::<String, _>("summary_json")?).ok();
+            let unread_before = was.as_ref().and_then(|was| was.unread_since);
+            let kept = was
                 .and_then(|was| was.chain_gap)
-                .zip(row.try_get::<Option<i64>, _>("gap_seen_at")?)
+                .zip(row.try_get::<Option<i64>, _>("gap_seen_at")?);
+            (kept, unread_before)
         }
-        None => None,
+        None => (None, None),
     };
     let gap_seen_at = chain_gap.as_ref().map(|gap| match kept {
         Some((was, at)) if (was.tli, was.after_lsn) == (gap.tli, gap.after_lsn) => at,
@@ -1696,7 +1699,7 @@ pub async fn refresh_window(
         bases,
         chain_gap,
         keep_bases,
-        facts_unread,
+        unread_since: unread.then(|| unread_before.unwrap_or(now)),
         facts_version: version,
         gap_seen_at,
     };

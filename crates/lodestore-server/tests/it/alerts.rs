@@ -3051,6 +3051,49 @@ mod chain {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn alerts_wal_chain_gap_is_not_hidden_for_good_by_an_unread_snapshot() {
+        for backend in backends() {
+            let mut pg = Pg::start(&backend).await;
+            let name = backend.name();
+            pg.base(3, 1, now_ms() - 3 * HOUR).await;
+            let end = (start_in(3), start_in(3) + 0x200);
+            pg.wal(1, &[3, 4, 5], &[end]).await;
+            let lost = pg.wal(1, &[6, 7], &[]).await;
+            pg.wal(1, &[8, 9], &[]).await;
+            let pool = pg.ts.state().db.pool.clone();
+            let mut tx = pool.begin().await.unwrap();
+            pg_chain::drop_facts(&mut tx, &pg.repo, &lost)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            a_minute_later(&pg).await;
+            firing(&pg).await;
+            seen_long_ago(&pg).await;
+            assert!(firing(&pg).await.is_empty(), "[{name}] it may be read yet");
+            for (ago, expected) in [(59, &[][..]), (61, &["wal_chain_gap"])] {
+                let row = sqlx::query("SELECT summary_json FROM pg_windows")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let text: String = row.try_get("summary_json").unwrap();
+                let mut summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert!(summary["unread_since"].is_i64(), "[{name}] {summary}");
+                summary["unread_since"] = (now_ms() - ago * MINUTE).into();
+                sqlx::query("UPDATE pg_windows SET summary_json = $1")
+                    .bind(summary.to_string())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                // a new computation keeps the time
+                a_minute_later(&pg).await;
+                assert_eq!(firing(&pg).await, expected, "[{name}] {ago} minutes");
+            }
+            pg.ts.stop().await;
+        }
+    }
+
     /// A WAL file of the cluster, written past the catalog's writer, with `byte` as its contents.
     async fn raw_wal_row(pg: &Pg, snapshot: &str, segno: u64, byte: u8) {
         sqlx::query(

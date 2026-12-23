@@ -463,7 +463,7 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
             && let Ok(number) = sysid.parse::<u64>()
         {
             let left = pg_chain::unread_snapshots(state, &repository_id, &host_id, number).await?;
-            if left == 0 && summary.facts_unread && refreshed < MAX_WINDOW_REFRESHES {
+            if (left > 0) != summary.unread_since.is_some() && refreshed < MAX_WINDOW_REFRESHES {
                 refreshed += 1;
                 match refresh_window(state, &repository_id, &host_id, number).await {
                     Ok(fresh) => summary = fresh,
@@ -472,7 +472,11 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
                     }
                 }
             }
-            unread = left > 0 || summary.facts_unread;
+            // a snapshot that can never be read must not hide a gap for good
+            unread = match summary.unread_since {
+                Some(since) => left == 0 || now_ms.saturating_sub(since) <= window_ms,
+                None => left > 0,
+            };
         }
         let key = (host_id.clone(), format!("postgres-wal/{sysid}"));
         let newest = summary
