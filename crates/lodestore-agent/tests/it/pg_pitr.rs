@@ -56,11 +56,13 @@ mod real {
     impl Source {
         /// With a superuser `postgres`, as a packaged cluster has one.
         fn new() -> Source {
-            Source::with(&["CREATE ROLE postgres SUPERUSER LOGIN"])
+            Source::with(|pg| {
+                pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
+            })
         }
 
         /// `before` runs before the base backup.
-        fn with(before: &[&str]) -> Source {
+        fn with(before: impl FnOnce(&TempPg)) -> Source {
             let dir = dir_in_var_lib("lodestore-pitr-source");
             let (archive, space) = (dir.path().join("archive"), dir.path().join("ts"));
             let stage = dir.path().join("stage");
@@ -83,45 +85,8 @@ mod real {
             ));
             run("CREATE TABLE t (x int) TABLESPACE ts");
             let oid = run("SELECT oid FROM pg_tablespace WHERE spcname = 'ts'");
-            for sql in before {
-                run(sql);
-            }
-            let (uid, gid) = pg.account_ids().unwrap();
-            let status = Command::new(newest_bin().join("pg_basebackup"))
-                .arg("-h")
-                .arg(&pg.socket_dir)
-                .args(["-p", &pg.port.to_string(), "-U", &pg.account])
-                .args(["--checkpoint=fast", "--wal-method=none", "-D"])
-                .arg(stage.join("data"))
-                .arg("-T")
-                .arg(format!(
-                    "{}={}",
-                    space.display(),
-                    stage.join("tablespaces").join(&oid).display()
-                ))
-                .env_clear()
-                .env("LC_ALL", "C")
-                .current_dir("/")
-                .uid(uid)
-                .gid(gid)
-                .status()
-                .unwrap();
-            assert!(status.success(), "pg_basebackup failed");
-            // A snapshot keeps no link, and the map at its root.
-            fs::remove_file(stage.join("data/pg_tblspc").join(&oid)).unwrap();
-            fs::write(
-                stage.join("tablespace_map"),
-                format!("{oid} {}\n", space.display()),
-            )
-            .unwrap();
-
-            let manifest = fs::read_to_string(stage.join("data/backup_manifest")).unwrap();
-            let base_stop = manifest
-                .split_once("\"End-LSN\": \"")
-                .and_then(|(_, rest)| rest.split_once('"'))
-                .expect("a WAL range in the manifest")
-                .0
-                .to_string();
+            before(&pg);
+            let base_stop = base_backup(&pg, &stage, &space, &oid);
 
             run("INSERT INTO t VALUES (1), (2), (3)");
             let mark = run("SELECT pg_current_wal_insert_lsn()");
@@ -212,6 +177,46 @@ mod real {
                 walk(&entry.unwrap().path(), seen);
             }
         }
+    }
+
+    /// A base backup of `pg` into `stage`, laid out as a snapshot holds one;
+    /// where it ended.
+    fn base_backup(pg: &TempPg, stage: &Path, space: &Path, oid: &str) -> String {
+        let (uid, gid) = pg.account_ids().unwrap();
+        let status = Command::new(newest_bin().join("pg_basebackup"))
+            .arg("-h")
+            .arg(&pg.socket_dir)
+            .args(["-p", &pg.port.to_string(), "-U", &pg.account])
+            .args(["--checkpoint=fast", "--wal-method=none", "-D"])
+            .arg(stage.join("data"))
+            .arg("-T")
+            .arg(format!(
+                "{}={}",
+                space.display(),
+                stage.join("tablespaces").join(oid).display()
+            ))
+            .env_clear()
+            .env("LC_ALL", "C")
+            .current_dir("/")
+            .uid(uid)
+            .gid(gid)
+            .status()
+            .unwrap();
+        assert!(status.success(), "pg_basebackup failed");
+        // A snapshot keeps no link, and the map at its root.
+        fs::remove_file(stage.join("data/pg_tblspc").join(oid)).unwrap();
+        fs::write(
+            stage.join("tablespace_map"),
+            format!("{oid} {}\n", space.display()),
+        )
+        .unwrap();
+        let manifest = fs::read_to_string(stage.join("data/backup_manifest")).unwrap();
+        manifest
+            .split_once("\"End-LSN\": \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .expect("a WAL range in the manifest")
+            .0
+            .to_string()
     }
 
     fn account() -> Account {
@@ -807,8 +812,21 @@ mod real {
     /// of a `Source`.
     mod job {
         use std::net::TcpListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use lodestore_agent::db::{ClientRoots, DbJobs};
+        use lodestore_agent::jobs::pg_pitr::SPACE_HEADROOM;
+        use lodestore_format::fs::restore::SpaceReserve;
+        use lodestore_format::pg_chain::{
+            BackupEndFact, BaseFact, BatchFact, ChainFacts, HistoryFact, SegmentFact, plan_target,
+        };
+        use lodestore_format::pg_physical::{
+            WalName, parse_backup_file, parse_backup_label, parse_history, parse_long_page_header,
+            parse_pg_time, parse_wal_name,
+        };
 
         use lodestore_agent::identity::Paths;
         use lodestore_agent::jobs::JobHub;
@@ -858,6 +876,12 @@ mod real {
             _stop: (StopOnDrop, StopOnDrop),
             source: &'a Source,
             base: tempfile::TempDir,
+            /// The base backup and the WAL the job restores.
+            stage: PathBuf,
+            /// Where the client programs of PostgreSQL are looked for, when
+            /// not on this system.
+            clients: Option<ClientRoots>,
+            unit: String,
             job_id: String,
             paths: Paths,
             target: PgPitrTarget,
@@ -912,7 +936,10 @@ mod real {
                 target.stop_lsn = source.base_stop.clone();
                 target.min_end_lsn = match kind {
                     PgPitrTargetKind::Lsn => source.mark.clone(),
-                    PgPitrTargetKind::Latest => Lsn(segment_start(&source.tail) + 1).to_string(),
+                    PgPitrTargetKind::Latest => {
+                        let last = segments(&source.stage().join("wal")).pop().unwrap();
+                        Lsn(segment_start(&last) + 1).to_string()
+                    }
                     _ => source.base_stop.clone(),
                 };
                 target.time = source.between.clone();
@@ -935,6 +962,9 @@ mod real {
                     _stop: stop,
                     source,
                     base,
+                    stage: source.stage(),
+                    clients: None,
+                    unit,
                     job_id,
                     paths,
                     target,
@@ -990,7 +1020,7 @@ mod real {
                 fetching: impl FnOnce(&mut StoreFetcher),
             ) -> Run {
                 const ROOTS: [&str; 4] = ["data", "tablespaces", "wal", "tablespace_map"];
-                let stage = self.source.stage();
+                let stage = self.stage.clone();
                 let fx = Fx::of(|src| {
                     fs::create_dir_all(src).unwrap();
                     let status = Command::new("cp")
@@ -1012,6 +1042,11 @@ mod real {
                 let options = self.options.clone();
                 let hub =
                     JobHub::open_with_tick(&self.paths, "pitr", Duration::from_millis(20)).unwrap();
+                if let Some(clients) = &self.clients {
+                    let mut db = DbJobs::system();
+                    db.clients = clients.clone();
+                    hub.set_db(db);
+                }
                 hub.start_restore_with(self.job_id.clone(), spec, move |ctx, spec| {
                     run_restore_with(&ctx, spec, plan, fetch, &options)
                 });
@@ -1054,6 +1089,29 @@ mod real {
                 result
             }
 
+            /// The job failed with `code`, the copy does not run and its
+            /// files and log are kept.
+            fn refused_and_kept(&self, run: &Run, code: &str) -> String {
+                let message = self.refused(run, code);
+                let state = command(&[
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "ActiveState",
+                    "--value",
+                    &self.unit,
+                ]);
+                assert!(matches!(state.as_str(), "inactive" | "failed"), "{state}");
+                let running = Command::new("pgrep")
+                    .args(["-f", "--", &format!("-D {}/data", self.dir().display())])
+                    .output()
+                    .unwrap();
+                assert!(!running.status.success(), "the copy runs");
+                assert!(self.dir().join("data").is_dir());
+                assert!(self.dir().join("postgres.log").is_file());
+                message
+            }
+
             fn refused(&self, run: &Run, code: &str) -> String {
                 assert_eq!(run.done.outcome, JobOutcome::Failed as i32);
                 assert_eq!(
@@ -1072,7 +1130,41 @@ mod real {
             (part(8) * 256 + part(16)) * SEGMENT
         }
 
+        /// The segments in `wal`, in the order of their names.
+        fn segments(wal: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(wal)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.len() == 24)
+                .collect();
+            names.sort();
+            names
+        }
+
         impl Source {
+            /// Closes the segment in use and adds it, and those before it, to
+            /// the stage.
+            fn close_segment(&self) -> String {
+                let run = |sql: &str| self.pg.psql("postgres", sql);
+                // A segment without a record is never closed.
+                run("SELECT pg_logical_emit_message(false, 'close', '')");
+                let last = run("SELECT pg_walfile_name(pg_current_wal_insert_lsn())");
+                run("SELECT pg_switch_wal()");
+                self.stage_wal_up_to(&last);
+                last
+            }
+
+            /// Two more segments, each with records far into it.
+            fn write_two_segments(&self) -> (String, String) {
+                let run = |sql: &str| self.pg.psql("postgres", sql);
+                run("SELECT pg_switch_wal()");
+                let insert = "INSERT INTO t SELECT generate_series(100, 40000)";
+                run(insert);
+                let middle = self.close_segment();
+                run(insert);
+                (middle, self.close_segment())
+            }
+
             /// Adds to the WAL of the stage what the source archived up to the
             /// segment `last`.
             fn stage_wal_up_to(&self, last: &str) {
@@ -1161,8 +1253,11 @@ mod real {
             // The last file is full, and its last record goes on in a file
             // that was never archived.
             let full = source.fill_to_the_end();
-            let mut bed = JobBed::new(&source, 3, PgPitrTargetKind::Latest, PgPitrAction::Promote);
-            bed.target.min_end_lsn = Lsn(segment_start(&full) + 1).to_string();
+            let bed = JobBed::new(&source, 3, PgPitrTargetKind::Latest, PgPitrAction::Promote);
+            assert_eq!(
+                bed.target.min_end_lsn,
+                Lsn(segment_start(&full) + 1).to_string()
+            );
             let result = bed.succeeded(&bed.run().await);
             assert_eq!(result.state(), PgPitrState::Promoted);
             assert_eq!(bed.rows(result.port), "1,2,3,4,5,6");
@@ -1316,6 +1411,557 @@ mod real {
             let conf = fs::read_to_string(bed.dir().join("data/postgresql.auto.conf")).unwrap();
             assert!(conf.contains(&format!("\nport = '{port}'\n")), "{conf}");
             assert_eq!(bed.query(result.port, "SHOW port"), port.to_string());
+        }
+
+        /// Changes bytes a megabyte into the file `name` of the restored WAL.
+        fn corrupt(src: &Path, name: &str) {
+            let path = src.join("wal").join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[1 << 20..(1 << 20) + 64].fill(0xAB);
+            fs::write(path, bytes).unwrap();
+        }
+
+        fn two_segments_bed<'a>(source: &'a Source, n: u64) -> JobBed<'a> {
+            JobBed::new(source, n, PgPitrTargetKind::Latest, PgPitrAction::Promote)
+        }
+
+        /// Recovery ran out of WAL before the end of the archive.
+        fn assert_short(bed: &JobBed, run: &Run) {
+            let message = bed.refused_and_kept(run, "pitr_short_recovery");
+            let result = bed.result(run);
+            assert_eq!(result.state(), PgPitrState::Stopped);
+            assert!(message.contains(&result.reached_lsn), "{message}");
+            let reached = Lsn::parse(&result.reached_lsn).unwrap();
+            assert!(reached < Lsn::parse(&bed.target.min_end_lsn).unwrap());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_corrupted_middle_file() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let (middle, _) = source.write_two_segments();
+            let bed = two_segments_bed(&source, 11);
+            let run = bed.run_with(|src| corrupt(src, &middle), |_| {}).await;
+            assert_short(&bed, &run);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_corrupted_last_file() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let (_, last) = source.write_two_segments();
+            let bed = two_segments_bed(&source, 12);
+            let run = bed.run_with(|src| corrupt(src, &last), |_| {}).await;
+            let message = bed.refused_and_kept(&run, "pitr_short_recovery");
+            assert!(message.contains(&last), "{message}");
+            assert_eq!(bed.result(&run).state(), PgPitrState::NotStarted);
+            assert_eq!(bed.log(), "", "postgres was started");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_missing_last_file() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let (_, last) = source.write_two_segments();
+            let bed = two_segments_bed(&source, 13);
+            let run = bed
+                .run_with(
+                    |src| fs::remove_file(src.join("wal").join(&last)).unwrap(),
+                    |_| {},
+                )
+                .await;
+            assert_short(&bed, &run);
+            let message = &run.done.error_message;
+            assert!(message.contains(&bed.target.min_end_lsn), "{message}");
+        }
+
+        /// A copy of the base of `source`, recovered with `recovery` and
+        /// promoted, with a row 7 of its own; the folder of its archive.
+        fn fork(source: &Source, recovery: &str) -> (tempfile::TempDir, PathBuf) {
+            let dir = dir_in_var_lib("lodestore-pitr-fork");
+            let path = |rel: &str| dir.path().join(rel);
+            let (archive, data) = (path("archive"), path("data"));
+            chown(dir.path(), Some(65534), Some(65534)).unwrap();
+            fs::create_dir(&archive).unwrap();
+            chown(&archive, Some(65534), Some(65534)).unwrap();
+            let stage = source.stage();
+            for (from, to) in [
+                ("data", "data"),
+                (&format!("tablespaces/{}", source.oid), "space"),
+            ] {
+                command(&[
+                    "cp",
+                    "-a",
+                    stage.join(from).to_str().unwrap(),
+                    path(to).to_str().unwrap(),
+                ]);
+            }
+            fs::write(
+                data.join("tablespace_map"),
+                format!("{} {}\n", source.oid, path("space").display()),
+            )
+            .unwrap();
+            chown(data.join("tablespace_map"), Some(65534), Some(65534)).unwrap();
+            fs::write(data.join("recovery.signal"), "").unwrap();
+            let conf = data.join("postgresql.auto.conf");
+            let old = fs::read_to_string(&conf).unwrap();
+            fs::write(
+                &conf,
+                format!(
+                    "{old}restore_command = 'cp {}/%f %p'\n{recovery}\
+                     recovery_target_action = 'promote'\n\
+                     archive_mode = 'on'\narchive_command = 'cp %p {}/%f'\n",
+                    source.dir.path().join("archive").display(),
+                    archive.display(),
+                ),
+            )
+            .unwrap();
+            let port = (port_base() + 90).to_string();
+            let pg_ctl = |args: &[&str]| {
+                let status = Command::new(newest_bin().join("pg_ctl"))
+                    .arg("-D")
+                    .arg(&data)
+                    .args(args)
+                    .env_clear()
+                    .env("LC_ALL", "C")
+                    .env("PATH", "/usr/bin:/bin")
+                    .current_dir("/")
+                    .uid(65534)
+                    .gid(65534)
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                let log = fs::read_to_string(path("log")).unwrap_or_default();
+                assert!(status.success(), "pg_ctl {args:?}\n{log}");
+            };
+            let options = format!(
+                "-p {port} -c listen_addresses= -c max_prepared_transactions=5 \
+                 -c unix_socket_directories={}",
+                dir.path().display()
+            );
+            pg_ctl(&[
+                "-w",
+                "-l",
+                path("log").to_str().unwrap(),
+                "-o",
+                &options,
+                "start",
+            ]);
+            let run = |sql: &str| {
+                command(&[
+                    "runuser",
+                    "-u",
+                    &source.pg.account,
+                    "--",
+                    newest_bin().join("psql").to_str().unwrap(),
+                    "-XqAt",
+                    "-h",
+                    dir.path().to_str().unwrap(),
+                    "-p",
+                    &port,
+                    "-U",
+                    &source.pg.account,
+                    "-d",
+                    "postgres",
+                    "-c",
+                    sql,
+                ])
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while run("SELECT pg_is_in_recovery()") != "f" {
+                assert!(Instant::now() < deadline, "the fork does not promote");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            run("INSERT INTO t VALUES (7)");
+            let last = run("SELECT pg_walfile_name(pg_current_wal_lsn())");
+            run("SELECT pg_switch_wal()");
+            wait_archived(&archive.join(last));
+            pg_ctl(&["-m", "fast", "stop"]);
+            (dir, archive)
+        }
+
+        /// What the archives `dirs` hold, and the base in `stage`, as the
+        /// server knows them.
+        fn facts(stage: &Path, dirs: &[&Path]) -> ChainFacts {
+            let label = fs::read(stage.join("data/backup_label")).unwrap();
+            let label = parse_backup_label(&label, Some(SEGMENT)).unwrap();
+            let mut facts = ChainFacts {
+                seg_size: SEGMENT,
+                batches: vec![BatchFact {
+                    id: 1,
+                    time_cap_ms: i64::MAX,
+                }],
+                bases: vec![BaseFact {
+                    id: 1,
+                    start_lsn: label.start_lsn,
+                    start_tli: label.start_tli,
+                    checkpoint_lsn: label.checkpoint_lsn,
+                    time_ms: label.start_time_ms.unwrap(),
+                    complete: true,
+                }],
+                ..Default::default()
+            };
+            for entry in dirs.iter().flat_map(|dir| fs::read_dir(dir).unwrap()) {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                let digest = [u8::try_from(facts.segments.len() % 250).unwrap(); 32];
+                match parse_wal_name(name.as_bytes(), SEGMENT) {
+                    Some(WalName::Segment { tli, segno }) => facts.segments.push(SegmentFact {
+                        tli,
+                        segno,
+                        page_tli: parse_long_page_header(&fs::read(&path).unwrap())
+                            .unwrap()
+                            .tli,
+                        digest,
+                        mtime_ms: label.start_time_ms.unwrap() + 1000,
+                        batch: 1,
+                    }),
+                    Some(WalName::History { tli }) => facts.histories.push(HistoryFact {
+                        tli,
+                        digest,
+                        entries: parse_history(&fs::read(path).unwrap(), tli).unwrap(),
+                        batch: 1,
+                    }),
+                    Some(WalName::Backup { .. }) => {
+                        let file = parse_backup_file(&fs::read(path).unwrap(), Some(SEGMENT));
+                        let file = file.unwrap();
+                        if file.label.start_lsn == label.start_lsn {
+                            facts.backup_ends.push(BackupEndFact {
+                                name,
+                                digest,
+                                start_lsn: file.label.start_lsn,
+                                start_tli: file.label.start_tli,
+                                stop_lsn: file.stop_lsn,
+                                stop_tli: file.stop_tli,
+                                stop_time_ms: file.stop_time_ms,
+                                batch: 1,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            facts
+        }
+
+        /// Puts exactly `names`, taken from `dirs`, into the restored WAL.
+        fn lay_wal(src: &Path, dirs: &[&Path], names: &[String]) {
+            let wal = src.join("wal");
+            fs::remove_dir_all(&wal).unwrap();
+            fs::create_dir(&wal).unwrap();
+            for name in names {
+                let from = dirs
+                    .iter()
+                    .map(|dir| dir.join(name))
+                    .find(|path| path.is_file())
+                    .unwrap_or_else(|| panic!("{name} was not archived"));
+                fs::copy(from, wal.join(name)).unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_target_stop_equals_switch() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let (_fork, child) = fork(&source, "recovery_target = 'immediate'\n");
+            let history = fs::read(child.join("00000002.history")).unwrap();
+            let switch = parse_history(&history, 2).unwrap()[0].switch_lsn;
+            assert_eq!(switch, Lsn::parse(&source.base_stop).unwrap());
+
+            let parent = source.dir.path().join("archive");
+            let dirs = [parent.as_path(), child.as_path()];
+            let latest = lodestore_format::pg_chain::Target::Latest { accept_gap: None };
+            let plan = plan_target(&facts(&source.stage(), &dirs), &[], Some(2), &latest)
+                .expect("a base that ends where the line forks is on it");
+            let names: Vec<String> = plan
+                .files
+                .iter()
+                .chain(&plan.histories)
+                .map(|(name, _)| name.clone())
+                .collect();
+            let mut bed = JobBed::new(&source, 14, PgPitrTargetKind::Latest, PgPitrAction::Promote);
+            bed.target.timeline = 2;
+            bed.target.min_end_lsn = plan.min_end_lsn.to_string();
+            let run = bed
+                .run_with(|src| lay_wal(src, &dirs, &names), |_| {})
+                .await;
+            let result = bed.succeeded(&run);
+            assert_eq!(result.timeline, 3);
+            assert_eq!(bed.rows(result.port), "7");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_stop_after_switch() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let stage = source.dir.path().join("second");
+            fs::create_dir(&stage).unwrap();
+            chown(&stage, Some(65534), Some(65534)).unwrap();
+            fs::create_dir(stage.join("wal")).unwrap();
+            let space = source.dir.path().join("ts");
+            let stop = base_backup(&source.pg, &stage, &space, &source.oid);
+            let label = fs::read(stage.join("data/backup_label")).unwrap();
+            let start = parse_backup_label(&label, Some(SEGMENT)).unwrap().start_lsn;
+            let segment = source.close_segment();
+            let parent = source.dir.path().join("archive");
+            // The record that ends the second backup, the last one before its
+            // stop position.
+            let records = command(&[
+                newest_bin().join("pg_waldump").to_str().unwrap(),
+                "-p",
+                parent.to_str().unwrap(),
+                &source
+                    .pg
+                    .psql("postgres", &format!("SELECT pg_walfile_name('{start}')")),
+                &segment,
+            ]);
+            let end = records
+                .lines()
+                .filter(|line| line.contains("BACKUP_END"))
+                .filter_map(|line| line.split_once("lsn: ")?.1.split_once(','))
+                .filter_map(|(lsn, _)| {
+                    // `pg_waldump` pads the lower half.
+                    let (high, low) = lsn.split_once('/')?;
+                    let half = |text| u64::from_str_radix(text, 16).ok();
+                    Some(Lsn(half(high)? << 32 | half(low)?))
+                })
+                .find(|lsn| *lsn > start && *lsn < Lsn::parse(&stop).unwrap())
+                .unwrap_or_else(|| panic!("no BACKUP_END of the second base:\n{records}"));
+            let (_fork, child) = fork(
+                &source,
+                &format!("recovery_target_lsn = '{end}'\nrecovery_target_inclusive = 'off'\n"),
+            );
+            let history = fs::read(child.join("00000002.history")).unwrap();
+            assert_eq!(parse_history(&history, 2).unwrap()[0].switch_lsn, end);
+
+            let dirs = [parent.as_path(), child.as_path()];
+            let latest = lodestore_format::pg_chain::Target::Latest { accept_gap: None };
+            plan_target(&facts(&stage, &dirs), &[], Some(2), &latest)
+                .expect_err("a base that ends after the line forks is not on it");
+
+            let forked = segments(&child)
+                .into_iter()
+                .filter(|name| name.starts_with("00000002"))
+                .collect::<Vec<_>>();
+            let mut names = segments(&parent);
+            names.retain(|name| name.starts_with("00000001") && name[8..] < forked[0][8..]);
+            names.extend(forked);
+            names.push("00000002.history".into());
+            let mut bed = JobBed::new(&source, 15, PgPitrTargetKind::Latest, PgPitrAction::Promote);
+            bed.stage = stage;
+            bed.target.timeline = 2;
+            bed.target.stop_lsn = stop.clone();
+            bed.target.min_end_lsn = stop;
+            let run = bed
+                .run_with(|src| lay_wal(src, &dirs, &names), |_| {})
+                .await;
+            let message = bed.refused_and_kept(&run, "pitr_start_failed");
+            assert!(message.starts_with("PostgreSQL stopped: "), "{message}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_tablespace_created_after_the_base() {
+            if !systemd_root() {
+                return;
+            }
+            let mut source = Source::new();
+            let late = source.dir.path().join("late");
+            fs::create_dir(&late).unwrap();
+            chown(&late, Some(65534), Some(65534)).unwrap();
+            let run = |sql: &str| source.pg.psql("postgres", sql);
+            run(&format!(
+                "CREATE TABLESPACE late LOCATION '{}'",
+                late.display()
+            ));
+            run("CREATE TABLE big (x int) TABLESPACE late");
+            run("INSERT INTO big SELECT generate_series(1, 1000)");
+            source.close_segment();
+            const SUMS: &str = "SELECT (SELECT md5(string_agg(x::text, ',' ORDER BY x)) FROM big) \
+                || (SELECT md5(string_agg(x::text, ',' ORDER BY x)) FROM t)";
+            let before = source.pg.psql("postgres", SUMS);
+            {
+                let bed = two_segments_bed(&source, 16);
+                let run = bed.run().await;
+                let message = bed.refused_and_kept(&run, "pitr_tablespace_outside");
+                assert!(
+                    message.contains(&format!("at {},", late.display())),
+                    "{message}"
+                );
+            }
+            source.pg.restart();
+            assert_eq!(source.pg.psql("postgres", SUMS), before);
+        }
+
+        const MB: u64 = 1 << 20;
+
+        /// A file system of its own, unmounted when dropped. It lives in
+        /// memory, so one test has one at a time.
+        struct Tmpfs(PathBuf, #[allow(dead_code)] fs::File);
+
+        impl Tmpfs {
+            fn mount(at: PathBuf) -> Tmpfs {
+                let lock = fs::File::create("/run/lodestore-test-tmpfs.lock").unwrap();
+                lock.lock().unwrap();
+                fs::create_dir(&at).unwrap();
+                command(&[
+                    "mount",
+                    "-t",
+                    "tmpfs",
+                    "-o",
+                    "size=1536m,mode=755",
+                    "tmpfs",
+                    at.to_str().unwrap(),
+                ]);
+                Tmpfs(at, lock)
+            }
+
+            fn free(path: &Path) -> u64 {
+                command(&["df", "--output=avail", "-B1", path.to_str().unwrap()])
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            }
+        }
+
+        impl Drop for Tmpfs {
+            fn drop(&mut self) {
+                let _ = Command::new("umount").arg("-l").arg(&self.0).status();
+            }
+        }
+
+        /// A source whose WAL after the base is small and adds over 1 GiB when
+        /// replayed: each new database is a copy of a large one.
+        fn source_that_bloats() -> Source {
+            let source = Source::with(|pg| {
+                pg.psql("postgres", "CREATE ROLE postgres SUPERUSER LOGIN");
+                pg.psql("postgres", "CREATE DATABASE heavy");
+                pg.psql(
+                    "heavy",
+                    "CREATE TABLE b AS SELECT repeat(md5(g::text), 30) AS s \
+                     FROM generate_series(1, 100000) g",
+                );
+            });
+            for n in 0..12 {
+                source.pg.psql(
+                    "postgres",
+                    // Into the tablespace, which is not on the file system
+                    // of the source's `/tmp`.
+                    &format!(
+                        "CREATE DATABASE copy{n} TEMPLATE heavy TABLESPACE ts STRATEGY file_copy"
+                    ),
+                );
+            }
+            source.close_segment();
+            // The server sends no segment from before the base: without this
+            // the old WAL would not fit on the small file system.
+            let label = fs::read(source.stage().join("data/backup_label")).unwrap();
+            let first = parse_backup_label(&label, Some(SEGMENT))
+                .unwrap()
+                .start_file;
+            let wal = source.stage().join("wal");
+            for name in segments(&wal) {
+                if name < first {
+                    fs::remove_file(wal.join(name)).unwrap();
+                }
+            }
+            source
+        }
+
+        /// Runs a job on a disk the replay does not fit on, and checks that
+        /// the copy was stopped in time and left the reserve free.
+        async fn assert_stopped_before_the_disk_is_full(bed: &mut JobBed<'_>) {
+            const RESERVE: u64 = 64 * MB;
+            let roots = bed.dir().parent().unwrap().to_path_buf();
+            let _disk = Tmpfs::mount(roots.clone());
+            bed.options.pitr.reserve = SpaceReserve {
+                min_bytes: RESERVE,
+                percent: 0,
+            };
+            let limit = RESERVE + SPACE_HEADROOM;
+            let watched = roots.clone();
+            let done = Arc::new(AtomicBool::new(false));
+            let ended = done.clone();
+            // When the free space went below what replay is stopped at.
+            let crossed = std::thread::spawn(move || {
+                while !ended.load(Ordering::Relaxed) {
+                    if Tmpfs::free(&watched) < limit {
+                        return Some(SystemTime::now());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                None
+            });
+            let run = bed.run().await;
+            done.store(true, Ordering::Relaxed);
+            bed.refused_and_kept(&run, "pitr_no_space");
+            let crossed = crossed.join().unwrap().expect("the disk never filled");
+            assert_eq!(bed.result(&run).state(), PgPitrState::Stopped);
+            assert!(Tmpfs::free(&roots) >= RESERVE, "{}", Tmpfs::free(&roots));
+
+            let log = bed.log();
+            let asked = log
+                .lines()
+                .find(|line| line.ends_with("received fast shutdown request"))
+                .unwrap_or_else(|| panic!("never asked to stop:\n{log}"));
+            let at = parse_pg_time(&asked[..asked.find(" [").unwrap()]).unwrap();
+            let crossed = crossed.duration_since(UNIX_EPOCH).unwrap().as_millis();
+            let late = at - i64::try_from(crossed).unwrap();
+            let allowed = 2 * i64::try_from(bed.options.pitr.poll.as_millis()).unwrap() + 1000;
+            assert!(late <= allowed, "{late} ms after the threshold");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_disk_fills_up() {
+            if !systemd_root() {
+                return;
+            }
+            let source = source_that_bloats();
+            let mut bed = two_segments_bed(&source, 17);
+            assert_stopped_before_the_disk_is_full(&mut bed).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_red_disk_fills_up_while_sql_hangs() {
+            if !systemd_root() {
+                return;
+            }
+            let source = source_that_bloats();
+            let mut bed = two_segments_bed(&source, 18);
+            // The programs of the system, and a `psql` that never answers.
+            let root = bed.base.path().join("clients");
+            let real = newest_bin();
+            let bin = root.join(real.strip_prefix("/").unwrap());
+            fs::create_dir_all(&bin).unwrap();
+            for program in ["postgres", "pg_controldata", "pg_waldump"] {
+                symlink(real.join(program), bin.join(program)).unwrap();
+            }
+            fs::write(bin.join("psql"), "#!/bin/sh\nexec sleep 1000\n").unwrap();
+            fs::set_permissions(bin.join("psql"), fs::Permissions::from_mode(0o755)).unwrap();
+            // The programs run as the account of the copy reach them.
+            fs::set_permissions(bed.base.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            bed.clients = Some(ClientRoots { root, owner: 0 });
+            assert_stopped_before_the_disk_is_full(&mut bed).await;
         }
 
         /// A `systemd-run` that loses the confinement of a probe from the
