@@ -831,14 +831,17 @@ mod real {
         use lodestore_agent::jobs::JobHub;
         use lodestore_agent::jobs::pg_pitr::launch::confinement_args;
         use lodestore_agent::jobs::pg_pitr::prove::wal_end;
+        use lodestore_agent::jobs::pg_pitr::record::PitrRecords;
         use lodestore_agent::jobs::restore::{
-            PlanError, PlanSource, RestoreOptions, run_restore_with,
+            PlanError, PlanSource, RestoreOptions, execute_with, run_restore_with,
         };
         use lodestore_format::pg_physical::Lsn;
         use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
         use lodestore_proto::agent::v1::restore_spec::Target;
+        use lodestore_proto::agent::v1::server_message::Body as ServerBody;
         use lodestore_proto::agent::v1::{
-            JobFinished, JobOutcome, JobPhaseKind, PgPitrResult, PgPitrState, RestorePlanBatch,
+            JobCancel, JobFinished, JobOutcome, JobPhaseKind, PgPitrResult, PgPitrState,
+            RestorePlanBatch, RestoreSpec,
         };
         use prost::Message;
 
@@ -867,6 +870,15 @@ mod real {
             done: JobFinished,
             phases: Vec<JobPhaseKind>,
             plan_calls: usize,
+        }
+
+        /// What one job is made of.
+        struct Prepared {
+            repository: Fx,
+            spec: RestoreSpec,
+            plan: Counted,
+            fetch: StoreFetcher,
+            calls: Arc<AtomicUsize>,
         }
 
         /// One job: an agent of its own and a folder to restore into.
@@ -1011,13 +1023,20 @@ mod real {
                 self.run_with(|_| {}, |_| {}).await
             }
 
-            /// Backs up the stage as it is now, changed by `tune`, and runs
-            /// the job over it.
-            async fn run_with(
-                &self,
-                tune: impl FnOnce(&Path),
-                fetching: impl FnOnce(&mut StoreFetcher),
-            ) -> Run {
+            /// The hub of the agent of this job.
+            fn hub(&self) -> Arc<JobHub> {
+                let hub =
+                    JobHub::open_with_tick(&self.paths, "pitr", Duration::from_millis(20)).unwrap();
+                if let Some(clients) = &self.clients {
+                    let mut db = DbJobs::system();
+                    db.clients = clients.clone();
+                    hub.set_db(db);
+                }
+                hub
+            }
+
+            /// Backs up the stage as it is now, changed by `tune`.
+            async fn prepare(&self, tune: impl FnOnce(&Path)) -> Prepared {
                 const ROOTS: [&str; 4] = ["data", "tablespaces", "wal", "tablespace_map"];
                 let stage = self.stage.clone();
                 let fx = Fx::of(|src| {
@@ -1034,21 +1053,45 @@ mod real {
                 .await;
                 let (plan, mut spec) = super::super::plan::plan_of_roots(&fx, &ROOTS).await;
                 spec.target = Some(Target::Postgres(self.target.clone()));
-                let mut fetch = StoreFetcher::new(&fx);
-                fetching(&mut fetch);
+                let fetch = StoreFetcher::new(&fx);
                 let calls = Arc::new(AtomicUsize::new(0));
-                let plan = Counted(plan, calls.clone());
-                let options = self.options.clone();
-                let hub =
-                    JobHub::open_with_tick(&self.paths, "pitr", Duration::from_millis(20)).unwrap();
-                if let Some(clients) = &self.clients {
-                    let mut db = DbJobs::system();
-                    db.clients = clients.clone();
-                    hub.set_db(db);
+                Prepared {
+                    plan: Counted(plan, calls.clone()),
+                    calls,
+                    spec,
+                    fetch,
+                    repository: fx,
                 }
+            }
+
+            /// Starts the job; the repository has to be kept until it ends.
+            fn start(&self, hub: &Arc<JobHub>, job: Prepared) -> Fx {
+                let Prepared {
+                    spec,
+                    plan,
+                    fetch,
+                    repository,
+                    ..
+                } = job;
+                let options = self.options.clone();
                 hub.start_restore_with(self.job_id.clone(), spec, move |ctx, spec| {
                     run_restore_with(&ctx, spec, plan, fetch, &options)
                 });
+                repository
+            }
+
+            /// Backs up the stage as it is now, changed by `tune`, and runs
+            /// the job over it.
+            async fn run_with(
+                &self,
+                tune: impl FnOnce(&Path),
+                fetching: impl FnOnce(&mut StoreFetcher),
+            ) -> Run {
+                let mut job = self.prepare(tune).await;
+                fetching(&mut job.fetch);
+                let calls = job.calls.clone();
+                let hub = self.hub();
+                let _repository = self.start(&hub, job);
                 let (done, messages) = wait_all(&hub, &self.job_id).await;
                 let phases = messages
                     .iter()
@@ -1940,7 +1983,12 @@ mod real {
             }
             let source = source_that_bloats();
             let mut bed = two_segments_bed(&source, 18);
-            // The programs of the system, and a `psql` that never answers.
+            hang_sql(&mut bed);
+            assert_stopped_before_the_disk_is_full(&mut bed).await;
+        }
+
+        /// The programs of the system, and a `psql` that never answers.
+        fn hang_sql(bed: &mut JobBed) {
             let root = bed.base.path().join("clients");
             let real = newest_bin();
             let bin = root.join(real.strip_prefix("/").unwrap());
@@ -1953,7 +2001,6 @@ mod real {
             // The programs run as the account of the copy reach them.
             fs::set_permissions(bed.base.path(), fs::Permissions::from_mode(0o755)).unwrap();
             bed.clients = Some(ClientRoots { root, owner: 0 });
-            assert_stopped_before_the_disk_is_full(&mut bed).await;
         }
 
         /// A `systemd-run` that changes the arguments that match `cases`, the
@@ -2337,6 +2384,252 @@ mod real {
             assert_eq!(bed.log(), "");
             assert!(bed.dir().join("data/recovery.signal").exists());
             assert!(!bed.dir().join("data/postmaster.pid").exists());
+        }
+
+        fn cancel(hub: &Arc<JobHub>, job_id: &str) {
+            hub.handle(ServerBody::JobCancel(JobCancel {
+                job_id: job_id.into(),
+            }));
+        }
+
+        /// How a job is told to end: cancelled by the server, or because the
+        /// agent stops.
+        fn tell(hub: &Arc<JobHub>, job_id: &str, agent_stops: bool) {
+            if agent_stops {
+                hub.shutdown();
+            } else {
+                cancel(hub, job_id);
+            }
+        }
+
+        fn assert_told(done: &JobFinished, agent_stops: bool, state: PgPitrState) {
+            let (outcome, code) = if agent_stops {
+                (JobOutcome::Interrupted, "agent_stopped")
+            } else {
+                (JobOutcome::Cancelled, "cancelled")
+            };
+            assert_eq!(
+                (done.outcome, done.error_code.as_str()),
+                (outcome as i32, code),
+                "{}",
+                done.error_message
+            );
+            let result = done.restore.as_ref().and_then(|r| r.pitr.as_ref());
+            assert_eq!(result.expect("a result").state(), state);
+        }
+
+        impl JobBed<'_> {
+            /// The copy does not run, its files are there and nothing is kept
+            /// about it any more.
+            fn assert_ended(&self) {
+                assert!(!active(&self.unit), "the unit is active:\n{}", self.log());
+                assert!(self.dir().join("data").is_dir());
+                assert!(!self.dir().join("data/postmaster.pid").exists());
+                assert_eq!(PitrRecords::new(&self.paths).load(&self.job_id), None);
+            }
+
+            /// Replay stands still until the job is told to end.
+            fn stand_still(&mut self) {
+                self.options.pitr.stall = Duration::from_secs(60);
+                self.options.pitr.systemd = hanging_on(self, "*");
+            }
+
+            /// Waits until `postgres` runs and the job waits for it.
+            async fn wait_replaying(&self) {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !(active(&self.unit) && self.log().contains("starting PostgreSQL")) {
+                    assert!(Instant::now() < deadline, "no replay:\n{}", self.log());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_during_the_download() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            for (n, agent_stops) in [(40, false), (41, true)] {
+                let bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+                let hub = bed.hub();
+                let mut job = bed.prepare(|_| {}).await;
+                let (told, job_id) = (hub.clone(), bed.job_id.clone());
+                job.fetch.hook = Some(Box::new(move |_| tell(&told, &job_id, agent_stops)));
+                let _repository = bed.start(&hub, job);
+                let (done, _) = wait_all(&hub, &bed.job_id).await;
+                assert_told(&done, agent_stops, PgPitrState::NotStarted);
+                assert!(!active(&bed.unit));
+                assert!(bed.dir().join("data").is_dir());
+                assert_eq!(bed.log(), "");
+                assert_eq!(PitrRecords::new(&bed.paths).load(&bed.job_id), None);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_during_the_start() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            for (n, agent_stops) in [(42, false), (43, true)] {
+                let mut bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+                bed.stand_still();
+                // The launch of the copy starts it and does not return.
+                let inner = bed.options.pitr.systemd.run.display().to_string();
+                bed.options.pitr.systemd = fake_systemd_run(
+                    &bed.base.path().join("state"),
+                    &format!(
+                        "case \"$*\" in *Type=oneshot*) exec systemd-run \"$@\" ;; esac\n\
+                         '{inner}' \"$@\"\nexec sleep 300\n"
+                    ),
+                );
+                let hub = bed.hub();
+                let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+                bed.wait_replaying().await;
+                let told = Instant::now();
+                tell(&hub, &bed.job_id, agent_stops);
+                let (done, _) = wait_all(&hub, &bed.job_id).await;
+                assert!(
+                    told.elapsed() < Duration::from_secs(10),
+                    "{:?}",
+                    told.elapsed()
+                );
+                assert_told(&done, agent_stops, PgPitrState::Stopped);
+                bed.assert_ended();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_during_replay_while_sql_hangs() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 44, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+            bed.stand_still();
+            hang_sql(&mut bed);
+            let hub = bed.hub();
+            let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+            bed.wait_replaying().await;
+            let told = Instant::now();
+            cancel(&hub, &bed.job_id);
+            let (done, _) = wait_all(&hub, &bed.job_id).await;
+            assert!(
+                told.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                told.elapsed()
+            );
+            assert_told(&done, false, PgPitrState::Stopped);
+            bed.assert_ended();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_by_an_agent_stop_during_replay() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            let mut bed = JobBed::new(&source, 45, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+            bed.stand_still();
+            hang_sql(&mut bed);
+            let hub = bed.hub();
+            let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+            bed.wait_replaying().await;
+            // What the session does when the agent is told to stop.
+            let drain = Duration::from_secs(30);
+            let told = Instant::now();
+            hub.shutdown();
+            hub.wait_idle(drain, drain).await;
+            assert!(told.elapsed() < drain / 2, "{:?}", told.elapsed());
+            assert!(!hub.busy());
+            let (done, _) = wait_all(&hub, &bed.job_id).await;
+            assert_told(&done, true, PgPitrState::Stopped);
+            bed.assert_ended();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_that_cannot_stop_the_copy_says_it_runs() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            for (n, agent_stops) in [(46, false), (47, true)] {
+                let mut bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Promote);
+                bed.stand_still();
+                // A `systemctl` that can neither stop nor kill.
+                let ctl = bed.base.path().join("systemctl");
+                fs::write(
+                    &ctl,
+                    "#!/bin/sh\ncase \"$1\" in stop|kill) exit 1 ;; esac\nexec systemctl \"$@\"\n",
+                )
+                .unwrap();
+                fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+                bed.options.pitr.systemd.ctl = ctl;
+                let hub = bed.hub();
+                let _repository = bed.start(&hub, bed.prepare(|_| {}).await);
+                bed.wait_replaying().await;
+                tell(&hub, &bed.job_id, agent_stops);
+                let (done, _) = wait_all(&hub, &bed.job_id).await;
+                assert_told(&done, agent_stops, PgPitrState::Running);
+                assert!(active(&bed.unit), "{}", bed.log());
+                let record = PitrRecords::new(&bed.paths).load(&bed.job_id);
+                assert!(record.is_some(), "a running copy without a record");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs root and systemd as PID 1"]
+        async fn pitr_systemd_cancel_after_the_proof_changes_nothing() {
+            if !systemd_root() {
+                return;
+            }
+            let source = Source::new();
+            for (n, agent_stops) in [(48, false), (49, true)] {
+                let bed = JobBed::new(&source, n, PgPitrTargetKind::Lsn, PgPitrAction::Pause);
+                let hub = bed.hub();
+                let Prepared {
+                    spec,
+                    mut plan,
+                    fetch,
+                    repository: _repository,
+                    ..
+                } = bed.prepare(|_| {}).await;
+                let options = bed.options.clone();
+                let (told, job_id) = (hub.clone(), bed.job_id.clone());
+                hub.start_restore_with(bed.job_id.clone(), spec, move |ctx, spec| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let done =
+                        runtime.block_on(execute_with(&ctx, &spec, &mut plan, &fetch, &options));
+                    // The target is proved and the report not made yet.
+                    tell(&told, &job_id, agent_stops);
+                    ctx.finish(done);
+                });
+                let (done, _) = wait_all(&hub, &bed.job_id).await;
+                let run = Run {
+                    done,
+                    phases: Vec::new(),
+                    plan_calls: 0,
+                };
+                let result = bed.succeeded(&run);
+                assert_eq!(result.state(), PgPitrState::Paused);
+                assert_eq!(PitrRecords::new(&bed.paths).load(&bed.job_id), None);
+                // After the report a stop of the agent leaves the copy alone.
+                hub.shutdown();
+                hub.wait_idle(Duration::from_secs(30), Duration::from_secs(30))
+                    .await;
+                assert!(active(&bed.unit), "{}", bed.log());
+                assert_eq!(bed.rows(result.port), "1,2,3");
+            }
         }
     }
 }
