@@ -990,6 +990,260 @@ describe("the advanced targets", { timeout: 30_000 }, () => {
 	});
 });
 
+const refuse = (
+	code: string,
+	message = `The server says ${code}.`,
+	extra: object = {},
+	status = 422,
+) => HttpResponse.json({ code, message, ...extra }, { status });
+
+/** Refuses the requests in turn, then accepts. */
+const inTurn =
+	(...answers: Response[]) =>
+	() =>
+		answers.shift() ?? HttpResponse.json({ job_id: "job-1" }, { status: 201 });
+
+async function refusedRestore(opened: Opened) {
+	await toConfirm(opened);
+	await opened.user.click(button(opened, "Restore"));
+	return opened.view.findByRole("alert");
+}
+
+const AMBIGUOUS =
+	"The archive holds more than one line of WAL. Choose the timeline to restore.";
+const ambiguousRefusal = (timelines: number[], message = AMBIGUOUS) =>
+	refuse("pitr_timeline_ambiguous", message, { timelines });
+
+const SERVER_GAP = {
+	name: "000000020000000600000030",
+	after_lsn: "6/30000000",
+	from_time: new Date(at(18, 7)).toISOString(),
+};
+const gapRefusal = () =>
+	refuse("pitr_latest_before_gap", "Confirm this gap.", { gap: SERVER_GAP });
+
+const consent = ({ view }: Opened) =>
+	view.getByRole("checkbox", {
+		name: `Restore to ${formatMoment(at(18, 7))}, before the gap`,
+	});
+
+describe("a restore the server refuses", { timeout: 30_000 }, () => {
+	const own = (code: string) =>
+		[code, `Couldn't start the restore. The server says ${code}.`] as const;
+
+	it.each([
+		["pitr_target_invalid", "This target isn't valid."],
+		["pitr_time_without_offset", "The time has no zone offset."],
+		[
+			"pitr_action_not_applicable",
+			"Latest always opens the restored cluster for writes, so it can't pause.",
+		],
+		[
+			"pitr_target_outside_window",
+			"This target is outside the recovery window.",
+		],
+		["pitr_target_in_gap", "This target is in a gap of the recovery window."],
+		[
+			"pitr_base_not_restorable",
+			"No base backup before this target can be restored yet.",
+		],
+		[
+			"pitr_plan_too_large",
+			"This restore needs more WAL files than one job can take. Pick a base backup closer to the target.",
+		],
+		["pitr_unknown_timeline", "This timeline isn't in the recovery window."],
+		["pitr_timeline_ambiguous", "The server says pitr_timeline_ambiguous."],
+		["pitr_latest_before_gap", "The server says pitr_latest_before_gap."],
+		own("pitr_archive_not_read"),
+		own("pitr_other_repository"),
+		own("pitr_arch_mismatch"),
+		own("restore_agent_outdated"),
+		own("pitr_directory_not_allowed"),
+		own("pitr_directory_required"),
+		own("pitr_something_new"),
+	])("says why: %s", async (code, said) => {
+		const opened = await open({ post: () => refuse(code) });
+		expect(await refusedRestore(opened)).toHaveTextContent(said);
+		expect((await opened.view.findByRole("alert")).textContent).toBe(said);
+	});
+
+	it.each([
+		[403, "forbidden", "Couldn't start the restore. No such scope."],
+		[500, "internal", "Couldn't start the restore. No such scope. Try again."],
+	])("says a plain failure: %i", async (status, code, said) => {
+		const opened = await open({
+			post: () => refuse(code, "No such scope.", {}, status),
+		});
+		expect((await refusedRestore(opened)).textContent).toBe(said);
+	});
+
+	it("drops the message on Back", async () => {
+		const opened = await open({
+			post: () => refuse("pitr_base_not_restorable"),
+		});
+		await refusedRestore(opened);
+		await opened.user.click(button(opened, "Back"));
+		expect(opened.view.queryByRole("alert")).toBeNull();
+		await opened.user.click(button(opened, "Next"));
+		expect(opened.view.queryByRole("alert")).toBeNull();
+	});
+
+	it("says of the moment what the field says once the window agrees", async () => {
+		const opened = await open({ post: () => refuse("pitr_target_in_gap") });
+		await refusedRestore(opened);
+		await reread(opened, cutShort(undefined, at(18, 8)));
+		const said = `This moment is in a gap. The closest you can restore to is ${formatMoment(at(18, 8))}.`;
+		await waitFor(() =>
+			expect(opened.view.getByRole("alert").textContent).toBe(said),
+		);
+		expect(opened.view.getByLabelText("Time")).toHaveAccessibleDescription(
+			said,
+		);
+		await typeMoment(opened, at(18, 7));
+		expect(opened.view.queryByRole("alert")).toBeNull();
+	});
+
+	it("asks for a timeline the window did not ask for", async () => {
+		let reads = 0;
+		server.events.on("request:start", ({ request }) => {
+			if (request.url.endsWith("/recovery-window")) reads += 1;
+		});
+		const opened = await open({ post: inTurn(ambiguousRefusal([1, 2])) });
+		const { view, user, posts } = opened;
+		await typeMoment(opened, at(18, 9, 30));
+		await user.click(view.getByRole("radio", { name: /Promote/ }));
+		const before = reads;
+		await refusedRestore(opened);
+
+		expect(view.getByText("Step 1 of 3 · Target")).toBeVisible();
+		expect(view.getByLabelText("Time")).toHaveValue(fields(at(18, 9, 30)).time);
+		expect(view.getByRole("radio", { name: /Promote/ })).toBeChecked();
+		expect(timeline(opened)).toHaveTextContent(/^$/);
+		expect(timeline(opened)).toHaveAccessibleDescription(AMBIGUOUS);
+		expect(view.getAllByText(AMBIGUOUS)).toHaveLength(1);
+		expect(view.queryByText(HINT)).toBeNull();
+		expect(view.queryByRole("list")).toBeNull();
+		await waitFor(() => expect(reads).toBeGreaterThan(before));
+		for (const target of ["Latest", "Advanced", "A moment in time"]) {
+			await user.click(view.getByRole("radio", { name: target }));
+			expect(button(opened, "Next")).toBeDisabled();
+		}
+
+		await user.click(timeline(opened) as HTMLElement);
+		const options = await screen.findAllByRole("option");
+		expect(options.map((option) => option.textContent)).toEqual(["1", "2"]);
+		await user.keyboard("{Escape}");
+		// The window's own timeline is listed and checked as before.
+		await choose(opened, 2);
+		expect(rows(opened)).toHaveLength(3);
+		await typeMoment(opened, at(10));
+		expect(button(opened, "Next")).toBeDisabled();
+		// Another one is for the server to check.
+		await choose(opened, 1);
+		expect(view.queryByRole("list")).toBeNull();
+		expect(view.getByLabelText("Time")).not.toHaveAttribute(
+			"aria-invalid",
+			"true",
+		);
+		await toConfirm(opened);
+		expect(step(opened, 1)).toHaveTextContent("Follows timeline 1.");
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(2));
+		expect(posts[1].target).toEqual({
+			kind: "time",
+			time: fields(at(10)).rfc,
+			timeline: 1,
+		});
+		server.events.removeAllListeners();
+	});
+
+	it("keeps the timeline asked for through later refusals", async () => {
+		const opened = await open({
+			post: inTurn(
+				ambiguousRefusal([1, 2]),
+				gapRefusal(),
+				refuse("pitr_base_not_restorable"),
+			),
+		});
+		const { view, user, posts } = opened;
+		await user.click(view.getByRole("radio", { name: "Latest" }));
+		await refusedRestore(opened);
+		await choose(opened, 1);
+		await toConfirm(opened);
+		expect(step(opened, 1)).toHaveTextContent(
+			"Replays WAL up to the latest archived WAL. Follows timeline 1.",
+		);
+		await user.click(button(opened, "Restore"));
+
+		await view.findByText("Step 1 of 3 · Target");
+		expect(timeline(opened)).toHaveTextContent("1");
+		expect(consent(opened)).not.toBeChecked();
+		await user.click(consent(opened));
+		await toConfirm(opened);
+		expect(step(opened, 1)).toHaveTextContent(
+			`Ends at ${formatMoment(at(18, 7))}, LSN 6/30000000. Follows timeline 1.`,
+		);
+		await user.click(button(opened, "Restore"));
+		await view.findByText(
+			"No base backup before this target can be restored yet.",
+		);
+		await user.click(button(opened, "Back"));
+		await user.click(button(opened, "Back"));
+		expect(timeline(opened)).toHaveTextContent("1");
+		await toConfirm(opened);
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(4));
+		for (const sent of posts.slice(2)) {
+			expect(sent.target).toEqual({
+				kind: "latest",
+				accept_gap: SERVER_GAP.name,
+				timeline: 1,
+			});
+		}
+	});
+
+	it("says only which file to put back when no timeline can be chosen", async () => {
+		const said =
+			"The file 00000002.history is missing. Put the missing .history file back into the archive.";
+		const opened = await open({ post: inTurn(ambiguousRefusal([], said)) });
+		const alert = await refusedRestore(opened);
+		expect(alert.textContent).toBe(said);
+		expect(opened.view.getByText("Step 1 of 3 · Target")).toBeVisible();
+		expect(timeline(opened)).toBeNull();
+		await typeMoment(opened, at(18, 9));
+		expect(opened.view.queryByRole("alert")).toBeNull();
+	});
+
+	it("takes a fresh consent for the gap the server names", async () => {
+		const opened = await open({
+			window: cutShort(),
+			post: inTurn(gapRefusal()),
+		});
+		const { view, user, posts } = opened;
+		await user.click(view.getByRole("radio", { name: "Latest" }));
+		await user.click(view.getByRole("checkbox"));
+		expect((await refusedRestore(opened)).textContent).toBe(
+			"Confirm this gap.",
+		);
+
+		expect(view.getByText("Step 1 of 3 · Target")).toBeVisible();
+		expect(view.getByRole("radio", { name: "Latest" })).toBeChecked();
+		// The same file, another time: the response says what the window does not.
+		expect(consent(opened)).not.toBeChecked();
+		expect(button(opened, "Next")).toBeDisabled();
+		expect(posts).toHaveLength(1);
+		await user.click(consent(opened));
+		expect(view.queryByRole("alert")).toBeNull();
+		await toConfirm(opened);
+		await user.click(button(opened, "Restore"));
+		await waitFor(() => expect(posts).toHaveLength(2));
+		expect(posts[1].target).toEqual({
+			kind: "latest",
+			accept_gap: SERVER_GAP.name,
+		});
+	});
+});
+
 function dialogText({ dialog }: Opened) {
 	return dialog.textContent ?? "";
 }
