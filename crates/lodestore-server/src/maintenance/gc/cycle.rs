@@ -1060,6 +1060,41 @@ async fn sweep_hidden(
     Ok(SweepOutcome::default())
 }
 
+/// The keys of the snapshot manifests the server never forgot that have a hide marker or an older
+/// version in their history; none on a store whose hide markers the server sweeps.
+pub(crate) async fn foreign_hidden_snapshots(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+) -> anyhow::Result<Vec<String>> {
+    if source.store.sweeps_delete_markers() {
+        return Ok(Vec::new());
+    }
+    let hidden = source
+        .store
+        .rewritten_keys(SNAPSHOTS_PREFIX)
+        .await
+        .context("listing hidden snapshots")?;
+    if hidden.is_empty() {
+        return Ok(Vec::new());
+    }
+    let forgotten: HashSet<String> =
+        sqlx::query("SELECT id FROM forgotten_snapshots WHERE repository_id = $1")
+            .bind(repository_id)
+            .fetch_all(&state.db.pool)
+            .await?
+            .iter()
+            .map(|row| row.try_get("id"))
+            .collect::<Result<_, _>>()?;
+    Ok(hidden
+        .into_iter()
+        .filter(|key| {
+            key.strip_prefix(SNAPSHOTS_PREFIX)
+                .is_none_or(|id| !forgotten.contains(id))
+        })
+        .collect())
+}
+
 /// Fails the cycle when, on a store whose hide markers are not swept, a
 /// snapshot manifest the server never forgot has a hide marker or an older
 /// version in its history. The survey and the check before the sweep read only
@@ -1073,32 +1108,7 @@ async fn refuse_foreign_hidden_snapshots(
     cycle: &CycleRow,
     source: &OpenRepository,
 ) -> anyhow::Result<()> {
-    if source.store.sweeps_delete_markers() {
-        return Ok(());
-    }
-    let hidden = source
-        .store
-        .rewritten_keys(SNAPSHOTS_PREFIX)
-        .await
-        .context("listing hidden snapshots")?;
-    if hidden.is_empty() {
-        return Ok(());
-    }
-    let forgotten: HashSet<String> =
-        sqlx::query("SELECT id FROM forgotten_snapshots WHERE repository_id = $1")
-            .bind(&cycle.repository_id)
-            .fetch_all(&state.db.pool)
-            .await?
-            .iter()
-            .map(|row| row.try_get("id"))
-            .collect::<Result<_, _>>()?;
-    let foreign: Vec<&String> = hidden
-        .iter()
-        .filter(|key| {
-            key.strip_prefix(SNAPSHOTS_PREFIX)
-                .is_none_or(|id| !forgotten.contains(id))
-        })
-        .collect();
+    let foreign = foreign_hidden_snapshots(state, &cycle.repository_id, source).await?;
     let Some(first) = foreign.first() else {
         return Ok(());
     };

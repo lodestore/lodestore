@@ -29,6 +29,7 @@ use crate::auth::tokens::{Scoped, SnapshotsRead};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::dispatch::messages::clip;
+use crate::maintenance::gc::cycle::foreign_hidden_snapshots;
 use crate::repos::checks::open_store;
 use crate::repos::db::{get_repository, list_repositories, server_access, set_open_error};
 use crate::state::AppState;
@@ -351,6 +352,13 @@ fn check_policy_tags(tags: &[String], job: &JobBinding) -> Result<(), LinkRefuse
     }
 }
 
+fn snapshot_time_ms(snapshot: &pb::Snapshot) -> i64 {
+    let time = snapshot.time.unwrap_or_default();
+    time.seconds
+        .saturating_mul(1000)
+        .saturating_add(i64::from(time.nanos) / 1_000_000)
+}
+
 async fn insert_snapshot(
     state: &AppState,
     repository_id: &str,
@@ -369,7 +377,6 @@ async fn insert_snapshot(
         None => bind_host(state, repository_id, snapshot, claim).await?,
     };
     let paths: Vec<String> = snapshot.paths.iter().map(|p| text(p)).collect();
-    let time = snapshot.time.unwrap_or_default();
     let stats = SnapshotStatsDto::from(&snapshot.stats.unwrap_or_default());
     let parent = <[u8; 32]>::try_from(snapshot.parent.as_slice())
         .ok()
@@ -392,11 +399,7 @@ async fn insert_snapshot(
     .bind(repository_id)
     .bind(&host_id)
     .bind(text(&snapshot.hostname))
-    .bind(
-        time.seconds
-            .saturating_mul(1000)
-            .saturating_add(i64::from(time.nanos) / 1_000_000),
-    )
+    .bind(snapshot_time_ms(snapshot))
     .bind(serde_json::to_string(&paths)?)
     .bind(serde_json::to_string(&snapshot.tags)?)
     .bind(match binding {
@@ -649,6 +652,9 @@ type PairLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 pub struct CatalogJobs {
     inner: Arc<Mutex<HashMap<String, Job>>>,
     pairs: Arc<Mutex<PairLocks>>,
+    /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
+    /// named by their content, so they never claim anything else.
+    claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
 }
 
 impl CatalogJobs {
@@ -740,11 +746,22 @@ impl CatalogJobs {
         }
     }
 
-    fn unread_manifest(&self, repository_id: &str, snapshot_id: &str) {
+    /// Records what the run going on could not learn; the first one stays.
+    fn miss(&self, repository_id: &str, gap: (WalUnknown, Option<String>)) {
         if let Some(job) = self.lock().get_mut(repository_id) {
-            job.gap
-                .get_or_insert_with(|| (WalUnknown::ManifestUnread, Some(snapshot_id.to_owned())));
+            job.gap.get_or_insert(gap);
         }
+    }
+
+    fn claims(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
+        self.claims.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn remember_claim(&self, repository_id: &str, snapshot_id: String) {
+        self.claims()
+            .entry(repository_id.to_owned())
+            .or_default()
+            .insert(snapshot_id);
     }
 
     /// Registers a run that stays in flight until the returned guard is released.
@@ -884,7 +901,10 @@ async fn read_one(
             // Only what is wrong with the content says it is no snapshot of a base backup; a
             // newer version or a failed read does not.
             if !matches!(e, FormatError::Corrupt { .. }) {
-                state.catalog.unread_manifest(repository_id, &hex32(&id));
+                state.catalog.miss(
+                    repository_id,
+                    (WalUnknown::ManifestUnread, Some(hex32(&id))),
+                );
             }
             state.catalog.update(repository_id, |s| {
                 s.read += 1;
@@ -960,18 +980,59 @@ async fn store_exact_times(
     Ok(())
 }
 
+/// Removes the tombstone of an object that is gone, and with it what held WAL for it.
+async fn drop_tombstone(state: &AppState, repository_id: &str, id: &str) -> anyhow::Result<()> {
+    let mut tx = state.db.pool.begin().await?;
+    sqlx::query("DELETE FROM snapshot_tombstones WHERE id = $1 AND repository_id = $2")
+        .bind(id)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await?;
+    pg_chain::drop_facts(&mut tx, repository_id, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether the listing may only have missed the manifest of a base backup: the base keeps holding
+/// its WAL until the store itself says there is no object.
+async fn missed_by_listing(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+    id: &str,
+) -> anyhow::Result<bool> {
+    let base = sqlx::query(
+        "SELECT 1 FROM pg_base_backups WHERE repository_id = $1 AND snapshot_id = $2 \
+         UNION ALL SELECT 1 FROM snapshots WHERE repository_id = $1 AND id = $2 \
+         AND source_ref LIKE 'postgres-cluster/%' LIMIT 1",
+    )
+    .bind(repository_id)
+    .bind(id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    let (Some(_), Some(raw)) = (base, parse_hex32(id)) else {
+        return Ok(false);
+    };
+    match source.store.stat(&snapshot_object_key(&raw)).await {
+        Ok(found) => Ok(found.is_some()),
+        Err(error) => {
+            tracing::warn!(snapshot = %id, %error, "asking for a snapshot the listing misses failed");
+            Ok(true)
+        }
+    }
+}
+
 async fn drop_stale_tombstones(
     state: &AppState,
     repository_id: &str,
+    source: &OpenRepository,
     tombstones: &HashSet<String>,
     listed: &HashSet<String>,
 ) -> anyhow::Result<()> {
     for id in tombstones.difference(listed) {
-        sqlx::query("DELETE FROM snapshot_tombstones WHERE id = $1 AND repository_id = $2")
-            .bind(id)
-            .bind(repository_id)
-            .execute(&state.db.pool)
-            .await?;
+        if !missed_by_listing(state, repository_id, source, id).await? {
+            drop_tombstone(state, repository_id, id).await?;
+        }
     }
     Ok(())
 }
@@ -997,11 +1058,7 @@ async fn retry_tombstones(
         };
         match source.store.delete(&snapshot_object_key(&id)).await {
             Ok(()) | Err(BlobError::NotFound) => {
-                sqlx::query("DELETE FROM snapshot_tombstones WHERE id = $1 AND repository_id = $2")
-                    .bind(&hex)
-                    .bind(repository_id)
-                    .execute(&state.db.pool)
-                    .await?;
+                drop_tombstone(state, repository_id, &hex).await?;
             }
             Err(BlobError::Denied { message }) => {
                 sqlx::query(
@@ -1026,6 +1083,7 @@ async fn retry_tombstones(
 async fn remove_vanished(
     state: &AppState,
     repository_id: &str,
+    source: &OpenRepository,
     known: &HashMap<String, KnownRow>,
     listed: &HashSet<String>,
 ) -> anyhow::Result<Option<String>> {
@@ -1048,6 +1106,9 @@ async fn remove_vanished(
         )));
     }
     for id in gone {
+        if missed_by_listing(state, repository_id, source, id).await? {
+            continue;
+        }
         let mut tx = state.db.pool.begin().await?;
         sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
             .bind(id)
@@ -1102,9 +1163,9 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         }
     }
     store_exact_times(state, repository_id, &exact_times).await?;
-    drop_stale_tombstones(state, repository_id, &tombstones, &listed_ids).await?;
+    drop_stale_tombstones(state, repository_id, &source, &tombstones, &listed_ids).await?;
     retry_tombstones(state, repository_id, &source, &listed_ids).await?;
-    let vanish_note = remove_vanished(state, repository_id, &known, &listed_ids).await?;
+    let vanish_note = remove_vanished(state, repository_id, &source, &known, &listed_ids).await?;
     state.catalog.update(repository_id, |s| {
         s.phase = CatalogPhase::Reading;
         s.total = Some(candidates.len() as u64);
@@ -1162,11 +1223,58 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
     if let Err(error) = pg_chain::backfill(state, repository_id).await {
         tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "reading the PostgreSQL chain facts failed");
     }
+    // after the facts: they name the streams whose WAL a base backup may hold
+    match hidden_by_others(state, repository_id, &source).await {
+        Ok(None) => {}
+        Ok(hidden) => state
+            .catalog
+            .miss(repository_id, (WalUnknown::HiddenSnapshots, hidden)),
+        Err(error) => {
+            tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "checking for hidden snapshots failed");
+            state
+                .catalog
+                .miss(repository_id, (WalUnknown::HiddenSnapshots, None));
+        }
+    }
+    match wal_retention::hold_unsigned_bases(state, repository_id, &source, &listed_ids).await {
+        Ok(None) => {}
+        Ok(Some(gap)) => state.catalog.miss(repository_id, gap),
+        Err(error) => {
+            tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "holding the WAL for unsigned base backups failed");
+            state
+                .catalog
+                .miss(repository_id, (WalUnknown::ManifestUnread, None));
+        }
+    }
     Ok(SyncReport {
         added: status.added,
         skipped: status.skipped.len() as u64,
         total: total.max(0) as u64,
     })
+}
+
+/// A snapshot that someone other than the server hid, which the listing of this run therefore did
+/// not show. Asked only where there is WAL to forget.
+async fn hidden_by_others(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+) -> anyhow::Result<Option<String>> {
+    let stream = sqlx::query("SELECT 1 FROM pg_streams WHERE repository_id = $1 LIMIT 1")
+        .bind(repository_id)
+        .fetch_optional(&state.db.pool)
+        .await?;
+    if stream.is_none() {
+        return Ok(None);
+    }
+    let hidden = foreign_hidden_snapshots(state, repository_id, source).await?;
+    Ok(hidden
+        .into_iter()
+        .next()
+        .map(|key| match key.strip_prefix(SNAPSHOT_PREFIX) {
+            Some(id) => id.to_owned(),
+            None => key,
+        }))
 }
 
 async fn record_state(

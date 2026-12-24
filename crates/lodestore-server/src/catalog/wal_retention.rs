@@ -1,16 +1,25 @@
 //! Forgetting the WAL batches of a PostgreSQL cluster that no base backup of it needs. A base
 //! replays from its `start_lsn`, so no WAL before that place is of use to it on any line.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use lodestore_format::Error as FormatError;
+use lodestore_format::index::parse_hex32;
 use lodestore_format::pg_physical::{Lsn, segno_of};
+use lodestore_format::source::{self, SourceType};
+use lodestore_format::store::BlobError;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use tokio::task::JoinSet;
 use utoipa::ToSchema;
 
+use super::pg_chain::stream_sysid;
 use super::retention::{ForgetOutcome, all_read, forget_ids, note};
-use super::{OpenRepository, open_repository, sync_repository};
+use super::{
+    OpenRepository, READ_CONCURRENCY, bind_host, open_repository, read_snapshot, snapshot_time_ms,
+    sync_repository,
+};
 use crate::jobs::RUNNING_STATES;
 use crate::maintenance::attest::verify::repo_locks;
 use crate::state::AppState;
@@ -20,6 +29,8 @@ pub const WAL_CHUNK: usize = 50;
 /// The batches one pass takes at most; the next pass takes the rest.
 pub const WAL_PER_PASS: usize = 10_000;
 pub(super) const DELETE_CONCURRENCY: usize = 8;
+/// The manifests one catalog sync reads to find base backups the server never signed.
+const CLAIMS_PER_SYNC: usize = 1000;
 
 /// Why the server cannot say what WAL a cluster needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -27,6 +38,7 @@ pub(super) const DELETE_CONCURRENCY: usize = 8;
 pub enum WalUnknown {
     CatalogSync,
     ManifestUnread,
+    HiddenSnapshots,
     SnapshotsUnread,
     WalUnchecked,
     BaseRunning,
@@ -39,6 +51,10 @@ impl WalUnknown {
         match self {
             WalUnknown::CatalogSync => "the catalog is not in step with the bucket yet",
             WalUnknown::ManifestUnread => "a snapshot manifest in the bucket could not be read",
+            WalUnknown::HiddenSnapshots => {
+                "a snapshot manifest was hidden by someone other than the server, or the server \
+                 could not check"
+            }
             WalUnknown::SnapshotsUnread => "snapshots of the cluster are not read yet",
             WalUnknown::WalUnchecked => {
                 "a WAL batch from before the newest base backup is not checked yet"
@@ -544,4 +560,115 @@ pub async fn hold_with_unread_label(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Holds the WAL for every base backup the server has not signed, however it came into the
+/// catalog: a row from before an upgrade, a host bound at enrollment, the base of a job that
+/// ended without it, a tombstone. Only the claim of the manifest is read, never its tree, and a
+/// claim can only hold. Returns what could not be read.
+pub(crate) async fn hold_unsigned_bases(
+    state: &AppState,
+    repository_id: &str,
+    source: &Arc<OpenRepository>,
+    listed: &HashSet<String>,
+) -> anyhow::Result<Option<(WalUnknown, Option<String>)>> {
+    // without a stream there is no WAL to hold; a tombstone has no host of its own
+    let rows = sqlx::query(
+        "SELECT s.id, s.host_id FROM snapshots s WHERE s.repository_id = $1 \
+         AND s.verified_at IS NULL AND s.job_id IS NULL \
+         AND s.host_id IN (SELECT p.host_id FROM pg_streams p WHERE p.repository_id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
+         WHERE b.repository_id = s.repository_id AND b.snapshot_id = s.id) \
+         UNION ALL SELECT t.id, NULL FROM snapshot_tombstones t WHERE t.repository_id = $1 \
+         AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
+         WHERE b.repository_id = t.repository_id AND b.snapshot_id = t.id) \
+         ORDER BY 1",
+    )
+    .bind(repository_id)
+    .fetch_all(&state.db.pool)
+    .await?;
+    let mut due = Vec::new();
+    {
+        let claims = state.catalog.claims();
+        let read = claims.get(repository_id);
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let host: Option<String> = row.try_get("host_id")?;
+            if read.is_some_and(|read| read.contains(&id))
+                || (host.is_none() && !listed.contains(&id))
+            {
+                continue;
+            }
+            if let Some(raw) = parse_hex32(&id) {
+                due.push((id, raw, host));
+            }
+        }
+    }
+    let mut gap =
+        (due.len() > CLAIMS_PER_SYNC).then_some((WalUnknown::ManifestUnread, None::<String>));
+    due.truncate(CLAIMS_PER_SYNC);
+
+    let mut due = due.into_iter();
+    let mut reads = JoinSet::new();
+    loop {
+        while reads.len() < READ_CONCURRENCY
+            && let Some((id, raw, host)) = due.next()
+        {
+            let source = source.clone();
+            reads.spawn(async move { (id, host, read_snapshot(&source, &raw).await) });
+        }
+        let Some(done) = reads.join_next().await else {
+            break;
+        };
+        let (id, host, read) = done?;
+        let snapshot = match read {
+            Ok(snapshot) => snapshot,
+            // The object may come back, as a hidden one does, so it is not remembered.
+            // shortcut: CLAIMS_PER_SYNC such rows would starve the rest and keep the WAL;
+            // remember them until a listing names them again if that ever happens
+            Err(FormatError::Store(BlobError::NotFound)) => continue,
+            // what is wrong with the content is no base backup
+            Err(FormatError::Corrupt { .. }) => {
+                state.catalog.remember_claim(repository_id, id);
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(snapshot = %id, %error, "reading the claim of a snapshot failed");
+                gap = Some((WalUnknown::ManifestUnread, Some(id)));
+                continue;
+            }
+        };
+        let sysid = source::decode(snapshot.source.as_ref())
+            .ok()
+            .filter(|(key, _)| key.kind() == SourceType::PostgresCluster)
+            .and_then(|(key, _)| stream_sysid(&key));
+        let Some(sysid) = sysid else {
+            state.catalog.remember_claim(repository_id, id);
+            continue;
+        };
+        let host = match host {
+            Some(host) => Some(host),
+            None => {
+                let claim = std::str::from_utf8(&snapshot.agent_id)
+                    .ok()
+                    .filter(|claim| !claim.is_empty());
+                bind_host(state, repository_id, &snapshot, claim).await?
+            }
+        };
+        // no host yet: it is asked again, as an enrollment may bring it
+        let Some(host) = host else { continue };
+        let mut tx = state.db.pool.begin().await?;
+        hold_with_unread_label(
+            &mut tx,
+            repository_id,
+            &host,
+            &id,
+            sysid,
+            snapshot_time_ms(&snapshot),
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(gap)
 }

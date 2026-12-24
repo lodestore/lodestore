@@ -32,6 +32,7 @@ use lodestore_format::verify_snapshot::{PackFrames, VerifyMemo};
 use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::alerts::inputs::gather;
 use lodestore_server::catalog::retention::{after_backup, plan_policy};
+use lodestore_server::catalog::wal_retention::{WalHold, WalUnknown, wal_hold};
 use lodestore_server::catalog::{open_repository, pg_chain, sync_repository};
 use lodestore_server::config::Config;
 use lodestore_server::db::now_ms;
@@ -4462,6 +4463,90 @@ async fn attest_verify_pg_base_leaves_the_label_the_server_read() {
         assert_eq!(row.get::<String, _>("sysid"), PG_SYSID.to_string());
         assert_eq!(env.pg_version().await, 1);
         env.ts.stop().await;
+    }
+}
+
+/// A base backup of the label `label` whose manifest and job claim `meta`, taken at `seconds`,
+/// checked by the server: its id and what then holds the WAL of the cluster.
+async fn hold_of_a_checked_base(
+    backend: &common::Backend,
+    label: &str,
+    meta: &[(&str, String)],
+    seconds: i64,
+) -> (String, WalHold) {
+    let env = Env::new(backend).await;
+    env.upgrade().await;
+    let id = env
+        .pg_snapshot(
+            HOST,
+            PG_CLUSTER,
+            base_items(label),
+            1_700_000_000,
+            |snapshot| {
+                snapshot.time = Some(pb::Timestamp { seconds, nanos: 0 });
+                snapshot.source.as_mut().unwrap().meta = meta
+                    .iter()
+                    .map(|(key, value)| pb::SourceMeta {
+                        key: (*key).to_string(),
+                        value: value.clone(),
+                    })
+                    .collect();
+            },
+        )
+        .await;
+    let json: serde_json::Map<String, Value> = meta
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), Value::from(value.clone())))
+        .collect();
+    let json = Value::from(json).to_string();
+    env.job_of_source("j1", &id, PG_CLUSTER, Some(&json)).await;
+    env.verify("j1").await;
+    sync_repository(env.ts.state(), &env.repo).await.unwrap();
+    let hold = wal_hold(env.ts.state(), &env.repo, HOST, PG_SYSID, &BTreeSet::new())
+        .await
+        .unwrap();
+    env.ts.stop().await;
+    (id, hold)
+}
+
+/// Only the label the server read moves the boundary of the WAL: nothing the host says about its
+/// base backup does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_what_a_host_claims_of_a_base_does_not_move_the_wal_boundary() {
+    let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+    let version = ("server_version", "16.4".to_string());
+    let later = Lsn(START + 5 * (16 << 20)).to_string();
+    let now = now_ms() / 1000;
+    for backend in backends() {
+        let name = backend.name();
+        for (claim, meta, seconds) in [
+            (
+                "a later start",
+                vec![version.clone(), ("start_lsn", later.clone())],
+                now,
+            ),
+            (
+                "another cluster and a time to come",
+                vec![version.clone(), ("sysid", "42".to_string())],
+                now + 365 * 24 * 3600,
+            ),
+        ] {
+            let (id, hold) = hold_of_a_checked_base(&backend, &label, &meta, seconds).await;
+            let held = WalHold::From {
+                base: id,
+                start_lsn: Lsn(START),
+            };
+            assert_eq!(hold, held, "[{name}] {claim}");
+        }
+
+        let meta = [version.clone(), ("start_lsn", later.clone())];
+        let (id, hold) =
+            hold_of_a_checked_base(&backend, "this is not a label\n", &meta, now).await;
+        let unread = WalHold::Unknown {
+            why: WalUnknown::LabelUnread,
+            snapshot: Some(id),
+        };
+        assert_eq!(hold, unread, "[{name}] a label that is not one");
     }
 }
 

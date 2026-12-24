@@ -14,17 +14,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lodestore_format::crypto::Entropy;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::pb;
 use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::pg_physical::{Lsn, walfile_name};
 use lodestore_format::reader::{Reader, RestoreOptions};
 use lodestore_format::repo::Repository;
-use lodestore_format::store::{BlobStore, LocalFsStore};
+use lodestore_format::snapshot::{seal_snapshot, snapshot_object_key};
+use lodestore_format::store::{BlobStore, LocalFsStore, put_named};
 use lodestore_policy::{BackupPolicy, parse_yaml};
 use lodestore_server::alerts;
 use lodestore_server::catalog::pg_chain::{self, PlanLoss};
-use lodestore_server::catalog::retention::run_for_pair;
+use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::catalog::wal_retention::{
     WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, forget_chunk,
     forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_plan,
@@ -1242,5 +1244,465 @@ async fn wal_retention_a_batch_the_storage_keeps_stays_in_the_catalog() {
             "[{name}]"
         );
         stand.env.pg.ts.stop().await;
+    }
+}
+
+/// A manifest in the bucket that claims the host `agent` and the source `source`; nothing signs
+/// it and its tree does not exist. Returns its id.
+pub async fn put_manifest<S: BlobStore>(store: &S, agent: &str, source: &str) -> String {
+    let repo = Repository::open(store, PASSWORD).await.unwrap();
+    let keys = repo.read_keys();
+    let snapshot = pb::Snapshot {
+        hostname: b"elsewhere".to_vec(),
+        agent_id: agent.as_bytes().to_vec(),
+        paths: vec![b"/".to_vec()],
+        root_tree: vec![1; 32],
+        source: (!source.is_empty()).then(|| pb::Source {
+            key: source.to_owned(),
+            meta: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let (id, bytes) = seal_snapshot(
+        &snapshot,
+        keys.hpke_public_key(),
+        keys.repo_id(),
+        &mut Entropy::os(),
+    )
+    .unwrap();
+    put_named(store, &snapshot_object_key(&id), bytes)
+        .await
+        .unwrap();
+    hex32(&id)
+}
+
+/// The row a sync of an older server left of a manifest without a job or a signature.
+async fn old_row(ts: &TestServer, repo: &str, host: &str, id: &str) {
+    sqlx::query(
+        "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
+         tags_json, incomplete, errors_total, warnings_total, stats_json, discovered_at, \
+         received_at, received_exact, source_type, source_ref) \
+         VALUES ($1, $2, $3, 'elsewhere', 0, '[]', '[]', 0, 0, 0, '{}', $4, $4, 1, 'files', '')",
+    )
+    .bind(id)
+    .bind(repo)
+    .bind(host)
+    .bind(now_ms())
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+}
+
+fn cluster() -> String {
+    format!("postgres-cluster/{SYSID}")
+}
+
+fn label_unread(id: &str) -> WalHold {
+    WalHold::Unknown {
+        why: WalUnknown::LabelUnread,
+        snapshot: Some(id.to_owned()),
+    }
+}
+
+fn from_segment_3(stand: &Stored) -> WalHold {
+    WalHold::From {
+        base: stand.oldest.clone(),
+        start_lsn: Lsn(start_in(3)),
+    }
+}
+
+/// How an unsigned base backup of the cluster came into the catalog.
+#[derive(Debug, Clone, Copy)]
+enum Came {
+    FoundBySync,
+    RowBeforeUpgrade,
+    HostBoundAtEnrollment,
+    Tombstone,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_an_unsigned_base_holds_the_wal_however_it_came() {
+    for backend in backends() {
+        for came in [
+            Came::FoundBySync,
+            Came::RowBeforeUpgrade,
+            Came::HostBoundAtEnrollment,
+            Came::Tombstone,
+        ] {
+            let stand = stored(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {came:?}", backend.name());
+            let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+            let agent = match came {
+                Came::HostBoundAtEnrollment => "not-enrolled-yet",
+                _ => host,
+            };
+            let id = put_manifest(&env.store, agent, &cluster()).await;
+            match came {
+                Came::FoundBySync => {}
+                Came::RowBeforeUpgrade => old_row(ts, repo, host, &id).await,
+                Came::HostBoundAtEnrollment => {
+                    sync_repository(ts.state(), repo).await.unwrap();
+                    assert_eq!(
+                        plan_of(&env.pg).await.hold,
+                        from_segment_3(&stand),
+                        "{case}"
+                    );
+                    // what an enrollment with the previous id does
+                    sql(
+                        ts,
+                        "UPDATE snapshots SET host_id = $1 WHERE id = $2",
+                        &[host, &id],
+                    )
+                    .await;
+                }
+                Came::Tombstone => {
+                    sql(
+                        ts,
+                        "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, \
+                         reason) VALUES ($1, $2, 9999999999999, 'denied')",
+                        &[&id, repo],
+                    )
+                    .await;
+                }
+            }
+            sync_repository(ts.state(), repo).await.unwrap();
+            let before = in_bucket(&env.store).await;
+
+            assert_eq!(plan_of(&env.pg).await.hold, label_unread(&id), "{case}");
+            assert_eq!(retain(&env.pg).await, 0, "{case}");
+            assert_eq!(in_bucket(&env.store).await, before, "{case}");
+
+            if matches!(came, Came::Tombstone) {
+                stand.env.pg.ts.stop().await;
+                continue;
+            }
+            let outcome = forget_snapshot(ts.state(), repo, &id).await.unwrap();
+            assert!(matches!(outcome, ForgetOutcome::Deleted), "{case}");
+            assert_eq!(
+                plan_of(&env.pg).await.hold,
+                from_segment_3(&stand),
+                "{case}"
+            );
+            assert_eq!(retain(&env.pg).await, 2, "{case}");
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_signed_base_holds_from_its_label_not_from_the_claim() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        let id = put_manifest(&env.store, host, &cluster()).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(plan_of(&env.pg).await.hold, label_unread(&id), "[{name}]");
+
+        sql(
+            ts,
+            "UPDATE snapshots SET verified_at = 1, verified_by = 'server', \
+             source_type = 'postgres-cluster', source_ref = $1 WHERE id = $2",
+            &[&cluster(), &id],
+        )
+        .await;
+        base_facts(ts, repo, host, (SYSID, &id), (start_in(2), 1, true)).await;
+
+        let held = WalHold::From {
+            base: id,
+            start_lsn: Lsn(start_in(2)),
+        };
+        assert_eq!(plan_of(&env.pg).await.hold, held, "[{name}]");
+        assert_eq!(
+            plan_of(&env.pg).await.forget,
+            stand.batches[..1],
+            "[{name}]"
+        );
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_base_of_an_interrupted_job_holds_before_the_pass_deletes() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        // the agent wrote the manifest and was lost before it reported: no row, no sync since
+        job_of(ts, host, "manual", "interrupted", "", "").await;
+        let id = put_manifest(&env.store, host, &cluster()).await;
+        let before = in_bucket(&env.store).await;
+
+        let pass = forget_wal(ts.state(), repo, host, SYSID, None)
+            .await
+            .unwrap();
+
+        assert!(pass.forgot.is_empty(), "[{name}] {pass:?}");
+        assert_eq!(in_bucket(&env.store).await, before, "[{name}]");
+        assert_eq!(plan_of(&env.pg).await.hold, label_unread(&id), "[{name}]");
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_what_is_no_unsigned_base_holds_nothing() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        for source in [
+            format!("postgres-wal/{SYSID}"),
+            format!("postgres/{SYSID}/5"),
+            String::new(),
+        ] {
+            put_manifest(&env.store, host, &source).await;
+        }
+        let root = ts.local_repo_root("main");
+        old_row(ts, repo, host, &plant(&root, b"not a snapshot")).await;
+        old_row(ts, repo, host, &"e".repeat(64)).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+        let held: i64 = sqlx::query("SELECT COUNT(*) AS n FROM pg_base_backups")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
+        assert_eq!(held, 2, "[{name}]");
+        let pass = forget_wal(ts.state(), repo, host, SYSID, None)
+            .await
+            .unwrap();
+        assert_eq!(pass.forgot, stand.batches[..2], "[{name}]");
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_claim_that_cannot_be_read_holds_until_it_is_read_once() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        let id = put_manifest(&env.store, host, "").await;
+        old_row(ts, repo, host, &id).await;
+        let manifest = ts.local_repo_root("main").join("snapshots").join(&id);
+        chmod(&manifest, 0o000);
+        sync_repository(ts.state(), repo).await.unwrap();
+        let unread = WalHold::Unknown {
+            why: WalUnknown::ManifestUnread,
+            snapshot: Some(id),
+        };
+        assert_eq!(plan_of(&env.pg).await.hold, unread, "[{name}]");
+
+        chmod(&manifest, 0o644);
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+
+        // the next sync does not read it again, or it would stop on it
+        chmod(&manifest, 0o000);
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+        chmod(&manifest, 0o644);
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_one_sync_reads_a_limit_of_claims() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        let root = ts.local_repo_root("main");
+        for n in 0..1001 {
+            old_row(
+                ts,
+                repo,
+                host,
+                &plant(&root, format!("junk {n}").as_bytes()),
+            )
+            .await;
+        }
+        sync_repository(ts.state(), repo).await.unwrap();
+        let more = WalHold::Unknown {
+            why: WalUnknown::ManifestUnread,
+            snapshot: None,
+        };
+        assert_eq!(plan_of(&env.pg).await.hold, more, "[{name}]");
+
+        sync_repository(ts.state(), repo).await.unwrap();
+
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_repository_without_a_stream_reads_no_claim() {
+    for backend in backends() {
+        let pg = Pg::start(&backend).await;
+        let name = backend.name();
+        let (ts, repo, host) = (&pg.ts, &pg.repo, &pg.host.id);
+        let store = LocalFsStore::new(ts.local_repo_root("main"));
+        let id = put_manifest(&store, host, &cluster()).await;
+        old_row(ts, repo, host, &id).await;
+        let manifest = ts.local_repo_root("main").join("snapshots").join(&id);
+        chmod(&manifest, 0o000);
+
+        sync_repository(ts.state(), repo).await.unwrap();
+
+        assert_eq!(plan_of(&pg).await.hold, WalHold::NoBase, "[{name}]");
+        chmod(&manifest, 0o644);
+        pg.ts.stop().await;
+    }
+}
+
+/// Bases in segments 3 and 9 are in the catalog only for as long as the store holds their
+/// manifests: a listing that misses one takes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_base_the_listing_misses_stays_until_the_store_says_it_is_gone() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+        let root = ts.local_repo_root("main");
+        let manifest = root.join("snapshots").join(&stand.oldest);
+        let aside = root.join("aside");
+        let batch = &stand.batches[1];
+        std::fs::remove_file(root.join("snapshots").join(batch)).unwrap();
+        sql(ts, "UPDATE snapshots SET received_at = 1000", &[]).await;
+
+        // a listing of the local store leaves links out, and a look at the key follows them
+        std::fs::rename(&manifest, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &manifest).unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(
+            count(ts, "snapshots", "id", &stand.oldest).await,
+            1,
+            "[{name}]"
+        );
+        assert_eq!(count(ts, "snapshots", "id", batch).await, 0, "[{name}]");
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(&manifest, &manifest).unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(
+            count(ts, "snapshots", "id", &stand.oldest).await,
+            1,
+            "[{name}]"
+        );
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+
+        std::fs::remove_file(&manifest).unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        for table in ["snapshots", "pg_base_backups"] {
+            let column = if table == "snapshots" {
+                "id"
+            } else {
+                "snapshot_id"
+            };
+            assert_eq!(count(ts, table, column, &stand.oldest).await, 0, "[{name}]");
+        }
+        assert!(
+            matches!(&plan_of(&env.pg).await.hold, WalHold::From { start_lsn, .. } if start_lsn.0 == start_in(9)),
+            "[{name}]"
+        );
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Retry {
+    Deletes,
+    ObjectGone,
+    RefusedAgain,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_tombstone_holds_until_its_object_is_gone() {
+    for backend in backends() {
+        for retry in [Retry::Deletes, Retry::ObjectGone, Retry::RefusedAgain] {
+            let stand = stored(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {retry:?}", backend.name());
+            let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+            let oldest = &stand.oldest;
+            // the storage refused to delete the base, long enough ago to try again
+            sql(ts, "DELETE FROM snapshots WHERE id = $1", &[oldest]).await;
+            sql(
+                ts,
+                "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+                 VALUES ($1, $2, 1000, 'denied')",
+                &[oldest, repo],
+            )
+            .await;
+            let listing = ts.local_repo_root("main").join("snapshots");
+            match retry {
+                Retry::Deletes => {}
+                Retry::ObjectGone => std::fs::remove_file(listing.join(oldest)).unwrap(),
+                Retry::RefusedAgain => chmod(&listing, 0o500),
+            }
+
+            sync_repository(ts.state(), repo).await.unwrap();
+
+            let held = i64::from(matches!(retry, Retry::RefusedAgain));
+            assert_eq!(
+                count(ts, "snapshot_tombstones", "id", oldest).await,
+                held,
+                "{case}"
+            );
+            assert_eq!(
+                count(ts, "pg_base_backups", "snapshot_id", oldest).await,
+                held,
+                "{case}"
+            );
+            if matches!(retry, Retry::RefusedAgain) {
+                chmod(&listing, 0o755);
+                assert_eq!(
+                    plan_of(&env.pg).await.hold,
+                    from_segment_3(&stand),
+                    "{case}"
+                );
+            } else {
+                let pass = forget_wal(ts.state(), repo, host, SYSID, None)
+                    .await
+                    .unwrap();
+                assert_eq!(pass.forgot, stand.batches, "{case}");
+            }
+            stand.env.pg.ts.stop().await;
+        }
     }
 }
