@@ -747,6 +747,21 @@ pub(crate) async fn load_mark_policy(
     Ok(policy)
 }
 
+/// Whether an administrator has confirmed that cleanup is to leave this snapshot out. A read
+/// that fails says no.
+pub(crate) async fn is_excluded(state: &AppState, repository_id: &str, snapshot_id: &str) -> bool {
+    sqlx::query(
+        "SELECT 1 FROM gc_quarantine WHERE repository_id = $1 AND snapshot_id = $2 \
+         AND confirmed_at IS NOT NULL",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .fetch_optional(&state.db.pool)
+    .await
+    .inspect_err(|error| tracing::warn!(%error, "reading the exclusions from cleanup failed"))
+    .is_ok_and(|row| row.is_some())
+}
+
 /// The snapshots this survey could not walk: the quarantined ones, and those
 /// the walk ignored under their own key, which is what an excluded snapshot
 /// that still does not open becomes. A snapshot deleted while the walk ran
