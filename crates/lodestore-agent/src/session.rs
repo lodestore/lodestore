@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lodestore_format::store::s3::require_key;
 use lodestore_proto::PROTOCOL_VERSION;
 use lodestore_proto::agent::v1::agent_client::AgentClient;
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
@@ -325,6 +326,10 @@ async fn run_sessions(
 }
 
 fn store_s3_credentials(paths: &Paths, key: &S3Credentials) -> Result<(), AgentError> {
+    if let Err(error) = require_key(&key.access_key_id, &key.secret_access_key) {
+        tracing::warn!(%error, "S3 key from the server is not usable; ignored");
+        return Ok(());
+    }
     let value = serde_json::json!({
         "access_key_id": key.access_key_id,
         "secret_access_key": key.secret_access_key,
@@ -767,6 +772,22 @@ mod tests {
         Paths {
             config_dir: dir.path().join("etc"),
             state_dir: dir.path().join("var"),
+        }
+    }
+
+    #[test]
+    fn an_unusable_s3_key_does_not_replace_the_stored_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let key = |id: &str, secret: &str| S3Credentials {
+            access_key_id: id.into(),
+            secret_access_key: secret.into(),
+        };
+        store_s3_credentials(&paths, &key("AGENTKEYID", "secret")).unwrap();
+        let before = std::fs::read(paths.s3_credentials()).unwrap();
+        for bad in [key("", ""), key("NEWKEYID", ""), key(" ", "secret")] {
+            store_s3_credentials(&paths, &bad).unwrap();
+            assert_eq!(std::fs::read(paths.s3_credentials()).unwrap(), before);
         }
     }
 

@@ -693,6 +693,29 @@ async fn a_stored_s3_repository_without_a_key_stays_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_without_an_s3_key_does_not_enrol() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let (no_agent_key, _) = ts.stored_s3("http://127.0.0.1:1", "SERVERKEYID", "").await;
+    let paths = ts.agent_paths("keyless");
+    let error = lodestore_agent::enroll(EnrollArgs {
+        token: api.join_token(&no_agent_key, json!([])).await,
+        paths: paths.clone(),
+        hostname: Some("host-keyless".into()),
+        net: NetOptions::default(),
+    })
+    .await
+    .expect_err("an agent without a key does not enrol")
+    .to_string();
+    assert!(
+        error.contains("the server sent no usable S3 key"),
+        "{error}"
+    );
+    assert!(!paths.repository_json().exists() && !paths.key().exists());
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sftp_offer_without_an_address_is_refused() {
     let ts = TestServer::start(&Backend::Sqlite).await;
     let api = ts.api().await;
