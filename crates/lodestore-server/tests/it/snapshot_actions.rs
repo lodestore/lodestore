@@ -1,5 +1,6 @@
 use crate::common;
-use crate::pg_window::{SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
+use crate::guest_restore::enroll;
+use crate::pg_window::{Pg, SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
 use crate::wal_retention::put_manifest;
 
 use std::collections::BTreeMap;
@@ -14,7 +15,7 @@ use lodestore_format::pb;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::source::{self, SourceKey};
 use lodestore_format::store::{BlobStore, LocalFsStore, RepoLocation, StaticCredentials, Store};
-use lodestore_server::catalog::retention::plan_policy;
+use lodestore_server::catalog::retention::{bury, plan_policy, run_for_pair};
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation as DbLocation};
 use lodestore_testkit::minio::MinioServer;
@@ -934,5 +935,351 @@ async fn retention_preview_single_instance_is_not_multi() {
         assert_eq!(instances[0]["source_type"], "files");
         assert_eq!(instances[0]["forget"], 3);
         env.stop().await;
+    }
+}
+
+/// The policy that `snapshot_row` names.
+async fn add_stream_policy(api: &Api) {
+    let yaml = "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: inst\n\
+                spec:\n  repository: main\n  paths:\n    - /srv\n";
+    let created = api.post("/api/v1/policies", &json!({ "yaml": yaml })).await;
+    assert_eq!(created.status(), 201);
+}
+
+/// A stream whose catalog is in step with its empty bucket, under the policy `inst`.
+async fn previewed(backend: &common::Backend) -> (Pg, Api) {
+    let pg = Pg::start(backend).await;
+    let api = pg.ts.api().await;
+    add_stream_policy(&api).await;
+    sync_repository(pg.ts.state(), &pg.repo).await.unwrap();
+    (pg, api)
+}
+
+async fn preview_of(api: &Api, retention: Value) -> Value {
+    let body = json!({ "retention": retention });
+    let response = api
+        .post("/api/v1/policies/inst/retention-preview", &body)
+        .await;
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+/// The bases of the cluster in the segments `bases`, one hour apart, and its WAL of the segments
+/// 2 to 11, one a batch, with the `.backup` file of each base.
+async fn stream(pg: &mut Pg, bases: &[u64]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (at, &segno) in (0..).zip(bases) {
+        ids.push(pg.base(segno, 1, T0 + at * 3_600_000).await);
+    }
+    for segno in 2..=11 {
+        let ends: Vec<(u64, u64)> = bases
+            .iter()
+            .filter(|&&base| base == segno)
+            .map(|&base| (start_in(base), start_in(base) + 0x200))
+            .collect();
+        pg.wal(1, &[segno], &ends).await;
+    }
+    ids
+}
+
+async fn wal_left(pg: &Pg) -> u64 {
+    let row = sqlx::query("SELECT COUNT(*) AS n FROM snapshots WHERE source_ref = $1")
+        .bind(format!("postgres-wal/{SYSID}"))
+        .fetch_one(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+    u64::try_from(row.get::<i64, _>("n")).unwrap()
+}
+
+/// Runs the pass the preview spoke of, and returns how many WAL batches it took.
+async fn pass_of(pg: &Pg, keep_last: u32) -> u64 {
+    let yaml = format!(
+        "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: inst\n\
+         spec:\n  repository: main\n  paths:\n    - /srv\n  retention:\n    keepLast: {keep_last}\n"
+    );
+    let policy = lodestore_policy::parse_yaml(&yaml).unwrap();
+    let before = wal_left(pg).await;
+    run_for_pair(pg.ts.state(), &policy, &pg.host.id, "no-such-job")
+        .await
+        .unwrap();
+    before - wal_left(pg).await
+}
+
+async fn update(pg: &Pg, statement: &str, id: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+        .bind(id)
+        .execute(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_preview_says_which_base_holds_the_wal() {
+    for backend in backends() {
+        let name = backend.name();
+        let (mut pg, api) = previewed(&backend).await;
+        let bases = stream(&mut pg, &[3, 6, 9, 10]).await;
+        let cluster = SourceKey::postgres_cluster(SYSID).unwrap();
+        let meta = [("server_version".to_owned(), "16.4".to_owned())];
+        let label = source::label(&cluster, &meta.into()).unwrap();
+        for base in &bases {
+            sqlx::query("UPDATE snapshots SET source_label = $1 WHERE id = $2")
+                .bind(&label)
+                .bind(base)
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+        }
+
+        let body = preview_of(&api, json!({ "keepLast": 1 })).await;
+
+        let held = T0 + 2 * 3_600_000;
+        assert_eq!(
+            body["wal"],
+            json!([{
+                "host_id": pg.host.id,
+                "hostname": "db1",
+                "source_ref": format!("postgres-cluster/{SYSID}"),
+                "source_label": "PostgreSQL 16 cluster",
+                "keep": 3,
+                "forget": 7,
+                "next_pass": 7,
+                "since": held,
+                "held_by": { "id": bases[2], "time": held, "reason": "rule" },
+                "unknown": null,
+                "unknown_snapshot": null,
+            }]),
+            "[{name}]"
+        );
+        // WAL batches are no snapshots the rules count
+        assert_eq!(body["total"], 4, "[{name}]");
+        assert_eq!(body["forget"], 2, "[{name}]");
+        assert_eq!(body["hosts"][0]["total"], 4, "[{name}]");
+        assert_eq!(body["multi_instance"], false, "[{name}]");
+        assert_eq!(body["instances"].as_array().unwrap().len(), 1, "[{name}]");
+        assert_eq!(pass_of(&pg, 1).await, 7, "[{name}]");
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_preview_says_why_the_base_holds() {
+    const OTHER_POLICY: &str = "UPDATE snapshots SET policy_name = 'other' WHERE id = $1";
+    const SUSPICIOUS: &str = "UPDATE snapshots SET suspicious = 1 WHERE id = $1";
+    const UNVERIFIED: &str = "UPDATE snapshots SET verified_at = NULL WHERE id = $1";
+    const MANUAL: &str = "UPDATE snapshots SET origin = 'manual' WHERE id = $1";
+    let cases: [(&str, &[&str]); 9] = [
+        ("rule", &[]),
+        ("manual", &[MANUAL]),
+        ("unverified", &[UNVERIFIED, MANUAL]),
+        ("suspicious", &[SUSPICIOUS, UNVERIFIED]),
+        ("other_policy", &[OTHER_POLICY, SUSPICIOUS, MANUAL]),
+        ("storage_refused", &[OTHER_POLICY]),
+        ("broken", &[MANUAL]),
+        ("waiting_wal", &[]),
+        ("old_timeline", &[]),
+    ];
+    for backend in backends() {
+        for (reason, statements) in cases {
+            let case = format!("[{}] {reason}", backend.name());
+            let (mut pg, api) = previewed(&backend).await;
+            let holder = match reason {
+                "broken" => {
+                    let base = pg.base(3, 1, T0).await;
+                    update(
+                        &pg,
+                        "UPDATE pg_base_backups SET complete = 0 WHERE snapshot_id = $1",
+                        &base,
+                    )
+                    .await;
+                    pg.wal(1, &[3, 4], &[(start_in(3), start_in(3) + 0x200)])
+                        .await;
+                    base
+                }
+                "waiting_wal" => {
+                    let base = pg.base(3, 1, T0).await;
+                    pg.wal(1, &[2], &[]).await;
+                    base
+                }
+                "old_timeline" => {
+                    // timeline 2 leaves in segment 7; the oldest base stayed on timeline 1
+                    let base = pg.base(8, 1, T0).await;
+                    let segs: Vec<u64> = (3..=10).collect();
+                    pg.wal(1, &segs, &[(start_in(8), start_in(8) + 0x200)])
+                        .await;
+                    pg.history(2, (1, start_in(7) + 0x300)).await;
+                    pg.base(9, 2, T0 + 1).await;
+                    let segs: Vec<u64> = (7..=12).collect();
+                    pg.wal(2, &segs, &[(start_in(9), start_in(9) + 0x200)])
+                        .await;
+                    base
+                }
+                _ => stream(&mut pg, &[3, 9]).await.remove(0),
+            };
+            for statement in statements {
+                update(&pg, statement, &holder).await;
+            }
+            if reason == "storage_refused" {
+                bury(pg.ts.state(), &pg.repo, &holder, "object lock")
+                    .await
+                    .unwrap();
+            }
+
+            let body = preview_of(&api, json!({ "keepLast": 100 })).await;
+
+            let wal = &body["wal"][0];
+            assert_eq!(wal["held_by"]["id"], holder.as_str(), "{case}: {wal}");
+            assert_eq!(wal["held_by"]["reason"], reason, "{case}: {wal}");
+            assert_eq!(wal["since"], T0, "{case}: {wal}");
+            pg.ts.stop().await;
+        }
+    }
+}
+
+/// A restore of the oldest base backup keeps it and the WAL from it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_preview_keeps_the_wal_of_a_base_a_restore_reads() {
+    for backend in backends() {
+        let name = backend.name();
+        let (mut pg, api) = previewed(&backend).await;
+        let bases = stream(&mut pg, &[3, 6, 9]).await;
+        let record = json!({
+            "snapshot_id": bases[0], "source_repository_id": pg.repo, "source_host_id": null,
+            "source_hostname": "db1", "items_b64": [], "destination": "/restore",
+            "in_place": false, "conflict": "skip_existing", "restore_owners": false,
+            "started_by": "test",
+            "pitr": {
+                "sysid": SYSID.to_string(), "target_kind": "latest", "target_value": null,
+                "timeline": 1, "accepted_gap": null, "action": "promote", "stop_lsn": "0/0",
+                "min_end_lsn": "0/0", "end_lsn": "0/0", "end_time_ms": 0, "directory": "/restore",
+                "port": 5433, "base_time_ms": 0, "files": 0, "wal_bytes": 0, "other_hosts": [],
+            },
+        });
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, restore_json) \
+             VALUES ('restore-1', $1, 'manual', 'queued', $2, 0, 'restore', $3)",
+        )
+        .bind(&pg.host.id)
+        .bind(Vec::<u8>::new())
+        .bind(record.to_string())
+        .execute(&pg.ts.state().db.pool)
+        .await
+        .unwrap();
+
+        let body = preview_of(&api, json!({ "keepLast": 1 })).await;
+
+        let wal = &body["wal"][0];
+        assert_eq!(wal["held_by"]["id"], bases[0].as_str(), "[{name}] {wal}");
+        assert_eq!(wal["held_by"]["reason"], "restoring", "[{name}]");
+        assert_eq!(wal["forget"], 1, "[{name}]");
+        assert_eq!(pass_of(&pg, 1).await, 1, "[{name}]");
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_preview_forgets_no_wal_when_the_pass_would_not() {
+    for backend in backends() {
+        for case in [
+            "label_unread",
+            "manifest_unread",
+            "catalog_sync",
+            "no rules",
+        ] {
+            let what = format!("[{}] {case}", backend.name());
+            let (mut pg, api) = previewed(&backend).await;
+            let bases = stream(&mut pg, &[3, 9]).await;
+            let before = preview_of(&api, json!({ "keepLast": 100 })).await;
+            assert_eq!(before["wal"][0]["forget"], 1, "{what}");
+            let mut culprit = Value::Null;
+            match case {
+                "label_unread" => {
+                    let statement =
+                        "UPDATE pg_base_backups SET start_lsn = 0 WHERE snapshot_id = $1";
+                    update(&pg, statement, &bases[0]).await;
+                    culprit = json!(bases[0]);
+                }
+                "manifest_unread" => {
+                    // the listing is no longer empty: rows without objects would be taken for gone
+                    let now = lodestore_server::db::now_ms();
+                    sqlx::query("UPDATE snapshots SET received_at = $1")
+                        .bind(now)
+                        .execute(&pg.ts.state().db.pool)
+                        .await
+                        .unwrap();
+                    let root = pg.ts.local_repo_root("main");
+                    let id = put_manifest(&LocalFsStore::new(root.clone()), "elsewhere", "").await;
+                    let manifest = root.join("snapshots").join(&id);
+                    std::fs::set_permissions(manifest, std::fs::Permissions::from_mode(0o000))
+                        .unwrap();
+                    sync_repository(pg.ts.state(), &pg.repo).await.unwrap();
+                    culprit = json!(id);
+                }
+                "catalog_sync" => {
+                    let statement = "UPDATE snapshots SET received_exact = 0 WHERE id = $1";
+                    update(&pg, statement, &bases[1]).await;
+                }
+                _ => {}
+            }
+            let rules = if case == "no rules" {
+                json!({})
+            } else {
+                json!({ "keepLast": 100 })
+            };
+
+            let body = preview_of(&api, rules).await;
+
+            let wal = &body["wal"][0];
+            assert_eq!(wal["forget"], 0, "{what}: {wal}");
+            assert_eq!(wal["keep"], 10, "{what}");
+            if case == "no rules" {
+                assert_eq!(wal["held_by"]["id"], bases[0].as_str(), "{what}");
+            } else {
+                assert_eq!(wal["unknown"], case, "{what}: {wal}");
+                assert_eq!(wal["unknown_snapshot"], culprit, "{what}");
+                assert_eq!(wal["held_by"], Value::Null, "{what}");
+                assert_eq!(wal["since"], Value::Null, "{what}");
+                assert_eq!(pass_of(&pg, 100).await, 0, "{what}");
+            }
+            pg.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_preview_lists_each_cluster_of_each_host() {
+    for backend in backends() {
+        let name = backend.name();
+        let (mut pg, api) = previewed(&backend).await;
+        pg.wal(1, &[2], &[]).await;
+        let second = enroll(&pg.ts, &api, &pg.repo, "db2").await;
+        let (ts, repo, host) = (&pg.ts, &pg.repo, &second.id);
+        let base = snapshot_id(1);
+        snapshot_row(
+            ts,
+            repo,
+            host,
+            &base,
+            &format!("postgres-cluster/{SYSID}"),
+            T0,
+        )
+        .await;
+        base_facts(ts, repo, host, (SYSID, &base), (start_in(3), 1, true)).await;
+
+        let body = preview_of(&api, json!({ "keepLast": 1 })).await;
+
+        let wal = body["wal"].as_array().unwrap();
+        assert_eq!(wal.len(), 2, "[{name}] {wal:?}");
+        // no base backup: nothing goes on its own, and nothing is unknown
+        assert_eq!(wal[0]["hostname"], "db1", "[{name}]");
+        assert_eq!(wal[0]["keep"], 1, "[{name}]");
+        assert_eq!(wal[0]["forget"], 0, "[{name}]");
+        assert_eq!(wal[0]["held_by"], Value::Null, "[{name}]");
+        assert_eq!(wal[0]["unknown"], Value::Null, "[{name}]");
+        assert_eq!(wal[0]["source_label"], Value::Null, "[{name}]");
+        assert_eq!(wal[1]["hostname"], "db2", "[{name}]");
+        assert_eq!(wal[1]["held_by"]["id"], base.as_str(), "[{name}]");
+        assert_eq!(pass_of(&pg, 1).await, 0, "[{name}]");
+        pg.ts.stop().await;
     }
 }

@@ -18,7 +18,8 @@ use tokio::task::JoinSet;
 
 use super::anomaly;
 use super::wal_retention::{
-    DELETE_CONCURRENCY, WalUnknown, forget_batch, forget_wal, hold_with_unread_label,
+    DELETE_CONCURRENCY, StreamRetention, WAL_PER_PASS, WalHold, WalUnknown, forget_batch,
+    forget_wal, hold_with_unread_label, wal_holder, wal_plan,
 };
 use super::{OpenRepository, open_repository};
 use crate::db::now_ms;
@@ -90,6 +91,8 @@ pub struct HostPlan {
 #[derive(Debug, Clone, Serialize)]
 pub struct RetentionPlan {
     pub hosts: Vec<HostPlan>,
+    /// The WAL of each PostgreSQL cluster of the hosts.
+    pub wal: Vec<StreamRetention>,
 }
 
 /// What retention may do with a PostgreSQL base backup, from the recovery window of its stream.
@@ -487,6 +490,7 @@ pub async fn plan_policy(
     )
     .await?;
     mark_pg_keep(state, &repository_id, &mut rows).await;
+    let reads = pitr_reads(state, &repository_id).await?;
     let mut by_host: BTreeMap<(&str, &str), Vec<&PairRow>> = BTreeMap::new();
     for row in &rows {
         by_host
@@ -494,36 +498,145 @@ pub async fn plan_policy(
             .or_default()
             .push(row);
     }
-    let hosts = by_host
-        .into_iter()
-        .map(|((hostname, host_id), rows)| {
-            let times: BTreeMap<&str, &PairRow> =
-                rows.iter().map(|r| (r.candidate.id.as_str(), *r)).collect();
-            let items = decide(policy, rules, &rows)
-                .into_iter()
-                .filter_map(|d| {
-                    let row = times.get(d.id.as_str())?;
-                    Some(PlanItem {
-                        received_at_ms: row.candidate.received_at_ms,
-                        time_ms: row.time_ms,
-                        suspicious: row.candidate.suspicious,
-                        source_type: row.source_type.clone(),
-                        source_ref: row.source_ref.clone(),
-                        source_label: row.source_label.clone(),
-                        keep: d.keep,
-                        reasons: d.reasons,
-                        id: d.id,
-                    })
+    let mut plan = RetentionPlan {
+        hosts: Vec::new(),
+        wal: Vec::new(),
+    };
+    for ((hostname, host_id), rows) in by_host {
+        let times: BTreeMap<&str, &PairRow> =
+            rows.iter().map(|r| (r.candidate.id.as_str(), *r)).collect();
+        let items = decide(policy, rules, &rows)
+            .into_iter()
+            .filter_map(|d| {
+                let row = times.get(d.id.as_str())?;
+                Some(PlanItem {
+                    received_at_ms: row.candidate.received_at_ms,
+                    time_ms: row.time_ms,
+                    suspicious: row.candidate.suspicious,
+                    source_type: row.source_type.clone(),
+                    source_ref: row.source_ref.clone(),
+                    source_label: row.source_label.clone(),
+                    keep: d.keep,
+                    reasons: d.reasons,
+                    id: d.id,
                 })
-                .collect();
-            HostPlan {
-                host_id: host_id.to_string(),
-                hostname: hostname.to_string(),
-                items,
-            }
-        })
+            })
+            .collect();
+        let host = HostPlan {
+            host_id: host_id.to_string(),
+            hostname: hostname.to_string(),
+            items,
+        };
+        let name = &policy.metadata.name;
+        let wal = wal_of_host(state, &repository_id, name, rules, &host, &rows, &reads).await?;
+        plan.wal.extend(wal);
+        plan.hosts.push(host);
+    }
+    Ok(plan)
+}
+
+/// What the pass after this plan would do with the WAL of each cluster of a host.
+async fn wal_of_host(
+    state: &AppState,
+    repository_id: &str,
+    policy: &str,
+    rules: &Retention,
+    host: &HostPlan,
+    rows: &[&PairRow],
+    reads: &[PitrRead],
+) -> anyhow::Result<Vec<StreamRetention>> {
+    let streams: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| is_pg_base(r) || is_wal(r))
+        .filter_map(|r| sysid_of(r))
         .collect();
-    Ok(RetentionPlan { hosts })
+    // as `run_for_pair` and `forget_locked` leave them
+    let postponed = times_unconfirmed(rows);
+    let leaving: BTreeSet<String> = host
+        .items
+        .iter()
+        .filter(|i| !i.keep && i.source_type == SourceType::PostgresCluster.as_str())
+        .filter(|i| reading(reads, &i.id).is_none())
+        .map(|i| i.id.clone())
+        .collect();
+    let mut wal = Vec::with_capacity(streams.len());
+    for sysid in streams {
+        let mut plan = wal_plan(state, repository_id, &host.host_id, sysid, &leaving).await?;
+        // no pass runs for a policy without rules, or while one is postponed
+        if rules.is_empty() || postponed {
+            plan.keep += plan.forget.len() as u64;
+            plan.forget.clear();
+        }
+        if postponed {
+            plan.hold = WalHold::Unknown {
+                why: WalUnknown::CatalogSync,
+                snapshot: None,
+            };
+        }
+        let (mut holder, mut unknown, mut unknown_snapshot) = (None, None, None);
+        match plan.hold {
+            WalHold::From { base, .. } => {
+                let restoring = reading(reads, &base).is_some();
+                let stream = (host.host_id.as_str(), sysid);
+                holder =
+                    Some(wal_holder(state, repository_id, stream, base, policy, restoring).await?);
+            }
+            WalHold::Unknown { why, snapshot } => {
+                (unknown, unknown_snapshot) = (Some(why), snapshot);
+            }
+            WalHold::NoBase => {}
+        }
+        let forget = plan.forget.len() as u64;
+        wal.push(StreamRetention {
+            host_id: host.host_id.clone(),
+            hostname: host.hostname.clone(),
+            source_ref: format!("postgres-cluster/{sysid}"),
+            source_label: rows
+                .iter()
+                .filter(|r| is_pg_base(r) && sysid_of(r) == Some(sysid))
+                .max_by_key(|r| r.time_ms)
+                .and_then(|r| r.source_label.clone()),
+            keep: plan.keep,
+            forget,
+            next_pass: forget.min(WAL_PER_PASS as u64),
+            holder,
+            unknown,
+            unknown_snapshot,
+        });
+    }
+    Ok(wal)
+}
+
+/// An active restore: its job and the base backup of the repository it restores a cluster from,
+/// `None` when its record can't be read, which counts as reading every base.
+type PitrRead = (String, Option<String>);
+
+async fn pitr_reads(state: &AppState, repository_id: &str) -> anyhow::Result<Vec<PitrRead>> {
+    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
+         ORDER BY queued_at, id"
+    )))
+    .fetch_all(&state.db.pool)
+    .await?;
+    let mut reads = Vec::new();
+    for row in jobs {
+        let record = row
+            .try_get::<Option<String>, _>("restore_json")?
+            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
+        match record {
+            Some(r) if r.pitr.is_none() || r.source_repository_id != repository_id => {}
+            record => reads.push((row.try_get("id")?, record.map(|r| r.snapshot_id))),
+        }
+    }
+    Ok(reads)
+}
+
+/// The job of a restore among `reads` that reads this base backup.
+fn reading<'a>(reads: &'a [PitrRead], snapshot_hex: &str) -> Option<&'a str> {
+    reads
+        .iter()
+        .find(|(_, base)| base.as_deref().is_none_or(|base| base == snapshot_hex))
+        .map(|(job, _)| job.as_str())
 }
 
 /// The job of an active point-in-time restore of this base backup. A restore whose record can't
@@ -533,26 +646,8 @@ async fn pitr_using(
     repository_id: &str,
     snapshot_hex: &str,
 ) -> anyhow::Result<Option<String>> {
-    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
-         ORDER BY queued_at, id"
-    )))
-    .fetch_all(&state.db.pool)
-    .await?;
-    for row in jobs {
-        let record = row
-            .try_get::<Option<String>, _>("restore_json")?
-            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
-        let uses = record.is_none_or(|r| {
-            r.pitr.is_some()
-                && r.source_repository_id == repository_id
-                && r.snapshot_id == snapshot_hex
-        });
-        if uses {
-            return Ok(Some(row.try_get("id")?));
-        }
-    }
-    Ok(None)
+    let reads = pitr_reads(state, repository_id).await?;
+    Ok(reading(&reads, snapshot_hex).map(str::to_owned))
 }
 
 pub async fn forget_snapshot(

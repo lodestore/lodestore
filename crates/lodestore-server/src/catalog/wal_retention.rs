@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use lodestore_format::Error as FormatError;
 use lodestore_format::index::parse_hex32;
+use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::pg_physical::{Lsn, segno_of};
 use lodestore_format::source::{self, SourceType};
 use lodestore_format::store::BlobError;
@@ -15,7 +16,8 @@ use sqlx::Row;
 use tokio::task::JoinSet;
 use utoipa::ToSchema;
 
-use super::pg_chain::{refresh_window, stream_sysid};
+use super::actions::{WalHeldReason, WalHolder};
+use super::pg_chain::{refresh_window, stored_window, stream_sysid};
 use super::retention::{
     ForgetOutcome, WAL_HAS_HISTORY, WAL_HELD_BY_BASE, WAL_STATE_UNKNOWN, all_read, forget_ids, note,
 };
@@ -104,6 +106,21 @@ pub struct WalBatch {
 /// Whether no file of the batch is at or after segment `boundary`.
 pub fn free_below(batch: &WalBatch, boundary: u64) -> bool {
     batch.all_numbered && !batch.has_history && batch.last_segno.is_some_and(|last| last < boundary)
+}
+
+/// What a plan of retention says of the WAL of one cluster.
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamRetention {
+    pub host_id: String,
+    pub hostname: String,
+    pub source_ref: String,
+    pub source_label: Option<String>,
+    pub keep: u64,
+    pub forget: u64,
+    pub next_pass: u64,
+    pub holder: Option<WalHolder>,
+    pub unknown: Option<WalUnknown>,
+    pub unknown_snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +408,82 @@ pub async fn wal_plan(
         hold,
         keep: u64::try_from(total - batches.len())?,
         forget: batches.into_iter().map(|batch| batch.id).collect(),
+    })
+}
+
+/// The base backup that holds the WAL of a cluster, `stream` (host and system identifier), and
+/// why: the first of [`WalHeldReason`] that applies for the retention of `policy`.
+pub(super) async fn wal_holder(
+    state: &AppState,
+    repository_id: &str,
+    (host_id, sysid): (&str, u64),
+    base: String,
+    policy: &str,
+    restoring: bool,
+) -> anyhow::Result<WalHolder> {
+    let row = sqlx::query(
+        "SELECT b.time_ms AS base_time, s.time_ms AS time_ms, s.policy_name, s.suspicious, \
+         s.verified_at, s.origin FROM pg_base_backups b LEFT JOIN snapshots s \
+         ON s.id = b.snapshot_id AND s.repository_id = b.repository_id \
+         WHERE b.repository_id = $1 AND b.snapshot_id = $2",
+    )
+    .bind(repository_id)
+    .bind(&base)
+    .fetch_one(&state.db.pool)
+    .await?;
+    // only a tombstone is left of a base the storage did not delete
+    let Some(time) = row.try_get::<Option<i64>, _>("time_ms")? else {
+        return Ok(WalHolder {
+            id: base,
+            time: row.try_get("base_time")?,
+            reason: WalHeldReason::StorageRefused,
+        });
+    };
+    // without a window the base is named for what its row says
+    let window = stored_window(state, repository_id, host_id, sysid)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, host_id, sysid, "the recovery window could not be read");
+            None
+        });
+    let unfit = window.and_then(|summary| {
+        let at = summary.index.bases.iter().position(|id| *id == base)?;
+        let known = summary
+            .window
+            .bases
+            .iter()
+            .find(|b| b.base as usize == at)?;
+        match known.state {
+            BaseStateKind::Broken => Some(WalHeldReason::Broken),
+            BaseStateKind::WaitingWal => Some(WalHeldReason::WaitingWal),
+            // `timeline` is the one of the window whenever the base restores on it
+            BaseStateKind::Restorable => {
+                (known.timeline != summary.window.timeline).then_some(WalHeldReason::OldTimeline)
+            }
+        }
+    });
+    let reason = if row
+        .try_get::<Option<String>, _>("policy_name")?
+        .is_some_and(|name| name != policy)
+    {
+        WalHeldReason::OtherPolicy
+    } else if row.try_get::<i64, _>("suspicious")? != 0 {
+        WalHeldReason::Suspicious
+    } else if row.try_get::<Option<i64>, _>("verified_at")?.is_none() {
+        WalHeldReason::Unverified
+    } else if let Some(reason) = unfit {
+        reason
+    } else if restoring {
+        WalHeldReason::Restoring
+    } else if row.try_get::<Option<String>, _>("origin")?.as_deref() == Some("manual") {
+        WalHeldReason::Manual
+    } else {
+        WalHeldReason::Rule
+    };
+    Ok(WalHolder {
+        id: base,
+        time,
+        reason,
     })
 }
 

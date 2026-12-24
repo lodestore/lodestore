@@ -9,10 +9,12 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use lodestore_format::source::SourceType;
 use lodestore_policy::retention::Rule;
 use lodestore_policy::{BackupPolicy, Retention, Schedule, validate};
 
 use super::retention::{PlanItem, plan_policy};
+use super::wal_retention::WalUnknown;
 use super::{SNAPSHOT_COLUMNS, SnapshotItem, item_from_row};
 use crate::auth::tokens::{PoliciesRead, Scoped, SnapshotsDelete};
 use crate::db::now_ms;
@@ -165,8 +167,65 @@ pub struct InstanceRetentionPreview {
     pub snapshots: Vec<PreviewSnapshot>,
 }
 
+/// Why a base backup holds the WAL of its cluster; the first that applies, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WalHeldReason {
+    /// The storage refused to delete it.
+    StorageRefused,
+    /// Another policy made it.
+    OtherPolicy,
+    Suspicious,
+    Unverified,
+    /// It can't restore and stays until it is deleted.
+    Broken,
+    WaitingWal,
+    /// It does not restore on the timeline of the recovery window and stays until it is deleted.
+    OldTimeline,
+    /// A point-in-time restore reads it.
+    Restoring,
+    /// It was run by hand.
+    Manual,
+    /// The rules keep it.
+    Rule,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WalHolder {
+    /// The snapshot id of the base backup.
+    pub id: String,
+    /// The time of the base backup, in Unix milliseconds.
+    pub time: i64,
+    pub reason: WalHeldReason,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WalRetentionPreview {
+    pub host_id: String,
+    pub hostname: String,
+    /// `postgres-cluster/<system identifier>`.
+    pub source_ref: String,
+    /// The label of the newest base backup of the cluster among the snapshots of the policy; `null` without one.
+    pub source_label: Option<String>,
+    /// WAL batches that stay.
+    pub keep: u64,
+    /// WAL batches no base backup needs once the snapshots the rules release are gone.
+    pub forget: u64,
+    /// How many of `forget` the next pass takes; later passes take the rest.
+    pub next_pass: u64,
+    /// The time of the base backup in `held_by`, in Unix milliseconds: the WAL from there on stays.
+    pub since: Option<i64>,
+    /// The base backup that holds the WAL. With `unknown` also `null`, the cluster has no base backup and nothing of it is forgotten on its own.
+    pub held_by: Option<WalHolder>,
+    /// Why the server is not sure what WAL the cluster needs; nothing of it is forgotten then.
+    pub unknown: Option<WalUnknown>,
+    /// The snapshot that makes the server not sure.
+    pub unknown_snapshot: Option<String>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RetentionPreview {
+    /// Snapshots the rules look at; PostgreSQL WAL batches are counted in `wal` only, as in `forget`, `hosts`, `instances` and `multi_instance`.
     pub total: u64,
     pub forget: u64,
     /// Snapshots no rule keeps that stay only because the two newest complete
@@ -181,6 +240,8 @@ pub struct RetentionPreview {
     pub instances: Vec<InstanceRetentionPreview>,
     /// Snapshots left out of the instance lists, which share a limit of 200.
     pub instances_truncated: u64,
+    /// The WAL of each PostgreSQL cluster of the hosts, as of the last catalog sync.
+    pub wal: Vec<WalRetentionPreview>,
 }
 
 #[utoipa::path(
@@ -239,10 +300,33 @@ pub async fn retention_preview(
         multi_instance: false,
         instances: Vec::new(),
         instances_truncated: 0,
+        wal: plan
+            .wal
+            .into_iter()
+            .map(|s| WalRetentionPreview {
+                host_id: s.host_id,
+                hostname: s.hostname,
+                source_ref: s.source_ref,
+                source_label: s.source_label,
+                keep: s.keep,
+                forget: s.forget,
+                next_pass: s.next_pass,
+                since: s.holder.as_ref().map(|h| h.time),
+                held_by: s.holder,
+                unknown: s.unknown,
+                unknown_snapshot: s.unknown_snapshot,
+            })
+            .collect(),
     };
     let mut room = PREVIEW_LIMIT;
     let mut grouped: Vec<(String, InstanceRetentionPreview)> = Vec::new();
-    for host in plan.hosts {
+    for mut host in plan.hosts {
+        // the number of WAL batches would hide the share of base backups that go
+        host.items
+            .retain(|i| i.source_type != SourceType::PostgresWal.as_str());
+        if host.items.is_empty() {
+            continue;
+        }
         let mut by_ref: BTreeMap<&str, Vec<&PlanItem>> = BTreeMap::new();
         for item in &host.items {
             by_ref
