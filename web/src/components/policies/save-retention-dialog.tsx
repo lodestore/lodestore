@@ -12,7 +12,7 @@ import {
 import { copy } from "@/copy";
 import { formatDateTime } from "@/lib/format";
 import { hostCount, snapshotCount } from "@/lib/plural";
-import { forgetTotals } from "./retention-preview";
+import { batchCount, forgetTotals } from "./retention-preview";
 
 const ROWS_SHOWN = 5;
 
@@ -32,6 +32,14 @@ export function SaveRetentionDialog({
 	);
 	const shown = rows.slice(0, ROWS_SHOWN);
 	const more = (totals?.forget ?? 0) - shown.length;
+	const what =
+		totals &&
+		[
+			totals.forget > 0 && snapshotCount(totals.forget),
+			totals.batches > 0 && batchCount(totals.batches),
+		]
+			.filter(Boolean)
+			.join(" and ");
 	return (
 		<AlertDialog
 			open={preview !== undefined}
@@ -43,8 +51,7 @@ export function SaveRetentionDialog({
 				<AlertDialogHeader>
 					<AlertDialogTitle>{text.title}</AlertDialogTitle>
 					<AlertDialogDescription>
-						{totals &&
-							text.body(snapshotCount(totals.forget), hostCount(totals.hosts))}
+						{totals && what && text.body(what, hostCount(totals.hosts))}
 					</AlertDialogDescription>
 				</AlertDialogHeader>
 				{shown.length > 0 && (
