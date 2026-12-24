@@ -60,6 +60,12 @@ pub struct RepoLocks {
     /// delete; queueing a point-in-time restore holds it alone, so a base is either seen as in
     /// use or already gone.
     pub bases: RwLock<()>,
+    /// Held by a delete of a base backup, a person's or retention's, from before the choice to the
+    /// end of the delete: the version of a stream moves only once the storage let go, so a choice
+    /// made meanwhile would count a base backup that is going. Taken before `bases`, never while
+    /// holding it, and nothing that holds only `bases` takes it: a queued restore waits for one
+    /// delete at most, as the others wait here without `bases`.
+    pub choose: tokio::sync::Mutex<()>,
 }
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<RepoLocks>>>> = LazyLock::new(Mutex::default);

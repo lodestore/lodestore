@@ -11,9 +11,14 @@ use lodestore_format::keys::KdfCost;
 use lodestore_format::pg_physical::Lsn;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::store::{BlobStore, RepoLocation, StaticCredentials, Store};
+use lodestore_policy::{BackupPolicy, parse_yaml};
+use lodestore_server::catalog::retention::{
+    ForgetOutcome, forget_snapshot, plan_policy, run_for_pair,
+};
 use lodestore_server::catalog::wal_retention::forget_chunk;
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation as DbLocation};
+use lodestore_testkit::fault_proxy::{FaultPlan, FaultProxy};
 use lodestore_testkit::minio::MinioServer;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -363,5 +368,92 @@ async fn retention_s3_a_wal_batch_the_storage_keeps_stays_in_the_catalog() {
         .get(0);
         assert_eq!(rows, n, "{table}");
     }
+    ts.stop().await;
+}
+
+/// Two people delete the two newer base backups while retention forgets the oldest one: the
+/// choice of what retention deletes waits for their deletes, and it keeps what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_s3_waits_for_a_base_backup_being_deleted_before_it_chooses() {
+    let mut cloud = Cloud::start(false, true).await;
+    let proxy = FaultProxy::start(cloud.minio.endpoint(), FaultPlan::none()).await;
+    cloud.options.insert("endpoint".into(), proxy.endpoint());
+    let backend = backends().remove(0);
+    let ts = TestServer::start(&backend).await;
+    let repo = cloud.register(&ts).await;
+    common::seed_agent(&ts, &repo, "h1", "[]").await;
+    let ids: Vec<String> = (1..=4).map(|n| format!("{n:064x}")).collect();
+    for id in &ids {
+        let key = format!("snapshots/{id}");
+        cloud
+            .server_store
+            .put_if_absent(&key, "seeded".into())
+            .await
+            .unwrap();
+    }
+    let cluster = format!("postgres-cluster/{SYSID}");
+    for (n, (id, segno)) in ids.iter().zip([3, 5, 7]).enumerate() {
+        let at = T0 + 60_000 * n as i64;
+        pg_window::snapshot_row(&ts, &repo, "h1", id, &cluster, at).await;
+        let facts = (start_in(segno), 1, true);
+        pg_window::base_facts(&ts, &repo, "h1", (SYSID, id), facts).await;
+    }
+    let [oldest, middle, newest, batch] = [&ids[0], &ids[1], &ids[2], &ids[3]];
+    let wal = format!("postgres-wal/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", batch, &wal, T0).await;
+    let segments: Vec<u64> = (3..=10).collect();
+    let ends = [3, 5, 7].map(|segno| (start_in(segno), start_in(segno) + 0x200));
+    pg_window::wal_facts(&ts, &repo, "h1", (SYSID, batch), 1, &segments, &ends).await;
+    let policy: BackupPolicy = parse_yaml(
+        "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: inst\n\
+         spec:\n  repository: cloud\n  selector:\n    matchLabels:\n      env: test\n  \
+         paths:\n    - /data\n  retention:\n    keepLast: 1\n",
+    )
+    .unwrap();
+    let rules = policy.spec.retention.clone().unwrap();
+    let plan = plan_policy(ts.state(), &policy, &rules).await.unwrap();
+    let due: Vec<&str> = plan.hosts[0]
+        .items
+        .iter()
+        .filter(|i| !i.keep)
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(due, [oldest.as_str()]);
+
+    let delete = |id: &str| {
+        let (state, repo, id) = (ts.state().clone(), repo.clone(), id.to_owned());
+        tokio::spawn(async move { forget_snapshot(&state, &repo, &id).await.unwrap() })
+    };
+    let (arrived, release) = proxy.hold("DELETE", &[]);
+    let first = delete(newest);
+    arrived.await.unwrap();
+    let (arrived, release_second) = proxy.hold("DELETE", &[]);
+    let second = delete(middle);
+    // in the storage too, or waiting for the first one
+    let _ = tokio::time::timeout(Duration::from_secs(1), arrived).await;
+    let state = ts.state().clone();
+    let mut retention = tokio::spawn(async move {
+        run_for_pair(&state, &policy, "h1", "ret-job")
+            .await
+            .unwrap()
+    });
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut retention).await;
+    drop(release);
+    drop(release_second);
+    assert_eq!(first.await.unwrap(), ForgetOutcome::Deleted);
+    assert_eq!(second.await.unwrap(), ForgetOutcome::Deleted);
+    let waited = early.is_err();
+    let outcome = match early {
+        Ok(done) => done.unwrap(),
+        Err(_) => retention.await.unwrap(),
+    };
+
+    assert_eq!(
+        cloud.manifests().await,
+        [oldest, batch].map(|id| format!("snapshots/{id}")),
+        "the oldest base backup is the only one left"
+    );
+    assert_eq!(outcome.forgot, 0);
+    assert!(waited);
     ts.stop().await;
 }
