@@ -393,41 +393,51 @@ const WAL: &str = "postgres-wal/7";
 const CLUSTER: &str = "postgres-cluster/7";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_instances_wal_batches_are_never_forgotten() {
+async fn retention_instances_wal_below_the_oldest_base_is_forgotten() {
     for backend in backends() {
         let mut inst = Instances::start(&backend, &["h1"]).await;
-        let mut wal = Vec::new();
-        for k in 0..100 {
-            wal.push(if k == 5 {
-                inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
-                    .await
-            } else {
-                inst.seed_row("h1", WAL, T0 + k * HOUR_MS).await
-            });
+        let name = backend.name();
+        let mut below = Vec::new();
+        for segno in 3..8 {
+            below.push(inst.pg_wal("h1", 1, &[segno], &[]).await);
+        }
+        let mut stay = vec![inst.pg_wal("h1", 1, &[7, 8, 9, 10], &[8]).await];
+        for k in 0..94 {
+            stay.push(inst.seed_row("h1", WAL, T0 + k * HOUR_MS).await);
         }
         sqlx::query("UPDATE snapshots SET received_exact = 0 WHERE id = $1")
-            .bind(&wal[0])
+            .bind(&stay[1])
             .execute(&inst.ts.state().db.pool)
             .await
             .unwrap();
         inst.unsigned(WAL).await;
         for k in 0..4 {
-            inst.pg_base("h1", T0 + k * DAY_MS, 3, 1, true).await;
+            inst.pg_base("h1", T0 + k * DAY_MS, 8, 1, true).await;
         }
         let rules = policy("    keepLast: 1\n");
 
         let plan = inst.plan(&rules).await;
         let wal_items: Vec<_> = plan["h1"].iter().filter(|i| i.1 == WAL).collect();
-        assert_eq!(wal_items.len(), 100, "{}", backend.name());
-        assert!(wal_items.iter().all(|i| i.2), "{}", backend.name());
+        assert_eq!(wal_items.len(), 100, "[{name}]");
+        assert!(wal_items.iter().all(|i| i.2), "[{name}]");
 
         let outcome = inst.run(&rules, "h1").await;
 
-        let left = inst.left("h1").await;
-        assert_eq!(left[WAL].len(), 100, "{}", backend.name());
-        assert_eq!(left[CLUSTER].len(), 2, "{}", backend.name());
-        assert_eq!(outcome.forgot, 2, "{}", backend.name());
-        assert!(!outcome.postponed, "{}", backend.name());
+        let left: Vec<String> =
+            sqlx::query("SELECT id FROM snapshots WHERE source_ref = $1 ORDER BY id")
+                .bind(WAL)
+                .fetch_all(&inst.ts.state().db.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get("id").unwrap())
+                .collect();
+        stay.sort();
+        assert_eq!(left, stay, "[{name}] {below:?}");
+        assert_eq!(inst.cluster_ids("h1").await.len(), 2, "[{name}]");
+        assert_eq!(outcome.forgot, 7, "[{name}]");
+        assert_eq!(outcome.kept, 97, "[{name}]");
+        assert!(!outcome.postponed, "[{name}]");
         inst.ts.stop().await;
     }
 }

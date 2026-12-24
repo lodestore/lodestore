@@ -1,25 +1,29 @@
 //! Retention of the WAL of a PostgreSQL cluster: what leaves below the oldest base backup, and
 //! what never does.
 
-use crate::common::{Backend, TestServer, backends};
+use crate::common::{self, Backend, TestServer, backends};
 use crate::gc_support::PASSWORD;
 use crate::gc_support::{after_pause, age_packs, enable, pack_listing, start_cycle, steps};
 use crate::guest_restore::set_capabilities;
 use crate::pg_pitr_plan::{Env, backup_file_of, batch, env, history, segments};
-use crate::pg_window::{Pg, SEG, SYSID, T0, start_in};
+use crate::pg_window::{Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_file};
 
 use std::collections::BTreeSet;
 
 use lodestore_format::index::parse_hex32;
-use lodestore_format::pg_physical::Lsn;
+use lodestore_format::pg_chain::BaseStateKind;
+use lodestore_format::pg_physical::{Lsn, walfile_name};
 use lodestore_format::reader::{Reader, RestoreOptions};
 use lodestore_format::repo::Repository;
 use lodestore_format::store::{BlobStore, LocalFsStore};
 use lodestore_policy::{BackupPolicy, parse_yaml};
+use lodestore_server::alerts;
+use lodestore_server::catalog::pg_chain::{self, PlanLoss};
 use lodestore_server::catalog::retention::run_for_pair;
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
-    WAL_BATCHES_SQL, WAL_SIZES_SQL, forget_wal, forget_wal_up_to,
+    WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, forget_wal,
+    forget_wal_up_to, free_below, hold_with_unread_label, wal_plan,
 };
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::gc::GcState;
@@ -329,4 +333,520 @@ async fn wal_retention_its_queries_search_by_index() {
         );
     }
     pg.ts.stop().await;
+}
+
+#[test]
+fn wal_retention_only_a_batch_wholly_below_the_boundary_is_free() {
+    let batch = |last_segno, all_numbered, has_history| WalBatch {
+        id: String::new(),
+        last_segno,
+        all_numbered,
+        has_history,
+    };
+    assert!(free_below(&batch(Some(8), true, false), 9));
+    assert!(!free_below(&batch(Some(9), true, false), 9));
+    assert!(!free_below(&batch(Some(8), false, false), 9));
+    assert!(!free_below(&batch(None, false, false), 9));
+    for boundary in [0, 9, u64::MAX] {
+        assert!(!free_below(&batch(Some(1), true, true), boundary));
+    }
+}
+
+/// Base backups in segments 3 and 9 and the WAL of segments 2 to 11, one segment a batch.
+struct Two {
+    pg: Pg,
+    oldest: String,
+    newer: String,
+    /// The batch of segment 2 is the first.
+    batches: Vec<String>,
+}
+
+/// `ends` are the segments of the bases whose `.backup` file is archived.
+async fn two_bases(backend: &Backend, newer_tli: u32, ends: &[u64]) -> Two {
+    let mut pg = synced(backend).await;
+    let oldest = pg.base(3, 1, T0).await;
+    let newer = pg.base(9, newer_tli, T0 + 1).await;
+    let mut batches = Vec::new();
+    for segno in 2..=11 {
+        let end: Vec<(u64, u64)> = ends
+            .iter()
+            .filter(|&&s| s == segno)
+            .map(|&s| (start_in(s), start_in(s) + 0x200))
+            .collect();
+        batches.push(pg.wal(1, &[segno], &end).await);
+    }
+    Two {
+        pg,
+        oldest,
+        newer,
+        batches,
+    }
+}
+
+async fn sql(ts: &TestServer, statement: &str, binds: &[&str]) {
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()));
+    for value in binds {
+        query = query.bind(value.to_string());
+    }
+    query.execute(&ts.state().db.pool).await.unwrap();
+}
+
+/// A backup job of `source` of the cluster, as the dispatcher and the check leave one.
+async fn job_of(ts: &TestServer, host: &str, source: &str, state: &str, verify: &str, id: &str) {
+    let kind = if source == "wal" {
+        "postgres-wal"
+    } else {
+        "postgres-cluster"
+    };
+    sqlx::query(
+        "INSERT INTO jobs (id, host_id, source, source_ref, state, verify_state, spec, \
+         queued_at, kind, snapshot_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'backup', $9)",
+    )
+    .bind(format!("{source}-{state}-{verify}"))
+    .bind(host)
+    .bind(source)
+    .bind(format!("{kind}/{SYSID}"))
+    .bind(state)
+    .bind(verify)
+    .bind(Vec::<u8>::new())
+    .bind(T0 - 1)
+    .bind((!id.is_empty()).then_some(id))
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+}
+
+async fn plan_of(pg: &Pg) -> WalPlan {
+    wal_plan(
+        pg.ts.state(),
+        &pg.repo,
+        &pg.host.id,
+        SYSID,
+        &BTreeSet::new(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn wal_ids(pg: &Pg) -> BTreeSet<String> {
+    sqlx::query("SELECT id FROM snapshots WHERE host_id = $1 AND source_ref = $2")
+        .bind(&pg.host.id)
+        .bind(format!("postgres-wal/{SYSID}"))
+        .fetch_all(&pg.ts.state().db.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("id").unwrap())
+        .collect()
+}
+
+/// Retention whose rules keep every base: only the WAL can go.
+async fn retain(pg: &Pg) -> u64 {
+    run_for_pair(pg.ts.state(), &policy(100), &pg.host.id, JOB)
+        .await
+        .unwrap()
+        .forgot
+}
+
+/// Only the batch of segment 2 goes, and `base` in segment 3 is what holds the rest.
+async fn holds_from_segment_3(two: &Two, case: &str) {
+    let pg = &two.pg;
+    let plan = plan_of(pg).await;
+    let held = WalHold::From {
+        base: two.oldest.clone(),
+        start_lsn: Lsn(start_in(3)),
+    };
+    assert_eq!(plan.hold, held, "{case}");
+    assert_eq!(plan.forget, two.batches[..1], "{case}");
+    let mut left = wal_ids(pg).await;
+    assert_eq!(retain(pg).await, 1, "{case}");
+    left.remove(&two.batches[0]);
+    assert_eq!(wal_ids(pg).await, left, "{case}");
+}
+
+async fn state_of(pg: &Pg, base: &str) -> Option<BaseStateKind> {
+    let summary = pg_chain::window_summary(pg.ts.state(), &pg.repo, &pg.host.id, SYSID)
+        .await
+        .unwrap();
+    let at = summary.index.bases.iter().position(|id| id == base)?;
+    let state = summary
+        .window
+        .bases
+        .iter()
+        .find(|b| b.base as usize == at)?;
+    Some(state.state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_the_oldest_base_holds_the_wal_whatever_its_state() {
+    for case in [
+        "of another policy",
+        "of a deleted policy",
+        "manual",
+        "suspicious",
+        "failed a later check",
+        "quarantined",
+        "broken",
+        "spoiled by a conflicting segment",
+        "waiting for WAL",
+        "on the old timeline",
+    ] {
+        for backend in backends() {
+            let newer_tli = if case == "on the old timeline" { 2 } else { 1 };
+            let ends: &[u64] = match case {
+                "waiting for WAL" => &[9],
+                "on the old timeline" => &[3],
+                _ => &[3, 9],
+            };
+            let mut two = two_bases(&backend, newer_tli, ends).await;
+            let case = format!("[{}] {case}", backend.name());
+            let (oldest, newer) = (two.oldest.clone(), two.newer.clone());
+            let ts = &two.pg.ts;
+            let host = two.pg.host.id.clone();
+            let update = |set: &'static str| format!("UPDATE snapshots SET {set} WHERE id = $1");
+            match case.split("] ").nth(1).unwrap() {
+                "of another policy" => {
+                    sql(ts, &update("policy_name = 'other'"), &[&oldest]).await;
+                }
+                "of a deleted policy" => {
+                    sql(ts, &update("policy_name = NULL"), &[&oldest]).await;
+                }
+                "manual" => sql(ts, &update("origin = 'manual'"), &[&oldest]).await,
+                "suspicious" => sql(ts, &update("suspicious = 1"), &[&oldest]).await,
+                "failed a later check" => {
+                    job_of(ts, &host, "files", "succeeded", "failed", &oldest).await;
+                }
+                "quarantined" => {
+                    sql(
+                        ts,
+                        "INSERT INTO gc_quarantine (repository_id, snapshot_id, object_key, \
+                         reason, confirmable, detected_at) VALUES ($1, $2, 'k', 'r', 0, 0)",
+                        &[&two.pg.repo, &oldest],
+                    )
+                    .await;
+                }
+                "broken" => {
+                    let update = "UPDATE pg_base_backups SET complete = 0 WHERE snapshot_id = $1";
+                    sql(ts, update, &[&oldest]).await;
+                    assert_eq!(
+                        state_of(&two.pg, &oldest).await,
+                        Some(BaseStateKind::Broken),
+                        "{case}"
+                    );
+                }
+                "spoiled by a conflicting segment" => {
+                    let name = walfile_name(1, 3, SEG);
+                    let other = two.pg.wal_files(vec![wal_file(&name, [9; 32])]).await;
+                    assert_ne!(
+                        state_of(&two.pg, &oldest).await,
+                        Some(BaseStateKind::Restorable),
+                        "{case}"
+                    );
+                    // both contents of the name stay
+                    holds_from_segment_3(&two, &case).await;
+                    assert!(wal_ids(&two.pg).await.contains(&other), "{case}");
+                    two.pg.ts.stop().await;
+                    continue;
+                }
+                "waiting for WAL" => {
+                    assert_eq!(
+                        state_of(&two.pg, &oldest).await,
+                        Some(BaseStateKind::WaitingWal),
+                        "{case}"
+                    );
+                }
+                "on the old timeline" => {
+                    two.pg.history(2, (1, start_in(5) + 0x100)).await;
+                    let segs: Vec<u64> = (5..=11).collect();
+                    let end = (start_in(9), start_in(9) + 0x200);
+                    two.pg.wal(2, &segs, &[end]).await;
+                    assert_eq!(
+                        state_of(&two.pg, &newer).await,
+                        Some(BaseStateKind::Restorable),
+                        "{case}"
+                    );
+                }
+                other => panic!("{other}"),
+            }
+            holds_from_segment_3(&two, &case).await;
+            two.pg.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_nothing_goes_while_something_is_unknown() {
+    for case in [
+        "a base without facts",
+        "a malformed base",
+        "a base that failed its first check",
+        "a base held with an unread label",
+        "a base being made",
+        "a base being checked",
+        "a stuck WAL check",
+        "two segment sizes",
+    ] {
+        for backend in backends() {
+            let mut two = two_bases(&backend, 1, &[3, 9]).await;
+            let case = format!("[{}] {case}", backend.name());
+            let ts = &two.pg.ts;
+            let (repo, host) = (two.pg.repo.clone(), two.pg.host.id.clone());
+            let bad = format!("{:064x}", 0xbad);
+            let cluster = format!("postgres-cluster/{SYSID}");
+            let row = || snapshot_row(ts, &repo, &host, &bad, &cluster, T0);
+            let unsigned = "UPDATE snapshots SET verified_at = NULL, verified_by = NULL \
+                            WHERE id = $1";
+            let label = (WalUnknown::LabelUnread, Some(bad.clone()));
+            let (why, snapshot) = match case.split("] ").nth(1).unwrap() {
+                "a base without facts" => {
+                    row().await;
+                    (WalUnknown::SnapshotsUnread, None)
+                }
+                "a malformed base" => {
+                    row().await;
+                    sql(
+                        ts,
+                        "INSERT INTO pg_facts (repository_id, snapshot_id, state, \
+                         verified_at_ms) VALUES ($1, $2, 'malformed', 1)",
+                        &[&repo, &bad],
+                    )
+                    .await;
+                    label
+                }
+                "a base that failed its first check" => {
+                    row().await;
+                    sql(ts, unsigned, &[&bad]).await;
+                    job_of(ts, &host, "files", "succeeded", "failed", &bad).await;
+                    label
+                }
+                "a base held with an unread label" => {
+                    row().await;
+                    sql(ts, unsigned, &[&bad]).await;
+                    let mut tx = ts.state().db.pool.begin().await.unwrap();
+                    hold_with_unread_label(&mut tx, &repo, &host, &bad, SYSID, T0)
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                    label
+                }
+                "a base being made" => {
+                    job_of(ts, &host, "files", "running", "", "").await;
+                    (WalUnknown::BaseRunning, None)
+                }
+                "a base being checked" => {
+                    job_of(ts, &host, "files", "succeeded", "pending", "").await;
+                    (WalUnknown::BaseRunning, None)
+                }
+                "a stuck WAL check" => {
+                    job_of(ts, &host, "wal", "succeeded", "pending", "").await;
+                    (WalUnknown::WalUnchecked, None)
+                }
+                "two segment sizes" => {
+                    let mut file = wal_file(&walfile_name(1, 20, SEG), [7; 32]);
+                    file.size = 2 * SEG;
+                    two.pg.wal_files(vec![file]).await;
+                    (WalUnknown::SegmentSizes, None)
+                }
+                other => panic!("{other}"),
+            };
+            let pg = &two.pg;
+
+            let plan = plan_of(pg).await;
+            let unknown = WalHold::Unknown {
+                why,
+                snapshot: snapshot.clone(),
+            };
+            assert_eq!(plan.hold, unknown, "{case}");
+            assert!(plan.forget.is_empty(), "{case}");
+            let before = wal_ids(pg).await;
+            assert_eq!(retain(pg).await, 0, "{case}");
+            assert_eq!(wal_ids(pg).await, before, "{case}");
+
+            let lines = wal_lines(&pg.ts, JOB).await;
+            assert_eq!(lines.len(), 1, "{case}: {lines:?}");
+            let (level, kind, message) = &lines[0];
+            let passes = matches!(why, WalUnknown::BaseRunning);
+            let expected = if passes { "info" } else { "warning" };
+            assert_eq!(
+                (level.as_str(), kind.as_str()),
+                (expected, "wal_kept"),
+                "{case}"
+            );
+            if let Some(id) = snapshot {
+                assert!(message.contains(&id), "{case}: {message}");
+            }
+            two.pg.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_cluster_without_a_base_keeps_all_its_wal() {
+    for backend in backends() {
+        let mut two = two_bases(&backend, 1, &[3, 9]).await;
+        let name = backend.name();
+        let mut tx = two.pg.ts.state().db.pool.begin().await.unwrap();
+        for id in [&two.oldest, &two.newer] {
+            sqlx::query("DELETE FROM snapshots WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            pg_chain::drop_facts(&mut tx, &two.pg.repo, id)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        for sizes in [1, 2] {
+            if sizes == 2 {
+                let mut file = wal_file(&walfile_name(1, 20, SEG), [7; 32]);
+                file.size = 2 * SEG;
+                two.pg.wal_files(vec![file]).await;
+            }
+            let plan = plan_of(&two.pg).await;
+            assert_eq!(plan.hold, WalHold::NoBase, "[{name}] {sizes}");
+            assert!(plan.forget.is_empty(), "[{name}] {sizes}");
+            let before = wal_ids(&two.pg).await;
+            assert_eq!(retain(&two.pg).await, 0, "[{name}] {sizes}");
+            assert_eq!(wal_ids(&two.pg).await, before, "[{name}] {sizes}");
+        }
+        assert!(wal_lines(&two.pg.ts, JOB).await.is_empty(), "[{name}]");
+        two.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_cluster_without_wal_has_no_line() {
+    for backend in backends() {
+        let mut pg = synced(&backend).await;
+        pg.base(3, 1, T0).await;
+        job_of(&pg.ts, &pg.host.id, "files", "running", "", "").await;
+
+        assert_eq!(retain(&pg).await, 0, "[{}]", backend.name());
+
+        assert!(
+            wal_lines(&pg.ts, JOB).await.is_empty(),
+            "[{}]",
+            backend.name()
+        );
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_other_streams_and_unread_batches_do_not_move_the_boundary() {
+    for backend in backends() {
+        let two = two_bases(&backend, 1, &[3, 9]).await;
+        let case = format!("[{}]", backend.name());
+        let (ts, repo, host) = (&two.pg.ts, &two.pg.repo, &two.pg.host.id);
+        common::seed_agent(ts, repo, "h2", "[]").await;
+        for (n, at, sysid) in [(1, "h2", SYSID), (2, host.as_str(), SYSID + 1)] {
+            let id = format!("{:064x}", 0xbad + n);
+            let source = format!("postgres-cluster/{sysid}");
+            snapshot_row(ts, repo, at, &id, &source, T0).await;
+            base_facts(ts, repo, at, (sysid, &id), (start_in(1), 1, true)).await;
+        }
+        // one the server did not sign, and one it signed and could not parse
+        let wal = format!("postgres-wal/{SYSID}");
+        let (unsigned, malformed) = (format!("{:064x}", 0xc1), format!("{:064x}", 0xc2));
+        for id in [&unsigned, &malformed] {
+            snapshot_row(ts, repo, host, id, &wal, T0).await;
+        }
+        sql(
+            ts,
+            "UPDATE snapshots SET verified_at = NULL, verified_by = NULL WHERE id = $1",
+            &[&unsigned],
+        )
+        .await;
+        sql(
+            ts,
+            "INSERT INTO pg_facts (repository_id, snapshot_id, state, verified_at_ms) \
+             VALUES ($1, $2, 'malformed', 1)",
+            &[repo, &malformed],
+        )
+        .await;
+
+        holds_from_segment_3(&two, &case).await;
+
+        let left = wal_ids(&two.pg).await;
+        assert!(
+            left.contains(&unsigned) && left.contains(&malformed),
+            "{case}"
+        );
+        two.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_hold_with_an_unread_label_is_no_base_of_the_chain() {
+    for backend in backends() {
+        let env = env(&backend).await;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        let base = env.base().await;
+        let mut files = segments(1, &[3, 4, 5]);
+        files.push(backup_file_of(start_in(3)));
+        env.wal(vec![batch(files)]).await;
+        let held = format!("{:064x}", 0xbad);
+        let cluster = format!("postgres-cluster/{SYSID}");
+        snapshot_row(ts, repo, host, &held, &cluster, T0).await;
+        sql(
+            ts,
+            "UPDATE snapshots SET verified_at = NULL, verified_by = NULL WHERE id = $1",
+            &[&held],
+        )
+        .await;
+        let seen = || async {
+            (
+                pg_chain::load_chain(ts.state(), repo, host, SYSID)
+                    .await
+                    .unwrap(),
+                pg_chain::unread_snapshots(ts.state(), repo, host, SYSID)
+                    .await
+                    .unwrap(),
+                env.pg.window().await,
+            )
+        };
+        let before = seen().await;
+
+        let mut tx = ts.state().db.pool.begin().await.unwrap();
+        for _twice in 0..2 {
+            hold_with_unread_label(&mut tx, repo, host, &held, SYSID, T0)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        assert_eq!(seen().await, before, "[{name}]");
+        let summary = pg_chain::window_summary(ts.state(), repo, host, SYSID)
+            .await
+            .unwrap();
+        assert_eq!(summary.index.bases, [base.clone()], "[{name}]");
+        alerts::tick(ts.state(), now_ms()).await.unwrap();
+        let alerts: i64 = sqlx::query("SELECT COUNT(*) AS n FROM alerts WHERE type = $1")
+            .bind("wal_chain_gap")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
+        assert_eq!(alerts, 0, "[{name}]");
+
+        let job = env.job(json!({ "kind": "immediate" })).await;
+        let record: String = sqlx::query("SELECT restore_json FROM jobs WHERE id = $1")
+            .bind(&job)
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .try_get("restore_json")
+            .unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["snapshot_id"], base, "[{name}]");
+        let plan = env.plan(&job).await;
+        let loss = pg_chain::lost_from_plan(ts.state(), repo, host, SYSID, &held, &plan)
+            .await
+            .unwrap();
+        assert_eq!(loss, Some(PlanLoss::Base), "[{name}]");
+        env.pg.ts.stop().await;
+    }
 }
