@@ -111,6 +111,7 @@ A policy with `mode: physical` backs up a whole PostgreSQL cluster, so it protec
 - the policy has a `schedule` and is the only physical policy that covers the host;
 - the agent declares `pg_physical_v1`, and in the last 10 minutes reported that the server on that port archives to Lodestore: `archive_mode` on, the Lodestore `archive_command`, no `archive_library`, not a standby;
 - the [recovery window](/docs/guides/postgresql-pitr/#the-recovery-window) has a base backup that is restorable on the timeline the cluster archives now, which after a failover can take a new base backup, and no WAL is missing since: after a gap the next base backup or the late WAL restores the protection;
+- the stored window is not both behind the facts of the archive and more than an hour old;
 - no [WAL archive failing or WAL chain gap](/docs/guides/alerts/#postgresql-wal-archive) alert is open for the cluster.
 
 If any of this is missing or unknown, the physical policy is not listed, and the database shows **Not protected** unless a dump policy selects it. That includes a host whose agent has been silent for more than 10 minutes. The last snapshot of a database also counts the base backups of its cluster, and the WAL while the physical policy protects it.
