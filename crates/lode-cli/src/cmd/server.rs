@@ -443,6 +443,65 @@ struct HostPreview {
     snapshots: Vec<PreviewSnapshot>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct WalHolder {
+    id: String,
+    time: i64,
+    reason: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WalPreview {
+    host_id: String,
+    hostname: String,
+    source_ref: String,
+    source_label: Option<String>,
+    keep: u64,
+    forget: u64,
+    next_pass: u64,
+    since: Option<i64>,
+    held_by: Option<WalHolder>,
+    unknown: Option<String>,
+    unknown_snapshot: Option<String>,
+}
+
+fn held_because(reason: &str) -> &'static str {
+    match reason {
+        "rule" => "The rules keep it.",
+        "manual" => "It was run by hand.",
+        "broken" => "It is broken and stays until you delete it.",
+        "old_timeline" => "It is on an old timeline and stays until you delete it.",
+        "storage_refused" => "Storage refused to delete it.",
+        "other_policy" => "It belongs to another policy.",
+        "suspicious" => "It is marked suspicious.",
+        "unverified" => "It isn't verified yet.",
+        "waiting_wal" => "It is still waiting for WAL.",
+        "restoring" => "A restore is using it.",
+        _ => "It is still needed.",
+    }
+}
+
+fn unsure_because(unknown: &str, snapshot: Option<&str>) -> String {
+    let id = snapshot.map(|id| format!(" {id}")).unwrap_or_default();
+    let note = snapshot
+        .map(|id| format!(" (snapshot {id})"))
+        .unwrap_or_default();
+    match unknown {
+        "catalog_sync" => "the catalog is still syncing with the bucket".into(),
+        "manifest_unread" => format!("snapshot{id} couldn't be read from the bucket"),
+        "hidden_snapshots" => format!(
+            "a snapshot in the bucket was hidden by something other than the server, or that \
+             couldn't be checked{note}"
+        ),
+        "base_running" => "a base backup is running".into(),
+        "label_unread" => format!("the start position of base backup{id} isn't read yet"),
+        "snapshots_unread" => format!("some snapshots aren't read yet{note}"),
+        "wal_unchecked" => format!("a WAL batch isn't checked yet{note}"),
+        "segment_sizes" => "the archive mixes WAL segment sizes".into(),
+        _ => format!("the server needs another check{note}"),
+    }
+}
+
 #[derive(Deserialize)]
 struct RetentionPreview {
     total: u64,
@@ -450,6 +509,9 @@ struct RetentionPreview {
     suspicious: u64,
     truncated: u64,
     hosts: Vec<HostPreview>,
+    /// Absent from servers that forget no WAL.
+    #[serde(default)]
+    wal: Vec<WalPreview>,
 }
 
 async fn retention(client: &Client, out: Output, name: &str) -> Result<()> {
@@ -478,6 +540,9 @@ async fn retention(client: &Client, out: Output, name: &str) -> Result<()> {
         for host in &preview.hosts {
             out.emit("retention_host", host);
         }
+        for wal in &preview.wal {
+            out.emit("retention_wal", wal);
+        }
         out.emit(
             "retention_summary",
             json!({
@@ -489,15 +554,18 @@ async fn retention(client: &Client, out: Output, name: &str) -> Result<()> {
         );
         return Ok(());
     }
-    if preview.forget == 0 {
-        println!("Nothing would be forgotten right now.");
-    } else {
+    let batches: u64 = preview.wal.iter().map(|w| w.forget).sum();
+    if preview.forget > 0 {
         println!(
             "Would forget {} of {} snapshots on {} hosts.",
             preview.forget,
             preview.total,
             preview.hosts.len()
         );
+    } else if batches > 0 {
+        println!("Would forget {batches} WAL batches.");
+    } else {
+        println!("Nothing would be forgotten right now.");
     }
     if preview.suspicious > 0 {
         println!(
@@ -518,6 +586,40 @@ async fn retention(client: &Client, out: Output, name: &str) -> Result<()> {
     if preview.truncated > 0 {
         println!();
         println!("{} more snapshots are not listed.", preview.truncated);
+    }
+    for wal in &preview.wal {
+        if wal.forget == 0 && wal.held_by.is_none() && wal.unknown.is_none() {
+            continue;
+        }
+        let cluster = wal
+            .source_ref
+            .strip_prefix("postgres-cluster/")
+            .unwrap_or(&wal.source_ref);
+        println!();
+        println!(
+            "{}, WAL of cluster {cluster} (forget {}, keep {})",
+            wal.hostname, wal.forget, wal.keep
+        );
+        if let Some(base) = &wal.held_by {
+            println!(
+                "  Base backup {} holds WAL since {}. {}",
+                base.id,
+                time(Some(base.time)),
+                held_because(&base.reason)
+            );
+        }
+        if let Some(unknown) = &wal.unknown {
+            println!(
+                "  The server isn't sure yet, so no WAL is forgotten: {}.",
+                unsure_because(unknown, wal.unknown_snapshot.as_deref())
+            );
+        }
+        if wal.next_pass < wal.forget {
+            println!(
+                "  Only {} go in the next pass, the rest in later ones.",
+                wal.next_pass
+            );
+        }
     }
     Ok(())
 }
