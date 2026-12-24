@@ -708,8 +708,13 @@ pub async fn forget_wal_up_to(
 
 /// Goes on, ten minutes after their last try, with the streams a pass is not done with. It runs
 /// [`forget_wal`] and so decides as any pass does. Only this process remembers them: after a
-/// restart the next base backup takes the rest.
-pub(crate) async fn continue_wal(state: &AppState, now_ms: i64) {
+/// restart the next base backup takes the rest. One at a time: a pass can outlast the interval,
+/// and another one would only queue behind it.
+#[doc(hidden)]
+pub async fn continue_wal(state: &AppState, now_ms: i64) {
+    let Ok(_one) = state.catalog.continuing.try_lock() else {
+        return;
+    };
     let due: Vec<(StreamKey, usize)> = state
         .catalog
         .wal_left()

@@ -707,6 +707,8 @@ pub struct CatalogJobs {
     failed_windows: Arc<Mutex<HashMap<StreamKey, i64>>>,
     /// The streams a WAL pass is not done with; see `wal_retention`.
     wal_left: Arc<Mutex<WalLeft>>,
+    /// Held by the one continuation of WAL passes that runs; see `wal_retention`.
+    continuing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CatalogJobs {

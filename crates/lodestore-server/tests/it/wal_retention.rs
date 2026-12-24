@@ -33,8 +33,9 @@ use lodestore_server::catalog::retention::{
     ForgetOutcome, forget_snapshot, plan_policy, run_for_pair,
 };
 use lodestore_server::catalog::wal_retention::{
-    WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, forget_chunk,
-    forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_holder, wal_plan,
+    WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, continue_wal,
+    forget_chunk, forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_holder,
+    wal_plan,
 };
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::db::now_ms;
@@ -1915,4 +1916,28 @@ async fn wal_retention_a_marked_batch_stays_until_a_person_deletes_it() {
         assert_eq!(by_hand, ForgetOutcome::Deleted, "[{name}]");
         pg.ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_one_continuation_runs_at_a_time() {
+    let (pg, _) = many(&backends().remove(0), 9).await;
+    let (state, repo, host) = (pg.ts.state(), &pg.repo, &pg.host.id);
+    forget_wal_up_to(state, repo, host, SYSID, None, 3)
+        .await
+        .unwrap();
+    let sync = state.catalog.hold(repo).await;
+    let later = now_ms() + 11 * 60_000;
+    let waiting = state.clone();
+    let first = tokio::spawn(async move { continue_wal(&waiting, later).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let second = continue_wal(state, later + 11 * 60_000);
+    let second = tokio::time::timeout(Duration::from_secs(5), second).await;
+
+    assert!(second.is_ok(), "the second one waits for the sync too");
+    assert!(!first.is_finished());
+    sync.release(0);
+    first.await.unwrap();
+    assert_eq!(wal_ids(&pg).await.len(), 3);
+    pg.ts.stop().await;
 }
