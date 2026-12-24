@@ -1,0 +1,547 @@
+//! Forgetting the WAL batches of a PostgreSQL cluster that no base backup of it needs. A base
+//! replays from its `start_lsn`, so no WAL before that place is of use to it on any line.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use lodestore_format::pg_physical::{Lsn, segno_of};
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use utoipa::ToSchema;
+
+use super::retention::{ForgetOutcome, all_read, forget_ids, note};
+use super::{OpenRepository, open_repository, sync_repository};
+use crate::jobs::RUNNING_STATES;
+use crate::maintenance::attest::verify::repo_locks;
+use crate::state::AppState;
+
+/// The batches that go under one hold of the lock of the bases.
+pub const WAL_CHUNK: usize = 50;
+/// The batches one pass takes at most; the next pass takes the rest.
+pub const WAL_PER_PASS: usize = 10_000;
+pub(super) const DELETE_CONCURRENCY: usize = 8;
+
+/// Why the server cannot say what WAL a cluster needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WalUnknown {
+    CatalogSync,
+    ManifestUnread,
+    SnapshotsUnread,
+    WalUnchecked,
+    BaseRunning,
+    LabelUnread,
+    SegmentSizes,
+}
+
+impl WalUnknown {
+    fn reason(self) -> &'static str {
+        match self {
+            WalUnknown::CatalogSync => "the catalog is not in step with the bucket yet",
+            WalUnknown::ManifestUnread => "a snapshot manifest in the bucket could not be read",
+            WalUnknown::SnapshotsUnread => "snapshots of the cluster are not read yet",
+            WalUnknown::WalUnchecked => {
+                "a WAL batch from before the newest base backup is not checked yet"
+            }
+            WalUnknown::BaseRunning => "a base backup of the cluster is running or being checked",
+            WalUnknown::LabelUnread => "the server has not read the backup_label of a base backup",
+            WalUnknown::SegmentSizes => "the WAL batches have segments of different sizes",
+        }
+    }
+
+    /// Ends without anyone doing anything.
+    fn passes(self) -> bool {
+        matches!(self, WalUnknown::CatalogSync | WalUnknown::BaseRunning)
+    }
+}
+
+/// What holds the WAL of a cluster. A pass, a preview and a delete by hand decide in this one
+/// order: a batch with a `.history` file always stays; then the reasons to know nothing
+/// (the catalog and the bucket, unread snapshots and unchecked WAL, a running base backup, a
+/// base without its label); then [`WalHold::NoBase`]; then segments of different sizes; only
+/// then [`WalHold::From`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalHold {
+    /// The cluster has no base backup: nothing is forgotten on its own.
+    NoBase,
+    /// The base backup that starts earliest: the WAL from its segment on stays.
+    From { base: String, start_lsn: Lsn },
+    /// Nothing may be forgotten.
+    Unknown {
+        why: WalUnknown,
+        snapshot: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalBatch {
+    pub id: String,
+    pub last_segno: Option<u64>,
+    /// False also for a batch the server has not read.
+    pub all_numbered: bool,
+    pub has_history: bool,
+}
+
+/// Whether no file of the batch is at or after segment `boundary`.
+pub fn free_below(batch: &WalBatch, boundary: u64) -> bool {
+    batch.all_numbered && !batch.has_history && batch.last_segno.is_some_and(|last| last < boundary)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalPlan {
+    pub hold: WalHold,
+    /// The batches that stay.
+    pub keep: u64,
+    /// The batches that go, the oldest segments first.
+    pub forget: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalPass {
+    pub forgot: Vec<String>,
+    /// The batches the pass had no right to forget.
+    pub kept: u64,
+    /// The batches that may go and are still there.
+    pub left: u64,
+    pub stopped: Option<String>,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WalStop {
+    pub reason: String,
+    level: &'static str,
+}
+
+impl WalStop {
+    fn warning(reason: impl Into<String>) -> WalStop {
+        WalStop {
+            reason: reason.into(),
+            level: "warning",
+        }
+    }
+
+    fn unknown(why: WalUnknown, snapshot: Option<&str>) -> WalStop {
+        let mut reason = why.reason().to_owned();
+        if let Some(id) = snapshot {
+            reason.push_str(&format!(" (snapshot {id})"));
+        }
+        WalStop {
+            reason,
+            level: if why.passes() { "info" } else { "warning" },
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct WalChunk {
+    pub forgot: Vec<String>,
+    pub stopped: Option<WalStop>,
+}
+
+/// What holds the WAL of the stream, without reading `pg_wal_files`: cheap enough to ask again
+/// before every delete. `leaving` are base backups that are about to be forgotten. Every base
+/// backup of the stream counts, whatever its policy and state.
+pub async fn wal_hold(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    leaving: &BTreeSet<String>,
+) -> anyhow::Result<WalHold> {
+    let unknown = |why, snapshot| Ok(WalHold::Unknown { why, snapshot });
+    if let Some((why, snapshot)) = state.catalog.gap(repository_id) {
+        return unknown(why, snapshot);
+    }
+    if let Some(why) = all_read(state, repository_id, host_id, sysid).await {
+        return unknown(why, None);
+    }
+    let cluster = format!("postgres-cluster/{sysid}");
+    // A queued job has not begun, so it begins after the WAL that is archived by now. The jobs
+    // are read before the rows: one that ends in between is then seen in the rows.
+    let running = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM jobs WHERE host_id = $1 AND kind = 'backup' AND source_ref = $2 \
+         AND (state IN ({RUNNING_STATES}) OR verify_state IN ('pending', 'running')) LIMIT 1"
+    )))
+    .bind(host_id)
+    .bind(&cluster)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    if running.is_some() {
+        return unknown(WalUnknown::BaseRunning, None);
+    }
+    let unlabelled = sqlx::query(
+        "SELECT s.id FROM snapshots s WHERE s.repository_id = $1 AND s.host_id = $2 \
+         AND s.source_ref = $3 AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
+         WHERE b.repository_id = s.repository_id AND b.snapshot_id = s.id \
+         AND b.host_id = s.host_id AND b.sysid = $4) ORDER BY s.id",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(&cluster)
+    .bind(sysid.to_string())
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in unlabelled {
+        let id: String = row.try_get("id")?;
+        if !leaving.contains(&id) {
+            return unknown(WalUnknown::LabelUnread, Some(id));
+        }
+    }
+    // A tombstoned base is still in the bucket.
+    let holders = sqlx::query(
+        "SELECT b.snapshot_id, b.start_lsn FROM pg_base_backups b \
+         WHERE b.repository_id = $1 AND b.host_id = $2 AND b.sysid = $3 \
+         AND (EXISTS (SELECT 1 FROM snapshots s WHERE s.id = b.snapshot_id \
+         AND s.repository_id = b.repository_id) \
+         OR EXISTS (SELECT 1 FROM snapshot_tombstones t WHERE t.id = b.snapshot_id \
+         AND t.repository_id = b.repository_id)) \
+         ORDER BY b.start_lsn, b.snapshot_id",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in holders {
+        let base: String = row.try_get("snapshot_id")?;
+        if leaving.contains(&base) {
+            continue;
+        }
+        let start = u64::try_from(row.try_get::<i64, _>("start_lsn")?)?;
+        // 0 is a base whose label is not read, and it sorts first
+        return Ok(if start == 0 {
+            WalHold::Unknown {
+                why: WalUnknown::LabelUnread,
+                snapshot: Some(base),
+            }
+        } else {
+            WalHold::From {
+                base,
+                start_lsn: Lsn(start),
+            }
+        });
+    }
+    Ok(WalHold::NoBase)
+}
+
+/// The segment sizes of the batches of a stream, one row of each batch: `$1`, `$2`, `$3` are the
+/// repository, the host and the source of its WAL.
+pub const WAL_SIZES_SQL: &str = "SELECT DISTINCT (SELECT f.size FROM pg_wal_files f \
+     WHERE f.repository_id = s.repository_id AND f.snapshot_id = s.id \
+     AND f.kind IN ('segment', 'partial') LIMIT 1) AS size FROM snapshots s \
+     WHERE s.repository_id = $1 AND s.host_id = $2 AND s.source_ref = $3";
+
+/// [`wal_hold`] and, when a base holds the WAL, the size of its segments; 0 otherwise.
+pub async fn settled_hold(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    leaving: &BTreeSet<String>,
+) -> anyhow::Result<(WalHold, u64)> {
+    let hold = wal_hold(state, repository_id, host_id, sysid, leaving).await?;
+    if !matches!(hold, WalHold::From { .. }) {
+        return Ok((hold, 0));
+    }
+    let mut sizes = Vec::new();
+    for row in sqlx::query(WAL_SIZES_SQL)
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(format!("postgres-wal/{sysid}"))
+        .fetch_all(&state.db.pool)
+        .await?
+    {
+        if let Some(size) = row.try_get::<Option<i64>, _>("size")? {
+            sizes.push(u64::try_from(size)?);
+        }
+    }
+    Ok(match sizes[..] {
+        [] => (hold, 0),
+        [size] => (hold, size),
+        _ => (
+            WalHold::Unknown {
+                why: WalUnknown::SegmentSizes,
+                snapshot: None,
+            },
+            0,
+        ),
+    })
+}
+
+/// The batches of a stream the server has read. `SUM` would be a `NUMERIC` on PostgreSQL, so the
+/// histories are counted. Materialized so that the planner reads the stream by its index instead
+/// of walking the primary key to skip the grouping.
+pub const WAL_BATCHES_SQL: &str = "WITH f AS MATERIALIZED (SELECT snapshot_id, kind, segno \
+     FROM pg_wal_files WHERE repository_id = $1 AND host_id = $2 AND sysid = $3) \
+     SELECT snapshot_id, MAX(segno) AS last_segno, COUNT(*) AS files, COUNT(segno) AS numbered, \
+     COUNT(CASE WHEN kind = 'history' THEN 1 END) AS histories FROM f GROUP BY snapshot_id";
+
+/// Every WAL batch of a stream, those the server has not read among them.
+pub async fn wal_batches(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<Vec<WalBatch>> {
+    let mut batches = Vec::new();
+    for row in sqlx::query(WAL_BATCHES_SQL)
+        .bind(repository_id)
+        .bind(host_id)
+        .bind(sysid.to_string())
+        .fetch_all(&state.db.pool)
+        .await?
+    {
+        batches.push(WalBatch {
+            id: row.try_get("snapshot_id")?,
+            last_segno: row
+                .try_get::<Option<i64>, _>("last_segno")?
+                .map(u64::try_from)
+                .transpose()?,
+            all_numbered: row.try_get::<i64, _>("files")? == row.try_get::<i64, _>("numbered")?,
+            has_history: row.try_get::<i64, _>("histories")? != 0,
+        });
+    }
+    let unread = sqlx::query(
+        "SELECT s.id FROM snapshots s WHERE s.repository_id = $1 AND s.host_id = $2 \
+         AND s.source_ref = $3 AND NOT EXISTS (SELECT 1 FROM pg_wal_files f \
+         WHERE f.repository_id = s.repository_id AND f.snapshot_id = s.id)",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(format!("postgres-wal/{sysid}"))
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in unread {
+        batches.push(WalBatch {
+            id: row.try_get("id")?,
+            last_segno: None,
+            all_numbered: false,
+            has_history: false,
+        });
+    }
+    Ok(batches)
+}
+
+/// What of the WAL of a stream stays and what goes once the base backups in `leaving` are gone.
+pub async fn wal_plan(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    leaving: &BTreeSet<String>,
+) -> anyhow::Result<WalPlan> {
+    let (hold, seg_size) = settled_hold(state, repository_id, host_id, sysid, leaving).await?;
+    let mut batches = wal_batches(state, repository_id, host_id, sysid).await?;
+    let total = batches.len();
+    match &hold {
+        WalHold::From { start_lsn, .. } => {
+            let boundary = segno_of(*start_lsn, seg_size);
+            batches.retain(|batch| free_below(batch, boundary));
+        }
+        _ => batches.clear(),
+    }
+    batches.sort_by(|a, b| (a.last_segno, &a.id).cmp(&(b.last_segno, &b.id)));
+    Ok(WalPlan {
+        hold,
+        keep: u64::try_from(total - batches.len())?,
+        forget: batches.into_iter().map(|batch| batch.id).collect(),
+    })
+}
+
+/// Deletes one chunk of a plan whose boundary came from a base starting at `planned`. The hold is
+/// read again under the lock that a queued point-in-time restore takes alone, so it waits for the
+/// end of the chunk only.
+#[doc(hidden)]
+pub async fn forget_chunk(
+    state: &AppState,
+    source: &Arc<OpenRepository>,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    planned: Lsn,
+    ids: &[String],
+) -> anyhow::Result<WalChunk> {
+    let locks = repo_locks(repository_id);
+    let _bases = locks.bases.read().await;
+    let stop = match wal_hold(state, repository_id, host_id, sysid, &BTreeSet::new()).await? {
+        WalHold::From { start_lsn, .. } if start_lsn >= planned => None,
+        WalHold::From { base, .. } => Some(WalStop::warning(format!(
+            "a base backup that starts earlier appeared (snapshot {base})"
+        ))),
+        WalHold::NoBase => Some(WalStop::warning("the cluster has no base backup left")),
+        WalHold::Unknown { why, snapshot } => Some(WalStop::unknown(why, snapshot.as_deref())),
+    };
+    let mut chunk = WalChunk {
+        forgot: Vec::new(),
+        stopped: stop,
+    };
+    if chunk.stopped.is_some() {
+        return Ok(chunk);
+    }
+    for (id, outcome) in forget_ids(state, source, repository_id, ids).await? {
+        match outcome {
+            ForgetOutcome::Deleted => chunk.forgot.push(id),
+            ForgetOutcome::Blocked { reason }
+            | ForgetOutcome::Failed { reason }
+            | ForgetOutcome::Refused { reason, .. } => {
+                chunk.stopped.get_or_insert_with(|| {
+                    WalStop::warning(format!("the storage did not delete a batch: {reason}"))
+                });
+            }
+        }
+    }
+    Ok(chunk)
+}
+
+/// Forgets the WAL batches of a stream that no base backup needs. `job_id` is the job whose log
+/// gets the one line about the pass.
+pub async fn forget_wal(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    job_id: Option<&str>,
+) -> anyhow::Result<WalPass> {
+    forget_wal_up_to(state, repository_id, host_id, sysid, job_id, WAL_PER_PASS).await
+}
+
+#[doc(hidden)]
+pub async fn forget_wal_up_to(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    job_id: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<WalPass> {
+    // One pass of a repository at a time: the sync of one would stop the chunks of another. No
+    // policy name has a slash, so the key is nobody's pair.
+    let lock = state
+        .catalog
+        .pair_lock(&format!("{repository_id}/postgres-wal"), "");
+    let _pass = lock.lock().await;
+    let none = BTreeSet::new();
+    let mut plan = wal_plan(state, repository_id, host_id, sysid, &none).await?;
+    if !plan.forget.is_empty() || matches!(plan.hold, WalHold::Unknown { .. }) {
+        // A base the bucket holds and the catalog does not would lose its WAL.
+        if let Err(error) = sync_repository(state, repository_id).await {
+            tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "the catalog could not be synchronised before WAL retention");
+        }
+        plan = wal_plan(state, repository_id, host_id, sysid, &none).await?;
+    }
+    let mut pass = WalPass {
+        kept: plan.keep,
+        ..WalPass::default()
+    };
+    let mut stop = None;
+    let mut holder = "";
+    match &plan.hold {
+        WalHold::From { base, start_lsn } if !plan.forget.is_empty() => {
+            holder = base;
+            match open_repository(state, repository_id).await {
+                Ok(source) => {
+                    let source = Arc::new(source);
+                    let due = &plan.forget[..plan.forget.len().min(limit)];
+                    for ids in due.chunks(WAL_CHUNK) {
+                        let chunk = forget_chunk(
+                            state,
+                            &source,
+                            repository_id,
+                            host_id,
+                            sysid,
+                            *start_lsn,
+                            ids,
+                        )
+                        .await;
+                        // an error still leaves the line about the chunks before it
+                        match chunk {
+                            Ok(chunk) => {
+                                pass.forgot.extend(chunk.forgot);
+                                stop = chunk.stopped;
+                            }
+                            Err(error) => stop = Some(WalStop::warning(format!("{error:#}"))),
+                        }
+                        if stop.is_some() {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => stop = Some(WalStop::warning(format!("{error:#}"))),
+            }
+        }
+        WalHold::Unknown { why, snapshot } if plan.keep > 0 => {
+            stop = Some(WalStop::unknown(*why, snapshot.as_deref()));
+        }
+        _ => {}
+    }
+    pass.left = u64::try_from(plan.forget.len().saturating_sub(pass.forgot.len()))?;
+    report(state, job_id, &pass, holder, stop.as_ref()).await;
+    pass.stopped = stop.map(|stop| stop.reason);
+    Ok(pass)
+}
+
+/// The one line of a pass that forgot something or could not.
+async fn report(
+    state: &AppState,
+    job_id: Option<&str>,
+    pass: &WalPass,
+    holder: &str,
+    stop: Option<&WalStop>,
+) {
+    let (kind, mut message) = if !pass.forgot.is_empty() {
+        let mut message = format!(
+            "WAL batches forgotten: {}; kept: {}, from the base backup {holder} on",
+            pass.forgot.len(),
+            pass.kept
+        );
+        if pass.left > 0 {
+            message.push_str(&format!("; {} more wait for the next pass", pass.left));
+        }
+        ("wal_forgotten", message)
+    } else if stop.is_some() {
+        let all = pass.kept + pass.left;
+        (
+            "wal_kept",
+            format!("No WAL batch was forgotten, {all} stay"),
+        )
+    } else {
+        return;
+    };
+    let level = stop.map_or("info", |stop| stop.level);
+    if let Some(stop) = stop {
+        message.push_str(&format!(". Stopped: {}", stop.reason));
+    }
+    match job_id {
+        Some(job_id) => note(state, job_id, level, kind, &message).await,
+        None if level == "warning" => tracing::warn!("{message}"),
+        None => tracing::info!("{message}"),
+    }
+}
+
+/// Holds the WAL of a cluster for a base backup whose label the server has not read: a row no
+/// chain takes, as the snapshot has no facts.
+pub async fn hold_with_unread_label(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    repository_id: &str,
+    host_id: &str,
+    snapshot_id: &str,
+    sysid: u64,
+    time_ms: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO pg_base_backups (repository_id, snapshot_id, host_id, sysid, start_lsn, \
+         start_tli, checkpoint_lsn, label_time_ms, time_ms, complete) \
+         VALUES ($1, $2, $3, $4, 0, 0, 0, NULL, $5, 0) \
+         ON CONFLICT (repository_id, snapshot_id) DO NOTHING",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .bind(host_id)
+    .bind(sysid.to_string())
+    .bind(time_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

@@ -11,7 +11,7 @@ use crate::pg_window::{Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, w
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId};
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::pb;
-use lodestore_format::pg_physical::{self, Lsn, backup_file_name, walfile_name};
+use lodestore_format::pg_physical::{self, Lsn, WalName, backup_file_name, walfile_name};
 use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::LocalFsStore;
@@ -104,7 +104,7 @@ fn put(writer: &mut Writer<&LocalFsStore>, items: &[Item]) -> BlobId {
 }
 
 /// A WAL file of a batch: its name and contents.
-type File = (String, Vec<u8>);
+pub type File = (String, Vec<u8>);
 
 /// A segment of timeline `tli`; its contents are its name.
 fn segment(tli: u32, segno: u64) -> File {
@@ -112,11 +112,11 @@ fn segment(tli: u32, segno: u64) -> File {
     (name.clone(), name.into_bytes())
 }
 
-fn segments(tli: u32, segs: &[u64]) -> Vec<File> {
+pub fn segments(tli: u32, segs: &[u64]) -> Vec<File> {
     segs.iter().map(|&segno| segment(tli, segno)).collect()
 }
 
-fn history(tli: u32, parent: u32, switch: u64, reason: &str) -> File {
+pub fn history(tli: u32, parent: u32, switch: u64, reason: &str) -> File {
     (
         format!("{tli:08X}.history"),
         format!("{parent}\t{}\t{reason}\n", Lsn(switch)).into_bytes(),
@@ -125,12 +125,12 @@ fn history(tli: u32, parent: u32, switch: u64, reason: &str) -> File {
 
 /// What a batch holds (`tree`) and what the server read from it (`facts`); they differ only in a
 /// test of a tree that lost a file.
-struct Batch {
+pub struct Batch {
     tree: Vec<Item>,
     facts: Vec<File>,
 }
 
-fn batch(files: Vec<File>) -> Batch {
+pub fn batch(files: Vec<File>) -> Batch {
     Batch {
         tree: files
             .iter()
@@ -142,17 +142,22 @@ fn batch(files: Vec<File>) -> Batch {
 
 /// The `.backup` file of the base of timeline 1.
 fn backup_file() -> File {
-    (backup_file_name(1, Lsn(END.0), SEG), b"backup end".to_vec())
+    backup_file_of(END.0)
 }
 
-struct Env {
-    pg: Pg,
-    api: Api,
-    store: LocalFsStore,
+/// The `.backup` file of a base of timeline 1 that started at `start`.
+pub fn backup_file_of(start: u64) -> File {
+    (backup_file_name(1, Lsn(start), SEG), b"backup end".to_vec())
+}
+
+pub struct Env {
+    pub pg: Pg,
+    pub api: Api,
+    pub store: LocalFsStore,
 }
 
 /// Host `db1` that can restore clusters.
-async fn env(backend: &Backend) -> Env {
+pub async fn env(backend: &Backend) -> Env {
     let pg = Pg::start(backend).await;
     let api = pg.ts.api().await;
     set_capabilities(&pg.ts, &pg.host, CAPS).await;
@@ -181,7 +186,12 @@ impl Env {
     }
 
     /// A base backup that starts in segment 3.
-    async fn base(&self) -> String {
+    pub async fn base(&self) -> String {
+        self.base_in(3).await
+    }
+
+    /// A base backup that starts in segment `segno`.
+    pub async fn base_in(&self, segno: u64) -> String {
         let repo = Repository::open(&self.store, PASSWORD).await.unwrap();
         let keys = repo.read_keys().write_keys(repo.config_hash());
         let mut writer = Writer::new(&self.store, keys, repo.config()).await.unwrap();
@@ -201,12 +211,12 @@ impl Env {
         );
         self.row(&id, "postgres-cluster").await;
         let (ts, repo, host) = (&self.pg.ts, &self.pg.repo, &self.pg.host.id);
-        base_facts(ts, repo, host, (SYSID, &id), (start_in(3), 1, true)).await;
+        base_facts(ts, repo, host, (SYSID, &id), (start_in(segno), 1, true)).await;
         id
     }
 
     /// Verified WAL batches, in the order given; returns their snapshot ids.
-    async fn wal(&self, batches: Vec<Batch>) -> Vec<String> {
+    pub async fn wal(&self, batches: Vec<Batch>) -> Vec<String> {
         let repo = Repository::open(&self.store, PASSWORD).await.unwrap();
         let keys = repo.read_keys().write_keys(repo.config_hash());
         let mut writer = Writer::new(&self.store, keys, repo.config()).await.unwrap();
@@ -244,13 +254,16 @@ impl Env {
                     digest,
                     entries: pg_physical::parse_history(content, tli).unwrap(),
                 });
-            } else if name.ends_with(".backup") {
+            } else if let Some(WalName::Backup { segno, offset, .. }) =
+                pg_physical::parse_wal_name(name.as_bytes(), SEG)
+            {
+                let start = segno * SEG + u64::from(offset);
                 derived.backups.push(BackupRow {
                     name: name.clone(),
                     digest,
-                    start_lsn: Lsn(END.0),
+                    start_lsn: Lsn(start),
                     start_tli: tli,
-                    stop_lsn: Lsn(END.1),
+                    stop_lsn: Lsn(start + END.1 - END.0),
                     stop_tli: tli,
                     stop_time_ms: Some(T0 + 1000),
                 });
@@ -264,7 +277,7 @@ impl Env {
     }
 
     /// Queues a restore to `target` and hands the job to the host.
-    async fn job(&self, target: Value) -> String {
+    pub async fn job(&self, target: Value) -> String {
         let body = json!({
             "host_id": self.pg.host.id,
             "sysid": SYSID.to_string(),
@@ -286,7 +299,7 @@ impl Env {
         job
     }
 
-    async fn set_state(&self, job: &str, state: &str) {
+    pub async fn set_state(&self, job: &str, state: &str) {
         sqlx::query("UPDATE jobs SET state = $1 WHERE id = $2")
             .bind(state)
             .bind(job)
@@ -295,16 +308,16 @@ impl Env {
             .unwrap();
     }
 
-    async fn plan(&self, job: &str) -> StoredPlan {
+    pub async fn plan(&self, job: &str) -> StoredPlan {
         load_plan(self.pg.ts.state(), job).await.unwrap().unwrap()
     }
 
     /// Opens the plan stream as the agent of the host and reads it to its end.
-    async fn read(&self, job: &str) -> Got {
+    pub async fn read(&self, job: &str) -> Got {
         self.read_as(&self.pg.host.id, job).await
     }
 
-    async fn read_as(&self, agent: &str, job: &str) -> Got {
+    pub async fn read_as(&self, agent: &str, job: &str) -> Got {
         let mut got = Got::default();
         let mut stream = match restore_plan(self.pg.ts.state(), agent, job).await {
             Ok(stream) => stream,
@@ -325,12 +338,12 @@ impl Env {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct Got {
+pub struct Got {
     /// `enter <name>`, `<name>` of a file and `leave`.
-    items: Vec<String>,
-    totals: Option<(u64, u64)>,
-    last: bool,
-    error: Option<(Code, String)>,
+    pub items: Vec<String>,
+    pub totals: Option<(u64, u64)>,
+    pub last: bool,
+    pub error: Option<(Code, String)>,
 }
 
 impl Got {

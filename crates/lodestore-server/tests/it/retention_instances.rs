@@ -945,8 +945,16 @@ async fn retention_instances_no_base_is_forgotten_while_the_catalog_syncs() {
         for id in &bases {
             assert!(inst.kept(&plan, "h1", id).await, "[{name}]");
         }
-        assert_eq!(inst.run(&rules, "h1").await.forgot, 0, "[{name}]");
+        // the run forgets no base, and its WAL pass waits for the sync before it ends
+        let state = inst.ts.state().clone();
+        let policy = rules.clone();
+        let mut run =
+            tokio::spawn(async move { run_for_pair(&state, &policy, "h1", "no-such-job").await });
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut run).await;
+        assert!(early.is_err(), "[{name}] the run did not wait for the sync");
+        assert_eq!(inst.cluster_ids("h1").await, bases, "[{name}]");
         sync.release(0);
+        assert_eq!(run.await.unwrap().unwrap().forgot, 0, "[{name}]");
         assert_eq!(inst.run(&rules, "h1").await.forgot, 3, "[{name}]");
         inst.ts.stop().await;
     }

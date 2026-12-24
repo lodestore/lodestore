@@ -41,9 +41,11 @@ pub mod retention;
 pub mod vm;
 pub mod vm_api;
 pub mod wal_days;
+pub mod wal_retention;
 
 use self::actions::{SuspicionDto, suspicion_from_row};
 use self::wal_days::WalDay;
+use self::wal_retention::WalUnknown;
 use lodestore_policy::jiff::tz::TimeZone;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(300);
@@ -637,6 +639,8 @@ struct Job {
     /// operator saw, instead of this run.
     quiet: bool,
     shown: Option<CatalogStatus>,
+    /// The first thing this run could not learn about the bucket.
+    gap: Option<(WalUnknown, Option<String>)>,
 }
 
 type PairLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
@@ -713,6 +717,7 @@ impl CatalogJobs {
                 outcome: rx.clone(),
                 quiet,
                 shown,
+                gap: None,
             },
         );
         drop(jobs);
@@ -724,6 +729,22 @@ impl CatalogJobs {
         let jobs = self.lock();
         let job = jobs.get(repository_id)?;
         job.status.running().then(|| job.outcome.clone())
+    }
+
+    /// Why the catalog may lack something the bucket holds: no run of this process ended well,
+    /// one is going on, or the last one missed something.
+    pub(crate) fn gap(&self, repository_id: &str) -> Option<(WalUnknown, Option<String>)> {
+        match self.lock().get(repository_id) {
+            Some(job) if job.status.phase == CatalogPhase::Done => job.gap.clone(),
+            _ => Some((WalUnknown::CatalogSync, None)),
+        }
+    }
+
+    fn unread_manifest(&self, repository_id: &str, snapshot_id: &str) {
+        if let Some(job) = self.lock().get_mut(repository_id) {
+            job.gap
+                .get_or_insert_with(|| (WalUnknown::ManifestUnread, Some(snapshot_id.to_owned())));
+        }
     }
 
     /// Registers a run that stays in flight until the returned guard is released.
@@ -746,6 +767,7 @@ impl CatalogJobs {
                     outcome: rx,
                     quiet: true,
                     shown: None,
+                    gap: None,
                 },
             );
             return HeldRun {
@@ -858,6 +880,11 @@ async fn read_one(
         Err(e) => {
             if !is_unreadable(&e) {
                 tracing::warn!(%key, error = %e, "reading a snapshot failed");
+            }
+            // Only what is wrong with the content says it is no snapshot of a base backup; a
+            // newer version or a failed read does not.
+            if !matches!(e, FormatError::Corrupt { .. }) {
+                state.catalog.unread_manifest(repository_id, &hex32(&id));
             }
             state.catalog.update(repository_id, |s| {
                 s.read += 1;

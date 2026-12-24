@@ -145,7 +145,7 @@ pub fn wal_file(name: &str, digest: [u8; 32]) -> WalFile {
     let (kind, segno) = if name.ends_with(".history") {
         (FileKind::History, None)
     } else if name.ends_with(".backup") {
-        (FileKind::Backup, None)
+        (FileKind::Backup, segment())
     } else if name.ends_with(".partial") {
         (FileKind::Partial, segment())
     } else {
@@ -159,7 +159,7 @@ pub fn wal_file(name: &str, digest: [u8; 32]) -> WalFile {
         size: SEG,
         mtime_ms: Some(T0),
         digest,
-        page_tli: segno.map(|_| tli),
+        page_tli: segno.filter(|_| kind != FileKind::Backup).map(|_| tli),
     }
 }
 

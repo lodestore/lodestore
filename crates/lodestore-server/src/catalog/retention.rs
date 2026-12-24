@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::Context;
 use lodestore_format::index::{hex32, parse_hex32};
@@ -10,9 +11,11 @@ use lodestore_policy::retention::{Candidate, Decision, Rule, evaluate, newest_fi
 use lodestore_policy::{BackupPolicy, Retention};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use tokio::task::JoinSet;
 
 use super::anomaly;
-use super::open_repository;
+use super::wal_retention::{DELETE_CONCURRENCY, WalUnknown, forget_wal};
+use super::{OpenRepository, open_repository};
 use crate::db::now_ms;
 use crate::find;
 use crate::grpc::dispatch::messages::{LOG_LIMIT, LOG_LIMIT_MESSAGE, clip};
@@ -229,43 +232,49 @@ async fn none_stuck(state: &AppState, repository_id: &str, host_id: &str, sysid:
             tracing::warn!(
                 host_id,
                 sysid,
-                "a WAL batch from before the newest base backup is not checked yet; no base backup of the cluster is forgotten"
+                "a WAL batch from before the newest base backup is not checked yet; nothing of the cluster is forgotten"
             );
             false
         }
         Err(error) => {
-            tracing::warn!(%error, host_id, sysid, "the unchecked WAL batches cannot be counted; no base backup of the cluster is forgotten");
+            tracing::warn!(%error, host_id, sysid, "the unchecked WAL batches cannot be counted; nothing of the cluster is forgotten");
             false
         }
     }
 }
 
-/// Whether the server has read every snapshot of the stream, so that a base its window does not
-/// need is not needed. A sync adds snapshots before it reads their facts, so it is asked for
+/// `None` when the server has read every snapshot of the stream, so that what its window does
+/// not need is not needed. A sync adds snapshots before it reads their facts, so it is asked for
 /// first, and the window has to be read after this.
-async fn all_read(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) -> bool {
+pub(super) async fn all_read(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> Option<WalUnknown> {
     if state.catalog.in_flight(repository_id).is_some() {
         tracing::info!(
             host_id,
             sysid,
-            "the catalog is being synchronised; no base backup of the cluster is forgotten"
+            "the catalog is being synchronised; nothing of the cluster is forgotten"
         );
-        return false;
+        return Some(WalUnknown::CatalogSync);
     }
     match super::pg_chain::unread_snapshots(state, repository_id, host_id, sysid).await {
-        Ok(0) => none_stuck(state, repository_id, host_id, sysid).await,
+        Ok(0) => (!none_stuck(state, repository_id, host_id, sysid).await)
+            .then_some(WalUnknown::WalUnchecked),
         Ok(unread) => {
             tracing::warn!(
                 host_id,
                 sysid,
                 unread,
-                "snapshots of the cluster are not read yet; no base backup of it is forgotten"
+                "snapshots of the cluster are not read yet; nothing of it is forgotten"
             );
-            false
+            Some(WalUnknown::SnapshotsUnread)
         }
         Err(error) => {
-            tracing::warn!(%error, host_id, sysid, "the snapshots of the cluster cannot be counted; no base backup of it is forgotten");
-            false
+            tracing::warn!(%error, host_id, sysid, "the snapshots of the cluster cannot be counted; nothing of it is forgotten");
+            Some(WalUnknown::SnapshotsUnread)
         }
     }
 }
@@ -292,7 +301,10 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
         }
     }
     for ((host_id, sysid), members) in streams {
-        if !all_read(state, repository_id, &host_id, sysid).await {
+        if all_read(state, repository_id, &host_id, sysid)
+            .await
+            .is_some()
+        {
             continue;
         }
         let summary = match super::pg_chain::window_summary(state, repository_id, &host_id, sysid)
@@ -547,71 +559,131 @@ pub async fn forget_snapshot(
             ),
         });
     }
-    let source = open_repository(state, repository_id).await?;
-    // Recorded before the delete: on a store that only hides objects, cleanup
-    // tells the server's hide markers from anyone else's by this row.
-    sqlx::query(
-        "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) \
-         VALUES ($1, $2, $3) ON CONFLICT (repository_id, id) DO NOTHING",
-    )
-    .bind(&hex)
-    .bind(repository_id)
-    .bind(now_ms())
-    .execute(&state.db.pool)
-    .await?;
-    match source.store.delete(&snapshot_object_key(&id)).await {
-        Ok(()) | Err(BlobError::NotFound) => {
-            drop_row(state, repository_id, &hex).await?;
-            Ok(ForgetOutcome::Deleted)
-        }
-        Err(BlobError::Denied { message }) => {
-            let mut tx = state.db.pool.begin().await?;
-            sqlx::query(
-                "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
-                 VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(&hex)
-            .bind(repository_id)
-            .bind(now_ms())
-            .bind(clip(&message))
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
-                .bind(&hex)
-                .bind(repository_id)
-                .execute(&mut *tx)
-                .await?;
-            super::pg_chain::drop_facts(&mut tx, repository_id, &hex).await?;
-            super::vm::delete_vm_rows(&mut tx, &hex).await?;
-            tx.commit().await?;
-            find::cache::remove(&find::cache::dir(&state.config.data_dir), &hex);
-            Ok(ForgetOutcome::Blocked { reason: message })
-        }
-        Err(error) => {
-            // The snapshot may still be live: a later hide of it is nobody's forget.
-            sqlx::query("DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2")
-                .bind(&hex)
-                .bind(repository_id)
-                .execute(&state.db.pool)
-                .await?;
-            Ok(ForgetOutcome::Failed {
-                reason: error.to_string(),
-            })
-        }
-    }
+    let source = Arc::new(open_repository(state, repository_id).await?);
+    forget_ids(state, &source, repository_id, &[hex])
+        .await?
+        .pop()
+        .map(|(_, outcome)| outcome)
+        .context("a forgotten snapshot has no outcome")
 }
 
-async fn drop_row(state: &AppState, repository_id: &str, hex: &str) -> anyhow::Result<()> {
+/// Deletes the manifests of these snapshots and the rows of those the storage let go. Takes no
+/// lock: the caller holds what keeps its choice true. Each id gets an outcome, in order.
+pub(super) async fn forget_ids(
+    state: &AppState,
+    source: &Arc<OpenRepository>,
+    repository_id: &str,
+    ids: &[String],
+) -> anyhow::Result<Vec<(String, ForgetOutcome)>> {
+    let mut keys = Vec::with_capacity(ids.len());
+    for hex in ids {
+        let id = parse_hex32(hex).context("snapshot id must be 64 hex characters")?;
+        keys.push(snapshot_object_key(&id));
+    }
+    // Recorded before the delete: on a store that only hides objects, cleanup
+    // tells the server's hide markers from anyone else's by this row.
+    for hex in ids {
+        sqlx::query(
+            "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) \
+             VALUES ($1, $2, $3) ON CONFLICT (repository_id, id) DO NOTHING",
+        )
+        .bind(hex)
+        .bind(repository_id)
+        .bind(now_ms())
+        .execute(&state.db.pool)
+        .await?;
+    }
+    let mut deletes = JoinSet::new();
+    let mut deleted = Vec::with_capacity(ids.len());
+    for (at, key) in keys.into_iter().enumerate() {
+        if deletes.len() >= DELETE_CONCURRENCY
+            && let Some(done) = deletes.join_next().await
+        {
+            deleted.push(done?);
+        }
+        let source = source.clone();
+        deletes.spawn(async move { (at, source.store.delete(&key).await) });
+    }
+    while let Some(done) = deletes.join_next().await {
+        deleted.push(done?);
+    }
+    deleted.sort_by_key(|(at, _)| *at);
+
+    let gone = |result: &Result<(), BlobError>| matches!(result, Ok(()) | Err(BlobError::NotFound));
     let mut tx = state.db.pool.begin().await?;
+    for (hex, (_, result)) in ids.iter().zip(&deleted) {
+        if gone(result) {
+            drop_row(&mut tx, repository_id, hex).await?;
+        }
+    }
+    tx.commit().await?;
+
+    let cache = find::cache::dir(&state.config.data_dir);
+    let mut outcomes = Vec::with_capacity(ids.len());
+    for (hex, (_, result)) in ids.iter().zip(deleted) {
+        let outcome = match result {
+            Ok(()) | Err(BlobError::NotFound) => {
+                find::cache::remove(&cache, hex);
+                ForgetOutcome::Deleted
+            }
+            Err(BlobError::Denied { message }) if !is_wal_snapshot(state, hex).await? => {
+                let mut tx = state.db.pool.begin().await?;
+                sqlx::query(
+                    "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+                     VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(hex)
+                .bind(repository_id)
+                .bind(now_ms())
+                .bind(clip(&message))
+                .execute(&mut *tx)
+                .await?;
+                drop_row(&mut tx, repository_id, hex).await?;
+                tx.commit().await?;
+                find::cache::remove(&cache, hex);
+                ForgetOutcome::Blocked { reason: message }
+            }
+            // A WAL batch the storage keeps stays in the catalog: a tombstone is for a base.
+            Err(error) => {
+                // The snapshot may still be live: a later hide of it is nobody's forget.
+                sqlx::query("DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2")
+                    .bind(hex)
+                    .bind(repository_id)
+                    .execute(&state.db.pool)
+                    .await?;
+                ForgetOutcome::Failed {
+                    reason: error.to_string(),
+                }
+            }
+        };
+        outcomes.push((hex.clone(), outcome));
+    }
+    Ok(outcomes)
+}
+
+async fn is_wal_snapshot(state: &AppState, hex: &str) -> anyhow::Result<bool> {
+    let row = sqlx::query("SELECT source_type FROM snapshots WHERE id = $1")
+        .bind(hex)
+        .fetch_optional(&state.db.pool)
+        .await?;
+    Ok(match row {
+        Some(row) => row.try_get::<String, _>("source_type")? == SourceType::PostgresWal.as_str(),
+        None => false,
+    })
+}
+
+async fn drop_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    repository_id: &str,
+    hex: &str,
+) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
         .bind(hex)
         .bind(repository_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    super::pg_chain::drop_facts(&mut tx, repository_id, hex).await?;
-    super::vm::delete_vm_rows(&mut tx, hex).await?;
-    tx.commit().await?;
-    find::cache::remove(&find::cache::dir(&state.config.data_dir), hex);
+    super::pg_chain::drop_facts(tx, repository_id, hex).await?;
+    super::vm::delete_vm_rows(tx, hex).await?;
     Ok(())
 }
 
@@ -656,7 +728,7 @@ pub async fn append_event(
     Ok(())
 }
 
-async fn note(state: &AppState, job_id: &str, level: &str, kind: &str, message: &str) {
+pub(super) async fn note(state: &AppState, job_id: &str, level: &str, kind: &str, message: &str) {
     if let Err(error) = append_event(state, job_id, level, kind, message).await {
         tracing::warn!(%error, job_id, "writing a retention log entry failed");
     }
@@ -774,11 +846,35 @@ pub async fn run_for_pair(
             }
         }
     }
+    let streams: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| is_pg_base(r) || is_wal(r))
+        .filter_map(|r| SourceKey::parse(&r.source_ref).ok())
+        .filter_map(|key| super::pg_chain::stream_sysid(&key))
+        .collect();
+    for sysid in streams {
+        match forget_wal(state, &repository_id, host_id, sysid, Some(job_id)).await {
+            Ok(pass) if !pass.forgot.is_empty() => {
+                let gone: BTreeSet<&str> = pass.forgot.iter().map(String::as_str).collect();
+                let counted = rows
+                    .iter()
+                    .filter(|r| is_wal(r) && gone.contains(r.candidate.id.as_str()))
+                    .count();
+                outcome.kept = outcome.kept.saturating_sub(counted as u64);
+                outcome.forgot += pass.forgot.len() as u64;
+                changed.insert(sysid);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), host_id, sysid, "WAL retention failed");
+            }
+        }
+    }
     for sysid in changed {
         if let Err(error) =
             super::pg_chain::refresh_window(state, &repository_id, host_id, sysid).await
         {
-            tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after a base backup was forgotten");
+            tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after retention");
         }
     }
     let done = serde_json::json!({
@@ -878,7 +974,7 @@ async fn apply(state: &AppState, job_id: &str) -> anyhow::Result<bool> {
     {
         return Ok(false);
     }
-    // WAL batches are never forgotten; the next base runs retention with a window that is fresh.
+    // A WAL batch starts no retention: the next base does, with a window that is fresh.
     if job.try_get::<String, _>("source")? == "wal" {
         return Ok(false);
     }
