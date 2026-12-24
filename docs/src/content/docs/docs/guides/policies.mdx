@@ -223,6 +223,10 @@ Details that matter:
 
 Before you save a tighter rule, the policy page shows what it would forget. When the policy has more than one source instance on its hosts, the page has two tabs, **Policy** and **Retention preview**. The Policy tab keeps a summary (for example "Would forget 46 of 412 snapshots in 40 sources on 2 hosts") and an **Open preview** button. The preview tab lists the sources that have something to forget with the columns Source, Host, Forget and Keep, a filter by host and 25 sources per page; a row opens the list of snapshots to forget, and the floor of two and the snapshots that are suspicious are noted above the table. A policy with one instance shows the list inside the form, as before. The API answers with the same data (see [the API reference](/docs/reference/api/#retention-preview)), and `lode server policies retention` prints the preview per host.
 
+For a policy that backs up whole PostgreSQL clusters the preview also has a **WAL archive** block, one row per cluster: how many WAL batches stay, how many the rules release, and when more are released than one pass takes, how many go in the next one. Batches are not listed one by one. The block sits under the summary in the form and under the table of sources on the preview tab, where the host filter applies to it too and only the first ten clusters are shown until you ask for all of them.
+
+A row names the base backup that **holds** the archive: the oldest one that still needs WAL, so every batch from its start on stays. It gives the reason, for example that the rules keep it, that it was run by hand, or that it is broken or on an old timeline and stays until you delete it. Without a base backup nothing is forgotten automatically. While the server cannot tell what a cluster needs, for example because the catalog is still synchronising with the bucket, the row says why and no WAL of that cluster is forgotten. Saving a rule asks for confirmation also when it releases WAL batches only. See [Retention of point-in-time recovery](/docs/guides/postgresql-pitr/#retention).
+
 ## limits
 
 | Field | Meaning |

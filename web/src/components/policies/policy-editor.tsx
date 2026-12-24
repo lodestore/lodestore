@@ -41,6 +41,7 @@ import {
 } from "@/components/policies/policy-yaml";
 import { hasRetention } from "@/components/policies/retention-panel";
 import {
+	forgetTotals,
 	InstancePreview,
 	RetentionPreview,
 	useRetentionPreviewState,
@@ -350,7 +351,8 @@ export function PolicyEditor({
 
 	function requestSave() {
 		if (rulesChanged && preview.fresh && preview.data) {
-			if (preview.data.forget >= 1) return setConfirming(preview.data);
+			const { forget, batches } = forgetTotals(preview.data);
+			if (forget + batches >= 1) return setConfirming(preview.data);
 		}
 		save();
 	}
@@ -448,7 +450,9 @@ export function PolicyEditor({
 							>
 								{preview.data.forget > 0
 									? text.retention.preview.tabCount(preview.data.forget)
-									: text.retention.preview.tabCountZero}
+									: forgetTotals(preview.data).batches > 0
+										? text.retention.wal.tabCount
+										: text.retention.preview.tabCountZero}
 							</span>
 						</TabsTrigger>
 					</TabsList>
