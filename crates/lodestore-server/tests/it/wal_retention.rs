@@ -1849,6 +1849,33 @@ async fn wal_retention_a_tombstone_holds_until_its_object_is_gone() {
     }
 }
 
+/// The archive belongs to the cluster, not to a policy: a batch goes whichever policy wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_batch_goes_whichever_policy_wrote_it() {
+    for backend in backends() {
+        let mut pg = synced(&backend).await;
+        let name = backend.name();
+        pg.base(10, 1, T0).await;
+        let other = pg.wal(1, &[3], &[]).await;
+        let none = pg.wal(1, &[4], &[]).await;
+        let needed = pg.wal(1, &[10, 11], &[]).await;
+        for (id, policy) in [(&other, "'deleted'"), (&none, "NULL"), (&needed, "NULL")] {
+            let update = format!("UPDATE snapshots SET policy_name = {policy} WHERE id = $1");
+            sql(&pg.ts, &update, &[id]).await;
+        }
+
+        let outcome = run_for_pair(pg.ts.state(), &policy(100), &pg.host.id, JOB)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.forgot, 2, "[{name}]");
+        let left = wal_ids(&pg).await;
+        assert!(left.contains(&needed), "[{name}]");
+        assert!(!left.contains(&other) && !left.contains(&none), "[{name}]");
+        pg.ts.stop().await;
+    }
+}
+
 /// The anomaly detector leaves WAL batches alone, however small one is. A batch a person marked is
 /// not one the pass may forget. A person still may.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
