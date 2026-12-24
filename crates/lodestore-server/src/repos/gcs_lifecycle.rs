@@ -598,6 +598,212 @@ mod tests {
         }
     }
 
+    mod credential {
+        use std::sync::{Arc, Mutex};
+
+        use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL};
+        use proptest::prelude::*;
+        use reqsign_core::{FileRead, ProvideCredential, SigningCredential};
+
+        use super::*;
+
+        /// Keeps every path and address the library asks for and answers none.
+        #[derive(Debug, Clone, Default)]
+        struct Recorder(Arc<Mutex<Vec<String>>>);
+
+        impl Recorder {
+            fn refuse<T>(&self, asked: String) -> reqsign_core::Result<T> {
+                self.0.lock().unwrap().push(asked);
+                Err(reqsign_core::Error::unexpected("recorded"))
+            }
+        }
+
+        impl FileRead for Recorder {
+            async fn file_read(&self, path: &str) -> reqsign_core::Result<Vec<u8>> {
+                self.refuse(path.to_string())
+            }
+        }
+
+        impl HttpSend for Recorder {
+            async fn http_send(
+                &self,
+                req: http::Request<Bytes>,
+            ) -> reqsign_core::Result<http::Response<Bytes>> {
+                self.refuse(req.uri().to_string())
+            }
+        }
+
+        /// Whether the library takes `credential` as a usable service account
+        /// key, and what it asked for on the way.
+        fn library_reads(credential: &str) -> (bool, Vec<String>) {
+            let recorder = Recorder::default();
+            let ctx = Context::new()
+                .with_file_read(recorder.clone())
+                .with_http_send(recorder.clone());
+            let usable = StaticCredentialProvider::from_base64(credential).is_ok_and(|provider| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(provider.with_scope(SCOPE).provide_credential(&ctx))
+                    .is_ok_and(|c| c.is_some_and(|c| c.has_service_account() && c.is_valid()))
+            });
+            let asked = recorder.0.lock().unwrap().clone();
+            (usable, asked)
+        }
+
+        fn accepted(credential: &str) -> bool {
+            location(&[("credential", credential)]).validate().is_ok()
+        }
+
+        const EXTERNAL: &str = r#""audience":"a","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"http://127.0.0.1:1/token","credential_source":{"file":"/run/token","format":{"type":"text"}}"#;
+        const USER: &str = r#""client_id":"i","client_secret":"s","refresh_token":"r""#;
+        const IMPERSONATED: &str = r#""service_account_impersonation_url":"http://127.0.0.1:1/v1/projects/-/serviceAccounts/e:generateAccessToken","source_credentials":{"client_id":"i","client_secret":"s","refresh_token":"r"}"#;
+        const KEY: &str = r#"{"type":"service_account","private_key":"k","client_email":"e"}"#;
+
+        #[test]
+        fn gcs_credential_check_refuses_what_the_library_would_follow() {
+            assert!(accepted(&BASE64.encode(KEY.as_bytes())));
+            assert_eq!(
+                library_reads(&BASE64.encode(KEY.as_bytes())),
+                (true, vec![])
+            );
+            for (document, asked) in [
+                (
+                    format!(r#"{{"type":"external_account",{EXTERNAL}}}"#),
+                    "/run/token",
+                ),
+                (
+                    format!(r#"{{"type":"authorized_user",{USER}}}"#),
+                    "https://oauth2.googleapis.com/token",
+                ),
+                (
+                    format!(r#"{{"type":"impersonated_service_account",{IMPERSONATED}}}"#),
+                    "https://oauth2.googleapis.com/token",
+                ),
+            ] {
+                let credential = BASE64.encode(document.as_bytes());
+                assert_eq!(
+                    library_reads(&credential),
+                    (false, vec![asked.to_string()]),
+                    "{document}"
+                );
+                assert!(!accepted(&credential), "{document}");
+            }
+        }
+
+        #[test]
+        fn gcs_credential_in_two_base64_pieces_is_refused_by_both() {
+            let (head, tail) = KEY.as_bytes().split_at(4);
+            let glued = BASE64.encode(head) + &BASE64.encode(tail);
+            assert_eq!(library_reads(&glued), (false, vec![]));
+            assert!(!accepted(&glued));
+        }
+
+        fn fields() -> impl Strategy<Value = Vec<String>> {
+            let kind = (
+                prop_oneof![3 => Just("type"), 1 => Just(r"\u0074ype")],
+                prop_oneof![
+                    20 => Just(r#""service_account""#),
+                    1 => Just(r#""external_account""#),
+                    1 => Just(r#""impersonated_service_account""#),
+                    1 => Just(r#""authorized_user""#),
+                    1 => Just(r#""Service_Account""#),
+                    1 => Just(r#""gdch_service_account""#),
+                    1 => Just("7"),
+                    1 => Just("null"),
+                ],
+            )
+                .prop_map(|(name, value)| format!(r#""{name}":{value}"#));
+            let text = |name: &'static str| {
+                prop_oneof![
+                    24 => "[a-z]{1,4}".prop_map(|v| format!(r#""{v}""#)),
+                    1 => Just(r#""""#.to_string()),
+                    1 => Just("7".to_string()),
+                    1 => Just("null".to_string()),
+                ]
+                .prop_map(move |value| format!(r#""{name}":{value}"#))
+            };
+            let mostly_one = || prop_oneof![1 => Just(0usize), 20 => Just(1), 1 => Just(2)];
+            let several = |field: BoxedStrategy<String>| {
+                mostly_one().prop_flat_map(move |n| prop::collection::vec(field.clone(), n))
+            };
+            let extra = prop::sample::subsequence(
+                vec![
+                    EXTERNAL,
+                    USER,
+                    IMPERSONATED,
+                    r#""nested":{"type":"external_account"}"#,
+                    r#""project_id":"p""#,
+                ],
+                0..=2,
+            );
+            (
+                several(kind.boxed()),
+                several(text("private_key").boxed()),
+                several(text("client_email").boxed()),
+                extra,
+            )
+                .prop_map(|(kinds, keys, emails, extra)| {
+                    let extra = extra.into_iter().map(str::to_string);
+                    kinds
+                        .into_iter()
+                        .chain(keys)
+                        .chain(emails)
+                        .chain(extra)
+                        .collect::<Vec<_>>()
+                })
+                .prop_shuffle()
+        }
+
+        fn document() -> impl Strategy<Value = String> {
+            let around =
+                |odd: &'static str| prop_oneof![16 => Just(""), 1 => Just(" \n"), 1 => Just(odd)];
+            let body = prop_oneof![
+                12 => fields().prop_map(|fields| format!("{{{}}}", fields.join(","))),
+                1 => Just(r#"["service_account","k","e"]"#.to_string()),
+                1 => Just(r#"["external_account","k","e"]"#.to_string()),
+            ];
+            (around("\u{feff}"), body, around("{}"))
+                .prop_map(|(before, body, after)| format!("{before}{body}{after}"))
+        }
+
+        fn credential() -> impl Strategy<Value = String> {
+            (document(), 0usize..12, any::<prop::sample::Index>()).prop_map(
+                |(document, encoding, at)| {
+                    let bytes = document.as_bytes();
+                    let plain = BASE64.encode(bytes);
+                    match encoding {
+                        0 => BASE64_NOPAD.encode(bytes),
+                        1 => BASE64URL.encode(bytes),
+                        2 => {
+                            let (head, tail) = plain.split_at(at.index(plain.len()));
+                            format!("{head}\n{tail}")
+                        }
+                        3 | 4 => {
+                            let (head, tail) = bytes.split_at(at.index(bytes.len()));
+                            BASE64.encode(head) + &BASE64.encode(tail)
+                        }
+                        5 => document,
+                        _ => plain,
+                    }
+                },
+            )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            #[test]
+            fn gcs_credential_check_agrees_with_the_library(credential in credential()) {
+                let (usable, asked) = library_reads(&credential);
+                prop_assert_eq!(accepted(&credential), usable);
+                if usable {
+                    prop_assert_eq!(asked, Vec::<String>::new());
+                }
+            }
+        }
+    }
+
     fn service_account_json() -> String {
         static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let key = KEY.get_or_init(|| {

@@ -788,6 +788,48 @@ mod tests {
         assert_eq!(token_of(&source), "sig=first");
     }
 
+    #[tokio::test]
+    async fn a_stored_gcs_credential_of_another_type_is_not_opened() {
+        use lodestore_format::crypto::Entropy;
+        use lodestore_format::repo::{InitOptions, PendingInit};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let pending = PendingInit::generate(&mut Entropy::os(), InitOptions::default()).unwrap();
+        let external = data_encoding::BASE64.encode(
+            br#"{"type":"external_account","audience":"SECRET","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"http://127.0.0.1:1/SECRET","credential_source":{"file":"/SECRET","format":{"type":"text"}}}"#,
+        );
+        for (option, value, reason) in [
+            ("credential", external.as_str(), "service account key"),
+            (
+                "google_application_credentials",
+                "/SECRET",
+                "`google_application_credentials`",
+            ),
+        ] {
+            let file = serde_json::json!({
+                "backend": "gcs",
+                "options": { "bucket": "b", "endpoint": "http://127.0.0.1:1", option: value },
+            });
+            std::fs::write(paths.repository_json(), file.to_string()).unwrap();
+            let keys = pending.read_keys().write_keys([0; 32]);
+            let error = open_writer_with(&paths, keys, None, Arc::default())
+                .await
+                .err()
+                .expect("the repository is not opened");
+            assert!(
+                error.starts_with("cannot open the repository: invalid input: ")
+                    && error.contains(reason),
+                "{error}"
+            );
+            assert!(!error.contains("SECRET"), "{error}");
+        }
+    }
+
     use lodestore_proto::agent::v1::{Database, DatabaseServer, ProxmoxFacts, ProxmoxGuest};
 
     const FRESH: u64 = 1000;

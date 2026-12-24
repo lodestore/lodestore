@@ -502,6 +502,78 @@ async fn repos_refuse_unknown_location_options() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repos_refuse_a_gcs_credential_of_another_type() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let external = |source: Value| {
+        json!({
+            "type": "external_account",
+            "audience": "SECRET",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": url,
+            "credential_source": source,
+        })
+    };
+    let user =
+        json!({ "client_id": "SECRET", "client_secret": "SECRET", "refresh_token": "SECRET" });
+    let mut authorized = user.clone();
+    authorized["type"] = json!("authorized_user");
+    // The order matters: only an external account asks an address of its own
+    // choosing first, so without the check the test stops at the listener.
+    let documents = [
+        external(json!({ "url": url, "format": { "type": "text" } })),
+        external(json!({ "file": "/SECRET", "format": { "type": "text" } })),
+        json!({
+            "type": "impersonated_service_account",
+            "service_account_impersonation_url": url,
+            "source_credentials": user,
+        }),
+        authorized,
+    ];
+    for document in documents {
+        let kind = &document["type"];
+        let credential = data_encoding::BASE64.encode(document.to_string().as_bytes());
+        for of_agents in [false, true] {
+            let mut draft = json!({
+                "name": "wrong-type",
+                "location": { "backend": "gcs", "options": { "bucket": "b", "endpoint": url } },
+                "accept_weaker_guarantee": true,
+            });
+            if of_agents {
+                draft["location"]["options"]["token"] = json!("t");
+                draft["agent_options"] = json!({ "credential": credential });
+            } else {
+                draft["location"]["options"]["credential"] = json!(credential);
+            }
+            let connect = json!({ "draft": draft, "password": PASSWORD, "recovery_key": null });
+            for (path, request) in [
+                ("/api/v1/repositories/check", &draft),
+                ("/api/v1/repositories/wizard", &draft),
+                ("/api/v1/repositories/connect", &connect),
+            ] {
+                let response = api.post(path, request).await;
+                let connected =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                        .await;
+                assert!(
+                    connected.is_err(),
+                    "{kind} {path}: the server opened a connection, agents: {of_agents}"
+                );
+                assert_eq!(response.status(), 422, "{kind} {path}, agents: {of_agents}");
+                assert_eq!(
+                    body(response).await["message"],
+                    r#"invalid input: the gcs option `credential` must be a service account key: the JSON key file with "type": "service_account", encoded in base64"#,
+                    "{kind} {path}, agents: {of_agents}"
+                );
+            }
+        }
+    }
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sftp_offer_without_an_address_is_refused() {
     let ts = TestServer::start(&Backend::Sqlite).await;
     let api = ts.api().await;

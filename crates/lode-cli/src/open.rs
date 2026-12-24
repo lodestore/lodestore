@@ -106,6 +106,9 @@ fn gcs_options(location: &mut RepoLocation) -> Result<()> {
         let json = read_secret_file("LODE_GCS_CREDENTIAL_FILE", path)?;
         let encoded = data_encoding::BASE64.encode(json.as_bytes());
         location.options.insert("credential".into(), encoded);
+        location.validate_new().context(
+            r#"LODE_GCS_CREDENTIAL_FILE must name a service account key file (JSON with "type": "service_account")"#,
+        )?;
     }
     if let Some(endpoint) = env_secret("LODE_GCS_ENDPOINT") {
         location

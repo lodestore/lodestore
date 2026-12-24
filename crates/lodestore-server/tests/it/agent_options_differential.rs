@@ -78,7 +78,7 @@ fn refusing_endpoint() -> String {
     REFUSING.get().expect("the endpoint is up").clone()
 }
 
-async fn serve_refusals() -> String {
+pub(crate) async fn serve_refusals() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -169,6 +169,13 @@ fn vending_azblob() -> impl Strategy<Value = Case> {
         })
 }
 
+/// A key file that differs by `name`; not a PEM key, so signing fails before
+/// anything is sent to Google.
+pub(crate) fn service_account_key(name: &str) -> String {
+    let file = json!({ "type": "service_account", "private_key": "k\n", "client_email": name });
+    BASE64.encode(file.to_string().as_bytes())
+}
+
 fn gcs() -> impl Strategy<Value = Case> {
     (
         word(),
@@ -184,7 +191,7 @@ fn gcs() -> impl Strategy<Value = Case> {
             ];
             public.extend(root.map(|r| ("root", format!("/pub-{r}"))));
             public.extend(path.map(|p| ("credential_path", format!("/pub-{p}"))));
-            let credential = ("credential", "srv-credential".to_string());
+            let credential = ("credential", service_account_key("srv"));
             let token = ("token", "srv-token".to_string());
             let secrets = match server_kind {
                 0 => vec![credential],
@@ -192,7 +199,7 @@ fn gcs() -> impl Strategy<Value = Case> {
                 _ => vec![credential, token],
             };
             let agent = if agent_credential {
-                vec![("credential", "agt-credential".to_string())]
+                vec![("credential", service_account_key("agt"))]
             } else {
                 vec![]
             };
@@ -201,7 +208,7 @@ fn gcs() -> impl Strategy<Value = Case> {
                 public: map(public),
                 server_secrets: map(secrets),
                 agent: map(agent),
-                replacement: map(vec![("credential", "new-credential".to_string())]),
+                replacement: map(vec![("credential", service_account_key("new"))]),
                 vending: false,
             }
         })
