@@ -208,7 +208,7 @@ fn cli_names_the_google_credential_file_it_takes() {
     let file = tmp.path().join("adc.json");
     fs::write(
         &file,
-        r#"{"type":"authorized_user","client_id":"SECRET","client_secret":"SECRET","refresh_token":"SECRET"}"#,
+        r#"{"type":"external_account","audience":"SECRET","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"http://127.0.0.1:1/SECRET","credential_source":{"file":"/SECRET","format":{"type":"text"}}}"#,
     )
     .unwrap();
     let assert = bare(tmp.path())
