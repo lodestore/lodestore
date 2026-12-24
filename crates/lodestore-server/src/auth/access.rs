@@ -11,7 +11,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::tokens::{self, Principal, Scope};
 use super::{bearer_secret, session_of};
@@ -223,7 +223,7 @@ impl Table {
         Table::build(&doc, exempt())
     }
 
-    fn build(doc: &Value, exempt: Vec<(Method, &str, Access)>) -> Table {
+    fn build(doc: &Value, mut exempt: Vec<(Method, &str, Access)>) -> Table {
         let mut table = Table::default();
         for (path, item) in doc["paths"].as_object().into_iter().flatten() {
             for (name, method) in [
@@ -236,15 +236,21 @@ impl Table {
                 let Some(operation) = item.get(name) else {
                     continue;
                 };
-                if exempt.iter().any(|(m, p, _)| *m == method && p == path) {
-                    continue;
-                }
-                match declared(operation) {
-                    Some(rights) => table.insert(path, method, Access::Needs(rights)),
+                let listed = exempt
+                    .iter()
+                    .position(|(m, p, _)| *m == method && p == path)
+                    .map(|at| exempt.swap_remove(at).2);
+                let access = match listed {
+                    Some(access) => agrees(&access, operation).then_some(access),
+                    None => declared(operation).map(Access::Needs),
+                };
+                match access {
+                    Some(access) => table.insert(path, method, access),
                     None => table.undeclared.push((method, path.clone())),
                 }
             }
         }
+        // What is left has no operation in the document.
         for (method, path, access) in exempt {
             table.insert(path, method, access);
         }
@@ -287,6 +293,22 @@ impl Table {
             .iter()
             .find(|(m, _)| m == method)
             .map(|(_, access)| access)
+    }
+}
+
+/// Whether an exemption is compatible with what the operation says about
+/// itself: a public one is marked anonymous, any other names no scope.
+fn agrees(access: &Access, operation: &Value) -> bool {
+    let security = &operation["security"];
+    match access {
+        Access::Public => *security == json!([{}]),
+        _ => security
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .flat_map(|requirement| requirement.values())
+            .all(|names| names.as_array().is_some_and(Vec::is_empty)),
     }
 }
 
@@ -392,6 +414,196 @@ async fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::AuthUser;
+
+    fn one_route(security: Value, exempt: Option<Access>) -> Table {
+        let mut operation = json!({ "security": security });
+        if operation["security"].is_null() {
+            operation = json!({});
+        }
+        let exempt = exempt.map(|access| (Method::GET, "/x", access));
+        Table::build(
+            &json!({ "paths": { "/x": { "get": operation } } }),
+            exempt.into_iter().collect(),
+        )
+    }
+
+    fn assert_closed(security: Value, exempt: Option<Access>) {
+        let table = one_route(security.clone(), exempt);
+        assert_eq!(table.find(&Method::GET, "/x"), None, "{security}");
+        assert_eq!(
+            table.undeclared(),
+            [(Method::GET, "/x".to_string())],
+            "{security}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_declaration_declares_nothing() {
+        let hosts = json!({ "bearer": ["hosts:read"] });
+        for security in [
+            Value::Null,
+            json!([]),
+            json!([{}]),
+            json!([{ "session": [] }]),
+            json!([{ "session": [], "csrf": [] }]),
+            json!([{ "csrf": [] }]),
+            json!([{ "session": ["repos:nope"] }]),
+            json!([{ "session": ["hosts:read"] }]),
+            json!([{ "bearer": ["repos:write"] }]),
+            json!([{ "bearer": [] }]),
+            json!([{ "bearer": ["hosts:read", "jobs:read"] }]),
+            json!([{ "session": ["repos:read", "repos:write"] }]),
+            json!([{ "session": ["repos:read"], "bearer": ["hosts:read"] }]),
+            json!([{ "basic": ["hosts:read"] }]),
+            json!([{ "session": ["repos:read"], "csrf": ["repos:read"] }]),
+            json!([hosts, { "bearer": ["nope"] }]),
+            json!([hosts, {}]),
+        ] {
+            assert_closed(security, None);
+        }
+    }
+
+    #[test]
+    fn an_exemption_the_document_contradicts_declares_nothing() {
+        let scoped = json!([{ "session": ["repos:read"] }]);
+        for access in [Access::AnySession, Access::OwnAccount, Access::Public] {
+            assert_closed(scoped.clone(), Some(access));
+        }
+        for security in [Value::Null, json!([{ "session": [] }]), json!([{}, {}])] {
+            assert_closed(security, Some(Access::Public));
+        }
+        for (security, access) in [
+            (json!([{}]), Access::Public),
+            (json!([{ "session": [], "csrf": [] }]), Access::AnySession),
+            (Value::Null, Access::OwnAccount),
+        ] {
+            let table = one_route(security, Some(access.clone()));
+            assert_eq!(table.find(&Method::GET, "/x"), Some(&access));
+            assert!(table.undeclared().is_empty());
+        }
+    }
+
+    #[test]
+    fn declared_names_become_rights() {
+        let table = one_route(
+            json!([{ "session": [] }, { "bearer": ["hosts:read"] }]),
+            None,
+        );
+        assert_eq!(
+            table.find(&Method::GET, "/x"),
+            Some(&Access::Needs(vec![Right::Token(Scope::HostsRead)]))
+        );
+        let table = one_route(
+            json!([
+                { "session": ["restore:preview"], "csrf": [] },
+                { "bearer": ["restore:guest"] },
+                { "bearer": ["restore:guest-in-place"] },
+            ]),
+            None,
+        );
+        assert_eq!(
+            table.find(&Method::GET, "/x"),
+            Some(&Access::Needs(vec![
+                Right::Session(SessionScope::RestorePreview),
+                Right::Token(Scope::RestoreGuest),
+                Right::Token(Scope::RestoreGuestInPlace),
+            ]))
+        );
+    }
+
+    #[test]
+    fn lookup_reads_head_as_get_and_nothing_else_as_declared() {
+        let table = one_route(json!([{ "bearer": ["hosts:read"] }]), None);
+        assert!(table.find(&Method::GET, "/x").is_some());
+        assert_eq!(
+            table.find(&Method::HEAD, "/x"),
+            table.find(&Method::GET, "/x")
+        );
+        for method in ["OPTIONS", "PATCH", "POST", "FOO"] {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            assert_eq!(table.find(&method, "/x"), None, "{method}");
+        }
+        assert_eq!(table.find(&Method::GET, "/y"), None);
+        assert_eq!(table.lookup(&Method::GET, None), None);
+    }
+
+    #[test]
+    fn no_rights_open_nothing() {
+        assert!(!Access::Needs(Vec::new()).permits(|_| true));
+    }
+
+    fn rights() -> impl Iterator<Item = Right> {
+        let token = Scope::ALL.into_iter().map(Right::Token);
+        token.chain(SessionScope::ALL.into_iter().map(Right::Session))
+    }
+
+    #[test]
+    fn the_demo_role_reads_and_downloads_only() {
+        let allowed: Vec<&str> = rights()
+            .filter(|&right| Role::Demo.allows(right))
+            .map(Right::as_str)
+            .collect();
+        assert_eq!(
+            allowed,
+            [
+                "hosts:read",
+                "policies:read",
+                "jobs:read",
+                "snapshots:read",
+                "restore:download",
+                "repos:read",
+                "settings:read",
+                "tokens:read",
+                "restore:preview",
+            ]
+        );
+        assert!(rights().all(|right| Role::Admin.allows(right)));
+    }
+
+    #[test]
+    fn a_refusal_names_what_is_missing() {
+        let session = |role| {
+            Principal::Session(AuthUser {
+                user_id: "u".into(),
+                username: "admin".into(),
+                csrf_token: "c".into(),
+                role,
+                authenticated_at: None,
+            })
+        };
+        let token = Principal::Token {
+            id: "t".into(),
+            name: "ci".into(),
+            scopes: Scope::ALL.to_vec(),
+        };
+        let refusal = |access: Access, principal: &Principal| match access.check(principal) {
+            Err(ApiError::Forbidden(message)) => message,
+            other => panic!("not refused: {other:?}"),
+        };
+        let write = || Access::Needs(vec![Right::Session(SessionScope::ReposWrite)]);
+        assert!(write().check(&session(Role::Admin)).is_ok());
+        assert_eq!(
+            refusal(write(), &session(Role::Demo)),
+            "Your role does not include the repos:write scope."
+        );
+        assert!(Access::AnySession.check(&session(Role::Demo)).is_ok());
+        assert!(Access::OwnAccount.check(&session(Role::Admin)).is_ok());
+        assert_eq!(
+            refusal(Access::OwnAccount, &session(Role::Demo)),
+            "Your role cannot change this account."
+        );
+        for access in [Access::AnySession, Access::OwnAccount] {
+            assert_eq!(
+                refusal(access, &token),
+                "An API token cannot be used here. Sign in to do this."
+            );
+        }
+        assert_eq!(
+            refusal(Access::Needs(Vec::new()), &session(Role::Admin)),
+            UNDECLARED
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn auth_that_hangs_times_out() {

@@ -268,17 +268,10 @@ pub(crate) async fn verify_token(
     .await?
     .ok_or(ApiError::Unauthorized)?;
     let id: String = row.try_get("id")?;
-    let stored: Vec<serde_json::Value> =
-        serde_json::from_str(&row.try_get::<String, _>("scopes_json")?)
-            .map_err(|e| ApiError::Internal(e.into()))?;
-    let scopes: Vec<Scope> = stored
-        .into_iter()
-        .filter_map(|s| serde_json::from_value(s).ok())
-        .collect();
     let principal = Principal::Token {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
-        scopes,
+        scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)?,
     };
     access.check(&principal)?;
     let last_used_at: Option<i64> = row.try_get("last_used_at")?;
@@ -292,6 +285,17 @@ pub(crate) async fn verify_token(
         tracing::warn!(%error, "recording the last use of an API token failed");
     }
     Ok(principal)
+}
+
+/// The scopes stored with a token. A name this version does not know, or one
+/// no token may hold, grants nothing and is not shown.
+fn parse_scopes(stored: &str) -> Result<Vec<Scope>, ApiError> {
+    let stored: Vec<serde_json::Value> =
+        serde_json::from_str(stored).map_err(|e| ApiError::Internal(e.into()))?;
+    Ok(stored
+        .into_iter()
+        .filter_map(|s| serde_json::from_value(s).ok())
+        .collect())
 }
 
 /// `access::guard` authenticates; this only reads what it left and checks the
@@ -359,8 +363,7 @@ fn item_from_row(row: &AnyRow) -> Result<ApiTokenItem, ApiError> {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         prefix: row.try_get("prefix")?,
-        scopes: serde_json::from_str(&row.try_get::<String, _>("scopes_json")?)
-            .map_err(|e| ApiError::Internal(e.into()))?,
+        scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)?,
         created_at: row.try_get("created_at")?,
         expires_at: row.try_get("expires_at")?,
         last_used_at: row.try_get("last_used_at")?,

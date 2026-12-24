@@ -7,6 +7,7 @@ use lodestore_format::index::hex32;
 use lodestore_format::repo::Repository;
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::auth::access::SessionScope;
 use lodestore_server::auth::tokens::Scope;
 use lodestore_server::catalog::ingest_snapshot;
 use reqwest::{Client, Method, Response};
@@ -404,6 +405,49 @@ async fn tokens_unknown_stored_scope_is_skipped() {
         assert_eq!(allowed.status(), 200, "[{}]", backend.name());
         let denied = send(&client, &base, "GET", "/api/v1/policies").await;
         assert_eq!(denied.status(), 403, "[{}]", backend.name());
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_session_scopes_cannot_be_issued() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        for scope in SessionScope::ALL.map(SessionScope::as_str) {
+            let response = api
+                .post(
+                    "/api/v1/tokens",
+                    &json!({ "name": "ci", "scopes": [scope], "expires_in_days": null }),
+                )
+                .await;
+            assert_eq!(response.status(), 422, "[{name}] {scope}");
+            assert_eq!(error_of(response).await.0, "validation", "[{name}] {scope}");
+        }
+        assert_eq!(token_rows(&ts).await, 0, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_stored_session_scope_grants_nothing() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let client = bearer_client(&ts.issue_token(&["jobs:read"]).await);
+        sqlx::query("UPDATE api_tokens SET scopes_json = $1")
+            .bind(r#"["jobs:read","repos:write","tokens:read"]"#)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let jobs = send(&client, &base, "GET", "/api/v1/jobs").await;
+        assert_eq!(jobs.status(), 200, "[{name}]");
+        let tokens = send(&client, &base, "GET", "/api/v1/tokens").await;
+        assert_eq!(tokens.status(), 403, "[{name}]");
+        let listed = list(&ts.api().await, "").await;
+        assert_eq!(listed[0]["scopes"], json!(["jobs:read"]), "[{name}]");
         ts.stop().await;
     }
 }

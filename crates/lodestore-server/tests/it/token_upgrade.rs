@@ -42,7 +42,7 @@ async fn restore_scopes_upgraded_token_downloads_only() {
         set_scopes(&ts, "old", r#"["hosts:read","restore"]"#).await;
 
         let before = ts.api().await.get("/api/v1/tokens").await;
-        assert_eq!(before.status(), 500, "[{}]", backend.name());
+        assert_eq!(before.status(), 200, "[{}]", backend.name());
 
         for statement in migration_sql(&backend)
             .split(';')
