@@ -432,6 +432,33 @@ async fn insert_snapshot(
     Ok(result.rows_affected() == 1)
 }
 
+/// Whether the manifest names the source of its job. The link and the check of a backup both ask
+/// this, so a link refuses nothing the check would take.
+pub(crate) fn check_source(
+    job_id: &str,
+    snapshot: &pb::Snapshot,
+    job: &SourceKey,
+) -> Result<(), LinkRefused> {
+    match source::decode(snapshot.source.as_ref()) {
+        Ok((claimed, _)) if claimed == *job => return Ok(()),
+        Ok((claimed, _)) => tracing::warn!(
+            job_id,
+            expected = %job,
+            %claimed,
+            "the snapshot claims another source than its job"
+        ),
+        Err(error) => tracing::warn!(
+            job_id,
+            expected = %job,
+            %error,
+            "the snapshot claims an invalid source"
+        ),
+    }
+    Err(LinkRefused::OtherSource)
+}
+
+/// Adds a snapshot to the catalog, or gives the row there is to the job of `link`. A refused link
+/// leaves the row as it was.
 pub async fn ingest_snapshot(
     state: &AppState,
     repository_id: &str,
@@ -440,7 +467,8 @@ pub async fn ingest_snapshot(
 ) -> anyhow::Result<bool> {
     let id = parse_hex32(snapshot_id).context("snapshot id must be 64 hex characters")?;
     let known = sqlx::query(
-        "SELECT tags_json, agent_id_claim FROM snapshots WHERE id = $1 AND repository_id = $2",
+        "SELECT tags_json, agent_id_claim, job_id FROM snapshots \
+         WHERE id = $1 AND repository_id = $2",
     )
     .bind(hex32(&id))
     .bind(repository_id)
@@ -456,6 +484,12 @@ pub async fn ingest_snapshot(
                 serde_json::from_str(&known.try_get::<String, _>("tags_json")?)?;
             let binding = job_binding(state, link.job_id).await?;
             check_policy_tags(&tags, &binding)?;
+            // the row does not keep what the manifest names; a linked one was asked then
+            if known.try_get::<Option<String>, _>("job_id")?.is_none() {
+                let source = open_repository(state, repository_id).await?;
+                let snapshot = read_snapshot(&source, &id).await?;
+                check_source(link.job_id, &snapshot, &binding.source)?;
+            }
             link_snapshot(state, repository_id, &id, link, &binding).await?;
         }
         return Ok(false);
@@ -472,8 +506,9 @@ pub async fn ingest_snapshot(
     {
         return Err(LinkRefused::Foreign.into());
     }
-    if let Some(binding) = &binding {
+    if let (Some(link), Some(binding)) = (&link, &binding) {
         check_policy_tags(&snapshot.tags, binding)?;
+        check_source(link.job_id, &snapshot, &binding.source)?;
     }
     let received = source
         .store
@@ -512,6 +547,8 @@ pub enum LinkRefused {
     Stream { job: String },
     #[error("the job names a malformed source")]
     Source,
+    #[error("the snapshot names another source than its job")]
+    OtherSource,
 }
 
 fn policy_of(job: &Option<String>) -> String {

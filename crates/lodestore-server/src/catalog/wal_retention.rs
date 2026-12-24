@@ -915,7 +915,7 @@ async fn move_holder(
 
 /// Holds the WAL for every base backup the server has not signed, however it came into the
 /// catalog: a row from before an upgrade, a host bound at enrollment, the base of a job that
-/// ended without it, a tombstone. Only the claim of the manifest is read, never its tree, and a
+/// ended without it or that another job was given, a tombstone. Only the claim of the manifest is read, never its tree, and a
 /// claim can only hold: it moves nothing but the unread holder of a tombstone, from a guessed host
 /// to the agent it names. Returns what could not be read, and the manifests that read as corrupt.
 pub(crate) async fn hold_unsigned_bases(
@@ -927,7 +927,7 @@ pub(crate) async fn hold_unsigned_bases(
     // without a stream there is no WAL to hold; a tombstone has no host of its own
     let rows = sqlx::query(
         "SELECT s.id, s.host_id, NULL AS held FROM snapshots s WHERE s.repository_id = $1 \
-         AND s.verified_at IS NULL AND s.job_id IS NULL \
+         AND s.verified_at IS NULL \
          AND s.host_id IN (SELECT p.host_id FROM pg_streams p WHERE p.repository_id = $1) \
          AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
          WHERE b.repository_id = s.repository_id AND b.snapshot_id = s.id \

@@ -37,7 +37,6 @@ use crate::state::AppState;
 pub const VERIFICATION_FAILED: &str = "verification_failed";
 pub const VERIFICATION_READ_LIMIT: &str = "verification_read_limit";
 const UNCLAIMED: &str = "the snapshot does not name the host that reported it";
-const SOURCE_MISMATCH: &str = "the snapshot names another source than its job";
 pub const VERIFY_RETRY_WINDOW: Duration = Duration::from_secs(3600);
 pub const VERIFY_BACKOFF_MIN: Duration = Duration::from_secs(15);
 pub const VERIFY_BACKOFF_MAX: Duration = Duration::from_secs(600);
@@ -409,26 +408,8 @@ async fn verify_job(
     };
     match manifest {
         Ok(manifest) if manifest.agent_id == target.host_id.as_bytes() => {
-            match source::decode(manifest.source.as_ref()) {
-                Ok((claimed, _)) if claimed == job_source => {}
-                Ok((claimed, _)) => {
-                    tracing::warn!(
-                        %job_id,
-                        expected = %job_source,
-                        %claimed,
-                        "the snapshot claims another source than its job"
-                    );
-                    return Ok(Verdict::Failed(SOURCE_MISMATCH.into()));
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %job_id,
-                        expected = %job_source,
-                        %error,
-                        "the snapshot claims an invalid source"
-                    );
-                    return Ok(Verdict::Failed(SOURCE_MISMATCH.into()));
-                }
+            if let Err(refused) = catalog::check_source(job_id, &manifest, &job_source) {
+                return Ok(Verdict::Failed(refused.to_string()));
             }
         }
         Ok(_) => return Ok(Verdict::Failed(UNCLAIMED.into())),
