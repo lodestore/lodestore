@@ -34,11 +34,7 @@ import {
 import { copy } from "@/copy";
 import { formatCount, formatDateTime } from "@/lib/format";
 import { hostCount, snapshotCount, sourceCount } from "@/lib/plural";
-import {
-	type SourceType,
-	sourceTypeIcon,
-	sourceTypeLabel,
-} from "@/lib/source-type";
+import { snapshotTypeIcon, sourceTypeLabel } from "@/lib/source-type";
 import { cn } from "@/lib/utils";
 
 const DEBOUNCE_MS = 400;
@@ -600,14 +596,13 @@ function InstanceRow({
 	instance: RetentionPreviewData["instances"][number];
 }) {
 	const text = copy.policies.retention.preview;
-	const Icon =
-		sourceTypeIcon[instance.source_type as SourceType] ?? sourceTypeIcon.files;
+	const Icon = snapshotTypeIcon(instance.source_type);
 	const label = instance.source_label ?? sourceTypeLabel(instance.source_type);
 	return (
 		<Collapsible asChild>
 			<TableBody>
 				<TableRow className="h-12">
-					<TableCell className="max-w-0 min-w-40">
+					<TableCell className="max-w-0 min-w-52">
 						<CollapsibleTrigger asChild>
 							<button
 								type="button"

@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import type { RetentionPreview } from "@/api/gen/model";
 import {
 	AlertDialog,
@@ -26,6 +27,8 @@ export function SaveRetentionDialog({
 	onCancel: () => void;
 }) {
 	const text = copy.policies.retention.confirm;
+	// no `AlertDialogTrigger`, so the dialog does not know where to return focus
+	const opener = useRef<HTMLElement | null>(null);
 	const totals = preview && forgetTotals(preview);
 	const rows = (preview?.hosts ?? []).flatMap((host) =>
 		host.snapshots.map((snapshot) => ({ host, snapshot })),
@@ -47,7 +50,15 @@ export function SaveRetentionDialog({
 				if (!open) onCancel();
 			}}
 		>
-			<AlertDialogContent>
+			<AlertDialogContent
+				onOpenAutoFocus={() => {
+					opener.current = document.activeElement as HTMLElement | null;
+				}}
+				onCloseAutoFocus={(event) => {
+					event.preventDefault();
+					opener.current?.focus();
+				}}
+			>
 				<AlertDialogHeader>
 					<AlertDialogTitle>{text.title}</AlertDialogTitle>
 					<AlertDialogDescription>

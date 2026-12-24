@@ -2800,6 +2800,9 @@ describe("Saving retention rules", () => {
 			expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
 		);
 		expect(bodies).toHaveLength(0);
+		await waitFor(() =>
+			expect(screen.getByRole("button", { name: "Save policy" })).toHaveFocus(),
+		);
 
 		await user.click(screen.getByRole("button", { name: "Save policy" }));
 		const again = await screen.findByRole("alertdialog");
