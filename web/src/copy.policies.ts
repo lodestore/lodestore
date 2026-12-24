@@ -328,7 +328,7 @@ export const policies = {
 	retention: {
 		legend: "Retention",
 		helper:
-			"Applied per host and source to this policy's snapshots after each successful backup. Snapshots from lode runs and other policies are never touched.",
+			"Applied per host and source to this policy's snapshots after each successful backup. Snapshots from lode runs and other policies are not touched, except PostgreSQL WAL that no base backup needs.",
 		none: "Keeps everything. Nothing is forgotten until you set a rule.",
 		keepLast: "Keep last",
 		keepWithin: "Keep within",
@@ -547,7 +547,7 @@ export const policies = {
 	remove: {
 		title: "Delete policy",
 		heading: (name: string) => `Delete policy "${name}"?`,
-		body: 'Hosts stop being backed up by it. Snapshots it already created stay in the repository, are marked "Policy deleted" and are never forgotten automatically.',
+		body: 'Hosts stop being backed up by it. Snapshots it already created stay in the repository, are marked "Policy deleted" and are never forgotten automatically, except PostgreSQL WAL that no base backup needs.',
 		managed:
 			"It is managed from Git and comes back on the next apply unless you remove it from the files.",
 		confirm: "Delete policy",

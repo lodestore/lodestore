@@ -2200,7 +2200,7 @@ describe("Managed policies", () => {
 		]);
 		const user = await openList();
 		const snapshots =
-			'Hosts stop being backed up by it. Snapshots it already created stay in the repository, are marked "Policy deleted" and are never forgotten automatically.';
+			'Hosts stop being backed up by it. Snapshots it already created stay in the repository, are marked "Policy deleted" and are never forgotten automatically, except PostgreSQL WAL that no base backup needs.';
 		const git =
 			"It is managed from Git and comes back on the next apply unless you remove it from the files.";
 
@@ -2365,7 +2365,7 @@ describe("Retention section", () => {
 		).toBeVisible();
 		expect(
 			screen.getByText(
-				"Applied per host and source to this policy's snapshots after each successful backup. Snapshots from lode runs and other policies are never touched.",
+				"Applied per host and source to this policy's snapshots after each successful backup. Snapshots from lode runs and other policies are not touched, except PostgreSQL WAL that no base backup needs.",
 			),
 		).toBeVisible();
 		const keepWithin = screen.getByRole("textbox", { name: "Keep within" });
