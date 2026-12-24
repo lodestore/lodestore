@@ -588,7 +588,7 @@ async fn retention(client: &Client, out: Output, name: &str) -> Result<()> {
         println!("{} more snapshots are not listed.", preview.truncated);
     }
     for wal in &preview.wal {
-        if wal.forget == 0 && wal.held_by.is_none() && wal.unknown.is_none() {
+        if wal.keep + wal.forget == 0 && wal.held_by.is_none() && wal.unknown.is_none() {
             continue;
         }
         let cluster = wal
@@ -612,6 +612,11 @@ async fn retention(client: &Client, out: Output, name: &str) -> Result<()> {
             println!(
                 "  The server isn't sure yet, so no WAL is forgotten: {}.",
                 unsure_because(unknown, wal.unknown_snapshot.as_deref())
+            );
+        }
+        if wal.held_by.is_none() && wal.unknown.is_none() {
+            println!(
+                "  No base backup is left, so no WAL is forgotten: delete the batches by hand."
             );
         }
         if wal.next_pass < wal.forget {

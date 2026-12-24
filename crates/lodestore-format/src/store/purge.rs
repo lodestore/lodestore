@@ -194,22 +194,45 @@ pub(super) async fn delete_version_op(
 }
 
 pub(super) async fn purge_op(op: &Operator, key: &str) -> PurgeOutcome {
+    purge_listed(op, key, false)
+        .await
+        .unwrap_or(PurgeOutcome::NotFound)
+}
+
+/// [`purge_op`] for an object that a delete marker hides: `None`, with nothing
+/// removed, when it has versions and none of its markers is the current one.
+/// The check and the deletes go by one listing, so what is written after it
+/// stays.
+pub(super) async fn purge_hidden_op(op: &Operator, key: &str) -> Option<PurgeOutcome> {
+    purge_listed(op, key, true).await
+}
+
+async fn purge_listed(op: &Operator, key: &str, hidden_only: bool) -> Option<PurgeOutcome> {
     if let Err(e) = check_key(key) {
-        return PurgeOutcome::Failed(e);
+        return Some(PurgeOutcome::Failed(e));
     }
     if !versioned(op) {
-        return plain_delete(op, key).await;
+        return match hidden_only {
+            true => None,
+            false => Some(plain_delete(op, key).await),
+        };
     }
     let entries = match op.list_with(key).versions(true).deleted(true).await {
         Ok(entries) => entries,
-        Err(e) => return PurgeOutcome::Failed(map_err(e)),
+        Err(e) => return Some(PurgeOutcome::Failed(map_err(e))),
     };
     let ours: Vec<_> = entries
         .iter()
         .filter(|e| e.path().trim_start_matches('/') == key)
         .collect();
     if ours.is_empty() {
-        return PurgeOutcome::NotFound;
+        return Some(PurgeOutcome::NotFound);
+    }
+    let hidden = ours
+        .iter()
+        .any(|e| e.metadata().is_deleted() && e.metadata().is_current() == Some(true));
+    if hidden_only && !hidden {
+        return None;
     }
 
     let (mut purged_versions, mut purged_bytes) = (0u32, 0u64);
@@ -220,7 +243,7 @@ pub(super) async fn purge_op(op: &Operator, key: &str) -> PurgeOutcome {
         let Some(version) = meta.version() else {
             // The backend lists the object without a version id, so it has
             // no versioning enabled for it and a plain delete removes it.
-            return plain_delete(op, key).await;
+            return Some(plain_delete(op, key).await);
         };
         if meta.is_deleted() {
             markers.push(version.to_owned());
@@ -237,7 +260,7 @@ pub(super) async fn purge_op(op: &Operator, key: &str) -> PurgeOutcome {
                 size,
                 modified_ms: meta.last_modified().map(timestamp_ms),
             }),
-            Err(e) => return PurgeOutcome::Failed(e),
+            Err(e) => return Some(PurgeOutcome::Failed(e)),
         }
     }
 
@@ -245,19 +268,19 @@ pub(super) async fn purge_op(op: &Operator, key: &str) -> PurgeOutcome {
         for version in markers {
             match op.delete_with(key).version(&version).await.map_err(map_err) {
                 Ok(()) | Err(BlobError::NotFound) => {}
-                Err(e) => return PurgeOutcome::Failed(e),
+                Err(e) => return Some(PurgeOutcome::Failed(e)),
             }
         }
-        PurgeOutcome::Purged {
+        Some(PurgeOutcome::Purged {
             versions: purged_versions,
             bytes: purged_bytes,
-        }
+        })
     } else {
-        PurgeOutcome::Retained {
+        Some(PurgeOutcome::Retained {
             purged_versions,
             purged_bytes,
             retained,
-        }
+        })
     }
 }
 

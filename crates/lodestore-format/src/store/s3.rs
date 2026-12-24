@@ -7,7 +7,9 @@ use opendal::layers::{RetryLayer, TimeoutLayer};
 use opendal::{ErrorKind, Operator, services};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use super::purge::{BlobPurge, PurgeOutcome, deleted_keys_op, purge_op, rewritten_keys_op};
+use super::purge::{
+    BlobPurge, PurgeOutcome, deleted_keys_op, purge_hidden_op, purge_op, rewritten_keys_op,
+};
 use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta, Presigned};
 use crate::error::{Error, Result};
 
@@ -455,6 +457,10 @@ impl S3Store {
     /// a delete, so it must not be turned into a removal.
     pub fn sweeps_delete_markers(&self) -> bool {
         self.sweeps_delete_markers
+    }
+
+    pub(super) async fn purge_hidden(&self, key: &str) -> Option<PurgeOutcome> {
+        purge_hidden_op(&self.op, key).await
     }
 }
 

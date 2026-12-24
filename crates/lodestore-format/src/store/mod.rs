@@ -336,6 +336,16 @@ impl Store {
         }
     }
 
+    /// [`BlobPurge::purge`] for a manifest the server forgot on a store whose
+    /// markers are not swept. `None`, with nothing removed, when no delete
+    /// marker is current while versions exist, and on a store other than S3.
+    pub async fn purge_hidden(&self, key: &str) -> Option<PurgeOutcome> {
+        match self {
+            Store::S3(s) => s.purge_hidden(key).await,
+            Store::Local(_) | Store::Opendal(_) | Store::Sftp(_) => None,
+        }
+    }
+
     /// A URL that serves `key` to whoever holds it, for `ttl`. `None` when the
     /// store cannot sign URLs (a local folder). Not part of [`BlobStore`]: the
     /// trait stays what a writer may be handed.

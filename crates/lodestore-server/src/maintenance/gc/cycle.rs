@@ -26,10 +26,14 @@ use lodestore_format::locks::{
     new_lock_id, publish_gc_manifest, read_gc_locks, read_writer_locks, writer_done_key,
 };
 use lodestore_format::pack::pack_object_key;
-use lodestore_format::store::{BlobDelete, BlobError, BlobPurge, BlobStore, Store, put_named};
+use lodestore_format::snapshot::snapshot_object_key;
+use lodestore_format::store::{
+    BlobDelete, BlobError, BlobPurge, BlobStore, PurgeOutcome, Store, put_named,
+};
 use lodestore_format::verify_snapshot::verify_shard;
 use lodestore_policy::{format_duration, format_size};
 use sqlx::Row;
+use tokio::task::JoinSet;
 
 use super::api::{GcFullReport, GcLockedItem, WriterMarkerDto};
 use super::db::{self, CycleRow};
@@ -54,6 +58,13 @@ const TMP_MIN_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 const INDEX_PREFIX: &str = "index/";
 const SNAPSHOTS_PREFIX: &str = "snapshots/";
 const SWEPT_PREFIXES: [&str; 4] = [PACKS_PREFIX, INDEX_PREFIX, SNAPSHOTS_PREFIX, LOCKS_PREFIX];
+const FORGOTTEN_PAGE: i64 = 256;
+const PURGES_IN_FLIGHT: usize = 16;
+/// The records `f` of `forgotten_snapshots` that [`purge_forgotten`] may remove.
+const PURGEABLE: &str = "NOT EXISTS (SELECT 1 FROM snapshots s \
+     WHERE s.repository_id = f.repository_id AND s.id = f.id) \
+     AND NOT EXISTS (SELECT 1 FROM snapshot_tombstones t \
+     WHERE t.repository_id = f.repository_id AND t.id = f.id)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepOutcome {
@@ -457,9 +468,11 @@ async fn mark_and_repack(
     ensure_upgraded(state, &cycle.repository_id)
         .await
         .context("signing the repository's existing index before garbage collection")?;
-    let source = open_repository(state, &cycle.repository_id)
-        .await
-        .context("opening the repository")?;
+    let source = Arc::new(
+        open_repository(state, &cycle.repository_id)
+            .await
+            .context("opening the repository")?,
+    );
     let seen: Seen = Arc::default();
     remove_stale_markers(state, cycle, &source)
         .await
@@ -530,7 +543,7 @@ async fn mark_and_repack(
     let oversized = surveyed.shards.oversized.len();
     if plan.delete.is_empty() && plan.repack.is_empty() && oversized == 0 {
         let older_than = now_ms.saturating_sub(cycle.settings.pause_ms);
-        let swept = sweep_hidden(state, &cycle.id, &source.store, older_than).await?;
+        let swept = sweep_hidden(state, cycle, &source, older_than).await?;
         sweep_stale_tmp(state, &cycle.id, &source.store, older_than, now_ms).await?;
         let mut report = report;
         report.summary.bytes_freed = swept.bytes_freed;
@@ -1038,26 +1051,150 @@ async fn sweep_deleted<S: BlobStore + BlobDelete + BlobPurge>(
 
 /// [`sweep_deleted`], unless the store's `sweeps_delete_markers()` is false:
 /// on B2 an agent key can hide an object, and sweeping the marker would turn
-/// that into a delete. The packs the server itself decides to delete still go
-/// through `purge`, which removes every version.
+/// that into a delete. There only [`purge_forgotten`] runs. The packs the
+/// server itself decides to delete still go through `purge`, which removes
+/// every version.
 async fn sweep_hidden(
     state: &AppState,
-    cycle_id: &str,
-    store: &Store,
+    cycle: &CycleRow,
+    source: &Arc<OpenRepository>,
     older_than: i64,
 ) -> anyhow::Result<SweepOutcome> {
-    if store.sweeps_delete_markers() {
-        return sweep_deleted(store, older_than).await;
+    if source.store.sweeps_delete_markers() {
+        return sweep_deleted(&source.store, older_than).await;
     }
     event(
         state,
-        cycle_id,
+        &cycle.id,
         "info",
         "hidden_not_swept",
-        "Hidden objects are not swept on this storage: the server cannot tell who hid them.",
+        "Objects hidden by someone else are not removed on this storage: the server cannot tell \
+         who hid them. It removes only the manifests of snapshots it forgot itself.",
     )
     .await;
-    Ok(SweepOutcome::default())
+    purge_forgotten(state, cycle, source, older_than).await
+}
+
+/// Removes what the server forgot on a store that only hid it: every version of
+/// the manifest, its markers, then the record, which every check for foreign
+/// markers would otherwise read for ever. Only for a record older than the
+/// pause, of a snapshot neither in the catalog nor under a tombstone, whose
+/// manifest has no current version. A locked version or an error keeps the
+/// record for the next cycle, and this one goes on.
+async fn purge_forgotten(
+    state: &AppState,
+    cycle: &CycleRow,
+    source: &Arc<OpenRepository>,
+    older_than: i64,
+) -> anyhow::Result<SweepOutcome> {
+    let query = format!(
+        "SELECT f.id FROM forgotten_snapshots f WHERE f.repository_id = $1 \
+         AND f.forgotten_at < $2 AND f.id > $3 AND {PURGEABLE} ORDER BY f.id LIMIT $4"
+    );
+    let mut swept = SweepOutcome::default();
+    let mut failed = 0u64;
+    let mut first_failure = None;
+    let mut after = String::new();
+    loop {
+        let ids: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(query.clone()))
+            .bind(&cycle.repository_id)
+            .bind(older_than)
+            .bind(&after)
+            .bind(FORGOTTEN_PAGE)
+            .fetch_all(&state.db.pool)
+            .await?
+            .iter()
+            .map(|row| row.try_get("id"))
+            .collect::<Result<_, _>>()?;
+        let Some(last) = ids.last() else { break };
+        after.clone_from(last);
+        let (page, failed_before) = (ids.len() as u64, failed);
+        let mut ids = ids.into_iter();
+        let mut purges = JoinSet::new();
+        loop {
+            while purges.len() < PURGES_IN_FLIGHT
+                && let Some(hex) = ids.next()
+            {
+                let Some(id) = parse_hex32(&hex) else {
+                    continue;
+                };
+                let source = Arc::clone(source);
+                purges.spawn(async move {
+                    let key = snapshot_object_key(&id);
+                    let outcome = source.store.purge_hidden(&key).await;
+                    (hex, key, outcome)
+                });
+            }
+            let Some(done) = purges.join_next().await else {
+                break;
+            };
+            let (hex, key, outcome) = done?;
+            match outcome {
+                // There is a current version: the object was put back, or its delete never happened.
+                None => continue,
+                Some(PurgeOutcome::Purged { versions, bytes }) => {
+                    swept.deleted += u64::from(versions > 0);
+                    swept.bytes_freed += bytes;
+                }
+                Some(PurgeOutcome::NotFound) => {}
+                Some(PurgeOutcome::Retained {
+                    purged_versions,
+                    purged_bytes,
+                    retained,
+                }) => {
+                    swept.deleted += u64::from(purged_versions > 0);
+                    swept.bytes_freed += purged_bytes;
+                    swept
+                        .retained
+                        .extend(retained.into_iter().map(|v| (key.clone(), v)));
+                    continue;
+                }
+                Some(PurgeOutcome::Failed(error)) => {
+                    failed += 1;
+                    first_failure.get_or_insert_with(|| format!("{key}: {error}"));
+                    continue;
+                }
+            }
+            // A forget that started meanwhile has set a new time and keeps its record.
+            sqlx::query(
+                "DELETE FROM forgotten_snapshots WHERE repository_id = $1 AND id = $2 \
+                 AND forgotten_at < $3",
+            )
+            .bind(&cycle.repository_id)
+            .bind(&hex)
+            .bind(older_than)
+            .execute(&state.db.pool)
+            .await?;
+        }
+        // A whole page failing is the storage or the key, not one object.
+        if failed - failed_before == page {
+            break;
+        }
+    }
+    if let Some(first) = first_failure {
+        let message = format!(
+            "{failed} forgotten snapshot manifest(s) could not be removed; the next cleanup tries \
+             again. First: {first}"
+        );
+        event(state, &cycle.id, "warning", "forgotten_left", &message).await;
+    }
+    Ok(swept)
+}
+
+async fn forgotten_ids(
+    state: &AppState,
+    repository_id: &str,
+    only: &str,
+) -> anyhow::Result<HashSet<String>> {
+    let query =
+        format!("SELECT f.id FROM forgotten_snapshots f WHERE f.repository_id = $1 AND {only}");
+    Ok(sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(repository_id)
+        .fetch_all(&state.db.pool)
+        .await?
+        .iter()
+        .map(|row| row.try_get("id"))
+        .collect::<Result<_, _>>()?)
 }
 
 /// The keys of the snapshot manifests the server never forgot that have a hide marker or an older
@@ -1070,6 +1207,9 @@ pub(crate) async fn foreign_hidden_snapshots(
     if source.store.sweeps_delete_markers() {
         return Ok(Vec::new());
     }
+    // A cleanup may purge an object and its record while the listing runs, so the records it may
+    // take are read before it too. Not the others: one taken back for a live snapshot has to go.
+    let mut forgotten = forgotten_ids(state, repository_id, PURGEABLE).await?;
     let hidden = source
         .store
         .rewritten_keys(SNAPSHOTS_PREFIX)
@@ -1078,14 +1218,8 @@ pub(crate) async fn foreign_hidden_snapshots(
     if hidden.is_empty() {
         return Ok(Vec::new());
     }
-    let forgotten: HashSet<String> =
-        sqlx::query("SELECT id FROM forgotten_snapshots WHERE repository_id = $1")
-            .bind(repository_id)
-            .fetch_all(&state.db.pool)
-            .await?
-            .iter()
-            .map(|row| row.try_get("id"))
-            .collect::<Result<_, _>>()?;
+    // And all of them after it, for a forget that started during the listing.
+    forgotten.extend(forgotten_ids(state, repository_id, "TRUE").await?);
     Ok(hidden
         .into_iter()
         .filter(|key| {
@@ -1179,7 +1313,7 @@ async fn sweep_stale_tmp(
 
 async fn sweeping(state: &AppState, cycle: &CycleRow, now_ms: i64) -> anyhow::Result<StepOutcome> {
     let gc_id = cycle_gc_id(cycle)?;
-    let source = open_repository(state, &cycle.repository_id).await?;
+    let source = Arc::new(open_repository(state, &cycle.repository_id).await?);
     let store = &source.store;
     let mut swept = SweepOutcome::default();
     let mut deleted_packs = None;
@@ -1228,7 +1362,7 @@ async fn sweeping(state: &AppState, cycle: &CycleRow, now_ms: i64) -> anyhow::Re
     }
 
     let older_than = now_ms.saturating_sub(cycle.settings.pause_ms);
-    swept.merge(sweep_hidden(state, &cycle.id, store, older_than).await?);
+    swept.merge(sweep_hidden(state, cycle, &source, older_than).await?);
     sweep_stale_tmp(state, &cycle.id, store, older_than, now_ms).await?;
     state.readers.invalidate(&cycle.repository_id);
     if let Some(published) = marker.as_ref().and_then(|m| m.modified_ms) {

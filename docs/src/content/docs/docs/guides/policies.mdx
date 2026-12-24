@@ -176,7 +176,7 @@ Schedules that are not a single fixed time of day, such as `*/30 * * * *` or `0,
 
 ## retention
 
-Retention follows `restic forget`. It runs per host and per source instance (a source instance is one guest, one database or the files of the host), on the snapshots of this policy only, after each successful backup. Snapshots made by `lode` or by other policies are never touched. For a policy of files there is one instance on each host, so nothing changes; for a policy of guests, each guest has its own history, and a guest backed up often does not push out the history of another.
+Retention follows `restic forget`. It runs per host and per source instance (a source instance is one guest, one database or the files of the host), on the snapshots of this policy only, after each successful backup. Snapshots made by `lode` or by other policies are never touched. The exception is the WAL of a PostgreSQL cluster: a WAL batch that no base backup of the cluster needs is forgotten whichever policy wrote it, also one that was since deleted (see [WAL retention](/docs/guides/postgresql-pitr/#retention)). For a policy of files there is one instance on each host, so nothing changes; for a policy of guests, each guest has its own history, and a guest backed up often does not push out the history of another.
 
 | Field | Keeps |
 | --- | --- |
@@ -214,7 +214,7 @@ Details that matter:
 - The time of a snapshot is the time the server received it (the storage object's modification time), not the time the backup started. This survives a catalog rebuild. S3 keeps this time in whole seconds, so snapshots stored within the same second are ordered by when the server catalogued them, and never by the time the host wrote into the snapshot.
 - Two snapshots with the same time are ordered by id.
 - The two newest good snapshots of each pool of each source instance on a host are always kept, whatever the rules say, so a bad rule or a run of failed backups cannot empty a host. A good snapshot is one that is neither suspicious nor incomplete. Incomplete snapshots take part in the rules like any other, but do not count towards these two.
-- Suspicious snapshots (flagged by the anomaly detector or by an administrator) take no slot in any rule and are never forgotten. The good snapshots around them are counted as if they were not there.
+- Suspicious snapshots (flagged by the anomaly detector or by an administrator) take no slot in any rule and are never forgotten. A marked WAL batch stays too, until the mark is cleared or you delete it. The good snapshots around them are counted as if they were not there.
 - An instance that stops getting snapshots (a deleted guest, a reused VMID, a recreated database) keeps its two newest good snapshots for good; the other rules apply to it as always. A guest that moves to another node is a new instance on that node, with its own retention, and the old one keeps its two snapshots. Remove them by hand with `snapshots:delete` when you no longer need them. A policy that stops selecting an instance raises one alert, [Source no longer selected](/docs/guides/alerts/#source-no-longer-selected).
 - The anomaly detector compares a snapshot with the history of its own source instance only.
 - If a policy is deleted, its snapshots stay. A new policy with the same name in the same repository takes them into its pool.
