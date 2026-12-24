@@ -351,6 +351,13 @@ fn check_policy_tags(tags: &[String], job: &JobBinding) -> Result<(), LinkRefuse
     }
 }
 
+fn snapshot_time_ms(snapshot: &pb::Snapshot) -> i64 {
+    let time = snapshot.time.unwrap_or_default();
+    time.seconds
+        .saturating_mul(1000)
+        .saturating_add(i64::from(time.nanos) / 1_000_000)
+}
+
 async fn insert_snapshot(
     state: &AppState,
     repository_id: &str,
@@ -369,7 +376,6 @@ async fn insert_snapshot(
         None => bind_host(state, repository_id, snapshot, claim).await?,
     };
     let paths: Vec<String> = snapshot.paths.iter().map(|p| text(p)).collect();
-    let time = snapshot.time.unwrap_or_default();
     let stats = SnapshotStatsDto::from(&snapshot.stats.unwrap_or_default());
     let parent = <[u8; 32]>::try_from(snapshot.parent.as_slice())
         .ok()
@@ -392,11 +398,7 @@ async fn insert_snapshot(
     .bind(repository_id)
     .bind(&host_id)
     .bind(text(&snapshot.hostname))
-    .bind(
-        time.seconds
-            .saturating_mul(1000)
-            .saturating_add(i64::from(time.nanos) / 1_000_000),
-    )
+    .bind(snapshot_time_ms(snapshot))
     .bind(serde_json::to_string(&paths)?)
     .bind(serde_json::to_string(&snapshot.tags)?)
     .bind(match binding {
@@ -649,6 +651,9 @@ type PairLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 pub struct CatalogJobs {
     inner: Arc<Mutex<HashMap<String, Job>>>,
     pairs: Arc<Mutex<PairLocks>>,
+    /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
+    /// named by their content, so they never claim anything else.
+    claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
 }
 
 impl CatalogJobs {
@@ -740,11 +745,22 @@ impl CatalogJobs {
         }
     }
 
-    fn unread_manifest(&self, repository_id: &str, snapshot_id: &str) {
+    /// Records what the run going on could not learn; the first one stays.
+    fn miss(&self, repository_id: &str, gap: (WalUnknown, Option<String>)) {
         if let Some(job) = self.lock().get_mut(repository_id) {
-            job.gap
-                .get_or_insert_with(|| (WalUnknown::ManifestUnread, Some(snapshot_id.to_owned())));
+            job.gap.get_or_insert(gap);
         }
+    }
+
+    fn claims(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
+        self.claims.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn remember_claim(&self, repository_id: &str, snapshot_id: String) {
+        self.claims()
+            .entry(repository_id.to_owned())
+            .or_default()
+            .insert(snapshot_id);
     }
 
     /// Registers a run that stays in flight until the returned guard is released.
@@ -884,7 +900,10 @@ async fn read_one(
             // Only what is wrong with the content says it is no snapshot of a base backup; a
             // newer version or a failed read does not.
             if !matches!(e, FormatError::Corrupt { .. }) {
-                state.catalog.unread_manifest(repository_id, &hex32(&id));
+                state.catalog.miss(
+                    repository_id,
+                    (WalUnknown::ManifestUnread, Some(hex32(&id))),
+                );
             }
             state.catalog.update(repository_id, |s| {
                 s.read += 1;
@@ -1161,6 +1180,17 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
     }
     if let Err(error) = pg_chain::backfill(state, repository_id).await {
         tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "reading the PostgreSQL chain facts failed");
+    }
+    // after the facts: they name the streams whose WAL a base backup may hold
+    match wal_retention::hold_unsigned_bases(state, repository_id, &source, &listed_ids).await {
+        Ok(None) => {}
+        Ok(Some(gap)) => state.catalog.miss(repository_id, gap),
+        Err(error) => {
+            tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "holding the WAL for unsigned base backups failed");
+            state
+                .catalog
+                .miss(repository_id, (WalUnknown::ManifestUnread, None));
+        }
     }
     Ok(SyncReport {
         added: status.added,
