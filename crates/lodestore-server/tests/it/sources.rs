@@ -11,6 +11,7 @@ use lodestore_proto::agent::v1::{
     ConfigLine, Database, DatabaseKind, DatabaseServer, GuestKind, Heartbeat, PgArchiveFacts,
     ProxmoxFacts, ProxmoxGuest, ProxmoxStorage, SourceFacts,
 };
+use lodestore_server::alerts::inputs::refresh_windows;
 use lodestore_server::db::now_ms;
 use lodestore_server::sources::{self, Discovery};
 use sqlx::{AnyPool, Row};
@@ -562,8 +563,11 @@ async fn run(pg: &Pg, sql: &'static str) {
         .unwrap();
 }
 
-/// The items `app` and `other`.
+/// The items `app` and `other`, after an alert pass a minute later computed the windows.
 async fn databases(pg: &Pg) -> [serde_json::Value; 2] {
+    refresh_windows(pg.ts.state(), now_ms() + 60_000)
+        .await
+        .unwrap();
     let body = sources_of(&pg.ts.api().await, &pg.host.id).await;
     let items = body["items"].as_array().unwrap();
     ["app", "other"].map(|name| {
@@ -753,6 +757,63 @@ async fn sources_tab_protects_the_databases_of_a_working_physical_backup() {
             "[{name}] the base, not the WAL"
         );
 
+        pg.ts.stop().await;
+    }
+}
+
+/// The two pages a client polls read the stored window and leave computing it to the alert pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fleet_and_sources_compute_no_recovery_window() {
+    for backend in backends() {
+        let name = backend.name();
+        // the background alert pass would compute the window between the requests
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let mut pg = Pg::on(ts).await;
+        physical_host(&pg).await;
+        policy(&pg, "pg-physical", PHYSICAL).await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+        pg.restorable().await;
+        let api = pg.ts.api().await;
+        let host = pg.host.id.clone();
+        let poll = async || {
+            let mut state = String::new();
+            for _ in 0..10 {
+                assert_eq!(api.get("/api/v1/fleet").await.status(), 200, "[{name}]");
+                let body = sources_of(&api, &host).await;
+                let items = body["items"].as_array().unwrap();
+                let app = items.iter().find(|i| i["name"] == "app").unwrap();
+                state = protection(app).0.to_owned();
+            }
+            state
+        };
+
+        assert_eq!(poll().await, "unprotected", "[{name}] no stored window");
+        let stored: i64 = sqlx::query("SELECT COUNT(*) AS n FROM pg_windows")
+            .fetch_one(&pg.ts.state().db.pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
+        assert_eq!(stored, 0, "[{name}] a request computed the window");
+
+        refresh_windows(pg.ts.state(), now_ms()).await.unwrap();
+        assert_eq!(poll().await, "protected", "[{name}]");
+        let before = pg.computed().await;
+
+        // WAL is lost: only a new computation of the window shows it.
+        pg.wal(1, &[13, 14], &[]).await;
+        assert_eq!(poll().await, "protected", "[{name}] the stored window");
+        assert_eq!(
+            pg.computed().await,
+            before,
+            "[{name}] a request computed the window"
+        );
+
+        refresh_windows(pg.ts.state(), now_ms() + 60_000)
+            .await
+            .unwrap();
+        assert!(pg.computed().await.1 > before.1, "[{name}]");
+        assert_eq!(poll().await, "unprotected", "[{name}] the new window");
         pg.ts.stop().await;
     }
 }

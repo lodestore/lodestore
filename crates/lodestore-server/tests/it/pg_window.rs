@@ -16,6 +16,7 @@ use lodestore_proto::agent::v1::{Heartbeat, PgArchiveFacts};
 use lodestore_server::catalog::pg_chain::{
     self, BackupRow, BaseFacts, Derived, FileKind, HistoryRow, WalFacts, WalFile,
 };
+use lodestore_server::catalog::wal_retention;
 use lodestore_server::db::now_ms;
 use serde_json::Value;
 use sqlx::Row;
@@ -254,7 +255,7 @@ impl Pg {
         Pg::on(TestServer::start(backend).await).await
     }
 
-    async fn on(ts: TestServer) -> Pg {
+    pub async fn on(ts: TestServer) -> Pg {
         let api = ts.api().await;
         let repo = ts.create_local_repository("main").await;
         let host = enroll(&ts, &api, &repo, "db1").await;
@@ -385,7 +386,8 @@ impl Pg {
             .unwrap()
     }
 
-    async fn computed(&self) -> (i64, i64) {
+    /// When the stored window was computed, and from which version of the facts.
+    pub async fn computed(&self) -> (i64, i64) {
         let row = sqlx::query(
             "SELECT computed_at, facts_version FROM pg_windows WHERE host_id = $1 AND sysid = $2",
         )
@@ -618,6 +620,75 @@ async fn pg_window_is_computed_again_only_when_the_facts_move() {
             pg.computed().await.0 > 1,
             "[{name}] an unreadable summary is replaced"
         );
+        pg.ts.stop().await;
+    }
+}
+
+/// Readers that find the window stale at the same time compute it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_two_readers_compute_the_window_once() {
+    for backend in backends() {
+        let name = backend.name();
+        // the background alert pass would write the window too
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let mut pg = Pg::on(ts).await;
+        pg.restorable().await;
+        pg.window().await;
+        pg.wal(1, &[11], &[]).await;
+        let pool = pg.ts.state().db.pool.clone();
+        let (count, hold): (&[&'static str], &'static str) = match backend {
+            Backend::Sqlite => (
+                &["CREATE TRIGGER count_windows AFTER UPDATE ON pg_windows \
+                   BEGIN INSERT INTO window_writes VALUES (1); END"],
+                "UPDATE pg_streams SET facts_version = facts_version",
+            ),
+            Backend::Postgres(_) => (
+                &[
+                    "CREATE FUNCTION count_window() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN INSERT INTO window_writes VALUES (1); RETURN NULL; END $$",
+                    "CREATE TRIGGER count_windows AFTER UPDATE ON pg_windows \
+                     FOR EACH ROW EXECUTE FUNCTION count_window()",
+                ],
+                "LOCK TABLE pg_windows IN EXCLUSIVE MODE",
+            ),
+        };
+        for sql in ["CREATE TABLE window_writes (n INTEGER)"]
+            .iter()
+            .chain(count)
+        {
+            sqlx::raw_sql(*sql).execute(&pool).await.unwrap();
+        }
+
+        // Holds back the write of the window, so that both readers are inside at once.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(hold).execute(&mut *tx).await.unwrap();
+        let readers = [(); 2].map(|()| {
+            let (state, repo, host) = (pg.ts.state().clone(), pg.repo.clone(), pg.host.id.clone());
+            tokio::spawn(async move {
+                pg_chain::window_summary(&state, &repo, &host, SYSID)
+                    .await
+                    .unwrap()
+            })
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+        let mut seen = Vec::new();
+        for reader in readers {
+            let summary = reader.await.unwrap();
+            seen.push((
+                summary.facts_version,
+                summary.gap_seen_at,
+                serde_json::to_value(&summary).unwrap(),
+            ));
+        }
+        assert_eq!(seen[0], seen[1], "[{name}]");
+        let writes: i64 = sqlx::query("SELECT COUNT(*) AS n FROM window_writes")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
+        assert_eq!(writes, 1, "[{name}] the window was computed more than once");
         pg.ts.stop().await;
     }
 }
@@ -1355,28 +1426,86 @@ async fn pg_window_scales_to_a_million_wal_rows() {
             .any(|d| d.contains("SEARCH") && d.contains("snapshot_id=?")),
         "the clusters of a removed snapshot: {plan:?}"
     );
-    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN QUERY PLAN {}",
-        pg_chain::touch_streams_sql()
-    )))
-    .bind("x")
-    .bind("y")
-    .fetch_all(&pool)
-    .await
-    .unwrap()
-    .iter()
-    .map(|row| row.try_get("detail").unwrap())
-    .collect();
+    for table in [
+        "pg_wal_files",
+        "pg_timelines",
+        "pg_backup_ends",
+        "pg_base_backups",
+    ] {
+        let plan = query_plan(&pool, &pg_chain::touch_streams_sql(), 2).await;
+        let search = format!("SEARCH {table} ");
+        assert!(
+            plan.iter()
+                .any(|d| d.starts_with(&search) && d.contains("snapshot_id=?")),
+            "the streams of a removed snapshot in {table}: {plan:?}"
+        );
+    }
+
+    // The batches of the stream, as the boundary of retention reads them.
+    let started = std::time::Instant::now();
+    let batches = wal_retention::wal_batches(pg.ts.state(), &pg.repo, &pg.host.id, SYSID)
+        .await
+        .unwrap();
+    let listed = started.elapsed();
+    // the bulk ones, the one of segment 3, the one written after them and the removed one, whose
+    // snapshot stays and reads as a batch without facts
+    assert_eq!(batches.len(), usize::try_from(BATCHES).unwrap() + 3);
+    let without_facts: Vec<&str> = batches
+        .iter()
+        .filter(|b| b.last_segno.is_none())
+        .map(|b| b.id.as_str())
+        .collect();
+    assert_eq!(without_facts, [held.as_str()]);
+    assert_eq!(
+        batches.iter().filter_map(|b| b.last_segno).max(),
+        Some(next)
+    );
+    let first = format!("{:064x}", 1_000_000);
+    let oldest = batches.iter().find(|b| b.id == first).unwrap();
+    assert_eq!(
+        oldest.last_segno,
+        Some(4 + u64::try_from(PER_BATCH).unwrap() - 1)
+    );
+    let plan = query_plan(&pool, wal_retention::WAL_BATCHES_SQL, 3).await;
     assert!(
         plan.iter()
-            .any(|d| d.contains("SEARCH pg_wal_files") && d.contains("snapshot_id=?")),
-        "the streams of a removed snapshot: {plan:?}"
+            .any(|d| d.starts_with("SEARCH pg_wal_files ") && d.contains("pg_wal_files_stream_idx"))
+            && !plan.iter().any(|d| d.starts_with("SCAN pg_wal_files")),
+        "the batches of a stream: {plan:?}"
     );
+    // one row of each batch, found by the snapshot
+    let plan = query_plan(&pool, wal_retention::WAL_SIZES_SQL, 3).await;
+    assert!(
+        plan.iter()
+            .any(|d| d.starts_with("SEARCH f ") && d.contains("snapshot_id=?"))
+            && !plan.iter().any(|d| d.starts_with("SCAN f")),
+        "the segment sizes of a stream: {plan:?}"
+    );
+
+    let started = std::time::Instant::now();
+    drop_batch(&pg.ts, &pg.repo, &first).await;
+    let ordinary = started.elapsed();
     println!(
         "window of a million rows: {full:?}; one more batch: {batch:?}; a batch with a \
-         conflict: {conflict_write:?}; its removal: {removal:?}; the recount: {recount:?}"
+         conflict: {conflict_write:?}; its removal: {removal:?}; the recount: {recount:?}; \
+         the batches of the stream: {listed:?}; the removal of an ordinary batch: {ordinary:?}"
     );
     pg.ts.stop().await;
+}
+
+/// The steps SQLite plans for `sql` with `args` parameters.
+async fn query_plan(pool: &sqlx::AnyPool, sql: &str, args: usize) -> Vec<String> {
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+    for _ in 0..args {
+        query = query.bind("x");
+    }
+    query
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("detail").unwrap())
+        .collect()
 }
 
 /// What the alert pass used to compute from every WAL file: the least file name that each
@@ -1549,6 +1678,12 @@ enum Op {
     Recount {
         checks: usize,
     },
+    /// Removals between the read and the write of a recount: one batch, or with `pack` every
+    /// batch of the cluster that holds a name of it, in one transaction.
+    Race {
+        pick: usize,
+        pack: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1569,6 +1704,9 @@ struct ConflictCoverage {
     two_clusters: u32,
     dirty_seen: u32,
     seeded: u32,
+    race_stored: u32,
+    race_missed: u32,
+    pack_raced: u32,
 }
 
 fn files_strategy() -> impl proptest::strategy::Strategy<Value = Vec<(usize, u8)>> {
@@ -1594,6 +1732,7 @@ fn conflict_case_strategy() -> impl proptest::strategy::Strategy<Value = Conflic
         2 => (any::<usize>(), files_strategy()).prop_map(|(pick, files)| Op::Restore { pick, files }),
         2 => any::<usize>().prop_map(|pick| Op::Drop { pick }),
         2 => (0..=2usize).prop_map(|checks| Op::Recount { checks }),
+        2 => (any::<usize>(), any::<bool>()).prop_map(|(pick, pack)| Op::Race { pick, pack }),
     ];
     (
         prop_oneof![
@@ -1674,6 +1813,35 @@ fn fixed_conflict_cases() -> Vec<ConflictCase> {
                 store(0, &[(5, 3)]),
                 Op::Store(batch(1, 1, 1, &[(3, 1)])),
                 Op::Store(batch(0, 1, 1, &[(3, 2)])),
+            ],
+        },
+        // A marked cluster: a removal of an unrelated batch does not defeat its recount.
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(0, 1)]),
+                store(0, &[(0, 2)]),
+                store(0, &[(2, 1)]),
+                Op::Drop { pick: 1 },
+                Op::Race {
+                    pick: 1,
+                    pack: false,
+                },
+            ],
+        },
+        // Both copies of the name a recount found leave in one transaction.
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(0, 1)]),
+                store(0, &[(0, 2)]),
+                store(0, &[(1, 1)]),
+                store(1, &[(1, 2)]),
+                Op::Drop { pick: 1 },
+                Op::Race {
+                    pick: 1,
+                    pack: true,
+                },
             ],
         },
         ConflictCase {
@@ -1872,7 +2040,52 @@ impl ConflictEnv {
                         .await
                         .unwrap();
                 }
-                Op::Restore { .. } | Op::Drop { .. } => {}
+                Op::Race { pick, pack } if !live.is_empty() => {
+                    let state = self.ts.state();
+                    let mut counted = Vec::new();
+                    for check in pg_chain::conflicts_to_check(state, 16).await.unwrap() {
+                        let name = pg_chain::count_conflict(state, &check).await.unwrap();
+                        counted.push((check, name));
+                    }
+                    let i = pick % live.len();
+                    let victim = live[i].0.clone();
+                    let name = victim.files[0].0;
+                    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut live)
+                        .into_iter()
+                        .enumerate()
+                        .partition(|(n, (b, _))| {
+                            if *pack {
+                                (b.host, b.sysid) == (victim.host, victim.sysid)
+                                    && b.files.iter().any(|f| f.0 == name)
+                            } else {
+                                *n == i
+                            }
+                        });
+                    live = kept.into_iter().map(|(_, b)| b).collect();
+                    let mut tx = self.pool().begin().await.unwrap();
+                    for (_, (b, id)) in &gone {
+                        pg_chain::drop_facts(&mut tx, &self.repos[b.repo], id)
+                            .await
+                            .unwrap();
+                    }
+                    tx.commit().await.unwrap();
+                    if !counted.is_empty() && gone.len() > 1 {
+                        coverage.borrow_mut().pack_raced += 1;
+                    }
+                    for (check, name) in counted {
+                        let stored =
+                            pg_chain::store_conflict(state, &check, name.as_deref(), now_ms())
+                                .await
+                                .unwrap();
+                        let mut seen = coverage.borrow_mut();
+                        if stored {
+                            seen.race_stored += 1;
+                        } else {
+                            seen.race_missed += 1;
+                        }
+                    }
+                }
+                Op::Restore { .. } | Op::Drop { .. } | Op::Race { .. } => {}
             }
             self.check(&format!("op {n} {op:?}")).await?;
             let after = full_scan_conflicts(self.pool()).await;
@@ -1940,6 +2153,9 @@ impl ConflictEnv {
                 "after the recounts {map:?}, the full scan {want:?}"
             ));
         }
+        lodestore_server::alerts::inputs::refresh_windows(self.ts.state(), now_ms())
+            .await
+            .unwrap();
         let inputs = lodestore_server::alerts::inputs::gather(self.ts.state(), now_ms())
             .await
             .unwrap();
@@ -2009,6 +2225,9 @@ fn pg_window_digest_conflicts_agree_with_a_full_scan() {
             ("two_clusters", seen.two_clusters),
             ("dirty_seen", seen.dirty_seen),
             ("seeded", seen.seeded),
+            ("race_stored", seen.race_stored),
+            ("race_missed", seen.race_missed),
+            ("pack_raced", seen.pack_raced),
         ] {
             assert!(count >= 1, "[{}] no case covered {class}", backend.name());
         }
@@ -2184,6 +2403,51 @@ async fn pg_window_conflict_recount_interleavings() {
             "[{name}] (d) the missed cluster went to the back"
         );
         env.ts.stop().await;
+    }
+}
+
+/// A marked cluster under steady removals: the recount ends, so a conflict that no longer holds
+/// is not reported for as long as batches keep leaving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_a_recount_ends_while_batches_are_removed() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut pg = Pg::start(&backend).await;
+        let seg = |segno| walfile_name(1, segno, SEG);
+        let key = (pg.host.id.clone(), SYSID.to_string());
+
+        pg.wal_files(vec![wal_file(&seg(5), [1; 32])]).await;
+        let copy = pg.wal_files(vec![wal_file(&seg(5), [2; 32])]).await;
+        drop_batch(&pg.ts, &pg.repo, &copy).await;
+        // a segment uploaded twice with the same contents: removing one copy changes nothing
+        pg.wal_files(vec![wal_file(&seg(6), [1; 32])]).await;
+        let mut leaving = Vec::new();
+        for segno in 6..26 {
+            leaving.push(pg.wal_files(vec![wal_file(&seg(segno), [1; 32])]).await);
+        }
+
+        let state = pg.ts.state();
+        let pool = &state.db.pool;
+        assert_eq!(
+            conflict_rows(pool).await[&key],
+            (Some(seg(5)), 1),
+            "[{name}]"
+        );
+        let checks = pg_chain::conflicts_to_check(state, 16).await.unwrap();
+        assert_eq!(checks.len(), 1, "[{name}]");
+        let found = pg_chain::count_conflict(state, &checks[0]).await.unwrap();
+        assert_eq!(found, None, "[{name}]");
+        for id in &leaving {
+            drop_batch(&pg.ts, &pg.repo, id).await;
+        }
+        assert!(
+            pg_chain::store_conflict(state, &checks[0], None, now_ms())
+                .await
+                .unwrap(),
+            "[{name}] removals that touch no conflict defeated the recount"
+        );
+        assert_eq!(conflict_rows(pool).await[&key], (None, 0), "[{name}]");
+        pg.ts.stop().await;
     }
 }
 

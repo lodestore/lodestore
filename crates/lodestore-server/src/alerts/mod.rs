@@ -27,6 +27,12 @@ pub async fn tick(state: &AppState, now_ms: i64) -> anyhow::Result<reconcile::Re
             "recounting WAL conflicts failed"
         );
     }
+    if let Err(error) = inputs::refresh_windows(state, now_ms).await {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "computing recovery windows failed"
+        );
+    }
     let mut inputs = inputs::gather(state, now_ms).await?;
     if let Err(error) = inputs::record_gone(state, &mut inputs.hosts, now_ms).await {
         tracing::warn!(
