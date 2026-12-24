@@ -2306,6 +2306,7 @@ function previewOf(over: Partial<RetentionPreview> = {}): RetentionPreview {
 		multi_instance: false,
 		instances: [],
 		instances_truncated: 0,
+		wal: [],
 		...over,
 	};
 }
@@ -3021,6 +3022,7 @@ describe("Retention preview by source", () => {
 				forget: 46,
 				instances: fortyInstances(),
 				instances_truncated: 3,
+				wal: [],
 			},
 			"preview",
 		);
@@ -3060,6 +3062,7 @@ describe("Retention preview by source", () => {
 			hosts: [previewHost("web-1", 1, 1)],
 			instances: [instance("web-1", "proxmox-vm", "guest", 1, 0)],
 			instances_truncated: 1,
+			wal: [],
 		});
 
 		await screen.findByText(

@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Context;
+use lodestore_format::attest::read_attestations_complete;
+use lodestore_format::crypto::BlobId;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::pg_chain::BaseStateKind;
+use lodestore_format::provenance::{ProvenanceSet, Signer};
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::source::{SourceKey, SourceType};
 use lodestore_format::store::{BlobDelete, BlobError};
@@ -14,7 +17,10 @@ use sqlx::Row;
 use tokio::task::JoinSet;
 
 use super::anomaly;
-use super::wal_retention::{DELETE_CONCURRENCY, WalUnknown, forget_wal, hold_with_unread_label};
+use super::wal_retention::{
+    DELETE_CONCURRENCY, StreamRetention, WAL_PER_PASS, WalHold, WalUnknown, forget_batch,
+    forget_wal, hold_with_unread_label, wal_holder, wal_plan,
+};
 use super::{OpenRepository, open_repository};
 use crate::db::now_ms;
 use crate::find;
@@ -27,8 +33,9 @@ use crate::state::AppState;
 pub(crate) const RUNNING: &str = r#"{"state":"running"}"#;
 const SKIPPED: &str = r#"{"state":"skipped"}"#;
 
-pub const SNAPSHOT_IS_WAL: &str = "snapshot_is_wal";
-const WAL_KEPT: &str = "WAL batches are kept until WAL retention exists; nothing was deleted.";
+pub const WAL_HELD_BY_BASE: &str = "wal_held_by_base";
+pub const WAL_HAS_HISTORY: &str = "wal_has_history";
+pub const WAL_STATE_UNKNOWN: &str = "wal_state_unknown";
 pub const SNAPSHOT_IN_USE: &str = "snapshot_in_use";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +91,8 @@ pub struct HostPlan {
 #[derive(Debug, Clone, Serialize)]
 pub struct RetentionPlan {
     pub hosts: Vec<HostPlan>,
+    /// The WAL of each PostgreSQL cluster of the hosts.
+    pub wal: Vec<StreamRetention>,
 }
 
 /// What retention may do with a PostgreSQL base backup, from the recovery window of its stream.
@@ -481,6 +490,7 @@ pub async fn plan_policy(
     )
     .await?;
     mark_pg_keep(state, &repository_id, &mut rows).await;
+    let reads = pitr_reads(state, &repository_id).await?;
     let mut by_host: BTreeMap<(&str, &str), Vec<&PairRow>> = BTreeMap::new();
     for row in &rows {
         by_host
@@ -488,36 +498,145 @@ pub async fn plan_policy(
             .or_default()
             .push(row);
     }
-    let hosts = by_host
-        .into_iter()
-        .map(|((hostname, host_id), rows)| {
-            let times: BTreeMap<&str, &PairRow> =
-                rows.iter().map(|r| (r.candidate.id.as_str(), *r)).collect();
-            let items = decide(policy, rules, &rows)
-                .into_iter()
-                .filter_map(|d| {
-                    let row = times.get(d.id.as_str())?;
-                    Some(PlanItem {
-                        received_at_ms: row.candidate.received_at_ms,
-                        time_ms: row.time_ms,
-                        suspicious: row.candidate.suspicious,
-                        source_type: row.source_type.clone(),
-                        source_ref: row.source_ref.clone(),
-                        source_label: row.source_label.clone(),
-                        keep: d.keep,
-                        reasons: d.reasons,
-                        id: d.id,
-                    })
+    let mut plan = RetentionPlan {
+        hosts: Vec::new(),
+        wal: Vec::new(),
+    };
+    for ((hostname, host_id), rows) in by_host {
+        let times: BTreeMap<&str, &PairRow> =
+            rows.iter().map(|r| (r.candidate.id.as_str(), *r)).collect();
+        let items = decide(policy, rules, &rows)
+            .into_iter()
+            .filter_map(|d| {
+                let row = times.get(d.id.as_str())?;
+                Some(PlanItem {
+                    received_at_ms: row.candidate.received_at_ms,
+                    time_ms: row.time_ms,
+                    suspicious: row.candidate.suspicious,
+                    source_type: row.source_type.clone(),
+                    source_ref: row.source_ref.clone(),
+                    source_label: row.source_label.clone(),
+                    keep: d.keep,
+                    reasons: d.reasons,
+                    id: d.id,
                 })
-                .collect();
-            HostPlan {
-                host_id: host_id.to_string(),
-                hostname: hostname.to_string(),
-                items,
-            }
-        })
+            })
+            .collect();
+        let host = HostPlan {
+            host_id: host_id.to_string(),
+            hostname: hostname.to_string(),
+            items,
+        };
+        let name = &policy.metadata.name;
+        let wal = wal_of_host(state, &repository_id, name, rules, &host, &rows, &reads).await?;
+        plan.wal.extend(wal);
+        plan.hosts.push(host);
+    }
+    Ok(plan)
+}
+
+/// What the pass after this plan would do with the WAL of each cluster of a host.
+async fn wal_of_host(
+    state: &AppState,
+    repository_id: &str,
+    policy: &str,
+    rules: &Retention,
+    host: &HostPlan,
+    rows: &[&PairRow],
+    reads: &[PitrRead],
+) -> anyhow::Result<Vec<StreamRetention>> {
+    let streams: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| is_pg_base(r) || is_wal(r))
+        .filter_map(|r| sysid_of(r))
         .collect();
-    Ok(RetentionPlan { hosts })
+    // as `run_for_pair` and `forget_locked` leave them
+    let postponed = times_unconfirmed(rows);
+    let leaving: BTreeSet<String> = host
+        .items
+        .iter()
+        .filter(|i| !i.keep && i.source_type == SourceType::PostgresCluster.as_str())
+        .filter(|i| reading(reads, &i.id).is_none())
+        .map(|i| i.id.clone())
+        .collect();
+    let mut wal = Vec::with_capacity(streams.len());
+    for sysid in streams {
+        let mut plan = wal_plan(state, repository_id, &host.host_id, sysid, &leaving).await?;
+        // no pass runs for a policy without rules, or while one is postponed
+        if rules.is_empty() || postponed {
+            plan.keep += plan.forget.len() as u64;
+            plan.forget.clear();
+        }
+        if postponed {
+            plan.hold = WalHold::Unknown {
+                why: WalUnknown::CatalogSync,
+                snapshot: None,
+            };
+        }
+        let (mut holder, mut unknown, mut unknown_snapshot) = (None, None, None);
+        match plan.hold {
+            WalHold::From { base, .. } => {
+                let restoring = reading(reads, &base).is_some();
+                let stream = (host.host_id.as_str(), sysid);
+                holder =
+                    Some(wal_holder(state, repository_id, stream, base, policy, restoring).await?);
+            }
+            WalHold::Unknown { why, snapshot } => {
+                (unknown, unknown_snapshot) = (Some(why), snapshot);
+            }
+            WalHold::NoBase => {}
+        }
+        let forget = plan.forget.len() as u64;
+        wal.push(StreamRetention {
+            host_id: host.host_id.clone(),
+            hostname: host.hostname.clone(),
+            source_ref: format!("postgres-cluster/{sysid}"),
+            source_label: rows
+                .iter()
+                .filter(|r| is_pg_base(r) && sysid_of(r) == Some(sysid))
+                .max_by_key(|r| r.time_ms)
+                .and_then(|r| r.source_label.clone()),
+            keep: plan.keep,
+            forget,
+            next_pass: forget.min(WAL_PER_PASS as u64),
+            holder,
+            unknown,
+            unknown_snapshot,
+        });
+    }
+    Ok(wal)
+}
+
+/// An active restore: its job and the base backup of the repository it restores a cluster from,
+/// `None` when its record can't be read, which counts as reading every base.
+type PitrRead = (String, Option<String>);
+
+async fn pitr_reads(state: &AppState, repository_id: &str) -> anyhow::Result<Vec<PitrRead>> {
+    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
+         ORDER BY queued_at, id"
+    )))
+    .fetch_all(&state.db.pool)
+    .await?;
+    let mut reads = Vec::new();
+    for row in jobs {
+        let record = row
+            .try_get::<Option<String>, _>("restore_json")?
+            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
+        match record {
+            Some(r) if r.pitr.is_none() || r.source_repository_id != repository_id => {}
+            record => reads.push((row.try_get("id")?, record.map(|r| r.snapshot_id))),
+        }
+    }
+    Ok(reads)
+}
+
+/// The job of a restore among `reads` that reads this base backup.
+fn reading<'a>(reads: &'a [PitrRead], snapshot_hex: &str) -> Option<&'a str> {
+    reads
+        .iter()
+        .find(|(_, base)| base.as_deref().is_none_or(|base| base == snapshot_hex))
+        .map(|(job, _)| job.as_str())
 }
 
 /// The job of an active point-in-time restore of this base backup. A restore whose record can't
@@ -527,26 +646,8 @@ async fn pitr_using(
     repository_id: &str,
     snapshot_hex: &str,
 ) -> anyhow::Result<Option<String>> {
-    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
-         ORDER BY queued_at, id"
-    )))
-    .fetch_all(&state.db.pool)
-    .await?;
-    for row in jobs {
-        let record = row
-            .try_get::<Option<String>, _>("restore_json")?
-            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
-        let uses = record.is_none_or(|r| {
-            r.pitr.is_some()
-                && r.source_repository_id == repository_id
-                && r.snapshot_id == snapshot_hex
-        });
-        if uses {
-            return Ok(Some(row.try_get("id")?));
-        }
-    }
-    Ok(None)
+    let reads = pitr_reads(state, repository_id).await?;
+    Ok(reading(&reads, snapshot_hex).map(str::to_owned))
 }
 
 pub async fn forget_snapshot(
@@ -556,19 +657,30 @@ pub async fn forget_snapshot(
 ) -> anyhow::Result<ForgetOutcome> {
     let id = parse_hex32(snapshot_id).context("snapshot id must be 64 hex characters")?;
     let hex = hex32(&id);
-    let source_type: String =
-        sqlx::query("SELECT source_type FROM snapshots WHERE id = $1 AND repository_id = $2")
-            .bind(&hex)
-            .bind(repository_id)
-            .fetch_optional(&state.db.pool)
-            .await?
-            .with_context(|| format!("snapshot {hex} is not in the catalog"))?
-            .try_get("source_type")?;
+    let row = sqlx::query(
+        "SELECT source_type, source_ref, host_id, verified_at, job_id FROM snapshots \
+         WHERE id = $1 AND repository_id = $2",
+    )
+    .bind(&hex)
+    .bind(repository_id)
+    .fetch_optional(&state.db.pool)
+    .await?
+    .with_context(|| format!("snapshot {hex} is not in the catalog"))?;
+    let source_type: String = row.try_get("source_type")?;
     if source_type == SourceType::PostgresWal.as_str() {
-        return Ok(ForgetOutcome::Refused {
-            code: SNAPSHOT_IS_WAL,
-            reason: WAL_KEPT.to_string(),
-        });
+        let host: Option<String> = row.try_get("host_id")?;
+        let sysid = SourceKey::parse(&row.try_get::<String, _>("source_ref")?)
+            .ok()
+            .as_ref()
+            .and_then(super::pg_chain::stream_sysid);
+        return forget_batch(state, repository_id, host.as_deref().zip(sysid), &hex).await;
+    }
+    // Without a job or a signature the catalog calls every snapshot `files`.
+    if row.try_get::<Option<i64>, _>("verified_at")?.is_none()
+        && row.try_get::<Option<String>, _>("job_id")?.is_none()
+        && let Some(refused) = unless_signed_as_wal(state, repository_id, &id).await?
+    {
+        return Ok(refused);
     }
     let locks = repo_locks(repository_id);
     let _bases = if source_type == SourceType::PostgresCluster.as_str() {
@@ -577,6 +689,33 @@ pub async fn forget_snapshot(
         None
     };
     forget_locked(state, repository_id, hex).await
+}
+
+/// Keeps an unsigned snapshot that the bucket holds a signature of the server for, saying it is a
+/// WAL batch: after a restore of the server such a batch looks unsigned until its host is bound.
+async fn unless_signed_as_wal(
+    state: &AppState,
+    repository_id: &str,
+    id: &BlobId,
+) -> anyhow::Result<Option<ForgetOutcome>> {
+    let source = open_repository(state, repository_id).await?;
+    let attested = match read_attestations_complete(&source.store, &source.keys).await {
+        Ok(attested) => attested,
+        Err(error) => {
+            return Ok(Some(ForgetOutcome::Failed {
+                reason: format!("reading the signatures failed: {error}"),
+            }));
+        }
+    };
+    let signed = ProvenanceSet::from_attested(&attested, &source.keys);
+    let wal = signed.signer(id) == Some(Signer::Server)
+        && signed.source_of(id).kind() == SourceType::PostgresWal;
+    Ok(wal.then(|| ForgetOutcome::Refused {
+        code: WAL_STATE_UNKNOWN,
+        reason: "The server has signed this snapshot as a WAL batch and does not know yet what \
+                 needs it; nothing was deleted."
+            .to_string(),
+    }))
 }
 
 /// [`forget_snapshot`] under its lock: the caller holds `bases` for a base backup.

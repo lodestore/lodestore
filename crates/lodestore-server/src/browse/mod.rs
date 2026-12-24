@@ -13,6 +13,7 @@ use utoipa_axum::routes;
 
 use crate::auth::tokens::{Scoped, SnapshotsDelete, SnapshotsRead};
 use crate::catalog::retention::{ForgetOutcome, forget_snapshot};
+use crate::catalog::wal_retention::{after_base_deleted, base_stream};
 use crate::catalog::{SNAPSHOT_COLUMNS, SnapshotItem, item_from_row, parse_source_type};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -496,10 +497,10 @@ pub struct DeletedSnapshot {
     path = "/api/v1/snapshots/{id}",
     params(("id" = String, Path, description = "Snapshot id")),
     responses(
-        (status = 200, description = "The snapshot left the catalog; storage_kept tells whether the manifest is still in the bucket", body = DeletedSnapshot),
+        (status = 200, description = "The snapshot left the catalog; storage_kept tells whether the manifest is still in the bucket. Deleting a PostgreSQL base backup also forgets, for good, the WAL that only it held: the server does that on its own right after", body = DeletedSnapshot),
         (status = 403, description = "The token needs the snapshots:delete scope; a session needs its password entered in the last 15 minutes (code step_up_required)", body = ErrorBody),
         (status = 404, description = "Unknown snapshot", body = ErrorBody),
-        (status = 409, description = "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal), or the base backup of a point-in-time restore that has not finished (code snapshot_in_use; the message names the job)", body = ErrorBody),
+        (status = 409, description = "A PostgreSQL WAL batch that a base backup still needs (code wal_held_by_base; the message names the base backup), that holds a timeline history file, which is never deleted (code wal_has_history), or whose need the server is not sure of (code wal_state_unknown; the message says why); or the base backup of a point-in-time restore that has not finished (code snapshot_in_use; the message names the job)", body = ErrorBody),
         (status = 502, description = "The repository storage is unavailable", body = ErrorBody),
     )
 )]
@@ -517,8 +518,19 @@ async fn delete_snapshot(
         .await?
         .ok_or_else(unknown)?
         .try_get("repository_id")?;
+    let stream = base_stream(&state, &repository_id, &id).await?;
     let outcome = forget_snapshot(&state, &repository_id, &id).await?;
     tracing::info!(snapshot = %id, actor = %auth.actor(), "snapshot delete requested");
+    if matches!(
+        outcome,
+        ForgetOutcome::Deleted | ForgetOutcome::Blocked { .. }
+    ) && let Some((host_id, sysid)) = stream
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            after_base_deleted(&state, &repository_id, &host_id, sysid).await;
+        });
+    }
     match outcome {
         ForgetOutcome::Deleted => Ok(Json(DeletedSnapshot {
             id,

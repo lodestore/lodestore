@@ -22,6 +22,7 @@ use lodestore_format::store::{
     BlobDelete, BlobError, BlobStore, RepoLocation, StaticCredentials, Store,
 };
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::catalog::retention::run_for_pair;
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
     WalHold, WalPlan, WalUnknown, forget_wal, wal_plan,
@@ -1111,11 +1112,43 @@ async fn gc_s3_b2_preset_keeps_the_wal_of_a_hidden_base() {
         };
         assert_eq!(cluster_plan(ts, repo).await.hold, held);
         assert_eq!(cluster_plan(ts, repo).await.forget, stream.wal[..2]);
+        let api = ts.api().await;
+        // the seeded agent has a map for its labels, which the policy API does not read
+        sqlx::query("UPDATE agents SET labels_json = '[]'")
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let yaml = "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  \
+                    name: inst\nspec:\n  repository: cloud\n  paths:\n    - /srv\n  \
+                    retention:\n    keepLast: 1\n";
+        let created = api
+            .post("/api/v1/policies", &serde_json::json!({ "yaml": yaml }))
+            .await;
+        assert_eq!(created.status(), 201);
+        let wal_preview = async || {
+            let body = serde_json::json!({ "retention": { "keepLast": 1 } });
+            let response = api
+                .post("/api/v1/policies/inst/retention-preview", &body)
+                .await;
+            assert_eq!(response.status(), 200);
+            let mut body: Value = response.json().await.unwrap();
+            body["wal"][0].take()
+        };
+        assert_eq!(wal_preview().await["forget"], 2);
         let manifest = snapshot_object_key(&parse_hex32(&stream.base).unwrap());
         let hider = operator_as(&cloud.minio, &cloud.server_key.0, &cloud.server_key.1);
         hider.delete(&manifest).await.unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        let shown = wal_preview().await;
+        assert_eq!(shown["forget"], 0, "{shown}");
+        assert_eq!(shown["unknown"], "hidden_snapshots", "{shown}");
+        let policy = lodestore_policy::parse_yaml(yaml).unwrap();
+        run_for_pair(ts.state(), &policy, "db1", "no-such-job")
+            .await
+            .unwrap();
+        assert_manifests(cloud, &stream.wal).await;
 
-        // the last sync saw nothing hidden: the pass lists again before it deletes
+        // a pass lists the bucket itself before it deletes: the pass lists again before it deletes
         for _ in 0..2 {
             let pass = forget_wal(ts.state(), repo, "db1", SYSID, None)
                 .await

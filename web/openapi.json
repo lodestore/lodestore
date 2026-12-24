@@ -7270,7 +7270,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The snapshot left the catalog; storage_kept tells whether the manifest is still in the bucket",
+            "description": "The snapshot left the catalog; storage_kept tells whether the manifest is still in the bucket. Deleting a PostgreSQL base backup also forgets, for good, the WAL that only it held: the server does that on its own right after",
             "content": {
               "application/json": {
                 "schema": {
@@ -7300,7 +7300,7 @@
             }
           },
           "409": {
-            "description": "The snapshot is a PostgreSQL WAL batch, which is kept until WAL retention exists (code snapshot_is_wal), or the base backup of a point-in-time restore that has not finished (code snapshot_in_use; the message names the job)",
+            "description": "A PostgreSQL WAL batch that a base backup still needs (code wal_held_by_base; the message names the base backup), that holds a timeline history file, which is never deleted (code wal_has_history), or whose need the server is not sure of (code wal_state_unknown; the message says why); or the base backup of a point-in-time restore that has not finished (code snapshot_in_use; the message names the job)",
             "content": {
               "application/json": {
                 "schema": {
@@ -16646,7 +16646,8 @@
           "hosts",
           "multi_instance",
           "instances",
-          "instances_truncated"
+          "instances_truncated",
+          "wal"
         ],
         "properties": {
           "floor": {
@@ -16691,12 +16692,20 @@
           "total": {
             "type": "integer",
             "format": "int64",
+            "description": "Snapshots the rules look at; PostgreSQL WAL batches are counted in `wal` only, as in `forget`, `hosts`, `instances` and `multi_instance`.",
             "minimum": 0
           },
           "truncated": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "wal": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WalRetentionPreview"
+            },
+            "description": "The WAL of each PostgreSQL cluster of the hosts, as of the last catalog sync."
           }
         }
       },
@@ -19060,6 +19069,143 @@
             "description": "Start of the next day in milliseconds; the day is 23 or 25 hours long across a clock change."
           }
         }
+      },
+      "WalHeldReason": {
+        "type": "string",
+        "description": "Why a base backup holds the WAL of its cluster; the first that applies, in this order.",
+        "enum": [
+          "storage_refused",
+          "other_policy",
+          "suspicious",
+          "unverified",
+          "broken",
+          "waiting_wal",
+          "old_timeline",
+          "restoring",
+          "manual",
+          "rule"
+        ]
+      },
+      "WalHolder": {
+        "type": "object",
+        "required": [
+          "id",
+          "time",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The snapshot id of the base backup."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/WalHeldReason"
+          },
+          "time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The time of the base backup, in Unix milliseconds."
+          }
+        }
+      },
+      "WalRetentionPreview": {
+        "type": "object",
+        "required": [
+          "host_id",
+          "hostname",
+          "source_ref",
+          "keep",
+          "forget",
+          "next_pass"
+        ],
+        "properties": {
+          "forget": {
+            "type": "integer",
+            "format": "int64",
+            "description": "WAL batches no base backup needs once the snapshots the rules release are gone.",
+            "minimum": 0
+          },
+          "held_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WalHolder",
+                "description": "The base backup that holds the WAL. With `unknown` also `null`, the cluster has no base backup and nothing of it is forgotten on its own."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host_id": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "keep": {
+            "type": "integer",
+            "format": "int64",
+            "description": "WAL batches that stay.",
+            "minimum": 0
+          },
+          "next_pass": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many of `forget` the next pass takes; later passes take the rest.",
+            "minimum": 0
+          },
+          "since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time of the base backup in `held_by`, in Unix milliseconds: the WAL from there on stays."
+          },
+          "source_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The label of the newest base backup of the cluster among the snapshots of the policy; `null` without one."
+          },
+          "source_ref": {
+            "type": "string",
+            "description": "`postgres-cluster/<system identifier>`."
+          },
+          "unknown": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WalUnknown",
+                "description": "Why the server is not sure what WAL the cluster needs; nothing of it is forgotten then."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unknown_snapshot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The snapshot that makes the server not sure."
+          }
+        }
+      },
+      "WalUnknown": {
+        "type": "string",
+        "description": "Why the server cannot say what WAL a cluster needs.",
+        "enum": [
+          "catalog_sync",
+          "manifest_unread",
+          "hidden_snapshots",
+          "snapshots_unread",
+          "wal_unchecked",
+          "base_running",
+          "label_unread",
+          "segment_sizes"
+        ]
       },
       "WizardStarted": {
         "type": "object",

@@ -1,23 +1,26 @@
 use crate::common;
-use crate::pg_window::{self, SEG, start_in};
+use crate::pg_pitr_plan::{Env, backup_file_of, batch, env, history, segments};
+use crate::pg_window::{self, SEG, SYSID, start_in};
+use crate::wal_retention::put_manifest;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::{Backend, TestServer, backends, bearer_client};
+use common::{Backend, TestServer, backends, bearer_client, wait_until};
 use lodestore_format::pg_physical::Lsn;
 use lodestore_policy::retention::Rule;
 use lodestore_policy::{BackupPolicy, parse_yaml};
 use lodestore_server::catalog::pg_chain;
 use lodestore_server::catalog::retention::{
-    ForgetOutcome, PairOutcome, after_backup, bury, forget_snapshot, plan_policy, run_for_pair,
+    PairOutcome, after_backup, bury, plan_policy, run_for_pair,
 };
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
-    WalHold, WalUnknown, hold_with_unread_label, wal_plan,
+    WalHold, WalUnknown, hold_with_unread_label, wal_batches, wal_plan,
 };
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::verify::repo_locks;
+use serde_json::Value;
 use sqlx::Row;
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
@@ -449,60 +452,286 @@ async fn retention_instances_wal_below_the_oldest_base_is_forgotten() {
     }
 }
 
+/// The client of a token that may delete snapshots.
+async fn deleter(env: &Env) -> reqwest::Client {
+    bearer_client(&env.pg.ts.issue_token(&["snapshots:delete"]).await)
+}
+
+async fn delete_by(env: &Env, client: &reqwest::Client, id: &str) -> (u16, Value) {
+    let url = format!("{}/api/v1/snapshots/{id}", env.pg.ts.rest_url());
+    let response = client.delete(url).send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+/// The status is 409 with `code`, and `part` is in the message.
+fn assert_refused((status, body): &(u16, Value), code: &str, part: &str, case: &str) {
+    assert_eq!(*status, 409, "{case}: {body}");
+    assert_eq!(body["code"], code, "{case}: {body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains(part), "{case}: {body}");
+}
+
+/// The manifest is in the bucket and the row is in the catalog, or neither.
+async fn present(env: &Env, id: &str) -> bool {
+    let manifest = env.pg.ts.local_repo_root("main").join("snapshots").join(id);
+    let rows: i64 = sqlx::query("SELECT COUNT(*) AS n FROM snapshots WHERE id = $1")
+        .bind(id)
+        .fetch_one(&env.pg.ts.state().db.pool)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(manifest.exists(), rows == 1, "{id}");
+    rows == 1
+}
+
+async fn execute(env: &Env, statement: &str, binds: &[&str]) {
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()));
+    for value in binds {
+        query = query.bind(value.to_string());
+    }
+    query.execute(&env.pg.ts.state().db.pool).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_instances_forgetting_a_wal_batch_is_refused() {
+async fn retention_instances_a_wal_batch_goes_only_when_no_base_needs_it() {
     for backend in backends() {
-        let mut inst = Instances::start(&backend, &["h1"]).await;
-        let id = inst.seed_row("h1", WAL, T0).await;
-        let pool = &inst.ts.state().db.pool;
-
-        let outcome = forget_snapshot(inst.ts.state(), &inst.repo, &id)
-            .await
-            .unwrap();
-        assert_eq!(
-            outcome,
-            ForgetOutcome::Refused {
-                code: "snapshot_is_wal",
-                reason: "WAL batches are kept until WAL retention exists; nothing was deleted."
-                    .to_string()
-            },
-            "{}",
-            backend.name()
-        );
-
-        let deleter = bearer_client(&inst.ts.issue_token(&["snapshots:delete"]).await);
-        let url = format!("{}/api/v1/snapshots/{id}", inst.ts.rest_url());
-        let refused = deleter.delete(&url).send().await.unwrap();
-        assert_eq!(refused.status(), 409, "{}", backend.name());
-        let body: serde_json::Value = refused.json().await.unwrap();
-        assert_eq!(body["code"], "snapshot_is_wal");
-
-        let rows = |table: &'static str| {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM {table} WHERE id = $1"
-            )))
-            .bind(&id)
-            .fetch_one(pool)
+        let env = env(&backend).await;
+        let name = backend.name();
+        let oldest = env.base().await;
+        let newer = env.base_in(9).await;
+        let fork = history(2, 1, start_in(9) + 0x300, "forked");
+        let mut wal = Vec::new();
+        for files in [
+            segments(1, &[1]),
+            segments(1, &[2]),
+            [segments(1, &[3]), vec![backup_file_of(start_in(3))]].concat(),
+            [segments(1, &[9]), vec![backup_file_of(start_in(9))]].concat(),
+            vec![fork],
+        ] {
+            wal.extend(env.wal(vec![batch(files)]).await);
+        }
+        let [first, second, held, last, timeline] = &wal[..] else {
+            panic!("{wal:?}")
         };
-        assert_eq!(rows("snapshots").await.unwrap().get::<i64, _>(0), 1);
-        assert_eq!(
-            rows("forgotten_snapshots").await.unwrap().get::<i64, _>(0),
-            0
-        );
-        assert_eq!(
-            rows("snapshot_tombstones").await.unwrap().get::<i64, _>(0),
-            0
-        );
+        let deleter = deleter(&env).await;
 
-        let base = inst.seed_row("h1", CLUSTER, T0).await;
-        let allowed = deleter
-            .delete(format!("{}/api/v1/snapshots/{base}", inst.ts.rest_url()))
+        let reader = bearer_client(&env.pg.ts.issue_token(&["snapshots:read"]).await);
+        assert_eq!(delete_by(&env, &reader, first).await.0, 403, "[{name}]");
+        execute(&env, "UPDATE sessions SET authenticated_at = 0", &[]).await;
+        let by_session = reqwest::Client::new()
+            .delete(format!("{}/api/v1/snapshots/{first}", env.pg.ts.rest_url()))
+            .header("cookie", env.api.cookie())
+            .header("x-csrf-token", &env.api.csrf)
             .send()
             .await
             .unwrap();
-        assert_eq!(allowed.status(), 200, "{}", backend.name());
-        inst.ts.stop().await;
+        assert_eq!(by_session.status(), 403, "[{name}]");
+        let by_session: Value = by_session.json().await.unwrap();
+        assert_eq!(by_session["code"], "step_up_required", "[{name}]");
+        assert!(present(&env, first).await, "[{name}]");
+
+        let (status, body) = delete_by(&env, &deleter, first).await;
+        assert_eq!(status, 200, "[{name}] {body}");
+        assert_eq!(body["storage_kept"], false, "[{name}]");
+        assert!(!present(&env, first).await, "[{name}]");
+
+        let refused = delete_by(&env, &deleter, held).await;
+        assert_refused(&refused, "wal_held_by_base", &oldest, name);
+        assert!(present(&env, held).await, "[{name}]");
+        let refused = delete_by(&env, &deleter, timeline).await;
+        assert_refused(&refused, "wal_has_history", "history", name);
+
+        // no job, no policy and no request follows the delete of the base
+        assert_eq!(delete_by(&env, &deleter, &oldest).await.0, 200, "[{name}]");
+        let gone = wait_until(Duration::from_secs(30), || async {
+            !present_row(&env, second).await && !present_row(&env, held).await
+        })
+        .await;
+        assert!(gone, "[{name}]");
+        assert!(present(&env, last).await, "[{name}]");
+        assert!(present(&env, timeline).await, "[{name}]");
+
+        assert_eq!(delete_by(&env, &deleter, &newer).await.0, 200, "[{name}]");
+        let refused = delete_by(&env, &deleter, timeline).await;
+        assert_refused(&refused, "wal_has_history", "history", name);
+        let (status, body) = delete_by(&env, &deleter, last).await;
+        assert_eq!(status, 200, "[{name}] {body}");
+        assert!(!present(&env, last).await, "[{name}]");
+        env.pg.ts.stop().await;
     }
+}
+
+async fn present_row(env: &Env, id: &str) -> bool {
+    sqlx::query("SELECT 1 FROM snapshots WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&env.pg.ts.state().db.pool)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_wal_batch_stays_while_the_server_is_not_sure() {
+    for backend in backends() {
+        let env = env(&backend).await;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+        let oldest = env.base().await;
+        let newer = env.base_in(9).await;
+        let first = env.wal(vec![batch(segments(1, &[1]))]).await.remove(0);
+        let second = env.wal(vec![batch(segments(1, &[2]))]).await.remove(0);
+        let deleter = deleter(&env).await;
+        let root = ts.local_repo_root("main");
+        let listing = root.join("snapshots");
+
+        chmod(&listing, 0o500);
+        let (status, body) = delete_by(&env, &deleter, &first).await;
+        chmod(&listing, 0o755);
+        assert_eq!(status, 502, "[{name}] {body}");
+        assert!(present(&env, &first).await, "[{name}]");
+
+        execute(
+            &env,
+            "DELETE FROM pg_wal_files WHERE snapshot_id = $1",
+            &[&second],
+        )
+        .await;
+        execute(
+            &env,
+            "UPDATE pg_facts SET state = 'malformed' WHERE snapshot_id = $1",
+            &[&second],
+        )
+        .await;
+        let refused = delete_by(&env, &deleter, &second).await;
+        assert_refused(
+            &refused,
+            "wal_state_unknown",
+            "has not read the files",
+            name,
+        );
+
+        sqlx::query(
+            "INSERT INTO jobs (id, host_id, source, source_ref, state, spec, queued_at, kind) \
+             VALUES ('running-base', $1, 'database', $2, 'running', $3, 0, 'backup')",
+        )
+        .bind(host)
+        .bind(format!("postgres-cluster/{SYSID}"))
+        .bind(Vec::<u8>::new())
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+        let refused = delete_by(&env, &deleter, &first).await;
+        assert_refused(&refused, "wal_state_unknown", "is running", name);
+        execute(&env, "DELETE FROM jobs WHERE id = 'running-base'", &[]).await;
+
+        chmod(&listing, 0o000);
+        let refused = delete_by(&env, &deleter, &first).await;
+        chmod(&listing, 0o755);
+        assert_refused(
+            &refused,
+            "wal_state_unknown",
+            "not in step with the bucket",
+            name,
+        );
+
+        // the catalog lost a base and the storage does not give it now
+        execute(&env, "DELETE FROM snapshots WHERE id = $1", &[&newer]).await;
+        chmod(&listing.join(&newer), 0o000);
+        let refused = delete_by(&env, &deleter, &first).await;
+        chmod(&listing.join(&newer), 0o644);
+        assert_refused(&refused, "wal_state_unknown", &newer, name);
+        assert!(present_row(&env, &first).await, "[{name}]");
+
+        // a base the last sync did not see
+        sync_repository(ts.state(), repo).await.unwrap();
+        let unsigned = put_manifest(&env.store, host, &format!("postgres-cluster/{SYSID}")).await;
+        let refused = delete_by(&env, &deleter, &first).await;
+        assert_refused(&refused, "wal_state_unknown", &unsigned, name);
+        assert!(present(&env, &first).await, "[{name}]");
+
+        // the unsigned base goes by hand, and its stream gets a pass
+        assert_eq!(
+            delete_by(&env, &deleter, &unsigned).await.0,
+            200,
+            "[{name}]"
+        );
+        let gone = wait_until(Duration::from_secs(30), || async {
+            !present_row(&env, &first).await
+        })
+        .await;
+        assert!(gone, "[{name}]");
+
+        let third = env.wal(vec![batch(segments(1, &[4]))]).await.remove(0);
+        let fourth = env.wal(vec![batch(segments(1, &[5]))]).await.remove(0);
+        execute(
+            &env,
+            "UPDATE pg_wal_files SET size = 8388608 WHERE snapshot_id = $1",
+            &[&fourth],
+        )
+        .await;
+        let refused = delete_by(&env, &deleter, &third).await;
+        assert_refused(&refused, "wal_state_unknown", "different sizes", name);
+
+        for base in [&oldest, &newer] {
+            execute(&env, "DELETE FROM snapshots WHERE id = $1", &[base]).await;
+            execute(
+                &env,
+                "DELETE FROM pg_base_backups WHERE snapshot_id = $1",
+                &[base],
+            )
+            .await;
+            std::fs::remove_file(listing.join(base)).unwrap();
+        }
+        let refused = delete_by(&env, &deleter, &second).await;
+        assert_refused(
+            &refused,
+            "wal_state_unknown",
+            "has not read the files",
+            name,
+        );
+        let (status, body) = delete_by(&env, &deleter, &third).await;
+        assert_eq!(status, 200, "[{name}] {body}");
+        assert!(!present(&env, &third).await, "[{name}]");
+        env.pg.ts.stop().await;
+    }
+}
+
+/// Deleting one batch reads its own rows, not the archive of its cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_deleting_a_wal_batch_does_not_read_the_archive() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the only test that logs");
+    let env = env(&backends().remove(0)).await;
+    env.base().await;
+    let first = env.wal(vec![batch(segments(1, &[1]))]).await.remove(0);
+    let deleter = deleter(&env).await;
+    let read_all = |from: usize| {
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        logged[from..].contains("AS histories FROM f GROUP BY snapshot_id")
+    };
+    // the check sees the query when it does run
+    let (state, repo, host) = (env.pg.ts.state(), &env.pg.repo, &env.pg.host.id);
+    wal_batches(state, repo, host, SYSID).await.unwrap();
+    assert!(read_all(0));
+    let from = std::fs::read_to_string(log.path()).unwrap().len();
+
+    let (status, body) = delete_by(&env, &deleter, &first).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert!(!read_all(from));
+    env.pg.ts.stop().await;
+}
+
+fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 impl Instances {
