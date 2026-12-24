@@ -273,9 +273,17 @@ impl Pg {
         format!("{:064x}", self.next + 0xa000)
     }
 
+    /// An object for a row the catalog gets straight: a listing that lacks rows is incomplete.
+    fn store(&self, id: &str) {
+        let snapshots = self.ts.local_repo_root("main").join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        std::fs::write(snapshots.join(id), b"seeded").unwrap();
+    }
+
     /// A WAL batch of `files` in the cluster of the stream.
     pub async fn wal_files(&mut self, files: Vec<WalFile>) -> String {
         let id = self.fresh_id();
+        self.store(&id);
         wal_batch(&self.ts, &self.repo, &self.host.id, (SYSID, &id), files).await;
         id
     }
@@ -293,6 +301,7 @@ impl Pg {
         ends: &[(u64, u64)],
     ) -> String {
         let id = self.fresh_id();
+        self.store(&id);
         let source = format!("postgres-wal/{SYSID}");
         snapshot_row(&self.ts, &self.repo, &self.host.id, &id, &source, T0).await;
         wal_facts_paged(
@@ -311,6 +320,7 @@ impl Pg {
     /// The `.history` file of `tli`, in a batch of its own.
     pub async fn history(&mut self, tli: u32, parent: (u32, u64)) -> String {
         let id = self.fresh_id();
+        self.store(&id);
         let source = format!("postgres-wal/{SYSID}");
         snapshot_row(&self.ts, &self.repo, &self.host.id, &id, &source, T0).await;
         history_facts(
@@ -328,6 +338,7 @@ impl Pg {
     /// A base backup that starts in segment `segno`, taken at `at_ms`.
     pub async fn base(&mut self, segno: u64, tli: u32, at_ms: i64) -> String {
         let id = self.fresh_id();
+        self.store(&id);
         let source = format!("postgres-cluster/{SYSID}");
         snapshot_row(&self.ts, &self.repo, &self.host.id, &id, &source, at_ms).await;
         base_facts(
