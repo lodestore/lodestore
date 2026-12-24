@@ -51,13 +51,13 @@ const BASE: [&str; 13] = [
 const BASE_FILES: u64 = 5;
 const BASE_BYTES: u64 = 5 * 8;
 
-enum Item {
+pub enum Item {
     File(String, Vec<u8>),
     Dir(String, Vec<Item>),
 }
 
-/// Every file of the base holds eight bytes.
-fn base_tree() -> Vec<Item> {
+/// Every file of the base holds eight bytes, `backup_label` holds `label`.
+pub fn base_tree(label: &[u8]) -> Vec<Item> {
     let file = |name: &str| Item::File(name.into(), b"8 bytes!".to_vec());
     let dir = |name: &str, items| Item::Dir(name.into(), items);
     vec![
@@ -66,7 +66,7 @@ fn base_tree() -> Vec<Item> {
             "data",
             vec![
                 file("PG_VERSION"),
-                file("backup_label"),
+                Item::File("backup_label".into(), label.to_vec()),
                 dir("global", vec![file("pg_control")]),
             ],
         ),
@@ -75,7 +75,7 @@ fn base_tree() -> Vec<Item> {
     ]
 }
 
-fn put(writer: &mut Writer<&LocalFsStore>, items: &[Item]) -> BlobId {
+pub fn put(writer: &mut Writer<&LocalFsStore>, items: &[Item]) -> BlobId {
     let mut nodes: Vec<pb::Node> = items
         .iter()
         .map(|item| match item {
@@ -195,7 +195,7 @@ impl Env {
         let repo = Repository::open(&self.store, PASSWORD).await.unwrap();
         let keys = repo.read_keys().write_keys(repo.config_hash());
         let mut writer = Writer::new(&self.store, keys, repo.config()).await.unwrap();
-        let root = put(&mut writer, &base_tree());
+        let root = put(&mut writer, &base_tree(b"8 bytes!"));
         let source = pb::Source {
             key: format!("postgres-cluster/{SYSID}"),
             meta: vec![pb::SourceMeta {
