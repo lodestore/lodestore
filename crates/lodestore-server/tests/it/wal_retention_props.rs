@@ -9,9 +9,10 @@ use crate::gc_support::{
 };
 use crate::guest_restore::set_capabilities;
 use crate::pg_pitr_plan::{Env, Item, base_tree, env, put};
-use crate::pg_window::{SYSID, T0, snapshot_row};
+use crate::pg_window::{SEG, SYSID, T0, snapshot_row};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use lodestore_format::crypto::{BLOB_TYPE_TREE, Entropy};
@@ -22,7 +23,9 @@ use lodestore_format::pg_chain::{
     BackupEndFact, BaseFact, BatchFact, ChainFacts, HistoryFact, SegmentFact, Target,
     TargetRefusal, plan_target,
 };
-use lodestore_format::pg_physical::{Lsn, backup_file_name, seg_start, segno_of, walfile_name};
+use lodestore_format::pg_physical::{
+    HistoryEntry, Lsn, backup_file_name, seg_start, segno_of, walfile_name,
+};
 use lodestore_format::reader::Reader;
 use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::{seal_snapshot, snapshot_object_key};
@@ -34,8 +37,10 @@ use lodestore_server::catalog::pg_chain::{
     self, BackupRow, BaseFacts, Derived, FileKind, HistoryRow, WalFacts, WalFile,
 };
 use lodestore_server::catalog::retention::{ForgetOutcome, bury, forget_snapshot, run_for_pair};
-use lodestore_server::catalog::sync_repository;
-use lodestore_server::catalog::wal_retention::{WalHold, WalUnknown, settled_hold};
+use lodestore_server::catalog::wal_retention::{
+    WalChunk, WalHold, WalUnknown, forget_chunk, forget_wal, settled_hold, wal_plan,
+};
+use lodestore_server::catalog::{OpenRepository, open_repository, sync_repository};
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::gc::GcState;
 use lodestore_server::maintenance::gc::cycle::StepOutcome;
@@ -1587,5 +1592,344 @@ async fn wal_retention_props_edges_of_the_boundary() {
         let case = format!("[{name}] a segment on both sides of the boundary");
         passes(&env, stream, &[0], &case).await;
         env.pg.ts.stop().await;
+    }
+}
+
+/// The stream of `db1`: a batch for each of segments 1 to 12 of timeline 1 and a base in each
+/// segment of `bases`.
+async fn archive(backend: &Backend, bases: &[u64]) -> (Env, Stream) {
+    let env = env(backend).await;
+    allow_cleanup(&env).await;
+    let mut stream = Stream::new(0, &env.pg.host.id, SYSID, SEG);
+    for segno in 1..=12 {
+        stream.segments(1, &[segno]);
+    }
+    for &segno in bases {
+        stream.base(stream.inside(segno), 1, T0 + i64::try_from(segno).unwrap());
+    }
+    commit(&env, &mut stream, 0).await;
+    (env, stream)
+}
+
+async fn seen(env: &Env, stream: &Stream) -> Seen {
+    stream.seen(&in_bucket(&env.store).await)
+}
+
+/// The pass over a stream taken apart, so that something can happen between its chunks.
+struct Chunks {
+    source: Arc<OpenRepository>,
+    planned: Lsn,
+    due: Vec<Vec<String>>,
+}
+
+impl Chunks {
+    /// What `forget_wal` would take, `size` batches at a time.
+    async fn of(env: &Env, size: usize) -> Chunks {
+        let (state, repo) = (env.pg.ts.state(), &env.pg.repo);
+        sync_repository(state, repo).await.unwrap();
+        let plan = wal_plan(state, repo, &env.pg.host.id, SYSID, &BTreeSet::new())
+            .await
+            .unwrap();
+        let WalHold::From { start_lsn, .. } = plan.hold else {
+            panic!("{:?}", plan.hold);
+        };
+        Chunks {
+            source: Arc::new(open_repository(state, repo).await.unwrap()),
+            planned: start_lsn,
+            due: plan.forget.chunks(size).map(<[String]>::to_vec).collect(),
+        }
+    }
+
+    async fn run(&self, env: &Env, at: usize) -> WalChunk {
+        forget_chunk(
+            env.pg.ts.state(),
+            &self.source,
+            &env.pg.repo,
+            &env.pg.host.id,
+            SYSID,
+            self.planned,
+            &self.due[at],
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Runs the chunks of `range`, each of which has to delete all of its batches.
+    async fn all(&self, env: &Env, range: std::ops::Range<usize>, case: &str) {
+        for at in range {
+            let chunk = self.run(env, at).await;
+            assert!(chunk.stopped.is_none(), "{case}: {:?}", chunk.stopped);
+            assert_eq!(chunk.forgot.len(), self.due[at].len(), "{case}");
+        }
+    }
+}
+
+/// The pass, run to its end.
+async fn whole_pass(env: &Env, case: &str) -> usize {
+    let (state, repo) = (env.pg.ts.state(), &env.pg.repo);
+    let pass = forget_wal(state, repo, &env.pg.host.id, SYSID, None)
+        .await
+        .unwrap();
+    assert_eq!(pass.stopped, None, "{case}");
+    pass.forgot.len()
+}
+
+/// The invariant since `before`.
+async fn holds_since(env: &Env, stream: &Stream, before: &Seen, case: &str) {
+    let after = seen(env, stream).await;
+    let found = violations(&mut Files::open(env).await, stream, before, &after).await;
+    assert!(found.is_empty(), "{case}: {found:?}");
+}
+
+/// Every plan of `before` of a base that is left is still there and reads.
+async fn still_reads(env: &Env, stream: &Stream, before: &Seen, case: &str) {
+    let after = seen(env, stream).await;
+    let found = lost(&mut Files::open(env).await, stream, before, &after).await;
+    assert!(found.is_empty(), "{case}: {found:?}");
+}
+
+async fn reads_after_cleanup(env: &Env, stream: &Stream, before: &Seen, case: &str) {
+    cleanup(env).await;
+    still_reads(env, stream, before, case).await;
+}
+
+/// A base backup of the cluster is running.
+async fn base_job(env: &Env) {
+    sqlx::query("UPDATE agents SET last_seen_at = $1 WHERE id = $2")
+        .bind(now_ms() + 3_600_000)
+        .bind(&env.pg.host.id)
+        .execute(&env.pg.ts.state().db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (id, host_id, source, source_ref, state, verify_state, spec, \
+         queued_at, kind) VALUES ('base-job', $1, 'files', $2, 'running', '', $3, 0, 'backup')",
+    )
+    .bind(&env.pg.host.id)
+    .bind(format!("postgres-cluster/{SYSID}"))
+    .bind(Vec::<u8>::new())
+    .execute(&env.pg.ts.state().db.pool)
+    .await
+    .unwrap();
+}
+
+/// A base backup starts after `point` chunks: the pass stops there, and every plan of `before`
+/// still stands. Then the base of timeline `tli` that starts in segment `segno` is archived with
+/// that segment, which makes `latest` on that line longer, and the job ends.
+async fn base_during_the_pass(
+    env: &Env,
+    stream: &mut Stream,
+    chunks: &Chunks,
+    point: usize,
+    (tli, segno): (u32, u64),
+    before: &Seen,
+    case: &str,
+) -> usize {
+    chunks.all(env, 0..point, case).await;
+    base_job(env).await;
+    for at in point..chunks.due.len() {
+        let chunk = chunks.run(env, at).await;
+        assert!(chunk.forgot.is_empty(), "{case}");
+        let reason = chunk.stopped.map(|stop| stop.reason).unwrap_or_default();
+        assert!(reason.contains("running"), "{case}: {reason}");
+    }
+    still_reads(env, stream, before, case).await;
+    let batch = stream.segments(tli, &[segno]);
+    stream.batches[batch].round = 1;
+    let base = stream.base(stream.inside(segno), tli, T0 + 100);
+    stream.bases[base].round = 1;
+    commit(env, stream, 1).await;
+    let done = "UPDATE jobs SET state = 'succeeded' WHERE id = $1";
+    sql(env, done, &["base-job"]).await;
+    base
+}
+
+/// The new base has a plan to the end of its backup on its own line.
+fn assert_plan(stream: &Stream, seen: &Seen, base: usize, case: &str) {
+    let base = &stream.bases[base];
+    let target = format!("immediate on Some({})", base.fact.start_tli);
+    let key = (base.id.clone(), target);
+    assert!(
+        seen.plans.contains_key(&key),
+        "{case}: no plan of the new base"
+    );
+}
+
+async fn same_line(backend: &Backend) {
+    for point in 0..=4 {
+        let case = format!("[{}] a base on the line, at {point}", backend.name());
+        let (env, mut stream) = archive(backend, &[9]).await;
+        let before = seen(&env, &stream).await;
+        let chunks = Chunks::of(&env, 2).await;
+        assert_eq!(chunks.due.len(), 4, "{case}");
+        let new =
+            base_during_the_pass(&env, &mut stream, &chunks, point, (1, 13), &before, &case).await;
+        let arrived = seen(&env, &stream).await;
+        assert_plan(&stream, &arrived, new, &case);
+        assert_eq!(whole_pass(&env, &case).await, 8 - 2 * point, "{case}");
+        holds_since(&env, &stream, &arrived, &case).await;
+        reads_after_cleanup(&env, &stream, &arrived, &case).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+/// Timeline 2 forked in segment 3 long ago; a standby of it takes a backup that starts below
+/// the only base there is.
+async fn lower_line(backend: &Backend) {
+    for point in 0..=5 {
+        let case = format!("[{}] a base on a lower line, at {point}", backend.name());
+        let (env, mut stream) = archive(backend, &[9]).await;
+        let mut batch = Batch::default();
+        assert!(batch.history(HistoryFact {
+            tli: 2,
+            digest: digest_of("history of timeline 2"),
+            entries: vec![HistoryEntry {
+                parent_tli: 1,
+                switch_lsn: stream.inside(3),
+                reason: "promoted".into(),
+            }],
+            batch: 0,
+        }));
+        stream.batches.push(batch);
+        stream.segments(2, &[3]);
+        stream.segments(2, &[4]);
+        // the first twelve are committed already
+        for batch in &mut stream.batches[..12] {
+            batch.round = 2;
+        }
+        commit(&env, &mut stream, 0).await;
+        let before = seen(&env, &stream).await;
+        let chunks = Chunks::of(&env, 2).await;
+        assert_eq!(chunks.due.len(), 5, "{case}");
+        let new =
+            base_during_the_pass(&env, &mut stream, &chunks, point, (2, 5), &before, &case).await;
+        let arrived = seen(&env, &stream).await;
+        assert_plan(&stream, &arrived, new, &case);
+        // the boundary is at segment 5 now, below what went already
+        whole_pass(&env, &case).await;
+        reads_after_cleanup(&env, &stream, &arrived, &case).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+/// A restore of the base at segment 5 is asked for between two chunks.
+async fn queued_restore(backend: &Backend) {
+    for point in 0..=4 {
+        let case = format!("[{}] a restore queued at {point}", backend.name());
+        let (env, stream) = archive(backend, &[5, 9]).await;
+        let before = seen(&env, &stream).await;
+        let chunks = Chunks::of(&env, 1).await;
+        assert_eq!(chunks.due.len(), 4, "{case}");
+        chunks.all(&env, 0..point, &case).await;
+        let target = Lsn(stream.inside(8).0 + 0x100).to_string();
+        let job = env
+            .job(serde_json::json!({ "kind": "lsn", "lsn": target, "timeline": 1 }))
+            .await;
+        let plan = env.plan(&job).await;
+        let planned: BTreeSet<&String> = plan.wal.iter().flat_map(|b| &b.files).collect();
+        // from the older base to the end of the archive
+        let wanted: Vec<String> = (5..=12).map(|s| walfile_name(1, s, SEG)).collect();
+        assert!(planned.iter().copied().eq(&wanted), "{case}: {planned:?}");
+        chunks.all(&env, point..4, &case).await;
+        whole_pass(&env, &case).await;
+        let got = env.read(&job).await;
+        assert!(got.error.is_none() && got.last, "{case}: {got:?}");
+        holds_since(&env, &stream, &before, &case).await;
+
+        env.set_state(&job, "succeeded").await;
+        cleanup(&env).await;
+        let mut files = Files::open(&env).await;
+        for part in &plan.wal {
+            let batch = stream.batches.iter().find(|b| b.id == part.snapshot);
+            for name in &part.files {
+                let digest = *blake3::hash(&batch.unwrap().files[name]).as_bytes();
+                let path = format!("wal/{name}");
+                let wrong = files.wrong(&part.snapshot, &path, digest).await;
+                assert_eq!(wrong, None, "{case}");
+            }
+        }
+        env.pg.ts.stop().await;
+    }
+}
+
+async fn interrupted(backend: &Backend) {
+    for point in 0..=4 {
+        let case = format!("[{}] stopped after {point}", backend.name());
+        let (mut env, stream) = archive(backend, &[9]).await;
+        let before = seen(&env, &stream).await;
+        let chunks = Chunks::of(&env, 2).await;
+        assert_eq!(chunks.due.len(), 4, "{case}");
+        chunks.all(&env, 0..point, &case).await;
+        still_reads(&env, &stream, &before, &case).await;
+        drop(chunks);
+        env.pg.ts.restart().await;
+        env.api = env.pg.ts.api().await;
+        assert_eq!(whole_pass(&env, &case).await, 8 - 2 * point, "{case}");
+        holds_since(&env, &stream, &before, &case).await;
+        reads_after_cleanup(&env, &stream, &before, &case).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+/// The storage refuses to delete the older base between two chunks, and takes the delete later.
+async fn refused(backend: &Backend) {
+    for point in 0..=4 {
+        let case = format!("[{}] a delete refused at {point}", backend.name());
+        let (env, stream) = archive(backend, &[5, 9]).await;
+        let (state, repo) = (env.pg.ts.state(), &env.pg.repo);
+        let old = stream.bases[0].id.clone();
+        let before = seen(&env, &stream).await;
+        let chunks = Chunks::of(&env, 1).await;
+        assert_eq!(chunks.due.len(), 4, "{case}");
+        chunks.all(&env, 0..point, &case).await;
+        bury(state, repo, &old, "the storage refused")
+            .await
+            .unwrap();
+        chunks.all(&env, point..4, &case).await;
+        assert_eq!(whole_pass(&env, &case).await, 0, "{case}");
+        assert!(in_bucket(&env.store).await.contains(&old), "{case}");
+        holds_since(&env, &stream, &before, &case).await;
+
+        let held = seen(&env, &stream).await;
+        let update = "UPDATE snapshot_tombstones SET forgotten_at = 1000 WHERE id = $1";
+        sql(&env, update, &[&old]).await;
+        sync_repository(state, repo).await.unwrap();
+        assert!(!in_bucket(&env.store).await.contains(&old), "{case}");
+        assert_eq!(whole_pass(&env, &case).await, 4, "{case}");
+        holds_since(&env, &stream, &held, &case).await;
+        reads_after_cleanup(&env, &stream, &held, &case).await;
+        env.pg.ts.stop().await;
+    }
+}
+
+/// Two policies of one host share the stream, and their passes run at once.
+async fn two_policies(backend: &Backend) {
+    let case = format!("[{}] two policies", backend.name());
+    let (env, stream) = archive(backend, &[5, 9]).await;
+    let others = stream.batches[6..].iter().map(|b| &b.id);
+    for id in others.chain([&stream.bases[1].id]) {
+        let update = "UPDATE snapshots SET policy_name = 'other' WHERE id = $1";
+        sql(&env, update, &[id]).await;
+    }
+    let before = seen(&env, &stream).await;
+    let (inst, other) = tokio::join!(
+        retain(&env, &stream, "inst", 100),
+        retain(&env, &stream, "other", 100)
+    );
+    assert_eq!(inst + other, 4, "{case}: {inst} and {other}");
+    holds_since(&env, &stream, &before, &case).await;
+    reads_after_cleanup(&env, &stream, &before, &case).await;
+    env.pg.ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_props_a_backup_starts_during_the_pass() {
+    for backend in backends() {
+        same_line(&backend).await;
+        lower_line(&backend).await;
+        queued_restore(&backend).await;
+        interrupted(&backend).await;
+        refused(&backend).await;
+        two_policies(&backend).await;
     }
 }
