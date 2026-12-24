@@ -31,7 +31,7 @@ use lodestore_server::catalog::pg_chain::{self, PlanLoss};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::catalog::wal_retention::{
     WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, forget_chunk,
-    forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_plan,
+    forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_holder, wal_plan,
 };
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::db::now_ms;
@@ -789,6 +789,38 @@ async fn wal_retention_an_interrupted_base_backup_holds_the_wal_until_its_time_i
 
         began(limit + RUNTIME_MARGIN + Duration::from_secs(60)).await;
         holds_from_segment_3(&two, &case).await;
+        two.pg.ts.stop().await;
+    }
+}
+
+/// A preview reads the holder after the plan: a base deleted in between is no failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_holder_deleted_since_the_plan_is_a_catalog_that_moved() {
+    for backend in backends() {
+        let two = two_bases(&backend, 1, &[3, 9]).await;
+        let (pg, case) = (&two.pg, format!("[{}]", backend.name()));
+        let mut plan = plan_of(pg).await;
+        sql(
+            &pg.ts,
+            "DELETE FROM snapshots WHERE id = $1",
+            &[&two.oldest],
+        )
+        .await;
+        let gone = "DELETE FROM pg_base_backups WHERE snapshot_id = $1";
+        sql(&pg.ts, gone, &[&two.oldest]).await;
+
+        let stream = (pg.host.id.as_str(), SYSID);
+        let holder = wal_holder(pg.ts.state(), &pg.repo, stream, &mut plan, "inst", false)
+            .await
+            .unwrap();
+
+        assert!(holder.is_none(), "{case}: {holder:?}");
+        let moved = WalHold::Unknown {
+            why: WalUnknown::CatalogSync,
+            snapshot: None,
+        };
+        assert_eq!((plan.hold, plan.keep), (moved, 10), "{case}");
+        assert!(plan.forget.is_empty(), "{case}");
         two.pg.ts.stop().await;
     }
 }

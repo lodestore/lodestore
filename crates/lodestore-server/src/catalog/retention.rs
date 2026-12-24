@@ -576,19 +576,14 @@ async fn wal_of_host(
                 snapshot: None,
             };
         }
-        let (mut holder, mut unknown, mut unknown_snapshot) = (None, None, None);
-        match plan.hold {
-            WalHold::From { base, .. } => {
-                let restoring = reading(reads, &base).is_some();
-                let stream = (host.host_id.as_str(), sysid);
-                holder =
-                    Some(wal_holder(state, repository_id, stream, base, policy, restoring).await?);
-            }
-            WalHold::Unknown { why, snapshot } => {
-                (unknown, unknown_snapshot) = (Some(why), snapshot);
-            }
-            WalHold::NoBase => {}
-        }
+        let restoring =
+            matches!(&plan.hold, WalHold::From { base, .. } if reading(reads, base).is_some());
+        let stream = (host.host_id.as_str(), sysid);
+        let holder = wal_holder(state, repository_id, stream, &mut plan, policy, restoring).await?;
+        let (unknown, unknown_snapshot) = match plan.hold {
+            WalHold::Unknown { why, snapshot } => (Some(why), snapshot),
+            WalHold::From { .. } | WalHold::NoBase => (None, None),
+        };
         let forget = plan.forget.len() as u64;
         wal.push(StreamRetention {
             host_id: host.host_id.clone(),

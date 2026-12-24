@@ -427,16 +427,23 @@ pub async fn wal_plan(
     })
 }
 
-/// The base backup that holds the WAL of a cluster, `stream` (host and system identifier), and
-/// why: the first of [`WalHeldReason`] that applies for the retention of `policy`.
-pub(super) async fn wal_holder(
+/// The base backup that holds the WAL in `plan` of a cluster, `stream` (host and system
+/// identifier), and why: the first of [`WalHeldReason`] that applies for the retention of
+/// `policy`. `None` when no base holds it; also when the one of the plan left since the plan was
+/// made, and then `plan` says that the catalog moved and forgets nothing.
+#[doc(hidden)]
+pub async fn wal_holder(
     state: &AppState,
     repository_id: &str,
     (host_id, sysid): (&str, u64),
-    base: String,
+    plan: &mut WalPlan,
     policy: &str,
     restoring: bool,
-) -> anyhow::Result<WalHolder> {
+) -> anyhow::Result<Option<WalHolder>> {
+    let WalHold::From { base, .. } = &plan.hold else {
+        return Ok(None);
+    };
+    let base = base.clone();
     let row = sqlx::query(
         "SELECT b.time_ms AS base_time, s.time_ms AS time_ms, s.policy_name, s.suspicious, \
          s.verified_at, s.origin FROM pg_base_backups b LEFT JOIN snapshots s \
@@ -445,15 +452,24 @@ pub(super) async fn wal_holder(
     )
     .bind(repository_id)
     .bind(&base)
-    .fetch_one(&state.db.pool)
+    .fetch_optional(&state.db.pool)
     .await?;
+    let Some(row) = row else {
+        plan.hold = WalHold::Unknown {
+            why: WalUnknown::CatalogSync,
+            snapshot: None,
+        };
+        plan.keep += u64::try_from(plan.forget.len())?;
+        plan.forget.clear();
+        return Ok(None);
+    };
     // only a tombstone is left of a base the storage did not delete
     let Some(time) = row.try_get::<Option<i64>, _>("time_ms")? else {
-        return Ok(WalHolder {
+        return Ok(Some(WalHolder {
             id: base,
             time: row.try_get("base_time")?,
             reason: WalHeldReason::StorageRefused,
-        });
+        }));
     };
     // without a window the base is named for what its row says
     let window = stored_window(state, repository_id, host_id, sysid)
@@ -496,11 +512,11 @@ pub(super) async fn wal_holder(
     } else {
         WalHeldReason::Rule
     };
-    Ok(WalHolder {
+    Ok(Some(WalHolder {
         id: base,
         time,
         reason,
-    })
+    }))
 }
 
 /// Deletes one chunk of a plan whose boundary came from a base starting at `planned`. The hold is
