@@ -545,6 +545,51 @@ async fn wal_retention_catalog_a_listing_known_to_miss_something_stops_the_pass(
     }
 }
 
+/// A tombstone without a holder is a base deleted while its host had no stream yet. Only the
+/// store says that its object is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_an_unlisted_tombstone_without_a_holder_waits_for_the_store() {
+    for backend in backends() {
+        for answers in [true, false] {
+            let case = format!("[{}] the store answers: {answers}", backend.name());
+            let env = env(&backend).await;
+            let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+            let root = ts.local_repo_root("main");
+            let old = put_manifest(&env.store, host, &cluster()).await;
+            sql(
+                ts,
+                "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+                 VALUES ($1, $2, 9999999999999, 'denied')",
+                &[&old, repo],
+            )
+            .await;
+            unlist(&root, &old);
+            let manifest = root.join("snapshots").join(&old);
+            if !answers {
+                std::fs::remove_file(&manifest).unwrap();
+                std::os::unix::fs::symlink(&manifest, &manifest).unwrap();
+            }
+            env.base_in(9).await;
+            wal_of(&env, &[1, 2, 3, 9], &[9]).await;
+
+            assert_eq!(pass_of(&env).await, Vec::<String>::new(), "{case}");
+
+            assert_eq!(
+                hold_of(&env).await,
+                unknown(WalUnknown::CatalogSync, None),
+                "{case}"
+            );
+            let kept = "SELECT id FROM snapshot_tombstones WHERE id = $1";
+            assert_eq!(text_of(ts, kept, &old).await.as_ref(), Some(&old), "{case}");
+
+            std::fs::remove_file(&manifest).unwrap();
+            sync_repository(ts.state(), repo).await.unwrap();
+            assert_eq!(text_of(ts, kept, &old).await, None, "{case}");
+            env.pg.ts.stop().await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_retention_catalog_a_corrupt_manifest_that_returns_holds_again() {
     for backend in backends() {
