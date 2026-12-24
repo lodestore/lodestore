@@ -828,6 +828,20 @@ impl CatalogJobs {
             .insert(snapshot_id);
     }
 
+    /// Forgets what was read of the manifests the bucket no longer lists, so that neither set
+    /// grows with every snapshot there ever was.
+    fn drop_unlisted(&self, repository_id: &str, listed: &HashSet<String>) {
+        for cache in [&self.claims, &self.corrupt] {
+            let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(read) = cache.get_mut(repository_id) {
+                read.retain(|entry| {
+                    let id = entry.split_once('@').map_or(entry.as_str(), |(id, _)| id);
+                    listed.contains(id)
+                });
+            }
+        }
+    }
+
     pub(crate) fn corrupt_of(&self, repository_id: &str) -> HashSet<String> {
         let corrupt = self.corrupt.lock().unwrap_or_else(|p| p.into_inner());
         corrupt.get(repository_id).cloned().unwrap_or_default()
@@ -1297,6 +1311,7 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
             }
         }
     }
+    state.catalog.drop_unlisted(repository_id, &listed_ids);
     store_exact_times(state, repository_id, &exact_times).await?;
     retention::drop_stale_forgets(state, repository_id, &listed_ids).await?;
     drop_stale_tombstones(state, repository_id, &source, &tombstones, &listed_ids).await?;
@@ -2087,4 +2102,27 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_host_snapshots))
         .routes(routes!(pg_chain::recovery_window))
         .merge(actions::routes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_listed_stays_remembered() {
+        let jobs = CatalogJobs::default();
+        for entry in ["a", "b", "a@h1", "b@h1"] {
+            jobs.remember_claim("r", entry.into());
+        }
+        jobs.remember_claim("other", "b".into());
+        jobs.remember_corrupt("r", "a".into());
+        jobs.remember_corrupt("r", "b".into());
+
+        jobs.drop_unlisted("r", &HashSet::from(["a".to_owned()]));
+
+        let kept = HashSet::from(["a".to_owned(), "a@h1".to_owned()]);
+        assert_eq!(jobs.claims().get("r"), Some(&kept));
+        assert_eq!(jobs.claims().get("other").map(HashSet::len), Some(1));
+        assert_eq!(jobs.corrupt_of("r"), HashSet::from(["a".to_owned()]));
+    }
 }
