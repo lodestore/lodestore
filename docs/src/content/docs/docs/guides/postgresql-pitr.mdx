@@ -387,7 +387,7 @@ The server forgets no WAL while it is not sure what the cluster needs:
 A synchronisation and a running base backup end on their own. For the rest, the preview and the job log say what is wrong and, where one snapshot is the cause, which: bring its objects back, or, if it is a base backup you do not need, delete it. A WAL batch the server has not read cannot be deleted through the API.
 
 - **Incomplete listing.** Check that the repository points at the right bucket and that nothing removes objects from it, then bring them back. Snapshots that are gone for good can be deleted on the Snapshots tab; a WAL batch cannot while the server is not sure.
-- **A manifest that cannot be read.** Bring the object back or update the server. You can also [exclude it from cleanup](/docs/guides/gc/#quarantined-snapshots), which lets WAL removal go on. A snapshot of a backup job cannot be excluded.
+- **A manifest that cannot be read.** Bring the object back or update the server. You can also [exclude it from cleanup](/docs/guides/gc/#quarantined-snapshots), which lets WAL removal go on. A snapshot of a backup job cannot be excluded. A manifest that names a type of source this server does not know counts as unread too: update the server, or delete the snapshot.
 - **A corrupt manifest of a signed base backup.** Bring the object back, or delete it from the bucket (on Backblaze B2 with all its versions).
 
 ### Freeing space

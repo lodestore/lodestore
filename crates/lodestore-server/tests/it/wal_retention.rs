@@ -1849,8 +1849,8 @@ async fn wal_retention_a_tombstone_holds_until_its_object_is_gone() {
     }
 }
 
-/// The anomaly detector marks a WAL batch like any snapshot, and a marked batch is not one the
-/// pass may forget. A person still may.
+/// The anomaly detector leaves WAL batches alone, however small one is. A batch a person marked is
+/// not one the pass may forget. A person still may.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_retention_a_marked_batch_stays_until_a_person_deletes_it() {
     for backend in backends() {
@@ -1876,7 +1876,10 @@ async fn wal_retention_a_marked_batch_stays_until_a_person_deletes_it() {
         }
         let (state, repo, host) = (pg.ts.state(), &pg.repo, &pg.host.id);
         let reasons = anomaly::evaluate(state, &marked).await.unwrap();
-        assert!(reasons.is_some(), "[{name}]");
+        assert!(reasons.is_none(), "[{name}]");
+        assert_eq!(plan_of(&pg).await.forget.len(), 4, "[{name}]");
+        let mark = "UPDATE snapshots SET suspicious = 1, suspicious_by = 'admin' WHERE id = $1";
+        sql(&pg.ts, mark, &[&marked]).await;
 
         let plan = plan_of(&pg).await;
         assert_eq!((&plan.forget, plan.keep), (&below, 2), "[{name}]");

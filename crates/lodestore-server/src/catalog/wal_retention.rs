@@ -106,7 +106,7 @@ pub struct WalBatch {
     /// False also for a batch the server has not read.
     pub all_numbered: bool,
     pub has_history: bool,
-    /// Marked, by the anomaly detector or a person: kept until a person deletes it.
+    /// Marked by a person: kept until the mark is cleared or a person deletes it.
     pub suspicious: bool,
 }
 
@@ -959,9 +959,10 @@ async fn move_holder(
 
 /// Holds the WAL for every base backup the server has not signed, however it came into the
 /// catalog: a row from before an upgrade, a host bound at enrollment, the base of a job that
-/// ended without it or that another job was given, a tombstone. Only the claim of the manifest is read, never its tree, and a
-/// claim can only hold: it moves nothing but the unread holder of a tombstone, from a guessed host
-/// to the agent it names. Returns what could not be read, and the manifests that read as corrupt.
+/// ended without it or that another job was given, a tombstone. Only the claim of the manifest is
+/// read, never its tree, and a claim can only hold: it moves nothing but the unread holder of a
+/// tombstone, from a guessed host to the agent it names. Returns what could not be read, and the
+/// manifests that read as corrupt.
 pub(crate) async fn hold_unsigned_bases(
     state: &AppState,
     repository_id: &str,

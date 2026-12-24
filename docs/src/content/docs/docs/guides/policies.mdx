@@ -216,7 +216,7 @@ Details that matter:
 - The two newest good snapshots of each pool of each source instance on a host are always kept, whatever the rules say, so a bad rule or a run of failed backups cannot empty a host. A good snapshot is one that is neither suspicious nor incomplete. Incomplete snapshots take part in the rules like any other, but do not count towards these two.
 - Suspicious snapshots (flagged by the anomaly detector or by an administrator) take no slot in any rule and are never forgotten. A marked WAL batch stays too, until the mark is cleared or you delete it. The good snapshots around them are counted as if they were not there.
 - An instance that stops getting snapshots (a deleted guest, a reused VMID, a recreated database) keeps its two newest good snapshots for good; the other rules apply to it as always. A guest that moves to another node is a new instance on that node, with its own retention, and the old one keeps its two snapshots. Remove them by hand with `snapshots:delete` when you no longer need them. A policy that stops selecting an instance raises one alert, [Source no longer selected](/docs/guides/alerts/#source-no-longer-selected).
-- The anomaly detector compares a snapshot with the history of its own source instance only.
+- The anomaly detector compares a snapshot with the history of its own source instance only. It does not look at PostgreSQL WAL batches, whose size follows the load of the cluster.
 - If a policy is deleted, its snapshots stay. A new policy with the same name in the same repository takes them into its pool.
 - Forgetting removes only the snapshot manifest. The data it referenced stays in the repository until garbage collection frees the space.
 
