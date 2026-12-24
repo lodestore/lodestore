@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use utoipa::ToSchema;
 
 use super::actions::{WalHeldReason, WalHolder};
-use super::pg_chain::{refresh_window, stored_window, stream_sysid};
+use super::pg_chain::{refresh_window, stored_window, stream_sysid, touch_streams};
 use super::retention::{
     ForgetOutcome, WAL_HAS_HISTORY, WAL_HELD_BY_BASE, WAL_STATE_UNKNOWN, all_read, forget_ids, note,
 };
@@ -888,10 +888,36 @@ pub async fn hold_with_unread_label(
     Ok(())
 }
 
+/// Gives an unread holder to `host_id`, moving the version of the stream it leaves and of the one
+/// it comes to.
+async fn move_holder(
+    state: &AppState,
+    repository_id: &str,
+    snapshot_id: &str,
+    host_id: &str,
+) -> anyhow::Result<()> {
+    let ids = [snapshot_id.to_owned()];
+    let mut tx = state.db.pool.begin().await?;
+    touch_streams(&mut tx, repository_id, &ids).await?;
+    sqlx::query(
+        "UPDATE pg_base_backups SET host_id = $1 \
+         WHERE repository_id = $2 AND snapshot_id = $3 AND start_lsn = 0",
+    )
+    .bind(host_id)
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .execute(&mut *tx)
+    .await?;
+    touch_streams(&mut tx, repository_id, &ids).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Holds the WAL for every base backup the server has not signed, however it came into the
 /// catalog: a row from before an upgrade, a host bound at enrollment, the base of a job that
 /// ended without it, a tombstone. Only the claim of the manifest is read, never its tree, and a
-/// claim can only hold. Returns what could not be read, and the manifests that read as corrupt.
+/// claim can only hold: it moves nothing but the unread holder of a tombstone, from a guessed host
+/// to the agent it names. Returns what could not be read, and the manifests that read as corrupt.
 pub(crate) async fn hold_unsigned_bases(
     state: &AppState,
     repository_id: &str,
@@ -900,16 +926,17 @@ pub(crate) async fn hold_unsigned_bases(
 ) -> anyhow::Result<(Option<(WalUnknown, Option<String>)>, Vec<String>)> {
     // without a stream there is no WAL to hold; a tombstone has no host of its own
     let rows = sqlx::query(
-        "SELECT s.id, s.host_id FROM snapshots s WHERE s.repository_id = $1 \
+        "SELECT s.id, s.host_id, NULL AS held FROM snapshots s WHERE s.repository_id = $1 \
          AND s.verified_at IS NULL AND s.job_id IS NULL \
          AND s.host_id IN (SELECT p.host_id FROM pg_streams p WHERE p.repository_id = $1) \
          AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
          WHERE b.repository_id = s.repository_id AND b.snapshot_id = s.id \
          AND b.host_id = s.host_id) \
-         UNION ALL SELECT t.id, NULL FROM snapshot_tombstones t WHERE t.repository_id = $1 \
+         UNION ALL SELECT t.id, NULL, b.host_id FROM snapshot_tombstones t \
+         LEFT JOIN pg_base_backups b \
+         ON b.repository_id = t.repository_id AND b.snapshot_id = t.id \
+         WHERE t.repository_id = $1 AND (b.host_id IS NULL OR b.start_lsn = 0) \
          AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1) \
-         AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
-         WHERE b.repository_id = t.repository_id AND b.snapshot_id = t.id) \
          ORDER BY 1",
     )
     .bind(repository_id)
@@ -922,13 +949,18 @@ pub(crate) async fn hold_unsigned_bases(
         for row in rows {
             let id: String = row.try_get("id")?;
             let host: Option<String> = row.try_get("host_id")?;
-            if read.is_some_and(|read| read.contains(&id))
-                || (host.is_none() && !listed.contains(&id))
-            {
+            let held: Option<String> = row.try_get("held")?;
+            let settled = |read: &HashSet<String>| {
+                read.contains(&id)
+                    || held
+                        .as_ref()
+                        .is_some_and(|held| read.contains(&format!("{id}@{held}")))
+            };
+            if read.is_some_and(settled) || (host.is_none() && !listed.contains(&id)) {
                 continue;
             }
             if let Some(raw) = parse_hex32(&id) {
-                due.push((id, raw, host));
+                due.push((id, raw, host, held));
             }
         }
     }
@@ -946,15 +978,15 @@ pub(crate) async fn hold_unsigned_bases(
     let mut reads = JoinSet::new();
     loop {
         while reads.len() < READ_CONCURRENCY
-            && let Some((id, raw, host)) = due.next()
+            && let Some((id, raw, host, held)) = due.next()
         {
             let source = source.clone();
-            reads.spawn(async move { (id, host, read_snapshot(&source, &raw).await) });
+            reads.spawn(async move { (id, host, held, read_snapshot(&source, &raw).await) });
         }
         let Some(done) = reads.join_next().await else {
             break;
         };
-        let (id, host, read) = done?;
+        let (id, host, held, read) = done?;
         let snapshot = match read {
             Ok(snapshot) => snapshot,
             // The object may come back, as a hidden one does, so it is not remembered.
@@ -983,14 +1015,27 @@ pub(crate) async fn hold_unsigned_bases(
             state.catalog.remember_claim(repository_id, id);
             continue;
         };
+        let claim = std::str::from_utf8(&snapshot.agent_id)
+            .ok()
+            .filter(|claim| !claim.is_empty());
+        if let Some(held) = held {
+            // the claim never changes: a holder on the host it names stays there
+            if claim.is_none_or(|claim| claim == held) {
+                state
+                    .catalog
+                    .remember_claim(repository_id, format!("{id}@{held}"));
+            // A host found by the hostname alone proves nothing. A claim that names an agent and
+            // differs does: the server signs and links only a base whose claim is its host.
+            } else if let Some(host) = bind_host(state, repository_id, &snapshot, claim).await?
+                && claim == Some(host.as_str())
+            {
+                move_holder(state, repository_id, &id, &host).await?;
+            }
+            continue;
+        }
         let host = match host {
             Some(host) => Some(host),
-            None => {
-                let claim = std::str::from_utf8(&snapshot.agent_id)
-                    .ok()
-                    .filter(|claim| !claim.is_empty());
-                bind_host(state, repository_id, &snapshot, claim).await?
-            }
+            None => bind_host(state, repository_id, &snapshot, claim).await?,
         };
         // no host yet: it is asked again, as an enrollment may bring it
         let Some(host) = host else { continue };

@@ -660,7 +660,8 @@ pub struct CatalogJobs {
     inner: Arc<Mutex<HashMap<String, Job>>>,
     pairs: Arc<Mutex<PairLocks>>,
     /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
-    /// named by their content, so they never claim anything else.
+    /// named by their content, so they never claim anything else. `id@host` is a tombstone whose
+    /// holder is where its claim leaves it.
     claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     /// Manifests this process has read as corrupt, by repository. That tells of one read only, so
     /// they are read again, outside the limit of claims.
@@ -1042,9 +1043,9 @@ async fn drop_tombstone(state: &AppState, repository_id: &str, id: &str) -> anyh
     Ok(())
 }
 
-/// Whether the listing may only have missed a manifest that is or may be a base backup: it keeps
-/// holding WAL until the store itself says there is no object. A listing that missed one may miss
-/// any, so the run then knows of a gap.
+/// Whether the listing may only have missed a manifest that is or may be a base backup, as that
+/// of any tombstone may be where there is WAL: it keeps holding WAL until the store itself says
+/// there is no object. A listing that missed one may miss any, so the run then knows of a gap.
 async fn missed_by_listing(
     state: &AppState,
     repository_id: &str,
@@ -1055,7 +1056,9 @@ async fn missed_by_listing(
         "SELECT 1 FROM pg_base_backups WHERE repository_id = $1 AND snapshot_id = $2 \
          UNION ALL SELECT 1 FROM snapshots WHERE repository_id = $1 AND id = $2 \
          AND (source_ref LIKE 'postgres-cluster/%' OR (job_id IS NULL AND verified_at IS NULL \
-         AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1))) LIMIT 1",
+         AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1))) \
+         UNION ALL SELECT 1 FROM snapshot_tombstones t WHERE t.repository_id = $1 AND t.id = $2 \
+         AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1) LIMIT 1",
     )
     .bind(repository_id)
     .bind(id)

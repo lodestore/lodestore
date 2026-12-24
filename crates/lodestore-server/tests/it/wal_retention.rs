@@ -724,6 +724,7 @@ async fn wal_retention_nothing_goes_while_something_is_unknown() {
                 }
                 other => panic!("{other}"),
             };
+            common::store_rows(&two.pg.ts).await;
             let pg = &two.pg;
 
             let plan = plan_of(pg).await;
@@ -911,6 +912,7 @@ async fn wal_retention_other_streams_and_unread_batches_do_not_move_the_boundary
         )
         .await;
 
+        common::store_rows(&two.pg.ts).await;
         holds_from_segment_3(&two, &case).await;
 
         let left = wal_ids(&two.pg).await;
@@ -1664,7 +1666,9 @@ async fn wal_retention_a_claim_that_cannot_be_read_holds_until_it_is_read_once()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_retention_one_sync_reads_a_limit_of_claims() {
     for backend in backends() {
-        let stand = stored(&backend).await;
+        let mut stand = stored(&backend).await;
+        // a background sync would read some of the claims first, and leave fewer than the limit
+        stand.env.pg.ts.halt().await;
         let env = &stand.env;
         let name = backend.name();
         let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
@@ -1732,6 +1736,11 @@ async fn wal_retention_a_base_the_listing_misses_stays_until_the_store_says_it_i
         std::fs::remove_file(root.join("snapshots").join(batch)).unwrap();
         sql(ts, "UPDATE snapshots SET received_at = 1000", &[]).await;
 
+        let incomplete = WalHold::Unknown {
+            why: WalUnknown::CatalogSync,
+            snapshot: None,
+        };
+
         // a listing of the local store leaves links out, and a look at the key follows them
         std::fs::rename(&manifest, &aside).unwrap();
         std::os::unix::fs::symlink(&aside, &manifest).unwrap();
@@ -1742,11 +1751,7 @@ async fn wal_retention_a_base_the_listing_misses_stays_until_the_store_says_it_i
             "[{name}]"
         );
         assert_eq!(count(ts, "snapshots", "id", batch).await, 0, "[{name}]");
-        assert_eq!(
-            plan_of(&env.pg).await.hold,
-            from_segment_3(&stand),
-            "[{name}]"
-        );
+        assert_eq!(plan_of(&env.pg).await.hold, incomplete, "[{name}]");
 
         std::fs::remove_file(&manifest).unwrap();
         std::os::unix::fs::symlink(&manifest, &manifest).unwrap();
@@ -1756,11 +1761,7 @@ async fn wal_retention_a_base_the_listing_misses_stays_until_the_store_says_it_i
             1,
             "[{name}]"
         );
-        assert_eq!(
-            plan_of(&env.pg).await.hold,
-            from_segment_3(&stand),
-            "[{name}]"
-        );
+        assert_eq!(plan_of(&env.pg).await.hold, incomplete, "[{name}]");
 
         std::fs::remove_file(&manifest).unwrap();
         sync_repository(ts.state(), repo).await.unwrap();

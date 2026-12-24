@@ -85,6 +85,7 @@ pub struct TestServer {
     pub dir: TempDir,
     pub config: Config,
     handle: Option<ServerHandle>,
+    halted: Option<AppState>,
 }
 
 async fn bind(addr: SocketAddr) -> TcpListener {
@@ -144,6 +145,7 @@ impl TestServer {
             dir,
             config,
             handle: Some(handle),
+            halted: None,
         }
     }
 
@@ -168,8 +170,19 @@ impl TestServer {
         }
     }
 
+    /// Stops the listeners and every background task and keeps the state, for a test that has
+    /// to be the only one to sync.
+    pub async fn halt(&mut self) {
+        let handle = self.handle.take().expect("server is running");
+        self.halted = Some(handle.state().clone());
+        handle.shutdown().await;
+    }
+
     pub fn state(&self) -> &AppState {
-        self.handle.as_ref().expect("server is running").state()
+        match &self.handle {
+            Some(handle) => handle.state(),
+            None => self.halted.as_ref().expect("server is running"),
+        }
     }
 
     pub fn rest_url(&self) -> String {
