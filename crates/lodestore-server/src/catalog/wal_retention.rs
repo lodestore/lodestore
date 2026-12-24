@@ -106,11 +106,17 @@ pub struct WalBatch {
     /// False also for a batch the server has not read.
     pub all_numbered: bool,
     pub has_history: bool,
+    /// Marked, by the anomaly detector or a person: kept until a person deletes it.
+    pub suspicious: bool,
 }
 
-/// Whether no file of the batch is at or after segment `boundary`.
+/// Whether retention may forget the batch: no file of it is at or after segment `boundary`, and
+/// it is not marked.
 pub fn free_below(batch: &WalBatch, boundary: u64) -> bool {
-    batch.all_numbered && !batch.has_history && batch.last_segno.is_some_and(|last| last < boundary)
+    batch.all_numbered
+        && !batch.has_history
+        && !batch.suspicious
+        && batch.last_segno.is_some_and(|last| last < boundary)
 }
 
 /// What a plan of retention says of the WAL of one cluster.
@@ -340,10 +346,31 @@ fn batch_of(id: String, row: &sqlx::any::AnyRow) -> anyhow::Result<WalBatch> {
             .transpose()?,
         all_numbered: row.try_get::<i64, _>("files")? == row.try_get::<i64, _>("numbered")?,
         has_history: row.try_get::<i64, _>("histories")? != 0,
+        suspicious: false,
     })
 }
 
-/// One batch by its own rows; `None` when the server has read none of its files.
+/// The WAL batches of a stream that are marked suspicious.
+async fn marked_batches(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<HashSet<String>> {
+    let rows = sqlx::query(
+        "SELECT id FROM snapshots WHERE repository_id = $1 AND host_id = $2 AND source_ref = $3 \
+         AND suspicious = 1",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(format!("postgres-wal/{sysid}"))
+    .fetch_all(&state.db.pool)
+    .await?;
+    rows.iter().map(|row| Ok(row.try_get("id")?)).collect()
+}
+
+/// One batch by its own rows; `None` when the server has read none of its files. The mark is not
+/// read: this is for a delete a person asks for, which a mark does not stop.
 pub async fn wal_batch(
     state: &AppState,
     repository_id: &str,
@@ -397,7 +424,12 @@ pub async fn wal_batches(
             last_segno: None,
             all_numbered: false,
             has_history: false,
+            suspicious: false,
         });
+    }
+    let marked = marked_batches(state, repository_id, host_id, sysid).await?;
+    for batch in &mut batches {
+        batch.suspicious = marked.contains(&batch.id);
     }
     Ok(batches)
 }
@@ -550,7 +582,14 @@ pub async fn forget_chunk(
     if chunk.stopped.is_some() {
         return Ok(chunk);
     }
-    for (id, outcome) in forget_ids(state, source, repository_id, ids).await? {
+    // one may have been marked since the plan was made
+    let marked = marked_batches(state, repository_id, host_id, sysid).await?;
+    let ids: Vec<String> = ids
+        .iter()
+        .filter(|id| !marked.contains(*id))
+        .cloned()
+        .collect();
+    for (id, outcome) in forget_ids(state, source, repository_id, &ids).await? {
         match outcome {
             ForgetOutcome::Deleted => chunk.forgot.push(id),
             ForgetOutcome::Blocked { reason }
