@@ -65,7 +65,10 @@ fn policy(retention: &str) -> BackupPolicy {
 
 impl Instances {
     async fn start(backend: &Backend, hosts: &[&str]) -> Instances {
-        let ts = TestServer::start(backend).await;
+        Instances::on(TestServer::start(backend).await, hosts).await
+    }
+
+    async fn on(ts: TestServer, hosts: &[&str]) -> Instances {
         let repo = ts.create_local_repository("main").await;
         for host in hosts {
             common::seed_agent(&ts, &repo, host, "[]").await;
@@ -610,15 +613,32 @@ impl Instances {
     /// Timeline 1 with base backups in segments 3 and 4 before the fork of [`Self::timeline_2`]
     /// and in 9, 10 and 11 after it; returns their ids.
     async fn five_bases(&mut self) -> Vec<String> {
-        let starts = [3, 4, 9, 10, 11];
-        self.pg_wal("h1", 1, &(3..=12).collect::<Vec<_>>(), &starts)
+        self.bases_at(&[3, 4, 9, 10, 11]).await
+    }
+
+    /// Timeline 1 up to segment 12 with a base backup in each of `starts`, a day apart.
+    async fn bases_at(&mut self, starts: &[u64]) -> Vec<String> {
+        self.pg_wal("h1", 1, &(3..=12).collect::<Vec<_>>(), starts)
             .await;
         let mut bases = Vec::new();
-        for (day, segno) in starts.into_iter().enumerate() {
+        for (day, &segno) in starts.iter().enumerate() {
             let at = T0 + i64::try_from(day).unwrap() * DAY_MS;
             bases.push(self.pg_base("h1", at, segno, 1, true).await);
         }
         bases
+    }
+
+    /// Returns once a retention has read the window of the stream.
+    async fn window_read(&self) {
+        let pool = &self.ts.state().db.pool;
+        let read = common::wait_until(Duration::from_secs(30), async || {
+            sqlx::query("SELECT 1 FROM pg_windows")
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                .is_some()
+        });
+        assert!(read.await, "retention did not read the window");
     }
 
     async fn kept(&self, plan: &BTreeMap<String, Vec<Planned>>, host: &str, id: &str) -> bool {
@@ -981,31 +1001,156 @@ async fn retention_instances_a_base_is_checked_again_right_before_it_goes() {
     for backend in backends() {
         let mut inst = Instances::start(&backend, &["h1"]).await;
         let name = backend.name();
+        // two are the floor, and of the two that go the one timeline 2 needs goes first
+        let bases = inst.bases_at(&[3, 4, 9, 10]).await;
+        let rules = policy("    keepLast: 1\n");
+        let state = inst.ts.state().clone();
+
+        let locks = repo_locks(&inst.repo);
+        let held = locks.bases.write().await;
+        let run = tokio::spawn(async move {
+            run_for_pair(&state, &rules, "h1", "no-such-job")
+                .await
+                .unwrap()
+        });
+        inst.window_read().await;
+        inst.timeline_2().await;
+        drop(held);
+
+        assert_eq!(run.await.unwrap().forgot, 1, "[{name}]");
+        let left = inst.cluster_ids("h1").await;
+        assert_eq!(left, bases[1..], "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_timeline_between_two_deletes_is_seen() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        // they go in the order 9, 4, 3
         let bases = inst.five_bases().await;
         let rules = policy("    keepLast: 1\n");
         let state = inst.ts.state().clone();
 
         let locks = repo_locks(&inst.repo);
         let held = locks.bases.write().await;
-        let run = tokio::spawn({
-            let state = state.clone();
-            async move { run_for_pair(&state, &rules, "h1", "no-such-job").await }
-        });
-        let read = common::wait_until(Duration::from_secs(30), async || {
-            sqlx::query("SELECT 1 FROM pg_windows")
-                .fetch_optional(&state.db.pool)
+        let run = tokio::spawn(async move {
+            run_for_pair(&state, &rules, "h1", "no-such-job")
                 .await
                 .unwrap()
-                .is_some()
         });
-        assert!(read.await, "[{name}] retention did not read the window");
-        inst.timeline_2().await;
+        inst.window_read().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // the lock is fair: queued behind the first delete and before the second
+        let mut second = Box::pin(locks.bases.write());
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .expect_err("the lock is held");
         drop(held);
-        run.await.unwrap().unwrap();
+        let between = second.await;
+        assert_eq!(inst.cluster_ids("h1").await.len(), 4, "[{name}]");
+        inst.timeline_2().await;
+        drop(between);
 
+        run.await.unwrap();
         let left = inst.cluster_ids("h1").await;
-        assert!(left.contains(&bases[1]), "[{name}] {left:?}");
-        assert!(left.len() < bases.len(), "[{name}] {left:?}");
+        assert_eq!(left, [&bases[1..2], &bases[3..]].concat(), "[{name}]");
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_what_moves_no_version_is_seen_under_the_lock() {
+    for backend in backends() {
+        for unread in [true, false] {
+            let mut inst = Instances::start(&backend, &["h1"]).await;
+            let case = format!("[{}] unread: {unread}", backend.name());
+            let bases = inst.bases_at(&[3, 4, 9, 10]).await;
+            let rules = policy("    keepLast: 1\n");
+            let state = inst.ts.state().clone();
+
+            let locks = repo_locks(&inst.repo);
+            let held = locks.bases.write().await;
+            let mut run = tokio::spawn(async move {
+                run_for_pair(&state, &rules, "h1", "no-such-job")
+                    .await
+                    .unwrap()
+            });
+            inst.window_read().await;
+            let sync = if unread {
+                inst.seed_row("h1", WAL, T0).await;
+                None
+            } else {
+                Some(inst.ts.state().catalog.hold(&inst.repo).await)
+            };
+            drop(held);
+            if let Some(sync) = sync {
+                // the WAL pass at the end of the run waits for the sync
+                let early = tokio::time::timeout(Duration::from_secs(2), &mut run).await;
+                assert!(early.is_err(), "{case}: the run did not wait for the sync");
+                assert_eq!(inst.cluster_ids("h1").await, bases, "{case}");
+                sync.release(0);
+            }
+
+            assert_eq!(run.await.unwrap().forgot, 0, "{case}");
+            assert_eq!(inst.cluster_ids("h1").await, bases, "{case}");
+            inst.ts.stop().await;
+        }
+    }
+}
+
+/// Every computation of a window writes its row, so triggers count them.
+async fn count_window_writes(backend: &Backend, inst: &Instances) {
+    let statements: &[&str] = match backend {
+        Backend::Sqlite => &[
+            "CREATE TABLE window_writes (n INTEGER)",
+            "CREATE TRIGGER window_inserted AFTER INSERT ON pg_windows \
+             BEGIN INSERT INTO window_writes VALUES (1); END",
+            "CREATE TRIGGER window_updated AFTER UPDATE ON pg_windows \
+             BEGIN INSERT INTO window_writes VALUES (1); END",
+        ],
+        Backend::Postgres(_) => &[
+            "CREATE TABLE window_writes (n INTEGER)",
+            "CREATE FUNCTION count_window() RETURNS trigger LANGUAGE plpgsql \
+             AS 'BEGIN INSERT INTO window_writes VALUES (1); RETURN NEW; END'",
+            "CREATE TRIGGER window_written AFTER INSERT OR UPDATE ON pg_windows \
+             FOR EACH ROW EXECUTE FUNCTION count_window()",
+        ],
+    };
+    for &statement in statements {
+        sqlx::query(statement)
+            .execute(&inst.ts.state().db.pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_the_window_is_computed_again_only_when_the_facts_move() {
+    for backend in backends() {
+        // the alerts compute windows on their tick
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let mut inst = Instances::on(ts, &["h1"]).await;
+        let name = backend.name();
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3])
+            .await;
+        for day in 0..7 {
+            inst.pg_base("h1", T0 + day * DAY_MS, 3, 1, true).await;
+        }
+        count_window_writes(&backend, &inst).await;
+
+        let outcome = inst.run(&policy("    keepLast: 1\n"), "h1").await;
+
+        assert_eq!(outcome.forgot, 5, "[{name}]");
+        let computed: i64 = sqlx::query("SELECT COUNT(*) AS n FROM window_writes")
+            .fetch_one(&inst.ts.state().db.pool)
+            .await
+            .unwrap()
+            .get("n");
+        // one for the marks, one to refresh the window after the deletes
+        assert_eq!(computed, 2, "[{name}]");
         inst.ts.stop().await;
     }
 }
@@ -1201,7 +1346,11 @@ async fn retention_instances_a_base_the_storage_keeps_goes_on_holding_its_wal() 
             .await
             .unwrap();
 
-        assert_eq!(inst.cluster_ids("h1").await, [newer.clone()], "[{name}]");
+        assert_eq!(
+            inst.cluster_ids("h1").await,
+            std::slice::from_ref(&newer),
+            "[{name}]"
+        );
         for (table, column, n) in [
             ("snapshot_tombstones", "id", 1),
             ("pg_facts", "snapshot_id", 0),

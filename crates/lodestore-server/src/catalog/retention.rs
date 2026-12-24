@@ -279,6 +279,36 @@ pub(super) async fn all_read(
     }
 }
 
+fn sysid_of(row: &PairRow) -> Option<u64> {
+    SourceKey::parse(&row.source_ref)
+        .ok()
+        .as_ref()
+        .and_then(super::pg_chain::stream_sysid)
+}
+
+/// The facts version of each stream with a base among `rows`; a stream it can't be read of has
+/// none.
+async fn stream_versions(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    rows: &[PairRow],
+) -> BTreeMap<u64, i64> {
+    let streams: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| is_pg_base(r))
+        .filter_map(sysid_of)
+        .collect();
+    let mut versions = BTreeMap::new();
+    for sysid in streams {
+        let version = super::pg_chain::stream_version(state, repository_id, host_id, sysid).await;
+        if let Ok(version) = version {
+            versions.insert(sysid, version);
+        }
+    }
+    versions
+}
+
 /// Sets `pg_keep` of every base backup row from the window of its stream. A stream whose window
 /// cannot be had, or does not show all the server has, keeps all its bases.
 async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow]) {
@@ -289,11 +319,7 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
         .filter(|(_, row)| is_pg_base(row))
     {
         row.pg_keep = Some(PgBaseKeep::NotRestorable);
-        let sysid = SourceKey::parse(&row.source_ref)
-            .ok()
-            .as_ref()
-            .and_then(super::pg_chain::stream_sysid);
-        if let Some(sysid) = sysid {
+        if let Some(sysid) = sysid_of(row) {
             streams
                 .entry((row.host_id.clone(), sysid))
                 .or_default()
@@ -550,6 +576,15 @@ pub async fn forget_snapshot(
     } else {
         None
     };
+    forget_locked(state, repository_id, hex).await
+}
+
+/// [`forget_snapshot`] under its lock: the caller holds `bases` for a base backup.
+async fn forget_locked(
+    state: &AppState,
+    repository_id: &str,
+    hex: String,
+) -> anyhow::Result<ForgetOutcome> {
     if let Some(job) = pitr_using(state, repository_id, &hex).await? {
         return Ok(ForgetOutcome::Refused {
             code: SNAPSHOT_IN_USE,
@@ -835,7 +870,10 @@ pub async fn run_for_pair(
         rules.include_stdin,
     )
     .await?;
+    // read before the marks, so that a change between the two shows
+    let mut versions = stream_versions(state, &repository_id, host_id, &rows).await;
     mark_pg_keep(state, &repository_id, &mut rows).await;
+    let locks = repo_locks(&repository_id);
     let refs: Vec<&PairRow> = rows.iter().collect();
     let mut outcome = PairOutcome::default();
     if times_unconfirmed(&refs) {
@@ -861,20 +899,42 @@ pub async fn run_for_pair(
         let base_of = rows
             .iter()
             .find(|r| r.candidate.id == *id && is_pg_base(r))
-            .and_then(|r| SourceKey::parse(&r.source_ref).ok())
-            .as_ref()
-            .and_then(super::pg_chain::stream_sysid);
-        if base_of.is_some() {
+            .and_then(sysid_of);
+        let result = if let Some(sysid) = base_of {
+            // held until the delete: no restore of this base is queued in between
+            let _bases = locks.bases.read().await;
             // a sync or a check may have told of a timeline that needs this base since
-            mark_pg_keep(state, &repository_id, &mut rows).await;
+            let version =
+                super::pg_chain::stream_version(state, &repository_id, host_id, sysid).await;
+            let same = version.is_ok_and(|v| versions.get(&sysid) == Some(&v));
+            if !same
+                || all_read(state, &repository_id, host_id, sysid)
+                    .await
+                    .is_some()
+            {
+                versions = stream_versions(state, &repository_id, host_id, &rows).await;
+                mark_pg_keep(state, &repository_id, &mut rows).await;
+            }
             let free = |r: &PairRow| r.pg_keep == Some(PgBaseKeep::Restorable);
             if !rows.iter().any(|r| r.candidate.id == *id && free(r)) {
                 tracing::info!(host_id, snapshot = %id, "a base backup is needed by now and is kept");
                 outcome.kept += 1;
                 continue;
             }
-        }
-        match forget_snapshot(state, &repository_id, id).await {
+            let result = forget_locked(state, &repository_id, id.clone()).await;
+            // our own delete moves the version by one; anything else marks again
+            if matches!(
+                result,
+                Ok(ForgetOutcome::Deleted | ForgetOutcome::Blocked { .. })
+            ) && let Some(version) = versions.get_mut(&sysid)
+            {
+                *version += 1;
+            }
+            result
+        } else {
+            forget_snapshot(state, &repository_id, id).await
+        };
+        match result {
             Ok(ForgetOutcome::Deleted) => {
                 changed.extend(base_of);
                 outcome.forgot += 1;
@@ -923,8 +983,7 @@ pub async fn run_for_pair(
     let streams: BTreeSet<u64> = rows
         .iter()
         .filter(|r| is_pg_base(r) || is_wal(r))
-        .filter_map(|r| SourceKey::parse(&r.source_ref).ok())
-        .filter_map(|key| super::pg_chain::stream_sysid(&key))
+        .filter_map(sysid_of)
         .collect();
     for sysid in streams {
         match forget_wal(state, &repository_id, host_id, sysid, Some(job_id)).await {
