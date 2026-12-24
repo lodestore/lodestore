@@ -150,11 +150,6 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
         .transpose()?;
 
     let router = api::router(state.clone());
-    let router = if state.config.demo_mode {
-        router
-    } else {
-        router.merge(metrics::router(state.clone()))
-    };
     let rest_stop = stop.clone();
     let rest = tokio::spawn(serve::serve_http(listeners.rest, router, rest_stop));
     let grpc = tokio::spawn(grpc::serve(state.clone(), listeners.grpc, stop.clone()));

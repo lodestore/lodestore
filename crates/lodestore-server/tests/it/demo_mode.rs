@@ -373,6 +373,62 @@ async fn head_and_wrong_methods_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn demo_reaches_routes_outside_the_api() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = demo_server(&backend).await;
+        let visitor = Visitor::demo(&ts).await;
+
+        for method in [Method::GET, Method::HEAD] {
+            for client in [reqwest::Client::new(), bearer_client("x")] {
+                let response = client
+                    .request(method.clone(), format!("{}/healthz", ts.rest_url()))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "[{name}] {method} /healthz");
+            }
+        }
+        for path in [
+            "/install.sh",
+            "/install/agent/x",
+            "/api/docs",
+            "/api/docs/scalar-1.74.0.js",
+            "/api/docs/init.js",
+            "/api/v1/openapi.json",
+        ] {
+            let reply = visitor.get(path).await;
+            assert_ne!(
+                reply.code().as_deref(),
+                Some("demo_mode"),
+                "[{name}] {path}"
+            );
+        }
+        let metrics = visitor.get("/metrics").await;
+        assert!(
+            !metrics.text.contains("# TYPE"),
+            "[{name}] {}",
+            metrics.text
+        );
+
+        let refused = visitor.post("/api/v1/tokens", json!({})).await;
+        assert_eq!(refused.code().as_deref(), Some("demo_mode"), "[{name}]");
+        assert_eq!(refused.headers["cache-control"], "no-store", "[{name}]");
+        let channels = visitor.get(CHANNELS).await;
+        assert_eq!(channels.headers["cache-control"], "no-store", "[{name}]");
+
+        assert_eq!(visitor.get("/api/v1/tokens").await.status, 200, "[{name}]");
+        let targets = visitor
+            .get("/api/v1/restore/guest-targets?snapshot_id=x")
+            .await;
+        assert_eq!(targets.status, 404, "[{name}] {}", targets.text);
+        let preview = visitor.get("/api/v1/restore/snapshots/x/container").await;
+        assert_eq!(preview.status, 404, "[{name}] {}", preview.text);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flag_off_leaves_routes_alone() {
     for backend in backends() {
         let ts = plain_server(&backend).await;

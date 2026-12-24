@@ -7,6 +7,7 @@ use lodestore_format::index::hex32;
 use lodestore_format::repo::Repository;
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::auth::tokens::Scope;
 use lodestore_server::catalog::ingest_snapshot;
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
@@ -408,6 +409,83 @@ async fn tokens_unknown_stored_scope_is_skipped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_scope_route_refuses_every_token() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let base = ts.rest_url();
+        assert_eq!(
+            api.get("/api/v1/tokens").await.status(),
+            200,
+            "[{name}] admin"
+        );
+
+        let every: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
+        let created = create(&api, "all", &every, Value::Null).await;
+        let token = bearer_client(created["token"].as_str().unwrap());
+        let refused = send(&token, &base, "GET", "/api/v1/tokens").await;
+        assert_eq!(refused.status(), 403, "[{name}] token");
+        assert_eq!(refused.headers()["cache-control"], "no-store", "[{name}]");
+        assert_eq!(
+            error_of(refused).await,
+            (
+                "forbidden".to_string(),
+                "An API token cannot hold the tokens:read scope. Sign in to do this.".to_string()
+            ),
+            "[{name}]"
+        );
+        assert!(
+            list(&api, "").await[0]["last_used_at"].is_null(),
+            "[{name}] a refusal is not a use"
+        );
+
+        let anonymous = send(&Client::new(), &base, "GET", "/api/v1/tokens").await;
+        assert_eq!(anonymous.status(), 401, "[{name}] anonymous");
+        let unknown = send(
+            &bearer_client("lsk_unknown"),
+            &base,
+            "GET",
+            "/api/v1/tokens",
+        )
+        .await;
+        assert_eq!(unknown.status(), 401, "[{name}] unknown token");
+        let id = created["item"]["id"].as_str().unwrap();
+        api.post(&format!("/api/v1/tokens/{id}/revoke"), &json!({}))
+            .await;
+        let revoked = send(&token, &base, "GET", "/api/v1/tokens").await;
+        assert_eq!(revoked.status(), 401, "[{name}] revoked token");
+
+        let head = Client::new()
+            .head(format!("{base}/api/v1/tokens"))
+            .header("cookie", api.cookie())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200, "[{name}] HEAD");
+
+        let targets = "/api/v1/restore/guest-targets?snapshot_id=x";
+        let others: Vec<&str> = every
+            .iter()
+            .copied()
+            .filter(|s| !s.starts_with("restore:guest"))
+            .collect();
+        let without = bearer_client(&ts.issue_token(&others).await);
+        let refused = send(&without, &base, "GET", targets).await;
+        assert_eq!(refused.status(), 403, "[{name}] {targets}");
+        assert_eq!(
+            error_of(refused).await.1,
+            "The token needs the restore:guest or restore:guest-in-place scope.",
+            "[{name}]"
+        );
+        let with = bearer_client(&ts.issue_token(&["restore:guest"]).await);
+        let found = send(&with, &base, "GET", targets).await;
+        assert_eq!(found.status(), 404, "[{name}] past the scope check");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tokens_session_only_routes() {
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
@@ -429,9 +507,14 @@ async fn tokens_session_only_routes() {
             ("POST", "/api/v1/auth/logout"),
         ] {
             let response = send(&all, &base, method, path).await;
+            let want = if (method, path) == ("GET", "/api/v1/tokens") {
+                403
+            } else {
+                401
+            };
             assert_eq!(
                 response.status(),
-                401,
+                want,
                 "{method} {path} [{}]",
                 backend.name()
             );

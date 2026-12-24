@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use axum::Json;
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderValue, StatusCode};
@@ -11,12 +9,9 @@ use utoipa::ToSchema;
 pub enum ApiError {
     #[error("authentication required")]
     Unauthorized,
-    #[error("forbidden")]
-    Forbidden,
-    #[error("The token needs the {0} scope.")]
-    MissingScope(&'static str),
-    #[error("The token needs the {0} scope to {1}.")]
-    MissingScopeFor(&'static str, Cow<'static, str>),
+    /// The caller lacks a right; the text names it.
+    #[error("{0}")]
+    Forbidden(String),
     #[error("Enter your password again to continue.")]
     StepUpRequired,
     #[error("CSRF check failed")]
@@ -67,10 +62,7 @@ impl ApiError {
     fn parts(&self) -> (StatusCode, &'static str) {
         match self {
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
-            ApiError::MissingScope(_) | ApiError::MissingScopeFor(..) => {
-                (StatusCode::FORBIDDEN, "forbidden")
-            }
+            ApiError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             ApiError::StepUpRequired => (StatusCode::FORBIDDEN, "step_up_required"),
             ApiError::Csrf => (StatusCode::FORBIDDEN, "csrf"),
             ApiError::SetupRequired => (StatusCode::CONFLICT, "setup_required"),

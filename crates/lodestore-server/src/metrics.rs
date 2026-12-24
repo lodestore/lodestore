@@ -884,10 +884,9 @@ async fn respond(state: &AppState) -> Result<Response, ApiError> {
         .into_response())
 }
 
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/metrics", get(scrape))
-        .with_state(state)
+/// For the REST listener, where `access::guard` asks for `metrics:read`.
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/metrics", get(scrape))
 }
 
 pub fn open_router(state: AppState) -> Router {

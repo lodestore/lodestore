@@ -6055,7 +6055,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "restore:preview"
+            ]
           },
           {
             "bearer": [
@@ -6285,7 +6287,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "restore:preview"
+            ]
           },
           {
             "bearer": [
@@ -7810,12 +7814,24 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "An API token cannot hold the `tokens:read` scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "tokens:read"
+            ]
           }
         ]
       },
