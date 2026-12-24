@@ -946,8 +946,8 @@ async fn link_outcome(
                 Some(LinkRefused::Foreign) => Err(Expect::Foreign),
                 Some(LinkRefused::Policy { .. }) => Err(Expect::Policy),
                 Some(LinkRefused::Stream { .. }) => Err(Expect::Stream),
-                Some(LinkRefused::Source) => {
-                    panic!("an unexpected malformed-source refusal: {error:#}")
+                Some(LinkRefused::Source | LinkRefused::OtherSource) => {
+                    panic!("an unexpected source refusal: {error:#}")
                 }
                 None => panic!("not a refusal: {error:#}"),
             }
@@ -1144,14 +1144,15 @@ async fn source_job(ts: &TestServer, id: &str, host: &str, job: &JobSource) {
 
 type BoundRow = (Option<String>, String, String, Option<String>, bool);
 
+/// Whether the link was refused for the source of the manifest, and the row there is after it.
 async fn linked_row(
     ts: &TestServer,
     repo: &str,
     host: &str,
     snapshot: &str,
     job: &str,
-) -> BoundRow {
-    ingest_snapshot(
+) -> (bool, Option<BoundRow>) {
+    let linked = ingest_snapshot(
         ts.state(),
         repo,
         snapshot,
@@ -1160,25 +1161,36 @@ async fn linked_row(
             host_id: host,
         }),
     )
-    .await
-    .unwrap();
+    .await;
+    if let Err(error) = &linked {
+        assert!(
+            matches!(
+                error.downcast_ref::<LinkRefused>(),
+                Some(LinkRefused::OtherSource)
+            ),
+            "{error:#}"
+        );
+    }
     let row = sqlx::query(
         "SELECT job_id, source_type, source_ref, source_label, verified_at FROM snapshots \
          WHERE id = $1",
     )
     .bind(snapshot)
-    .fetch_one(&ts.state().db.pool)
+    .fetch_optional(&ts.state().db.pool)
     .await
-    .unwrap();
-    (
-        row.try_get("job_id").unwrap(),
-        row.try_get("source_type").unwrap(),
-        row.try_get("source_ref").unwrap(),
-        row.try_get("source_label").unwrap(),
-        row.try_get::<Option<i64>, _>("verified_at")
-            .unwrap()
-            .is_some(),
-    )
+    .unwrap()
+    .map(|row| {
+        (
+            row.try_get("job_id").unwrap(),
+            row.try_get("source_type").unwrap(),
+            row.try_get("source_ref").unwrap(),
+            row.try_get("source_label").unwrap(),
+            row.try_get::<Option<i64>, _>("verified_at")
+                .unwrap()
+                .is_some(),
+        )
+    });
+    (linked.is_err(), row)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1220,27 +1232,37 @@ async fn catalog_source_binding_same_on_both_paths() {
             source_job(&ts, &known_job, &host, job).await;
             source_job(&ts, &fresh_job, &host, job).await;
             let (kind_name, key, label) = expected_row(job);
-            let want = |job_id: &str| -> BoundRow {
-                (
+            // the link asks what the check of a backup asks of the manifest
+            let named = source::decode(claim_for(*kind, job, other).as_ref())
+                .is_ok_and(|(named, _)| named.as_str() == job.0);
+            let want = |job_id: &str| {
+                let row = (
                     Some(job_id.to_string()),
                     kind_name.clone(),
                     key.clone(),
                     label.clone(),
                     false,
-                )
+                );
+                (false, Some(row))
+            };
+            // a refused link leaves the row the sync made, and makes none
+            let unlinked: BoundRow = (None, "files".into(), String::new(), None, false);
+            let (link_wants, insert_wants) = if named {
+                (want(&known_job), want(&fresh_job))
+            } else {
+                ((true, Some(unlinked)), (true, None))
             };
 
             let by_link = linked_row(&ts, &repo, &host, &known[n], &known_job).await;
             let by_insert = linked_row(&ts, &repo, &host, &fresh, &fresh_job).await;
 
             let describe = format!(
-                "[{}] case {n}: job {job:?}, claim {:?}\n  link:   {by_link:?}\n  insert: {by_insert:?}\n  want:   {:?}",
+                "[{}] case {n}: job {job:?}, claim {:?}\n  link:   {by_link:?}\n  insert: {by_insert:?}",
                 backend.name(),
                 claim_for(*kind, job, other),
-                want("<job>"),
             );
-            assert_eq!(by_link, want(&known_job), "{describe}");
-            assert_eq!(by_insert, want(&fresh_job), "{describe}");
+            assert_eq!(by_link, link_wants, "{describe}");
+            assert_eq!(by_insert, insert_wants, "{describe}");
         }
         ts.stop().await;
     }

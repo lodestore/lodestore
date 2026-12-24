@@ -1,21 +1,28 @@
 //! What the catalog does not know about the bucket, and who a base backup belongs to: the holders
 //! of the WAL that retention reads.
 
+use crate::common::fake_agent::Fake;
 use crate::common::{TestServer, backends};
+use crate::db_jobs::{
+    PG_CAPABILITY, PHYSICAL_CAPABILITY, facts, postgres, seed_facts, seed_policy,
+};
 use crate::gc_support::PASSWORD;
 use crate::pg_pitr_plan::{Env, backup_file_of, batch, env, segments};
 use crate::pg_window::{SYSID, start_in};
+use crate::wal_jobs::{send_created, send_finished, verdict};
 use crate::wal_retention::put_manifest;
 
 use std::collections::BTreeSet;
 
 use lodestore_format::repo::Repository;
-use lodestore_format::store::BlobStore;
+use lodestore_format::snapshot::{seal_snapshot, snapshot_object_key};
+use lodestore_format::store::{BlobStore, put_named};
+use lodestore_proto::agent::v1::JobOutcome;
 use lodestore_server::catalog::retention::bury;
-use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
     WalHold, WalUnknown, forget_wal, hold_with_unread_label, wal_plan,
 };
+use lodestore_server::catalog::{JobLink, ingest_snapshot, sync_repository};
 use lodestore_server::db::now_ms;
 use sqlx::Row;
 
@@ -136,7 +143,7 @@ fn from_segment_3(stand: &Stand) -> WalHold {
 }
 
 use lodestore_format::crypto::Entropy;
-use lodestore_format::index::parse_hex32;
+use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::pb;
 
 /// A signature of the server: the base backup `id` is of `host`.
@@ -723,6 +730,226 @@ async fn wal_retention_catalog_a_manifest_excluded_from_cleanup_stops_nothing() 
                 "UPDATE gc_quarantine SET confirmed_at = 2, confirmed_by = 'admin' \
                  WHERE snapshot_id = $1",
                 &[&id],
+            )
+            .await;
+
+            assert_eq!(pass_of(env).await, stand.batches[..2], "{case}");
+            assert_eq!(hold_of(env).await, from_segment_3(&stand), "{case}");
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}
+
+/// A job of WAL batches that already ended.
+async fn wal_job(env: &Env, id: &str) {
+    sql(
+        &env.pg.ts,
+        "INSERT INTO jobs (id, host_id, source, source_ref, state, spec, queued_at, kind) \
+         VALUES ($1, $2, 'wal', $3, 'succeeded', '', 1, 'backup')",
+        &[id, &env.pg.host.id, &format!("postgres-wal/{SYSID}")],
+    )
+    .await;
+}
+
+/// What a link may change of a row; `None` without a row.
+async fn row_of(ts: &TestServer, id: &str) -> Option<String> {
+    let statement = "SELECT COALESCE(job_id, '-') || ' ' || COALESCE(host_id, '-') || ' ' \
+                     || source_type || ' ' || source_ref || ' ' || COALESCE(verified_by, '-') \
+                     FROM snapshots WHERE id = $1";
+    text_of(ts, statement, id).await
+}
+
+/// `signed`: the server signed the base backup; `synced`: a sync saw it before the job named it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_wal_job_cannot_take_a_base_backup() {
+    for backend in backends() {
+        for (signed, synced) in [(false, false), (true, false), (true, true), (false, true)] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] signed: {signed}, synced: {synced}", backend.name());
+            let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+            let base = put_manifest(&env.store, host, &cluster()).await;
+            if signed {
+                sign_base(&env.store, &base, host).await;
+            }
+            if synced {
+                sync_repository(ts.state(), repo).await.unwrap();
+            }
+            wal_job(env, "evil").await;
+            let before = row_of(ts, &base).await;
+            let link = JobLink {
+                job_id: "evil",
+                host_id: host,
+            };
+            let linked = ingest_snapshot(ts.state(), repo, &base, Some(link)).await;
+            let after = row_of(ts, &base).await;
+
+            assert_eq!(pass_of(env).await, Vec::<String>::new(), "{case}");
+
+            let refused = linked.expect_err(&case).to_string();
+            assert!(refused.contains("another source"), "{case}: {refused}");
+            assert_eq!(after, before, "{case}");
+            // the facts of the signed base cannot be read here: its tree is made up
+            let why = if signed {
+                unknown(WalUnknown::SnapshotsUnread, None)
+            } else {
+                unknown(WalUnknown::LabelUnread, Some(&base))
+            };
+            assert_eq!(hold_of(env).await, why, "{case}");
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}
+
+/// An older server linked whatever a job named: such a row still holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_base_bound_to_a_wal_job_still_holds() {
+    for backend in backends() {
+        let stand = stand(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, host) = (&env.pg.ts, &env.pg.host.id);
+        let base = put_manifest(&env.store, host, &cluster()).await;
+        old_row(env, &base, host, now_ms()).await;
+        sql(
+            ts,
+            "UPDATE snapshots SET job_id = 'evil', source_type = 'postgres-wal', \
+             source_ref = $2 WHERE id = $1",
+            &[&base, &format!("postgres-wal/{SYSID}")],
+        )
+        .await;
+
+        assert_eq!(pass_of(env).await, Vec::<String>::new(), "[{name}]");
+        assert_eq!(
+            hold_of(env).await,
+            unknown(WalUnknown::LabelUnread, Some(&base)),
+            "[{name}]"
+        );
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_the_finish_of_a_wal_job_cannot_take_a_base_backup() {
+    for backend in backends() {
+        let stand = stand(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host);
+        let physical = "    type: postgres\n    mode: physical\n";
+        seed_policy(ts, repo, "pgp", host, physical).await;
+        let sysid = SYSID.to_string();
+        seed_facts(ts, host, &facts(vec![postgres(&sysid, 5432, &["app"])])).await;
+        let base = put_manifest(&env.store, &host.id, &cluster()).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        let before = row_of(ts, &base).await;
+        let mut agent = Fake::connect_with(ts, host, &[PG_CAPABILITY, PHYSICAL_CAPABILITY]).await;
+
+        send_created(&agent, "evil", &format!("postgres-wal/{SYSID}")).await;
+        send_finished(&agent, "evil", JobOutcome::Succeeded, &base).await;
+        // the agent is not told to drop the files of the batch
+        assert_eq!(verdict(&mut agent, "evil").await.0, "forget", "[{name}]");
+
+        assert_eq!(row_of(ts, &base).await, before, "[{name}]");
+        assert_eq!(pass_of(env).await, Vec::<String>::new(), "[{name}]");
+        assert_eq!(
+            hold_of(env).await,
+            unknown(WalUnknown::LabelUnread, Some(&base)),
+            "[{name}]"
+        );
+        let job = "SELECT error_message FROM jobs WHERE id = $1";
+        let message = text_of(ts, job, "evil").await.unwrap_or_default();
+        assert!(message.contains("another source"), "[{name}] {message}");
+        drop(agent);
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+/// A base backup of the cluster whose source carries `meta`.
+async fn put_with_meta(env: &Env, meta: Vec<pb::SourceMeta>) -> String {
+    let repo = Repository::open(&env.store, PASSWORD).await.unwrap();
+    let keys = repo.read_keys();
+    let snapshot = pb::Snapshot {
+        hostname: b"elsewhere".to_vec(),
+        agent_id: env.pg.host.id.as_bytes().to_vec(),
+        paths: vec![b"/".to_vec()],
+        root_tree: vec![1; 32],
+        source: Some(pb::Source {
+            key: cluster(),
+            meta,
+        }),
+        ..Default::default()
+    };
+    let (id, bytes) = seal_snapshot(
+        &snapshot,
+        keys.hpke_public_key(),
+        keys.repo_id(),
+        &mut Entropy::os(),
+    )
+    .unwrap();
+    put_named(&env.store, &snapshot_object_key(&id), bytes)
+        .await
+        .unwrap();
+    hex32(&id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_manifest_that_names_a_cluster_holds_whatever_its_meta() {
+    let meta = |key: &str, value: &str| {
+        vec![pb::SourceMeta {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }]
+    };
+    for backend in backends() {
+        for meta in [
+            meta("Server-Version", "17"),
+            meta("note", &"x".repeat(300)),
+            Vec::new(),
+        ] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {meta:?}", backend.name());
+            let base = put_with_meta(env, meta).await;
+
+            assert_eq!(pass_of(env).await, Vec::<String>::new(), "{case}");
+
+            assert_eq!(
+                hold_of(env).await,
+                unknown(WalUnknown::LabelUnread, Some(&base)),
+                "{case}"
+            );
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_source_key_the_server_cannot_read_stops_the_pass() {
+    for backend in backends() {
+        for key in ["postgres-cluster-2/1", "postgres-cluster/07"] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {key}", backend.name());
+            let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+            let id = put_manifest(&env.store, &env.pg.host.id, key).await;
+
+            // it is not remembered as read, so the next run misses it too
+            for _ in 0..2 {
+                assert_eq!(pass_of(env).await, Vec::<String>::new(), "{case}");
+                assert_eq!(
+                    hold_of(env).await,
+                    unknown(WalUnknown::ManifestUnread, Some(&id)),
+                    "{case}"
+                );
+            }
+
+            sql(
+                ts,
+                "INSERT INTO gc_quarantine (repository_id, snapshot_id, object_key, reason, \
+                 confirmable, detected_at, confirmed_at, confirmed_by) \
+                 VALUES ($1, $2, $2, 'newer', 1, 1, 2, 'admin')",
+                &[repo, &id],
             )
             .await;
 

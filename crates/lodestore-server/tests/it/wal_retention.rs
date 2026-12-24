@@ -27,11 +27,15 @@ use lodestore_format::store::{BlobStore, LocalFsStore, put_named};
 use lodestore_policy::{BackupPolicy, parse_yaml};
 use lodestore_proto::agent::v1::JobSpec;
 use lodestore_server::alerts;
+use lodestore_server::catalog::anomaly;
 use lodestore_server::catalog::pg_chain::{self, PlanLoss};
-use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
+use lodestore_server::catalog::retention::{
+    ForgetOutcome, forget_snapshot, plan_policy, run_for_pair,
+};
 use lodestore_server::catalog::wal_retention::{
-    WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, forget_chunk,
-    forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_holder, wal_plan,
+    WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, continue_wal,
+    forget_chunk, forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_holder,
+    wal_plan,
 };
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::db::now_ms;
@@ -417,6 +421,7 @@ fn wal_retention_only_a_batch_wholly_below_the_boundary_is_free() {
         last_segno,
         all_numbered,
         has_history,
+        suspicious: false,
     };
     assert!(free_below(&batch(Some(8), true, false), 9));
     assert!(!free_below(&batch(Some(9), true, false), 9));
@@ -1842,4 +1847,97 @@ async fn wal_retention_a_tombstone_holds_until_its_object_is_gone() {
             stand.env.pg.ts.stop().await;
         }
     }
+}
+
+/// The anomaly detector marks a WAL batch like any snapshot, and a marked batch is not one the
+/// pass may forget. A person still may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_marked_batch_stays_until_a_person_deletes_it() {
+    for backend in backends() {
+        let mut pg = synced(&backend).await;
+        let name = backend.name();
+        pg.base(10, 1, T0).await;
+        let mut below = Vec::new();
+        for segno in 3..7 {
+            below.push(pg.wal(1, &[segno], &[]).await);
+        }
+        pg.wal(1, &[10, 11], &[]).await;
+        let marked = below.pop().unwrap();
+        for (n, id) in below.iter().chain([&marked]).enumerate() {
+            let (files, bytes) = if *id == marked { (1, 1) } else { (4, 4) };
+            let stats = json!({ "files_new": files, "bytes_total": bytes << 24 }).to_string();
+            sqlx::query("UPDATE snapshots SET received_at = $1, stats_json = $2 WHERE id = $3")
+                .bind(T0 + i64::try_from(n).unwrap())
+                .bind(stats)
+                .bind(id)
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+        }
+        let (state, repo, host) = (pg.ts.state(), &pg.repo, &pg.host.id);
+        let reasons = anomaly::evaluate(state, &marked).await.unwrap();
+        assert!(reasons.is_some(), "[{name}]");
+
+        let plan = plan_of(&pg).await;
+        assert_eq!((&plan.forget, plan.keep), (&below, 2), "[{name}]");
+        let preview = policy(100);
+        let rules = preview.spec.retention.clone().unwrap();
+        sql(
+            &pg.ts,
+            "UPDATE snapshots SET policy_name = 'inst' WHERE source_ref LIKE 'postgres-%'",
+            &[],
+        )
+        .await;
+        let wal = plan_policy(state, &preview, &rules).await.unwrap().wal;
+        assert_eq!((wal[0].forget, wal[0].keep), (3, 2), "[{name}]");
+        // marked after the plan of a pass was made
+        let source = Arc::new(open_repository(state, repo).await.unwrap());
+        let planned = Lsn(start_in(10));
+        let late = std::slice::from_ref(&marked);
+        let chunk = forget_chunk(state, &source, repo, host, SYSID, planned, late)
+            .await
+            .unwrap();
+        assert!(
+            chunk.forgot.is_empty() && chunk.stopped.is_none(),
+            "[{name}]"
+        );
+
+        let outcome = run_for_pair(state, &policy(100), host, JOB).await.unwrap();
+
+        assert_eq!(outcome.forgot, 3, "[{name}]");
+        let lines = wal_lines(&pg.ts, JOB).await;
+        assert!(lines[0].2.contains("kept: 2"), "[{name}] {lines:?}");
+        let again = forget_wal(state, repo, host, SYSID, None).await.unwrap();
+        assert_eq!((again.forgot.len(), again.left), (0, 0), "[{name}]");
+        assert!(wal_ids(&pg).await.contains(&marked), "[{name}]");
+
+        let by_hand = forget_snapshot(state, repo, &marked).await.unwrap();
+
+        assert_eq!(by_hand, ForgetOutcome::Deleted, "[{name}]");
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_one_continuation_runs_at_a_time() {
+    let (pg, _) = many(&backends().remove(0), 9).await;
+    let (state, repo, host) = (pg.ts.state(), &pg.repo, &pg.host.id);
+    forget_wal_up_to(state, repo, host, SYSID, None, 3)
+        .await
+        .unwrap();
+    let sync = state.catalog.hold(repo).await;
+    let later = now_ms() + 11 * 60_000;
+    let waiting = state.clone();
+    let first = tokio::spawn(async move { continue_wal(&waiting, later).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let second = continue_wal(state, later + 11 * 60_000);
+    let second = tokio::time::timeout(Duration::from_secs(5), second).await;
+
+    assert!(second.is_ok(), "the second one waits for the sync too");
+    assert!(!first.is_finished());
+    sync.release(0);
+    first.await.unwrap();
+    assert_eq!(wal_ids(&pg).await.len(), 3);
+    pg.ts.stop().await;
 }

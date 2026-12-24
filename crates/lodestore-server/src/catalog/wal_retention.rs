@@ -9,7 +9,7 @@ use lodestore_format::Error as FormatError;
 use lodestore_format::index::parse_hex32;
 use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::pg_physical::{Lsn, segno_of};
-use lodestore_format::source::{self, SourceType};
+use lodestore_format::source::{SourceKey, SourceType};
 use lodestore_format::store::BlobError;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -106,11 +106,17 @@ pub struct WalBatch {
     /// False also for a batch the server has not read.
     pub all_numbered: bool,
     pub has_history: bool,
+    /// Marked, by the anomaly detector or a person: kept until a person deletes it.
+    pub suspicious: bool,
 }
 
-/// Whether no file of the batch is at or after segment `boundary`.
+/// Whether retention may forget the batch: no file of it is at or after segment `boundary`, and
+/// it is not marked.
 pub fn free_below(batch: &WalBatch, boundary: u64) -> bool {
-    batch.all_numbered && !batch.has_history && batch.last_segno.is_some_and(|last| last < boundary)
+    batch.all_numbered
+        && !batch.has_history
+        && !batch.suspicious
+        && batch.last_segno.is_some_and(|last| last < boundary)
 }
 
 /// What a plan of retention says of the WAL of one cluster.
@@ -340,10 +346,31 @@ fn batch_of(id: String, row: &sqlx::any::AnyRow) -> anyhow::Result<WalBatch> {
             .transpose()?,
         all_numbered: row.try_get::<i64, _>("files")? == row.try_get::<i64, _>("numbered")?,
         has_history: row.try_get::<i64, _>("histories")? != 0,
+        suspicious: false,
     })
 }
 
-/// One batch by its own rows; `None` when the server has read none of its files.
+/// The WAL batches of a stream that are marked suspicious.
+async fn marked_batches(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<HashSet<String>> {
+    let rows = sqlx::query(
+        "SELECT id FROM snapshots WHERE repository_id = $1 AND host_id = $2 AND source_ref = $3 \
+         AND suspicious = 1",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(format!("postgres-wal/{sysid}"))
+    .fetch_all(&state.db.pool)
+    .await?;
+    rows.iter().map(|row| Ok(row.try_get("id")?)).collect()
+}
+
+/// One batch by its own rows; `None` when the server has read none of its files. The mark is not
+/// read: this is for a delete a person asks for, which a mark does not stop.
 pub async fn wal_batch(
     state: &AppState,
     repository_id: &str,
@@ -397,7 +424,12 @@ pub async fn wal_batches(
             last_segno: None,
             all_numbered: false,
             has_history: false,
+            suspicious: false,
         });
+    }
+    let marked = marked_batches(state, repository_id, host_id, sysid).await?;
+    for batch in &mut batches {
+        batch.suspicious = marked.contains(&batch.id);
     }
     Ok(batches)
 }
@@ -550,7 +582,14 @@ pub async fn forget_chunk(
     if chunk.stopped.is_some() {
         return Ok(chunk);
     }
-    for (id, outcome) in forget_ids(state, source, repository_id, ids).await? {
+    // one may have been marked since the plan was made
+    let marked = marked_batches(state, repository_id, host_id, sysid).await?;
+    let ids: Vec<String> = ids
+        .iter()
+        .filter(|id| !marked.contains(*id))
+        .cloned()
+        .collect();
+    for (id, outcome) in forget_ids(state, source, repository_id, &ids).await? {
         match outcome {
             ForgetOutcome::Deleted => chunk.forgot.push(id),
             ForgetOutcome::Blocked { reason }
@@ -669,8 +708,13 @@ pub async fn forget_wal_up_to(
 
 /// Goes on, ten minutes after their last try, with the streams a pass is not done with. It runs
 /// [`forget_wal`] and so decides as any pass does. Only this process remembers them: after a
-/// restart the next base backup takes the rest.
-pub(crate) async fn continue_wal(state: &AppState, now_ms: i64) {
+/// restart the next base backup takes the rest. One at a time: a pass can outlast the interval,
+/// and another one would only queue behind it.
+#[doc(hidden)]
+pub async fn continue_wal(state: &AppState, now_ms: i64) {
+    let Ok(_one) = state.catalog.continuing.try_lock() else {
+        return;
+    };
     let due: Vec<(StreamKey, usize)> = state
         .catalog
         .wal_left()
@@ -915,7 +959,7 @@ async fn move_holder(
 
 /// Holds the WAL for every base backup the server has not signed, however it came into the
 /// catalog: a row from before an upgrade, a host bound at enrollment, the base of a job that
-/// ended without it, a tombstone. Only the claim of the manifest is read, never its tree, and a
+/// ended without it or that another job was given, a tombstone. Only the claim of the manifest is read, never its tree, and a
 /// claim can only hold: it moves nothing but the unread holder of a tombstone, from a guessed host
 /// to the agent it names. Returns what could not be read, and the manifests that read as corrupt.
 pub(crate) async fn hold_unsigned_bases(
@@ -927,7 +971,7 @@ pub(crate) async fn hold_unsigned_bases(
     // without a stream there is no WAL to hold; a tombstone has no host of its own
     let rows = sqlx::query(
         "SELECT s.id, s.host_id, NULL AS held FROM snapshots s WHERE s.repository_id = $1 \
-         AND s.verified_at IS NULL AND s.job_id IS NULL \
+         AND s.verified_at IS NULL \
          AND s.host_id IN (SELECT p.host_id FROM pg_streams p WHERE p.repository_id = $1) \
          AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
          WHERE b.repository_id = s.repository_id AND b.snapshot_id = s.id \
@@ -987,12 +1031,25 @@ pub(crate) async fn hold_unsigned_bases(
             break;
         };
         let (id, host, held, read) = done?;
-        let snapshot = match read {
-            Ok(snapshot) => snapshot,
-            // The object may come back, as a hidden one does, so it is not remembered.
+        // The key is parsed apart from the meta: a manifest that names a cluster holds, whatever
+        // else it says. A key this server does not know may name one, so it is a failed read.
+        let read = read.and_then(|snapshot| {
+            let key = snapshot.source.as_ref().map_or("", |source| &source.key);
+            let key = SourceKey::parse(key)?;
+            Ok((snapshot, key))
+        });
+        let (snapshot, key) = match read {
+            Ok(read) => read,
+            // The object may come back, as a hidden one does, so it is not remembered. One the
+            // listing showed may be a base backup that only now is hidden: the listing is old.
             // shortcut: CLAIMS_PER_SYNC such rows would starve the rest and keep the WAL;
             // remember them until a listing names them again if that ever happens
-            Err(FormatError::Store(BlobError::NotFound)) => continue,
+            Err(FormatError::Store(BlobError::NotFound)) => {
+                if listed.contains(&id) {
+                    gap.get_or_insert((WalUnknown::CatalogSync, None));
+                }
+                continue;
+            }
             // says nothing of what the object is: it is asked again, and the signatures know it
             Err(FormatError::Corrupt { .. }) => {
                 state.catalog.remember_corrupt(repository_id, id.clone());
@@ -1007,10 +1064,9 @@ pub(crate) async fn hold_unsigned_bases(
                 continue;
             }
         };
-        let sysid = source::decode(snapshot.source.as_ref())
-            .ok()
-            .filter(|(key, _)| key.kind() == SourceType::PostgresCluster)
-            .and_then(|(key, _)| stream_sysid(&key));
+        let sysid = Some(&key)
+            .filter(|key| key.kind() == SourceType::PostgresCluster)
+            .and_then(stream_sysid);
         let Some(sysid) = sysid else {
             state.catalog.remember_claim(repository_id, id);
             continue;

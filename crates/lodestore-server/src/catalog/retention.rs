@@ -681,8 +681,9 @@ pub async fn forget_snapshot(
         return Ok(refused);
     }
     let locks = repo_locks(repository_id);
-    let _bases = if source_type == SourceType::PostgresCluster.as_str() {
-        Some(locks.bases.read().await)
+    let _base = if source_type == SourceType::PostgresCluster.as_str() {
+        let choose = locks.choose.lock().await;
+        Some((choose, locks.bases.read().await))
     } else {
         None
     };
@@ -716,7 +717,7 @@ async fn unless_signed_as_wal(
     }))
 }
 
-/// [`forget_snapshot`] under its lock: the caller holds `bases` for a base backup.
+/// [`forget_snapshot`] under its locks: the caller holds `choose` and `bases` for a base backup.
 async fn forget_locked(
     state: &AppState,
     repository_id: &str,
@@ -1092,7 +1093,9 @@ pub async fn run_for_pair(
             .find(|r| r.candidate.id == *id && is_pg_base(r))
             .and_then(sysid_of);
         let result = if let Some(sysid) = base_of {
-            // held until the delete: no restore of this base is queued in between
+            // held until the delete: no other base backup is chosen and no restore of this one
+            // is queued in between
+            let _choose = locks.choose.lock().await;
             let _bases = locks.bases.read().await;
             // a sync or a check may have told of a timeline that needs this base since
             let version =

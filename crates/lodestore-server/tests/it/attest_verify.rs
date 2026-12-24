@@ -1249,14 +1249,36 @@ impl Env {
         )
     }
 
+    /// The job failed and was given no snapshot: its link was refused.
     async fn assert_refused_as_foreign_source(&self, job: &str, snapshot_id: &str) {
-        self.assert_failed(job, snapshot_id).await;
+        assert_eq!(self.column(job, "state").await.unwrap(), "failed");
+        assert_eq!(
+            self.column(job, "error_code").await.unwrap(),
+            "verification_failed"
+        );
+        assert_eq!(self.column(job, "verify_state").await.unwrap(), "failed");
+        assert_eq!(self.events(job, "verification_failed").await.len(), 1);
         let message = self.column(job, "error_message").await.unwrap();
         assert!(
             message.contains("names another source than its job"),
             "{message}"
         );
-        assert_unsigned_and_out_of_retention(self, snapshot_id).await;
+        assert!(
+            self.signed_source(snapshot_id).await.is_none(),
+            "a signed record exists for {snapshot_id}"
+        );
+        let taken: i64 = sqlx::query(
+            "SELECT COUNT(*) AS n FROM snapshots WHERE job_id = $1 \
+             OR (id = $2 AND verified_at IS NOT NULL)",
+        )
+        .bind(job)
+        .bind(snapshot_id)
+        .fetch_one(self.pool())
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+        assert_eq!(taken, 0, "{snapshot_id}");
     }
 }
 
@@ -1405,9 +1427,8 @@ async fn attest_verify_refuses_a_claim_found_by_a_catalog_sync_first() {
 
         env.assert_refused_as_foreign_source("j1", &snapshot_id)
             .await;
-        let (_, source_ref, _, verified) = env.catalog_source(&snapshot_id).await;
-        assert_eq!(source_ref, GUEST_A, "[{}]", backend.name());
-        assert!(!verified);
+        let (_, source_ref, _, _) = env.catalog_source(&snapshot_id).await;
+        assert_eq!(source_ref, "", "[{}]", backend.name());
         env.ts.stop().await;
     }
 }
