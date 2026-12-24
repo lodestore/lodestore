@@ -197,15 +197,20 @@ pub fn open_parts_with(
 ) -> Result<Opened, ApiError> {
     let sas_vending = sas_vending && vends_sas(&location, &agent_options);
     location.validate().map_err(invalid)?;
-    let server = open_store(&location, server_creds.as_ref()).map_err(invalid)?;
+    let server = open_store(&location, server_creds.as_ref()).map_err(|e| {
+        if location.backend == "s3" {
+            invalid(format!("server key: {e}"))
+        } else {
+            invalid(e)
+        }
+    })?;
     let (agent, agent_at) = match location.backend.as_str() {
         "local" => (None, None),
         "s3" => (
-            agent_creds
-                .as_ref()
-                .map(|k| open_store(&location, Some(k)))
-                .transpose()
-                .map_err(invalid)?,
+            Some(
+                open_store(&location, agent_creds.as_ref())
+                    .map_err(|e| invalid(format!("agent key: {e}")))?,
+            ),
             None,
         ),
         _ => {

@@ -190,7 +190,16 @@ async fn probe_keys(
             format!("The server's storage key cannot delete objects{why}."),
         ));
     }
-    let agent = open_store(&access.location, access.agent_creds.as_ref())?;
+    let agent = match open_store(&access.location, access.agent_creds.as_ref()) {
+        Ok(agent) => agent,
+        Err(error) => {
+            out.push(problem(
+                PreflightKind::AgentKey,
+                format!("The agent key cannot be used: {error}."),
+            ));
+            return Ok(out);
+        }
+    };
     let why = refused(&agent.list(LOCKS_PREFIX).await).or(refused(&agent.get(&key).await));
     if let Some(why) = why {
         out.push(problem(

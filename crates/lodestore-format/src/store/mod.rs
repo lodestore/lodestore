@@ -538,12 +538,14 @@ impl BlobDelete for Store {
 
 /// Opens a repository location: a folder path, absolute or relative, or
 /// `s3:http(s)://host[:port]/bucket[/prefix]`, `azblob://`, `gcs://` or `sftp://`.
-pub fn open_url(url: &str) -> Result<Store> {
+/// An `s3:` URL is signed with the standard AWS chain of this process, so this
+/// is only for `lode`, whose user owns those credentials.
+pub fn open_url_ambient(url: &str) -> Result<Store> {
     if url.is_empty() {
         return Err(Error::InvalidInput("repository location is empty".into()));
     }
     if url.starts_with("s3:") {
-        return Ok(Store::S3(S3Store::open(url, None)?));
+        return Ok(Store::S3(S3Store::open_ambient(url)?));
     }
     if ["azblob://", "gcs://", "sftp://"]
         .iter()
@@ -572,7 +574,10 @@ mod tests {
                         virtual_host_style: false,
                         provider,
                     },
-                    None,
+                    StaticCredentials {
+                        access_key_id: "a".into(),
+                        secret_access_key: "s".into(),
+                    },
                 )
                 .unwrap(),
             )

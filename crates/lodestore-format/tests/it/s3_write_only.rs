@@ -25,7 +25,7 @@ fn open_store(minio: &MinioServer, access_key_id: String, secret_access_key: Str
         access_key_id,
         secret_access_key,
     };
-    S3Store::open(&format!("s3:{}/{BUCKET}", minio.endpoint()), Some(creds)).unwrap()
+    S3Store::open(&format!("s3:{}/{BUCKET}", minio.endpoint()), creds).unwrap()
 }
 
 fn make_tree(root: &Path, seed: u8) {

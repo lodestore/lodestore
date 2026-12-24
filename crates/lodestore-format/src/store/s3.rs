@@ -69,9 +69,8 @@ fn endpoint_host(endpoint: &str) -> &str {
     authority.split(':').next().unwrap_or(authority)
 }
 
-/// Explicit credentials for callers that must not touch the process
-/// environment. Without them the standard AWS chain applies.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// The key a store signs with. The default is empty, which every opener refuses.
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
 pub struct StaticCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
@@ -81,6 +80,18 @@ impl fmt::Debug for StaticCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StaticCredentials").finish_non_exhaustive()
     }
+}
+
+/// OpenDAL takes an empty half of a key for a missing key and signs with the
+/// credentials of the host instead, so a key is refused before it gets there.
+pub fn require_key(access_key_id: &str, secret_access_key: &str) -> Result<()> {
+    if access_key_id.trim().is_empty() || secret_access_key.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "an S3 repository needs an access key ID and a secret access key, and neither may be empty"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Which S3-compatible service the bucket lives on.
@@ -397,23 +408,35 @@ pub(super) async fn list_op(
     Ok(out)
 }
 
+fn url_options(url: &str) -> Result<S3Options> {
+    let url = S3Url::parse(url)?;
+    Ok(S3Options {
+        endpoint: Some(url.endpoint),
+        bucket: url.bucket,
+        prefix: url.prefix,
+        region: region_from_env(),
+        virtual_host_style: false,
+        provider: S3Provider::Default,
+    })
+}
+
 impl S3Store {
-    pub fn open(url: &str, creds: Option<StaticCredentials>) -> Result<Self> {
-        let url = S3Url::parse(url)?;
-        Self::with_options(
-            &S3Options {
-                endpoint: Some(url.endpoint),
-                bucket: url.bucket,
-                prefix: url.prefix,
-                region: region_from_env(),
-                virtual_host_style: false,
-                provider: S3Provider::Default,
-            },
-            creds,
-        )
+    pub fn open(url: &str, creds: StaticCredentials) -> Result<Self> {
+        Self::with_options(&url_options(url)?, creds)
     }
 
-    pub fn with_options(opts: &S3Options, creds: Option<StaticCredentials>) -> Result<Self> {
+    /// Signs with the standard AWS chain of this process: environment, shared
+    /// config files, instance role. Only for `lode`, whose user owns them.
+    pub(super) fn open_ambient(url: &str) -> Result<Self> {
+        Self::build(&url_options(url)?, None)
+    }
+
+    pub fn with_options(opts: &S3Options, creds: StaticCredentials) -> Result<Self> {
+        require_key(&creds.access_key_id, &creds.secret_access_key)?;
+        Self::build(opts, Some(creds))
+    }
+
+    fn build(opts: &S3Options, creds: Option<StaticCredentials>) -> Result<Self> {
         // Idempotent; installs the reqwest transport that is not auto-registered.
         opendal::install_default();
         let endpoint = opts
@@ -695,10 +718,10 @@ mod tests {
                 virtual_host_style: false,
                 provider: S3Provider::B2,
             },
-            Some(StaticCredentials {
+            StaticCredentials {
                 access_key_id: "AKIDEXAMPLE".into(),
                 secret_access_key: "SECRETEXAMPLE".into(),
-            }),
+            },
         )
         .unwrap();
         assert!(!store.conditional_write_supported());

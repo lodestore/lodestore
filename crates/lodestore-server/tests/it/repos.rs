@@ -8,6 +8,7 @@ use lodestore_format::keys::WriteKeys;
 use lodestore_format::repo::Repository;
 use lodestore_format::store::{BlobStore, LocalFsStore};
 use lodestore_server::repos::db::server_access;
+use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -570,6 +571,169 @@ async fn repos_refuse_a_gcs_credential_of_another_type() {
             }
         }
     }
+    ts.stop().await;
+}
+
+/// An S3 endpoint that refuses everything and records what reaches it, in a
+/// process whose environment holds AWS credentials of its own.
+async fn s3_beside_host_credentials() -> FaultProxy {
+    common::set_host_aws_credentials();
+    let mut plan = FaultPlan::none();
+    for method in ["GET", "HEAD", "PUT", "POST", "DELETE"] {
+        plan = plan.with(FaultRule {
+            method,
+            key_prefix: String::new(),
+            action: FaultAction::Respond {
+                status: 403,
+                body: "",
+            },
+            times: u32::MAX,
+        });
+    }
+    FaultProxy::start("http://127.0.0.1:1", plan).await
+}
+
+const EMPTY_S3_KEY: &str = "invalid input: an S3 repository needs an access key ID and a secret access key, and neither may be empty";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repos_refuse_an_s3_key_with_an_empty_half() {
+    let storage = s3_beside_host_credentials().await;
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let (id, _) = ts
+        .stored_s3(&storage.endpoint(), "SERVERKEYID", "AGENTKEYID")
+        .await;
+    let good = json!({ "access_key_id": "GOODKEYID", "secret_access_key": "secret" });
+    for (key_id, secret) in [
+        ("", ""),
+        ("", "secret"),
+        ("KEYID", ""),
+        (" ", "secret"),
+        ("KEYID", "\t"),
+    ] {
+        let bad = json!({ "access_key_id": key_id, "secret_access_key": secret });
+        let draft = |server: &Value, agent: &Value| {
+            json!({
+                "name": "empty-key",
+                "location": {
+                    "backend": "s3",
+                    "options": { "bucket": "b", "endpoint": storage.endpoint() },
+                },
+                "server_credentials": server,
+                "agent_credentials": agent,
+                "accept_weaker_guarantee": true,
+            })
+        };
+        let mut requests = Vec::new();
+        for (whose, draft) in [
+            ("server", draft(&bad, &good)),
+            ("agent", draft(&good, &bad)),
+        ] {
+            let connect = json!({ "draft": draft, "password": PASSWORD, "recovery_key": null });
+            requests.push((
+                whose,
+                "/api/v1/repositories/check".to_owned(),
+                draft.clone(),
+            ));
+            requests.push((whose, "/api/v1/repositories/wizard".to_owned(), draft));
+            requests.push((whose, "/api/v1/repositories/connect".to_owned(), connect));
+        }
+        requests.push((
+            "agent",
+            format!("/api/v1/repositories/{id}/agent-key/verify"),
+            bad.clone(),
+        ));
+        for (whose, path, request) in &requests {
+            let response = api.post(path, request).await;
+            assert_eq!(storage.requests(), [], "{bad} {path}: a request was sent");
+            assert_eq!(response.status(), 422, "{bad} {path}");
+            assert_eq!(
+                body(response).await["message"],
+                format!("{whose} key: {EMPTY_S3_KEY}"),
+                "{bad} {path}"
+            );
+        }
+        let replaced = api
+            .put(&format!("/api/v1/repositories/{id}/agent-key"), &bad)
+            .await;
+        assert_eq!(storage.requests(), [], "{bad}: a request was sent");
+        assert_eq!(replaced.status(), 422, "{bad}");
+        assert_eq!(
+            body(replaced).await["message"],
+            format!("agent key: {EMPTY_S3_KEY}"),
+            "{bad}"
+        );
+    }
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_s3_repository_without_a_key_stays_closed() {
+    let storage = s3_beside_host_credentials().await;
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+
+    let (keyless, _) = ts.stored_s3(&storage.endpoint(), "", "").await;
+    let checked = api
+        .post(&format!("/api/v1/repositories/{keyless}/check"), &json!({}))
+        .await;
+    assert_eq!(storage.requests(), [], "a request was sent");
+    assert_eq!(checked.status(), 422);
+    assert_eq!(
+        body(checked).await["message"],
+        format!("server key: {EMPTY_S3_KEY}")
+    );
+    for path in [
+        "/api/v1/repositories".to_owned(),
+        format!("/api/v1/repositories/{keyless}"),
+    ] {
+        assert_eq!(api.get(&path).await.status(), 200, "{path}");
+    }
+    let Err(error) = lodestore_server::catalog::open_repository(ts.state(), &keyless).await else {
+        panic!("a repository without a key opened");
+    };
+    let shown = lodestore_server::browse::tree::read_error(error);
+    assert!(
+        matches!(&shown, lodestore_server::error::ApiError::Backend(m) if m.contains(EMPTY_S3_KEY)),
+        "{shown:?}"
+    );
+
+    let (no_agent_key, _) = ts.stored_s3(&storage.endpoint(), "SERVERKEYID", "").await;
+    let checked = api
+        .post(
+            &format!("/api/v1/repositories/{no_agent_key}/check"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(checked.status(), 422);
+    assert_eq!(
+        body(checked).await["message"],
+        format!("agent key: {EMPTY_S3_KEY}")
+    );
+    assert_eq!(storage.requests(), [], "a request was sent");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_without_an_s3_key_does_not_enrol() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let (no_agent_key, _) = ts.stored_s3("http://127.0.0.1:1", "SERVERKEYID", "").await;
+    let paths = ts.agent_paths("keyless");
+    let error = lodestore_agent::enroll(EnrollArgs {
+        token: api.join_token(&no_agent_key, json!([])).await,
+        paths: paths.clone(),
+        hostname: Some("host-keyless".into()),
+        net: NetOptions::default(),
+    })
+    .await
+    .expect_err("an agent without a key does not enrol")
+    .to_string();
+    assert!(
+        error.contains("the server sent no usable S3 key"),
+        "{error}"
+    );
+    assert!(!paths.repository_json().exists() && !paths.key().exists());
     ts.stop().await;
 }
 

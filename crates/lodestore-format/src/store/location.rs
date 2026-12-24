@@ -447,7 +447,11 @@ impl RepoLocation {
     pub fn open(&self, creds: Option<StaticCredentials>) -> Result<Store> {
         self.validate()?;
         match self.backend.as_str() {
-            "s3" => Ok(Store::S3(S3Store::with_options(&self.s3_options(), creds)?)),
+            // No key is an empty key, which `with_options` refuses.
+            "s3" => Ok(Store::S3(S3Store::with_options(
+                &self.s3_options(),
+                creds.unwrap_or_default(),
+            )?)),
             "local" => Ok(Store::Local(LocalFsStore::new(PathBuf::from(
                 self.require("path")?,
             )))),
@@ -624,7 +628,13 @@ mod tests {
     #[test]
     fn location_aws_store_opens() {
         let loc = RepoLocation::new("s3", [("bucket", "b"), ("region", "eu-west-1")]);
-        assert!(loc.open(None).is_ok());
+        assert!(
+            loc.open(Some(StaticCredentials {
+                access_key_id: "a".into(),
+                secret_access_key: "s".into(),
+            }))
+            .is_ok()
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use lodestore_format::keys::WriteKeys;
+use lodestore_format::store::s3::require_key;
 use lodestore_proto::PROTOCOL_VERSION;
 use lodestore_proto::agent::v1::enrollment_client::EnrollmentClient;
 use lodestore_proto::agent::v1::{EnrollRequest, GetTrustAnchorRequest, Versions};
@@ -155,6 +156,12 @@ async fn enroll_inner(args: EnrollArgs, previous_agent_id: &str) -> Result<Enrol
     }
 
     let location = response.location.clone().unwrap_or_default();
+    if location.backend == "s3" {
+        let key = response.agent_s3.clone().unwrap_or_default();
+        require_key(&key.access_key_id, &key.secret_access_key).map_err(|e| {
+            AgentError::Other(anyhow::anyhow!("the server sent no usable S3 key: {e}"))
+        })?;
+    }
     let paths = &args.paths;
     let ca_pem = pinned_ca.as_deref().unwrap_or(&response.ca_pem);
     write_private_file(&paths.ca(), ca_pem.as_bytes())?;

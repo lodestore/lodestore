@@ -37,7 +37,7 @@ Open the repository, turn on **Scheduled cleanup** and save. The server refuses 
 |-------|------------|
 | Old agents | Some host runs an agent that does not know the cleanup protocol. Update it or revoke it. Revoked agents are ignored. |
 | Server key | The server's storage key cannot delete objects. See [Server key](#server-key). |
-| Agent key | The agent key cannot read `locks/`. See [Agent key](#agent-key). |
+| Agent key | The agent key cannot read `locks/`, or its access key ID or secret is empty. See [Agent key](#agent-key). |
 | Another cleanup | A `locks/gc-*` object in the bucket was not made by this server. See [Lost server database](#lost-server-database). |
 | Unreadable storage | The server cannot open the repository or read its `locks/` folder; the message names the cause. A snapshot that does not open is not a failed check: the cycle puts it in quarantine, see [Quarantined snapshots](#quarantined-snapshots). A file under `snapshots/` whose name does not match its content is not a snapshot; it is ignored with a warning. |
 
@@ -72,6 +72,8 @@ MinIO does not tell these rights apart: a key with `s3:DeleteObject` alone can d
 A backup has to see the `locks/gc-*` list before it reuses a pack. The agent key therefore needs read access to `locks/`: `s3:GetObject` on `locks/*` and `s3:ListBucket` for the prefixes `locks/` and `locks/*`. It still has no write or delete right on `locks/`.
 
 Repositories connected before cleanup existed have the old agent policy without these lines. Open the repository in the web interface, take the current agent policy from the **Limit agent rights** panel of its page (or from `GET /api/v1/agent-policy`), and replace the policy of the key in your storage with it. Until you do, the **Agent key** check keeps cleanup from turning on.
+
+An agent key with an empty access key ID or secret fails the same check. Replace it with `PUT /api/v1/repositories/{id}/agent-key`. If cleanup is already on, the scheduled cycle fails with this reason and the next one is tried at the next slot of the schedule.
 
 ## Object Lock and versioning
 

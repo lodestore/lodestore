@@ -228,6 +228,59 @@ fn cli_names_the_google_credential_file_it_takes() {
     assert!(!err.contains("SECRET"), "{err}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_s3_signs_with_the_users_own_aws_credentials() {
+    use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
+
+    let refuse = FaultRule {
+        method: "GET",
+        key_prefix: String::new(),
+        action: FaultAction::Respond {
+            status: 403,
+            body: "",
+        },
+        times: u32::MAX,
+    };
+    let storage = FaultProxy::start("http://127.0.0.1:1", FaultPlan::none().with(refuse)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join(".aws")).unwrap();
+    fs::write(
+        tmp.path().join(".aws/credentials"),
+        "[backup]\naws_access_key_id = PROFILEKEYID\naws_secret_access_key = s\naws_session_token = PROFILETOKEN\n",
+    )
+    .unwrap();
+    let env = [
+        ("AWS_ACCESS_KEY_ID", "ENVKEYID"),
+        ("AWS_SECRET_ACCESS_KEY", "s"),
+        ("AWS_SESSION_TOKEN", "ENVTOKEN"),
+    ];
+    let profile = [("AWS_PROFILE", "backup")];
+    for (vars, token) in [(&env[..], "ENVTOKEN"), (&profile[..], "PROFILETOKEN")] {
+        let seen = storage.requests().len();
+        let mut cmd = bare(tmp.path());
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("AWS_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.envs(vars.iter().copied())
+            .env("LODE_PASSWORD", PASSWORD)
+            .args(["-r", &format!("s3:{}/b", storage.endpoint()), "snapshots"])
+            .assert()
+            .failure();
+        let requests = &storage.requests()[seen..];
+        assert!(!requests.is_empty(), "{token}: nothing was sent");
+        for request in requests {
+            assert!(
+                request
+                    .headers
+                    .contains(&("x-amz-security-token".into(), token.into())),
+                "{token}: {request:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn cli_exit_repo_not_found_10() {
     let tmp = tempfile::tempdir().unwrap();

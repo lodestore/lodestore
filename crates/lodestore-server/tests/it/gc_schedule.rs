@@ -1,6 +1,13 @@
 use crate::common;
 
-use common::{TestServer, WAIT, backends, wait_until};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::extract::Request;
+use axum::http::{Method, StatusCode, header};
+use axum::response::IntoResponse;
+use common::{Backend, TestServer, WAIT, backends, wait_until};
 use lodestore_policy::jiff::Timestamp;
 use lodestore_server::maintenance::gc::schedule::tick;
 use lodestore_server::maintenance::gc::{GcOrigin, GcSettings, db, start_cycle};
@@ -264,6 +271,62 @@ async fn gc_schedule_preflight_failure_recorded() {
         assert_eq!(cursor(&ts, &repo).await, Some(ms("2030-01-13T03:00:00Z")));
         ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schedule_without_a_usable_agent_key_fails_once() {
+    common::set_host_aws_credentials();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let ts = TestServer::start_with(&Backend::Sqlite, |c| c.schedule_tick_secs = 0).await;
+    let (repo, config) = ts.stored_s3(&endpoint, "SERVERKEYID", "").await;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let storage = Router::new().fallback(move |request: Request| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let config = config.clone();
+        async move {
+            if request.method() == Method::DELETE {
+                StatusCode::NO_CONTENT.into_response()
+            } else if request.method() == Method::HEAD {
+                config.into_response()
+            } else if request.uri().path() == "/b/config" {
+                let range = format!("bytes 0-{}/{}", config.len() - 1, config.len());
+                let headers = [(header::CONTENT_RANGE, range)];
+                (StatusCode::PARTIAL_CONTENT, headers, config).into_response()
+            } else if request.uri().query().is_some_and(|q| q.contains("list-type=2")) {
+                "<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated></ListBucketResult>"
+                    .into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, storage).await });
+    enable(&ts, &repo).await;
+    tick(ts.state(), at("2030-01-06T03:00:30Z")).await.unwrap();
+
+    let slot = at("2030-01-13T03:00:30Z");
+    let started = tick(ts.state(), slot).await.unwrap();
+    assert_eq!(started.len(), 1);
+    let all = cycles(&ts, &repo).await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].state, "failed");
+    assert_eq!(
+        all[0].error.as_deref(),
+        Some(
+            "Scheduled cleanup did not start. The agent key cannot be used: invalid input: an S3 \
+             repository needs an access key ID and a secret access key, and neither may be empty."
+        )
+    );
+    assert_eq!(cursor(&ts, &repo).await, Some(ms("2030-01-13T03:00:00Z")));
+
+    let asked = seen.load(Ordering::SeqCst);
+    assert!(asked > 0, "the server key was not probed");
+    assert!(tick(ts.state(), slot).await.unwrap().is_empty());
+    assert_eq!(seen.load(Ordering::SeqCst), asked, "the slot ran again");
+    assert_eq!(cycles(&ts, &repo).await.len(), 1);
+    ts.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

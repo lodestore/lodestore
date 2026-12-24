@@ -39,6 +39,7 @@ The check writes, repeats and deletes small objects with the agent key under `pa
 
 - The check does not test the bucket-configuration rights of the agent key (`s3:PutLifecycleConfiguration`, `s3:PutBucketVersioning`, `s3:PutBucketPolicy`, `s3:BypassGovernanceRetention`). Give the key only the rights of the policy.
 - The reader of the lifecycle rules was tried against MinIO only.
+- The server and the agents do not use the IAM role of the machine they run on. Both keys are needed, each with an access key ID and a secret.
 - Real Amazon S3 has not been tested.
 
 ## Rotating agent credentials

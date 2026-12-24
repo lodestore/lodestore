@@ -18,7 +18,7 @@ fn root_creds(minio: &MinioServer) -> StaticCredentials {
 fn open_store(minio: &MinioServer, bucket: &str) -> S3Store {
     S3Store::open(
         &format!("s3:{}/{bucket}", minio.endpoint()),
-        Some(root_creds(minio)),
+        root_creds(minio),
     )
     .unwrap()
 }
@@ -334,10 +334,10 @@ async fn gc_purge_s3_agent_key_denied() {
         .await;
     let agent = S3Store::open(
         &format!("s3:{}/agent", minio.endpoint()),
-        Some(StaticCredentials {
+        StaticCredentials {
             access_key_id: key.clone(),
             secret_access_key: secret.clone(),
-        }),
+        },
     )
     .unwrap();
 
