@@ -11,8 +11,11 @@ use std::collections::BTreeSet;
 
 use lodestore_format::repo::Repository;
 use lodestore_format::store::BlobStore;
+use lodestore_server::catalog::retention::bury;
 use lodestore_server::catalog::sync_repository;
-use lodestore_server::catalog::wal_retention::{WalHold, WalUnknown, forget_wal, wal_plan};
+use lodestore_server::catalog::wal_retention::{
+    WalHold, WalUnknown, forget_wal, hold_with_unread_label, wal_plan,
+};
 use lodestore_server::db::now_ms;
 use sqlx::Row;
 
@@ -264,6 +267,155 @@ async fn wal_retention_catalog_a_base_holds_on_the_host_its_manifest_claims() {
         }
     }
 }
+
+/// A tombstoned base has no row to rebind, so its holder follows the claim: it was made by the
+/// delete the storage refused, or by the sync that found the tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_buried_base_holds_on_the_host_its_manifest_claims() {
+    for backend in backends() {
+        for buried in [true, false] {
+            let case = format!("[{}] buried by a delete: {buried}", backend.name());
+            let mut env = env(&backend).await;
+            let first = env.pg.host.id.clone();
+            sql(
+                &env.pg.ts,
+                "UPDATE agents SET hostname = 'elsewhere' WHERE id = $1",
+                &[&first],
+            )
+            .await;
+            env.base_in(20).await;
+            let old = put_manifest(&env.store, LATE, &cluster()).await;
+            let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+            if buried {
+                sync_repository(ts.state(), repo).await.unwrap();
+                bury(ts.state(), repo, &old, "denied").await.unwrap();
+            } else {
+                sql(
+                    ts,
+                    "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+                     VALUES ($1, $2, 9999999999999, 'denied')",
+                    &[&old, repo],
+                )
+                .await;
+                sync_repository(ts.state(), repo).await.unwrap();
+            }
+            assert_eq!(holder_host(ts, &old).await, Some(first.clone()), "{case}");
+
+            record_agent(&env, LATE).await;
+            env.pg.host.id = LATE.to_owned();
+            env.base_in(9).await;
+            wal_of(&env, &[1, 2, 3, 9], &[9]).await;
+
+            assert_eq!(pass_of(&env).await, Vec::<String>::new(), "{case}");
+
+            assert_eq!(
+                hold_of(&env).await,
+                unknown(WalUnknown::LabelUnread, Some(&old)),
+                "{case}"
+            );
+            let ts = &env.pg.ts;
+            assert_eq!(holder_host(ts, &old).await.as_deref(), Some(LATE), "{case}");
+            env.pg.ts.stop().await;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Stays {
+    /// The claim names no agent here, and the hostname alone would pick another host.
+    UnknownClaim,
+    NoClaim,
+    /// The server has read the label, so the host is the one it signed.
+    ReadLabel,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_buried_holder_moves_only_on_a_claim_that_names_an_agent() {
+    for backend in backends() {
+        for stays in [Stays::UnknownClaim, Stays::NoClaim, Stays::ReadLabel] {
+            let case = format!("[{}] {stays:?}", backend.name());
+            let env = env(&backend).await;
+            let (ts, repo, first) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+            record_agent(&env, OTHER).await;
+            sql(
+                ts,
+                "UPDATE agents SET hostname = 'elsewhere' WHERE id = $1",
+                &[OTHER],
+            )
+            .await;
+            env.base_in(20).await;
+            let claim = match stays {
+                Stays::UnknownClaim => LATE,
+                Stays::NoClaim => "",
+                Stays::ReadLabel => OTHER,
+            };
+            let old = put_manifest(&env.store, claim, &cluster()).await;
+            let mut tx = ts.state().db.pool.begin().await.unwrap();
+            hold_with_unread_label(&mut tx, repo, first, &old, SYSID, 0)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            if matches!(stays, Stays::ReadLabel) {
+                sql(
+                    ts,
+                    "UPDATE pg_base_backups SET start_lsn = 1 WHERE snapshot_id = $1",
+                    &[&old],
+                )
+                .await;
+            }
+            sql(
+                ts,
+                "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+                 VALUES ($1, $2, 9999999999999, 'denied')",
+                &[&old, repo],
+            )
+            .await;
+
+            sync_repository(ts.state(), repo).await.unwrap();
+            sync_repository(ts.state(), repo).await.unwrap();
+
+            assert_eq!(holder_host(ts, &old).await.as_ref(), Some(first), "{case}");
+            env.pg.ts.stop().await;
+        }
+    }
+}
+
+/// A holder on the host its claim names stays there, so the manifest is not asked again: one
+/// that cannot be read later is no new gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_settled_holder_is_read_once() {
+    use std::os::unix::fs::PermissionsExt;
+    for backend in backends() {
+        let stand = stand(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+        let old = put_manifest(&env.store, &env.pg.host.id, &cluster()).await;
+        sql(
+            ts,
+            "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+             VALUES ($1, $2, 9999999999999, 'denied')",
+            &[&old, repo],
+        )
+        .await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        let manifest = ts.local_repo_root("main").join("snapshots").join(&old);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        sync_repository(ts.state(), repo).await.unwrap();
+
+        assert_eq!(
+            hold_of(env).await,
+            unknown(WalUnknown::LabelUnread, Some(&old)),
+            "[{name}]"
+        );
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+const OTHER: &str = "0192f000-0000-7000-8000-00000000000d";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_retention_catalog_a_claim_moves_no_signed_row_and_no_job_row() {

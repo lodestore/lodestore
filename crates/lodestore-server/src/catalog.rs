@@ -660,7 +660,8 @@ pub struct CatalogJobs {
     inner: Arc<Mutex<HashMap<String, Job>>>,
     pairs: Arc<Mutex<PairLocks>>,
     /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
-    /// named by their content, so they never claim anything else.
+    /// named by their content, so they never claim anything else. `id@host` is a tombstone whose
+    /// holder is where its claim leaves it.
     claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     /// Manifests this process has read as corrupt, by repository. That tells of one read only, so
     /// they are read again, outside the limit of claims.
