@@ -32,6 +32,7 @@ use self::api::{
 };
 use self::db::CycleRow;
 use crate::catalog::open_repository;
+use crate::catalog::wal_retention::continue_wal;
 use crate::db::now_ms;
 use crate::error::ApiError;
 use crate::jobs::max_runtime_of;
@@ -718,6 +719,9 @@ pub async fn tick_once(state: &AppState, now_ms: i64) -> anyhow::Result<()> {
     if let Err(error) = resume_stopped(state, now_ms).await {
         tracing::warn!(%error, "retrying stopped cleanups failed");
     }
+    // a task of its own: a pass can take long, and cycles must not wait for it
+    let waiting = state.clone();
+    tokio::spawn(async move { continue_wal(&waiting, now_ms).await });
     Ok(())
 }
 

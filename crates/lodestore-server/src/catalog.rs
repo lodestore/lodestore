@@ -647,6 +647,10 @@ struct Job {
 }
 
 type PairLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+/// A PostgreSQL stream: repository, host and system identifier.
+pub(crate) type StreamKey = (String, String, u64);
+/// When a WAL pass last tried, and the batches it takes at most.
+pub(crate) type WalLeft = HashMap<StreamKey, (i64, usize)>;
 
 #[derive(Clone, Default)]
 pub struct CatalogJobs {
@@ -655,6 +659,8 @@ pub struct CatalogJobs {
     /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
     /// named by their content, so they never claim anything else.
     claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// The streams a WAL pass is not done with; see `wal_retention`.
+    wal_left: Arc<Mutex<WalLeft>>,
 }
 
 impl CatalogJobs {
@@ -751,6 +757,10 @@ impl CatalogJobs {
         if let Some(job) = self.lock().get_mut(repository_id) {
             job.gap.get_or_insert(gap);
         }
+    }
+
+    pub(crate) fn wal_left(&self) -> MutexGuard<'_, WalLeft> {
+        self.wal_left.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn claims(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {

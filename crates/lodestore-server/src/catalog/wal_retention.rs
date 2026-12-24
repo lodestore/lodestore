@@ -22,9 +22,10 @@ use super::retention::{
     ForgetOutcome, WAL_HAS_HISTORY, WAL_HELD_BY_BASE, WAL_STATE_UNKNOWN, all_read, forget_ids, note,
 };
 use super::{
-    OpenRepository, READ_CONCURRENCY, bind_host, open_repository, read_snapshot, snapshot_time_ms,
-    sync_repository,
+    OpenRepository, READ_CONCURRENCY, StreamKey, bind_host, open_repository, read_snapshot,
+    snapshot_time_ms, sync_repository,
 };
+use crate::db::now_ms;
 use crate::jobs::RUNNING_STATES;
 use crate::maintenance::attest::verify::repo_locks;
 use crate::state::AppState;
@@ -36,6 +37,8 @@ pub const WAL_PER_PASS: usize = 10_000;
 pub(super) const DELETE_CONCURRENCY: usize = 8;
 /// The manifests one catalog sync reads to find base backups the server never signed.
 const CLAIMS_PER_SYNC: usize = 1000;
+/// How long a stream that a pass is not done with waits for the next try.
+const CONTINUE_AFTER_MS: i64 = 600_000;
 
 /// Why the server cannot say what WAL a cluster needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -614,9 +617,61 @@ pub async fn forget_wal_up_to(
         _ => {}
     }
     pass.left = u64::try_from(plan.forget.len().saturating_sub(pass.forgot.len()))?;
+    // nothing but the next base backup would start another pass
+    let stream = (repository_id.to_owned(), host_id.to_owned(), sysid);
+    match plan.hold {
+        WalHold::Unknown { why, .. } if why.passes() => {
+            state.catalog.wal_left().insert(stream, (now_ms(), limit));
+        }
+        // not known to be done: a stream that is remembered stays
+        WalHold::Unknown { .. } => {}
+        _ if pass.left > 0 => {
+            state.catalog.wal_left().insert(stream, (now_ms(), limit));
+        }
+        _ => {
+            state.catalog.wal_left().remove(&stream);
+        }
+    }
     report(state, job_id, &pass, holder, stop.as_ref()).await;
     pass.stopped = stop.map(|stop| stop.reason);
     Ok(pass)
+}
+
+/// Goes on, ten minutes after their last try, with the streams a pass is not done with. It runs
+/// [`forget_wal`] and so decides as any pass does. Only this process remembers them: after a
+/// restart the next base backup takes the rest.
+pub(crate) async fn continue_wal(state: &AppState, now_ms: i64) {
+    let due: Vec<(StreamKey, usize)> = state
+        .catalog
+        .wal_left()
+        .iter_mut()
+        .filter(|(_, (at, _))| now_ms.saturating_sub(*at) >= CONTINUE_AFTER_MS)
+        .map(|(stream, (at, limit))| {
+            *at = now_ms;
+            (stream.clone(), *limit)
+        })
+        .collect();
+    for ((repository_id, host_id, sysid), limit) in due {
+        match forget_wal_up_to(state, &repository_id, &host_id, sysid, None, limit).await {
+            Ok(pass) => {
+                tracing::info!(
+                    host_id,
+                    sysid,
+                    forgot = pass.forgot.len(),
+                    left = pass.left,
+                    "WAL retention went on"
+                );
+                if !pass.forgot.is_empty()
+                    && let Err(error) = refresh_window(state, &repository_id, &host_id, sysid).await
+                {
+                    tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after retention");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), host_id, sysid, "WAL retention failed");
+            }
+        }
+    }
 }
 
 /// Deletes one WAL batch a person asked for, if what holds the WAL of its cluster, `stream`

@@ -34,8 +34,8 @@ use lodestore_server::catalog::wal_retention::{
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::verify::repo_locks;
-use lodestore_server::maintenance::gc::GcState;
 use lodestore_server::maintenance::gc::cycle::StepOutcome;
+use lodestore_server::maintenance::gc::{self, GcState};
 use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -310,6 +310,70 @@ async fn wal_retention_a_pass_takes_the_oldest_up_to_its_limit() {
         assert_eq!(next.forgot, below[3..], "[{name}]");
         assert_eq!((next.kept, next.left), (1, 0), "[{name}]");
         pg.ts.stop().await;
+    }
+}
+
+/// One tick of the loop of the server, as ten minutes from now.
+async fn tick_in_ten_minutes(ts: &TestServer) {
+    gc::tick_once(ts.state(), now_ms() + 11 * 60_000)
+        .await
+        .unwrap();
+}
+
+/// Waits until the WAL batches of the stand are as `done` wants them.
+async fn wal_until(pg: &Pg, done: impl Fn(usize) -> bool, tick: bool) -> usize {
+    for _ in 0..100 {
+        if tick {
+            tick_in_ten_minutes(&pg.ts).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let left = wal_ids(pg).await.len();
+        if done(left) {
+            return left;
+        }
+    }
+    panic!("{} WAL batches are still there", wal_ids(pg).await.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_what_a_pass_leaves_goes_ten_minutes_later() {
+    for backend in backends() {
+        let (pg, _) = many(&backend, 9).await;
+        let name = backend.name();
+        let (state, repo, host) = (pg.ts.state(), &pg.repo, &pg.host.id);
+        let pass = forget_wal_up_to(state, repo, host, SYSID, None, 3)
+            .await
+            .unwrap();
+        assert_eq!((pass.forgot.len(), pass.left), (3, 6), "[{name}]");
+
+        gc::tick_once(state, now_ms()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(wal_ids(&pg).await.len(), 6, "[{name}] too early");
+
+        tick_in_ten_minutes(&pg.ts).await;
+        // one tick goes on once, with the limit of the pass
+        assert_eq!(wal_until(&pg, |left| left < 6, false).await, 3, "[{name}]");
+        wal_until(&pg, |left| left == 0, true).await;
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_pass_the_sync_stopped_goes_on() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (state, repo, host) = (env.pg.ts.state(), &env.pg.repo, &env.pg.host.id);
+        let listing = env.pg.ts.local_repo_root("main").join("snapshots");
+        chmod(&listing, 0o000);
+        assert!(sync_repository(state, repo).await.is_err(), "[{name}]");
+        let pass = forget_wal(state, repo, host, SYSID, None).await.unwrap();
+        chmod(&listing, 0o755);
+        assert!(pass.forgot.is_empty(), "[{name}] {pass:?}");
+
+        wal_until(&env.pg, |left| left == 2, true).await;
+        stand.env.pg.ts.stop().await;
     }
 }
 
