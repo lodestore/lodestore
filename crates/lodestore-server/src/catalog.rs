@@ -135,7 +135,9 @@ pub async fn open_with_access(
         .as_slice()
         .try_into()
         .map_err(|_| anyhow::anyhow!("master secret must be 32 bytes"))?;
-    let store = open_store(&access.location, access.server_creds.as_ref())?;
+    // A storage error, so that readers do not take a refused location or key for a missing snapshot.
+    let store = open_store(&access.location, access.server_creds.as_ref())
+        .map_err(|error| FormatError::Store(BlobError::backend(error.to_string())))?;
     let checked = match read_bounded(&store, CONFIG_OBJECT, None, MAX_CONFIG_SIZE, "config").await {
         Ok(config_bytes) => lodestore_format::config::check_recorded(
             &config_bytes,

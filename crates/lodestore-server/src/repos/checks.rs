@@ -207,11 +207,10 @@ pub fn open_parts_with(
     let (agent, agent_at) = match location.backend.as_str() {
         "local" => (None, None),
         "s3" => (
-            agent_creds
-                .as_ref()
-                .map(|k| open_store(&location, Some(k)))
-                .transpose()
-                .map_err(|e| invalid(format!("agent key: {e}")))?,
+            Some(
+                open_store(&location, agent_creds.as_ref())
+                    .map_err(|e| invalid(format!("agent key: {e}")))?,
+            ),
             None,
         ),
         _ => {

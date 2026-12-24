@@ -689,6 +689,28 @@ async fn a_stored_s3_repository_without_a_key_stays_closed() {
     ] {
         assert_eq!(api.get(&path).await.status(), 200, "{path}");
     }
+    let Err(error) = lodestore_server::catalog::open_repository(ts.state(), &keyless).await else {
+        panic!("a repository without a key opened");
+    };
+    let shown = lodestore_server::browse::tree::read_error(error);
+    assert!(
+        matches!(&shown, lodestore_server::error::ApiError::Backend(m) if m.contains(EMPTY_S3_KEY)),
+        "{shown:?}"
+    );
+
+    let (no_agent_key, _) = ts.stored_s3(&storage.endpoint(), "SERVERKEYID", "").await;
+    let checked = api
+        .post(
+            &format!("/api/v1/repositories/{no_agent_key}/check"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(checked.status(), 422);
+    assert_eq!(
+        body(checked).await["message"],
+        format!("agent key: {EMPTY_S3_KEY}")
+    );
+    assert_eq!(storage.requests(), [], "a request was sent");
     ts.stop().await;
 }
 
