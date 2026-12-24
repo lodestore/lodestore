@@ -327,7 +327,7 @@ A location carries no secrets. `lode` refuses a URL with a query string or a fra
 
 `lode` does not trust an SFTP host key on first use. Without `LODE_SFTP_HOST_KEY` it stops before it connects and says how to get the key. A key that differs from the pinned one stops the connection.
 
-S3 credentials come from the standard AWS environment variables and shared config files, as before.
+For an `s3:` location `lode` takes the credentials from the standard AWS environment variables and shared config files of the user who runs it. Only `lode` does this: the server and the agents use only the keys stored in Lodestore.
 
 ### Creating a repository
 
