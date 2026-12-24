@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use common::{TestServer, backends, seed_agent, seed_backup_job};
+use common::{Backend, TestServer, backends, seed_agent, seed_backup_job};
 use lodestore_format::attest::{ATTEST_PREFIX, put_attestation};
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::{hex32, parse_hex32};
@@ -22,7 +22,7 @@ use lodestore_format::store::{
     BlobDelete, BlobError, BlobStore, RepoLocation, StaticCredentials, Store,
 };
 use lodestore_format::writer::{BackupOptions, Writer};
-use lodestore_server::catalog::retention::run_for_pair;
+use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
     WalHold, WalPlan, WalUnknown, forget_wal, wal_plan,
@@ -669,6 +669,141 @@ async fn gc_s3_b2_preset_failed_forget_keeps_the_snapshot_protected() {
         }
         cloud.assert_restores(&a).await;
         cloud.assert_restores(&b).await;
+        ts.stop().await;
+    }
+}
+
+/// A B2 repository with two backups and a stream of `db1`, so that a sync asks what of the
+/// repository is hidden. Once all of it is read, the server reaches the storage through a proxy
+/// with `plan`.
+async fn faulty_b2(
+    backend: &Backend,
+    plan: FaultPlan,
+) -> (Cloud, FaultProxy, TestServer, String, Backed, Backed) {
+    let cloud = Cloud::start(Bucket::VersionedB2).await;
+    let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
+    let repo = cloud.register(&ts).await;
+    let a = cloud.backup("a", 11).await;
+    let b = cloud.backup("b", 12).await;
+    sync_repository(ts.state(), &repo).await.unwrap();
+    seed_agent(&ts, &repo, "db1", r#"["gc_v1","shard_limit_v1"]"#).await;
+    sqlx::query(
+        "INSERT INTO pg_streams (repository_id, host_id, sysid, facts_version) \
+         VALUES ($1, 'db1', $2, 1)",
+    )
+    .bind(&repo)
+    .bind(SYSID.to_string())
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+    let proxy = FaultProxy::start(cloud.minio.endpoint(), plan).await;
+    let mut options = cloud.options.clone();
+    options.insert("endpoint".to_string(), proxy.endpoint());
+    sqlx::query("UPDATE repositories SET location_json = $1 WHERE id = $2")
+        .bind(serde_json::to_string(&options).unwrap())
+        .bind(&repo)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+    (cloud, proxy, ts, repo, a, b)
+}
+
+fn fails(method: &'static str, action: FaultAction) -> FaultRule {
+    FaultRule {
+        method,
+        key_prefix: "snapshots/".to_string(),
+        action,
+        times: u32::MAX,
+    }
+}
+
+async fn forgotten_at(ts: &TestServer, id: &str) -> Option<i64> {
+    sqlx::query("SELECT forgotten_at FROM forgotten_snapshots WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .map(|row| row.try_get("forgotten_at").unwrap())
+}
+
+async fn record_forget(ts: &TestServer, repo: &str, id: &str, at: i64) {
+    sqlx::query(
+        "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (repository_id, id) DO UPDATE SET forgotten_at = excluded.forgotten_at",
+    )
+    .bind(id)
+    .bind(repo)
+    .bind(at)
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+}
+
+/// The delete is applied and its answer is lost: the hide marker is the server's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_a_delete_with_a_lost_answer_is_the_servers_own() {
+    for backend in backends() {
+        let plan = FaultPlan::none().with(fails("DELETE", FaultAction::ForwardThenFail));
+        let (cloud, _proxy, ts, repo, a, b) = faulty_b2(&backend, plan).await;
+
+        let outcome = forget_snapshot(ts.state(), &repo, &a.id).await.unwrap();
+        assert!(
+            matches!(outcome, ForgetOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+
+        sync_repository(ts.state(), &repo).await.unwrap();
+        assert_eq!(cluster_plan(&ts, &repo).await.hold, WalHold::NoBase);
+        let id = real_cycle(&ts, &repo).await;
+        assert_eq!(
+            finish(&ts, &id, three_days_on()).await,
+            GcState::Done,
+            "{:?}",
+            failure(&ts, &id).await
+        );
+        cloud.assert_restores(&b).await;
+        ts.stop().await;
+    }
+}
+
+/// Neither the delete nor the question after it gets through, so the server keeps its record of
+/// the forget. An hour later the manifest is still there, and the record goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_takes_back_the_record_of_a_delete_that_did_not_happen() {
+    for backend in backends() {
+        let plan = FaultPlan::none()
+            .with(fails("DELETE", FaultAction::NotImplemented))
+            .with(fails("HEAD", FaultAction::NotImplemented));
+        let (cloud, _proxy, ts, repo, a, b) = faulty_b2(&backend, plan).await;
+        record_forget(&ts, &repo, &a.id, 1).await;
+
+        let outcome = forget_snapshot(ts.state(), &repo, &a.id).await.unwrap();
+        assert!(
+            matches!(outcome, ForgetOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        // the record of the older try starts its hour again
+        let at = forgotten_at(&ts, &a.id).await.expect("the record is kept");
+        assert!(at > wall_clock_ms() - MINUTE_MS, "{at}");
+
+        record_forget(&ts, &repo, &b.id, wall_clock_ms() - HOUR_MS + MINUTE_MS).await;
+        sync_repository(ts.state(), &repo).await.unwrap();
+        assert_eq!(forgotten_at(&ts, &a.id).await, Some(at));
+
+        record_forget(&ts, &repo, &a.id, wall_clock_ms() - HOUR_MS - MINUTE_MS).await;
+        sync_repository(ts.state(), &repo).await.unwrap();
+        assert_eq!(forgotten_at(&ts, &a.id).await, None);
+        assert!(forgotten_at(&ts, &b.id).await.is_some());
+
+        let manifest = snapshot_object_key(&parse_hex32(&a.id).unwrap());
+        let hider = operator_as(&cloud.minio, &cloud.server_key.0, &cloud.server_key.1);
+        hider.delete(&manifest).await.unwrap();
+        sync_repository(ts.state(), &repo).await.unwrap();
+        let hidden = WalHold::Unknown {
+            why: WalUnknown::HiddenSnapshots,
+            snapshot: Some(a.id.clone()),
+        };
+        assert_eq!(cluster_plan(&ts, &repo).await.hold, hidden);
         ts.stop().await;
     }
 }

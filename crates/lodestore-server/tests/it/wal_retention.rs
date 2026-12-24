@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::{hex32, parse_hex32};
+use lodestore_format::locks::RUNTIME_MARGIN;
 use lodestore_format::pb;
 use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::pg_physical::{Lsn, walfile_name};
@@ -24,18 +25,19 @@ use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::{seal_snapshot, snapshot_object_key};
 use lodestore_format::store::{BlobStore, LocalFsStore, put_named};
 use lodestore_policy::{BackupPolicy, parse_yaml};
+use lodestore_proto::agent::v1::JobSpec;
 use lodestore_server::alerts;
 use lodestore_server::catalog::pg_chain::{self, PlanLoss};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
 use lodestore_server::catalog::wal_retention::{
     WAL_BATCHES_SQL, WAL_SIZES_SQL, WalBatch, WalHold, WalPlan, WalUnknown, forget_chunk,
-    forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_plan,
+    forget_wal, forget_wal_up_to, free_below, hold_with_unread_label, wal_holder, wal_plan,
 };
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::verify::repo_locks;
-use lodestore_server::maintenance::gc::GcState;
 use lodestore_server::maintenance::gc::cycle::StepOutcome;
+use lodestore_server::maintenance::gc::{self, GcState};
 use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -310,6 +312,70 @@ async fn wal_retention_a_pass_takes_the_oldest_up_to_its_limit() {
         assert_eq!(next.forgot, below[3..], "[{name}]");
         assert_eq!((next.kept, next.left), (1, 0), "[{name}]");
         pg.ts.stop().await;
+    }
+}
+
+/// One tick of the loop of the server, as ten minutes from now.
+async fn tick_in_ten_minutes(ts: &TestServer) {
+    gc::tick_once(ts.state(), now_ms() + 11 * 60_000)
+        .await
+        .unwrap();
+}
+
+/// Waits until the WAL batches of the stand are as `done` wants them.
+async fn wal_until(pg: &Pg, done: impl Fn(usize) -> bool, tick: bool) -> usize {
+    for _ in 0..100 {
+        if tick {
+            tick_in_ten_minutes(&pg.ts).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let left = wal_ids(pg).await.len();
+        if done(left) {
+            return left;
+        }
+    }
+    panic!("{} WAL batches are still there", wal_ids(pg).await.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_what_a_pass_leaves_goes_ten_minutes_later() {
+    for backend in backends() {
+        let (pg, _) = many(&backend, 9).await;
+        let name = backend.name();
+        let (state, repo, host) = (pg.ts.state(), &pg.repo, &pg.host.id);
+        let pass = forget_wal_up_to(state, repo, host, SYSID, None, 3)
+            .await
+            .unwrap();
+        assert_eq!((pass.forgot.len(), pass.left), (3, 6), "[{name}]");
+
+        gc::tick_once(state, now_ms()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(wal_ids(&pg).await.len(), 6, "[{name}] too early");
+
+        tick_in_ten_minutes(&pg.ts).await;
+        // one tick goes on once, with the limit of the pass
+        assert_eq!(wal_until(&pg, |left| left < 6, false).await, 3, "[{name}]");
+        wal_until(&pg, |left| left == 0, true).await;
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_pass_the_sync_stopped_goes_on() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (state, repo, host) = (env.pg.ts.state(), &env.pg.repo, &env.pg.host.id);
+        let listing = env.pg.ts.local_repo_root("main").join("snapshots");
+        chmod(&listing, 0o000);
+        assert!(sync_repository(state, repo).await.is_err(), "[{name}]");
+        let pass = forget_wal(state, repo, host, SYSID, None).await.unwrap();
+        chmod(&listing, 0o755);
+        assert!(pass.forgot.is_empty(), "[{name}] {pass:?}");
+
+        wal_until(&env.pg, |left| left == 2, true).await;
+        stand.env.pg.ts.stop().await;
     }
 }
 
@@ -686,6 +752,76 @@ async fn wal_retention_nothing_goes_while_something_is_unknown() {
             }
             two.pg.ts.stop().await;
         }
+    }
+}
+
+/// The agent of an interrupted job may still be running it, for as long as cleanup waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_an_interrupted_base_backup_holds_the_wal_until_its_time_is_up() {
+    for backend in backends() {
+        let two = two_bases(&backend, 1, &[3, 9]).await;
+        let case = format!("[{}]", backend.name());
+        let (pg, ts) = (&two.pg, &two.pg.ts);
+        job_of(ts, &pg.host.id, "files", "interrupted", "", "").await;
+        let limit = Duration::from_secs(3600);
+        let spec = JobSpec {
+            max_runtime_s: limit.as_secs(),
+            ..Default::default()
+        };
+        let began = async |ago: Duration| {
+            sqlx::query("UPDATE jobs SET started_at = $1, spec = $2 WHERE state = 'interrupted'")
+                .bind(now_ms() - i64::try_from(ago.as_millis()).unwrap())
+                .bind(spec.encode_to_vec())
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+        };
+
+        began(limit).await;
+        let running = WalHold::Unknown {
+            why: WalUnknown::BaseRunning,
+            snapshot: None,
+        };
+        assert_eq!(plan_of(pg).await.hold, running, "{case}");
+        let before = wal_ids(pg).await;
+        assert_eq!(retain(pg).await, 0, "{case}");
+        assert_eq!(wal_ids(pg).await, before, "{case}");
+
+        began(limit + RUNTIME_MARGIN + Duration::from_secs(60)).await;
+        holds_from_segment_3(&two, &case).await;
+        two.pg.ts.stop().await;
+    }
+}
+
+/// A preview reads the holder after the plan: a base deleted in between is no failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_holder_deleted_since_the_plan_is_a_catalog_that_moved() {
+    for backend in backends() {
+        let two = two_bases(&backend, 1, &[3, 9]).await;
+        let (pg, case) = (&two.pg, format!("[{}]", backend.name()));
+        let mut plan = plan_of(pg).await;
+        sql(
+            &pg.ts,
+            "DELETE FROM snapshots WHERE id = $1",
+            &[&two.oldest],
+        )
+        .await;
+        let gone = "DELETE FROM pg_base_backups WHERE snapshot_id = $1";
+        sql(&pg.ts, gone, &[&two.oldest]).await;
+
+        let stream = (pg.host.id.as_str(), SYSID);
+        let holder = wal_holder(pg.ts.state(), &pg.repo, stream, &mut plan, "inst", false)
+            .await
+            .unwrap();
+
+        assert!(holder.is_none(), "{case}: {holder:?}");
+        let moved = WalHold::Unknown {
+            why: WalUnknown::CatalogSync,
+            snapshot: None,
+        };
+        assert_eq!((plan.hold, plan.keep), (moved, 10), "{case}");
+        assert!(plan.forget.is_empty(), "{case}");
+        two.pg.ts.stop().await;
     }
 }
 

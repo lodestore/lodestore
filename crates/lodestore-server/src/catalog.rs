@@ -650,6 +650,10 @@ struct Job {
 }
 
 type PairLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+/// A PostgreSQL stream: repository, host and system identifier.
+pub(crate) type StreamKey = (String, String, u64);
+/// When a WAL pass last tried, and the batches it takes at most.
+pub(crate) type WalLeft = HashMap<StreamKey, (i64, usize)>;
 
 #[derive(Clone, Default)]
 pub struct CatalogJobs {
@@ -661,6 +665,10 @@ pub struct CatalogJobs {
     /// Manifests this process has read as corrupt, by repository. That tells of one read only, so
     /// they are read again, outside the limit of claims.
     corrupt: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// The streams whose recovery window could not be computed, with when.
+    failed_windows: Arc<Mutex<HashMap<StreamKey, i64>>>,
+    /// The streams a WAL pass is not done with; see `wal_retention`.
+    wal_left: Arc<Mutex<WalLeft>>,
 }
 
 impl CatalogJobs {
@@ -757,6 +765,16 @@ impl CatalogJobs {
         if let Some(job) = self.lock().get_mut(repository_id) {
             job.gap.get_or_insert(gap);
         }
+    }
+
+    pub(crate) fn failed_windows(&self) -> MutexGuard<'_, HashMap<StreamKey, i64>> {
+        self.failed_windows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn wal_left(&self) -> MutexGuard<'_, WalLeft> {
+        self.wal_left.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn claims(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
@@ -1238,6 +1256,7 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         }
     }
     store_exact_times(state, repository_id, &exact_times).await?;
+    retention::drop_stale_forgets(state, repository_id, &listed_ids).await?;
     drop_stale_tombstones(state, repository_id, &source, &tombstones, &listed_ids).await?;
     retry_tombstones(state, repository_id, &source, &listed_ids).await?;
     let vanish_note = remove_vanished(state, repository_id, &source, &known, &listed_ids).await?;

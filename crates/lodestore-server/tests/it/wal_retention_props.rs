@@ -1693,8 +1693,8 @@ async fn reads_after_cleanup(env: &Env, stream: &Stream, before: &Seen, case: &s
     still_reads(env, stream, before, case).await;
 }
 
-/// A base backup of the cluster is running.
-async fn base_job(env: &Env) {
+/// A base backup of the cluster is running, or `state` says its agent went away with it.
+async fn base_job(env: &Env, state: &str) {
     sqlx::query("UPDATE agents SET last_seen_at = $1 WHERE id = $2")
         .bind(now_ms() + 3_600_000)
         .bind(&env.pg.host.id)
@@ -1703,11 +1703,14 @@ async fn base_job(env: &Env) {
         .unwrap();
     sqlx::query(
         "INSERT INTO jobs (id, host_id, source, source_ref, state, verify_state, spec, \
-         queued_at, kind) VALUES ('base-job', $1, 'files', $2, 'running', '', $3, 0, 'backup')",
+         queued_at, started_at, kind) \
+         VALUES ('base-job', $1, 'files', $2, $3, '', $4, 0, $5, 'backup')",
     )
     .bind(&env.pg.host.id)
     .bind(format!("postgres-cluster/{SYSID}"))
+    .bind(state)
     .bind(Vec::<u8>::new())
+    .bind(now_ms())
     .execute(&env.pg.ts.state().db.pool)
     .await
     .unwrap();
@@ -1720,13 +1723,13 @@ async fn base_during_the_pass(
     env: &Env,
     stream: &mut Stream,
     chunks: &Chunks,
-    point: usize,
+    (point, job): (usize, &str),
     (tli, segno): (u32, u64),
     before: &Seen,
     case: &str,
 ) -> usize {
     chunks.all(env, 0..point, case).await;
-    base_job(env).await;
+    base_job(env, job).await;
     for at in point..chunks.due.len() {
         let chunk = chunks.run(env, at).await;
         assert!(chunk.forgot.is_empty(), "{case}");
@@ -1762,8 +1765,9 @@ async fn same_line(backend: &Backend) {
         let before = seen(&env, &stream).await;
         let chunks = Chunks::of(&env, 2).await;
         assert_eq!(chunks.due.len(), 4, "{case}");
+        let at = (point, "running");
         let new =
-            base_during_the_pass(&env, &mut stream, &chunks, point, (1, 13), &before, &case).await;
+            base_during_the_pass(&env, &mut stream, &chunks, at, (1, 13), &before, &case).await;
         let arrived = seen(&env, &stream).await;
         assert_plan(&stream, &arrived, new, &case);
         assert_eq!(whole_pass(&env, &case).await, 8 - 2 * point, "{case}");
@@ -1776,8 +1780,12 @@ async fn same_line(backend: &Backend) {
 /// Timeline 2 forked in segment 3 long ago; a standby of it takes a backup that starts below
 /// the only base there is.
 async fn lower_line(backend: &Backend) {
-    for point in 0..=5 {
-        let case = format!("[{}] a base on a lower line, at {point}", backend.name());
+    let running = (0..=5).map(|point| (point, "running"));
+    // the server lost the agent, and the backup goes on
+    let lost = [0, 2, 5].map(|point| (point, "interrupted"));
+    for (point, job) in running.chain(lost) {
+        let name = backend.name();
+        let case = format!("[{name}] a base on a lower line, at {point}, {job}");
         let (env, mut stream) = archive(backend, &[9]).await;
         let mut batch = Batch::default();
         assert!(batch.history(HistoryFact {
@@ -1801,8 +1809,9 @@ async fn lower_line(backend: &Backend) {
         let before = seen(&env, &stream).await;
         let chunks = Chunks::of(&env, 2).await;
         assert_eq!(chunks.due.len(), 5, "{case}");
+        let at = (point, job);
         let new =
-            base_during_the_pass(&env, &mut stream, &chunks, point, (2, 5), &before, &case).await;
+            base_during_the_pass(&env, &mut stream, &chunks, at, (2, 5), &before, &case).await;
         let arrived = seen(&env, &stream).await;
         assert_plan(&stream, &arrived, new, &case);
         // the boundary is at segment 5 now, below what went already
@@ -1923,10 +1932,16 @@ async fn two_policies(backend: &Backend) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_props_a_base_on_a_lower_line_starts_during_the_pass() {
+    for backend in backends() {
+        lower_line(&backend).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_retention_props_a_backup_starts_during_the_pass() {
     for backend in backends() {
         same_line(&backend).await;
-        lower_line(&backend).await;
         queued_restore(&backend).await;
         interrupted(&backend).await;
         refused(&backend).await;

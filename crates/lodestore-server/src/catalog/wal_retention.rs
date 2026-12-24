@@ -22,12 +22,14 @@ use super::retention::{
     ForgetOutcome, WAL_HAS_HISTORY, WAL_HELD_BY_BASE, WAL_STATE_UNKNOWN, all_read, forget_ids, note,
 };
 use super::{
-    OpenRepository, READ_CONCURRENCY, bind_host, open_repository, read_snapshot, snapshot_time_ms,
-    sync_repository,
+    OpenRepository, READ_CONCURRENCY, StreamKey, bind_host, open_repository, read_snapshot,
+    snapshot_time_ms, sync_repository,
 };
+use crate::db::now_ms;
 use crate::jobs::RUNNING_STATES;
 use crate::maintenance::attest::verify::repo_locks;
 use crate::maintenance::gc::db::is_excluded;
+use crate::maintenance::gc::job_end;
 use crate::state::AppState;
 
 /// The batches that go under one hold of the lock of the bases.
@@ -37,6 +39,8 @@ pub const WAL_PER_PASS: usize = 10_000;
 pub(super) const DELETE_CONCURRENCY: usize = 8;
 /// The manifests one catalog sync reads to find base backups the server never signed.
 const CLAIMS_PER_SYNC: usize = 1000;
+/// How long a stream that a pass is not done with waits for the next try.
+const CONTINUE_AFTER_MS: i64 = 600_000;
 
 /// Why the server cannot say what WAL a cluster needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -197,16 +201,28 @@ pub async fn wal_hold(
     let cluster = format!("postgres-cluster/{sysid}");
     // A queued job has not begun, so it begins after the WAL that is archived by now. The jobs
     // are read before the rows: one that ends in between is then seen in the rows.
-    let running = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT 1 FROM jobs WHERE host_id = $1 AND kind = 'backup' AND source_ref = $2 \
-         AND (state IN ({RUNNING_STATES}) OR verify_state IN ('pending', 'running')) LIMIT 1"
+    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT state, verify_state, spec, COALESCE(started_at, assigned_at, queued_at) AS began \
+         FROM jobs WHERE host_id = $1 AND kind = 'backup' AND source_ref = $2 \
+         AND (state IN ({RUNNING_STATES}, 'interrupted') \
+         OR verify_state IN ('pending', 'running'))"
     )))
     .bind(host_id)
     .bind(&cluster)
-    .fetch_optional(&state.db.pool)
+    .fetch_all(&state.db.pool)
     .await?;
-    if running.is_some() {
-        return unknown(WalUnknown::BaseRunning, None);
+    for job in jobs {
+        let checking = matches!(
+            job.try_get::<Option<String>, _>("verify_state")?.as_deref(),
+            Some("pending" | "running")
+        );
+        // the agent of an interrupted job may still be running it, as cleanup assumes too
+        let over = job.try_get::<String, _>("state")? == "interrupted"
+            && !checking
+            && job_end(&job.try_get::<Vec<u8>, _>("spec")?, job.try_get("began")?) <= now_ms();
+        if !over {
+            return unknown(WalUnknown::BaseRunning, None);
+        }
     }
     let unlabelled = sqlx::query(
         "SELECT s.id FROM snapshots s WHERE s.repository_id = $1 AND s.host_id = $2 \
@@ -412,16 +428,23 @@ pub async fn wal_plan(
     })
 }
 
-/// The base backup that holds the WAL of a cluster, `stream` (host and system identifier), and
-/// why: the first of [`WalHeldReason`] that applies for the retention of `policy`.
-pub(super) async fn wal_holder(
+/// The base backup that holds the WAL in `plan` of a cluster, `stream` (host and system
+/// identifier), and why: the first of [`WalHeldReason`] that applies for the retention of
+/// `policy`. `None` when no base holds it; also when the one of the plan left since the plan was
+/// made, and then `plan` says that the catalog moved and forgets nothing.
+#[doc(hidden)]
+pub async fn wal_holder(
     state: &AppState,
     repository_id: &str,
     (host_id, sysid): (&str, u64),
-    base: String,
+    plan: &mut WalPlan,
     policy: &str,
     restoring: bool,
-) -> anyhow::Result<WalHolder> {
+) -> anyhow::Result<Option<WalHolder>> {
+    let WalHold::From { base, .. } = &plan.hold else {
+        return Ok(None);
+    };
+    let base = base.clone();
     let row = sqlx::query(
         "SELECT b.time_ms AS base_time, s.time_ms AS time_ms, s.policy_name, s.suspicious, \
          s.verified_at, s.origin FROM pg_base_backups b LEFT JOIN snapshots s \
@@ -430,15 +453,24 @@ pub(super) async fn wal_holder(
     )
     .bind(repository_id)
     .bind(&base)
-    .fetch_one(&state.db.pool)
+    .fetch_optional(&state.db.pool)
     .await?;
+    let Some(row) = row else {
+        plan.hold = WalHold::Unknown {
+            why: WalUnknown::CatalogSync,
+            snapshot: None,
+        };
+        plan.keep += u64::try_from(plan.forget.len())?;
+        plan.forget.clear();
+        return Ok(None);
+    };
     // only a tombstone is left of a base the storage did not delete
     let Some(time) = row.try_get::<Option<i64>, _>("time_ms")? else {
-        return Ok(WalHolder {
+        return Ok(Some(WalHolder {
             id: base,
             time: row.try_get("base_time")?,
             reason: WalHeldReason::StorageRefused,
-        });
+        }));
     };
     // without a window the base is named for what its row says
     let window = stored_window(state, repository_id, host_id, sysid)
@@ -481,11 +513,11 @@ pub(super) async fn wal_holder(
     } else {
         WalHeldReason::Rule
     };
-    Ok(WalHolder {
+    Ok(Some(WalHolder {
         id: base,
         time,
         reason,
-    })
+    }))
 }
 
 /// Deletes one chunk of a plan whose boundary came from a base starting at `planned`. The hold is
@@ -615,9 +647,61 @@ pub async fn forget_wal_up_to(
         _ => {}
     }
     pass.left = u64::try_from(plan.forget.len().saturating_sub(pass.forgot.len()))?;
+    // nothing but the next base backup would start another pass
+    let stream = (repository_id.to_owned(), host_id.to_owned(), sysid);
+    match plan.hold {
+        WalHold::Unknown { why, .. } if why.passes() => {
+            state.catalog.wal_left().insert(stream, (now_ms(), limit));
+        }
+        // not known to be done: a stream that is remembered stays
+        WalHold::Unknown { .. } => {}
+        _ if pass.left > 0 => {
+            state.catalog.wal_left().insert(stream, (now_ms(), limit));
+        }
+        _ => {
+            state.catalog.wal_left().remove(&stream);
+        }
+    }
     report(state, job_id, &pass, holder, stop.as_ref()).await;
     pass.stopped = stop.map(|stop| stop.reason);
     Ok(pass)
+}
+
+/// Goes on, ten minutes after their last try, with the streams a pass is not done with. It runs
+/// [`forget_wal`] and so decides as any pass does. Only this process remembers them: after a
+/// restart the next base backup takes the rest.
+pub(crate) async fn continue_wal(state: &AppState, now_ms: i64) {
+    let due: Vec<(StreamKey, usize)> = state
+        .catalog
+        .wal_left()
+        .iter_mut()
+        .filter(|(_, (at, _))| now_ms.saturating_sub(*at) >= CONTINUE_AFTER_MS)
+        .map(|(stream, (at, limit))| {
+            *at = now_ms;
+            (stream.clone(), *limit)
+        })
+        .collect();
+    for ((repository_id, host_id, sysid), limit) in due {
+        match forget_wal_up_to(state, &repository_id, &host_id, sysid, None, limit).await {
+            Ok(pass) => {
+                tracing::info!(
+                    host_id,
+                    sysid,
+                    forgot = pass.forgot.len(),
+                    left = pass.left,
+                    "WAL retention went on"
+                );
+                if !pass.forgot.is_empty()
+                    && let Err(error) = refresh_window(state, &repository_id, &host_id, sysid).await
+                {
+                    tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after retention");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), host_id, sysid, "WAL retention failed");
+            }
+        }
+    }
 }
 
 /// Deletes one WAL batch a person asked for, if what holds the WAL of its cluster, `stream`
