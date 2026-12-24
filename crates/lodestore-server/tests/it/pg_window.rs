@@ -1980,10 +1980,12 @@ const SYSIDS: [u64; 2] = [SYSID, SYSID + 1];
 
 impl ConflictEnv {
     async fn start(backend: &Backend) -> ConflictEnv {
-        let pg = Pg::start(backend).await;
+        let mut pg = Pg::start(backend).await;
         let api = pg.ts.api().await;
         let second = pg.ts.create_local_repository("second").await;
         let other = enroll(&pg.ts, &api, &pg.repo, "db2").await;
+        // the alert loop recounts conflicts too
+        pg.ts.halt().await;
         ConflictEnv {
             hosts: [pg.host.id.clone(), other.id.clone()],
             repos: [pg.repo.clone(), second],
@@ -2521,6 +2523,8 @@ async fn pg_window_a_recount_ends_while_batches_are_removed() {
     for backend in backends() {
         let name = backend.name();
         let mut pg = Pg::start(&backend).await;
+        // the alert loop recounts conflicts too
+        pg.ts.halt().await;
         let seg = |segno| walfile_name(1, segno, SEG);
         let key = (pg.host.id.clone(), SYSID.to_string());
 
