@@ -1,14 +1,18 @@
 use crate::common;
+use crate::pg_window::{self, SYSID, T0, start_in};
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{AgentEnv, TestServer, WAIT, backends};
 use lodestore_format::crypto::Entropy;
 use lodestore_format::keys::KdfCost;
+use lodestore_format::pg_physical::Lsn;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::store::{BlobStore, RepoLocation, StaticCredentials, Store};
-use lodestore_server::catalog::sync_repository;
+use lodestore_server::catalog::wal_retention::forget_chunk;
+use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation as DbLocation};
 use lodestore_testkit::minio::MinioServer;
 use serde_json::{Value, json};
@@ -307,5 +311,57 @@ async fn retention_s3_object_lock_delete_marker() {
         .await;
     assert!(!versions.is_empty(), "the locked version is gone");
     env.stop().await;
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_s3_a_wal_batch_the_storage_keeps_stays_in_the_catalog() {
+    let cloud = Cloud::start(false, false).await;
+    let backend = backends().remove(0);
+    let ts = TestServer::start(&backend).await;
+    let repo = cloud.register(&ts).await;
+    common::seed_agent(&ts, &repo, "h1", "[]").await;
+    let (batch, base) = (format!("{:064x}", 1), format!("{:064x}", 2));
+    let wal = format!("postgres-wal/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &batch, &wal, T0).await;
+    pg_window::wal_facts(&ts, &repo, "h1", (SYSID, &batch), 1, &[3], &[]).await;
+    let cluster = format!("postgres-cluster/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &base, &cluster, T0).await;
+    pg_window::base_facts(&ts, &repo, "h1", (SYSID, &base), (start_in(8), 1, true)).await;
+    let source = Arc::new(open_repository(ts.state(), &repo).await.unwrap());
+
+    let chunk = forget_chunk(
+        ts.state(),
+        &source,
+        &repo,
+        "h1",
+        SYSID,
+        Lsn(start_in(8)),
+        std::slice::from_ref(&batch),
+    )
+    .await
+    .unwrap();
+
+    assert!(chunk.forgot.is_empty(), "{chunk:?}");
+    let reason = chunk.stopped.expect("the pass stops").reason;
+    assert!(
+        reason.starts_with("the storage did not delete a batch: access denied"),
+        "{reason}"
+    );
+    for (table, n) in [
+        ("snapshots", 1),
+        ("forgotten_snapshots", 0),
+        ("snapshot_tombstones", 0),
+    ] {
+        let rows: i64 = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE id = $1"
+        )))
+        .bind(&batch)
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get(0);
+        assert_eq!(rows, n, "{table}");
+    }
     ts.stop().await;
 }

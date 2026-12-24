@@ -5,13 +5,17 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::{Backend, TestServer, backends, bearer_client};
+use lodestore_format::pg_physical::Lsn;
 use lodestore_policy::retention::Rule;
 use lodestore_policy::{BackupPolicy, parse_yaml};
 use lodestore_server::catalog::pg_chain;
 use lodestore_server::catalog::retention::{
-    ForgetOutcome, PairOutcome, after_backup, forget_snapshot, plan_policy, run_for_pair,
+    ForgetOutcome, PairOutcome, after_backup, bury, forget_snapshot, plan_policy, run_for_pair,
 };
 use lodestore_server::catalog::sync_repository;
+use lodestore_server::catalog::wal_retention::{
+    WalHold, WalUnknown, hold_with_unread_label, wal_plan,
+};
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::verify::repo_locks;
 use sqlx::Row;
@@ -1155,6 +1159,162 @@ async fn retention_instances_a_wal_batch_runs_no_retention() {
             2,
             "[{name}] the base ran retention down to the floor"
         );
+        inst.ts.stop().await;
+    }
+}
+
+/// What holds the WAL of cluster 7 on `host`.
+async fn hold_of(inst: &Instances, host: &str) -> WalHold {
+    wal_plan(inst.ts.state(), &inst.repo, host, SYS, &Default::default())
+        .await
+        .unwrap()
+        .hold
+}
+
+async fn rows_of(inst: &Instances, table: &str, column: &str, id: &str) -> i64 {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {table} WHERE {column} = $1"
+    )))
+    .bind(id)
+    .fetch_one(&inst.ts.state().db.pool)
+    .await
+    .unwrap()
+    .get(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_base_the_storage_keeps_goes_on_holding_its_wal() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        inst.pg_wal("h1", 1, &(3..=10).collect::<Vec<_>>(), &[3, 8])
+            .await;
+        let oldest = inst.pg_base("h1", T0, 3, 1, true).await;
+        let newer = inst.pg_base("h1", T0 + DAY_MS, 8, 1, true).await;
+        let state = inst.ts.state();
+        let before = pg_chain::window_summary(state, &inst.repo, "h1", SYS)
+            .await
+            .unwrap();
+        assert_eq!(before.index.bases.len(), 2, "[{name}]");
+
+        bury(state, &inst.repo, &oldest, "object lock")
+            .await
+            .unwrap();
+
+        assert_eq!(inst.cluster_ids("h1").await, [newer.clone()], "[{name}]");
+        for (table, column, n) in [
+            ("snapshot_tombstones", "id", 1),
+            ("pg_facts", "snapshot_id", 0),
+            ("pg_base_backups", "snapshot_id", 1),
+        ] {
+            assert_eq!(
+                rows_of(&inst, table, column, &oldest).await,
+                n,
+                "[{name}] {table}"
+            );
+        }
+        let version = pg_chain::stream_version(state, &inst.repo, "h1", SYS)
+            .await
+            .unwrap();
+        assert!(version > before.facts_version, "[{name}]");
+        let after = pg_chain::window_summary(state, &inst.repo, "h1", SYS)
+            .await
+            .unwrap();
+        assert_eq!(after.index.bases, [newer], "[{name}]");
+        assert_eq!(
+            hold_of(&inst, "h1").await,
+            WalHold::From {
+                base: oldest,
+                start_lsn: Lsn(start_in(3)),
+            },
+            "[{name}]"
+        );
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_an_unread_base_the_storage_keeps_goes_on_holding_its_wal() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1", "h2", "h3"]).await;
+        let name = backend.name();
+        let by_key = inst.seed_row("h1", CLUSTER, T0).await;
+        // unsigned: files to the catalog, a base of the cluster to its holder
+        let unsigned = inst.seed_row("h2", "", T0).await;
+        let mut tx = inst.ts.state().db.pool.begin().await.unwrap();
+        hold_with_unread_label(&mut tx, &inst.repo, "h2", &unsigned, SYS, T0)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let files = inst.seed_row("h3", "", T0).await;
+
+        for id in [&by_key, &unsigned, &files] {
+            bury(inst.ts.state(), &inst.repo, id, "object lock")
+                .await
+                .unwrap();
+            assert_eq!(rows_of(&inst, "snapshots", "id", id).await, 0, "[{name}]");
+        }
+
+        for (host, id) in [("h1", by_key), ("h2", unsigned)] {
+            assert_eq!(
+                hold_of(&inst, host).await,
+                WalHold::Unknown {
+                    why: WalUnknown::LabelUnread,
+                    snapshot: Some(id),
+                },
+                "[{name}] {host}"
+            );
+        }
+        assert_eq!(
+            rows_of(&inst, "pg_base_backups", "snapshot_id", &files).await,
+            0,
+            "[{name}]"
+        );
+        inst.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_instances_a_restart_ends_the_retention_it_interrupted() {
+    for backend in backends() {
+        let mut inst = Instances::start(&backend, &["h1"]).await;
+        let name = backend.name();
+        let jobs = [
+            (
+                "done",
+                r#"{"state":"done","forgot":1,"kept":2,"blocked":[]}"#,
+            ),
+            ("running", r#"{"state":"running"}"#),
+            ("skipped", r#"{"state":"skipped"}"#),
+        ];
+        for (id, json) in jobs {
+            sqlx::query(
+                "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, \
+                 retention_json) VALUES ($1, 'h1', 'files', 'succeeded', $2, 0, 'backup', $3)",
+            )
+            .bind(id)
+            .bind(Vec::<u8>::new())
+            .bind(json)
+            .execute(&inst.ts.state().db.pool)
+            .await
+            .unwrap();
+        }
+
+        inst.ts.restart().await;
+
+        let left: Vec<(String, Option<String>)> =
+            sqlx::query("SELECT id, retention_json FROM jobs ORDER BY id")
+                .fetch_all(&inst.ts.state().db.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| (r.get("id"), r.get("retention_json")))
+                .collect();
+        let expected: Vec<(String, Option<String>)> = jobs
+            .iter()
+            .map(|(id, json)| (id.to_string(), (*id != "running").then(|| json.to_string())))
+            .collect();
+        assert_eq!(left, expected, "[{name}]");
         inst.ts.stop().await;
     }
 }

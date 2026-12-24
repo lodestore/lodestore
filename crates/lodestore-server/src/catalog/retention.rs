@@ -14,7 +14,7 @@ use sqlx::Row;
 use tokio::task::JoinSet;
 
 use super::anomaly;
-use super::wal_retention::{DELETE_CONCURRENCY, WalUnknown, forget_wal};
+use super::wal_retention::{DELETE_CONCURRENCY, WalUnknown, forget_wal, hold_with_unread_label};
 use super::{OpenRepository, open_repository};
 use crate::db::now_ms;
 use crate::find;
@@ -24,7 +24,7 @@ use crate::jobs::restore::RestoreRecord;
 use crate::maintenance::attest::verify::repo_locks;
 use crate::state::AppState;
 
-const RUNNING: &str = r#"{"state":"running"}"#;
+pub(crate) const RUNNING: &str = r#"{"state":"running"}"#;
 const SKIPPED: &str = r#"{"state":"skipped"}"#;
 
 pub const SNAPSHOT_IS_WAL: &str = "snapshot_is_wal";
@@ -627,19 +627,7 @@ pub(super) async fn forget_ids(
                 ForgetOutcome::Deleted
             }
             Err(BlobError::Denied { message }) if !is_wal_snapshot(state, hex).await? => {
-                let mut tx = state.db.pool.begin().await?;
-                sqlx::query(
-                    "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
-                     VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
-                )
-                .bind(hex)
-                .bind(repository_id)
-                .bind(now_ms())
-                .bind(clip(&message))
-                .execute(&mut *tx)
-                .await?;
-                drop_row(&mut tx, repository_id, hex).await?;
-                tx.commit().await?;
+                bury(state, repository_id, hex, &message).await?;
                 find::cache::remove(&cache, hex);
                 ForgetOutcome::Blocked { reason: message }
             }
@@ -659,6 +647,92 @@ pub(super) async fn forget_ids(
         outcomes.push((hex.clone(), outcome));
     }
     Ok(outcomes)
+}
+
+/// Takes a snapshot the storage refused to delete out of the catalog, under a tombstone that has
+/// it tried again. Its manifest is still in the bucket, so a base backup goes on holding its WAL.
+#[doc(hidden)]
+pub async fn bury(
+    state: &AppState,
+    repository_id: &str,
+    hex: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let mut tx = state.db.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(hex)
+    .bind(repository_id)
+    .bind(now_ms())
+    .bind(clip(reason))
+    .execute(&mut *tx)
+    .await?;
+    if !leave_holding(&mut tx, repository_id, hex).await? {
+        drop_row(&mut tx, repository_id, hex).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Takes a base backup out of the catalog and leaves its row of `pg_base_backups`, or makes one
+/// with an unread label. False, and nothing done, for a snapshot that holds no WAL.
+async fn leave_holding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    repository_id: &str,
+    hex: &str,
+) -> anyhow::Result<bool> {
+    let held =
+        sqlx::query("SELECT 1 FROM pg_base_backups WHERE repository_id = $1 AND snapshot_id = $2")
+            .bind(repository_id)
+            .bind(hex)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some();
+    if !held {
+        let Some(row) = sqlx::query(
+            "SELECT host_id, source_ref, time_ms FROM snapshots \
+             WHERE id = $1 AND repository_id = $2",
+        )
+        .bind(hex)
+        .bind(repository_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let host: Option<String> = row.try_get("host_id")?;
+        let sysid = row
+            .try_get::<String, _>("source_ref")?
+            .strip_prefix("postgres-cluster/")
+            .and_then(|sysid| sysid.parse().ok());
+        let (Some(host), Some(sysid)) = (host, sysid) else {
+            return Ok(false);
+        };
+        hold_with_unread_label(
+            tx,
+            repository_id,
+            &host,
+            hex,
+            sysid,
+            row.try_get("time_ms")?,
+        )
+        .await?;
+    }
+    // after the holder is in, so that a stream it is new to moves too
+    super::pg_chain::touch_streams(tx, repository_id, &[hex.to_owned()]).await?;
+    for sql in [
+        "DELETE FROM pg_facts WHERE repository_id = $1 AND snapshot_id = $2",
+        "DELETE FROM snapshots WHERE repository_id = $1 AND id = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(repository_id)
+            .bind(hex)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(true)
 }
 
 async fn is_wal_snapshot(state: &AppState, hex: &str) -> anyhow::Result<bool> {
