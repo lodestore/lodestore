@@ -806,13 +806,13 @@ pub async fn hold_with_unread_label(
 /// Holds the WAL for every base backup the server has not signed, however it came into the
 /// catalog: a row from before an upgrade, a host bound at enrollment, the base of a job that
 /// ended without it, a tombstone. Only the claim of the manifest is read, never its tree, and a
-/// claim can only hold. Returns what could not be read.
+/// claim can only hold. Returns what could not be read, and the manifests that read as corrupt.
 pub(crate) async fn hold_unsigned_bases(
     state: &AppState,
     repository_id: &str,
     source: &Arc<OpenRepository>,
     listed: &HashSet<String>,
-) -> anyhow::Result<Option<(WalUnknown, Option<String>)>> {
+) -> anyhow::Result<(Option<(WalUnknown, Option<String>)>, Vec<String>)> {
     // without a stream there is no WAL to hold; a tombstone has no host of its own
     let rows = sqlx::query(
         "SELECT s.id, s.host_id FROM snapshots s WHERE s.repository_id = $1 \
@@ -847,9 +847,15 @@ pub(crate) async fn hold_unsigned_bases(
             }
         }
     }
+    let read_before = state.catalog.corrupt_of(repository_id);
+    let (again, mut due): (Vec<_>, Vec<_>) = due
+        .into_iter()
+        .partition(|(id, ..)| read_before.contains(id));
     let mut gap =
         (due.len() > CLAIMS_PER_SYNC).then_some((WalUnknown::ManifestUnread, None::<String>));
     due.truncate(CLAIMS_PER_SYNC);
+    due.extend(again);
+    let mut corrupt = Vec::new();
 
     let mut due = due.into_iter();
     let mut reads = JoinSet::new();
@@ -870,9 +876,10 @@ pub(crate) async fn hold_unsigned_bases(
             // shortcut: CLAIMS_PER_SYNC such rows would starve the rest and keep the WAL;
             // remember them until a listing names them again if that ever happens
             Err(FormatError::Store(BlobError::NotFound)) => continue,
-            // what is wrong with the content is no base backup
+            // says nothing of what the object is: it is asked again, and the signatures know it
             Err(FormatError::Corrupt { .. }) => {
-                state.catalog.remember_claim(repository_id, id);
+                state.catalog.remember_corrupt(repository_id, id.clone());
+                corrupt.push(id);
                 continue;
             }
             Err(error) => {
@@ -912,5 +919,5 @@ pub(crate) async fn hold_unsigned_bases(
         .await?;
         tx.commit().await?;
     }
-    Ok(gap)
+    Ok((gap, corrupt))
 }

@@ -6,10 +6,12 @@ use anyhow::Context;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use lodestore_format::attest::read_attestations_complete;
 use lodestore_format::config::MAX_CONFIG_SIZE;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::{MasterKey, ReadKeys};
 use lodestore_format::pb;
+use lodestore_format::provenance::{ProvenanceSet, Signer};
 use lodestore_format::snapshot::{MAX_SNAPSHOT_SIZE, open_snapshot, snapshot_object_key};
 use lodestore_format::source::{self, Meta, SourceKey, SourceType};
 use lodestore_format::store::probe::is_probe_key;
@@ -655,6 +657,9 @@ pub struct CatalogJobs {
     /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
     /// named by their content, so they never claim anything else.
     claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// Manifests this process has read as corrupt, by repository. That tells of one read only, so
+    /// they are read again, outside the limit of claims.
+    corrupt: Arc<Mutex<HashMap<String, HashSet<String>>>>,
 }
 
 impl CatalogJobs {
@@ -759,6 +764,20 @@ impl CatalogJobs {
 
     fn remember_claim(&self, repository_id: &str, snapshot_id: String) {
         self.claims()
+            .entry(repository_id.to_owned())
+            .or_default()
+            .insert(snapshot_id);
+    }
+
+    pub(crate) fn corrupt_of(&self, repository_id: &str) -> HashSet<String> {
+        let corrupt = self.corrupt.lock().unwrap_or_else(|p| p.into_inner());
+        corrupt.get(repository_id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn remember_corrupt(&self, repository_id: &str, snapshot_id: String) {
+        self.corrupt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .entry(repository_id.to_owned())
             .or_default()
             .insert(snapshot_id);
@@ -884,7 +903,8 @@ async fn read_one(
     key: String,
     id: [u8; 32],
     received: Option<i64>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
+    let mut corrupt = None;
     match read_snapshot(source, &id).await {
         Ok(snapshot) => {
             let inserted =
@@ -900,7 +920,9 @@ async fn read_one(
             }
             // Only what is wrong with the content says it is no snapshot of a base backup; a
             // newer version or a failed read does not.
-            if !matches!(e, FormatError::Corrupt { .. }) {
+            if matches!(e, FormatError::Corrupt { .. }) {
+                corrupt = Some(hex32(&id));
+            } else {
                 state.catalog.miss(
                     repository_id,
                     (WalUnknown::ManifestUnread, Some(hex32(&id))),
@@ -915,7 +937,7 @@ async fn read_one(
             });
         }
     }
-    Ok(())
+    Ok(corrupt)
 }
 
 struct KnownRow {
@@ -1223,10 +1245,11 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
 
     let permits = Arc::new(Semaphore::new(READ_CONCURRENCY));
     let mut tasks = JoinSet::new();
+    let mut corrupt = Vec::new();
     for (key, id, received) in candidates {
         let permit = permits.clone().acquire_owned().await?;
         while let Some(done) = tasks.try_join_next() {
-            done??;
+            corrupt.extend(done??);
         }
         let (state, source, repository_id) =
             (state.clone(), source.clone(), repository_id.to_string());
@@ -1236,7 +1259,7 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         });
     }
     while let Some(done) = tasks.join_next().await {
-        done??;
+        corrupt.extend(done??);
     }
 
     state.catalog.update(repository_id, |s| {
@@ -1288,8 +1311,12 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         }
     }
     match wal_retention::hold_unsigned_bases(state, repository_id, &source, &listed_ids).await {
-        Ok(None) => {}
-        Ok(Some(gap)) => state.catalog.miss(repository_id, gap),
+        Ok((gap, unread)) => {
+            if let Some(gap) = gap {
+                state.catalog.miss(repository_id, gap);
+            }
+            corrupt.extend(unread);
+        }
         Err(error) => {
             tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "holding the WAL for unsigned base backups failed");
             state
@@ -1297,11 +1324,58 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
                 .miss(repository_id, (WalUnknown::ManifestUnread, None));
         }
     }
+    miss_signed_bases(state, repository_id, &source, &corrupt).await?;
     Ok(SyncReport {
         added: status.added,
         skipped: status.skipped.len() as u64,
         total: total.max(0) as u64,
     })
+}
+
+async fn has_stream(state: &AppState, repository_id: &str) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM pg_streams WHERE repository_id = $1 LIMIT 1")
+            .bind(repository_id)
+            .fetch_optional(&state.db.pool)
+            .await?
+            .is_some(),
+    )
+}
+
+/// A corrupt manifest tells nothing of itself, so the signatures are asked. One the server signed
+/// as a base backup is a gap, and so are signatures that cannot be read; one it did not sign is
+/// junk, which anyone who may write can put there.
+async fn miss_signed_bases(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+    corrupt: &[String],
+) -> anyhow::Result<()> {
+    if corrupt.is_empty() || !has_stream(state, repository_id).await? {
+        return Ok(());
+    }
+    let signed = match read_attestations_complete(&source.store, &source.keys).await {
+        Ok(attested) => Some(ProvenanceSet::from_attested(&attested, &source.keys)),
+        Err(error) => {
+            tracing::warn!(repository = repository_id, %error, "reading the signatures of a corrupt manifest failed");
+            None
+        }
+    };
+    for hex in corrupt {
+        let base = signed.as_ref().is_none_or(|signed| {
+            parse_hex32(hex).is_some_and(|id| {
+                signed.signer(&id) == Some(Signer::Server)
+                    && signed.source_of(&id).kind() == SourceType::PostgresCluster
+            })
+        });
+        if base {
+            state.catalog.miss(
+                repository_id,
+                (WalUnknown::ManifestUnread, Some(hex.clone())),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A snapshot that someone other than the server hid, which the listing of this run therefore did
@@ -1311,11 +1385,7 @@ async fn hidden_by_others(
     repository_id: &str,
     source: &OpenRepository,
 ) -> anyhow::Result<Option<String>> {
-    let stream = sqlx::query("SELECT 1 FROM pg_streams WHERE repository_id = $1 LIMIT 1")
-        .bind(repository_id)
-        .fetch_optional(&state.db.pool)
-        .await?;
-    if stream.is_none() {
+    if !has_stream(state, repository_id).await? {
         return Ok(None);
     }
     let hidden = foreign_hidden_snapshots(state, repository_id, source).await?;

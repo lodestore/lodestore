@@ -392,3 +392,92 @@ async fn wal_retention_catalog_a_listing_known_to_miss_something_stops_the_pass(
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_corrupt_manifest_that_returns_holds_again() {
+    for backend in backends() {
+        let stand = stand(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+        let id = put_manifest(&env.store, &env.pg.host.id, &cluster()).await;
+        old_row(env, &id, &env.pg.host.id, now_ms()).await;
+        let manifest = ts.local_repo_root("main").join("snapshots").join(&id);
+        let bytes = std::fs::read(&manifest).unwrap();
+        std::fs::write(&manifest, b"not a snapshot").unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        // without a signature it is as good as any junk
+        assert_eq!(hold_of(env).await, from_segment_3(&stand), "[{name}]");
+
+        std::fs::write(&manifest, bytes).unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+
+        assert_eq!(
+            hold_of(env).await,
+            unknown(WalUnknown::LabelUnread, Some(&id)),
+            "[{name}]"
+        );
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Signed {
+    /// The catalog has no row of it.
+    RowLost,
+    /// Its row names another host than the signature, so it stays unsigned.
+    RowElsewhere,
+    Unreadable,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_corrupt_manifest_of_a_signed_base_stops_the_pass() {
+    use std::os::unix::fs::PermissionsExt;
+    for backend in backends() {
+        for signed in [Signed::RowLost, Signed::RowElsewhere, Signed::Unreadable] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {signed:?}", backend.name());
+            let ts = &env.pg.ts;
+            let root = ts.local_repo_root("main");
+            let id = put_manifest(&env.store, &env.pg.host.id, &cluster()).await;
+            sign_base(&env.store, &id, "another-host").await;
+            if matches!(signed, Signed::RowElsewhere) {
+                old_row(env, &id, "", now_ms()).await;
+            }
+            std::fs::write(root.join("snapshots").join(&id), b"not a snapshot").unwrap();
+            let locks = root.join("locks");
+            if matches!(signed, Signed::Unreadable) {
+                for entry in std::fs::read_dir(&locks).unwrap() {
+                    let path = entry.unwrap().path();
+                    let mode = std::fs::Permissions::from_mode(0o000);
+                    std::fs::set_permissions(path, mode).unwrap();
+                }
+            }
+
+            assert_eq!(pass_of(env).await, Vec::<String>::new(), "{case}");
+
+            assert_eq!(
+                hold_of(env).await,
+                unknown(WalUnknown::ManifestUnread, Some(&id)),
+                "{case}"
+            );
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_junk_nobody_signed_stops_nothing() {
+    for backend in backends() {
+        let stand = stand(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let junk = blake3::hash(b"junk").to_hex().to_string();
+        let root = env.pg.ts.local_repo_root("main");
+        std::fs::write(root.join("snapshots").join(junk), b"junk").unwrap();
+
+        assert_eq!(pass_of(env).await, stand.batches[..2], "[{name}]");
+        stand.env.pg.ts.stop().await;
+    }
+}
