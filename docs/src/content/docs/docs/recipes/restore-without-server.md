@@ -55,6 +55,8 @@ export LODE_GCS_CREDENTIAL_FILE=./service-account.json
 export LODE_REPOSITORY="gcs://my-bucket/folder"
 ```
 
+`LODE_GCS_CREDENTIAL_FILE` takes only a service account key. For another type of Google credential file, leave it and `LODE_GCS_ENDPOINT` unset and name the file in `GOOGLE_APPLICATION_CREDENTIALS`.
+
 SFTP, with the private key of a user that can read the repository folder, and the host key of the server pinned. `ssh-keyscan -p 22 backup.example.net` prints it; check it against a source you trust before you use it, because `lode` does not trust a host key on first use and refuses to connect without one:
 
 ```sh

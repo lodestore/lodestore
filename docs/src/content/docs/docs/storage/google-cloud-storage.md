@@ -31,6 +31,10 @@ The levels and how they are measured are in [Storage backends and guarantee leve
 
 An agent never reads Google credentials from its own host; it signs with the `credential` the server sends it.
 
+`credential` takes only a service account key: the JSON key file with `"type": "service_account"`, encoded in base64. Any other type of Google credential file, and a value that cannot be read, answers `422`, both in the location and in `agent_options`. A stored repository with such a value is opened neither by the server nor by an agent. It stays in the list, its check names the reason, and the agents' key can be replaced with **Limit agent rights** or `PUT /api/v1/repositories/{id}/agent-options`.
+
+The rule covers the `credential` option only. The file that `credential_path` names and the server's standard Google credentials are put in place by the operator of the server, and their type is not checked.
+
 ## Lifecycle rules
 
 The server reads the lifecycle of the bucket with its own credentials, in the order `token`, `credential`, `credential_path`, `skip_signature` or `allow_anonymous`. It needs the permission `storage.buckets.get` for that (`roles/storage.legacyBucketReader` has it). The result:
