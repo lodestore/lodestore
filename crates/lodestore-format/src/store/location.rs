@@ -3,6 +3,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
 use super::opendal::SasSource;
 use super::s3::{DEFAULT_REGION, S3Options, S3Provider, S3Store, StaticCredentials};
 use super::sftp::Publish;
@@ -26,6 +29,31 @@ fn is_b2_endpoint(endpoint: &str) -> bool {
     let host = authority.split(':').next().unwrap_or(authority);
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host == "backblazeb2.com" || host.ends_with(".backblazeb2.com")
+}
+
+/// The only type of Google credential file a location may carry.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CredentialFile {
+    ServiceAccount {
+        private_key: String,
+        client_email: String,
+    },
+}
+
+/// Decodes and parses as `reqsign-google` does, so both read a value the same way.
+fn is_service_account_key(credential: &str) -> bool {
+    let Ok(json) = reqsign_core::hash::base64_decode(credential).map(Zeroizing::new) else {
+        return false;
+    };
+    let Ok(json) = std::str::from_utf8(&json) else {
+        return false;
+    };
+    matches!(
+        serde_json::from_str(json),
+        Ok(CredentialFile::ServiceAccount { private_key, client_email })
+            if !private_key.is_empty() && !client_email.is_empty()
+    )
 }
 
 /// Where a repository lives: a backend name plus that backend's options.
@@ -273,6 +301,15 @@ impl RepoLocation {
             }
             "gcs" => {
                 self.require("bucket")?;
+                self.check_option_names()?;
+                if self
+                    .opt("credential")
+                    .is_some_and(|c| !is_service_account_key(c))
+                {
+                    return Err(Error::InvalidInput(
+                        r#"the gcs option `credential` must be a service account key: the JSON key file with "type": "service_account", encoded in base64"#.into(),
+                    ));
+                }
             }
             "sftp" => {
                 for option in ["endpoint", "user", "key"] {
@@ -300,7 +337,8 @@ impl RepoLocation {
 
     /// [`Self::validate`] for a location being added: every option must be one
     /// Lodestore supports for the backend, spelled exactly. A stored location
-    /// is opened without this check, so an older one keeps working.
+    /// is opened without this check, so an older one keeps working; only for
+    /// GCS does [`Self::validate`] check the names as well.
     pub fn validate_new(&self) -> Result<()> {
         self.validate_inner()?;
         self.check_option_names()
@@ -436,7 +474,7 @@ mod tests {
         let source: SasSource = std::sync::Arc::new(|| None);
         for location in [
             RepoLocation::new("s3", [("bucket", "b")]),
-            RepoLocation::new("gcs", [("bucket", "b"), ("credential", "c")]),
+            RepoLocation::new("gcs", [("bucket", "b"), ("token", "t")]),
             RepoLocation::new(
                 "sftp",
                 [
@@ -791,8 +829,92 @@ mod tests {
         }
     }
 
+    const NOT_A_KEY: &str = r#"invalid input: the gcs option `credential` must be a service account key: the JSON key file with "type": "service_account", encoded in base64"#;
+
+    /// Not a PEM key, so nothing opened with it can sign or reach Google.
+    const KEY_FILE: &str =
+        r#"{"type":"service_account","private_key":"SECRET\n","client_email":"SECRET@"}"#;
+
+    fn base64(text: impl AsRef<[u8]>) -> String {
+        data_encoding::BASE64.encode(text.as_ref())
+    }
+
+    /// The refusal of the location, the same from every way to open it.
+    fn refusal(loc: &RepoLocation) -> String {
+        let of = |result: Result<()>| match result {
+            Err(e @ Error::InvalidInput(_)) => e.to_string(),
+            other => panic!("expected InvalidInput, got {other:?} for {loc:?}"),
+        };
+        let text = of(loc.validate());
+        assert_eq!(of(loc.validate_new()), text);
+        assert_eq!(of(loc.for_agent().open(None).map(drop)), text);
+        assert!(!text.contains("SECRET"), "{text}");
+        text
+    }
+
+    #[test]
+    fn gcs_credential_must_be_a_service_account_key() {
+        let gcs = |credential: &str| {
+            RepoLocation::new("gcs", [("bucket", "b"), ("credential", credential)])
+        };
+        for key in [
+            KEY_FILE,
+            r#"{"type":"service_account","project_id":"p","private_key_id":"i","private_key":"k\n","client_email":"e","client_id":"1","token_uri":"https://oauth2.googleapis.com/token"}"#,
+            " \n{ \"type\" : \"service_account\", \"private_key\": \"k\", \"client_email\": \"e\" }\n ",
+            r#"{"private_key":"k","client_email":"e","type":"service_account"}"#,
+        ] {
+            let loc = gcs(&base64(key));
+            loc.validate().unwrap();
+            loc.validate_new().unwrap();
+        }
+        gcs("").validate().unwrap();
+
+        let external = |source: &str| {
+            format!(
+                r#"{{"type":"external_account","audience":"SECRET","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"http://127.0.0.1:1/SECRET","credential_source":{source}}}"#
+            )
+        };
+        let user = r#""client_id":"SECRET","client_secret":"SECRET","refresh_token":"SECRET""#;
+        let documents = [
+            external(r#"{"file":"/SECRET","format":{"type":"text"}}"#),
+            external(r#"{"url":"http://127.0.0.1:1/SECRET","format":{"type":"text"}}"#),
+            format!(
+                r#"{{"type":"impersonated_service_account","service_account_impersonation_url":"http://127.0.0.1:1/SECRET","source_credentials":{{{user}}}}}"#
+            ),
+            format!(r#"{{"type":"authorized_user",{user}}}"#),
+            KEY_FILE.replace("service_account", "SECRET"),
+            KEY_FILE.replace("service_account", "Service_Account"),
+            KEY_FILE.replace(r#""type":"service_account","#, ""),
+            KEY_FILE.replace(r#""type""#, r#""type":"external_account","type""#),
+            KEY_FILE.replace(r#"}"#, r#","type":"external_account"}"#),
+            r#"{"type":"service_account","client_email":"SECRET"}"#.into(),
+            r#"{"type":"service_account","private_key":"SECRET"}"#.into(),
+            r#"{"type":"service_account","private_key":"","client_email":"SECRET"}"#.into(),
+            r#"{"type":"service_account","private_key":"SECRET","client_email":""}"#.into(),
+            r#"{"type":"service_account","private_key":7,"client_email":"SECRET"}"#.into(),
+            format!("{KEY_FILE} SECRET"),
+        ];
+        let mut credentials: Vec<String> = documents.iter().map(base64).collect();
+        let good = base64(KEY_FILE);
+        let (first, second) = KEY_FILE.split_at(4);
+        assert!(good.ends_with('='), "the cases below need padding");
+        credentials.extend([
+            " ".to_owned(),
+            KEY_FILE.to_owned(),
+            good.trim_end_matches('=').to_owned(),
+            format!("{good}\n"),
+            format!("{}\n{}", &good[..8], &good[8..]),
+            base64(first) + &base64(second),
+            base64([KEY_FILE.as_bytes(), b"\xff"].concat()),
+        ]);
+        for credential in credentials {
+            assert_eq!(refusal(&gcs(&credential)), NOT_A_KEY, "{credential}");
+        }
+    }
+
     #[test]
     fn validate_new_takes_every_supported_option() {
+        let key = base64(KEY_FILE);
         let full = [
             RepoLocation::new(
                 "s3",
@@ -826,7 +948,7 @@ mod tests {
                     ("bucket", "b"),
                     ("root", "r"),
                     ("endpoint", "http://127.0.0.1:1"),
-                    ("credential", "c2E="),
+                    ("credential", &key),
                     ("token", "t"),
                     ("credential_path", "/etc/sa.json"),
                     ("skip_signature", "true"),
@@ -871,8 +993,11 @@ mod tests {
             ("azblob", "SAS_TOKEN"),
             ("gcs", "Token"),
             ("gcs", "google_service_account_key"),
+            ("gcs", "service_account_key"),
+            ("gcs", "google_application_credentials"),
             ("gcs", "service_account"),
             ("gcs", "Credential"),
+            ("gcs", "Credential_Path"),
             ("s3", "secret_access_key"),
             ("s3", "Bucket"),
             ("sftp", "password"),
@@ -894,8 +1019,12 @@ mod tests {
             let mut options = required.to_vec();
             options.push((name, "SECRETVALUE"));
             let loc = RepoLocation::new(backend, options);
-            loc.validate().unwrap();
-            let err = loc.validate_new().unwrap_err().to_string();
+            let err = if backend == "gcs" {
+                refusal(&loc)
+            } else {
+                loc.validate().unwrap();
+                loc.validate_new().unwrap_err().to_string()
+            };
             assert!(err.contains(&format!("`{name}`")), "{err}");
             assert!(!err.contains("SECRETVALUE"), "{err}");
         }
