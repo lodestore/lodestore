@@ -1,4 +1,5 @@
-use crate::common::{Api, TestServer, backends, seed_agent};
+use crate::agent_options_differential::{serve_refusals, service_account_key};
+use crate::common::{Api, Backend, TestServer, backends, seed_agent};
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use lodestore_server::repos::db::{
     AccessKey, GuaranteeWrite, NewRepository, RepoExtras, RepoLocation, create_repository_ext,
     replace_agent_creds, replace_agent_options,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn key(id: &str) -> AccessKey {
     AccessKey {
@@ -214,6 +215,63 @@ async fn storage_access_agent_options_rotation_asks_to_disable_the_old_key() {
         assert_eq!(rotated["rotate_via"], "agent-options");
         ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_gcs_credential_of_another_type_can_be_replaced() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let endpoint = serve_refusals().await;
+    let other = data_encoding::BASE64.encode(
+        json!({
+            "type": "external_account",
+            "audience": "SECRET",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": endpoint,
+            "credential_source": { "file": "/SECRET", "format": { "type": "text" } },
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let id = repo(
+        &ts,
+        "gcs",
+        "gcs",
+        &[("bucket", "b"), ("endpoint", &endpoint)],
+        None,
+        None,
+        RepoExtras {
+            secret_options: BTreeMap::from([("token".into(), "server".into())]),
+            agent_options: BTreeMap::from([("credential".into(), other.clone().into())]),
+            ..RepoExtras::default()
+        },
+    )
+    .await;
+
+    let at = format!("/api/v1/repositories/{id}");
+    for path in ["/api/v1/repositories", &at] {
+        assert_eq!(api.get(path).await.status(), 200, "{path}");
+    }
+
+    let message = async |response: reqwest::Response| {
+        assert_eq!(response.status(), 422);
+        let body: Value = response.json().await.expect("a body");
+        body["message"].as_str().expect("a message").to_owned()
+    };
+    let refused = r#"invalid input: the gcs option `credential` must be a service account key: the JSON key file with "type": "service_account", encoded in base64"#;
+    let checked = api.post(&format!("{at}/check"), &Value::Null).await;
+    assert_eq!(message(checked).await, refused);
+    let put = async |credential: String| {
+        let options = json!({ "agent_options": { "credential": credential } });
+        message(api.put(&format!("{at}/agent-options"), &options).await).await
+    };
+    assert_eq!(put(other).await, refused);
+    let probed = put(service_account_key("agents")).await;
+    assert!(
+        probed.contains("server credentials cannot write"),
+        "{probed}"
+    );
+    ts.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

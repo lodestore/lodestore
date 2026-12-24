@@ -78,7 +78,7 @@ fn refusing_endpoint() -> String {
     REFUSING.get().expect("the endpoint is up").clone()
 }
 
-async fn serve_refusals() -> String {
+pub(crate) async fn serve_refusals() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
