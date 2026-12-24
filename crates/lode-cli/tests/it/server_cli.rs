@@ -1231,11 +1231,15 @@ fn server_cli_policy_retention_preview_names_the_wal_that_goes() {
             ),
         ])
     };
+    let mut without_batches = cluster("db-4", 0, 0, Value::Null, Value::Null);
+    without_batches["keep"] = json!(0);
     let server = preview(vec![
         cluster("db-1", 12, 10, held, Value::Null),
         cluster("db-2", 0, 0, Value::Null, json!("base_running")),
-        // no base backup: nothing to say
+        // no base backup is left
         cluster("db-3", 0, 0, Value::Null, Value::Null),
+        // no WAL batch and no base backup: nothing to say
+        without_batches,
     ]);
 
     let text = stdout(lode(&server, home.path()).args(["policies", "retention", "nightly"]));
@@ -1249,7 +1253,10 @@ fn server_cli_policy_retention_preview_names_the_wal_that_goes() {
          \x20 Only 10 go in the next pass, the rest in later ones.\n\
          \n\
          db-2, WAL of cluster 7300000000000000001 (forget 0, keep 3)\n\
-         \x20 The server isn't sure yet, so no WAL is forgotten: a base backup is running.\n"
+         \x20 The server isn't sure yet, so no WAL is forgotten: a base backup is running.\n\
+         \n\
+         db-3, WAL of cluster 7300000000000000001 (forget 0, keep 3)\n\
+         \x20 No base backup is left, so no WAL is forgotten: delete the batches by hand.\n"
     );
 
     let json_text =
@@ -1262,6 +1269,7 @@ fn server_cli_policy_retention_preview_names_the_wal_that_goes() {
     assert_eq!(
         types,
         [
+            "retention_wal",
             "retention_wal",
             "retention_wal",
             "retention_wal",
