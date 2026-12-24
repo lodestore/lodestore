@@ -659,6 +659,8 @@ pub struct CatalogJobs {
     /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
     /// named by their content, so they never claim anything else.
     claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// The streams whose recovery window could not be computed, with when.
+    failed_windows: Arc<Mutex<HashMap<StreamKey, i64>>>,
     /// The streams a WAL pass is not done with; see `wal_retention`.
     wal_left: Arc<Mutex<WalLeft>>,
 }
@@ -757,6 +759,12 @@ impl CatalogJobs {
         if let Some(job) = self.lock().get_mut(repository_id) {
             job.gap.get_or_insert(gap);
         }
+    }
+
+    pub(crate) fn failed_windows(&self) -> MutexGuard<'_, HashMap<StreamKey, i64>> {
+        self.failed_windows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn wal_left(&self) -> MutexGuard<'_, WalLeft> {

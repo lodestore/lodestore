@@ -13,6 +13,7 @@ use common::fake_agent::{Fake, Host};
 use lodestore_format::pg_physical::{HistoryEntry, Lsn, walfile_name};
 use lodestore_proto::agent::v1::agent_message::Body as AgentBody;
 use lodestore_proto::agent::v1::{Heartbeat, PgArchiveFacts};
+use lodestore_server::alerts::inputs::refresh_windows;
 use lodestore_server::catalog::pg_chain::{
     self, BackupRow, BaseFacts, Derived, FileKind, HistoryRow, WalFacts, WalFile,
 };
@@ -620,6 +621,104 @@ async fn pg_window_is_computed_again_only_when_the_facts_move() {
             pg.computed().await.0 > 1,
             "[{name}] an unreadable summary is replaced"
         );
+        pg.ts.stop().await;
+    }
+}
+
+/// A server without the background passes, with one restorable stream.
+async fn quiet(backend: &Backend) -> Pg {
+    let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
+    let mut pg = Pg::on(ts).await;
+    pg.restorable().await;
+    pg
+}
+
+async fn windows(pg: &Pg) -> i64 {
+    sqlx::query("SELECT COUNT(*) AS n FROM pg_windows")
+        .fetch_one(&pg.ts.state().db.pool)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap()
+}
+
+/// More streams than one pass looks at have nothing to compute, and were computed longer ago than
+/// the one whose facts moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_idle_streams_do_not_crowd_out_a_stale_one() {
+    for backend in backends() {
+        let mut pg = quiet(&backend).await;
+        refresh_windows(pg.ts.state(), now_ms()).await.unwrap();
+        let mut tx = pg.ts.state().db.pool.begin().await.unwrap();
+        for n in 0..500 {
+            let host = format!("idle-{n}");
+            sqlx::query(
+                "INSERT INTO pg_streams (repository_id, host_id, sysid, facts_version) \
+                 VALUES ($1, $2, '1', 1)",
+            )
+            .bind(&pg.repo)
+            .bind(&host)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pg_windows (repository_id, host_id, sysid, facts_version, \
+                 summary_json, computed_at) SELECT repository_id, $1, '1', 1, summary_json, 1 \
+                 FROM pg_windows WHERE host_id = $2",
+            )
+            .bind(&host)
+            .bind(&pg.host.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        pg.wal(1, &[11], &[]).await;
+        let (_, before) = pg.computed().await;
+
+        refresh_windows(pg.ts.state(), now_ms() + 60_000)
+            .await
+            .unwrap();
+
+        assert!(pg.computed().await.1 > before, "[{}]", backend.name());
+        pg.ts.stop().await;
+    }
+}
+
+/// As many streams as one pass computes cannot be computed; the next one gets its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_streams_that_fail_do_not_crowd_out_the_next_one() {
+    for backend in backends() {
+        let pg = quiet(&backend).await;
+        let name = backend.name();
+        // their system identifiers sort before the one of the stand
+        for sysid in 10..26 {
+            let id = format!("{sysid:064x}");
+            let file = wal_file(&walfile_name(1, 1, SEG), [1; 32]);
+            wal_batch(&pg.ts, &pg.repo, &pg.host.id, (sysid, &id), vec![file]).await;
+        }
+        let set_segno = async |segno: Option<i64>| {
+            sqlx::query("UPDATE pg_wal_files SET segno = $1 WHERE sysid <> $2")
+                .bind(segno)
+                .bind(SYSID.to_string())
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+        };
+        set_segno(None).await;
+        let start = now_ms();
+        let pass = async |minutes: i64| {
+            refresh_windows(pg.ts.state(), start + minutes * 60_000)
+                .await
+                .unwrap();
+            windows(&pg).await
+        };
+
+        assert_eq!(pass(0).await, 0, "[{name}]");
+        assert_eq!(pass(1).await, 1, "[{name}]");
+        set_segno(Some(1)).await;
+        assert_eq!(pass(9).await, 1, "[{name}] tried again too soon");
+        assert_eq!(pass(10).await, 17, "[{name}]");
         pg.ts.stop().await;
     }
 }
@@ -2153,9 +2252,7 @@ impl ConflictEnv {
                 "after the recounts {map:?}, the full scan {want:?}"
             ));
         }
-        lodestore_server::alerts::inputs::refresh_windows(self.ts.state(), now_ms())
-            .await
-            .unwrap();
+        refresh_windows(self.ts.state(), now_ms()).await.unwrap();
         let inputs = lodestore_server::alerts::inputs::gather(self.ts.state(), now_ms())
             .await
             .unwrap();

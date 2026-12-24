@@ -78,6 +78,32 @@ fn restores_now(window: &Window, archived: &str) -> bool {
     })
 }
 
+/// Past this a window that stayed behind its facts says nothing about now. A younger one does, or
+/// the mark would blink with every WAL batch.
+const WINDOW_OUTDATED_MS: i64 = 3_600_000;
+
+/// Whether the stored window of a stream is behind its facts and was computed too long ago.
+async fn outdated(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: &str,
+) -> sqlx::Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM pg_windows w JOIN pg_streams s ON s.repository_id = w.repository_id \
+         AND s.host_id = w.host_id AND s.sysid = w.sysid \
+         WHERE w.repository_id = $1 AND w.host_id = $2 AND w.sysid = $3 \
+         AND w.facts_version < s.facts_version AND w.computed_at < $4",
+    )
+    .bind(repository_id)
+    .bind(host_id)
+    .bind(sysid)
+    .bind(now_ms().saturating_sub(WINDOW_OUTDATED_MS))
+    .fetch_optional(&state.db.pool)
+    .await?;
+    Ok(row.is_some())
+}
+
 /// The ports of the PostgreSQL servers of a host whose clusters a physical policy protects now.
 /// `policies` are the ones that cover the host.
 // The agent's claims are enough for a view: that a base restores is the server's own check.
@@ -132,7 +158,10 @@ pub(super) async fn protected_ports(
                 && f.archive_library_empty
         });
         let Some(archiving) = archiving else { continue };
-        if failing.contains(&key) || gapped.contains(&key) {
+        if failing.contains(&key)
+            || gapped.contains(&key)
+            || outdated(state, repository_id, host_id, &key).await?
+        {
             continue;
         }
         // The window of the last alert pass: a client that polls must not have it computed.

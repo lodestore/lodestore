@@ -818,6 +818,45 @@ async fn fleet_and_sources_compute_no_recovery_window() {
     }
 }
 
+/// A window that stayed behind its facts for an hour says nothing of what the cluster writes now;
+/// one that is a little behind still does, or every new WAL batch would blink the mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sources_tab_distrusts_a_window_left_behind_its_facts() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let mut pg = Pg::on(ts).await;
+        physical_host(&pg).await;
+        policy(&pg, "pg-physical", PHYSICAL).await;
+        record(&pg, &[fact(&SYSID.to_string())]).await;
+        pg.restorable().await;
+        refresh_windows(pg.ts.state(), now_ms()).await.unwrap();
+        let api = pg.ts.api().await;
+        let computed_minutes_ago = async |minutes: i64| {
+            sqlx::query("UPDATE pg_windows SET computed_at = $1")
+                .bind(now_ms() - minutes * 60_000)
+                .execute(&pg.ts.state().db.pool)
+                .await
+                .unwrap();
+            let body = sources_of(&api, &pg.host.id).await;
+            let items = body["items"].as_array().unwrap();
+            let app = items.iter().find(|i| i["name"] == "app").unwrap();
+            protection(app).0.to_owned()
+        };
+
+        // the facts of an idle stream do not move, however old its window
+        assert_eq!(computed_minutes_ago(120).await, "protected", "[{name}]");
+        run(
+            &pg,
+            "UPDATE pg_streams SET facts_version = facts_version + 1",
+        )
+        .await;
+        assert_eq!(computed_minutes_ago(59).await, "protected", "[{name}]");
+        assert_eq!(computed_minutes_ago(61).await, "unprotected", "[{name}]");
+        pg.ts.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sources_tab_needs_a_restorable_base_of_a_physical_cluster() {
     for backend in backends() {

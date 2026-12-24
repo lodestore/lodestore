@@ -332,6 +332,8 @@ const MAX_WAL_STREAMS: i64 = 500;
 const MAX_WINDOW_REFRESHES: usize = 16;
 /// A stale window computed this recently is read as stored instead of computed again.
 const WINDOW_REFRESH_MS: i64 = 60_000;
+/// How long a window that could not be computed waits.
+const WINDOW_RETRY_MS: i64 = 600_000;
 
 async fn archive_findings(state: &AppState) -> anyhow::Result<Vec<ArchiveFinding>> {
     let rows = sqlx::query(
@@ -401,16 +403,26 @@ struct StreamWindow {
 
 /// The streams whose window is missing or oldest come first, so the recomputes of the passes go
 /// round.
-async fn stream_windows(state: &AppState) -> anyhow::Result<Vec<StreamWindow>> {
-    sqlx::query(
+const OLDEST_FIRST: &str = "w.computed_at IS NOT NULL, w.computed_at";
+/// The missing windows and those behind their facts before all others, so that no number of
+/// streams with nothing to compute fills the list.
+const BEHIND_FIRST: &str = "CASE WHEN w.facts_version IS NULL OR w.facts_version < s.facts_version \
+     THEN 0 ELSE 1 END, w.computed_at IS NOT NULL, w.computed_at";
+
+async fn stream_windows(
+    state: &AppState,
+    order: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<StreamWindow>> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
          w.facts_version AS have, w.summary_json, w.gap_seen_at, w.computed_at \
          FROM pg_streams s \
          LEFT JOIN pg_windows w ON w.repository_id = s.repository_id \
          AND w.host_id = s.host_id AND w.sysid = s.sysid \
-         ORDER BY w.computed_at IS NOT NULL, w.computed_at, s.host_id, s.sysid LIMIT $1",
-    )
-    .bind(MAX_WAL_STREAMS)
+         ORDER BY {order}, s.host_id, s.sysid LIMIT $1"
+    )))
+    .bind(limit)
     .fetch_all(&state.db.pool)
     .await
     .context("reading the PostgreSQL streams")?
@@ -440,7 +452,13 @@ async fn stream_windows(state: &AppState) -> anyhow::Result<Vec<StreamWindow>> {
 /// [`MAX_WINDOW_REFRESHES`] of them. The alert pass calls it; no list or metrics read does.
 pub async fn refresh_windows(state: &AppState, now_ms: i64) -> anyhow::Result<()> {
     let mut refreshed = 0;
-    for stream in stream_windows(state).await? {
+    // a stream that failed takes no place, neither in the list nor among the computations
+    let failed = {
+        let mut failed = state.catalog.failed_windows();
+        failed.retain(|_, at| now_ms.saturating_sub(*at) < WINDOW_RETRY_MS);
+        i64::try_from(failed.len())?
+    };
+    for stream in stream_windows(state, BEHIND_FIRST, MAX_WAL_STREAMS + failed).await? {
         if refreshed >= MAX_WINDOW_REFRESHES {
             break;
         }
@@ -465,12 +483,14 @@ pub async fn refresh_windows(state: &AppState, now_ms: i64) -> anyhow::Result<()
                         != summary.unread_since.is_some()
             }
         };
-        if !stale {
+        let key = (repository_id.clone(), host_id.clone(), sysid);
+        if !stale || state.catalog.failed_windows().contains_key(&key) {
             continue;
         }
         refreshed += 1;
         if let Err(error) = refresh_window(state, repository_id, host_id, sysid).await {
             tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for an alert");
+            state.catalog.failed_windows().insert(key, now_ms);
         }
     }
     Ok(())
@@ -500,7 +520,7 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
     let conflicts = pg_chain::digest_conflicts(state).await?;
 
     let mut out = Vec::new();
-    for stream in stream_windows(state).await? {
+    for stream in stream_windows(state, OLDEST_FIRST, MAX_WAL_STREAMS).await? {
         let StreamWindow {
             repository_id,
             host_id,
