@@ -1123,6 +1123,42 @@ async fn remove_vanished(
     Ok(None)
 }
 
+/// Gives a row without a job or a signature to the agent its manifest claims, once there is such
+/// an agent: until then its host was guessed from the hostname, or left empty.
+async fn rebind_to_claims(state: &AppState, repository_id: &str) -> anyhow::Result<()> {
+    let rows = sqlx::query(
+        "SELECT s.id, s.agent_id_claim FROM snapshots s WHERE s.repository_id = $1 \
+         AND s.job_id IS NULL AND s.verified_at IS NULL \
+         AND (s.host_id IS NULL OR s.host_id <> s.agent_id_claim) \
+         AND EXISTS (SELECT 1 FROM agents a WHERE a.id = s.agent_id_claim \
+         AND a.repository_id = s.repository_id)",
+    )
+    .bind(repository_id)
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let claim: String = row.try_get("agent_id_claim")?;
+        let mut tx = state.db.pool.begin().await?;
+        let moved = sqlx::query(
+            "UPDATE snapshots SET host_id = $1 WHERE id = $2 AND repository_id = $3 \
+             AND job_id IS NULL AND verified_at IS NULL",
+        )
+        .bind(&claim)
+        .bind(&id)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await?;
+        // The former host's holder goes too: a base has one, which would else stay there.
+        // Such a row has no other facts.
+        if moved.rows_affected() == 1 {
+            pg_chain::drop_facts(&mut tx, repository_id, &id).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncReport> {
     let source = Arc::new(open_repository(state, repository_id).await?);
     let listed = source.store.list(SNAPSHOT_PREFIX).await?;
@@ -1210,6 +1246,8 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         .fetch_one(&state.db.pool)
         .await?
         .try_get("n")?;
+    // before the signatures: a server's one counts only on the host it names
+    rebind_to_claims(state, repository_id).await?;
     if let Err(error) = crate::maintenance::attest::reconcile_provenance(
         state,
         repository_id,

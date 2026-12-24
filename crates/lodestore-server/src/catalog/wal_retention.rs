@@ -819,7 +819,8 @@ pub(crate) async fn hold_unsigned_bases(
          AND s.verified_at IS NULL AND s.job_id IS NULL \
          AND s.host_id IN (SELECT p.host_id FROM pg_streams p WHERE p.repository_id = $1) \
          AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
-         WHERE b.repository_id = s.repository_id AND b.snapshot_id = s.id) \
+         WHERE b.repository_id = s.repository_id AND b.snapshot_id = s.id \
+         AND b.host_id = s.host_id) \
          UNION ALL SELECT t.id, NULL FROM snapshot_tombstones t WHERE t.repository_id = $1 \
          AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1) \
          AND NOT EXISTS (SELECT 1 FROM pg_base_backups b \
