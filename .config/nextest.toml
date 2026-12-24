@@ -18,6 +18,10 @@ filter = "test(/pitr_systemd_red_disk_/)"
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
+filter = "test(/^wal_retention_props::/)"
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+[[profile.default.overrides]]
 filter = "test(/^image_props::/)"
 slow-timeout = { period = "60s", terminate-after = 30 }
 
@@ -41,6 +45,10 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 [[profile.ci.overrides]]
 filter = "test(/pitr_systemd_red_disk_/)"
 threads-required = "num-test-threads"
+
+[[profile.ci.overrides]]
+filter = "test(/^wal_retention_props::/)"
+slow-timeout = { period = "60s", terminate-after = 15 }
 
 [[profile.ci.overrides]]
 filter = "test(/^image_props::/)"
