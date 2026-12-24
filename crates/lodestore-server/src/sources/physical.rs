@@ -12,7 +12,7 @@ use sqlx::Row;
 use super::api::open_alerts;
 use super::{DbServer, DbType};
 use crate::alerts::model::{AlertType, WAL_FACTS_FRESH};
-use crate::catalog::pg_chain::{ArchiveFacts, window_summary};
+use crate::catalog::pg_chain::{ArchiveFacts, stored_window};
 use crate::db::now_ms;
 use crate::error::ApiError;
 use crate::policies::matching::load_agents;
@@ -135,14 +135,16 @@ pub(super) async fn protected_ports(
         if failing.contains(&key) || gapped.contains(&key) {
             continue;
         }
-        match window_summary(state, repository_id, host_id, sysid).await {
-            Ok(summary) => {
+        // The window of the last alert pass: a client that polls must not have it computed.
+        match stored_window(state, repository_id, host_id, sysid).await {
+            Ok(Some(summary)) => {
                 if restores_now(&summary.window, &archiving.last_archived_wal) {
                     protected.insert(server.port);
                 }
             }
+            Ok(None) => {}
             Err(error) => {
-                tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for the sources");
+                tracing::warn!(%error, host = host_id, sysid, "cannot read the recovery window for the sources");
             }
         }
     }

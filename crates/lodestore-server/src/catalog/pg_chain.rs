@@ -1754,16 +1754,15 @@ pub async fn refresh_window(
     Ok(summary)
 }
 
-/// The stored window of a stream; computed again only when the facts of the stream moved on
-/// since it was stored.
-pub async fn window_summary(
+/// The window as it was stored, however far the facts moved since; `None` when there is none or
+/// it does not read.
+pub async fn stored_window(
     state: &AppState,
     repository_id: &str,
     host_id: &str,
     sysid: u64,
-) -> anyhow::Result<WindowSummary> {
-    let version = stream_version(state, repository_id, host_id, sysid).await?;
-    let stored = sqlx::query(
+) -> anyhow::Result<Option<WindowSummary>> {
+    let Some(row) = sqlx::query(
         "SELECT facts_version, summary_json, gap_seen_at FROM pg_windows \
          WHERE repository_id = $1 AND host_id = $2 AND sysid = $3",
     )
@@ -1771,17 +1770,44 @@ pub async fn window_summary(
     .bind(host_id)
     .bind(sysid.to_string())
     .fetch_optional(&state.db.pool)
-    .await?;
-    if let Some(row) = stored {
-        let have: i64 = row.try_get("facts_version")?;
-        if have >= version
-            && let Ok(mut summary) =
-                serde_json::from_str::<WindowSummary>(&row.try_get::<String, _>("summary_json")?)
-        {
-            summary.facts_version = have;
-            summary.gap_seen_at = row.try_get("gap_seen_at")?;
-            return Ok(summary);
-        }
+    .await?
+    else {
+        return Ok(None);
+    };
+    let json: String = row.try_get("summary_json")?;
+    let Ok(mut summary) = serde_json::from_str::<WindowSummary>(&json) else {
+        return Ok(None);
+    };
+    summary.facts_version = row.try_get("facts_version")?;
+    summary.gap_seen_at = row.try_get("gap_seen_at")?;
+    Ok(Some(summary))
+}
+
+/// The stored window of a stream; computed again only when the facts of the stream moved on
+/// since it was stored, and then by one caller at a time.
+pub async fn window_summary(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> anyhow::Result<WindowSummary> {
+    let version = stream_version(state, repository_id, host_id, sysid).await?;
+    let current = async || {
+        anyhow::Ok(
+            stored_window(state, repository_id, host_id, sysid)
+                .await?
+                .filter(|summary| summary.facts_version >= version),
+        )
+    };
+    if let Some(summary) = current().await? {
+        return Ok(summary);
+    }
+    let lock = state
+        .catalog
+        .pair_lock(&format!("{repository_id}/window/{sysid}"), host_id);
+    let _computing = lock.lock().await;
+    if let Some(summary) = current().await? {
+        return Ok(summary);
     }
     refresh_window(state, repository_id, host_id, sysid).await
 }

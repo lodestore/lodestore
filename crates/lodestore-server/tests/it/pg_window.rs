@@ -254,7 +254,7 @@ impl Pg {
         Pg::on(TestServer::start(backend).await).await
     }
 
-    async fn on(ts: TestServer) -> Pg {
+    pub async fn on(ts: TestServer) -> Pg {
         let api = ts.api().await;
         let repo = ts.create_local_repository("main").await;
         let host = enroll(&ts, &api, &repo, "db1").await;
@@ -385,7 +385,8 @@ impl Pg {
             .unwrap()
     }
 
-    async fn computed(&self) -> (i64, i64) {
+    /// When the stored window was computed, and from which version of the facts.
+    pub async fn computed(&self) -> (i64, i64) {
         let row = sqlx::query(
             "SELECT computed_at, facts_version FROM pg_windows WHERE host_id = $1 AND sysid = $2",
         )
@@ -618,6 +619,75 @@ async fn pg_window_is_computed_again_only_when_the_facts_move() {
             pg.computed().await.0 > 1,
             "[{name}] an unreadable summary is replaced"
         );
+        pg.ts.stop().await;
+    }
+}
+
+/// Readers that find the window stale at the same time compute it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_two_readers_compute_the_window_once() {
+    for backend in backends() {
+        let name = backend.name();
+        // the background alert pass would write the window too
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let mut pg = Pg::on(ts).await;
+        pg.restorable().await;
+        pg.window().await;
+        pg.wal(1, &[11], &[]).await;
+        let pool = pg.ts.state().db.pool.clone();
+        let (count, hold): (&[&'static str], &'static str) = match backend {
+            Backend::Sqlite => (
+                &["CREATE TRIGGER count_windows AFTER UPDATE ON pg_windows \
+                   BEGIN INSERT INTO window_writes VALUES (1); END"],
+                "UPDATE pg_streams SET facts_version = facts_version",
+            ),
+            Backend::Postgres(_) => (
+                &[
+                    "CREATE FUNCTION count_window() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN INSERT INTO window_writes VALUES (1); RETURN NULL; END $$",
+                    "CREATE TRIGGER count_windows AFTER UPDATE ON pg_windows \
+                     FOR EACH ROW EXECUTE FUNCTION count_window()",
+                ],
+                "LOCK TABLE pg_windows IN EXCLUSIVE MODE",
+            ),
+        };
+        for sql in ["CREATE TABLE window_writes (n INTEGER)"]
+            .iter()
+            .chain(count)
+        {
+            sqlx::raw_sql(*sql).execute(&pool).await.unwrap();
+        }
+
+        // Holds back the write of the window, so that both readers are inside at once.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(hold).execute(&mut *tx).await.unwrap();
+        let readers = [(); 2].map(|()| {
+            let (state, repo, host) = (pg.ts.state().clone(), pg.repo.clone(), pg.host.id.clone());
+            tokio::spawn(async move {
+                pg_chain::window_summary(&state, &repo, &host, SYSID)
+                    .await
+                    .unwrap()
+            })
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+        let mut seen = Vec::new();
+        for reader in readers {
+            let summary = reader.await.unwrap();
+            seen.push((
+                summary.facts_version,
+                summary.gap_seen_at,
+                serde_json::to_value(&summary).unwrap(),
+            ));
+        }
+        assert_eq!(seen[0], seen[1], "[{name}]");
+        let writes: i64 = sqlx::query("SELECT COUNT(*) AS n FROM window_writes")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
+        assert_eq!(writes, 1, "[{name}] the window was computed more than once");
         pg.ts.stop().await;
     }
 }
@@ -2024,6 +2094,9 @@ impl ConflictEnv {
                 "after the recounts {map:?}, the full scan {want:?}"
             ));
         }
+        lodestore_server::alerts::inputs::refresh_windows(self.ts.state(), now_ms())
+            .await
+            .unwrap();
         let inputs = lodestore_server::alerts::inputs::gather(self.ts.state(), now_ms())
             .await
             .unwrap();

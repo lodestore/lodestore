@@ -296,7 +296,7 @@ pub fn instance_facts(
     out
 }
 
-/// Everything an alert pass reads, the PostgreSQL archives and recovery windows included.
+/// Everything an alert pass reads, the PostgreSQL archives and stored recovery windows included.
 pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     let mut inputs = gather_core(state, now_ms).await?;
     inputs.archives = archive_findings(state).await?;
@@ -305,7 +305,7 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
 }
 
 /// What [`gather`] reads without the PostgreSQL archives and recovery windows; the metrics do
-/// not use them, and a scrape does not read or compute a window.
+/// not use them, and a scrape does not read a window.
 pub async fn gather_core(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     let sources = sources::load_all(state).await?;
     let mut inputs = gather_with(state, now_ms, |policy, host| {
@@ -328,7 +328,7 @@ pub async fn gather_core(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs
 
 /// Streams and clusters one pass looks at.
 const MAX_WAL_STREAMS: i64 = 500;
-/// Windows one pass computes again; the other stale ones are read as they were stored.
+/// Windows one pass computes again; the other stale ones stay as they were stored.
 const MAX_WINDOW_REFRESHES: usize = 16;
 /// A stale window computed this recently is read as stored instead of computed again.
 const WINDOW_REFRESH_MS: i64 = 60_000;
@@ -388,10 +388,21 @@ fn lacks_wal(summary: &WindowSummary) -> bool {
     summary.chain_gap.is_some() || bases.iter().any(|b| b.state != BaseStateKind::Restorable)
 }
 
-/// One finding per stream from the stored window summary, never from the chain itself. The
-/// streams whose window is missing or oldest come first, so the recomputes of a pass go round.
-async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
-    let streams = sqlx::query(
+/// A PostgreSQL stream and the window stored for it.
+struct StreamWindow {
+    repository_id: String,
+    host_id: String,
+    sysid: String,
+    facts_version: i64,
+    computed_at: Option<i64>,
+    /// `None` also for a stored summary that does not read.
+    stored: Option<WindowSummary>,
+}
+
+/// The streams whose window is missing or oldest come first, so the recomputes of the passes go
+/// round.
+async fn stream_windows(state: &AppState) -> anyhow::Result<Vec<StreamWindow>> {
+    sqlx::query(
         "SELECT s.repository_id, s.host_id, s.sysid, s.facts_version AS want, \
          w.facts_version AS have, w.summary_json, w.gap_seen_at, w.computed_at \
          FROM pg_streams s \
@@ -402,7 +413,72 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
     .bind(MAX_WAL_STREAMS)
     .fetch_all(&state.db.pool)
     .await
-    .context("reading the PostgreSQL streams")?;
+    .context("reading the PostgreSQL streams")?
+    .iter()
+    .map(|row| {
+        let have: Option<i64> = row.try_get("have")?;
+        let stored = have.and_then(|have| {
+            let json: String = row.try_get("summary_json").ok()?;
+            let mut summary: WindowSummary = serde_json::from_str(&json).ok()?;
+            summary.facts_version = have;
+            summary.gap_seen_at = row.try_get("gap_seen_at").ok()?;
+            Some(summary)
+        });
+        Ok(StreamWindow {
+            repository_id: row.try_get("repository_id")?,
+            host_id: row.try_get("host_id")?,
+            sysid: row.try_get("sysid")?,
+            facts_version: row.try_get("want")?,
+            computed_at: row.try_get("computed_at")?,
+            stored,
+        })
+    })
+    .collect()
+}
+
+/// Computes the windows that are missing or behind their facts, at most
+/// [`MAX_WINDOW_REFRESHES`] of them. The alert pass calls it; no list or metrics read does.
+pub async fn refresh_windows(state: &AppState, now_ms: i64) -> anyhow::Result<()> {
+    let mut refreshed = 0;
+    for stream in stream_windows(state).await? {
+        if refreshed >= MAX_WINDOW_REFRESHES {
+            break;
+        }
+        let (repository_id, host_id) = (&stream.repository_id, &stream.host_id);
+        let Ok(sysid) = stream.sysid.parse::<u64>() else {
+            continue;
+        };
+        let stale = match &stream.stored {
+            None => true,
+            Some(summary)
+                if summary.facts_version < stream.facts_version
+                    && stream
+                        .computed_at
+                        .is_none_or(|at| at <= now_ms - WINDOW_REFRESH_MS) =>
+            {
+                true
+            }
+            // snapshots the server has not read appeared or are gone at the same version
+            Some(summary) => {
+                lacks_wal(summary)
+                    && (pg_chain::unread_snapshots(state, repository_id, host_id, sysid).await? > 0)
+                        != summary.unread_since.is_some()
+            }
+        };
+        if !stale {
+            continue;
+        }
+        refreshed += 1;
+        if let Err(error) = refresh_window(state, repository_id, host_id, sysid).await {
+            tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for an alert");
+        }
+    }
+    Ok(())
+}
+
+/// One finding per stream from the stored window summary, never from the chain itself; a stream
+/// whose window is not computed yet has none.
+async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<ChainFinding>> {
     let window_ms = i64::try_from(VERIFY_RETRY_WINDOW.as_millis()).unwrap_or(i64::MAX);
     let pending: HashMap<(String, String), i64> = sqlx::query(
         "SELECT host_id, source_ref, MIN(queued_at) AS n FROM jobs WHERE source = 'wal' \
@@ -423,55 +499,21 @@ async fn chain_findings(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<Cha
     .collect::<Result<_, sqlx::Error>>()?;
     let conflicts = pg_chain::digest_conflicts(state).await?;
 
-    let mut refreshed = 0;
     let mut out = Vec::new();
-    for row in &streams {
-        let (repository_id, host_id, sysid): (String, String, String) = (
-            row.try_get("repository_id")?,
-            row.try_get("host_id")?,
-            row.try_get("sysid")?,
-        );
-        let want: i64 = row.try_get("want")?;
-        let have: Option<i64> = row.try_get("have")?;
-        let stored = have.and_then(|have| {
-            let json: String = row.try_get("summary_json").ok()?;
-            let mut summary: WindowSummary = serde_json::from_str(&json).ok()?;
-            summary.facts_version = have;
-            summary.gap_seen_at = row.try_get("gap_seen_at").ok()?;
-            Some(summary)
-        });
-        let computed_at: Option<i64> = row.try_get("computed_at")?;
-        let current = stored.as_ref().is_some_and(|s| s.facts_version >= want)
-            || computed_at.is_some_and(|at| at > now_ms - WINDOW_REFRESH_MS);
-        let mut summary = match (stored, sysid.parse::<u64>()) {
-            (_, Err(_)) => continue,
-            (Some(summary), _) if current || refreshed >= MAX_WINDOW_REFRESHES => summary,
-            (_, Ok(number)) if refreshed < MAX_WINDOW_REFRESHES => {
-                refreshed += 1;
-                match refresh_window(state, &repository_id, &host_id, number).await {
-                    Ok(summary) => summary,
-                    Err(error) => {
-                        tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for an alert");
-                        continue;
-                    }
-                }
-            }
-            _ => continue,
+    for stream in stream_windows(state).await? {
+        let StreamWindow {
+            repository_id,
+            host_id,
+            sysid,
+            stored,
+            ..
+        } = stream;
+        let (Some(summary), Ok(number)) = (stored, sysid.parse::<u64>()) else {
+            continue;
         };
         let mut unread = false;
-        if lacks_wal(&summary)
-            && let Ok(number) = sysid.parse::<u64>()
-        {
+        if lacks_wal(&summary) {
             let left = pg_chain::unread_snapshots(state, &repository_id, &host_id, number).await?;
-            if (left > 0) != summary.unread_since.is_some() && refreshed < MAX_WINDOW_REFRESHES {
-                refreshed += 1;
-                match refresh_window(state, &repository_id, &host_id, number).await {
-                    Ok(fresh) => summary = fresh,
-                    Err(error) => {
-                        tracing::warn!(%error, host = host_id, sysid, "cannot compute the recovery window for an alert");
-                    }
-                }
-            }
             // a snapshot that can never be read must not hide a gap for good
             unread = match summary.unread_since {
                 Some(since) => left == 0 || now_ms.saturating_sub(since) <= window_ms,
