@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::{hex32, parse_hex32};
+use lodestore_format::locks::RUNTIME_MARGIN;
 use lodestore_format::pb;
 use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::pg_physical::{Lsn, walfile_name};
@@ -24,6 +25,7 @@ use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::{seal_snapshot, snapshot_object_key};
 use lodestore_format::store::{BlobStore, LocalFsStore, put_named};
 use lodestore_policy::{BackupPolicy, parse_yaml};
+use lodestore_proto::agent::v1::JobSpec;
 use lodestore_server::alerts;
 use lodestore_server::catalog::pg_chain::{self, PlanLoss};
 use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
@@ -750,6 +752,44 @@ async fn wal_retention_nothing_goes_while_something_is_unknown() {
             }
             two.pg.ts.stop().await;
         }
+    }
+}
+
+/// The agent of an interrupted job may still be running it, for as long as cleanup waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_an_interrupted_base_backup_holds_the_wal_until_its_time_is_up() {
+    for backend in backends() {
+        let two = two_bases(&backend, 1, &[3, 9]).await;
+        let case = format!("[{}]", backend.name());
+        let (pg, ts) = (&two.pg, &two.pg.ts);
+        job_of(ts, &pg.host.id, "files", "interrupted", "", "").await;
+        let limit = Duration::from_secs(3600);
+        let spec = JobSpec {
+            max_runtime_s: limit.as_secs(),
+            ..Default::default()
+        };
+        let began = async |ago: Duration| {
+            sqlx::query("UPDATE jobs SET started_at = $1, spec = $2 WHERE state = 'interrupted'")
+                .bind(now_ms() - i64::try_from(ago.as_millis()).unwrap())
+                .bind(spec.encode_to_vec())
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+        };
+
+        began(limit).await;
+        let running = WalHold::Unknown {
+            why: WalUnknown::BaseRunning,
+            snapshot: None,
+        };
+        assert_eq!(plan_of(pg).await.hold, running, "{case}");
+        let before = wal_ids(pg).await;
+        assert_eq!(retain(pg).await, 0, "{case}");
+        assert_eq!(wal_ids(pg).await, before, "{case}");
+
+        began(limit + RUNTIME_MARGIN + Duration::from_secs(60)).await;
+        holds_from_segment_3(&two, &case).await;
+        two.pg.ts.stop().await;
     }
 }
 

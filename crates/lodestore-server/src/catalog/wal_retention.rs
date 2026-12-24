@@ -28,6 +28,7 @@ use super::{
 use crate::db::now_ms;
 use crate::jobs::RUNNING_STATES;
 use crate::maintenance::attest::verify::repo_locks;
+use crate::maintenance::gc::job_end;
 use crate::state::AppState;
 
 /// The batches that go under one hold of the lock of the bases.
@@ -199,16 +200,28 @@ pub async fn wal_hold(
     let cluster = format!("postgres-cluster/{sysid}");
     // A queued job has not begun, so it begins after the WAL that is archived by now. The jobs
     // are read before the rows: one that ends in between is then seen in the rows.
-    let running = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT 1 FROM jobs WHERE host_id = $1 AND kind = 'backup' AND source_ref = $2 \
-         AND (state IN ({RUNNING_STATES}) OR verify_state IN ('pending', 'running')) LIMIT 1"
+    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT state, verify_state, spec, COALESCE(started_at, assigned_at, queued_at) AS began \
+         FROM jobs WHERE host_id = $1 AND kind = 'backup' AND source_ref = $2 \
+         AND (state IN ({RUNNING_STATES}, 'interrupted') \
+         OR verify_state IN ('pending', 'running'))"
     )))
     .bind(host_id)
     .bind(&cluster)
-    .fetch_optional(&state.db.pool)
+    .fetch_all(&state.db.pool)
     .await?;
-    if running.is_some() {
-        return unknown(WalUnknown::BaseRunning, None);
+    for job in jobs {
+        let checking = matches!(
+            job.try_get::<Option<String>, _>("verify_state")?.as_deref(),
+            Some("pending" | "running")
+        );
+        // the agent of an interrupted job may still be running it, as cleanup assumes too
+        let over = job.try_get::<String, _>("state")? == "interrupted"
+            && !checking
+            && job_end(&job.try_get::<Vec<u8>, _>("spec")?, job.try_get("began")?) <= now_ms();
+        if !over {
+            return unknown(WalUnknown::BaseRunning, None);
+        }
     }
     let unlabelled = sqlx::query(
         "SELECT s.id FROM snapshots s WHERE s.repository_id = $1 AND s.host_id = $2 \

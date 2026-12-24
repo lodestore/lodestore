@@ -217,6 +217,17 @@ fn ms(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// When a job with this stored spec that began at `began_ms` has used up its time limit, plus the
+/// margin: until then an agent the server lost may still be running it.
+pub(crate) fn job_end(spec: &[u8], began_ms: i64) -> i64 {
+    let limit = match JobSpec::decode(spec) {
+        Ok(spec) if spec.max_runtime_s > 0 => Duration::from_secs(spec.max_runtime_s),
+        Ok(_) => DEFAULT_MAX_RUNTIME,
+        Err(_) => POLICY_MAX_RUNTIME,
+    };
+    began_ms.saturating_add(ms(limit + RUNTIME_MARGIN))
+}
+
 /// When every backup of the repository that began before `before_ms` has
 /// used up the time limit in its own job, plus the margin. The policy may
 /// have been shortened or deleted since the job was queued, and the agent
@@ -240,16 +251,8 @@ pub async fn backups_end(
     .await?;
     let mut end = None;
     for row in rows {
-        let raw: Vec<u8> = row.try_get("spec")?;
-        let limit = match JobSpec::decode(raw.as_slice()) {
-            Ok(spec) if spec.max_runtime_s > 0 => Duration::from_secs(spec.max_runtime_s),
-            Ok(_) => DEFAULT_MAX_RUNTIME,
-            Err(_) => POLICY_MAX_RUNTIME,
-        };
-        let job_end = row
-            .try_get::<i64, _>("began")?
-            .saturating_add(ms(limit + RUNTIME_MARGIN));
-        end = end.max(Some(job_end));
+        let spec: Vec<u8> = row.try_get("spec")?;
+        end = end.max(Some(job_end(&spec, row.try_get("began")?)));
     }
     Ok(end)
 }
