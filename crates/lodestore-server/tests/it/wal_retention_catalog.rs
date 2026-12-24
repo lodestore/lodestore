@@ -15,7 +15,8 @@ use crate::wal_retention::put_manifest;
 use std::collections::BTreeSet;
 
 use lodestore_format::repo::Repository;
-use lodestore_format::store::BlobStore;
+use lodestore_format::snapshot::{seal_snapshot, snapshot_object_key};
+use lodestore_format::store::{BlobStore, put_named};
 use lodestore_proto::agent::v1::JobOutcome;
 use lodestore_server::catalog::retention::bury;
 use lodestore_server::catalog::wal_retention::{
@@ -142,7 +143,7 @@ fn from_segment_3(stand: &Stand) -> WalHold {
 }
 
 use lodestore_format::crypto::Entropy;
-use lodestore_format::index::parse_hex32;
+use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::pb;
 
 /// A signature of the server: the base backup `id` is of `host`.
@@ -861,5 +862,100 @@ async fn wal_retention_catalog_the_finish_of_a_wal_job_cannot_take_a_base_backup
         assert!(message.contains("another source"), "[{name}] {message}");
         drop(agent);
         stand.env.pg.ts.stop().await;
+    }
+}
+
+/// A base backup of the cluster whose source carries `meta`.
+async fn put_with_meta(env: &Env, meta: Vec<pb::SourceMeta>) -> String {
+    let repo = Repository::open(&env.store, PASSWORD).await.unwrap();
+    let keys = repo.read_keys();
+    let snapshot = pb::Snapshot {
+        hostname: b"elsewhere".to_vec(),
+        agent_id: env.pg.host.id.as_bytes().to_vec(),
+        paths: vec![b"/".to_vec()],
+        root_tree: vec![1; 32],
+        source: Some(pb::Source {
+            key: cluster(),
+            meta,
+        }),
+        ..Default::default()
+    };
+    let (id, bytes) = seal_snapshot(
+        &snapshot,
+        keys.hpke_public_key(),
+        keys.repo_id(),
+        &mut Entropy::os(),
+    )
+    .unwrap();
+    put_named(&env.store, &snapshot_object_key(&id), bytes)
+        .await
+        .unwrap();
+    hex32(&id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_manifest_that_names_a_cluster_holds_whatever_its_meta() {
+    let meta = |key: &str, value: &str| {
+        vec![pb::SourceMeta {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }]
+    };
+    for backend in backends() {
+        for meta in [
+            meta("Server-Version", "17"),
+            meta("note", &"x".repeat(300)),
+            Vec::new(),
+        ] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {meta:?}", backend.name());
+            let base = put_with_meta(env, meta).await;
+
+            assert_eq!(pass_of(env).await, Vec::<String>::new(), "{case}");
+
+            assert_eq!(
+                hold_of(env).await,
+                unknown(WalUnknown::LabelUnread, Some(&base)),
+                "{case}"
+            );
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_source_key_the_server_cannot_read_stops_the_pass() {
+    for backend in backends() {
+        for key in ["postgres-cluster-2/1", "postgres-cluster/07"] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {key}", backend.name());
+            let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+            let id = put_manifest(&env.store, &env.pg.host.id, key).await;
+
+            // it is not remembered as read, so the next run misses it too
+            for _ in 0..2 {
+                assert_eq!(pass_of(env).await, Vec::<String>::new(), "{case}");
+                assert_eq!(
+                    hold_of(env).await,
+                    unknown(WalUnknown::ManifestUnread, Some(&id)),
+                    "{case}"
+                );
+            }
+
+            sql(
+                ts,
+                "INSERT INTO gc_quarantine (repository_id, snapshot_id, object_key, reason, \
+                 confirmable, detected_at, confirmed_at, confirmed_by) \
+                 VALUES ($1, $2, $2, 'newer', 1, 1, 2, 'admin')",
+                &[repo, &id],
+            )
+            .await;
+
+            assert_eq!(pass_of(env).await, stand.batches[..2], "{case}");
+            assert_eq!(hold_of(env).await, from_segment_3(&stand), "{case}");
+            stand.env.pg.ts.stop().await;
+        }
     }
 }

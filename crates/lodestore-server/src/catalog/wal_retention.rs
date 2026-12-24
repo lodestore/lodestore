@@ -9,7 +9,7 @@ use lodestore_format::Error as FormatError;
 use lodestore_format::index::parse_hex32;
 use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::pg_physical::{Lsn, segno_of};
-use lodestore_format::source::{self, SourceType};
+use lodestore_format::source::{SourceKey, SourceType};
 use lodestore_format::store::BlobError;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -987,8 +987,15 @@ pub(crate) async fn hold_unsigned_bases(
             break;
         };
         let (id, host, held, read) = done?;
-        let snapshot = match read {
-            Ok(snapshot) => snapshot,
+        // The key is parsed apart from the meta: a manifest that names a cluster holds, whatever
+        // else it says. A key this server does not know may name one, so it is a failed read.
+        let read = read.and_then(|snapshot| {
+            let key = snapshot.source.as_ref().map_or("", |source| &source.key);
+            let key = SourceKey::parse(key)?;
+            Ok((snapshot, key))
+        });
+        let (snapshot, key) = match read {
+            Ok(read) => read,
             // The object may come back, as a hidden one does, so it is not remembered.
             // shortcut: CLAIMS_PER_SYNC such rows would starve the rest and keep the WAL;
             // remember them until a listing names them again if that ever happens
@@ -1007,10 +1014,9 @@ pub(crate) async fn hold_unsigned_bases(
                 continue;
             }
         };
-        let sysid = source::decode(snapshot.source.as_ref())
-            .ok()
-            .filter(|(key, _)| key.kind() == SourceType::PostgresCluster)
-            .and_then(|(key, _)| stream_sysid(&key));
+        let sysid = Some(&key)
+            .filter(|key| key.kind() == SourceType::PostgresCluster)
+            .and_then(stream_sysid);
         let Some(sysid) = sysid else {
             state.catalog.remember_claim(repository_id, id);
             continue;
