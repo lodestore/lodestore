@@ -479,7 +479,7 @@ pub async fn store_facts(
     .to_string();
     let mut tx = state.db.pool.begin().await?;
     lock_cluster(&mut tx, host_id, &sysid).await?;
-    let replaced: Vec<(String, Vec<u8>)> = sqlx::query(
+    let replaced: WalRemoved = sqlx::query(
         "DELETE FROM pg_wal_files WHERE repository_id = $1 AND snapshot_id = $2 \
          RETURNING name, digest",
     )
@@ -713,7 +713,7 @@ pub async fn drop_facts_locked(
         lock_cluster(tx, host_id, sysid).await?;
     }
     touch_streams(tx, repository_id, &[snapshot_id.to_owned()]).await?;
-    let mut deleted: BTreeMap<(String, String), Vec<(String, Vec<u8>)>> = BTreeMap::new();
+    let mut deleted: BTreeMap<(String, String), WalRemoved> = BTreeMap::new();
     for row in sqlx::query(
         "DELETE FROM pg_wal_files WHERE repository_id = $1 AND snapshot_id = $2 \
          RETURNING host_id, sysid, name, digest",
@@ -787,7 +787,10 @@ async fn lock_cluster(
     Ok(())
 }
 
-/// After the files `removed` (name, digest) left a locked cluster. Removing files creates no
+/// The name and digest of every WAL file a removal took.
+type WalRemoved = Vec<(String, Vec<u8>)>;
+
+/// After the files `removed` left a locked cluster. Removing files creates no
 /// conflict, so only a stored conflict that no longer holds marks a clean cluster, and only the
 /// removal of a copy of a name that still has other contents starts a recount over. That is enough
 /// because facts leave one snapshot at a time, each followed by this check.

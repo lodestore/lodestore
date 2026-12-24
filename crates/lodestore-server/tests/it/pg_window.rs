@@ -16,6 +16,7 @@ use lodestore_proto::agent::v1::{Heartbeat, PgArchiveFacts};
 use lodestore_server::catalog::pg_chain::{
     self, BackupRow, BaseFacts, Derived, FileKind, HistoryRow, WalFacts, WalFile,
 };
+use lodestore_server::catalog::wal_retention;
 use lodestore_server::db::now_ms;
 use serde_json::Value;
 use sqlx::Row;
@@ -1425,28 +1426,86 @@ async fn pg_window_scales_to_a_million_wal_rows() {
             .any(|d| d.contains("SEARCH") && d.contains("snapshot_id=?")),
         "the clusters of a removed snapshot: {plan:?}"
     );
-    let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN QUERY PLAN {}",
-        pg_chain::touch_streams_sql()
-    )))
-    .bind("x")
-    .bind("y")
-    .fetch_all(&pool)
-    .await
-    .unwrap()
-    .iter()
-    .map(|row| row.try_get("detail").unwrap())
-    .collect();
+    for table in [
+        "pg_wal_files",
+        "pg_timelines",
+        "pg_backup_ends",
+        "pg_base_backups",
+    ] {
+        let plan = query_plan(&pool, &pg_chain::touch_streams_sql(), 2).await;
+        let search = format!("SEARCH {table} ");
+        assert!(
+            plan.iter()
+                .any(|d| d.starts_with(&search) && d.contains("snapshot_id=?")),
+            "the streams of a removed snapshot in {table}: {plan:?}"
+        );
+    }
+
+    // The batches of the stream, as the boundary of retention reads them.
+    let started = std::time::Instant::now();
+    let batches = wal_retention::wal_batches(pg.ts.state(), &pg.repo, &pg.host.id, SYSID)
+        .await
+        .unwrap();
+    let listed = started.elapsed();
+    // the bulk ones, the one of segment 3, the one written after them and the removed one, whose
+    // snapshot stays and reads as a batch without facts
+    assert_eq!(batches.len(), usize::try_from(BATCHES).unwrap() + 3);
+    let without_facts: Vec<&str> = batches
+        .iter()
+        .filter(|b| b.last_segno.is_none())
+        .map(|b| b.id.as_str())
+        .collect();
+    assert_eq!(without_facts, [held.as_str()]);
+    assert_eq!(
+        batches.iter().filter_map(|b| b.last_segno).max(),
+        Some(next)
+    );
+    let first = format!("{:064x}", 1_000_000);
+    let oldest = batches.iter().find(|b| b.id == first).unwrap();
+    assert_eq!(
+        oldest.last_segno,
+        Some(4 + u64::try_from(PER_BATCH).unwrap() - 1)
+    );
+    let plan = query_plan(&pool, wal_retention::WAL_BATCHES_SQL, 3).await;
     assert!(
         plan.iter()
-            .any(|d| d.contains("SEARCH pg_wal_files") && d.contains("snapshot_id=?")),
-        "the streams of a removed snapshot: {plan:?}"
+            .any(|d| d.starts_with("SEARCH pg_wal_files ") && d.contains("pg_wal_files_stream_idx"))
+            && !plan.iter().any(|d| d.starts_with("SCAN pg_wal_files")),
+        "the batches of a stream: {plan:?}"
     );
+    // one row of each batch, found by the snapshot
+    let plan = query_plan(&pool, wal_retention::WAL_SIZES_SQL, 3).await;
+    assert!(
+        plan.iter()
+            .any(|d| d.starts_with("SEARCH f ") && d.contains("snapshot_id=?"))
+            && !plan.iter().any(|d| d.starts_with("SCAN f")),
+        "the segment sizes of a stream: {plan:?}"
+    );
+
+    let started = std::time::Instant::now();
+    drop_batch(&pg.ts, &pg.repo, &first).await;
+    let ordinary = started.elapsed();
     println!(
         "window of a million rows: {full:?}; one more batch: {batch:?}; a batch with a \
-         conflict: {conflict_write:?}; its removal: {removal:?}; the recount: {recount:?}"
+         conflict: {conflict_write:?}; its removal: {removal:?}; the recount: {recount:?}; \
+         the batches of the stream: {listed:?}; the removal of an ordinary batch: {ordinary:?}"
     );
     pg.ts.stop().await;
+}
+
+/// The steps SQLite plans for `sql` with `args` parameters.
+async fn query_plan(pool: &sqlx::AnyPool, sql: &str, args: usize) -> Vec<String> {
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+    for _ in 0..args {
+        query = query.bind("x");
+    }
+    query
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("detail").unwrap())
+        .collect()
 }
 
 /// What the alert pass used to compute from every WAL file: the least file name that each
