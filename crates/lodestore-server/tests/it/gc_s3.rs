@@ -19,10 +19,10 @@ use lodestore_format::repo::{InitOptions, PendingInit, Repository};
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::policy::agent_minio_policy_json;
 use lodestore_format::store::{
-    BlobDelete, BlobError, BlobStore, RepoLocation, StaticCredentials, Store,
+    BlobDelete, BlobError, BlobPurge, BlobStore, RepoLocation, StaticCredentials, Store,
 };
 use lodestore_format::writer::{BackupOptions, Writer};
-use lodestore_server::catalog::retention::{ForgetOutcome, forget_snapshot, run_for_pair};
+use lodestore_server::catalog::retention::{ForgetOutcome, bury, forget_snapshot, run_for_pair};
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
     WalHold, WalPlan, WalUnknown, forget_wal, wal_plan,
@@ -55,6 +55,7 @@ const PREFIXES: [&str; 3] = ["packs/", "index/", "snapshots/"];
 enum Bucket {
     Versioned,
     VersionedB2,
+    ComplianceB2,
     Compliance,
     Governance,
 }
@@ -88,7 +89,7 @@ impl Cloud {
         let minio = MinioServer::start().await;
         match kind {
             Bucket::Versioned | Bucket::VersionedB2 => minio.create_versioned_bucket(BUCKET).await,
-            Bucket::Compliance => minio.create_locked_bucket(BUCKET).await,
+            Bucket::Compliance | Bucket::ComplianceB2 => minio.create_locked_bucket(BUCKET).await,
             Bucket::Governance => minio.create_governance_bucket(BUCKET).await,
         }
         let agent_key = minio
@@ -100,7 +101,7 @@ impl Cloud {
             ("endpoint".to_string(), minio.endpoint().to_string()),
             ("path_style".to_string(), "true".to_string()),
         ]);
-        if matches!(kind, Bucket::VersionedB2) {
+        if matches!(kind, Bucket::VersionedB2 | Bucket::ComplianceB2) {
             options.insert("provider".to_string(), "b2".to_string());
         }
         let server_store = open(&options, &server_key);
@@ -696,16 +697,22 @@ async fn faulty_b2(
     .execute(&ts.state().db.pool)
     .await
     .unwrap();
+    let proxy = through_proxy(&cloud, &ts, &repo, plan).await;
+    (cloud, proxy, ts, repo, a, b)
+}
+
+/// Makes the server reach the storage through a proxy with `plan` from here on.
+async fn through_proxy(cloud: &Cloud, ts: &TestServer, repo: &str, plan: FaultPlan) -> FaultProxy {
     let proxy = FaultProxy::start(cloud.minio.endpoint(), plan).await;
     let mut options = cloud.options.clone();
     options.insert("endpoint".to_string(), proxy.endpoint());
     sqlx::query("UPDATE repositories SET location_json = $1 WHERE id = $2")
         .bind(serde_json::to_string(&options).unwrap())
-        .bind(&repo)
+        .bind(repo)
         .execute(&ts.state().db.pool)
         .await
         .unwrap();
-    (cloud, proxy, ts, repo, a, b)
+    proxy
 }
 
 fn fails(method: &'static str, action: FaultAction) -> FaultRule {
@@ -838,6 +845,303 @@ async fn gc_s3_b2_preset_frees_what_the_server_forgot() {
         cloud.assert_restores(&b).await;
     })
     .await;
+}
+
+async fn forget_records(ts: &TestServer) -> Vec<String> {
+    sqlx::query("SELECT id FROM forgotten_snapshots ORDER BY id")
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("id").unwrap())
+        .collect()
+}
+
+fn manifest_of(id: &str) -> String {
+    snapshot_object_key(&parse_hex32(id).unwrap())
+}
+
+/// Versions and delete markers of a snapshot's manifest, as `(is a marker)`.
+async fn history(cloud: &Cloud, id: &str) -> Vec<bool> {
+    let key = manifest_of(id);
+    let versions = cloud.minio.object_versions_all(BUCKET, &key).await;
+    versions.iter().map(|(_, marker)| *marker).collect()
+}
+
+/// On B2 a delete only hides, so the manifest of everything the server forgot stays in the bucket
+/// with its record until a cleanup removes both: one that finds nothing to free and a full one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_removes_what_the_server_forgot_with_all_its_versions() {
+    on_each_backend(Bucket::VersionedB2, async |cloud, ts, repo| {
+        let stream = cluster_stream(cloud, ts, repo).await;
+        sqlx::query("UPDATE agents SET capabilities_json = $1")
+            .bind(r#"["gc_v1","shard_limit_v1"]"#)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let a = cloud.backup("a", 11).await;
+        let b = cloud.backup("b", 12).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        let pass = forget_wal(ts.state(), repo, "db1", SYSID, None)
+            .await
+            .unwrap();
+        assert_eq!(pass.forgot, stream.wal[..2]);
+        // a delete sent twice leaves two markers
+        let hider = operator_as(&cloud.minio, &cloud.server_key.0, &cloud.server_key.1);
+        hider.delete(&manifest_of(&stream.wal[0])).await.unwrap();
+        // the other manifests of the stream name trees that are not there
+        for entry in cloud.server_store.list("snapshots/").await.unwrap() {
+            if ![manifest_of(&a.id), manifest_of(&b.id)].contains(&entry.key) {
+                cloud.server_store.purge(&entry.key).await;
+            }
+        }
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(forget_records(ts).await.len(), 2);
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(
+            finish(ts, &id, three_days_on()).await,
+            GcState::Done,
+            "{:?}",
+            failure(ts, &id).await
+        );
+        let done = report(ts, repo, &id).await;
+        assert_eq!(done["packs_deleted"], 0, "nothing to free: {done}");
+        for id in &stream.wal[..2] {
+            assert_eq!(history(cloud, id).await, Vec::<bool>::new());
+        }
+        assert_eq!(forget_records(ts).await, Vec::<String>::new());
+
+        let outcome = forget_snapshot(ts.state(), repo, &a.id).await.unwrap();
+        assert!(matches!(outcome, ForgetOutcome::Deleted), "{outcome:?}");
+        assert_eq!(history(cloud, &a.id).await, [true, false]);
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(
+            finish(ts, &id, three_days_on()).await,
+            GcState::Done,
+            "{:?}",
+            failure(ts, &id).await
+        );
+        let done = report(ts, repo, &id).await;
+        assert!(done["packs_deleted"].as_u64().unwrap() > 0, "{done}");
+        assert_eq!(history(cloud, &a.id).await, Vec::<bool>::new());
+        assert_eq!(forget_records(ts).await, Vec::<String>::new());
+        cloud.assert_restores(&b).await;
+    })
+    .await;
+}
+
+/// Only a record older than the pause goes, and only with an object that is hidden, forgotten by
+/// the server and known neither to the catalog nor to the tombstones. An object hidden without a
+/// record keeps all its versions and goes on stopping cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_purges_nothing_the_server_did_not_forget() {
+    for backend in backends() {
+        let cloud = Cloud::start(Bucket::VersionedB2).await;
+        let mut ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = cloud.register(&ts).await;
+        // a background sync would drop what this test hides from the catalog
+        ts.halt().await;
+        let gone = cloud.backup("gone", 11).await;
+        let young = cloud.backup("young", 12).await;
+        let cataloged = cloud.backup("cataloged", 13).await;
+        let buried = cloud.backup("buried", 14).await;
+        let foreign = cloud.backup("foreign", 15).await;
+        sync_repository(ts.state(), &repo).await.unwrap();
+        let live = cloud.backup("live", 16).await;
+        let hider = operator_as(&cloud.minio, &cloud.server_key.0, &cloud.server_key.1);
+
+        for id in [&gone.id, &young.id] {
+            forget_snapshot(ts.state(), &repo, id).await.unwrap();
+        }
+        record_forget(&ts, &repo, &young.id, three_days_on() + HOUR_MS).await;
+        bury(ts.state(), &repo, &buried.id, "denied").await.unwrap();
+        for id in [&cataloged.id, &buried.id] {
+            hider.delete(&manifest_of(id)).await.unwrap();
+        }
+        for id in [&cataloged.id, &buried.id, &live.id] {
+            record_forget(&ts, &repo, id, 1).await;
+        }
+
+        let id = real_cycle(&ts, &repo).await;
+        let mut now = three_days_on();
+        loop {
+            match step(ts.state(), &id, now).await.unwrap() {
+                StepOutcome::Advanced(GcState::Sweeping) => break,
+                StepOutcome::Advanced(_) => {}
+                StepOutcome::Waiting { until_ms } => now = until_ms + 1_000,
+                other => panic!("{other:?}: {:?}", failure(&ts, &id).await),
+            }
+        }
+        // hidden after the last check of the cycle
+        hider.delete(&manifest_of(&foreign.id)).await.unwrap();
+        assert_eq!(finish(&ts, &id, now).await, GcState::Done);
+
+        assert_eq!(history(&cloud, &gone.id).await, Vec::<bool>::new());
+        for kept in [&young, &cataloged, &buried, &foreign] {
+            assert_eq!(history(&cloud, &kept.id).await, [true, false]);
+        }
+        assert_eq!(history(&cloud, &live.id).await, [false]);
+        let mut records = [&young.id, &cataloged.id, &buried.id, &live.id].map(Clone::clone);
+        records.sort();
+        assert_eq!(forget_records(&ts).await, records);
+
+        let id = real_cycle(&ts, &repo).await;
+        assert_eq!(finish(&ts, &id, three_days_on()).await, GcState::Failed);
+        let error = failure(&ts, &id).await.unwrap_or_default();
+        let named = format!("{} is hidden", manifest_of(&foreign.id));
+        assert!(error.contains(&named), "{error}");
+        ts.stop().await;
+    }
+}
+
+/// A delete that fails keeps the record, and the marker stays over what was not removed. What was
+/// removed is not asked for again, also not by the next cycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_goes_on_after_a_purge_that_failed() {
+    on_each_backend(Bucket::VersionedB2, async |cloud, ts, repo| {
+        let a = cloud.backup("a", 11).await;
+        let b = cloud.backup("b", 12).await;
+        let c = cloud.backup("c", 13).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        for id in [&a.id, &c.id] {
+            forget_snapshot(ts.state(), repo, id).await.unwrap();
+        }
+        let mut once = fails("DELETE", FaultAction::NotImplemented);
+        once.times = 1;
+        let proxy = through_proxy(cloud, ts, repo, FaultPlan::none().with(once)).await;
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(
+            finish(ts, &id, three_days_on()).await,
+            GcState::Done,
+            "{:?}",
+            failure(ts, &id).await
+        );
+        let left = forget_records(ts).await;
+        assert_eq!(left.len(), 1, "{left:?}");
+        let done = if left[0] == a.id { &c.id } else { &a.id };
+        assert_eq!(history(cloud, &left[0]).await, [true, false]);
+        assert_eq!(history(cloud, done).await, Vec::<bool>::new());
+        let warned: i64 = sqlx::query(
+            "SELECT COUNT(*) AS n FROM gc_events WHERE cycle_id = $1 AND kind = 'forgotten_left'",
+        )
+        .bind(&id)
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+        assert_eq!(warned, 1);
+
+        let asked = proxy.requests().len();
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(
+            finish(ts, &id, three_days_on()).await,
+            GcState::Done,
+            "{:?}",
+            failure(ts, &id).await
+        );
+        assert_eq!(forget_records(ts).await, Vec::<String>::new());
+        assert_eq!(history(cloud, &left[0]).await, Vec::<bool>::new());
+        let again: Vec<_> = proxy.requests()[asked..]
+            .iter()
+            .filter(|r| format!("{} {:?}", r.path, r.query).contains(done.as_str()))
+            .map(|r| r.method.clone())
+            .collect();
+        assert!(again.is_empty(), "{again:?}");
+        cloud.assert_restores(&b).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_a_locked_version_keeps_its_record() {
+    on_each_backend(Bucket::ComplianceB2, async |cloud, ts, repo| {
+        let a = cloud.backup("a", 11).await;
+        let b = cloud.backup("b", 12).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        forget_snapshot(ts.state(), repo, &a.id).await.unwrap();
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(
+            finish(ts, &id, three_days_on()).await,
+            GcState::Done,
+            "{:?}",
+            failure(ts, &id).await
+        );
+        assert_eq!(history(cloud, &a.id).await, [true, false]);
+        assert_eq!(forget_records(ts).await, std::slice::from_ref(&a.id));
+        let done = report(ts, repo, &id).await;
+        assert!(
+            done["locked"].to_string().contains(&manifest_of(&a.id)),
+            "{done}"
+        );
+        cloud.assert_restores(&b).await;
+    })
+    .await;
+}
+
+/// A host writes the manifest again while the cleanup purges it: only what the purge had listed
+/// goes, so the new version stays and restores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_a_manifest_written_during_its_purge_stays() {
+    for backend in backends() {
+        let cloud = Cloud::start(Bucket::VersionedB2).await;
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = cloud.register(&ts).await;
+        let a = cloud.backup("a", 11).await;
+        let _b = cloud.backup("b", 12).await;
+        sync_repository(ts.state(), &repo).await.unwrap();
+        let manifest = manifest_of(&a.id);
+        let body = cloud.server_store.get(&manifest).await.unwrap();
+        forget_snapshot(ts.state(), &repo, &a.id).await.unwrap();
+        let proxy = through_proxy(&cloud, &ts, &repo, FaultPlan::none()).await;
+
+        let versions = cloud.minio.object_versions_all(BUCKET, &manifest).await;
+        let (listed, _) = versions.iter().find(|(_, marker)| !marker).unwrap();
+        let id = real_cycle(&ts, &repo).await;
+        let (deleting, resume) = proxy.hold("DELETE", &[&format!("versionId={listed}")]);
+        let (state, ()) = tokio::join!(finish(&ts, &id, three_days_on()), async {
+            deleting.await.unwrap();
+            cloud
+                .agent_store
+                .put_if_absent(&manifest, body.clone())
+                .await
+                .unwrap();
+            resume.send(()).unwrap();
+        });
+        assert_eq!(state, GcState::Done, "{:?}", failure(&ts, &id).await);
+        assert_eq!(history(&cloud, &a.id).await, [false]);
+        assert_eq!(cloud.server_store.get(&manifest).await.unwrap(), body);
+        assert_eq!(forget_records(&ts).await, Vec::<String>::new());
+        ts.stop().await;
+    }
+}
+
+/// A cleanup purges an object and its record while another check lists the bucket: what that
+/// listing still shows is not hidden by someone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_a_record_purged_during_a_listing_is_not_foreign() {
+    for backend in backends() {
+        let (_cloud, proxy, ts, repo, a, _b) = faulty_b2(&backend, FaultPlan::none()).await;
+        forget_snapshot(ts.state(), &repo, &a.id).await.unwrap();
+
+        let (listing, resume) = proxy.hold("GET", &["versions", "prefix=snapshots"]);
+        let (synced, ()) = tokio::join!(sync_repository(ts.state(), &repo), async {
+            listing.await.unwrap();
+            sqlx::query("DELETE FROM forgotten_snapshots WHERE id = $1")
+                .bind(&a.id)
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+            resume.send(()).unwrap();
+        });
+        synced.unwrap();
+
+        assert_eq!(cluster_plan(&ts, &repo).await.hold, WalHold::NoBase);
+        ts.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
