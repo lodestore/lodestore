@@ -1666,7 +1666,9 @@ async fn wal_retention_a_claim_that_cannot_be_read_holds_until_it_is_read_once()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_retention_one_sync_reads_a_limit_of_claims() {
     for backend in backends() {
-        let stand = stored(&backend).await;
+        let mut stand = stored(&backend).await;
+        // a background sync would read some of the claims first, and leave fewer than the limit
+        stand.env.pg.ts.halt().await;
         let env = &stand.env;
         let name = backend.name();
         let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
