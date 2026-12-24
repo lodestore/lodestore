@@ -203,6 +203,32 @@ fn cli_refuses_query_options_in_the_url() {
 }
 
 #[test]
+fn cli_names_the_google_credential_file_it_takes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("adc.json");
+    fs::write(
+        &file,
+        r#"{"type":"authorized_user","client_id":"SECRET","client_secret":"SECRET","refresh_token":"SECRET"}"#,
+    )
+    .unwrap();
+    let assert = bare(tmp.path())
+        .env("LODE_PASSWORD", PASSWORD)
+        .env("LODE_GCS_CREDENTIAL_FILE", &file)
+        .env("LODE_GCS_ENDPOINT", "http://127.0.0.1:1")
+        .args(["-r", "gcs://b", "snapshots"])
+        .assert()
+        .code(1);
+    let err = stderr_of(&assert);
+    assert!(
+        err.contains(
+            r#"LODE_GCS_CREDENTIAL_FILE must name a service account key file (JSON with "type": "service_account")"#
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("SECRET"), "{err}");
+}
+
+#[test]
 fn cli_exit_repo_not_found_10() {
     let tmp = tempfile::tempdir().unwrap();
     let empty = tmp.path().join("empty");
