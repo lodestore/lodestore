@@ -1932,10 +1932,16 @@ async fn two_policies(backend: &Backend) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_props_a_base_on_a_lower_line_starts_during_the_pass() {
+    for backend in backends() {
+        lower_line(&backend).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_retention_props_a_backup_starts_during_the_pass() {
     for backend in backends() {
         same_line(&backend).await;
-        lower_line(&backend).await;
         queued_restore(&backend).await;
         interrupted(&backend).await;
         refused(&backend).await;
