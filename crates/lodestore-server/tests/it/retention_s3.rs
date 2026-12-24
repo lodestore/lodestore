@@ -1,7 +1,7 @@
 use crate::common;
 use crate::pg_window::{self, SYSID, T0, start_in};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +15,12 @@ use lodestore_policy::{BackupPolicy, parse_yaml};
 use lodestore_server::catalog::retention::{
     ForgetOutcome, forget_snapshot, plan_policy, run_for_pair,
 };
-use lodestore_server::catalog::wal_retention::forget_chunk;
+use lodestore_server::catalog::wal_retention::{
+    WalHold, WalUnknown, forget_chunk, forget_wal, wal_plan,
+};
 use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation as DbLocation};
-use lodestore_testkit::fault_proxy::{FaultPlan, FaultProxy};
+use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
 use lodestore_testkit::minio::MinioServer;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -455,5 +457,72 @@ async fn retention_s3_waits_for_a_base_backup_being_deleted_before_it_chooses() 
     );
     assert_eq!(outcome.forgot, 0);
     assert!(waited);
+    ts.stop().await;
+}
+
+/// A manifest the listing shows and the storage then does not give, as a hide between the two
+/// leaves it, may be a base backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_s3_a_listed_manifest_that_is_not_found_keeps_the_wal() {
+    let mut cloud = Cloud::start(false, true).await;
+    let [batch, base, gone] = [1, 2, 3].map(|n| format!("{n:064x}"));
+    let not_found = FaultRule {
+        method: "GET",
+        key_prefix: format!("snapshots/{gone}"),
+        action: FaultAction::Respond {
+            status: 404,
+            body: "<Error><Code>NoSuchKey</Code></Error>",
+        },
+        times: u32::MAX,
+    };
+    let proxy = FaultProxy::start(cloud.minio.endpoint(), FaultPlan::none().with(not_found)).await;
+    cloud.options.insert("endpoint".into(), proxy.endpoint());
+    let backend = backends().remove(0);
+    let ts = TestServer::start(&backend).await;
+    let repo = cloud.register(&ts).await;
+    common::seed_agent(&ts, &repo, "h1", "[]").await;
+    for id in [&batch, &base, &gone] {
+        let key = format!("snapshots/{id}");
+        cloud
+            .server_store
+            .put_if_absent(&key, "seeded".into())
+            .await
+            .unwrap();
+    }
+    let wal = format!("postgres-wal/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &batch, &wal, T0).await;
+    pg_window::wal_facts(&ts, &repo, "h1", (SYSID, &batch), 1, &[3], &[]).await;
+    let cluster = format!("postgres-cluster/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &base, &cluster, T0).await;
+    pg_window::base_facts(&ts, &repo, "h1", (SYSID, &base), (start_in(8), 1, true)).await;
+    // the row a sync leaves of a manifest without a job or a signature
+    sqlx::query(
+        "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
+         tags_json, incomplete, errors_total, warnings_total, stats_json, discovered_at, \
+         received_at, received_exact, source_type, source_ref) \
+         VALUES ($1, $2, 'h1', 'h1', 0, '[]', '[]', 0, 0, 0, '{}', $3, $3, 1, 'files', '')",
+    )
+    .bind(&gone)
+    .bind(&repo)
+    .bind(T0)
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+
+    let pass = forget_wal(ts.state(), &repo, "h1", SYSID, None)
+        .await
+        .unwrap();
+
+    assert_eq!(pass.forgot, Vec::<String>::new(), "{pass:?}");
+    let plan = wal_plan(ts.state(), &repo, "h1", SYSID, &BTreeSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.hold,
+        WalHold::Unknown {
+            why: WalUnknown::CatalogSync,
+            snapshot: None
+        }
+    );
     ts.stop().await;
 }

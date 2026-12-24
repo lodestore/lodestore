@@ -996,10 +996,16 @@ pub(crate) async fn hold_unsigned_bases(
         });
         let (snapshot, key) = match read {
             Ok(read) => read,
-            // The object may come back, as a hidden one does, so it is not remembered.
+            // The object may come back, as a hidden one does, so it is not remembered. One the
+            // listing showed may be a base backup that only now is hidden: the listing is old.
             // shortcut: CLAIMS_PER_SYNC such rows would starve the rest and keep the WAL;
             // remember them until a listing names them again if that ever happens
-            Err(FormatError::Store(BlobError::NotFound)) => continue,
+            Err(FormatError::Store(BlobError::NotFound)) => {
+                if listed.contains(&id) {
+                    gap.get_or_insert((WalUnknown::CatalogSync, None));
+                }
+                continue;
+            }
             // says nothing of what the object is: it is asked again, and the signatures know it
             Err(FormatError::Corrupt { .. }) => {
                 state.catalog.remember_corrupt(repository_id, id.clone());
