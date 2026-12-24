@@ -1202,3 +1202,81 @@ fn server_cli_policy_retention_nothing_to_forget() {
     let text = stdout(lode(&server, home.path()).args(["policies", "retention", "nightly"]));
     assert_eq!(text, "Nothing would be forgotten right now.\n");
 }
+
+#[test]
+fn server_cli_policy_retention_preview_names_the_wal_that_goes() {
+    let home = tempfile::tempdir().unwrap();
+    let cluster = |host: &str, forget: u64, next_pass: u64, held_by: Value, unknown: Value| {
+        json!({
+            "host_id": host, "hostname": host, "source_ref": "postgres-cluster/7300000000000000001",
+            "source_label": "PostgreSQL 16 cluster", "keep": 3, "forget": forget,
+            "next_pass": next_pass, "since": held_by["time"], "held_by": held_by,
+            "unknown": unknown, "unknown_snapshot": null,
+        })
+    };
+    let held = json!({"id": "bb", "time": 1_600_000_000_000i64, "reason": "manual"});
+    let preview = |wal: Vec<Value>| {
+        fake(vec![
+            (
+                "GET /api/v1/policies/nightly",
+                ok(json!({"name": "nightly", "revision": 1, "yaml": "",
+                          "policy": {"spec": {"retention": {"keepLast": 5}}}})),
+            ),
+            (
+                "POST /api/v1/policies/nightly/retention-preview",
+                ok(
+                    json!({"total": 4, "forget": 0, "suspicious": 0, "truncated": 0,
+                          "hosts": [], "wal": wal}),
+                ),
+            ),
+        ])
+    };
+    let mut without_batches = cluster("db-4", 0, 0, Value::Null, Value::Null);
+    without_batches["keep"] = json!(0);
+    let server = preview(vec![
+        cluster("db-1", 12, 10, held, Value::Null),
+        cluster("db-2", 0, 0, Value::Null, json!("base_running")),
+        // no base backup is left
+        cluster("db-3", 0, 0, Value::Null, Value::Null),
+        // no WAL batch and no base backup: nothing to say
+        without_batches,
+    ]);
+
+    let text = stdout(lode(&server, home.path()).args(["policies", "retention", "nightly"]));
+
+    assert_eq!(
+        text,
+        "Would forget 12 WAL batches.\n\
+         \n\
+         db-1, WAL of cluster 7300000000000000001 (forget 12, keep 3)\n\
+         \x20 Base backup bb holds WAL since 2020-09-13 12:26:40. It was run by hand.\n\
+         \x20 Only 10 go in the next pass, the rest in later ones.\n\
+         \n\
+         db-2, WAL of cluster 7300000000000000001 (forget 0, keep 3)\n\
+         \x20 The server isn't sure yet, so no WAL is forgotten: a base backup is running.\n\
+         \n\
+         db-3, WAL of cluster 7300000000000000001 (forget 0, keep 3)\n\
+         \x20 No base backup is left, so no WAL is forgotten: delete the batches by hand.\n"
+    );
+
+    let json_text =
+        stdout(lode(&server, home.path()).args(["--json", "policies", "retention", "nightly"]));
+    let lines: Vec<Value> = json_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        [
+            "retention_wal",
+            "retention_wal",
+            "retention_wal",
+            "retention_wal",
+            "retention_summary"
+        ]
+    );
+    assert_eq!(lines[0]["held_by"]["id"], "bb");
+    assert_eq!(lines[0]["forget"], 12);
+    assert_eq!(lines[1]["unknown"], "base_running");
+}

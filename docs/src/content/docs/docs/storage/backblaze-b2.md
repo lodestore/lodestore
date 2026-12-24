@@ -41,7 +41,7 @@ The check writes with the key and reads the lifecycle rules. A service that does
 
 ## Limits
 
-- A key that can write can hide an object. The hidden object's version stays, and Lodestore's cleanup does not remove objects that are only hidden; a snapshot hidden by anyone but the server stops cleanup until it is brought back (see [Cleanup](/docs/guides/gc/#sftp-and-backblaze-b2)).
+- A key that can write can hide an object. The hidden object's version stays, and Lodestore's cleanup does not remove what someone other than the server hid; it removes the manifests of the snapshots the server forgot itself, with all their versions, once the pause of the cycle has passed. A snapshot hidden by anyone but the server stops cleanup until it is brought back (see [Cleanup](/docs/guides/gc/#sftp-and-backblaze-b2)).
 - A B2 lifecycle rule can delete hidden versions. Check the rules of the bucket yourself.
 - B2 does not apply `If-None-Match`, so the client writes without it, uses no multipart upload and never relies on a conditional write.
 - Real Backblaze B2 has not been tested.

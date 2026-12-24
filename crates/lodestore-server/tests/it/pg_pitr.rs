@@ -1859,6 +1859,13 @@ async fn pg_pitr_retention_keeps_the_base_a_restore_needs_and_forgets_the_others
         let host = env.pg.host.id.clone();
         let pool = &env.pg.ts.state().db.pool;
         insert_job(pool, "backup-1", &host, "manual", "succeeded", now_ms()).await;
+        // received now: the sync before WAL retention lists the manifests of the bases, and would
+        // else take the rows without an object for snapshots that vanished long ago
+        sqlx::query("UPDATE snapshots SET received_at = $1")
+            .bind(now_ms())
+            .execute(pool)
+            .await
+            .unwrap();
         let run = async || {
             run_for_pair(env.pg.ts.state(), &policy, &host, "backup-1")
                 .await

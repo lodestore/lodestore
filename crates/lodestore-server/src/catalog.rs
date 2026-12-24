@@ -6,10 +6,12 @@ use anyhow::Context;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use lodestore_format::attest::read_attestations_complete;
 use lodestore_format::config::MAX_CONFIG_SIZE;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::{MasterKey, ReadKeys};
 use lodestore_format::pb;
+use lodestore_format::provenance::{ProvenanceSet, Signer};
 use lodestore_format::snapshot::{MAX_SNAPSHOT_SIZE, open_snapshot, snapshot_object_key};
 use lodestore_format::source::{self, Meta, SourceKey, SourceType};
 use lodestore_format::store::probe::is_probe_key;
@@ -29,6 +31,8 @@ use crate::auth::tokens::{Scoped, SnapshotsRead};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::dispatch::messages::clip;
+use crate::maintenance::gc::cycle::foreign_hidden_snapshots;
+use crate::maintenance::gc::db::is_excluded;
 use crate::repos::checks::open_store;
 use crate::repos::db::{get_repository, list_repositories, server_access, set_open_error};
 use crate::state::AppState;
@@ -41,9 +45,11 @@ pub mod retention;
 pub mod vm;
 pub mod vm_api;
 pub mod wal_days;
+pub mod wal_retention;
 
 use self::actions::{SuspicionDto, suspicion_from_row};
 use self::wal_days::WalDay;
+use self::wal_retention::WalUnknown;
 use lodestore_policy::jiff::tz::TimeZone;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(300);
@@ -349,6 +355,13 @@ fn check_policy_tags(tags: &[String], job: &JobBinding) -> Result<(), LinkRefuse
     }
 }
 
+fn snapshot_time_ms(snapshot: &pb::Snapshot) -> i64 {
+    let time = snapshot.time.unwrap_or_default();
+    time.seconds
+        .saturating_mul(1000)
+        .saturating_add(i64::from(time.nanos) / 1_000_000)
+}
+
 async fn insert_snapshot(
     state: &AppState,
     repository_id: &str,
@@ -367,7 +380,6 @@ async fn insert_snapshot(
         None => bind_host(state, repository_id, snapshot, claim).await?,
     };
     let paths: Vec<String> = snapshot.paths.iter().map(|p| text(p)).collect();
-    let time = snapshot.time.unwrap_or_default();
     let stats = SnapshotStatsDto::from(&snapshot.stats.unwrap_or_default());
     let parent = <[u8; 32]>::try_from(snapshot.parent.as_slice())
         .ok()
@@ -390,11 +402,7 @@ async fn insert_snapshot(
     .bind(repository_id)
     .bind(&host_id)
     .bind(text(&snapshot.hostname))
-    .bind(
-        time.seconds
-            .saturating_mul(1000)
-            .saturating_add(i64::from(time.nanos) / 1_000_000),
-    )
+    .bind(snapshot_time_ms(snapshot))
     .bind(serde_json::to_string(&paths)?)
     .bind(serde_json::to_string(&snapshot.tags)?)
     .bind(match binding {
@@ -424,6 +432,33 @@ async fn insert_snapshot(
     Ok(result.rows_affected() == 1)
 }
 
+/// Whether the manifest names the source of its job. The link and the check of a backup both ask
+/// this, so a link refuses nothing the check would take.
+pub(crate) fn check_source(
+    job_id: &str,
+    snapshot: &pb::Snapshot,
+    job: &SourceKey,
+) -> Result<(), LinkRefused> {
+    match source::decode(snapshot.source.as_ref()) {
+        Ok((claimed, _)) if claimed == *job => return Ok(()),
+        Ok((claimed, _)) => tracing::warn!(
+            job_id,
+            expected = %job,
+            %claimed,
+            "the snapshot claims another source than its job"
+        ),
+        Err(error) => tracing::warn!(
+            job_id,
+            expected = %job,
+            %error,
+            "the snapshot claims an invalid source"
+        ),
+    }
+    Err(LinkRefused::OtherSource)
+}
+
+/// Adds a snapshot to the catalog, or gives the row there is to the job of `link`. A refused link
+/// leaves the row as it was.
 pub async fn ingest_snapshot(
     state: &AppState,
     repository_id: &str,
@@ -432,7 +467,8 @@ pub async fn ingest_snapshot(
 ) -> anyhow::Result<bool> {
     let id = parse_hex32(snapshot_id).context("snapshot id must be 64 hex characters")?;
     let known = sqlx::query(
-        "SELECT tags_json, agent_id_claim FROM snapshots WHERE id = $1 AND repository_id = $2",
+        "SELECT tags_json, agent_id_claim, job_id FROM snapshots \
+         WHERE id = $1 AND repository_id = $2",
     )
     .bind(hex32(&id))
     .bind(repository_id)
@@ -448,6 +484,12 @@ pub async fn ingest_snapshot(
                 serde_json::from_str(&known.try_get::<String, _>("tags_json")?)?;
             let binding = job_binding(state, link.job_id).await?;
             check_policy_tags(&tags, &binding)?;
+            // the row does not keep what the manifest names; a linked one was asked then
+            if known.try_get::<Option<String>, _>("job_id")?.is_none() {
+                let source = open_repository(state, repository_id).await?;
+                let snapshot = read_snapshot(&source, &id).await?;
+                check_source(link.job_id, &snapshot, &binding.source)?;
+            }
             link_snapshot(state, repository_id, &id, link, &binding).await?;
         }
         return Ok(false);
@@ -464,8 +506,9 @@ pub async fn ingest_snapshot(
     {
         return Err(LinkRefused::Foreign.into());
     }
-    if let Some(binding) = &binding {
+    if let (Some(link), Some(binding)) = (&link, &binding) {
         check_policy_tags(&snapshot.tags, binding)?;
+        check_source(link.job_id, &snapshot, &binding.source)?;
     }
     let received = source
         .store
@@ -504,6 +547,8 @@ pub enum LinkRefused {
     Stream { job: String },
     #[error("the job names a malformed source")]
     Source,
+    #[error("the snapshot names another source than its job")]
+    OtherSource,
 }
 
 fn policy_of(job: &Option<String>) -> String {
@@ -637,14 +682,33 @@ struct Job {
     /// operator saw, instead of this run.
     quiet: bool,
     shown: Option<CatalogStatus>,
+    /// The first thing this run could not learn about the bucket.
+    gap: Option<(WalUnknown, Option<String>)>,
 }
 
 type PairLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+/// A PostgreSQL stream: repository, host and system identifier.
+pub(crate) type StreamKey = (String, String, u64);
+/// When a WAL pass last tried, and the batches it takes at most.
+pub(crate) type WalLeft = HashMap<StreamKey, (i64, usize)>;
 
 #[derive(Clone, Default)]
 pub struct CatalogJobs {
     inner: Arc<Mutex<HashMap<String, Job>>>,
     pairs: Arc<Mutex<PairLocks>>,
+    /// Manifests whose claim this process has read and that hold no WAL, by repository; they are
+    /// named by their content, so they never claim anything else. `id@host` is a tombstone whose
+    /// holder is where its claim leaves it.
+    claims: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// Manifests this process has read as corrupt, by repository. That tells of one read only, so
+    /// they are read again, outside the limit of claims.
+    corrupt: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// The streams whose recovery window could not be computed, with when.
+    failed_windows: Arc<Mutex<HashMap<StreamKey, i64>>>,
+    /// The streams a WAL pass is not done with; see `wal_retention`.
+    wal_left: Arc<Mutex<WalLeft>>,
+    /// Held by the one continuation of WAL passes that runs; see `wal_retention`.
+    continuing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CatalogJobs {
@@ -713,6 +777,7 @@ impl CatalogJobs {
                 outcome: rx.clone(),
                 quiet,
                 shown,
+                gap: None,
             },
         );
         drop(jobs);
@@ -724,6 +789,71 @@ impl CatalogJobs {
         let jobs = self.lock();
         let job = jobs.get(repository_id)?;
         job.status.running().then(|| job.outcome.clone())
+    }
+
+    /// Why the catalog may lack something the bucket holds: no run of this process ended well,
+    /// one is going on, or the last one missed something.
+    pub(crate) fn gap(&self, repository_id: &str) -> Option<(WalUnknown, Option<String>)> {
+        match self.lock().get(repository_id) {
+            Some(job) if job.status.phase == CatalogPhase::Done => job.gap.clone(),
+            _ => Some((WalUnknown::CatalogSync, None)),
+        }
+    }
+
+    /// Records what the run going on could not learn; the first one stays.
+    fn miss(&self, repository_id: &str, gap: (WalUnknown, Option<String>)) {
+        if let Some(job) = self.lock().get_mut(repository_id) {
+            job.gap.get_or_insert(gap);
+        }
+    }
+
+    pub(crate) fn failed_windows(&self) -> MutexGuard<'_, HashMap<StreamKey, i64>> {
+        self.failed_windows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn wal_left(&self) -> MutexGuard<'_, WalLeft> {
+        self.wal_left.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn claims(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
+        self.claims.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn remember_claim(&self, repository_id: &str, snapshot_id: String) {
+        self.claims()
+            .entry(repository_id.to_owned())
+            .or_default()
+            .insert(snapshot_id);
+    }
+
+    /// Forgets what was read of the manifests the bucket no longer lists, so that neither set
+    /// grows with every snapshot there ever was.
+    fn drop_unlisted(&self, repository_id: &str, listed: &HashSet<String>) {
+        for cache in [&self.claims, &self.corrupt] {
+            let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(read) = cache.get_mut(repository_id) {
+                read.retain(|entry| {
+                    let id = entry.split_once('@').map_or(entry.as_str(), |(id, _)| id);
+                    listed.contains(id)
+                });
+            }
+        }
+    }
+
+    pub(crate) fn corrupt_of(&self, repository_id: &str) -> HashSet<String> {
+        let corrupt = self.corrupt.lock().unwrap_or_else(|p| p.into_inner());
+        corrupt.get(repository_id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn remember_corrupt(&self, repository_id: &str, snapshot_id: String) {
+        self.corrupt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(repository_id.to_owned())
+            .or_default()
+            .insert(snapshot_id);
     }
 
     /// Registers a run that stays in flight until the returned guard is released.
@@ -746,6 +876,7 @@ impl CatalogJobs {
                     outcome: rx,
                     quiet: true,
                     shown: None,
+                    gap: None,
                 },
             );
             return HeldRun {
@@ -838,6 +969,17 @@ pub async fn resume_unsynced(state: &AppState) {
     }
 }
 
+/// A manifest that could not be read is a gap, unless an administrator has excluded it from
+/// cleanup: else one object would stop WAL retention for good.
+async fn miss_unread(state: &AppState, repository_id: &str, snapshot_id: String) {
+    if !is_excluded(state, repository_id, &snapshot_id).await {
+        state.catalog.miss(
+            repository_id,
+            (WalUnknown::ManifestUnread, Some(snapshot_id)),
+        );
+    }
+}
+
 async fn read_one(
     state: &AppState,
     repository_id: &str,
@@ -845,7 +987,8 @@ async fn read_one(
     key: String,
     id: [u8; 32],
     received: Option<i64>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
+    let mut corrupt = None;
     match read_snapshot(source, &id).await {
         Ok(snapshot) => {
             let inserted =
@@ -859,6 +1002,13 @@ async fn read_one(
             if !is_unreadable(&e) {
                 tracing::warn!(%key, error = %e, "reading a snapshot failed");
             }
+            // Only what is wrong with the content says it is no snapshot of a base backup; a
+            // newer version or a failed read does not.
+            if matches!(e, FormatError::Corrupt { .. }) {
+                corrupt = Some(hex32(&id));
+            } else {
+                miss_unread(state, repository_id, hex32(&id)).await;
+            }
             state.catalog.update(repository_id, |s| {
                 s.read += 1;
                 s.skipped.push(SkippedSnapshot {
@@ -868,7 +1018,7 @@ async fn read_one(
             });
         }
     }
-    Ok(())
+    Ok(corrupt)
 }
 
 struct KnownRow {
@@ -933,18 +1083,69 @@ async fn store_exact_times(
     Ok(())
 }
 
+/// Removes the tombstone of an object that is gone, and with it what held WAL for it.
+async fn drop_tombstone(state: &AppState, repository_id: &str, id: &str) -> anyhow::Result<()> {
+    let mut tx = state.db.pool.begin().await?;
+    sqlx::query("DELETE FROM snapshot_tombstones WHERE id = $1 AND repository_id = $2")
+        .bind(id)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await?;
+    pg_chain::drop_facts(&mut tx, repository_id, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether the listing may only have missed a manifest that is or may be a base backup, as that
+/// of any tombstone may be where there is WAL: it keeps holding WAL until the store itself says
+/// there is no object. A listing that missed one may miss any, so the run then knows of a gap.
+async fn missed_by_listing(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+    id: &str,
+) -> anyhow::Result<bool> {
+    let base = sqlx::query(
+        "SELECT 1 FROM pg_base_backups WHERE repository_id = $1 AND snapshot_id = $2 \
+         UNION ALL SELECT 1 FROM snapshots WHERE repository_id = $1 AND id = $2 \
+         AND (source_ref LIKE 'postgres-cluster/%' OR (job_id IS NULL AND verified_at IS NULL \
+         AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1))) \
+         UNION ALL SELECT 1 FROM snapshot_tombstones t WHERE t.repository_id = $1 AND t.id = $2 \
+         AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1) LIMIT 1",
+    )
+    .bind(repository_id)
+    .bind(id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    let (Some(_), Some(raw)) = (base, parse_hex32(id)) else {
+        return Ok(false);
+    };
+    let missed = match source.store.stat(&snapshot_object_key(&raw)).await {
+        Ok(found) => found.is_some(),
+        Err(error) => {
+            tracing::warn!(snapshot = %id, %error, "asking for a snapshot the listing misses failed");
+            true
+        }
+    };
+    if missed {
+        state
+            .catalog
+            .miss(repository_id, (WalUnknown::CatalogSync, None));
+    }
+    Ok(missed)
+}
+
 async fn drop_stale_tombstones(
     state: &AppState,
     repository_id: &str,
+    source: &OpenRepository,
     tombstones: &HashSet<String>,
     listed: &HashSet<String>,
 ) -> anyhow::Result<()> {
     for id in tombstones.difference(listed) {
-        sqlx::query("DELETE FROM snapshot_tombstones WHERE id = $1 AND repository_id = $2")
-            .bind(id)
-            .bind(repository_id)
-            .execute(&state.db.pool)
-            .await?;
+        if !missed_by_listing(state, repository_id, source, id).await? {
+            drop_tombstone(state, repository_id, id).await?;
+        }
     }
     Ok(())
 }
@@ -970,11 +1171,7 @@ async fn retry_tombstones(
         };
         match source.store.delete(&snapshot_object_key(&id)).await {
             Ok(()) | Err(BlobError::NotFound) => {
-                sqlx::query("DELETE FROM snapshot_tombstones WHERE id = $1 AND repository_id = $2")
-                    .bind(&hex)
-                    .bind(repository_id)
-                    .execute(&state.db.pool)
-                    .await?;
+                drop_tombstone(state, repository_id, &hex).await?;
             }
             Err(BlobError::Denied { message }) => {
                 sqlx::query(
@@ -999,6 +1196,7 @@ async fn retry_tombstones(
 async fn remove_vanished(
     state: &AppState,
     repository_id: &str,
+    source: &OpenRepository,
     known: &HashMap<String, KnownRow>,
     listed: &HashSet<String>,
 ) -> anyhow::Result<Option<String>> {
@@ -1021,6 +1219,9 @@ async fn remove_vanished(
         )));
     }
     for id in gone {
+        if missed_by_listing(state, repository_id, source, id).await? {
+            continue;
+        }
         let mut tx = state.db.pool.begin().await?;
         sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
             .bind(id)
@@ -1033,6 +1234,42 @@ async fn remove_vanished(
         crate::find::cache::remove(&crate::find::cache::dir(&state.config.data_dir), id);
     }
     Ok(None)
+}
+
+/// Gives a row without a job or a signature to the agent its manifest claims, once there is such
+/// an agent: until then its host was guessed from the hostname, or left empty.
+async fn rebind_to_claims(state: &AppState, repository_id: &str) -> anyhow::Result<()> {
+    let rows = sqlx::query(
+        "SELECT s.id, s.agent_id_claim FROM snapshots s WHERE s.repository_id = $1 \
+         AND s.job_id IS NULL AND s.verified_at IS NULL \
+         AND (s.host_id IS NULL OR s.host_id <> s.agent_id_claim) \
+         AND EXISTS (SELECT 1 FROM agents a WHERE a.id = s.agent_id_claim \
+         AND a.repository_id = s.repository_id)",
+    )
+    .bind(repository_id)
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let claim: String = row.try_get("agent_id_claim")?;
+        let mut tx = state.db.pool.begin().await?;
+        let moved = sqlx::query(
+            "UPDATE snapshots SET host_id = $1 WHERE id = $2 AND repository_id = $3 \
+             AND job_id IS NULL AND verified_at IS NULL",
+        )
+        .bind(&claim)
+        .bind(&id)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await?;
+        // The former host's holder goes too: a base has one, which would else stay there.
+        // Such a row has no other facts.
+        if moved.rows_affected() == 1 {
+            pg_chain::drop_facts(&mut tx, repository_id, &id).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncReport> {
@@ -1074,10 +1311,17 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
             }
         }
     }
+    state.catalog.drop_unlisted(repository_id, &listed_ids);
     store_exact_times(state, repository_id, &exact_times).await?;
-    drop_stale_tombstones(state, repository_id, &tombstones, &listed_ids).await?;
+    retention::drop_stale_forgets(state, repository_id, &listed_ids).await?;
+    drop_stale_tombstones(state, repository_id, &source, &tombstones, &listed_ids).await?;
     retry_tombstones(state, repository_id, &source, &listed_ids).await?;
-    let vanish_note = remove_vanished(state, repository_id, &known, &listed_ids).await?;
+    let vanish_note = remove_vanished(state, repository_id, &source, &known, &listed_ids).await?;
+    if vanish_note.is_some() {
+        state
+            .catalog
+            .miss(repository_id, (WalUnknown::CatalogSync, None));
+    }
     state.catalog.update(repository_id, |s| {
         s.phase = CatalogPhase::Reading;
         s.total = Some(candidates.len() as u64);
@@ -1086,10 +1330,11 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
 
     let permits = Arc::new(Semaphore::new(READ_CONCURRENCY));
     let mut tasks = JoinSet::new();
+    let mut corrupt = Vec::new();
     for (key, id, received) in candidates {
         let permit = permits.clone().acquire_owned().await?;
         while let Some(done) = tasks.try_join_next() {
-            done??;
+            corrupt.extend(done??);
         }
         let (state, source, repository_id) =
             (state.clone(), source.clone(), repository_id.to_string());
@@ -1099,7 +1344,7 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         });
     }
     while let Some(done) = tasks.join_next().await {
-        done??;
+        corrupt.extend(done??);
     }
 
     state.catalog.update(repository_id, |s| {
@@ -1122,6 +1367,8 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         .fetch_one(&state.db.pool)
         .await?
         .try_get("n")?;
+    // before the signatures: a server's one counts only on the host it names
+    rebind_to_claims(state, repository_id).await?;
     if let Err(error) = crate::maintenance::attest::reconcile_provenance(
         state,
         repository_id,
@@ -1135,11 +1382,102 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
     if let Err(error) = pg_chain::backfill(state, repository_id).await {
         tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "reading the PostgreSQL chain facts failed");
     }
+    // after the facts: they name the streams whose WAL a base backup may hold
+    match hidden_by_others(state, repository_id, &source).await {
+        Ok(None) => {}
+        Ok(hidden) => state
+            .catalog
+            .miss(repository_id, (WalUnknown::HiddenSnapshots, hidden)),
+        Err(error) => {
+            tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "checking for hidden snapshots failed");
+            state
+                .catalog
+                .miss(repository_id, (WalUnknown::HiddenSnapshots, None));
+        }
+    }
+    match wal_retention::hold_unsigned_bases(state, repository_id, &source, &listed_ids).await {
+        Ok((gap, unread)) => {
+            if let Some(gap) = gap {
+                state.catalog.miss(repository_id, gap);
+            }
+            corrupt.extend(unread);
+        }
+        Err(error) => {
+            tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "holding the WAL for unsigned base backups failed");
+            state
+                .catalog
+                .miss(repository_id, (WalUnknown::ManifestUnread, None));
+        }
+    }
+    miss_signed_bases(state, repository_id, &source, &corrupt).await?;
     Ok(SyncReport {
         added: status.added,
         skipped: status.skipped.len() as u64,
         total: total.max(0) as u64,
     })
+}
+
+async fn has_stream(state: &AppState, repository_id: &str) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM pg_streams WHERE repository_id = $1 LIMIT 1")
+            .bind(repository_id)
+            .fetch_optional(&state.db.pool)
+            .await?
+            .is_some(),
+    )
+}
+
+/// A corrupt manifest tells nothing of itself, so the signatures are asked. One the server signed
+/// as a base backup is a gap, and so are signatures that cannot be read; one it did not sign is
+/// junk, which anyone who may write can put there.
+async fn miss_signed_bases(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+    corrupt: &[String],
+) -> anyhow::Result<()> {
+    if corrupt.is_empty() || !has_stream(state, repository_id).await? {
+        return Ok(());
+    }
+    let signed = match read_attestations_complete(&source.store, &source.keys).await {
+        Ok(attested) => Some(ProvenanceSet::from_attested(&attested, &source.keys)),
+        Err(error) => {
+            tracing::warn!(repository = repository_id, %error, "reading the signatures of a corrupt manifest failed");
+            None
+        }
+    };
+    for hex in corrupt {
+        let base = signed.as_ref().is_none_or(|signed| {
+            parse_hex32(hex).is_some_and(|id| {
+                signed.signer(&id) == Some(Signer::Server)
+                    && signed.source_of(&id).kind() == SourceType::PostgresCluster
+            })
+        });
+        if base {
+            miss_unread(state, repository_id, hex.clone()).await;
+        }
+    }
+    Ok(())
+}
+
+/// A snapshot that someone other than the server hid, which the listing of this run therefore did
+/// not show. Asked only where there is WAL to forget.
+async fn hidden_by_others(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+) -> anyhow::Result<Option<String>> {
+    if !has_stream(state, repository_id).await? {
+        return Ok(None);
+    }
+    let hidden = foreign_hidden_snapshots(state, repository_id, source).await?;
+    Ok(hidden
+        .into_iter()
+        .next()
+        .map(|key| match key.strip_prefix(SNAPSHOT_PREFIX) {
+            Some(id) => id.to_owned(),
+            None => key,
+        }))
 }
 
 async fn record_state(
@@ -1764,4 +2102,27 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_host_snapshots))
         .routes(routes!(pg_chain::recovery_window))
         .merge(actions::routes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_listed_stays_remembered() {
+        let jobs = CatalogJobs::default();
+        for entry in ["a", "b", "a@h1", "b@h1"] {
+            jobs.remember_claim("r", entry.into());
+        }
+        jobs.remember_claim("other", "b".into());
+        jobs.remember_corrupt("r", "a".into());
+        jobs.remember_corrupt("r", "b".into());
+
+        jobs.drop_unlisted("r", &HashSet::from(["a".to_owned()]));
+
+        let kept = HashSet::from(["a".to_owned(), "a@h1".to_owned()]);
+        assert_eq!(jobs.claims().get("r"), Some(&kept));
+        assert_eq!(jobs.claims().get("other").map(HashSet::len), Some(1));
+        assert_eq!(jobs.corrupt_of("r"), HashSet::from(["a".to_owned()]));
+    }
 }

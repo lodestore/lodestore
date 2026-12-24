@@ -11,19 +11,22 @@ import userEvent from "@testing-library/user-event";
 import { delay, HttpResponse, http } from "msw";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
-import type {
-	BackupPolicy,
-	HostDetail,
-	HostRetentionPreview,
-	JobSummary,
-	MatchHost,
-	PolicyDetail,
-	PolicySummary,
-	RetentionPreview,
-	ScheduleInfo,
-	Source,
-	ValidateRequest,
-	ValidateResponse,
+import {
+	type BackupPolicy,
+	type HostDetail,
+	type HostRetentionPreview,
+	type JobSummary,
+	type MatchHost,
+	type PolicyDetail,
+	type PolicySummary,
+	type RetentionPreview,
+	type ScheduleInfo,
+	type Source,
+	type ValidateRequest,
+	type ValidateResponse,
+	WalHeldReason,
+	type WalRetentionPreview,
+	WalUnknown,
 } from "@/api/gen/model";
 import { HostPolicies } from "@/components/hosts/host-policies";
 import { PoliciesTable } from "@/components/policies/policies-table";
@@ -2306,6 +2309,7 @@ function previewOf(over: Partial<RetentionPreview> = {}): RetentionPreview {
 		multi_instance: false,
 		instances: [],
 		instances_truncated: 0,
+		wal: [],
 		...over,
 	};
 }
@@ -2796,6 +2800,9 @@ describe("Saving retention rules", () => {
 			expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
 		);
 		expect(bodies).toHaveLength(0);
+		await waitFor(() =>
+			expect(screen.getByRole("button", { name: "Save policy" })).toHaveFocus(),
+		);
 
 		await user.click(screen.getByRole("button", { name: "Save policy" }));
 		const again = await screen.findByRole("alertdialog");
@@ -2903,6 +2910,7 @@ describe("Retention preview by source", () => {
 			screen.queryByRole("tab", { name: /Retention preview/ }),
 		).not.toBeInTheDocument();
 		expect(screen.queryByRole("table")).not.toBeInTheDocument();
+		expect(screen.queryByText("WAL archive")).not.toBeInTheDocument();
 	}, 20_000);
 
 	it("shows the preview tab when a pair has several sources", async () => {
@@ -3021,6 +3029,7 @@ describe("Retention preview by source", () => {
 				forget: 46,
 				instances: fortyInstances(),
 				instances_truncated: 3,
+				wal: [],
 			},
 			"preview",
 		);
@@ -3060,6 +3069,7 @@ describe("Retention preview by source", () => {
 			hosts: [previewHost("web-1", 1, 1)],
 			instances: [instance("web-1", "proxmox-vm", "guest", 1, 0)],
 			instances_truncated: 1,
+			wal: [],
 		});
 
 		await screen.findByText(
@@ -3620,4 +3630,315 @@ describe("Matching hosts marks", () => {
 		expect(screen.queryByText(/will fail/)).not.toBeInTheDocument();
 		expect(screen.queryByText("3 guests")).not.toBeInTheDocument();
 	});
+});
+
+describe("WAL archive in the retention preview", () => {
+	const at = Date.UTC(2026, 10, 3, 1, 0);
+	const holderId = `a1b2c3d4${"0".repeat(56)}`;
+
+	function cluster(
+		hostname: string,
+		over: Partial<WalRetentionPreview> = {},
+	): WalRetentionPreview {
+		return {
+			host_id: `${hostname}-id`,
+			hostname,
+			source_ref: "postgres-cluster/7300000000000000001",
+			source_label: "PostgreSQL 16 cluster",
+			keep: 4120,
+			forget: 0,
+			next_pass: 0,
+			since: at,
+			held_by: { id: holderId, time: at, reason: "rule" },
+			unknown: null,
+			unknown_snapshot: null,
+			...over,
+		};
+	}
+
+	const unsure = (
+		hostname: string,
+		unknown: string,
+		unknown_snapshot: string | null = null,
+	) =>
+		cluster(hostname, {
+			held_by: null,
+			since: null,
+			unknown: unknown as WalUnknown,
+			unknown_snapshot,
+		});
+
+	const nothing = (wal: WalRetentionPreview[]) =>
+		previewOf({ total: 9, forget: 0, hosts: [], wal });
+
+	const rowOf = (hostname: string) =>
+		screen.getByRole("link", { name: hostname }).closest("li") as HTMLElement;
+
+	const held: Record<string, string> = {
+		rule: "The rules keep it.",
+		manual: "It was run by hand.",
+		broken: "It is broken and stays until you delete it.",
+		old_timeline: "It is on an old timeline and stays until you delete it.",
+		storage_refused: "Storage refused to delete it.",
+		other_policy: "It belongs to another policy.",
+		suspicious: "It is marked suspicious.",
+		unverified: "It isn't verified yet.",
+		waiting_wal: "It is still waiting for WAL.",
+		restoring: "A restore is using it.",
+		from_a_newer_server: "It is still needed.",
+	};
+
+	it("says which base holds the WAL and why", async () => {
+		expect(Object.keys(held)).toEqual(
+			expect.arrayContaining(Object.values(WalHeldReason)),
+		);
+		mockPreview("nightly", () =>
+			nothing([
+				...Object.keys(held).map((reason) =>
+					cluster(reason, {
+						held_by: {
+							id: holderId,
+							time: at,
+							reason: reason as WalHeldReason,
+						},
+					}),
+				),
+				cluster("no-base", { held_by: null, since: null, keep: 733 }),
+				cluster("big", { keep: 58200, forget: 23480, next_pass: 10000 }),
+			]),
+		);
+		const user = await openRetained();
+		await screen.findByRole("heading", { name: "WAL archive" });
+		expect(
+			screen.queryByRole("link", { name: "no-base" }),
+		).not.toBeInTheDocument();
+		await user.click(
+			screen.getByRole("button", { name: "Show all 13 clusters" }),
+		);
+
+		for (const [reason, why] of Object.entries(held)) {
+			expect(rowOf(reason)).toHaveTextContent(
+				`Base backup a1b2c3d4 holds WAL since ${formatDateTime(at)}. ${why}`,
+			);
+			expect(rowOf(reason)).toHaveTextContent("keep 4,120");
+			expect(rowOf(reason)).not.toHaveTextContent("forget");
+		}
+		expect(
+			within(rowOf("manual")).getByRole("link", { name: "a1b2c3d4" }),
+		).toHaveAttribute("href", `/restore?host=manual-id&snapshot=${holderId}`);
+		expect(
+			within(rowOf("storage_refused")).queryByRole("link", {
+				name: "a1b2c3d4",
+			}),
+		).not.toBeInTheDocument();
+		expect(rowOf("no-base")).toHaveTextContent(
+			"No base backup is left. Nothing is forgotten automatically: delete the batches by hand.",
+		);
+		expect(rowOf("big")).toHaveTextContent("forget 23,480, keep 58,200");
+		expect(rowOf("big")).toHaveTextContent(
+			"Only 10,000 go in the next pass, the rest in later ones.",
+		);
+		expect(screen.getAllByText(/go in the next pass/)).toHaveLength(1);
+	}, 30_000);
+
+	const reasons: [string, string | null, string][] = [
+		["catalog_sync", null, "the catalog is still syncing with the bucket."],
+		[
+			"manifest_unread",
+			"7be2f019ffff",
+			"snapshot 7be2f019 couldn't be read from the bucket.",
+		],
+		[
+			"hidden_snapshots",
+			"0b77d2e5ffff",
+			"a snapshot in the bucket was hidden by something other than the server, or that couldn't be checked (snapshot 0b77d2e5).",
+		],
+		["base_running", null, "a base backup is running."],
+		[
+			"label_unread",
+			"92c4aa18ffff",
+			"the start position of base backup 92c4aa18 isn't read yet.",
+		],
+		[
+			"snapshots_unread",
+			"f3a9017cffff",
+			"some snapshots aren't read yet (snapshot f3a9017c).",
+		],
+		["wal_unchecked", null, "a WAL batch isn't checked yet."],
+		["segment_sizes", null, "the archive mixes WAL segment sizes."],
+		["from_a_newer_server", null, "the server needs another check."],
+	];
+
+	it("says why the server isn't sure, for every reason", async () => {
+		expect(reasons.map(([why]) => why)).toEqual(
+			expect.arrayContaining(Object.values(WalUnknown)),
+		);
+		mockPreview("nightly", () =>
+			nothing([
+				...reasons.map(([why, id]) => unsure(why, why, id)),
+				unsure("unnamed-manifest", "manifest_unread"),
+				unsure("unnamed-label", "label_unread"),
+			]),
+		);
+		const user = await openRetained();
+		await user.click(
+			await screen.findByRole("button", { name: "Show all 11 clusters" }),
+		);
+
+		const lead = "The server isn't sure yet, so no WAL is forgotten: ";
+		for (const [why, , phrase] of reasons) {
+			expect(rowOf(why)).toHaveTextContent(lead + phrase);
+		}
+		expect(rowOf("unnamed-manifest")).toHaveTextContent(
+			`${lead}a snapshot couldn't be read from the bucket.`,
+		);
+		expect(rowOf("unnamed-label")).toHaveTextContent(
+			`${lead}the start position of a base backup isn't read yet.`,
+		);
+	}, 30_000);
+
+	it("keeps the reason of a lone cluster in its row", async () => {
+		mockPreview("nightly", () => nothing([unsure("db-1", "catalog_sync")]));
+		await openRetained();
+		await screen.findByRole("heading", { name: "WAL archive" });
+		expect(rowOf("db-1")).toHaveTextContent("still syncing");
+	}, 20_000);
+
+	const instance = (hostname: string, label: string) => ({
+		host_id: `${hostname}-id`,
+		hostname,
+		source_type: "postgres-cluster",
+		source_label: label,
+		forget: 2,
+		keep: 3,
+		snapshots: [],
+	});
+
+	async function openTab(over: Partial<RetentionPreview>) {
+		mockPreview("nightly", () => previewOf({ multi_instance: true, ...over }));
+		useSignedIn();
+		mockValidate();
+		mockPolicy(makeDetail("nightly", {}, { retention: { keepLast: 3 } }));
+		const user = userEvent.setup();
+		renderApp("/policies/nightly?tab=preview");
+		await screen.findByRole("heading", { name: "WAL archive" });
+		return user;
+	}
+
+	it("counts sources and hosts once and filters both lists by host", async () => {
+		const second = "postgres-cluster/7300000000000000002";
+		const user = await openTab({
+			total: 12,
+			forget: 2,
+			hosts: [previewHost("db-1", 12, 2)],
+			instances: [instance("db-1", "PostgreSQL 16 cluster")],
+			wal: [
+				cluster("db-1", { forget: 1204, next_pass: 1204 }),
+				cluster("db-1", { source_ref: second, forget: 640, next_pass: 640 }),
+				cluster("wal-only", { source_label: null }),
+			],
+		});
+
+		// the tab and the hidden Policy tab both say it
+		expect(
+			screen.getAllByText(
+				"Would forget 2 of 12 snapshots and 1,844 WAL batches in 2 sources on 1 host.",
+			),
+		).toHaveLength(2);
+		const [first, twin] = screen
+			.getAllByRole("listitem")
+			.filter((row) => row.textContent?.startsWith("PostgreSQL 16 cluster"));
+		expect(first).toHaveTextContent("7300000000000000001");
+		expect(twin).toHaveTextContent("7300000000000000002");
+		expect(rowOf("wal-only")).toHaveTextContent("PostgreSQL cluster");
+		expect(rowOf("wal-only")).not.toHaveTextContent("7300000000000000001");
+
+		await user.click(screen.getByRole("combobox", { name: /^Host:/ }));
+		await user.click(await screen.findByRole("option", { name: "wal-only" }));
+		expect(screen.queryByRole("table")).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Showing/)).not.toBeInTheDocument();
+		expect(
+			screen.queryByRole("link", { name: "db-1" }),
+		).not.toBeInTheDocument();
+		expect(rowOf("wal-only")).toBeVisible();
+	}, 30_000);
+
+	it("says a reason every cluster shares once, under the heading", async () => {
+		await openTab({
+			total: 9,
+			forget: 0,
+			hosts: [],
+			wal: [unsure("db-1", "catalog_sync"), unsure("db-2", "catalog_sync")],
+		});
+
+		expect(screen.getAllByText(/still syncing/)).toHaveLength(1);
+		expect(rowOf("db-1")).not.toHaveTextContent("still syncing");
+		expect(
+			screen.getByRole("tab", { name: /nothing to forget/ }),
+		).toBeVisible();
+		expect(screen.getByRole("combobox", { name: /^Host:/ })).toBeVisible();
+		expect(screen.queryByText("Sorted by snapshots to forget")).toBeNull();
+	}, 20_000);
+
+	const batchesOnly = () =>
+		nothing([cluster("db-1", { forget: 312, next_pass: 312, keep: 1890 })]);
+
+	it("counts WAL batches on the tab when no snapshot goes", async () => {
+		await openTab({ ...batchesOnly(), multi_instance: true });
+
+		expect(
+			screen.getAllByText(
+				"Would forget 312 WAL batches in 1 source on 1 host.",
+			),
+		).toHaveLength(2);
+		expect(screen.getByRole("tab", { name: /forget WAL/ })).toBeVisible();
+		expect(screen.queryByRole("table")).not.toBeInTheDocument();
+	}, 20_000);
+
+	async function changeRules() {
+		const user = await openRetained({ keepLast: 3 });
+		await screen.findByRole("heading", { name: "WAL archive" });
+		const last = screen.getByRole("textbox", { name: "Keep last" });
+		await user.clear(last);
+		await user.type(last, "2");
+		const save = screen.getByRole("button", { name: "Save policy" });
+		await waitFor(() => expect(save).toBeEnabled(), { timeout: 4000 });
+		return { user, save };
+	}
+
+	it("asks before saving rules that forget only WAL batches", async () => {
+		mockPreview("nightly", batchesOnly);
+		const { user, save } = await changeRules();
+		expect(
+			screen.getByText("Would forget 312 WAL batches on 1 host."),
+		).toBeVisible();
+
+		await user.click(save);
+
+		const dialog = await screen.findByRole("alertdialog");
+		expect(
+			within(dialog).getByText(
+				"After the next successful backup of each host, 312 WAL batches on 1 host will be forgotten. This cannot be undone. Their data stays in storage until garbage collection.",
+			),
+		).toBeVisible();
+	}, 30_000);
+
+	it("saves without asking when no batch goes", async () => {
+		let saved = 0;
+		server.use(
+			http.put("/api/v1/policies/nightly", () => {
+				saved += 1;
+				return HttpResponse.json(
+					makeDetail("nightly", {}, { retention: { keepLast: 2 } }),
+				);
+			}),
+		);
+		mockPreview("nightly", () => nothing([cluster("db-1")]));
+		const { user, save } = await changeRules();
+
+		await user.click(save);
+
+		await waitFor(() => expect(saved).toBe(1));
+		expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+	}, 30_000);
 });

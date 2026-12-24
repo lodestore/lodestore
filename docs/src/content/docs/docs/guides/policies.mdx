@@ -111,6 +111,7 @@ A policy with `mode: physical` backs up a whole PostgreSQL cluster, so it protec
 - the policy has a `schedule` and is the only physical policy that covers the host;
 - the agent declares `pg_physical_v1`, and in the last 10 minutes reported that the server on that port archives to Lodestore: `archive_mode` on, the Lodestore `archive_command`, no `archive_library`, not a standby;
 - the [recovery window](/docs/guides/postgresql-pitr/#the-recovery-window) has a base backup that is restorable on the timeline the cluster archives now, which after a failover can take a new base backup, and no WAL is missing since: after a gap the next base backup or the late WAL restores the protection;
+- the stored window is not both behind the facts of the archive and more than an hour old;
 - no [WAL archive failing or WAL chain gap](/docs/guides/alerts/#postgresql-wal-archive) alert is open for the cluster.
 
 If any of this is missing or unknown, the physical policy is not listed, and the database shows **Not protected** unless a dump policy selects it. That includes a host whose agent has been silent for more than 10 minutes. The last snapshot of a database also counts the base backups of its cluster, and the WAL while the physical policy protects it.
@@ -175,7 +176,7 @@ Schedules that are not a single fixed time of day, such as `*/30 * * * *` or `0,
 
 ## retention
 
-Retention follows `restic forget`. It runs per host and per source instance (a source instance is one guest, one database or the files of the host), on the snapshots of this policy only, after each successful backup. Snapshots made by `lode` or by other policies are never touched. For a policy of files there is one instance on each host, so nothing changes; for a policy of guests, each guest has its own history, and a guest backed up often does not push out the history of another.
+Retention follows `restic forget`. It runs per host and per source instance (a source instance is one guest, one database or the files of the host), on the snapshots of this policy only, after each successful backup. Snapshots made by `lode` or by other policies are never touched. The exception is the WAL of a PostgreSQL cluster: a WAL batch that no base backup of the cluster needs is forgotten whichever policy wrote it, also one that was since deleted (see [WAL retention](/docs/guides/postgresql-pitr/#retention)). For a policy of files there is one instance on each host, so nothing changes; for a policy of guests, each guest has its own history, and a guest backed up often does not push out the history of another.
 
 | Field | Keeps |
 | --- | --- |
@@ -213,15 +214,19 @@ Details that matter:
 - The time of a snapshot is the time the server received it (the storage object's modification time), not the time the backup started. This survives a catalog rebuild. S3 keeps this time in whole seconds, so snapshots stored within the same second are ordered by when the server catalogued them, and never by the time the host wrote into the snapshot.
 - Two snapshots with the same time are ordered by id.
 - The two newest good snapshots of each pool of each source instance on a host are always kept, whatever the rules say, so a bad rule or a run of failed backups cannot empty a host. A good snapshot is one that is neither suspicious nor incomplete. Incomplete snapshots take part in the rules like any other, but do not count towards these two.
-- Suspicious snapshots (flagged by the anomaly detector or by an administrator) take no slot in any rule and are never forgotten. The good snapshots around them are counted as if they were not there.
+- Suspicious snapshots (flagged by the anomaly detector or by an administrator) take no slot in any rule and are never forgotten. A marked WAL batch stays too, until the mark is cleared or you delete it. The good snapshots around them are counted as if they were not there.
 - An instance that stops getting snapshots (a deleted guest, a reused VMID, a recreated database) keeps its two newest good snapshots for good; the other rules apply to it as always. A guest that moves to another node is a new instance on that node, with its own retention, and the old one keeps its two snapshots. Remove them by hand with `snapshots:delete` when you no longer need them. A policy that stops selecting an instance raises one alert, [Source no longer selected](/docs/guides/alerts/#source-no-longer-selected).
-- The anomaly detector compares a snapshot with the history of its own source instance only.
+- The anomaly detector compares a snapshot with the history of its own source instance only. It does not look at PostgreSQL WAL batches, whose size follows the load of the cluster.
 - If a policy is deleted, its snapshots stay. A new policy with the same name in the same repository takes them into its pool.
 - Forgetting removes only the snapshot manifest. The data it referenced stays in the repository until garbage collection frees the space.
 
 ### Retention preview
 
 Before you save a tighter rule, the policy page shows what it would forget. When the policy has more than one source instance on its hosts, the page has two tabs, **Policy** and **Retention preview**. The Policy tab keeps a summary (for example "Would forget 46 of 412 snapshots in 40 sources on 2 hosts") and an **Open preview** button. The preview tab lists the sources that have something to forget with the columns Source, Host, Forget and Keep, a filter by host and 25 sources per page; a row opens the list of snapshots to forget, and the floor of two and the snapshots that are suspicious are noted above the table. A policy with one instance shows the list inside the form, as before. The API answers with the same data (see [the API reference](/docs/reference/api/#retention-preview)), and `lode server policies retention` prints the preview per host.
+
+For a policy that backs up whole PostgreSQL clusters the preview also has a **WAL archive** block, one row per cluster: how many WAL batches stay, how many the rules release, and when more are released than one pass takes, how many go in the next one. Batches are not listed one by one. The block sits under the summary in the form and under the table of sources on the preview tab, where the host filter applies to it too and only the first ten clusters are shown until you ask for all of them.
+
+A row names the base backup that **holds** the archive: the oldest one that still needs WAL, so every batch from its start on stays. It gives the reason, for example that the rules keep it, that it was run by hand, or that it is broken or on an old timeline and stays until you delete it. Without a base backup nothing is forgotten automatically. While the server cannot tell what a cluster needs, for example because the catalog is still synchronising with the bucket, the row says why and no WAL of that cluster is forgotten. Saving a rule asks for confirmation also when it releases WAL batches only. See [Retention of point-in-time recovery](/docs/guides/postgresql-pitr/#retention).
 
 ## limits
 

@@ -1,18 +1,27 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use anyhow::Context;
+use lodestore_format::attest::read_attestations_complete;
+use lodestore_format::crypto::BlobId;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::pg_chain::BaseStateKind;
+use lodestore_format::provenance::{ProvenanceSet, Signer};
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::source::{SourceKey, SourceType};
-use lodestore_format::store::{BlobDelete, BlobError};
+use lodestore_format::store::{BlobDelete, BlobError, BlobStore};
 use lodestore_policy::retention::{Candidate, Decision, Rule, evaluate, newest_first, timezone_of};
 use lodestore_policy::{BackupPolicy, Retention};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use tokio::task::JoinSet;
 
 use super::anomaly;
-use super::open_repository;
+use super::wal_retention::{
+    DELETE_CONCURRENCY, StreamRetention, WAL_PER_PASS, WalHold, WalUnknown, forget_batch,
+    forget_wal, hold_with_unread_label, wal_holder, wal_plan,
+};
+use super::{OpenRepository, open_repository};
 use crate::db::now_ms;
 use crate::find;
 use crate::grpc::dispatch::messages::{LOG_LIMIT, LOG_LIMIT_MESSAGE, clip};
@@ -21,12 +30,16 @@ use crate::jobs::restore::RestoreRecord;
 use crate::maintenance::attest::verify::repo_locks;
 use crate::state::AppState;
 
-const RUNNING: &str = r#"{"state":"running"}"#;
+pub(crate) const RUNNING: &str = r#"{"state":"running"}"#;
 const SKIPPED: &str = r#"{"state":"skipped"}"#;
 
-pub const SNAPSHOT_IS_WAL: &str = "snapshot_is_wal";
-const WAL_KEPT: &str = "WAL batches are kept until WAL retention exists; nothing was deleted.";
+pub const WAL_HELD_BY_BASE: &str = "wal_held_by_base";
+pub const WAL_HAS_HISTORY: &str = "wal_has_history";
+pub const WAL_STATE_UNKNOWN: &str = "wal_state_unknown";
 pub const SNAPSHOT_IN_USE: &str = "snapshot_in_use";
+/// How long the record of a forget whose delete did not show stays against a manifest that is
+/// still listed: a delete on its way lands well within it.
+const FORGET_GRACE_MS: i64 = 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
@@ -81,6 +94,8 @@ pub struct HostPlan {
 #[derive(Debug, Clone, Serialize)]
 pub struct RetentionPlan {
     pub hosts: Vec<HostPlan>,
+    /// The WAL of each PostgreSQL cluster of the hosts.
+    pub wal: Vec<StreamRetention>,
 }
 
 /// What retention may do with a PostgreSQL base backup, from the recovery window of its stream.
@@ -229,45 +244,81 @@ async fn none_stuck(state: &AppState, repository_id: &str, host_id: &str, sysid:
             tracing::warn!(
                 host_id,
                 sysid,
-                "a WAL batch from before the newest base backup is not checked yet; no base backup of the cluster is forgotten"
+                "a WAL batch from before the newest base backup is not checked yet; nothing of the cluster is forgotten"
             );
             false
         }
         Err(error) => {
-            tracing::warn!(%error, host_id, sysid, "the unchecked WAL batches cannot be counted; no base backup of the cluster is forgotten");
+            tracing::warn!(%error, host_id, sysid, "the unchecked WAL batches cannot be counted; nothing of the cluster is forgotten");
             false
         }
     }
 }
 
-/// Whether the server has read every snapshot of the stream, so that a base its window does not
-/// need is not needed. A sync adds snapshots before it reads their facts, so it is asked for
+/// `None` when the server has read every snapshot of the stream, so that what its window does
+/// not need is not needed. A sync adds snapshots before it reads their facts, so it is asked for
 /// first, and the window has to be read after this.
-async fn all_read(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) -> bool {
+pub(super) async fn all_read(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+) -> Option<WalUnknown> {
     if state.catalog.in_flight(repository_id).is_some() {
         tracing::info!(
             host_id,
             sysid,
-            "the catalog is being synchronised; no base backup of the cluster is forgotten"
+            "the catalog is being synchronised; nothing of the cluster is forgotten"
         );
-        return false;
+        return Some(WalUnknown::CatalogSync);
     }
     match super::pg_chain::unread_snapshots(state, repository_id, host_id, sysid).await {
-        Ok(0) => none_stuck(state, repository_id, host_id, sysid).await,
+        Ok(0) => (!none_stuck(state, repository_id, host_id, sysid).await)
+            .then_some(WalUnknown::WalUnchecked),
         Ok(unread) => {
             tracing::warn!(
                 host_id,
                 sysid,
                 unread,
-                "snapshots of the cluster are not read yet; no base backup of it is forgotten"
+                "snapshots of the cluster are not read yet; nothing of it is forgotten"
             );
-            false
+            Some(WalUnknown::SnapshotsUnread)
         }
         Err(error) => {
-            tracing::warn!(%error, host_id, sysid, "the snapshots of the cluster cannot be counted; no base backup of it is forgotten");
-            false
+            tracing::warn!(%error, host_id, sysid, "the snapshots of the cluster cannot be counted; nothing of it is forgotten");
+            Some(WalUnknown::SnapshotsUnread)
         }
     }
+}
+
+fn sysid_of(row: &PairRow) -> Option<u64> {
+    SourceKey::parse(&row.source_ref)
+        .ok()
+        .as_ref()
+        .and_then(super::pg_chain::stream_sysid)
+}
+
+/// The facts version of each stream with a base among `rows`; a stream it can't be read of has
+/// none.
+async fn stream_versions(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    rows: &[PairRow],
+) -> BTreeMap<u64, i64> {
+    let streams: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| is_pg_base(r))
+        .filter_map(sysid_of)
+        .collect();
+    let mut versions = BTreeMap::new();
+    for sysid in streams {
+        let version = super::pg_chain::stream_version(state, repository_id, host_id, sysid).await;
+        if let Ok(version) = version {
+            versions.insert(sysid, version);
+        }
+    }
+    versions
 }
 
 /// Sets `pg_keep` of every base backup row from the window of its stream. A stream whose window
@@ -280,11 +331,7 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
         .filter(|(_, row)| is_pg_base(row))
     {
         row.pg_keep = Some(PgBaseKeep::NotRestorable);
-        let sysid = SourceKey::parse(&row.source_ref)
-            .ok()
-            .as_ref()
-            .and_then(super::pg_chain::stream_sysid);
-        if let Some(sysid) = sysid {
+        if let Some(sysid) = sysid_of(row) {
             streams
                 .entry((row.host_id.clone(), sysid))
                 .or_default()
@@ -292,7 +339,10 @@ async fn mark_pg_keep(state: &AppState, repository_id: &str, rows: &mut [PairRow
         }
     }
     for ((host_id, sysid), members) in streams {
-        if !all_read(state, repository_id, &host_id, sysid).await {
+        if all_read(state, repository_id, &host_id, sysid)
+            .await
+            .is_some()
+        {
             continue;
         }
         let summary = match super::pg_chain::window_summary(state, repository_id, &host_id, sysid)
@@ -443,6 +493,7 @@ pub async fn plan_policy(
     )
     .await?;
     mark_pg_keep(state, &repository_id, &mut rows).await;
+    let reads = pitr_reads(state, &repository_id).await?;
     let mut by_host: BTreeMap<(&str, &str), Vec<&PairRow>> = BTreeMap::new();
     for row in &rows {
         by_host
@@ -450,36 +501,140 @@ pub async fn plan_policy(
             .or_default()
             .push(row);
     }
-    let hosts = by_host
-        .into_iter()
-        .map(|((hostname, host_id), rows)| {
-            let times: BTreeMap<&str, &PairRow> =
-                rows.iter().map(|r| (r.candidate.id.as_str(), *r)).collect();
-            let items = decide(policy, rules, &rows)
-                .into_iter()
-                .filter_map(|d| {
-                    let row = times.get(d.id.as_str())?;
-                    Some(PlanItem {
-                        received_at_ms: row.candidate.received_at_ms,
-                        time_ms: row.time_ms,
-                        suspicious: row.candidate.suspicious,
-                        source_type: row.source_type.clone(),
-                        source_ref: row.source_ref.clone(),
-                        source_label: row.source_label.clone(),
-                        keep: d.keep,
-                        reasons: d.reasons,
-                        id: d.id,
-                    })
+    let mut plan = RetentionPlan {
+        hosts: Vec::new(),
+        wal: Vec::new(),
+    };
+    for ((hostname, host_id), rows) in by_host {
+        let times: BTreeMap<&str, &PairRow> =
+            rows.iter().map(|r| (r.candidate.id.as_str(), *r)).collect();
+        let items = decide(policy, rules, &rows)
+            .into_iter()
+            .filter_map(|d| {
+                let row = times.get(d.id.as_str())?;
+                Some(PlanItem {
+                    received_at_ms: row.candidate.received_at_ms,
+                    time_ms: row.time_ms,
+                    suspicious: row.candidate.suspicious,
+                    source_type: row.source_type.clone(),
+                    source_ref: row.source_ref.clone(),
+                    source_label: row.source_label.clone(),
+                    keep: d.keep,
+                    reasons: d.reasons,
+                    id: d.id,
                 })
-                .collect();
-            HostPlan {
-                host_id: host_id.to_string(),
-                hostname: hostname.to_string(),
-                items,
-            }
-        })
+            })
+            .collect();
+        let host = HostPlan {
+            host_id: host_id.to_string(),
+            hostname: hostname.to_string(),
+            items,
+        };
+        let name = &policy.metadata.name;
+        let wal = wal_of_host(state, &repository_id, name, rules, &host, &rows, &reads).await?;
+        plan.wal.extend(wal);
+        plan.hosts.push(host);
+    }
+    Ok(plan)
+}
+
+/// What the pass after this plan would do with the WAL of each cluster of a host.
+async fn wal_of_host(
+    state: &AppState,
+    repository_id: &str,
+    policy: &str,
+    rules: &Retention,
+    host: &HostPlan,
+    rows: &[&PairRow],
+    reads: &[PitrRead],
+) -> anyhow::Result<Vec<StreamRetention>> {
+    let streams: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| is_pg_base(r) || is_wal(r))
+        .filter_map(|r| sysid_of(r))
         .collect();
-    Ok(RetentionPlan { hosts })
+    // as `run_for_pair` and `forget_locked` leave them
+    let postponed = times_unconfirmed(rows);
+    let leaving: BTreeSet<String> = host
+        .items
+        .iter()
+        .filter(|i| !i.keep && i.source_type == SourceType::PostgresCluster.as_str())
+        .filter(|i| reading(reads, &i.id).is_none())
+        .map(|i| i.id.clone())
+        .collect();
+    let mut wal = Vec::with_capacity(streams.len());
+    for sysid in streams {
+        let mut plan = wal_plan(state, repository_id, &host.host_id, sysid, &leaving).await?;
+        // no pass runs for a policy without rules, or while one is postponed
+        if rules.is_empty() || postponed {
+            plan.keep += plan.forget.len() as u64;
+            plan.forget.clear();
+        }
+        if postponed {
+            plan.hold = WalHold::Unknown {
+                why: WalUnknown::CatalogSync,
+                snapshot: None,
+            };
+        }
+        let restoring =
+            matches!(&plan.hold, WalHold::From { base, .. } if reading(reads, base).is_some());
+        let stream = (host.host_id.as_str(), sysid);
+        let holder = wal_holder(state, repository_id, stream, &mut plan, policy, restoring).await?;
+        let (unknown, unknown_snapshot) = match plan.hold {
+            WalHold::Unknown { why, snapshot } => (Some(why), snapshot),
+            WalHold::From { .. } | WalHold::NoBase => (None, None),
+        };
+        let forget = plan.forget.len() as u64;
+        wal.push(StreamRetention {
+            host_id: host.host_id.clone(),
+            hostname: host.hostname.clone(),
+            source_ref: format!("postgres-cluster/{sysid}"),
+            source_label: rows
+                .iter()
+                .filter(|r| is_pg_base(r) && sysid_of(r) == Some(sysid))
+                .max_by_key(|r| r.time_ms)
+                .and_then(|r| r.source_label.clone()),
+            keep: plan.keep,
+            forget,
+            next_pass: forget.min(WAL_PER_PASS as u64),
+            holder,
+            unknown,
+            unknown_snapshot,
+        });
+    }
+    Ok(wal)
+}
+
+/// An active restore: its job and the base backup of the repository it restores a cluster from,
+/// `None` when its record can't be read, which counts as reading every base.
+type PitrRead = (String, Option<String>);
+
+async fn pitr_reads(state: &AppState, repository_id: &str) -> anyhow::Result<Vec<PitrRead>> {
+    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
+         ORDER BY queued_at, id"
+    )))
+    .fetch_all(&state.db.pool)
+    .await?;
+    let mut reads = Vec::new();
+    for row in jobs {
+        let record = row
+            .try_get::<Option<String>, _>("restore_json")?
+            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
+        match record {
+            Some(r) if r.pitr.is_none() || r.source_repository_id != repository_id => {}
+            record => reads.push((row.try_get("id")?, record.map(|r| r.snapshot_id))),
+        }
+    }
+    Ok(reads)
+}
+
+/// The job of a restore among `reads` that reads this base backup.
+fn reading<'a>(reads: &'a [PitrRead], snapshot_hex: &str) -> Option<&'a str> {
+    reads
+        .iter()
+        .find(|(_, base)| base.as_deref().is_none_or(|base| base == snapshot_hex))
+        .map(|(job, _)| job.as_str())
 }
 
 /// The job of an active point-in-time restore of this base backup. A restore whose record can't
@@ -489,26 +644,8 @@ async fn pitr_using(
     repository_id: &str,
     snapshot_hex: &str,
 ) -> anyhow::Result<Option<String>> {
-    let jobs = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id, restore_json FROM jobs WHERE kind = 'restore' AND state IN ({ACTIVE_STATES}) \
-         ORDER BY queued_at, id"
-    )))
-    .fetch_all(&state.db.pool)
-    .await?;
-    for row in jobs {
-        let record = row
-            .try_get::<Option<String>, _>("restore_json")?
-            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
-        let uses = record.is_none_or(|r| {
-            r.pitr.is_some()
-                && r.source_repository_id == repository_id
-                && r.snapshot_id == snapshot_hex
-        });
-        if uses {
-            return Ok(Some(row.try_get("id")?));
-        }
-    }
-    Ok(None)
+    let reads = pitr_reads(state, repository_id).await?;
+    Ok(reading(&reads, snapshot_hex).map(str::to_owned))
 }
 
 pub async fn forget_snapshot(
@@ -518,26 +655,74 @@ pub async fn forget_snapshot(
 ) -> anyhow::Result<ForgetOutcome> {
     let id = parse_hex32(snapshot_id).context("snapshot id must be 64 hex characters")?;
     let hex = hex32(&id);
-    let source_type: String =
-        sqlx::query("SELECT source_type FROM snapshots WHERE id = $1 AND repository_id = $2")
-            .bind(&hex)
-            .bind(repository_id)
-            .fetch_optional(&state.db.pool)
-            .await?
-            .with_context(|| format!("snapshot {hex} is not in the catalog"))?
-            .try_get("source_type")?;
+    let row = sqlx::query(
+        "SELECT source_type, source_ref, host_id, verified_at, job_id FROM snapshots \
+         WHERE id = $1 AND repository_id = $2",
+    )
+    .bind(&hex)
+    .bind(repository_id)
+    .fetch_optional(&state.db.pool)
+    .await?
+    .with_context(|| format!("snapshot {hex} is not in the catalog"))?;
+    let source_type: String = row.try_get("source_type")?;
     if source_type == SourceType::PostgresWal.as_str() {
-        return Ok(ForgetOutcome::Refused {
-            code: SNAPSHOT_IS_WAL,
-            reason: WAL_KEPT.to_string(),
-        });
+        let host: Option<String> = row.try_get("host_id")?;
+        let sysid = SourceKey::parse(&row.try_get::<String, _>("source_ref")?)
+            .ok()
+            .as_ref()
+            .and_then(super::pg_chain::stream_sysid);
+        return forget_batch(state, repository_id, host.as_deref().zip(sysid), &hex).await;
+    }
+    // Without a job or a signature the catalog calls every snapshot `files`.
+    if row.try_get::<Option<i64>, _>("verified_at")?.is_none()
+        && row.try_get::<Option<String>, _>("job_id")?.is_none()
+        && let Some(refused) = unless_signed_as_wal(state, repository_id, &id).await?
+    {
+        return Ok(refused);
     }
     let locks = repo_locks(repository_id);
-    let _bases = if source_type == SourceType::PostgresCluster.as_str() {
-        Some(locks.bases.read().await)
+    let _base = if source_type == SourceType::PostgresCluster.as_str() {
+        let choose = locks.choose.lock().await;
+        Some((choose, locks.bases.read().await))
     } else {
         None
     };
+    forget_locked(state, repository_id, hex).await
+}
+
+/// Keeps an unsigned snapshot that the bucket holds a signature of the server for, saying it is a
+/// WAL batch: after a restore of the server such a batch looks unsigned until its host is bound.
+async fn unless_signed_as_wal(
+    state: &AppState,
+    repository_id: &str,
+    id: &BlobId,
+) -> anyhow::Result<Option<ForgetOutcome>> {
+    let source = open_repository(state, repository_id).await?;
+    let attested = match read_attestations_complete(&source.store, &source.keys).await {
+        Ok(attested) => attested,
+        Err(error) => {
+            return Ok(Some(ForgetOutcome::Failed {
+                reason: format!("reading the signatures failed: {error}"),
+            }));
+        }
+    };
+    let signed = ProvenanceSet::from_attested(&attested, &source.keys);
+    let wal = signed.signer(id) == Some(Signer::Server)
+        && signed.source_of(id).kind() == SourceType::PostgresWal;
+    Ok(wal.then(|| ForgetOutcome::Refused {
+        code: WAL_STATE_UNKNOWN,
+        reason: "The server has signed this snapshot as a WAL batch and does not know yet what \
+                 needs it; nothing was deleted."
+            .to_string(),
+    }))
+}
+
+/// [`forget_snapshot`] under its locks: the caller holds `choose` and `bases` for a base backup.
+async fn forget_locked(
+    state: &AppState,
+    repository_id: &str,
+    hex: String,
+) -> anyhow::Result<ForgetOutcome> {
     if let Some(job) = pitr_using(state, repository_id, &hex).await? {
         return Ok(ForgetOutcome::Refused {
             code: SNAPSHOT_IN_USE,
@@ -547,71 +732,258 @@ pub async fn forget_snapshot(
             ),
         });
     }
-    let source = open_repository(state, repository_id).await?;
-    // Recorded before the delete: on a store that only hides objects, cleanup
-    // tells the server's hide markers from anyone else's by this row.
-    sqlx::query(
-        "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) \
-         VALUES ($1, $2, $3) ON CONFLICT (repository_id, id) DO NOTHING",
-    )
-    .bind(&hex)
-    .bind(repository_id)
-    .bind(now_ms())
-    .execute(&state.db.pool)
-    .await?;
-    match source.store.delete(&snapshot_object_key(&id)).await {
-        Ok(()) | Err(BlobError::NotFound) => {
-            drop_row(state, repository_id, &hex).await?;
-            Ok(ForgetOutcome::Deleted)
-        }
-        Err(BlobError::Denied { message }) => {
-            let mut tx = state.db.pool.begin().await?;
-            sqlx::query(
-                "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
-                 VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(&hex)
-            .bind(repository_id)
-            .bind(now_ms())
-            .bind(clip(&message))
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
-                .bind(&hex)
-                .bind(repository_id)
-                .execute(&mut *tx)
-                .await?;
-            super::pg_chain::drop_facts(&mut tx, repository_id, &hex).await?;
-            super::vm::delete_vm_rows(&mut tx, &hex).await?;
-            tx.commit().await?;
-            find::cache::remove(&find::cache::dir(&state.config.data_dir), &hex);
-            Ok(ForgetOutcome::Blocked { reason: message })
-        }
-        Err(error) => {
-            // The snapshot may still be live: a later hide of it is nobody's forget.
-            sqlx::query("DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2")
-                .bind(&hex)
-                .bind(repository_id)
-                .execute(&state.db.pool)
-                .await?;
-            Ok(ForgetOutcome::Failed {
-                reason: error.to_string(),
-            })
-        }
-    }
+    let source = Arc::new(open_repository(state, repository_id).await?);
+    forget_ids(state, &source, repository_id, &[hex])
+        .await?
+        .pop()
+        .map(|(_, outcome)| outcome)
+        .context("a forgotten snapshot has no outcome")
 }
 
-async fn drop_row(state: &AppState, repository_id: &str, hex: &str) -> anyhow::Result<()> {
+/// Deletes the manifests of these snapshots and the rows of those the storage let go. Takes no
+/// lock: the caller holds what keeps its choice true. Each id gets an outcome, in order.
+pub(super) async fn forget_ids(
+    state: &AppState,
+    source: &Arc<OpenRepository>,
+    repository_id: &str,
+    ids: &[String],
+) -> anyhow::Result<Vec<(String, ForgetOutcome)>> {
+    let mut keys = Vec::with_capacity(ids.len());
+    for hex in ids {
+        let id = parse_hex32(hex).context("snapshot id must be 64 hex characters")?;
+        keys.push(snapshot_object_key(&id));
+    }
+    // Recorded before the delete: on a store that only hides objects, cleanup
+    // tells the server's hide markers from anyone else's by this row. A retry
+    // starts its hour of `drop_stale_forgets` again.
+    for hex in ids {
+        sqlx::query(
+            "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) \
+             VALUES ($1, $2, $3) ON CONFLICT (repository_id, id) \
+             DO UPDATE SET forgotten_at = excluded.forgotten_at",
+        )
+        .bind(hex)
+        .bind(repository_id)
+        .bind(now_ms())
+        .execute(&state.db.pool)
+        .await?;
+    }
+    let mut deletes = JoinSet::new();
+    let mut deleted = Vec::with_capacity(ids.len());
+    for (at, key) in keys.into_iter().enumerate() {
+        if deletes.len() >= DELETE_CONCURRENCY
+            && let Some(done) = deletes.join_next().await
+        {
+            deleted.push(done?);
+        }
+        let source = source.clone();
+        deletes.spawn(async move { (at, source.store.delete(&key).await) });
+    }
+    while let Some(done) = deletes.join_next().await {
+        deleted.push(done?);
+    }
+    deleted.sort_by_key(|(at, _)| *at);
+
+    let gone = |result: &Result<(), BlobError>| matches!(result, Ok(()) | Err(BlobError::NotFound));
     let mut tx = state.db.pool.begin().await?;
+    for (hex, (_, result)) in ids.iter().zip(&deleted) {
+        if gone(result) {
+            drop_row(&mut tx, repository_id, hex).await?;
+        }
+    }
+    tx.commit().await?;
+
+    let cache = find::cache::dir(&state.config.data_dir);
+    let mut outcomes = Vec::with_capacity(ids.len());
+    for (hex, (_, result)) in ids.iter().zip(deleted) {
+        let outcome = match result {
+            Ok(()) | Err(BlobError::NotFound) => {
+                find::cache::remove(&cache, hex);
+                ForgetOutcome::Deleted
+            }
+            Err(BlobError::Denied { message }) if !is_wal_snapshot(state, hex).await? => {
+                bury(state, repository_id, hex, &message).await?;
+                find::cache::remove(&cache, hex);
+                ForgetOutcome::Blocked { reason: message }
+            }
+            // A WAL batch the storage keeps stays in the catalog: a tombstone is for a base.
+            Err(error) => {
+                // A denied delete did nothing. Any other error may have lost the answer of one
+                // that was applied, and without the record its hide marker would be foreign.
+                if matches!(error, BlobError::Denied { .. }) || shows_object(source, hex).await? {
+                    // The snapshot is live: a later hide of it is nobody's forget.
+                    sqlx::query(
+                        "DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2",
+                    )
+                    .bind(hex)
+                    .bind(repository_id)
+                    .execute(&state.db.pool)
+                    .await?;
+                }
+                ForgetOutcome::Failed {
+                    reason: error.to_string(),
+                }
+            }
+        };
+        outcomes.push((hex.clone(), outcome));
+    }
+    Ok(outcomes)
+}
+
+/// Whether the storage says the manifest is there; not when it does not answer.
+async fn shows_object(source: &OpenRepository, hex: &str) -> anyhow::Result<bool> {
+    let id = parse_hex32(hex).context("snapshot id must be 64 hex characters")?;
+    let found = source.store.stat(&snapshot_object_key(&id)).await;
+    Ok(matches!(found, Ok(Some(_))))
+}
+
+/// Takes back the record of a forget that did not happen or that a person undid: the manifest is
+/// listed and no tombstone has the delete tried again. Left in place, a hide by someone else would
+/// pass for the server's own.
+pub(crate) async fn drop_stale_forgets(
+    state: &AppState,
+    repository_id: &str,
+    listed: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let cutoff = now_ms().saturating_sub(FORGET_GRACE_MS);
+    let old = sqlx::query(
+        "SELECT f.id FROM forgotten_snapshots f \
+         WHERE f.repository_id = $1 AND f.forgotten_at < $2 AND NOT EXISTS \
+         (SELECT 1 FROM snapshot_tombstones t WHERE t.id = f.id \
+         AND t.repository_id = f.repository_id)",
+    )
+    .bind(repository_id)
+    .bind(cutoff)
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in old {
+        let id: String = row.try_get("id")?;
+        if !listed.contains(&id) {
+            continue;
+        }
+        // asked again: a forget may have started since the rows were read
+        sqlx::query(
+            "DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2 \
+             AND forgotten_at < $3",
+        )
+        .bind(&id)
+        .bind(repository_id)
+        .bind(cutoff)
+        .execute(&state.db.pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Takes a snapshot the storage refused to delete out of the catalog, under a tombstone that has
+/// it tried again. Its manifest is still in the bucket, so a base backup goes on holding its WAL.
+#[doc(hidden)]
+pub async fn bury(
+    state: &AppState,
+    repository_id: &str,
+    hex: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let mut tx = state.db.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(hex)
+    .bind(repository_id)
+    .bind(now_ms())
+    .bind(clip(reason))
+    .execute(&mut *tx)
+    .await?;
+    if !leave_holding(&mut tx, repository_id, hex).await? {
+        drop_row(&mut tx, repository_id, hex).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Takes a base backup out of the catalog and leaves its row of `pg_base_backups`, or makes one
+/// with an unread label. False, and nothing done, for a snapshot that holds no WAL.
+async fn leave_holding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    repository_id: &str,
+    hex: &str,
+) -> anyhow::Result<bool> {
+    let held =
+        sqlx::query("SELECT 1 FROM pg_base_backups WHERE repository_id = $1 AND snapshot_id = $2")
+            .bind(repository_id)
+            .bind(hex)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some();
+    if !held {
+        let Some(row) = sqlx::query(
+            "SELECT host_id, source_ref, time_ms FROM snapshots \
+             WHERE id = $1 AND repository_id = $2",
+        )
+        .bind(hex)
+        .bind(repository_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let host: Option<String> = row.try_get("host_id")?;
+        let sysid = row
+            .try_get::<String, _>("source_ref")?
+            .strip_prefix("postgres-cluster/")
+            .and_then(|sysid| sysid.parse().ok());
+        let (Some(host), Some(sysid)) = (host, sysid) else {
+            return Ok(false);
+        };
+        hold_with_unread_label(
+            tx,
+            repository_id,
+            &host,
+            hex,
+            sysid,
+            row.try_get("time_ms")?,
+        )
+        .await?;
+    }
+    // after the holder is in, so that a stream it is new to moves too
+    super::pg_chain::touch_streams(tx, repository_id, &[hex.to_owned()]).await?;
+    for sql in [
+        "DELETE FROM pg_facts WHERE repository_id = $1 AND snapshot_id = $2",
+        "DELETE FROM snapshots WHERE repository_id = $1 AND id = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(repository_id)
+            .bind(hex)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(true)
+}
+
+async fn is_wal_snapshot(state: &AppState, hex: &str) -> anyhow::Result<bool> {
+    let row = sqlx::query("SELECT source_type FROM snapshots WHERE id = $1")
+        .bind(hex)
+        .fetch_optional(&state.db.pool)
+        .await?;
+    Ok(match row {
+        Some(row) => row.try_get::<String, _>("source_type")? == SourceType::PostgresWal.as_str(),
+        None => false,
+    })
+}
+
+async fn drop_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    repository_id: &str,
+    hex: &str,
+) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM snapshots WHERE id = $1 AND repository_id = $2")
         .bind(hex)
         .bind(repository_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    super::pg_chain::drop_facts(&mut tx, repository_id, hex).await?;
-    super::vm::delete_vm_rows(&mut tx, hex).await?;
-    tx.commit().await?;
-    find::cache::remove(&find::cache::dir(&state.config.data_dir), hex);
+    super::pg_chain::drop_facts(tx, repository_id, hex).await?;
+    super::vm::delete_vm_rows(tx, hex).await?;
     Ok(())
 }
 
@@ -656,7 +1028,7 @@ pub async fn append_event(
     Ok(())
 }
 
-async fn note(state: &AppState, job_id: &str, level: &str, kind: &str, message: &str) {
+pub(super) async fn note(state: &AppState, job_id: &str, level: &str, kind: &str, message: &str) {
     if let Err(error) = append_event(state, job_id, level, kind, message).await {
         tracing::warn!(%error, job_id, "writing a retention log entry failed");
     }
@@ -689,7 +1061,10 @@ pub async fn run_for_pair(
         rules.include_stdin,
     )
     .await?;
+    // read before the marks, so that a change between the two shows
+    let mut versions = stream_versions(state, &repository_id, host_id, &rows).await;
     mark_pg_keep(state, &repository_id, &mut rows).await;
+    let locks = repo_locks(&repository_id);
     let refs: Vec<&PairRow> = rows.iter().collect();
     let mut outcome = PairOutcome::default();
     if times_unconfirmed(&refs) {
@@ -715,20 +1090,44 @@ pub async fn run_for_pair(
         let base_of = rows
             .iter()
             .find(|r| r.candidate.id == *id && is_pg_base(r))
-            .and_then(|r| SourceKey::parse(&r.source_ref).ok())
-            .as_ref()
-            .and_then(super::pg_chain::stream_sysid);
-        if base_of.is_some() {
+            .and_then(sysid_of);
+        let result = if let Some(sysid) = base_of {
+            // held until the delete: no other base backup is chosen and no restore of this one
+            // is queued in between
+            let _choose = locks.choose.lock().await;
+            let _bases = locks.bases.read().await;
             // a sync or a check may have told of a timeline that needs this base since
-            mark_pg_keep(state, &repository_id, &mut rows).await;
+            let version =
+                super::pg_chain::stream_version(state, &repository_id, host_id, sysid).await;
+            let same = version.is_ok_and(|v| versions.get(&sysid) == Some(&v));
+            if !same
+                || all_read(state, &repository_id, host_id, sysid)
+                    .await
+                    .is_some()
+            {
+                versions = stream_versions(state, &repository_id, host_id, &rows).await;
+                mark_pg_keep(state, &repository_id, &mut rows).await;
+            }
             let free = |r: &PairRow| r.pg_keep == Some(PgBaseKeep::Restorable);
             if !rows.iter().any(|r| r.candidate.id == *id && free(r)) {
                 tracing::info!(host_id, snapshot = %id, "a base backup is needed by now and is kept");
                 outcome.kept += 1;
                 continue;
             }
-        }
-        match forget_snapshot(state, &repository_id, id).await {
+            let result = forget_locked(state, &repository_id, id.clone()).await;
+            // our own delete moves the version by one; anything else marks again
+            if matches!(
+                result,
+                Ok(ForgetOutcome::Deleted | ForgetOutcome::Blocked { .. })
+            ) && let Some(version) = versions.get_mut(&sysid)
+            {
+                *version += 1;
+            }
+            result
+        } else {
+            forget_snapshot(state, &repository_id, id).await
+        };
+        match result {
             Ok(ForgetOutcome::Deleted) => {
                 changed.extend(base_of);
                 outcome.forgot += 1;
@@ -774,11 +1173,34 @@ pub async fn run_for_pair(
             }
         }
     }
+    let streams: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| is_pg_base(r) || is_wal(r))
+        .filter_map(sysid_of)
+        .collect();
+    for sysid in streams {
+        match forget_wal(state, &repository_id, host_id, sysid, Some(job_id)).await {
+            Ok(pass) if !pass.forgot.is_empty() => {
+                let gone: BTreeSet<&str> = pass.forgot.iter().map(String::as_str).collect();
+                let counted = rows
+                    .iter()
+                    .filter(|r| is_wal(r) && gone.contains(r.candidate.id.as_str()))
+                    .count();
+                outcome.kept = outcome.kept.saturating_sub(counted as u64);
+                outcome.forgot += pass.forgot.len() as u64;
+                changed.insert(sysid);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), host_id, sysid, "WAL retention failed");
+            }
+        }
+    }
     for sysid in changed {
         if let Err(error) =
             super::pg_chain::refresh_window(state, &repository_id, host_id, sysid).await
         {
-            tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after a base backup was forgotten");
+            tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after retention");
         }
     }
     let done = serde_json::json!({
@@ -878,7 +1300,7 @@ async fn apply(state: &AppState, job_id: &str) -> anyhow::Result<bool> {
     {
         return Ok(false);
     }
-    // WAL batches are never forgotten; the next base runs retention with a window that is fresh.
+    // A WAL batch starts no retention: the next base does, with a window that is fresh.
     if job.try_get::<String, _>("source")? == "wal" {
         return Ok(false);
     }

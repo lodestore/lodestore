@@ -122,13 +122,15 @@ lode server snapshots clear <id> --reason "restored and checked"
 lode server snapshots delete <id>
 ```
 
-A suspicious snapshot is not counted by retention and is never forgotten automatically. `clear` returns it to normal retention. `delete` removes the snapshot from the repository, from Restore and from lode. This cannot be undone, and storage space is freed later by garbage collection. On a terminal it asks first; without a terminal it needs `--yes`, or it exits with code 2. When the storage refuses the deletion because of Object Lock, the snapshot still leaves the catalog and Restore; `lode` prints a warning and exits 0.
+A suspicious snapshot is not counted by retention and is never forgotten automatically; a marked PostgreSQL WAL batch stays too. `clear` returns it to normal retention. `delete` removes the snapshot from the repository, from Restore and from lode. This cannot be undone, and storage space is freed later by garbage collection. On a terminal it asks first; without a terminal it needs `--yes`, or it exits with code 2. When the storage refuses the deletion because of Object Lock, the snapshot still leaves the catalog and Restore; `lode` prints a warning and exits 0.
+
+Deleting a PostgreSQL base backup also removes the WAL that only it held. A WAL batch is deleted only when no base backup needs it, see [WAL retention](/docs/guides/postgresql-pitr/#retention).
 
 These commands need the `snapshots:delete` scope, which is separate from reading.
 
 ### Retention preview
 
-`lode server policies retention <name>` takes the retention rules saved in the policy and prints which snapshots they would forget now, per host. Suspicious snapshots are counted separately and are never forgotten. Nothing is deleted.
+`lode server policies retention <name>` takes the retention rules saved in the policy and prints which snapshots they would forget now, per host. For each PostgreSQL cluster it also prints how many WAL batches would go and how many stay, and which base backup holds them and why, that no base backup is left, or why the server is not sure; a cluster with WAL batches is printed also when it has no base backup ([WAL retention](/docs/guides/postgresql-pitr/#retention)). With `--json` each cluster is a `retention_wal` record, next to `retention_host` and `retention_summary`; the summary counts no WAL batches. Suspicious snapshots are counted separately and are never forgotten. Nothing is deleted.
 
 ### Cleanup
 

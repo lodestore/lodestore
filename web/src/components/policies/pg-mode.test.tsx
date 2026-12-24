@@ -111,6 +111,7 @@ function mockExisting(policy: BackupPolicy) {
 				multi_instance: false,
 				instances: [],
 				instances_truncated: 0,
+				wal: [],
 			}),
 		),
 	);

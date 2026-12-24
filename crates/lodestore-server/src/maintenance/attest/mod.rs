@@ -28,6 +28,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::open_repository;
+use crate::catalog::retention::RUNNING;
 use crate::db::now_ms;
 use crate::state::AppState;
 
@@ -766,9 +767,14 @@ pub async fn tick_once(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// Runs at startup, before agents can finish jobs: a check started after
-/// this would otherwise be reset and run a second time.
+/// this would otherwise be reset and run a second time. A retention that the stop cut short
+/// is not run again: it forgot the oldest first, and the next one takes the rest.
 pub async fn resume_interrupted(state: &AppState) -> anyhow::Result<()> {
     sqlx::query("UPDATE jobs SET verify_state = 'pending' WHERE verify_state = 'running'")
+        .execute(&state.db.pool)
+        .await?;
+    sqlx::query("UPDATE jobs SET retention_json = NULL WHERE retention_json = $1")
+        .bind(RUNNING)
         .execute(&state.db.pool)
         .await?;
     Ok(())

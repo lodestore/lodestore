@@ -21,7 +21,7 @@ use lodestore_server::repos::db::{NewRepository, RepoLocation, create_repository
 use lodestore_server::state::AppState;
 use lodestore_server::{Listeners, ServerHandle, serve};
 use serde_json::{Value, json};
-use sqlx::{AnyConnection, Connection};
+use sqlx::{AnyConnection, Connection, Row};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -85,6 +85,7 @@ pub struct TestServer {
     pub dir: TempDir,
     pub config: Config,
     handle: Option<ServerHandle>,
+    halted: Option<AppState>,
 }
 
 async fn bind(addr: SocketAddr) -> TcpListener {
@@ -144,6 +145,7 @@ impl TestServer {
             dir,
             config,
             handle: Some(handle),
+            halted: None,
         }
     }
 
@@ -168,8 +170,19 @@ impl TestServer {
         }
     }
 
+    /// Stops the listeners and every background task and keeps the state, for a test that has
+    /// to be the only one to sync.
+    pub async fn halt(&mut self) {
+        let handle = self.handle.take().expect("server is running");
+        self.halted = Some(handle.state().clone());
+        handle.shutdown().await;
+    }
+
     pub fn state(&self) -> &AppState {
-        self.handle.as_ref().expect("server is running").state()
+        match &self.handle {
+            Some(handle) => handle.state(),
+            None => self.halted.as_ref().expect("server is running"),
+        }
     }
 
     pub fn rest_url(&self) -> String {
@@ -645,6 +658,23 @@ impl AgentEnv {
             .as_str()
             .expect("a snapshot id")
             .to_string()
+    }
+}
+
+/// Writes an object for every snapshot row that has none in the local repository `main`. A sync
+/// takes a listing that lacks rows of the catalog for an incomplete one, and keeps all WAL.
+pub async fn store_rows(ts: &TestServer) {
+    let snapshots = ts.local_repo_root("main").join("snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    let rows = sqlx::query("SELECT id FROM snapshots")
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap();
+    for row in rows {
+        let path = snapshots.join(row.try_get::<String, _>("id").unwrap());
+        if !path.exists() {
+            std::fs::write(path, b"seeded").unwrap();
+        }
     }
 }
 

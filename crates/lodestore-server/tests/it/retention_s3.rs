@@ -1,15 +1,26 @@
 use crate::common;
+use crate::pg_window::{self, SYSID, T0, start_in};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{AgentEnv, TestServer, WAIT, backends};
 use lodestore_format::crypto::Entropy;
 use lodestore_format::keys::KdfCost;
+use lodestore_format::pg_physical::Lsn;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::store::{BlobStore, RepoLocation, StaticCredentials, Store};
-use lodestore_server::catalog::sync_repository;
+use lodestore_policy::{BackupPolicy, parse_yaml};
+use lodestore_server::catalog::retention::{
+    ForgetOutcome, forget_snapshot, plan_policy, run_for_pair,
+};
+use lodestore_server::catalog::wal_retention::{
+    WalHold, WalUnknown, forget_chunk, forget_wal, wal_plan,
+};
+use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation as DbLocation};
+use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
 use lodestore_testkit::minio::MinioServer;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -307,5 +318,211 @@ async fn retention_s3_object_lock_delete_marker() {
         .await;
     assert!(!versions.is_empty(), "the locked version is gone");
     env.stop().await;
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_s3_a_wal_batch_the_storage_keeps_stays_in_the_catalog() {
+    let cloud = Cloud::start(false, false).await;
+    let backend = backends().remove(0);
+    let ts = TestServer::start(&backend).await;
+    let repo = cloud.register(&ts).await;
+    common::seed_agent(&ts, &repo, "h1", "[]").await;
+    let (batch, base) = (format!("{:064x}", 1), format!("{:064x}", 2));
+    let wal = format!("postgres-wal/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &batch, &wal, T0).await;
+    pg_window::wal_facts(&ts, &repo, "h1", (SYSID, &batch), 1, &[3], &[]).await;
+    let cluster = format!("postgres-cluster/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &base, &cluster, T0).await;
+    pg_window::base_facts(&ts, &repo, "h1", (SYSID, &base), (start_in(8), 1, true)).await;
+    let source = Arc::new(open_repository(ts.state(), &repo).await.unwrap());
+
+    let chunk = forget_chunk(
+        ts.state(),
+        &source,
+        &repo,
+        "h1",
+        SYSID,
+        Lsn(start_in(8)),
+        std::slice::from_ref(&batch),
+    )
+    .await
+    .unwrap();
+
+    assert!(chunk.forgot.is_empty(), "{chunk:?}");
+    let reason = chunk.stopped.expect("the pass stops").reason;
+    assert!(
+        reason.starts_with("the storage did not delete a batch: access denied"),
+        "{reason}"
+    );
+    for (table, n) in [
+        ("snapshots", 1),
+        ("forgotten_snapshots", 0),
+        ("snapshot_tombstones", 0),
+    ] {
+        let rows: i64 = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE id = $1"
+        )))
+        .bind(&batch)
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get(0);
+        assert_eq!(rows, n, "{table}");
+    }
+    ts.stop().await;
+}
+
+/// Two people delete the two newer base backups while retention forgets the oldest one: the
+/// choice of what retention deletes waits for their deletes, and it keeps what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_s3_waits_for_a_base_backup_being_deleted_before_it_chooses() {
+    let mut cloud = Cloud::start(false, true).await;
+    let proxy = FaultProxy::start(cloud.minio.endpoint(), FaultPlan::none()).await;
+    cloud.options.insert("endpoint".into(), proxy.endpoint());
+    let backend = backends().remove(0);
+    let ts = TestServer::start(&backend).await;
+    let repo = cloud.register(&ts).await;
+    common::seed_agent(&ts, &repo, "h1", "[]").await;
+    let ids: Vec<String> = (1..=4).map(|n| format!("{n:064x}")).collect();
+    for id in &ids {
+        let key = format!("snapshots/{id}");
+        cloud
+            .server_store
+            .put_if_absent(&key, "seeded".into())
+            .await
+            .unwrap();
+    }
+    let cluster = format!("postgres-cluster/{SYSID}");
+    for (n, (id, segno)) in ids.iter().zip([3, 5, 7]).enumerate() {
+        let at = T0 + 60_000 * n as i64;
+        pg_window::snapshot_row(&ts, &repo, "h1", id, &cluster, at).await;
+        let facts = (start_in(segno), 1, true);
+        pg_window::base_facts(&ts, &repo, "h1", (SYSID, id), facts).await;
+    }
+    let [oldest, middle, newest, batch] = [&ids[0], &ids[1], &ids[2], &ids[3]];
+    let wal = format!("postgres-wal/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", batch, &wal, T0).await;
+    let segments: Vec<u64> = (3..=10).collect();
+    let ends = [3, 5, 7].map(|segno| (start_in(segno), start_in(segno) + 0x200));
+    pg_window::wal_facts(&ts, &repo, "h1", (SYSID, batch), 1, &segments, &ends).await;
+    let policy: BackupPolicy = parse_yaml(
+        "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: inst\n\
+         spec:\n  repository: cloud\n  selector:\n    matchLabels:\n      env: test\n  \
+         paths:\n    - /data\n  retention:\n    keepLast: 1\n",
+    )
+    .unwrap();
+    let rules = policy.spec.retention.clone().unwrap();
+    let plan = plan_policy(ts.state(), &policy, &rules).await.unwrap();
+    let due: Vec<&str> = plan.hosts[0]
+        .items
+        .iter()
+        .filter(|i| !i.keep)
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(due, [oldest.as_str()]);
+
+    let delete = |id: &str| {
+        let (state, repo, id) = (ts.state().clone(), repo.clone(), id.to_owned());
+        tokio::spawn(async move { forget_snapshot(&state, &repo, &id).await.unwrap() })
+    };
+    let (arrived, release) = proxy.hold("DELETE", &[]);
+    let first = delete(newest);
+    arrived.await.unwrap();
+    let (arrived, release_second) = proxy.hold("DELETE", &[]);
+    let second = delete(middle);
+    // in the storage too, or waiting for the first one
+    let _ = tokio::time::timeout(Duration::from_secs(1), arrived).await;
+    let state = ts.state().clone();
+    let mut retention = tokio::spawn(async move {
+        run_for_pair(&state, &policy, "h1", "ret-job")
+            .await
+            .unwrap()
+    });
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut retention).await;
+    drop(release);
+    drop(release_second);
+    assert_eq!(first.await.unwrap(), ForgetOutcome::Deleted);
+    assert_eq!(second.await.unwrap(), ForgetOutcome::Deleted);
+    let waited = early.is_err();
+    let outcome = match early {
+        Ok(done) => done.unwrap(),
+        Err(_) => retention.await.unwrap(),
+    };
+
+    assert_eq!(
+        cloud.manifests().await,
+        [oldest, batch].map(|id| format!("snapshots/{id}")),
+        "the oldest base backup is the only one left"
+    );
+    assert_eq!(outcome.forgot, 0);
+    assert!(waited);
+    ts.stop().await;
+}
+
+/// A manifest the listing shows and the storage then does not give, as a hide between the two
+/// leaves it, may be a base backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_s3_a_listed_manifest_that_is_not_found_keeps_the_wal() {
+    let mut cloud = Cloud::start(false, true).await;
+    let [batch, base, gone] = [1, 2, 3].map(|n| format!("{n:064x}"));
+    let not_found = FaultRule {
+        method: "GET",
+        key_prefix: format!("snapshots/{gone}"),
+        action: FaultAction::Respond {
+            status: 404,
+            body: "<Error><Code>NoSuchKey</Code></Error>",
+        },
+        times: u32::MAX,
+    };
+    let proxy = FaultProxy::start(cloud.minio.endpoint(), FaultPlan::none().with(not_found)).await;
+    cloud.options.insert("endpoint".into(), proxy.endpoint());
+    let backend = backends().remove(0);
+    let ts = TestServer::start(&backend).await;
+    let repo = cloud.register(&ts).await;
+    common::seed_agent(&ts, &repo, "h1", "[]").await;
+    for id in [&batch, &base, &gone] {
+        let key = format!("snapshots/{id}");
+        cloud
+            .server_store
+            .put_if_absent(&key, "seeded".into())
+            .await
+            .unwrap();
+    }
+    let wal = format!("postgres-wal/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &batch, &wal, T0).await;
+    pg_window::wal_facts(&ts, &repo, "h1", (SYSID, &batch), 1, &[3], &[]).await;
+    let cluster = format!("postgres-cluster/{SYSID}");
+    pg_window::snapshot_row(&ts, &repo, "h1", &base, &cluster, T0).await;
+    pg_window::base_facts(&ts, &repo, "h1", (SYSID, &base), (start_in(8), 1, true)).await;
+    // the row a sync leaves of a manifest without a job or a signature
+    sqlx::query(
+        "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
+         tags_json, incomplete, errors_total, warnings_total, stats_json, discovered_at, \
+         received_at, received_exact, source_type, source_ref) \
+         VALUES ($1, $2, 'h1', 'h1', 0, '[]', '[]', 0, 0, 0, '{}', $3, $3, 1, 'files', '')",
+    )
+    .bind(&gone)
+    .bind(&repo)
+    .bind(T0)
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+
+    let pass = forget_wal(ts.state(), &repo, "h1", SYSID, None)
+        .await
+        .unwrap();
+
+    assert_eq!(pass.forgot, Vec::<String>::new(), "{pass:?}");
+    let plan = wal_plan(ts.state(), &repo, "h1", SYSID, &BTreeSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.hold,
+        WalHold::Unknown {
+            why: WalUnknown::CatalogSync,
+            snapshot: None
+        }
+    );
     ts.stop().await;
 }

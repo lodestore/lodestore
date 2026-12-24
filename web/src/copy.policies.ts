@@ -1,3 +1,4 @@
+import type { WalHeldReason, WalUnknown } from "@/api/gen/model";
 import {
 	agentCount,
 	databaseCount,
@@ -400,10 +401,62 @@ export const policies = {
 				keep: "Keep",
 			},
 		},
+		wal: {
+			title: "WAL archive",
+			unit: "in batches",
+			cluster: "PostgreSQL cluster",
+			batches: (count: string, one: boolean) =>
+				`${count} WAL ${one ? "batch" : "batches"}`,
+			summary: (batches: string, hosts: string) =>
+				`Would forget ${batches} on ${hosts}.`,
+			sourcesSummary: (batches: string, sources: string, hosts: string) =>
+				`Would forget ${batches} in ${sources} on ${hosts}.`,
+			tabCount: "forget WAL",
+			forget: (n: string) => `forget ${n}`,
+			keep: (n: string) => `keep ${n}`,
+			base: "Base backup",
+			holds: (since: string, why: string) => `holds WAL since ${since}. ${why}`,
+			held: {
+				rule: "The rules keep it.",
+				manual: "It was run by hand.",
+				broken: "It is broken and stays until you delete it.",
+				old_timeline: "It is on an old timeline and stays until you delete it.",
+				storage_refused: "Storage refused to delete it.",
+				other_policy: "It belongs to another policy.",
+				suspicious: "It is marked suspicious.",
+				unverified: "It isn't verified yet.",
+				waiting_wal: "It is still waiting for WAL.",
+				restoring: "A restore is using it.",
+			} satisfies Record<WalHeldReason, string>,
+			heldOther: "It is still needed.",
+			noBase:
+				"No base backup is left. Nothing is forgotten automatically: delete the batches by hand.",
+			unsure: "The server isn't sure yet, so no WAL is forgotten:",
+			unknown: {
+				catalog_sync: "the catalog is still syncing with the bucket",
+				manifest_unread: "snapshot {id} couldn't be read from the bucket",
+				hidden_snapshots:
+					"a snapshot in the bucket was hidden by something other than the server, or that couldn't be checked",
+				base_running: "a base backup is running",
+				label_unread: "the start position of base backup {id} isn't read yet",
+				snapshots_unread: "some snapshots aren't read yet",
+				wal_unchecked: "a WAL batch isn't checked yet",
+				segment_sizes: "the archive mixes WAL segment sizes",
+			} satisfies Record<WalUnknown, string>,
+			unnamed: {
+				manifest_unread: "a snapshot couldn't be read from the bucket",
+				label_unread: "the start position of a base backup isn't read yet",
+			},
+			unknownOther: "the server needs another check",
+			snapshotNote: "(snapshot {id})",
+			nextPass: (n: string) =>
+				`Only ${n} go in the next pass, the rest in later ones.`,
+			showAll: (n: number) => `Show all ${n} clusters`,
+		},
 		confirm: {
 			title: "Save retention rules?",
-			body: (snapshots: string, hosts: string) =>
-				`After the next successful backup of each host, ${snapshots} on ${hosts} will be forgotten. This cannot be undone. Their data stays in storage until garbage collection.`,
+			body: (what: string, hosts: string) =>
+				`After the next successful backup of each host, ${what} on ${hosts} will be forgotten. This cannot be undone. Their data stays in storage until garbage collection.`,
 			confirm: "Save policy",
 			keep: "Keep editing",
 			more: (n: number) => `and ${n} more`,

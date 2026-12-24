@@ -1,3 +1,4 @@
+use lodestore_format::source::SourceType;
 use serde::Deserialize;
 use sqlx::Row;
 
@@ -141,7 +142,7 @@ impl Reason {
 pub async fn evaluate(state: &AppState, snapshot_id: &str) -> anyhow::Result<Option<Vec<Reason>>> {
     let Some(row) = sqlx::query(
         "SELECT repository_id, host_id, policy_name, paths_json, incomplete, suspicious, \
-         stats_json, received_at, suspicious_cleared_at, source_ref FROM snapshots WHERE id = $1",
+         stats_json, received_at, suspicious_cleared_at, source_ref, source_type FROM snapshots WHERE id = $1",
     )
     .bind(snapshot_id)
     .fetch_optional(&state.db.pool)
@@ -155,7 +156,9 @@ pub async fn evaluate(state: &AppState, snapshot_id: &str) -> anyhow::Result<Opt
     ) else {
         return Ok(None);
     };
-    if row.try_get::<i64, _>("incomplete")? != 0
+    // the size of a WAL batch follows the load of the cluster, and a mark would keep the batch
+    if row.try_get::<String, _>("source_type")? == SourceType::PostgresWal.as_str()
+        || row.try_get::<i64, _>("incomplete")? != 0
         || row.try_get::<i64, _>("suspicious")? != 0
         || row
             .try_get::<Option<i64>, _>("suspicious_cleared_at")?

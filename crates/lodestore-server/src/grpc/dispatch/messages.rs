@@ -589,7 +589,8 @@ async fn ingest_before_finish(
             Some(
                 catalog::LinkRefused::Policy { .. }
                 | catalog::LinkRefused::Stream { .. }
-                | catalog::LinkRefused::Source,
+                | catalog::LinkRefused::Source
+                | catalog::LinkRefused::OtherSource,
             ) => {
                 tracing::warn!(
                     job_id,

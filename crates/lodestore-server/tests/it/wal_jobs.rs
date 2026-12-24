@@ -53,11 +53,11 @@ fn created(job: &str, key: &str) -> JobCreated {
     }
 }
 
-async fn send_created(agent: &Fake, job: &str, key: &str) {
+pub(crate) async fn send_created(agent: &Fake, job: &str, key: &str) {
     agent.send(AgentBody::JobCreated(created(job, key))).await;
 }
 
-async fn send_finished(agent: &Fake, job: &str, outcome: JobOutcome, snapshot: &str) {
+pub(crate) async fn send_finished(agent: &Fake, job: &str, outcome: JobOutcome, snapshot: &str) {
     agent
         .send(AgentBody::JobFinished(finished(job, outcome, snapshot)))
         .await;
@@ -65,7 +65,7 @@ async fn send_finished(agent: &Fake, job: &str, outcome: JobOutcome, snapshot: &
 
 /// What the server tells the agent about a finished job: `("ack", "")` or
 /// `("forget", reason)`.
-async fn verdict(agent: &mut Fake, job: &str) -> (&'static str, String) {
+pub(crate) async fn verdict(agent: &mut Fake, job: &str) -> (&'static str, String) {
     let job = job.to_string();
     agent
         .recv(move |body| match body {

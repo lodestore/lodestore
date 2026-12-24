@@ -32,6 +32,7 @@ use lodestore_format::verify_snapshot::{PackFrames, VerifyMemo};
 use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::alerts::inputs::gather;
 use lodestore_server::catalog::retention::{after_backup, plan_policy};
+use lodestore_server::catalog::wal_retention::{WalHold, WalUnknown, wal_hold};
 use lodestore_server::catalog::{open_repository, pg_chain, sync_repository};
 use lodestore_server::config::Config;
 use lodestore_server::db::now_ms;
@@ -1248,14 +1249,36 @@ impl Env {
         )
     }
 
+    /// The job failed and was given no snapshot: its link was refused.
     async fn assert_refused_as_foreign_source(&self, job: &str, snapshot_id: &str) {
-        self.assert_failed(job, snapshot_id).await;
+        assert_eq!(self.column(job, "state").await.unwrap(), "failed");
+        assert_eq!(
+            self.column(job, "error_code").await.unwrap(),
+            "verification_failed"
+        );
+        assert_eq!(self.column(job, "verify_state").await.unwrap(), "failed");
+        assert_eq!(self.events(job, "verification_failed").await.len(), 1);
         let message = self.column(job, "error_message").await.unwrap();
         assert!(
             message.contains("names another source than its job"),
             "{message}"
         );
-        assert_unsigned_and_out_of_retention(self, snapshot_id).await;
+        assert!(
+            self.signed_source(snapshot_id).await.is_none(),
+            "a signed record exists for {snapshot_id}"
+        );
+        let taken: i64 = sqlx::query(
+            "SELECT COUNT(*) AS n FROM snapshots WHERE job_id = $1 \
+             OR (id = $2 AND verified_at IS NOT NULL)",
+        )
+        .bind(job)
+        .bind(snapshot_id)
+        .fetch_one(self.pool())
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+        assert_eq!(taken, 0, "{snapshot_id}");
     }
 }
 
@@ -1404,9 +1427,8 @@ async fn attest_verify_refuses_a_claim_found_by_a_catalog_sync_first() {
 
         env.assert_refused_as_foreign_source("j1", &snapshot_id)
             .await;
-        let (_, source_ref, _, verified) = env.catalog_source(&snapshot_id).await;
-        assert_eq!(source_ref, GUEST_A, "[{}]", backend.name());
-        assert!(!verified);
+        let (_, source_ref, _, _) = env.catalog_source(&snapshot_id).await;
+        assert_eq!(source_ref, "", "[{}]", backend.name());
         env.ts.stop().await;
     }
 }
@@ -4462,6 +4484,90 @@ async fn attest_verify_pg_base_leaves_the_label_the_server_read() {
         assert_eq!(row.get::<String, _>("sysid"), PG_SYSID.to_string());
         assert_eq!(env.pg_version().await, 1);
         env.ts.stop().await;
+    }
+}
+
+/// A base backup of the label `label` whose manifest and job claim `meta`, taken at `seconds`,
+/// checked by the server: its id and what then holds the WAL of the cluster.
+async fn hold_of_a_checked_base(
+    backend: &common::Backend,
+    label: &str,
+    meta: &[(&str, String)],
+    seconds: i64,
+) -> (String, WalHold) {
+    let env = Env::new(backend).await;
+    env.upgrade().await;
+    let id = env
+        .pg_snapshot(
+            HOST,
+            PG_CLUSTER,
+            base_items(label),
+            1_700_000_000,
+            |snapshot| {
+                snapshot.time = Some(pb::Timestamp { seconds, nanos: 0 });
+                snapshot.source.as_mut().unwrap().meta = meta
+                    .iter()
+                    .map(|(key, value)| pb::SourceMeta {
+                        key: (*key).to_string(),
+                        value: value.clone(),
+                    })
+                    .collect();
+            },
+        )
+        .await;
+    let json: serde_json::Map<String, Value> = meta
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), Value::from(value.clone())))
+        .collect();
+    let json = Value::from(json).to_string();
+    env.job_of_source("j1", &id, PG_CLUSTER, Some(&json)).await;
+    env.verify("j1").await;
+    sync_repository(env.ts.state(), &env.repo).await.unwrap();
+    let hold = wal_hold(env.ts.state(), &env.repo, HOST, PG_SYSID, &BTreeSet::new())
+        .await
+        .unwrap();
+    env.ts.stop().await;
+    (id, hold)
+}
+
+/// Only the label the server read moves the boundary of the WAL: nothing the host says about its
+/// base backup does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attest_verify_pg_what_a_host_claims_of_a_base_does_not_move_the_wal_boundary() {
+    let label = label_text(START, 0x1300_0060, 1, 16 << 20);
+    let version = ("server_version", "16.4".to_string());
+    let later = Lsn(START + 5 * (16 << 20)).to_string();
+    let now = now_ms() / 1000;
+    for backend in backends() {
+        let name = backend.name();
+        for (claim, meta, seconds) in [
+            (
+                "a later start",
+                vec![version.clone(), ("start_lsn", later.clone())],
+                now,
+            ),
+            (
+                "another cluster and a time to come",
+                vec![version.clone(), ("sysid", "42".to_string())],
+                now + 365 * 24 * 3600,
+            ),
+        ] {
+            let (id, hold) = hold_of_a_checked_base(&backend, &label, &meta, seconds).await;
+            let held = WalHold::From {
+                base: id,
+                start_lsn: Lsn(START),
+            };
+            assert_eq!(hold, held, "[{name}] {claim}");
+        }
+
+        let meta = [version.clone(), ("start_lsn", later.clone())];
+        let (id, hold) =
+            hold_of_a_checked_base(&backend, "this is not a label\n", &meta, now).await;
+        let unread = WalHold::Unknown {
+            why: WalUnknown::LabelUnread,
+            snapshot: Some(id),
+        };
+        assert_eq!(hold, unread, "[{name}] a label that is not one");
     }
 }
 
