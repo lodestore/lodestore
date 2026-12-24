@@ -1579,3 +1579,130 @@ async fn wal_retention_a_repository_without_a_stream_reads_no_claim() {
         pg.ts.stop().await;
     }
 }
+
+/// Bases in segments 3 and 9 are in the catalog only for as long as the store holds their
+/// manifests: a listing that misses one takes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_base_the_listing_misses_stays_until_the_store_says_it_is_gone() {
+    for backend in backends() {
+        let stand = stored(&backend).await;
+        let env = &stand.env;
+        let name = backend.name();
+        let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+        let root = ts.local_repo_root("main");
+        let manifest = root.join("snapshots").join(&stand.oldest);
+        let aside = root.join("aside");
+        let batch = &stand.batches[1];
+        std::fs::remove_file(root.join("snapshots").join(batch)).unwrap();
+        sql(ts, "UPDATE snapshots SET received_at = 1000", &[]).await;
+
+        // a listing of the local store leaves links out, and a look at the key follows them
+        std::fs::rename(&manifest, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &manifest).unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(
+            count(ts, "snapshots", "id", &stand.oldest).await,
+            1,
+            "[{name}]"
+        );
+        assert_eq!(count(ts, "snapshots", "id", batch).await, 0, "[{name}]");
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(&manifest, &manifest).unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(
+            count(ts, "snapshots", "id", &stand.oldest).await,
+            1,
+            "[{name}]"
+        );
+        assert_eq!(
+            plan_of(&env.pg).await.hold,
+            from_segment_3(&stand),
+            "[{name}]"
+        );
+
+        std::fs::remove_file(&manifest).unwrap();
+        sync_repository(ts.state(), repo).await.unwrap();
+        for table in ["snapshots", "pg_base_backups"] {
+            let column = if table == "snapshots" {
+                "id"
+            } else {
+                "snapshot_id"
+            };
+            assert_eq!(count(ts, table, column, &stand.oldest).await, 0, "[{name}]");
+        }
+        assert!(
+            matches!(&plan_of(&env.pg).await.hold, WalHold::From { start_lsn, .. } if start_lsn.0 == start_in(9)),
+            "[{name}]"
+        );
+        stand.env.pg.ts.stop().await;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Retry {
+    Deletes,
+    ObjectGone,
+    RefusedAgain,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_a_tombstone_holds_until_its_object_is_gone() {
+    for backend in backends() {
+        for retry in [Retry::Deletes, Retry::ObjectGone, Retry::RefusedAgain] {
+            let stand = stored(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {retry:?}", backend.name());
+            let (ts, repo, host) = (&env.pg.ts, &env.pg.repo, &env.pg.host.id);
+            let oldest = &stand.oldest;
+            // the storage refused to delete the base, long enough ago to try again
+            sql(ts, "DELETE FROM snapshots WHERE id = $1", &[oldest]).await;
+            sql(
+                ts,
+                "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+                 VALUES ($1, $2, 1000, 'denied')",
+                &[oldest, repo],
+            )
+            .await;
+            let listing = ts.local_repo_root("main").join("snapshots");
+            match retry {
+                Retry::Deletes => {}
+                Retry::ObjectGone => std::fs::remove_file(listing.join(oldest)).unwrap(),
+                Retry::RefusedAgain => chmod(&listing, 0o500),
+            }
+
+            sync_repository(ts.state(), repo).await.unwrap();
+
+            let held = i64::from(matches!(retry, Retry::RefusedAgain));
+            assert_eq!(
+                count(ts, "snapshot_tombstones", "id", oldest).await,
+                held,
+                "{case}"
+            );
+            assert_eq!(
+                count(ts, "pg_base_backups", "snapshot_id", oldest).await,
+                held,
+                "{case}"
+            );
+            if matches!(retry, Retry::RefusedAgain) {
+                chmod(&listing, 0o755);
+                assert_eq!(
+                    plan_of(&env.pg).await.hold,
+                    from_segment_3(&stand),
+                    "{case}"
+                );
+            } else {
+                let pass = forget_wal(ts.state(), repo, host, SYSID, None)
+                    .await
+                    .unwrap();
+                assert_eq!(pass.forgot, stand.batches, "{case}");
+            }
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}

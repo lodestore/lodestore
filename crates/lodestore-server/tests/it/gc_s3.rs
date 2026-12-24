@@ -1,4 +1,6 @@
 use crate::common;
+use crate::pg_window::{SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
+use crate::wal_retention::put_manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +13,7 @@ use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::{KdfCost, MasterKey};
 use lodestore_format::locks::read_gc_locks;
 use lodestore_format::pack::pack_object_key;
+use lodestore_format::pg_physical::Lsn;
 use lodestore_format::reader::{Reader, RestoreOptions};
 use lodestore_format::repo::{InitOptions, PendingInit, Repository};
 use lodestore_format::snapshot::snapshot_object_key;
@@ -20,6 +23,9 @@ use lodestore_format::store::{
 };
 use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::catalog::sync_repository;
+use lodestore_server::catalog::wal_retention::{
+    WalHold, WalPlan, WalUnknown, forget_wal, wal_plan,
+};
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::verify::mark_verified;
 use lodestore_server::maintenance::attest::{consolidate_due, ensure_upgraded};
@@ -1045,4 +1051,160 @@ async fn gc_s3_tick_consolidation_under_object_lock() {
         assert_eq!(paused, None);
     })
     .await;
+}
+
+/// Bases of a cluster in segments 3 and 9 and its WAL in segments 1, 2, 3 and 9, each with its
+/// manifest in the bucket and the facts the server read from it.
+struct ClusterStream {
+    base: String,
+    wal: Vec<String>,
+}
+
+async fn cluster_stream(cloud: &Cloud, ts: &TestServer, repo: &str) -> ClusterStream {
+    seed_agent(ts, repo, "db1", "[]").await;
+    let cluster = format!("postgres-cluster/{SYSID}");
+    let mut bases = Vec::new();
+    for segno in [3, 9] {
+        let id = put_manifest(&cloud.server_store, "db1", &cluster).await;
+        snapshot_row(ts, repo, "db1", &id, &cluster, T0).await;
+        base_facts(ts, repo, "db1", (SYSID, &id), (start_in(segno), 1, true)).await;
+        bases.push(id);
+    }
+    let archive = format!("postgres-wal/{SYSID}");
+    let mut wal = Vec::new();
+    for segno in [1, 2, 3, 9] {
+        let id = put_manifest(&cloud.server_store, "db1", &archive).await;
+        snapshot_row(ts, repo, "db1", &id, &archive, T0).await;
+        wal_facts(ts, repo, "db1", (SYSID, &id), 1, &[segno], &[]).await;
+        wal.push(id);
+    }
+    ClusterStream {
+        base: bases.remove(0),
+        wal,
+    }
+}
+
+async fn cluster_plan(ts: &TestServer, repo: &str) -> WalPlan {
+    wal_plan(ts.state(), repo, "db1", SYSID, &BTreeSet::new())
+        .await
+        .unwrap()
+}
+
+async fn assert_manifests(cloud: &Cloud, ids: &[String]) {
+    let listed = cloud.listing().await;
+    for id in ids {
+        let key = snapshot_object_key(&parse_hex32(id).unwrap());
+        assert!(listed.contains_key(&key), "{id} is gone");
+    }
+}
+
+/// An agent key hides the oldest base backup. The sync takes it out of the catalog, and its WAL
+/// stays all the same, until the marker is removed and the base holds it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_keeps_the_wal_of_a_hidden_base() {
+    on_each_backend(Bucket::VersionedB2, async |cloud, ts, repo| {
+        let stream = cluster_stream(cloud, ts, repo).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        let held = WalHold::From {
+            base: stream.base.clone(),
+            start_lsn: Lsn(start_in(3)),
+        };
+        assert_eq!(cluster_plan(ts, repo).await.hold, held);
+        assert_eq!(cluster_plan(ts, repo).await.forget, stream.wal[..2]);
+        let manifest = snapshot_object_key(&parse_hex32(&stream.base).unwrap());
+        let hider = operator_as(&cloud.minio, &cloud.server_key.0, &cloud.server_key.1);
+        hider.delete(&manifest).await.unwrap();
+
+        // the last sync saw nothing hidden: the pass lists again before it deletes
+        for _ in 0..2 {
+            let pass = forget_wal(ts.state(), repo, "db1", SYSID, None)
+                .await
+                .unwrap();
+            assert!(pass.forgot.is_empty(), "{pass:?}");
+            assert_manifests(cloud, &stream.wal).await;
+            let unknown = WalHold::Unknown {
+                why: WalUnknown::HiddenSnapshots,
+                snapshot: Some(stream.base.clone()),
+            };
+            assert_eq!(cluster_plan(ts, repo).await.hold, unknown);
+            sync_repository(ts.state(), repo).await.unwrap();
+        }
+
+        for (version, marker) in cloud.minio.object_versions_all(BUCKET, &manifest).await {
+            if marker {
+                cloud
+                    .minio
+                    .delete_version(BUCKET, &manifest, &version)
+                    .await
+                    .unwrap();
+            }
+        }
+        sync_repository(ts.state(), repo).await.unwrap();
+        // back as an unsigned manifest that claims the cluster
+        let unread = WalHold::Unknown {
+            why: WalUnknown::LabelUnread,
+            snapshot: Some(stream.base.clone()),
+        };
+        assert_eq!(cluster_plan(ts, repo).await.hold, unread);
+
+        base_facts(
+            ts,
+            repo,
+            "db1",
+            (SYSID, &stream.base),
+            (start_in(3), 1, true),
+        )
+        .await;
+        let pass = forget_wal(ts.state(), repo, "db1", SYSID, None)
+            .await
+            .unwrap();
+        assert_eq!(pass.forgot, stream.wal[..2]);
+        assert_manifests(cloud, &stream.wal[2..]).await;
+        // what the server forgot is not hidden by someone else
+        sync_repository(ts.state(), repo).await.unwrap();
+        assert_eq!(cluster_plan(ts, repo).await.hold, held);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_keeps_the_wal_when_the_history_cannot_be_listed() {
+    for backend in backends() {
+        let mut cloud = Cloud::start(Bucket::VersionedB2).await;
+        // a key of its own, which can be disabled between two requests of a sync
+        let policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": ["s3:*"],
+                "Resource": [format!("arn:aws:s3:::{BUCKET}"), format!("arn:aws:s3:::{BUCKET}/*")]}],
+        });
+        cloud.server_key = cloud
+            .minio
+            .create_user_with_policy(BUCKET, &policy.to_string())
+            .await;
+        let proxy = FaultProxy::start(cloud.minio.endpoint(), FaultPlan::none()).await;
+        let mut options = cloud.options.clone();
+        options.insert("endpoint".to_string(), proxy.endpoint());
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = cloud.register_at(&ts, &options).await;
+        cluster_stream(&cloud, &ts, &repo).await;
+
+        let (reached, release) = proxy.hold("GET", &["versions"]);
+        let (state, id) = (ts.state().clone(), repo.clone());
+        let sync = tokio::spawn(async move { sync_repository(&state, &id).await });
+        reached.await.unwrap();
+        cloud
+            .minio
+            .mc(&["admin", "user", "disable", "lode", &cloud.server_key.0])
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        sync.await.unwrap().unwrap();
+
+        let unknown = WalHold::Unknown {
+            why: WalUnknown::HiddenSnapshots,
+            snapshot: None,
+        };
+        assert_eq!(cluster_plan(&ts, &repo).await.hold, unknown);
+        ts.stop().await;
+    }
 }
