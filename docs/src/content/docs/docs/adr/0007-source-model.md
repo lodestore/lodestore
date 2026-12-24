@@ -175,11 +175,14 @@ The server decides from the `data/backup_label` it has read itself. The meta (`p
 
 A `postgres-wal` instance is keyed by the cluster. WAL batches have their own pool. A batch is exactly the directory `wal/` holding flat regular files (segments, `.partial`, `.history` and `.backup` files). A node of a batch has no `sparse_extents`, no `link_target`, no `subtrees`, no extended attributes and no `hardlink_group`.
 
-The retention of phase 29 is:
+Retention of base backups and WAL batches:
 
-- No rule forgets a WAL batch until phase 30. Neither a base backup nor a retention count of `postgres-cluster` removes WAL; `.history` files are never forgotten.
+- The WAL of a cluster is kept from the start of the oldest base backup of it that is still there, whatever its policy, state or mark, to the end of the archive. A batch is forgotten only when every segment it names lies below that start; a batch with a `.history` file is never forgotten. With no base backup left, no WAL is forgotten on its own.
+- No retention count or age removes WAL.
 - A base backup the server does not consider restorable is never forgotten and takes no slot of the retention count.
 - The newest restorable base backup is never forgotten.
+
+The boundary does not depend on timelines. Replay of a base backup starts at its `start_lsn` whichever line it follows, so no line needs WAL from before the oldest base backup, and neither a `.history` file nor a new timeline can raise the boundary. WAL of an abandoned line above the boundary stays until the boundary passes it. `start_lsn` is the one of the `data/backup_label` the server read itself.
 
 ## Provisional and deferred
 
