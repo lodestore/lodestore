@@ -18,7 +18,7 @@ use lodestore_format::locks::{
 use lodestore_format::provenance::{ATTESTATIONS_MISSING, ProvenanceSet};
 use lodestore_format::reader::Reader;
 use lodestore_format::repo::Repository;
-use lodestore_format::store::{BlobError, RepoLocation, Store, open_url, read_bounded};
+use lodestore_format::store::{BlobError, RepoLocation, Store, open_url_ambient, read_bounded};
 use lodestore_format::writer::{Deadline, Writer};
 
 use crate::cli::{SecretArgs, UnlockError, UsageError};
@@ -213,9 +213,9 @@ pub fn open_store(url: &str) -> Result<Store> {
     }
     if url.starts_with("s3:") && url.contains(['?', '#', '@']) {
         // Refused by the parser; the URL is not echoed: it may carry a secret.
-        return open_url(url).context("cannot open repository");
+        return open_url_ambient(url).context("cannot open repository");
     }
-    open_url(url).with_context(|| format!("cannot open repository {url}"))
+    open_url_ambient(url).with_context(|| format!("cannot open repository {url}"))
 }
 
 /// Opens with a password or recovery key. Every command that reads goes

@@ -830,6 +830,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_s3_repository_without_a_usable_key_is_not_opened() {
+        use lodestore_format::crypto::Entropy;
+        use lodestore_format::repo::{InitOptions, PendingInit};
+        use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
+
+        // SAFETY: nextest runs each test in its own process and nothing reads the environment yet.
+        unsafe {
+            std::env::set_var("AWS_ACCESS_KEY_ID", "HOSTKEYID");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "host-secret");
+            std::env::set_var("AWS_SESSION_TOKEN", "HOSTSESSIONTOKEN");
+        }
+        let refuse = FaultRule {
+            method: "GET",
+            key_prefix: String::new(),
+            action: FaultAction::Respond {
+                status: 403,
+                body: "",
+            },
+            times: u32::MAX,
+        };
+        let storage = FaultProxy::start("http://127.0.0.1:1", FaultPlan::none().with(refuse)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("etc"),
+            state_dir: dir.path().join("var"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let repository = serde_json::json!({
+            "backend": "s3",
+            "options": { "bucket": "b", "endpoint": storage.endpoint() },
+        });
+        std::fs::write(paths.repository_json(), repository.to_string()).unwrap();
+        let pending = PendingInit::generate(&mut Entropy::os(), InitOptions::default()).unwrap();
+        for key in [
+            None,
+            Some(("", "")),
+            Some(("", "secret")),
+            Some(("AGENTKEYID", "")),
+            Some((" ", "secret")),
+        ] {
+            if let Some((id, secret)) = key {
+                let file = serde_json::json!({ "access_key_id": id, "secret_access_key": secret });
+                std::fs::write(paths.s3_credentials(), file.to_string()).unwrap();
+            }
+            let keys = pending.read_keys().write_keys([0; 32]);
+            let opened = open_writer_with(&paths, keys, None, Arc::default()).await;
+            assert_eq!(storage.requests(), [], "{key:?}: a request was sent");
+            let error = opened.err().expect("the repository is not opened");
+            assert!(
+                error.starts_with("cannot open the repository: invalid input: an S3 repository"),
+                "{key:?}: {error}"
+            );
+        }
+    }
+
     use lodestore_proto::agent::v1::{Database, DatabaseServer, ProxmoxFacts, ProxmoxGuest};
 
     const FRESH: u64 = 1000;

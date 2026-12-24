@@ -17,7 +17,7 @@ use lodestore_format::keys::KdfCost;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::store::LocalFsStore;
 use lodestore_server::config::{Config, GrpcConfig, NotificationsConfig, Secret};
-use lodestore_server::repos::db::{NewRepository, RepoLocation, create_repository};
+use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation, create_repository};
 use lodestore_server::state::AppState;
 use lodestore_server::{Listeners, ServerHandle, serve};
 use serde_json::{Value, json};
@@ -261,6 +261,53 @@ impl TestServer {
         )
         .await
         .expect("registering the repository")
+    }
+
+    /// Stores an S3 repository without the checks of the API; nothing is
+    /// written to the bucket. Returns its id and the bytes of its `config`.
+    pub async fn stored_s3(&self, endpoint: &str, server: &str, agent: &str) -> (String, Vec<u8>) {
+        let pending = PendingInit::generate(&mut Entropy::os(), InitOptions::default())
+            .expect("generating a repository");
+        let keys = pending.read_keys();
+        let key = |id: &str| {
+            Some(AccessKey {
+                access_key_id: id.into(),
+                secret_access_key: id.into(),
+            })
+        };
+        let id = create_repository(
+            self.state(),
+            NewRepository {
+                name: format!("stored-{}-{}", server.len(), agent.len()),
+                location: RepoLocation {
+                    backend: "s3".into(),
+                    options: BTreeMap::from([
+                        ("bucket".into(), "b".into()),
+                        ("endpoint".into(), endpoint.into()),
+                    ]),
+                },
+                format_repo_id: *keys.repo_id(),
+                config_hash: lodestore_format::config::config_hash(pending.config_bytes()),
+                master: keys.master().clone(),
+                server_slot_secret: None,
+                server_creds: key(server),
+                agent_creds: key(agent),
+            },
+        )
+        .await
+        .expect("registering the repository");
+        (id, pending.config_bytes().to_vec())
+    }
+}
+
+/// Gives this process AWS credentials of its own, as a host with a role has.
+/// They come first in the standard AWS chain, so no test reads `~/.aws`.
+pub fn set_host_aws_credentials() {
+    // SAFETY: nextest runs each test in its own process and nothing reads the environment yet.
+    unsafe {
+        std::env::set_var("AWS_ACCESS_KEY_ID", "HOSTKEYID");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "host-secret");
+        std::env::set_var("AWS_SESSION_TOKEN", "HOSTSESSIONTOKEN");
     }
 }
 

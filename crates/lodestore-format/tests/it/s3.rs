@@ -34,7 +34,7 @@ fn creds(minio: &MinioServer) -> StaticCredentials {
 }
 
 fn open_store(endpoint: &str, bucket: &str, creds: StaticCredentials) -> S3Store {
-    S3Store::open(&format!("s3:{endpoint}/{bucket}"), Some(creds)).unwrap()
+    S3Store::open(&format!("s3:{endpoint}/{bucket}"), creds).unwrap()
 }
 
 async fn init_repo(store: &S3Store) {
