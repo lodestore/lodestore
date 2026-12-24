@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use anyhow::Context;
 use lodestore_format::Error as FormatError;
 use lodestore_format::index::parse_hex32;
 use lodestore_format::pg_physical::{Lsn, segno_of};
@@ -14,8 +15,10 @@ use sqlx::Row;
 use tokio::task::JoinSet;
 use utoipa::ToSchema;
 
-use super::pg_chain::stream_sysid;
-use super::retention::{ForgetOutcome, all_read, forget_ids, note};
+use super::pg_chain::{refresh_window, stream_sysid};
+use super::retention::{
+    ForgetOutcome, WAL_HAS_HISTORY, WAL_HELD_BY_BASE, WAL_STATE_UNKNOWN, all_read, forget_ids, note,
+};
 use super::{
     OpenRepository, READ_CONCURRENCY, bind_host, open_repository, read_snapshot, snapshot_time_ms,
     sync_repository,
@@ -294,6 +297,39 @@ pub const WAL_BATCHES_SQL: &str = "WITH f AS MATERIALIZED (SELECT snapshot_id, k
      SELECT snapshot_id, MAX(segno) AS last_segno, COUNT(*) AS files, COUNT(segno) AS numbered, \
      COUNT(CASE WHEN kind = 'history' THEN 1 END) AS histories FROM f GROUP BY snapshot_id";
 
+fn batch_of(id: String, row: &sqlx::any::AnyRow) -> anyhow::Result<WalBatch> {
+    Ok(WalBatch {
+        id,
+        last_segno: row
+            .try_get::<Option<i64>, _>("last_segno")?
+            .map(u64::try_from)
+            .transpose()?,
+        all_numbered: row.try_get::<i64, _>("files")? == row.try_get::<i64, _>("numbered")?,
+        has_history: row.try_get::<i64, _>("histories")? != 0,
+    })
+}
+
+/// One batch by its own rows; `None` when the server has read none of its files.
+pub async fn wal_batch(
+    state: &AppState,
+    repository_id: &str,
+    snapshot_id: &str,
+) -> anyhow::Result<Option<WalBatch>> {
+    let row = sqlx::query(
+        "SELECT MAX(segno) AS last_segno, COUNT(*) AS files, COUNT(segno) AS numbered, \
+         COUNT(CASE WHEN kind = 'history' THEN 1 END) AS histories FROM pg_wal_files \
+         WHERE repository_id = $1 AND snapshot_id = $2",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .fetch_one(&state.db.pool)
+    .await?;
+    if row.try_get::<i64, _>("files")? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(batch_of(snapshot_id.to_owned(), &row)?))
+}
+
 /// Every WAL batch of a stream, those the server has not read among them.
 pub async fn wal_batches(
     state: &AppState,
@@ -309,15 +345,7 @@ pub async fn wal_batches(
         .fetch_all(&state.db.pool)
         .await?
     {
-        batches.push(WalBatch {
-            id: row.try_get("snapshot_id")?,
-            last_segno: row
-                .try_get::<Option<i64>, _>("last_segno")?
-                .map(u64::try_from)
-                .transpose()?,
-            all_numbered: row.try_get::<i64, _>("files")? == row.try_get::<i64, _>("numbered")?,
-            has_history: row.try_get::<i64, _>("histories")? != 0,
-        });
+        batches.push(batch_of(row.try_get("snapshot_id")?, &row)?);
     }
     let unread = sqlx::query(
         "SELECT s.id FROM snapshots s WHERE s.repository_id = $1 AND s.host_id = $2 \
@@ -496,6 +524,126 @@ pub async fn forget_wal_up_to(
     report(state, job_id, &pass, holder, stop.as_ref()).await;
     pass.stopped = stop.map(|stop| stop.reason);
     Ok(pass)
+}
+
+/// Deletes one WAL batch a person asked for, if what holds the WAL of its cluster, `stream`
+/// (host and system identifier), allows it in the order of [`WalHold`].
+pub(super) async fn forget_batch(
+    state: &AppState,
+    repository_id: &str,
+    stream: Option<(&str, u64)>,
+    snapshot_id: &str,
+) -> anyhow::Result<ForgetOutcome> {
+    let refused = |code, reason| Ok(ForgetOutcome::Refused { code, reason });
+    let unsure = |why: &str| {
+        refused(
+            WAL_STATE_UNKNOWN,
+            format!(
+                "The server is not sure what needs this WAL batch: {why}; nothing was deleted."
+            ),
+        )
+    };
+    let Some((host_id, sysid)) = stream else {
+        return unsure("its cluster is unknown");
+    };
+    // A base the bucket holds and the catalog does not would lose its WAL; a sync that fails
+    // leaves the gap that says so.
+    if let Err(error) = sync_repository(state, repository_id).await {
+        tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "the catalog could not be synchronised before a WAL batch is deleted");
+    }
+    let none = BTreeSet::new();
+    let (settled, seg_size) = settled_hold(state, repository_id, host_id, sysid, &none).await?;
+    let locks = repo_locks(repository_id);
+    let _bases = locks.bases.read().await;
+    let Some(batch) = wal_batch(state, repository_id, snapshot_id).await? else {
+        return unsure("it has not read the files of the batch");
+    };
+    if batch.has_history {
+        return refused(
+            WAL_HAS_HISTORY,
+            "This WAL batch holds a timeline history file, which is never deleted.".to_string(),
+        );
+    }
+    let hold = match wal_hold(state, repository_id, host_id, sysid, &none).await? {
+        // the sizes were read before the lock; a doubt of then stands while a base holds
+        WalHold::From { .. } if matches!(settled, WalHold::Unknown { .. }) => settled,
+        hold => hold,
+    };
+    match hold {
+        WalHold::Unknown { why, snapshot } => {
+            return unsure(&WalStop::unknown(why, snapshot.as_deref()).reason);
+        }
+        WalHold::From { base, start_lsn } if !free_below(&batch, segno_of(start_lsn, seg_size)) => {
+            return refused(
+                WAL_HELD_BY_BASE,
+                format!("Base backup {base} still needs this WAL batch; nothing was deleted."),
+            );
+        }
+        WalHold::From { .. } | WalHold::NoBase => {}
+    }
+    let source = Arc::new(open_repository(state, repository_id).await?);
+    forget_ids(state, &source, repository_id, &[snapshot_id.to_owned()])
+        .await?
+        .pop()
+        .map(|(_, outcome)| outcome)
+        .context("a forgotten snapshot has no outcome")
+}
+
+/// The host and system identifier of the cluster a base backup belongs to: read before it is
+/// deleted, for [`after_base_deleted`].
+pub(crate) async fn base_stream(
+    state: &AppState,
+    repository_id: &str,
+    snapshot_id: &str,
+) -> anyhow::Result<Option<(String, u64)>> {
+    // an unsigned base has its cluster only in the row that holds its WAL
+    let row = sqlx::query(
+        "SELECT host_id, sysid FROM pg_base_backups WHERE repository_id = $1 AND snapshot_id = $2",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    if let Some(row) = row {
+        let sysid = row.try_get::<String, _>("sysid")?.parse()?;
+        return Ok(Some((row.try_get("host_id")?, sysid)));
+    }
+    let Some(row) = sqlx::query(
+        "SELECT host_id, source_ref FROM snapshots WHERE repository_id = $1 AND id = $2",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .fetch_optional(&state.db.pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let sysid = row
+        .try_get::<String, _>("source_ref")?
+        .strip_prefix("postgres-cluster/")
+        .and_then(|sysid| sysid.parse().ok());
+    Ok(row.try_get::<Option<String>, _>("host_id")?.zip(sysid))
+}
+
+/// The WAL pass after a person deleted a base backup: what only it held goes. A server that
+/// stops in the middle leaves the rest to the next pass.
+pub async fn after_base_deleted(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) {
+    match forget_wal(state, repository_id, host_id, sysid, None).await {
+        Ok(pass) => {
+            tracing::info!(
+                host_id,
+                sysid,
+                forgot = pass.forgot.len(),
+                "WAL retention after a base backup was deleted"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), host_id, sysid, "WAL retention failed")
+        }
+    }
+    if let Err(error) = refresh_window(state, repository_id, host_id, sysid).await {
+        tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after a base backup was deleted");
+    }
 }
 
 /// The one line of a pass that forgot something or could not.

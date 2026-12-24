@@ -1,13 +1,21 @@
 use crate::common;
+use crate::pg_window::{SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
+use crate::wal_retention::put_manifest;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 
 use common::{AgentEnv, Api, TestServer, backends, bearer_client};
+use lodestore_format::attest::{put_attestation, seal_provenance};
 use lodestore_format::crypto::Entropy;
+use lodestore_format::index::parse_hex32;
 use lodestore_format::keys::KdfCost;
+use lodestore_format::pb;
 use lodestore_format::repo::{InitOptions, PendingInit};
-use lodestore_format::store::{BlobStore, RepoLocation, StaticCredentials};
+use lodestore_format::source::{self, SourceKey};
+use lodestore_format::store::{BlobStore, LocalFsStore, RepoLocation, StaticCredentials, Store};
 use lodestore_server::catalog::retention::plan_policy;
+use lodestore_server::catalog::{open_repository, sync_repository};
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation as DbLocation};
 use lodestore_testkit::minio::MinioServer;
 use reqwest::Method;
@@ -456,12 +464,11 @@ fn no_delete_policy() -> Value {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn snapshot_actions_delete_denied_keeps_out() {
-    let minio = MinioServer::start().await;
+/// A server with the repository `main` in MinIO, whose server key has `policy`.
+async fn s3_repository(minio: &MinioServer, policy: &Value) -> (TestServer, Store) {
     minio.create_bucket(BUCKET).await;
     let key = minio
-        .create_user_with_policy(BUCKET, &no_delete_policy().to_string())
+        .create_user_with_policy(BUCKET, &policy.to_string())
         .await;
     let options = BTreeMap::from([
         ("bucket".to_string(), BUCKET.to_string()),
@@ -520,6 +527,13 @@ async fn snapshot_actions_delete_denied_keeps_out() {
     )
     .await
     .unwrap();
+    (ts, store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_actions_delete_denied_keeps_out() {
+    let minio = MinioServer::start().await;
+    let (ts, store) = s3_repository(&minio, &no_delete_policy()).await;
     let api = ts.api().await;
     let id = insert_snapshot(&ts, 1, None, "h", None, 1_000).await;
     insert_snapshot(&ts, 2, None, "h", None, 2_000).await;
@@ -548,6 +562,127 @@ async fn snapshot_actions_delete_denied_keeps_out() {
     assert_eq!(left[0]["id"], snapshot_id(2));
     assert!(store.get(&format!("snapshots/{id}")).await.is_ok());
     ts.stop().await;
+}
+
+/// The base backup the storage keeps goes on holding its WAL; what was only below it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_actions_delete_denied_base_keeps_its_wal() {
+    let [below, base, held, newer] = [1, 3, 4, 9].map(snapshot_id);
+    let arn = |path: &str| format!("arn:aws:s3:::{BUCKET}{path}");
+    let policy = json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": ["s3:*"], "Resource": [arn(""), arn("/*")]},
+            {"Effect": "Deny", "Action": ["s3:DeleteObject"],
+             "Resource": [arn(&format!("/snapshots/{base}"))]},
+        ],
+    });
+    let minio = MinioServer::start().await;
+    let (ts, store) = s3_repository(&minio, &policy).await;
+    let repo: String = sqlx::query("SELECT id FROM repositories WHERE name = 'main'")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get("id");
+    common::seed_agent(&ts, &repo, "db1", "[]").await;
+    for id in [&below, &base, &held, &newer] {
+        store
+            .put_if_absent(&format!("snapshots/{id}"), b"manifest".to_vec().into())
+            .await
+            .unwrap();
+    }
+    let cluster = format!("postgres-cluster/{SYSID}");
+    for (id, segno) in [(&base, 3), (&newer, 9)] {
+        snapshot_row(&ts, &repo, "db1", id, &cluster, T0).await;
+        base_facts(&ts, &repo, "db1", (SYSID, id), (start_in(segno), 1, true)).await;
+    }
+    for (id, segno) in [(&below, 1), (&held, 3)] {
+        snapshot_row(&ts, &repo, "db1", id, &format!("postgres-wal/{SYSID}"), T0).await;
+        wal_facts(&ts, &repo, "db1", (SYSID, id), 1, &[segno], &[]).await;
+    }
+    let deleter = bearer_client(&ts.issue_token(&["snapshots:delete"]).await);
+
+    let response = deleter
+        .delete(format!("{}/api/v1/snapshots/{base}", ts.rest_url()))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["storage_kept"], true, "{body}");
+    let gone = common::wait_until(std::time::Duration::from_secs(30), || async {
+        row_count(&ts, "snapshots", &below).await == 0
+    })
+    .await;
+    assert!(gone);
+    assert_eq!(row_count(&ts, "snapshots", &held).await, 1);
+    assert!(store.get(&format!("snapshots/{held}")).await.is_ok());
+    ts.stop().await;
+}
+
+/// After a restore of the server a WAL batch looks unsigned until its host is bound: the
+/// signature in the bucket still says what it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_actions_delete_reads_the_signature_of_an_unsigned_snapshot() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let repo = ts.create_local_repository("main").await;
+        let store = LocalFsStore::new(ts.local_repo_root("main"));
+        let archive = format!("postgres-wal/{SYSID}");
+        let batch = put_manifest(&store, "not-enrolled-yet", &archive).await;
+        let files = put_manifest(&store, "not-enrolled-yet", "").await;
+        let never_signed = put_manifest(&store, "not-enrolled-yet", &archive).await;
+        let source = open_repository(ts.state(), &repo).await.unwrap();
+        let mut entropy = Entropy::os();
+        let signed = [
+            (&batch, SourceKey::parse(&archive).unwrap()),
+            (&files, SourceKey::files()),
+        ];
+        let sealed = signed.map(|(id, key)| {
+            let record = pb::ProvenanceRecord {
+                snapshot_id: parse_hex32(id).unwrap().to_vec(),
+                host_id: "host-1".into(),
+                hostname: "host-1".into(),
+                job_id: "job-1".into(),
+                verified_at: None,
+                source: source::encode(&key, &Default::default()).unwrap(),
+            };
+            seal_provenance(&source.keys, &record, &mut entropy).unwrap()
+        });
+        put_attestation(
+            &source.store,
+            &source.keys,
+            &[],
+            &[],
+            sealed.to_vec(),
+            &mut entropy,
+        )
+        .await
+        .unwrap();
+        sync_repository(ts.state(), &repo).await.unwrap();
+        let deleter = bearer_client(&ts.issue_token(&["snapshots:delete"]).await);
+        let url = |id: &str| format!("{}/api/v1/snapshots/{id}", ts.rest_url());
+
+        let refused = deleter.delete(url(&batch)).send().await.unwrap();
+        assert_eq!(refused.status(), 409, "[{name}]");
+        let refused: Value = refused.json().await.unwrap();
+        assert_eq!(refused["code"], "wal_state_unknown", "[{name}] {refused}");
+        for id in [&files, &never_signed] {
+            let allowed = deleter.delete(url(id)).send().await.unwrap();
+            assert_eq!(allowed.status(), 200, "[{name}]");
+        }
+
+        let locks = ts.local_repo_root("main").join("locks");
+        std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = deleter.delete(url(&batch)).send().await.unwrap();
+        std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(failed.status(), 502, "[{name}]");
+        assert_eq!(row_count(&ts, "snapshots", &batch).await, 1, "[{name}]");
+        assert!(store.get(&format!("snapshots/{batch}")).await.is_ok());
+        ts.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
