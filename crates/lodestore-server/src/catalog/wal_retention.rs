@@ -624,7 +624,9 @@ pub(crate) async fn hold_unsigned_bases(
         let (id, host, read) = done?;
         let snapshot = match read {
             Ok(snapshot) => snapshot,
-            // the object may come back, as a hidden one does
+            // The object may come back, as a hidden one does, so it is not remembered.
+            // shortcut: CLAIMS_PER_SYNC such rows would starve the rest and keep the WAL;
+            // remember them until a listing names them again if that ever happens
             Err(FormatError::Store(BlobError::NotFound)) => continue,
             // what is wrong with the content is no base backup
             Err(FormatError::Corrupt { .. }) => {
