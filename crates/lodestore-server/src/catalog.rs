@@ -993,8 +993,9 @@ async fn drop_tombstone(state: &AppState, repository_id: &str, id: &str) -> anyh
     Ok(())
 }
 
-/// Whether the listing may only have missed the manifest of a base backup: the base keeps holding
-/// its WAL until the store itself says there is no object.
+/// Whether the listing may only have missed a manifest that is or may be a base backup: it keeps
+/// holding WAL until the store itself says there is no object. A listing that missed one may miss
+/// any, so the run then knows of a gap.
 async fn missed_by_listing(
     state: &AppState,
     repository_id: &str,
@@ -1004,7 +1005,8 @@ async fn missed_by_listing(
     let base = sqlx::query(
         "SELECT 1 FROM pg_base_backups WHERE repository_id = $1 AND snapshot_id = $2 \
          UNION ALL SELECT 1 FROM snapshots WHERE repository_id = $1 AND id = $2 \
-         AND source_ref LIKE 'postgres-cluster/%' LIMIT 1",
+         AND (source_ref LIKE 'postgres-cluster/%' OR (job_id IS NULL AND verified_at IS NULL \
+         AND EXISTS (SELECT 1 FROM pg_streams p WHERE p.repository_id = $1))) LIMIT 1",
     )
     .bind(repository_id)
     .bind(id)
@@ -1013,13 +1015,19 @@ async fn missed_by_listing(
     let (Some(_), Some(raw)) = (base, parse_hex32(id)) else {
         return Ok(false);
     };
-    match source.store.stat(&snapshot_object_key(&raw)).await {
-        Ok(found) => Ok(found.is_some()),
+    let missed = match source.store.stat(&snapshot_object_key(&raw)).await {
+        Ok(found) => found.is_some(),
         Err(error) => {
             tracing::warn!(snapshot = %id, %error, "asking for a snapshot the listing misses failed");
-            Ok(true)
+            true
         }
+    };
+    if missed {
+        state
+            .catalog
+            .miss(repository_id, (WalUnknown::CatalogSync, None));
     }
+    Ok(missed)
 }
 
 async fn drop_stale_tombstones(
@@ -1202,6 +1210,11 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
     drop_stale_tombstones(state, repository_id, &source, &tombstones, &listed_ids).await?;
     retry_tombstones(state, repository_id, &source, &listed_ids).await?;
     let vanish_note = remove_vanished(state, repository_id, &source, &known, &listed_ids).await?;
+    if vanish_note.is_some() {
+        state
+            .catalog
+            .miss(repository_id, (WalUnknown::CatalogSync, None));
+    }
     state.catalog.update(repository_id, |s| {
         s.phase = CatalogPhase::Reading;
         s.total = Some(candidates.len() as u64);

@@ -110,6 +110,7 @@ impl Instances {
     }
 
     async fn run(&self, policy: &BackupPolicy, host: &str) -> PairOutcome {
+        common::store_rows(&self.ts).await;
         run_for_pair(self.ts.state(), policy, host, "no-such-job")
             .await
             .unwrap()

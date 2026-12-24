@@ -100,6 +100,38 @@ async fn wal_of(env: &Env, segs: &[u64], starts: &[u64]) -> Vec<String> {
     env.wal(batches.collect()).await
 }
 
+use crate::common::Backend;
+use lodestore_format::pg_physical::Lsn;
+
+/// Base backups in segments 3 and 9 and batches of the segments 1, 2, 3 and 9.
+struct Stand {
+    env: Env,
+    oldest: String,
+    batches: Vec<String>,
+}
+
+async fn stand(backend: &Backend) -> Stand {
+    let env = env(backend).await;
+    let oldest = env.base().await;
+    env.base_in(9).await;
+    let batches = wal_of(&env, &[1, 2, 3, 9], &[3, 9]).await;
+    sync_repository(env.pg.ts.state(), &env.pg.repo)
+        .await
+        .unwrap();
+    Stand {
+        env,
+        oldest,
+        batches,
+    }
+}
+
+fn from_segment_3(stand: &Stand) -> WalHold {
+    WalHold::From {
+        base: stand.oldest.clone(),
+        start_lsn: Lsn(start_in(3)),
+    }
+}
+
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::parse_hex32;
 use lodestore_format::pb;
@@ -265,5 +297,98 @@ async fn wal_retention_catalog_a_claim_moves_no_signed_row_and_no_job_row() {
             assert_eq!(host.as_ref(), Some(&env.pg.host.id), "[{name}] {id}");
         }
         env.pg.ts.stop().await;
+    }
+}
+
+/// Keeps the object readable under its key and out of the listing: a listing of the local store
+/// leaves links out, and a look at the key follows them.
+fn unlist(root: &std::path::Path, id: &str) {
+    let manifest = root.join("snapshots").join(id);
+    let aside = root.join(format!("aside-{id}"));
+    std::fs::rename(&manifest, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &manifest).unwrap();
+}
+
+fn relist(root: &std::path::Path, id: &str) {
+    let aside = root.join(format!("aside-{id}"));
+    std::fs::rename(aside, root.join("snapshots").join(id)).unwrap();
+}
+
+async fn listed(env: &Env) -> BTreeSet<String> {
+    env.store
+        .list("snapshots/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Missed {
+    /// A base the server knows, next to an older one it has never seen.
+    KnownBase,
+    /// A row without a job or a signature whose manifest is not read yet.
+    UnreadRow,
+    Everything,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_listing_known_to_miss_something_stops_the_pass() {
+    for backend in backends() {
+        for missed in [Missed::KnownBase, Missed::UnreadRow, Missed::Everything] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {missed:?}", backend.name());
+            let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+            let root = ts.local_repo_root("main");
+            sql(ts, "UPDATE snapshots SET received_at = 1000", &[]).await;
+            let gone = match missed {
+                Missed::KnownBase => {
+                    let older = put_manifest(&env.store, &env.pg.host.id, &cluster()).await;
+                    vec![stand.oldest.clone(), older]
+                }
+                Missed::UnreadRow => {
+                    let id = put_manifest(&env.store, &env.pg.host.id, &cluster()).await;
+                    old_row(env, &id, &env.pg.host.id, 1000).await;
+                    vec![id]
+                }
+                Missed::Everything => listed(env)
+                    .await
+                    .iter()
+                    .map(|key| key.trim_start_matches("snapshots/").to_owned())
+                    .collect(),
+            };
+            for id in &gone {
+                unlist(&root, id);
+            }
+            let before = listed(env).await;
+
+            assert_eq!(pass_of(env).await, Vec::<String>::new(), "{case}");
+
+            assert_eq!(
+                hold_of(env).await,
+                unknown(WalUnknown::CatalogSync, None),
+                "{case}"
+            );
+            assert_eq!(listed(env).await, before, "{case}");
+            if matches!(missed, Missed::UnreadRow) {
+                assert!(row_host(ts, &gone[0]).await.is_some(), "{case}");
+            }
+            sync_repository(ts.state(), repo).await.unwrap();
+            assert_eq!(
+                hold_of(env).await,
+                unknown(WalUnknown::CatalogSync, None),
+                "{case}: the next sync misses it too"
+            );
+            if matches!(missed, Missed::Everything) {
+                for id in &gone {
+                    relist(&root, id);
+                }
+                assert_eq!(pass_of(env).await, stand.batches[..2], "{case}");
+                assert_eq!(hold_of(env).await, from_segment_3(&stand), "{case}");
+            }
+            stand.env.pg.ts.stop().await;
+        }
     }
 }

@@ -998,6 +998,7 @@ async fn pass_of(pg: &Pg, keep_last: u32) -> u64 {
          spec:\n  repository: main\n  paths:\n    - /srv\n  retention:\n    keepLast: {keep_last}\n"
     );
     let policy = lodestore_policy::parse_yaml(&yaml).unwrap();
+    common::store_rows(&pg.ts).await;
     let before = wal_left(pg).await;
     run_for_pair(pg.ts.state(), &policy, &pg.host.id, "no-such-job")
         .await
