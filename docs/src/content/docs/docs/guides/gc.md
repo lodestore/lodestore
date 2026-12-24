@@ -2,7 +2,7 @@
 title: "Cleanup: freeing storage space"
 description: "Free storage space in Lodestore: cleanup deletes packs no snapshot uses, runs only on the server, and offers a dry run that never writes to the bucket."
 ---
-Retention only forgets snapshots. Their packs stay in the bucket until a cleanup cycle deletes what no remaining snapshot uses. Cleanup is run by the server, with the server's own storage key. Agents and `lode` cannot delete anything.
+Retention only forgets snapshots. Their packs stay in the bucket until a cleanup cycle deletes what no remaining snapshot uses. The same holds for the PostgreSQL WAL that [WAL retention](/docs/guides/postgresql-pitr/#retention) forgets: the next cleanup frees its space. Cleanup is run by the server, with the server's own storage key. Agents and `lode` cannot delete anything.
 
 Cleanup is in beta and **off by default**. A dry run is always available, also while cleanup is off, and never writes to the bucket.
 

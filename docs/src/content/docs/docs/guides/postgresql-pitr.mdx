@@ -213,13 +213,13 @@ A second line of WAL comes from:
 
 A timeline number can be given out twice, for example when a tool restores the cluster in place and does not see the archived `.history` files. The archive then has two pasts for that number: its `.history` file has two contents, or contradicts that of a later timeline. The WAL of the two cannot be told apart, so a restore that needs WAL of that timeline, or a base backup taken on it, is refused with `pitr_history_in_doubt`. Later timelines stay usable: take a base backup, and every target after it can be restored.
 
-The most common case is a restored copy that was made the working cluster with the same archive. WAL batches are never forgotten, so every later restore needs the timeline, and a new base backup does not change that.
+The most common case is a restored copy that was made the working cluster with the same archive. Timeline history files are never removed, also when [retention](#retention) removes the WAL around them, so removing old WAL does not free the number: a restore that needs the timeline is still refused, and a new base backup on it does not change that.
 
 Two limits. When the new timeline has archived the fork segment and the old one has nothing after its own copy of it, it looks like an ordinary failover: the server takes the new timeline, and what the old primary wrote in that segment after the fork is restored only if you choose the old one. And `.partial` files are not used in a restore, so until the new primary has archived the fork segment, Latest ends before it.
 
 #### When the server has not read the archive yet
 
-`pitr_archive_not_read` means that the server has not read every snapshot of the cluster, for example after the catalog was rebuilt or after an update. Wait a few minutes and try again. If the refusal stays, a snapshot cannot be read: the log of the server says which one and why, and [retention](#retention) forgets no base backup of the cluster either.
+`pitr_archive_not_read` means that the server has not read every snapshot of the cluster, for example after the catalog was rebuilt or after an update. Wait a few minutes and try again. If the refusal stays, a snapshot cannot be read: the log of the server says which one and why, and [retention](#retention) forgets no base backup and no WAL of the cluster either.
 
 The same code comes when an uploaded WAL batch has waited for its check for more than 10 minutes. Without that batch the server would stop earlier than the archive does. A batch that arrived less than 10 minutes ago does not hold a restore back, because on a busy cluster there is nearly always one: Latest then ends before it. `pending_verification` of the recovery window counts the batches that wait.
 
@@ -353,11 +353,42 @@ Four alerts watch the archive of each cluster, see [Alerts and notifications](/d
 
 ## Retention
 
-Retention of the policy applies to base backups only and runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed or stored with two contents), no base backup of the cluster is forgotten. The same holds while the server has not read every snapshot of the cluster, as after a rebuild of the catalog or some updates, while the catalog of the repository is being synchronised, and while a WAL batch that arrived before the newest base backup began is still being checked: a snapshot not read yet may tell of a timeline that needs an old base backup. The log of the server says why nothing was forgotten, and retention goes on with the next base backup. WAL batches are never forgotten in this version: the archive grows until WAL retention exists. See the [retention preview](/docs/reference/api/#retention-preview).
+The retention rules of the policy count base backups, and the WAL follows them: it is kept from the oldest base backup that is still there. Retention runs after a base backup, not after a WAL batch. A base backup is forgotten only while the server counts it restorable. One that waits for WAL, is broken or has not been checked yet is never forgotten and takes no place among the backups the rules count, and the newest base backup that restores on a timeline is never forgotten, whatever the rules say, while that timeline is one of the `leaves` of the window, the one the cluster wrote last, the one of the newest base backup or the one with the highest number. While one of these timelines above 1 has no usable `.history` file (missing, not checked yet, malformed or stored with two contents), no base backup of the cluster is forgotten. The same holds while the server has not read every snapshot of the cluster, as after a rebuild of the catalog or some updates, while the catalog of the repository is being synchronised, and while a WAL batch that arrived before the newest base backup began is still being checked: a snapshot not read yet may tell of a timeline that needs an old base backup. The log of the server says why nothing was forgotten, and retention goes on with the next base backup. See the [retention preview](/docs/reference/api/#retention-preview).
 
-A snapshot whose data is damaged or gone from the bucket can never be read, and it holds retention for its cluster for good. You see it like this: the number of base backups grows although the rules say otherwise, the [retention preview](/docs/reference/api/#retention-preview) forgets none, a restore without a timeline is refused with `pitr_archive_not_read`, and every five minutes the log of the server names the snapshot in "the facts of a PostgreSQL snapshot could not be read". For a WAL batch that has never passed its first check the log says "verification will be retried" instead. A [repository check](/docs/guides/checks/) reports the damage too. Bring the missing objects back if you can, for example from an older version or a replica of the bucket. Until then delete base backups you no longer need by hand.
+A snapshot whose data is damaged or gone from the bucket can never be read, and it holds retention and WAL removal for its cluster for good. You see it like this: the number of base backups grows although the rules say otherwise, the [retention preview](/docs/reference/api/#retention-preview) forgets none, a restore without a timeline is refused with `pitr_archive_not_read`, and every five minutes the log of the server names the snapshot in "the facts of a PostgreSQL snapshot could not be read". For a WAL batch that has never passed its first check the log says "verification will be retried" instead. A [repository check](/docs/guides/checks/) reports the damage too. Bring the missing objects back if you can, for example from an older version or a replica of the bucket. Until then delete base backups you no longer need by hand.
 
 The base backup that a restore is using is not forgotten, by retention or by `DELETE /api/v1/snapshots/{id}`, until the job ends. A job that hangs holds it until you cancel the job; the refusal names the job.
+
+### Which WAL is kept
+
+**The server keeps the WAL of a cluster from the start of the oldest base backup of it that is still there to the end of the archive, and every timeline history file.** Within the gaps of the archive, you can restore to any moment after that base backup. A batch is forgotten only when every segment it names lies below the segment in which that base backup starts, and a batch with a `.history` file is always kept. There is no separate window for point-in-time restore: it reaches as far back as your rules keep base backups, so `keepMonthly: 6` keeps six months of WAL.
+
+WAL is removed after a base backup, together with the retention of the policy, and right after you delete a base backup by hand. A policy without `retention` rules removes nothing on its own after a backup. One pass takes at most 10,000 batches of a cluster, the oldest first, so a large backlog goes over several passes. The job of the base backup gets one line per cluster in its log, `wal_forgotten` or `wal_kept` with the reason; a pass after a deletion by hand writes to the log of the server.
+
+### What holds the archive
+
+Every base backup that is still there holds the WAL after it, whatever its policy and state: one you ran by hand (the two newest manual ones are never forgotten), one that is broken or waits for WAL, one on an old timeline after a restore in place or a failover, a suspicious or unsigned one, one a restore is using, and one the storage refused to delete. The server does not decide which line is abandoned: a broken base backup and an old line stay until you delete them. The [retention preview](/docs/reference/api/#retention-preview) and `lode server policies retention` name the base backup that holds the WAL of each cluster and why.
+
+The server forgets no WAL while it is not sure what the cluster needs:
+
+- the catalog of the repository is being synchronised, or the last synchronisation failed, and after a start of the server until the first one ends;
+- a snapshot manifest in the bucket cannot be read. The server also reads the manifests of snapshots it has not signed, 1000 in each synchronisation, to find the base backups among them: after an update, no WAL is deleted until all are read;
+- on Backblaze B2, someone other than the server hid or replaced a snapshot manifest. A server that lost its database no longer knows which manifests it hid itself, so it keeps the WAL of that repository until the old versions of those objects are gone from the bucket;
+- a snapshot of the cluster is not read yet;
+- a WAL batch that arrived before the newest base backup began is still being checked;
+- a base backup of the cluster is running or being checked;
+- the server has not read the `backup_label` of a base backup, for example of an unsigned one;
+- the WAL batches of the cluster have segments of different sizes.
+
+A synchronisation and a running base backup end on their own. For the rest, the preview and the job log say what is wrong and, where one snapshot is the cause, which: bring its objects back, or, if it is a base backup you do not need, delete it. A WAL batch the server has not read cannot be deleted through the API.
+
+### Freeing space
+
+WAL goes when the base backup that holds it goes. Delete a base backup you no longer need on the Snapshots tab or with [`lode server snapshots delete`](/docs/reference/cli/#snapshots). **This cannot be undone: the WAL that only that base backup held is forgotten with it.** The space is freed by the next [cleanup](/docs/guides/gc/).
+
+A single WAL batch can be deleted by hand when no base backup needs it. In a cluster with no base backup left, nothing is forgotten on its own: delete its batches by hand. A batch with a `.history` file stays.
+
+When the storage refuses to delete a base backup, the snapshot leaves the catalog, but it is still in the bucket and goes on holding its WAL until a retry deletes it. On a bucket with Object Lock or versioning a delete usually succeeds with a delete marker: the base backup is then gone from the repository and holds nothing, and the locked versions stay until their lock ends.
 
 ## Turning PITR off
 

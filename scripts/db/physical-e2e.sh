@@ -21,7 +21,8 @@
 #   3 the server stopped while WAL is written: the spool grows, then drains without a gap;
 #   4 the archive helper run by hand: the same file again exits 0, a changed byte exits 1 and
 #     raises wal_archive_conflict;
-#   5 retention keepLast: 1 forgets no WAL batch, and deleting a batch answers 409 snapshot_is_wal;
+#   5 retention keepLast: 1 keeps the WAL from the oldest base on, and deleting a batch of it
+#     answers 409 wal_held_by_base;
 #   6 a policy without a schedule (turned off) still takes WAL batches and starts no base.
 # Part B:
 #   7 the WAL socket closed by its mode while the agent runs: wal_archive_failing, resolved
@@ -565,30 +566,34 @@ SQL
   cx rm -rf /tmp/same /tmp/diff
 }
 
+# preview_held_by BASE: the retention preview names BASE as what the WAL is kept from.
+preview_held_by() {
+  api POST "/api/v1/policies/$policy/retention-preview" '{"retention": {"keepLast": 1}}' |
+    jq -e --arg b "$1" '.wal[0].held_by.id == $b'
+}
+
+# refused_as_held ID: deleting the WAL batch is refused because a base needs it.
+refused_as_held() {
+  [ "$(http DELETE "/api/v1/snapshots/$1")" = 409 ] && jq -e '.code == "wal_held_by_base"' "$work/resp"
+}
+
 s5_retention() {
-  local before after preview bad code
+  local oldest=$base_snap newest
   step_up
   put_policy on 1
-  before=$(wal_snaps)
-  [ -n "$before" ] || fail "no WAL batch in the catalog"
-  preview=$(api POST "/api/v1/policies/$policy/retention-preview" '{"retention": {"keepLast": 1}}')
-  jq -c '{total, forget, floor}' <<<"$preview"
-  bad=$(jq -r '.hosts[].snapshots[].id' <<<"$preview" | sort | comm -12 - <(printf '%s\n' "$before"))
-  [ -z "$bad" ] || fail "the retention preview would forget WAL batches: $bad"
+  # the newest batch: its WAL lies after the start of the oldest base
+  newest=$(api GET "/api/v1/restore/snapshots?host=$host_id&source_type=postgres-wal&limit=1" | jq -r '.items[0].id // empty')
+  [ -n "$newest" ] || fail "no WAL batch in the catalog"
+  poll "the preview to hold the WAL from base $oldest" preview_held_by "$oldest"
   base_ok
   poll "retention after base $base_job" retention_done "$base_job"
   api GET "/api/v1/jobs/$base_job" | jq -c .retention
-  after=$(wal_snaps)
-  bad=$(comm -23 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))
-  [ -z "$bad" ] || fail "retention forgot WAL batches: $bad"
-  echo "ok: keepLast 1 kept all $(wc -l <<<"$before") WAL batches"
+  wal_snaps | grep -qx "$newest" || fail "retention forgot the WAL batch $newest that base $oldest needs"
+  echo "ok: keepLast 1 kept the WAL after base $oldest"
   step_up
-  code=$(http DELETE "/api/v1/snapshots/$(head -n 1 <<<"$before")")
-  if [ "$code" != 409 ] || ! jq -e '.code == "snapshot_is_wal"' "$work/resp" >/dev/null; then
-    fail "deleting a WAL batch answered $code: $(cat "$work/resp")"
-  fi
-  wal_snaps | grep -qx "$(head -n 1 <<<"$before")" || fail "the refused deletion removed the batch"
-  echo "ok: DELETE of a WAL batch answers 409 snapshot_is_wal"
+  poll "DELETE of the WAL batch $newest to answer 409 wal_held_by_base" refused_as_held "$newest"
+  wal_snaps | grep -qx "$newest" || fail "the refused deletion removed the batch"
+  echo "ok: DELETE of a WAL batch a base needs answers 409 wal_held_by_base"
 }
 
 retention_done() {
