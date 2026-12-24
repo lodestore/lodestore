@@ -481,3 +481,57 @@ async fn wal_retention_catalog_junk_nobody_signed_stops_nothing() {
         stand.env.pg.ts.stop().await;
     }
 }
+
+use prost::Message;
+
+#[derive(Debug, Clone, Copy)]
+enum Found {
+    InTheListing,
+    InTheCatalog,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_retention_catalog_a_manifest_excluded_from_cleanup_stops_nothing() {
+    for backend in backends() {
+        for found in [Found::InTheListing, Found::InTheCatalog] {
+            let stand = stand(&backend).await;
+            let env = &stand.env;
+            let case = format!("[{}] {found:?}", backend.name());
+            let (ts, repo) = (&env.pg.ts, &env.pg.repo);
+            let newer = lodestore_format::pb::SnapshotEnvelope {
+                version: 99,
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let id = blake3::hash(&newer).to_hex().to_string();
+            let root = ts.local_repo_root("main");
+            std::fs::write(root.join("snapshots").join(&id), newer).unwrap();
+            if matches!(found, Found::InTheCatalog) {
+                old_row(env, &id, &env.pg.host.id, now_ms()).await;
+            }
+            // what a walk of cleanup records of it, before anyone confirms
+            sql(
+                ts,
+                "INSERT INTO gc_quarantine (repository_id, snapshot_id, object_key, reason, \
+                 confirmable, detected_at) VALUES ($1, $2, $2, 'newer', 1, 1)",
+                &[repo, &id],
+            )
+            .await;
+            sync_repository(ts.state(), repo).await.unwrap();
+            let unread = unknown(WalUnknown::ManifestUnread, Some(&id));
+            assert_eq!(hold_of(env).await, unread, "{case}");
+
+            sql(
+                ts,
+                "UPDATE gc_quarantine SET confirmed_at = 2, confirmed_by = 'admin' \
+                 WHERE snapshot_id = $1",
+                &[&id],
+            )
+            .await;
+
+            assert_eq!(pass_of(env).await, stand.batches[..2], "{case}");
+            assert_eq!(hold_of(env).await, from_segment_3(&stand), "{case}");
+            stand.env.pg.ts.stop().await;
+        }
+    }
+}

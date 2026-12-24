@@ -27,6 +27,7 @@ use super::{
 };
 use crate::jobs::RUNNING_STATES;
 use crate::maintenance::attest::verify::repo_locks;
+use crate::maintenance::gc::db::is_excluded;
 use crate::state::AppState;
 
 /// The batches that go under one hold of the lock of the bases.
@@ -884,7 +885,9 @@ pub(crate) async fn hold_unsigned_bases(
             }
             Err(error) => {
                 tracing::warn!(snapshot = %id, %error, "reading the claim of a snapshot failed");
-                gap = Some((WalUnknown::ManifestUnread, Some(id)));
+                if !is_excluded(state, repository_id, &id).await {
+                    gap = Some((WalUnknown::ManifestUnread, Some(id)));
+                }
                 continue;
             }
         };

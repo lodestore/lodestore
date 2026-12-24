@@ -32,6 +32,7 @@ use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::dispatch::messages::clip;
 use crate::maintenance::gc::cycle::foreign_hidden_snapshots;
+use crate::maintenance::gc::db::is_excluded;
 use crate::repos::checks::open_store;
 use crate::repos::db::{get_repository, list_repositories, server_access, set_open_error};
 use crate::state::AppState;
@@ -896,6 +897,17 @@ pub async fn resume_unsynced(state: &AppState) {
     }
 }
 
+/// A manifest that could not be read is a gap, unless an administrator has excluded it from
+/// cleanup: else one object would stop WAL retention for good.
+async fn miss_unread(state: &AppState, repository_id: &str, snapshot_id: String) {
+    if !is_excluded(state, repository_id, &snapshot_id).await {
+        state.catalog.miss(
+            repository_id,
+            (WalUnknown::ManifestUnread, Some(snapshot_id)),
+        );
+    }
+}
+
 async fn read_one(
     state: &AppState,
     repository_id: &str,
@@ -923,10 +935,7 @@ async fn read_one(
             if matches!(e, FormatError::Corrupt { .. }) {
                 corrupt = Some(hex32(&id));
             } else {
-                state.catalog.miss(
-                    repository_id,
-                    (WalUnknown::ManifestUnread, Some(hex32(&id))),
-                );
+                miss_unread(state, repository_id, hex32(&id)).await;
             }
             state.catalog.update(repository_id, |s| {
                 s.read += 1;
@@ -1369,10 +1378,7 @@ async fn miss_signed_bases(
             })
         });
         if base {
-            state.catalog.miss(
-                repository_id,
-                (WalUnknown::ManifestUnread, Some(hex.clone())),
-            );
+            miss_unread(state, repository_id, hex.clone()).await;
         }
     }
     Ok(())
