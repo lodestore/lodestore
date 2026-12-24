@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -9,7 +9,7 @@ use lodestore_format::pg_chain::BaseStateKind;
 use lodestore_format::provenance::{ProvenanceSet, Signer};
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::source::{SourceKey, SourceType};
-use lodestore_format::store::{BlobDelete, BlobError};
+use lodestore_format::store::{BlobDelete, BlobError, BlobStore};
 use lodestore_policy::retention::{Candidate, Decision, Rule, evaluate, newest_first, timezone_of};
 use lodestore_policy::{BackupPolicy, Retention};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,9 @@ pub const WAL_HELD_BY_BASE: &str = "wal_held_by_base";
 pub const WAL_HAS_HISTORY: &str = "wal_has_history";
 pub const WAL_STATE_UNKNOWN: &str = "wal_state_unknown";
 pub const SNAPSHOT_IN_USE: &str = "snapshot_in_use";
+/// How long the record of a forget whose delete did not show stays against a manifest that is
+/// still listed: a delete on its way lands well within it.
+const FORGET_GRACE_MS: i64 = 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
@@ -755,11 +758,13 @@ pub(super) async fn forget_ids(
         keys.push(snapshot_object_key(&id));
     }
     // Recorded before the delete: on a store that only hides objects, cleanup
-    // tells the server's hide markers from anyone else's by this row.
+    // tells the server's hide markers from anyone else's by this row. A retry
+    // starts its hour of `drop_stale_forgets` again.
     for hex in ids {
         sqlx::query(
             "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) \
-             VALUES ($1, $2, $3) ON CONFLICT (repository_id, id) DO NOTHING",
+             VALUES ($1, $2, $3) ON CONFLICT (repository_id, id) \
+             DO UPDATE SET forgotten_at = excluded.forgotten_at",
         )
         .bind(hex)
         .bind(repository_id)
@@ -807,12 +812,18 @@ pub(super) async fn forget_ids(
             }
             // A WAL batch the storage keeps stays in the catalog: a tombstone is for a base.
             Err(error) => {
-                // The snapshot may still be live: a later hide of it is nobody's forget.
-                sqlx::query("DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2")
+                // A denied delete did nothing. Any other error may have lost the answer of one
+                // that was applied, and without the record its hide marker would be foreign.
+                if matches!(error, BlobError::Denied { .. }) || shows_object(source, hex).await? {
+                    // The snapshot is live: a later hide of it is nobody's forget.
+                    sqlx::query(
+                        "DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2",
+                    )
                     .bind(hex)
                     .bind(repository_id)
                     .execute(&state.db.pool)
                     .await?;
+                }
                 ForgetOutcome::Failed {
                     reason: error.to_string(),
                 }
@@ -821,6 +832,52 @@ pub(super) async fn forget_ids(
         outcomes.push((hex.clone(), outcome));
     }
     Ok(outcomes)
+}
+
+/// Whether the storage says the manifest is there; not when it does not answer.
+async fn shows_object(source: &OpenRepository, hex: &str) -> anyhow::Result<bool> {
+    let id = parse_hex32(hex).context("snapshot id must be 64 hex characters")?;
+    let found = source.store.stat(&snapshot_object_key(&id)).await;
+    Ok(matches!(found, Ok(Some(_))))
+}
+
+/// Takes back the record of a forget that did not happen: the manifest is still listed, its
+/// snapshot is in the catalog and no tombstone has the delete tried again. Left in place, a hide
+/// by someone else would pass for the server's own.
+pub(crate) async fn drop_stale_forgets(
+    state: &AppState,
+    repository_id: &str,
+    listed: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let cutoff = now_ms().saturating_sub(FORGET_GRACE_MS);
+    let old = sqlx::query(
+        "SELECT f.id FROM forgotten_snapshots f JOIN snapshots s \
+         ON s.id = f.id AND s.repository_id = f.repository_id \
+         WHERE f.repository_id = $1 AND f.forgotten_at < $2 AND NOT EXISTS \
+         (SELECT 1 FROM snapshot_tombstones t WHERE t.id = f.id \
+         AND t.repository_id = f.repository_id)",
+    )
+    .bind(repository_id)
+    .bind(cutoff)
+    .fetch_all(&state.db.pool)
+    .await?;
+    for row in old {
+        let id: String = row.try_get("id")?;
+        if !listed.contains(&id) {
+            continue;
+        }
+        // asked again: a forget may have started since the rows were read
+        sqlx::query(
+            "DELETE FROM forgotten_snapshots WHERE id = $1 AND repository_id = $2 \
+             AND forgotten_at < $3",
+        )
+        .bind(&id)
+        .bind(repository_id)
+        .bind(cutoff)
+        .execute(&state.db.pool)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Takes a snapshot the storage refused to delete out of the catalog, under a tombstone that has

@@ -1163,6 +1163,7 @@ async fn rebuild(state: &AppState, repository_id: &str) -> anyhow::Result<SyncRe
         }
     }
     store_exact_times(state, repository_id, &exact_times).await?;
+    retention::drop_stale_forgets(state, repository_id, &listed_ids).await?;
     drop_stale_tombstones(state, repository_id, &source, &tombstones, &listed_ids).await?;
     retry_tombstones(state, repository_id, &source, &listed_ids).await?;
     let vanish_note = remove_vanished(state, repository_id, &source, &known, &listed_ids).await?;
