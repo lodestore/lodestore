@@ -60,7 +60,7 @@ const SNAPSHOTS_PREFIX: &str = "snapshots/";
 const SWEPT_PREFIXES: [&str; 4] = [PACKS_PREFIX, INDEX_PREFIX, SNAPSHOTS_PREFIX, LOCKS_PREFIX];
 const FORGOTTEN_PAGE: i64 = 256;
 const PURGES_IN_FLIGHT: usize = 16;
-/// The records `f` of `forgotten_snapshots` that [`purge_forgotten`] may remove.
+/// The records `f` of `forgotten_snapshots` that a cleanup may remove.
 const PURGEABLE: &str = "NOT EXISTS (SELECT 1 FROM snapshots s \
      WHERE s.repository_id = f.repository_id AND s.id = f.id) \
      AND NOT EXISTS (SELECT 1 FROM snapshot_tombstones t \
@@ -1061,7 +1061,18 @@ async fn sweep_hidden(
     older_than: i64,
 ) -> anyhow::Result<SweepOutcome> {
     if source.store.sweeps_delete_markers() {
-        return sweep_deleted(&source.store, older_than).await;
+        let swept = sweep_deleted(&source.store, older_than).await?;
+        // only a store whose markers stay asks for the records
+        let query = format!(
+            "DELETE FROM forgotten_snapshots AS f WHERE f.repository_id = $1 \
+             AND f.forgotten_at < $2 AND {PURGEABLE}"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(&cycle.repository_id)
+            .bind(older_than)
+            .execute(&state.db.pool)
+            .await?;
+        return Ok(swept);
     }
     event(
         state,

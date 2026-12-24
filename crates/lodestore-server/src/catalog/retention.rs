@@ -837,9 +837,9 @@ async fn shows_object(source: &OpenRepository, hex: &str) -> anyhow::Result<bool
     Ok(matches!(found, Ok(Some(_))))
 }
 
-/// Takes back the record of a forget that did not happen: the manifest is still listed, its
-/// snapshot is in the catalog and no tombstone has the delete tried again. Left in place, a hide
-/// by someone else would pass for the server's own.
+/// Takes back the record of a forget that did not happen or that a person undid: the manifest is
+/// listed and no tombstone has the delete tried again. Left in place, a hide by someone else would
+/// pass for the server's own.
 pub(crate) async fn drop_stale_forgets(
     state: &AppState,
     repository_id: &str,
@@ -847,8 +847,7 @@ pub(crate) async fn drop_stale_forgets(
 ) -> anyhow::Result<()> {
     let cutoff = now_ms().saturating_sub(FORGET_GRACE_MS);
     let old = sqlx::query(
-        "SELECT f.id FROM forgotten_snapshots f JOIN snapshots s \
-         ON s.id = f.id AND s.repository_id = f.repository_id \
+        "SELECT f.id FROM forgotten_snapshots f \
          WHERE f.repository_id = $1 AND f.forgotten_at < $2 AND NOT EXISTS \
          (SELECT 1 FROM snapshot_tombstones t WHERE t.id = f.id \
          AND t.repository_id = f.repository_id)",

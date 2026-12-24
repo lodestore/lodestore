@@ -815,6 +815,70 @@ async fn gc_s3_b2_preset_takes_back_the_record_of_a_delete_that_did_not_happen()
     }
 }
 
+/// A person removed the server's marker of a forgotten snapshot. From the next sync on, a hide by
+/// someone else is not the server's own, and no cleanup removes what it hides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_b2_preset_a_snapshot_a_person_brought_back_is_not_forgotten() {
+    for backend in backends() {
+        let cloud = Cloud::start(Bucket::VersionedB2).await;
+        let mut ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = cloud.register(&ts).await;
+        ts.halt().await;
+        let a = cloud.backup("a", 11).await;
+        cloud.backup("b", 12).await;
+        sync_repository(ts.state(), &repo).await.unwrap();
+        forget_snapshot(ts.state(), &repo, &a.id).await.unwrap();
+        record_forget(&ts, &repo, &a.id, wall_clock_ms() - HOUR_MS - MINUTE_MS).await;
+        let hider = operator_as(&cloud.minio, &cloud.server_key.0, &cloud.server_key.1);
+        let manifest = manifest_of(&a.id);
+        let marker = hider
+            .list_with(&manifest)
+            .versions(true)
+            .deleted(true)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.metadata().is_deleted())
+            .and_then(|e| e.metadata().version().map(str::to_owned))
+            .unwrap();
+        hider.delete_with(&manifest).version(&marker).await.unwrap();
+
+        sync_repository(ts.state(), &repo).await.unwrap();
+        assert_eq!(forgotten_at(&ts, &a.id).await, None);
+        hider.delete(&manifest).await.unwrap();
+        sqlx::query("DELETE FROM snapshots WHERE id = $1")
+            .bind(&a.id)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+
+        let id = real_cycle(&ts, &repo).await;
+        assert_eq!(finish(&ts, &id, three_days_on()).await, GcState::Failed);
+        assert_eq!(history(&cloud, &a.id).await, [true, false]);
+        ts.stop().await;
+    }
+}
+
+/// Where the server sweeps its markers, nobody asks for the records, so cleanup drops old ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_s3_records_of_forgets_do_not_pile_up() {
+    on_each_backend(Bucket::Versioned, async |cloud, ts, repo| {
+        let a = cloud.backup("a", 11).await;
+        let b = cloud.backup("b", 12).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        for id in [&a.id, &b.id] {
+            forget_snapshot(ts.state(), repo, id).await.unwrap();
+        }
+        record_forget(ts, repo, &b.id, three_days_on() + HOUR_MS).await;
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(finish(ts, &id, three_days_on()).await, GcState::Done);
+
+        assert_eq!(forget_records(ts).await, [b.id]);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_s3_b2_preset_frees_what_the_server_forgot() {
     on_each_backend(Bucket::VersionedB2, async |cloud, ts, repo| {
