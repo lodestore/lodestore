@@ -1549,6 +1549,12 @@ enum Op {
     Recount {
         checks: usize,
     },
+    /// Removals between the read and the write of a recount: one batch, or with `pack` every
+    /// batch of the cluster that holds a name of it, in one transaction.
+    Race {
+        pick: usize,
+        pack: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1569,6 +1575,9 @@ struct ConflictCoverage {
     two_clusters: u32,
     dirty_seen: u32,
     seeded: u32,
+    race_stored: u32,
+    race_missed: u32,
+    pack_raced: u32,
 }
 
 fn files_strategy() -> impl proptest::strategy::Strategy<Value = Vec<(usize, u8)>> {
@@ -1594,6 +1603,7 @@ fn conflict_case_strategy() -> impl proptest::strategy::Strategy<Value = Conflic
         2 => (any::<usize>(), files_strategy()).prop_map(|(pick, files)| Op::Restore { pick, files }),
         2 => any::<usize>().prop_map(|pick| Op::Drop { pick }),
         2 => (0..=2usize).prop_map(|checks| Op::Recount { checks }),
+        2 => (any::<usize>(), any::<bool>()).prop_map(|(pick, pack)| Op::Race { pick, pack }),
     ];
     (
         prop_oneof![
@@ -1674,6 +1684,35 @@ fn fixed_conflict_cases() -> Vec<ConflictCase> {
                 store(0, &[(5, 3)]),
                 Op::Store(batch(1, 1, 1, &[(3, 1)])),
                 Op::Store(batch(0, 1, 1, &[(3, 2)])),
+            ],
+        },
+        // A marked cluster: a removal of an unrelated batch does not defeat its recount.
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(0, 1)]),
+                store(0, &[(0, 2)]),
+                store(0, &[(2, 1)]),
+                Op::Drop { pick: 1 },
+                Op::Race {
+                    pick: 1,
+                    pack: false,
+                },
+            ],
+        },
+        // Both copies of the name a recount found leave in one transaction.
+        ConflictCase {
+            seeded: Vec::new(),
+            ops: vec![
+                store(0, &[(0, 1)]),
+                store(0, &[(0, 2)]),
+                store(0, &[(1, 1)]),
+                store(1, &[(1, 2)]),
+                Op::Drop { pick: 1 },
+                Op::Race {
+                    pick: 1,
+                    pack: true,
+                },
             ],
         },
         ConflictCase {
@@ -1872,7 +1911,52 @@ impl ConflictEnv {
                         .await
                         .unwrap();
                 }
-                Op::Restore { .. } | Op::Drop { .. } => {}
+                Op::Race { pick, pack } if !live.is_empty() => {
+                    let state = self.ts.state();
+                    let mut counted = Vec::new();
+                    for check in pg_chain::conflicts_to_check(state, 16).await.unwrap() {
+                        let name = pg_chain::count_conflict(state, &check).await.unwrap();
+                        counted.push((check, name));
+                    }
+                    let i = pick % live.len();
+                    let victim = live[i].0.clone();
+                    let name = victim.files[0].0;
+                    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut live)
+                        .into_iter()
+                        .enumerate()
+                        .partition(|(n, (b, _))| {
+                            if *pack {
+                                (b.host, b.sysid) == (victim.host, victim.sysid)
+                                    && b.files.iter().any(|f| f.0 == name)
+                            } else {
+                                *n == i
+                            }
+                        });
+                    live = kept.into_iter().map(|(_, b)| b).collect();
+                    let mut tx = self.pool().begin().await.unwrap();
+                    for (_, (b, id)) in &gone {
+                        pg_chain::drop_facts(&mut tx, &self.repos[b.repo], id)
+                            .await
+                            .unwrap();
+                    }
+                    tx.commit().await.unwrap();
+                    if !counted.is_empty() && gone.len() > 1 {
+                        coverage.borrow_mut().pack_raced += 1;
+                    }
+                    for (check, name) in counted {
+                        let stored =
+                            pg_chain::store_conflict(state, &check, name.as_deref(), now_ms())
+                                .await
+                                .unwrap();
+                        let mut seen = coverage.borrow_mut();
+                        if stored {
+                            seen.race_stored += 1;
+                        } else {
+                            seen.race_missed += 1;
+                        }
+                    }
+                }
+                Op::Restore { .. } | Op::Drop { .. } | Op::Race { .. } => {}
             }
             self.check(&format!("op {n} {op:?}")).await?;
             let after = full_scan_conflicts(self.pool()).await;
@@ -2009,6 +2093,9 @@ fn pg_window_digest_conflicts_agree_with_a_full_scan() {
             ("two_clusters", seen.two_clusters),
             ("dirty_seen", seen.dirty_seen),
             ("seeded", seen.seeded),
+            ("race_stored", seen.race_stored),
+            ("race_missed", seen.race_missed),
+            ("pack_raced", seen.pack_raced),
         ] {
             assert!(count >= 1, "[{}] no case covered {class}", backend.name());
         }
@@ -2184,6 +2271,51 @@ async fn pg_window_conflict_recount_interleavings() {
             "[{name}] (d) the missed cluster went to the back"
         );
         env.ts.stop().await;
+    }
+}
+
+/// A marked cluster under steady removals: the recount ends, so a conflict that no longer holds
+/// is not reported for as long as batches keep leaving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_window_a_recount_ends_while_batches_are_removed() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut pg = Pg::start(&backend).await;
+        let seg = |segno| walfile_name(1, segno, SEG);
+        let key = (pg.host.id.clone(), SYSID.to_string());
+
+        pg.wal_files(vec![wal_file(&seg(5), [1; 32])]).await;
+        let copy = pg.wal_files(vec![wal_file(&seg(5), [2; 32])]).await;
+        drop_batch(&pg.ts, &pg.repo, &copy).await;
+        // a segment uploaded twice with the same contents: removing one copy changes nothing
+        pg.wal_files(vec![wal_file(&seg(6), [1; 32])]).await;
+        let mut leaving = Vec::new();
+        for segno in 6..26 {
+            leaving.push(pg.wal_files(vec![wal_file(&seg(segno), [1; 32])]).await);
+        }
+
+        let state = pg.ts.state();
+        let pool = &state.db.pool;
+        assert_eq!(
+            conflict_rows(pool).await[&key],
+            (Some(seg(5)), 1),
+            "[{name}]"
+        );
+        let checks = pg_chain::conflicts_to_check(state, 16).await.unwrap();
+        assert_eq!(checks.len(), 1, "[{name}]");
+        let found = pg_chain::count_conflict(state, &checks[0]).await.unwrap();
+        assert_eq!(found, None, "[{name}]");
+        for id in &leaving {
+            drop_batch(&pg.ts, &pg.repo, id).await;
+        }
+        assert!(
+            pg_chain::store_conflict(state, &checks[0], None, now_ms())
+                .await
+                .unwrap(),
+            "[{name}] removals that touch no conflict defeated the recount"
+        );
+        assert_eq!(conflict_rows(pool).await[&key], (None, 0), "[{name}]");
+        pg.ts.stop().await;
     }
 }
 

@@ -479,17 +479,28 @@ pub async fn store_facts(
     .to_string();
     let mut tx = state.db.pool.begin().await?;
     lock_cluster(&mut tx, host_id, &sysid).await?;
-    for table in FACT_TABLES {
-        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+    let replaced: Vec<(String, Vec<u8>)> = sqlx::query(
+        "DELETE FROM pg_wal_files WHERE repository_id = $1 AND snapshot_id = $2 \
+         RETURNING name, digest",
+    )
+    .bind(repository_id)
+    .bind(snapshot_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|row| Ok((row.try_get("name")?, row.try_get("digest")?)))
+    .collect::<sqlx::Result<_>>()?;
+    if !replaced.is_empty() {
+        wal_rows_deleted(&mut tx, host_id, &sysid, &replaced).await?;
+    }
+    for table in FACT_TABLES.iter().skip(1) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE repository_id = $1 AND snapshot_id = $2"
         )))
         .bind(repository_id)
         .bind(snapshot_id)
         .execute(&mut *tx)
         .await?;
-        if table == "pg_wal_files" && deleted.rows_affected() > 0 {
-            wal_rows_deleted(&mut tx, host_id, &sysid).await?;
-        }
     }
     match derived {
         Derived::Wal(wal) => {
@@ -702,17 +713,21 @@ pub async fn drop_facts_locked(
         lock_cluster(tx, host_id, sysid).await?;
     }
     touch_streams(tx, repository_id, &[snapshot_id.to_owned()]).await?;
-    let deleted: BTreeSet<(String, String)> = sqlx::query(
+    let mut deleted: BTreeMap<(String, String), Vec<(String, Vec<u8>)>> = BTreeMap::new();
+    for row in sqlx::query(
         "DELETE FROM pg_wal_files WHERE repository_id = $1 AND snapshot_id = $2 \
-         RETURNING host_id, sysid",
+         RETURNING host_id, sysid, name, digest",
     )
     .bind(repository_id)
     .bind(snapshot_id)
     .fetch_all(&mut **tx)
     .await?
-    .iter()
-    .map(|row| Ok((row.try_get("host_id")?, row.try_get("sysid")?)))
-    .collect::<sqlx::Result<_>>()?;
+    {
+        deleted
+            .entry((row.try_get("host_id")?, row.try_get("sysid")?))
+            .or_default()
+            .push((row.try_get("name")?, row.try_get("digest")?));
+    }
     for table in FACT_TABLES.iter().skip(1).chain(&["pg_facts"]) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE repository_id = $1 AND snapshot_id = $2"
@@ -723,14 +738,15 @@ pub async fn drop_facts_locked(
         .await?;
     }
     // A writer may have committed rows of another cluster after the list was read (READ COMMITTED).
-    for late in deleted {
-        if !clusters.contains(&late) {
+    for late in deleted.keys() {
+        if !clusters.contains(late) {
             lock_cluster(tx, &late.0, &late.1).await?;
-            clusters.push(late);
+            clusters.push(late.clone());
         }
     }
-    for (host_id, sysid) in &clusters {
-        wal_rows_deleted(tx, host_id, sysid).await?;
+    for cluster in &clusters {
+        let removed = deleted.get(cluster).map_or(&[][..], Vec::as_slice);
+        wal_rows_deleted(tx, &cluster.0, &cluster.1, removed).await?;
     }
     Ok(())
 }
@@ -771,12 +787,15 @@ async fn lock_cluster(
     Ok(())
 }
 
-/// After WAL files of a locked cluster were removed. Removing files creates no conflict and keeps
-/// the least surviving one least, so only a stored conflict that no longer holds marks the cluster.
+/// After the files `removed` (name, digest) left a locked cluster. Removing files creates no
+/// conflict, so only a stored conflict that no longer holds marks a clean cluster, and only the
+/// removal of a copy of a name that still has other contents starts a recount over. That is enough
+/// because facts leave one snapshot at a time, each followed by this check.
 async fn wal_rows_deleted(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     host_id: &str,
     sysid: &str,
+    removed: &[(String, Vec<u8>)],
 ) -> sqlx::Result<()> {
     let row =
         sqlx::query("SELECT name, dirty FROM pg_wal_conflicts WHERE host_id = $1 AND sysid = $2")
@@ -786,8 +805,21 @@ async fn wal_rows_deleted(
             .await?;
     let name: Option<String> = row.try_get("name")?;
     let dirty: i64 = row.try_get("dirty")?;
-    let mark = if dirty != 0 {
-        true
+    let mut mark = false;
+    if dirty != 0 {
+        for (name, digest) in removed {
+            mark = sqlx::query(CONFLICT_CHECK_SQL)
+                .bind(host_id)
+                .bind(sysid)
+                .bind(name)
+                .bind(digest)
+                .fetch_optional(&mut **tx)
+                .await?
+                .is_some();
+            if mark {
+                break;
+            }
+        }
     } else if let Some(name) = name {
         let n: i64 = sqlx::query(CONFLICT_NAME_SQL)
             .bind(host_id)
@@ -796,10 +828,8 @@ async fn wal_rows_deleted(
             .fetch_one(&mut **tx)
             .await?
             .try_get("n")?;
-        n < 2
-    } else {
-        false
-    };
+        mark = n < 2;
+    }
     if mark {
         sqlx::query(
             "UPDATE pg_wal_conflicts SET dirty = 1, seq = seq + 1 \
@@ -862,8 +892,8 @@ pub async fn count_conflict(
 }
 
 /// Stores a recount unless the cluster moved since it was read; false when it moved. Only a
-/// recorded conflict, a removal from a marked cluster or of its stored conflict, and a recount
-/// move `seq`, so ordinary batches do not defeat a recount.
+/// recorded conflict, a removal that changes which names conflict or could, and a recount move
+/// `seq`, so ordinary batches, written or removed, do not defeat a recount.
 pub async fn store_conflict(
     state: &AppState,
     check: &ConflictCheck,
