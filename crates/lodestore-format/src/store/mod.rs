@@ -8,6 +8,7 @@ pub mod probe;
 pub mod purge;
 pub mod s3;
 pub mod sftp;
+mod transport;
 mod url;
 
 use std::fmt;

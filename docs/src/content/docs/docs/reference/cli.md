@@ -320,7 +320,7 @@ A location carries no secrets. `lode` refuses a URL with a query string or a fra
 | `LODE_AZBLOB_ACCOUNT_KEY`, `LODE_AZBLOB_SAS_TOKEN` | `azblob://` | The account key or a SAS token. Exactly one is required |
 | `LODE_AZBLOB_ENDPOINT` | `azblob://` | The service address. Default `https://<account>.blob.core.windows.net` |
 | `LODE_GCS_CREDENTIAL_FILE` | `gcs://` | A service account key file (JSON with `"type": "service_account"`); any other type is refused. Without it, and without `LODE_GCS_ENDPOINT`, `lode` uses the standard Google credential chain, so a credential file of another type goes into `GOOGLE_APPLICATION_CREDENTIALS` with both variables unset |
-| `LODE_GCS_ENDPOINT` | `gcs://` | The service address, for an emulator or a private endpoint. Without a key file it also turns off request signing and the credential chain |
+| `LODE_GCS_ENDPOINT` | `gcs://` | The service address, for an emulator or a private endpoint; [it has to be the final address](/docs/reference/storage/#backends). Without a key file it also turns off request signing and the credential chain |
 | `LODE_SFTP_KEY_FILE` | `sftp://` | The OpenSSH private key of the user, without a passphrase. Required |
 | `LODE_SFTP_HOST_KEY` | `sftp://` | The server's host key, one line: `ssh-ed25519 AAAA...`, or the matching line of `ssh-keyscan -p <port> <host>`. Required |
 | `LODE_SFTP_PUBLISH` | `sftp://` | `hardlink` (default) or `direct`. `lode` never changes it by itself |
