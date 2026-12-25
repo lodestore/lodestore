@@ -207,34 +207,33 @@ impl<S: ScopeName> Scoped<S> {
         &self.0
     }
 
+    /// A right the request body asks for on top of the route's own.
     pub fn require_also(
         &self,
         scope: Scope,
         purpose: impl Into<Cow<'static, str>>,
     ) -> Result<(), ApiError> {
-        match &self.0 {
-            Principal::Token { scopes, .. } if !scopes.contains(&scope) => {
-                Err(ApiError::Forbidden(format!(
-                    "The token needs the {} scope to {}.",
-                    scope.as_str(),
-                    purpose.into()
-                )))
-            }
-            _ => Ok(()),
+        if self.0.allows(Right::Token(scope)) {
+            return Ok(());
         }
+        let (scope, purpose) = (scope.as_str(), purpose.into());
+        Err(ApiError::Forbidden(match &self.0 {
+            Principal::Session(_) => {
+                format!("Your role does not include the {scope} scope, needed to {purpose}.")
+            }
+            Principal::Token { .. } => format!("The token needs the {scope} scope to {purpose}."),
+        }))
     }
 
-    /// A token needs `scope`; a session needs the password entered in the
-    /// last 15 minutes. Use it where a session would otherwise pass unchecked.
+    /// `require_also`, then `require_step_up`. The scope goes first, so nobody
+    /// is asked for a password for an action they may not take.
     pub fn require_also_or_step_up(
         &self,
         scope: Scope,
         purpose: impl Into<Cow<'static, str>>,
     ) -> Result<(), ApiError> {
-        match &self.0 {
-            Principal::Session(user) => super::require_recent_password(user),
-            Principal::Token { .. } => self.require_also(scope, purpose),
-        }
+        self.require_also(scope, purpose)?;
+        self.require_step_up()
     }
 
     /// A session needs the password entered in the last 15 minutes; a token
@@ -531,6 +530,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::access::Role;
 
     #[test]
     fn metrics_scope_round_trips() {
@@ -574,5 +574,74 @@ mod tests {
                 Right::Token(Scope::RestoreInPlace)
             ]
         );
+    }
+
+    fn session(role: Role, authenticated_at: Option<i64>) -> Scoped<RestoreWrite> {
+        let user = AuthUser {
+            user_id: "u".into(),
+            username: "admin".into(),
+            csrf_token: String::new(),
+            role,
+            authenticated_at,
+        };
+        Scoped(Principal::Session(user), PhantomData)
+    }
+
+    fn token(scopes: &[Scope]) -> Scoped<RestoreWrite> {
+        let principal = Principal::Token {
+            id: "t".into(),
+            name: "ci".into(),
+            scopes: scopes.to_vec(),
+        };
+        Scoped(principal, PhantomData)
+    }
+
+    fn refusal(result: Result<(), ApiError>) -> String {
+        match result {
+            Err(ApiError::Forbidden(text)) => text,
+            other => panic!("expected a scope refusal, got {other:?}"),
+        }
+    }
+
+    const STALE: Option<i64> = Some(0);
+
+    #[test]
+    fn second_scope_is_checked_for_a_session() {
+        let demo = session(Role::Demo, Some(now_ms()));
+        assert_eq!(
+            refusal(demo.require_also(Scope::RestoreInPlace, "restore in place")),
+            "Your role does not include the restore:in-place scope, needed to restore in place."
+        );
+        let admin = session(Role::Admin, STALE);
+        assert!(
+            admin
+                .require_also(Scope::RestoreInPlace, "restore in place")
+                .is_ok()
+        );
+        assert_eq!(
+            refusal(token(&[]).require_also(Scope::RestoreInPlace, "restore in place")),
+            "The token needs the restore:in-place scope to restore in place."
+        );
+    }
+
+    #[test]
+    fn the_scope_comes_before_the_password() {
+        let check = |auth: Scoped<RestoreWrite>| {
+            auth.require_also_or_step_up(Scope::RestoreInPlace, "restore in place")
+        };
+        assert_eq!(
+            refusal(check(session(Role::Demo, STALE))),
+            "Your role does not include the restore:in-place scope, needed to restore in place."
+        );
+        assert!(matches!(
+            check(session(Role::Admin, STALE)),
+            Err(ApiError::StepUpRequired)
+        ));
+        assert!(check(session(Role::Admin, Some(now_ms()))).is_ok());
+        assert_eq!(
+            refusal(check(token(&[]))),
+            "The token needs the restore:in-place scope to restore in place."
+        );
+        assert!(check(token(&[Scope::RestoreInPlace])).is_ok());
     }
 }
