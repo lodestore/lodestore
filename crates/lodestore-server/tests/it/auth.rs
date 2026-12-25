@@ -8,7 +8,7 @@ use lodestore_agent::{NetOptions, connect, tls};
 use lodestore_proto::PROTOCOL_VERSION;
 use lodestore_proto::agent::v1::enrollment_client::EnrollmentClient;
 use lodestore_proto::agent::v1::{EnrollRequest, GetTrustAnchorRequest, Versions};
-use reqwest::{Client, Response};
+use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
 use sqlx::Row;
 use tonic::transport::Channel;
@@ -676,6 +676,58 @@ async fn rest_csrf_required_for_account_and_channels() {
         let anonymous = get(&client, &base, "/api/v1/account", None).await;
         assert_eq!(anonymous.status(), 401, "[{name}]");
         assert_eq!(error_code(anonymous).await, "unauthorized");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_undeclared_method_is_refused() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let (client, base) = (Client::new(), ts.rest_url());
+        let (cookie, csrf) = sign_in(&client, &base).await;
+        let token = ts.issue_token(&["jobs:read"]).await;
+        let name = backend.name();
+
+        for (method, path) in [
+            (Method::PATCH, "/api/v1/jobs"),
+            (Method::OPTIONS, "/api/v1/jobs"),
+            (Method::DELETE, "/healthz"),
+        ] {
+            let request = || client.request(method.clone(), format!("{base}{path}"));
+            let admin = request()
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf);
+            for (who, request) in [
+                ("admin", admin),
+                ("token", request().bearer_auth(&token)),
+                ("anonymous", request()),
+            ] {
+                let refused = request.send().await.unwrap();
+                let context = format!("{method} {path} {who} [{name}]");
+                assert_eq!(refused.status(), 403, "{context}");
+                assert_eq!(refused.headers()["cache-control"], "no-store", "{context}");
+                let body: Value = refused.json().await.unwrap();
+                assert_eq!(body["code"], "forbidden", "{context}");
+                assert_eq!(
+                    body["message"], "This request is not available.",
+                    "{context}"
+                );
+            }
+        }
+
+        let head = client
+            .head(format!("{base}/api/v1/jobs"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200, "[{name}]");
+        let unknown = get(&client, &base, "/api/v1/nope", None).await;
+        assert_eq!(unknown.status(), 404, "[{name}]");
+        let ui = get(&client, &base, "/", None).await;
+        let served = if cfg!(feature = "embed-ui") { 200 } else { 404 };
+        assert_eq!(ui.status(), served, "[{name}]");
         ts.stop().await;
     }
 }

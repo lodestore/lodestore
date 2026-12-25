@@ -286,14 +286,6 @@ async fn unauthenticated(state: &AppState) -> ApiError {
     }
 }
 
-impl FromRequestParts<AppState> for AuthUser {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        session_of(parts, state).await
-    }
-}
-
 /// The session behind the request's cookie, past the CSRF check. A request
 /// with a bearer secret has none.
 pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> {

@@ -374,9 +374,14 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(state: AppState, spec: &utoipa::openapi::OpenApi) -> Ctx {
+        let table = Table::from_spec(spec);
+        // Not a startup error: the route is closed, and a stopped server makes no backups.
+        for (method, path) in table.undeclared() {
+            tracing::error!(%method, %path, "route is closed: it declares no access");
+        }
         Ctx {
             state,
-            table: Arc::new(Table::from_spec(spec)),
+            table: Arc::new(table),
         }
     }
 }
@@ -397,8 +402,13 @@ pub async fn guard(State(ctx): State<Ctx>, request: Request, next: Next) -> Resp
 async fn admit(ctx: &Ctx, request: Request) -> Result<Request, ApiError> {
     let path = request.extensions().get::<MatchedPath>();
     let Some(access) = ctx.table.lookup(request.method(), path) else {
-        // Handlers of undeclared routes check the session themselves.
-        return Ok(request);
+        // Anyone can send such a request, so it must not fill the log.
+        tracing::debug!(
+            method = %request.method(),
+            path = path.map(MatchedPath::as_str),
+            "no access is declared for this request"
+        );
+        return Err(ApiError::Forbidden(UNDECLARED.into()));
     };
     if *access == Access::Public {
         return Ok(request);
