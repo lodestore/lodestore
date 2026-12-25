@@ -655,7 +655,9 @@ pub fn guest_config_vm(data: &[u8]) {
             continue;
         }
         assert!(
-            !value.contains("backup=") && !value.contains("import-from"),
+            !value
+                .split(',')
+                .any(|o| o.starts_with("backup=") || o.starts_with("import-from=")),
             "{line}"
         );
         let file = value.split(',').next().expect("a split has a part");
