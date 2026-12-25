@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{TestServer, backends};
+use common::{TestServer, backends, bearer_client};
 use reqwest::{Client, Response};
 use serde_json::Value;
 
@@ -43,9 +43,17 @@ async fn api_reference_is_admin_only_and_self_contained() {
         }
         let bundle_path = bundle_path.expect("the page loads a script");
 
-        for path in ["/api/docs", bundle_path.as_str(), "/api/v1/openapi.json"] {
+        let token = bearer_client(&ts.issue_token(&["hosts:read"]).await);
+        for path in [
+            "/api/docs",
+            bundle_path.as_str(),
+            "/api/docs/init.js",
+            "/api/v1/openapi.json",
+        ] {
             let response = anonymous.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(response.status(), 401, "{path}");
+            let response = token.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), 403, "{path}");
         }
 
         let bundle = api.get(&bundle_path).await;

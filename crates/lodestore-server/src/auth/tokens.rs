@@ -154,6 +154,10 @@ scope_markers! {
     ReposRead => [Right::Session(SessionScope::ReposRead)],
     ReposWrite => [Right::Session(SessionScope::ReposWrite)],
     CatalogWrite => [Right::Session(SessionScope::CatalogWrite)],
+    SettingsRead => [Right::Session(SessionScope::SettingsRead)],
+    SettingsWrite => [Right::Session(SessionScope::SettingsWrite)],
+    TokensWrite => [Right::Session(SessionScope::TokensWrite)],
+    HostsEnroll => [Right::Session(SessionScope::HostsEnroll)],
     TokensRead => [Right::Session(SessionScope::TokensRead)],
     RestoreWrite => [
         Right::Token(Scope::RestoreHost),
@@ -413,7 +417,7 @@ async fn list_tokens(
     post,
     tag = "Tokens",
     summary = "Create an API token",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["tokens:write"], "csrf" = [])),
     path = "/api/v1/tokens",
     request_body = NewToken,
     responses(
@@ -424,10 +428,10 @@ async fn list_tokens(
 )]
 async fn create_token(
     State(state): State<AppState>,
-    user: AuthUser,
+    auth: Scoped<TokensWrite>,
     Json(input): Json<NewToken>,
 ) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
-    super::require_recent_password(&user)?;
+    auth.require_step_up()?;
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Err(ApiError::Validation("Enter a name for the token.".into()));
@@ -463,7 +467,7 @@ async fn create_token(
         expires_at,
         last_used_at: None,
         revoked_at: None,
-        created_by: user.username,
+        created_by: auth.actor(),
     };
     sqlx::query(
         "INSERT INTO api_tokens (id, name, prefix, token_hash, scopes_json, created_by, \
@@ -486,7 +490,7 @@ async fn create_token(
     post,
     tag = "Tokens",
     summary = "Revoke an API token",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["tokens:write"], "csrf" = [])),
     path = "/api/v1/tokens/{id}/revoke",
     params(("id" = String, Path, description = "Token id")),
     responses(
@@ -496,7 +500,7 @@ async fn create_token(
 )]
 async fn revoke_token(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<TokensWrite>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let revoked =

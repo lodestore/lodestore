@@ -539,9 +539,10 @@ async fn tokens_session_only_routes() {
         let anonymous = Client::new();
         for (method, path, scope) in [
             ("GET", "/api/v1/tokens", Some("tokens:read")),
-            ("POST", "/api/v1/tokens", None),
-            ("POST", "/api/v1/tokens/nope/revoke", None),
-            ("POST", "/api/v1/join-tokens", None),
+            ("POST", "/api/v1/tokens", Some("tokens:write")),
+            ("POST", "/api/v1/tokens/nope/revoke", Some("tokens:write")),
+            ("POST", "/api/v1/join-tokens", Some("hosts:enroll")),
+            ("GET", "/api/v1/join-tokens/nope", Some("hosts:enroll")),
             ("GET", "/api/v1/repositories", Some("repos:read")),
             ("POST", "/api/v1/repositories/check", Some("repos:write")),
             ("GET", "/api/v1/agent-policy", Some("repos:read")),
@@ -562,19 +563,18 @@ async fn tokens_session_only_routes() {
         ] {
             let name = backend.name();
             let response = send(&all, &base, method, path).await;
-            match scope {
+            assert_eq!(response.status(), 403, "{method} {path} [{name}]");
+            let message = match scope {
                 Some(scope) => {
-                    assert_eq!(response.status(), 403, "{method} {path} [{name}]");
-                    let message =
-                        format!("An API token cannot hold the {scope} scope. Sign in to do this.");
-                    assert_eq!(
-                        error_of(response).await,
-                        ("forbidden".to_string(), message),
-                        "{method} {path} [{name}]"
-                    );
+                    format!("An API token cannot hold the {scope} scope. Sign in to do this.")
                 }
-                None => assert_eq!(response.status(), 401, "{method} {path} [{name}]"),
-            }
+                None => "An API token cannot be used here. Sign in to do this.".to_string(),
+            };
+            assert_eq!(
+                error_of(response).await,
+                ("forbidden".to_string(), message),
+                "{method} {path} [{name}]"
+            );
             let response = send(&anonymous, &base, method, path).await;
             assert_eq!(response.status(), 401, "{method} {path} anonymous [{name}]");
         }
@@ -794,7 +794,16 @@ async fn step_up_rejects_wrong_password_and_needs_csrf() {
             .send()
             .await
             .unwrap();
-        assert_eq!(by_token.status(), 401, "[{}]", backend.name());
+        assert_eq!(by_token.status(), 403, "[{}]", backend.name());
+        assert_eq!(
+            error_of(by_token).await,
+            (
+                "forbidden".to_string(),
+                "An API token cannot be used here. Sign in to do this.".to_string()
+            ),
+            "[{}]",
+            backend.name()
+        );
         assert_eq!(
             api.post("/api/v1/tokens", &new_token_body()).await.status(),
             403

@@ -2768,7 +2768,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "hosts:enroll"
+            ]
           }
         ]
       }
@@ -2812,7 +2814,14 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "session": [
+              "hosts:enroll"
+            ]
+          }
+        ]
       }
     },
     "/api/v1/notifications/channels": {
@@ -2850,7 +2859,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "settings:read"
+            ]
           }
         ]
       },
@@ -2905,7 +2916,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "settings:write"
+            ]
           }
         ]
       }
@@ -2973,7 +2986,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "settings:write"
+            ]
           }
         ]
       }
@@ -3030,7 +3045,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "settings:read"
+            ]
           }
         ]
       },
@@ -3117,7 +3134,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "settings:write"
+            ]
           }
         ]
       },
@@ -3177,7 +3196,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "settings:write"
+            ]
           }
         ]
       }
@@ -3213,7 +3234,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "settings:read"
+            ]
           }
         ]
       },
@@ -3269,7 +3292,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "settings:write"
+            ]
           }
         ]
       }
@@ -7949,7 +7974,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "tokens:write"
+            ]
           }
         ]
       }
@@ -7990,7 +8017,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "tokens:write"
+            ]
           }
         ]
       }

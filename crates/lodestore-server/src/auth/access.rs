@@ -15,12 +15,13 @@ use serde_json::{Value, json};
 
 use super::tokens::{self, Principal, Scope};
 use super::{bearer_secret, session_of};
-use crate::api::REQUEST_TIMEOUT;
+use crate::api::{REQUEST_TIMEOUT, docs};
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::state::AppState;
 
 pub const UNDECLARED: &str = "This request is not available.";
+pub const TOKEN_REFUSED: &str = "An API token cannot be used here. Sign in to do this.";
 
 /// Rights only a signed-in session can hold. Deliberately neither serde nor
 /// `ToSchema`, so no token can be issued or stored with one.
@@ -163,7 +164,7 @@ impl Access {
                 Role::Demo => "Your role cannot change this account.".into(),
             },
             (Access::AnySession | Access::OwnAccount, Principal::Token { .. }) => {
-                "An API token cannot be used here. Sign in to do this.".into()
+                TOKEN_REFUSED.into()
             }
             (Access::Needs(rights), _) => {
                 if self.permits(|right| principal.allows(right)) {
@@ -204,11 +205,30 @@ fn missing(rights: &[Right], principal: &Principal) -> String {
 
 /// Routes whose access is not read from their operation.
 fn exempt() -> Vec<(Method, &'static str, Access)> {
-    vec![(
-        Method::GET,
-        "/metrics",
-        Access::Needs(vec![Right::Token(Scope::MetricsRead)]),
-    )]
+    use Access::{AnySession, OwnAccount, Public};
+    let metrics = Access::Needs(vec![Right::Token(Scope::MetricsRead)]);
+    vec![
+        (Method::POST, "/api/v1/auth/login", Public),
+        (Method::POST, "/api/v1/auth/demo", Public),
+        (Method::GET, "/api/v1/server/status", Public),
+        (Method::POST, "/api/v1/setup", Public),
+        (Method::POST, "/api/v1/setup/verify", Public),
+        (Method::GET, "/healthz", Public),
+        (Method::GET, "/install.sh", Public),
+        (Method::GET, "/install/agent/{name}", Public),
+        (Method::GET, "/api/v1/auth/session", AnySession),
+        (Method::POST, "/api/v1/auth/logout", AnySession),
+        (Method::GET, "/api/v1/account", AnySession),
+        (Method::GET, "/api/v1/server/info", AnySession),
+        (Method::GET, docs::PAGE_PATH, AnySession),
+        (Method::GET, docs::BUNDLE_PATH, AnySession),
+        (Method::GET, docs::INIT_PATH, AnySession),
+        (Method::GET, docs::SPEC_PATH, AnySession),
+        (Method::PUT, "/api/v1/account", OwnAccount),
+        (Method::POST, "/api/v1/account/password", OwnAccount),
+        (Method::POST, "/api/v1/auth/step-up", OwnAccount),
+        (Method::GET, "/metrics", metrics),
+    ]
 }
 
 #[derive(Debug, Default)]
@@ -526,6 +546,32 @@ mod tests {
         }
         assert_eq!(table.find(&Method::GET, "/y"), None);
         assert_eq!(table.lookup(&Method::GET, None), None);
+    }
+
+    #[test]
+    fn every_operation_is_declared_and_the_exemptions_are_listed() {
+        let table = Table::from_spec(&crate::api::openapi());
+        assert_eq!(table.undeclared(), []);
+        let count = |wanted: Access| {
+            let listed = table.entries().filter(|(_, _, access)| **access == wanted);
+            listed.count()
+        };
+        assert_eq!(count(Access::Public), 8);
+        assert_eq!(count(Access::AnySession), 8);
+        let own: Vec<(&str, &str)> = table
+            .entries()
+            .filter(|(_, _, access)| **access == Access::OwnAccount)
+            .map(|(method, path, _)| (method.as_str(), path))
+            .collect();
+        assert_eq!(
+            own,
+            [
+                ("PUT", "/api/v1/account"),
+                ("POST", "/api/v1/account/password"),
+                ("POST", "/api/v1/auth/step-up"),
+            ]
+        );
+        assert_eq!(table.entries().count(), 128);
     }
 
     #[test]

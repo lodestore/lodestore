@@ -27,7 +27,7 @@ use crate::{
     install, jobs, maintenance, metrics, notify, policies, repos, sources, system,
 };
 
-mod docs;
+pub(crate) mod docs;
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 

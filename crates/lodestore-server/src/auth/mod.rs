@@ -29,8 +29,9 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use self::access::Role;
+use self::access::{Role, TOKEN_REFUSED, UNDECLARED};
 use self::limits::GuardError;
+use self::tokens::Principal;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
@@ -118,6 +119,22 @@ pub struct AuthUser {
     /// When the password was last entered in this session; `None` for a
     /// session that never saw it (demo, or one older than the column).
     pub authenticated_at: Option<i64>,
+}
+
+/// The session of a route that needs no scope, only a signed-in person. The
+/// access layer says which role may use it; an API token never can.
+pub struct AnySession(pub AuthUser);
+
+impl FromRequestParts<AppState> for AnySession {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, ApiError> {
+        match parts.extensions.get::<Principal>() {
+            Some(Principal::Session(user)) => Ok(AnySession(user.clone())),
+            Some(Principal::Token { .. }) => Err(ApiError::Forbidden(TOKEN_REFUSED.into())),
+            None => Err(ApiError::Forbidden(UNDECLARED.into())),
+        }
+    }
 }
 
 /// Refuses a session whose password was not entered within the last 15
@@ -588,7 +605,7 @@ async fn login(
 )]
 async fn logout(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _: AnySession,
     jar: CookieJar,
 ) -> Result<(CookieJar, StatusCode), ApiError> {
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
@@ -611,7 +628,7 @@ async fn logout(
         (status = 401, description = "Not signed in", body = ErrorBody),
     )
 )]
-async fn session(user: AuthUser) -> Json<SessionInfo> {
+async fn session(AnySession(user): AnySession) -> Json<SessionInfo> {
     Json(SessionInfo {
         username: user.username,
         csrf_token: user.csrf_token,

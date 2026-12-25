@@ -12,8 +12,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::AuthUser;
-use crate::auth::tokens::{HostsRead, HostsWrite, Scope, Scoped};
+use crate::auth::tokens::{HostsEnroll, HostsRead, HostsWrite, Scope, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::labels::Label;
@@ -65,7 +64,7 @@ pub struct Host {
     post,
     tag = "Hosts",
     summary = "Create a join token",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["hosts:enroll"], "csrf" = [])),
     path = "/api/v1/join-tokens",
     request_body = CreateJoinToken,
     responses(
@@ -77,7 +76,7 @@ pub struct Host {
 )]
 async fn create_join_token(
     State(state): State<AppState>,
-    user: AuthUser,
+    auth: Scoped<HostsEnroll>,
     Json(req): Json<CreateJoinToken>,
 ) -> Result<
     (
@@ -87,7 +86,7 @@ async fn create_join_token(
     ),
     ApiError,
 > {
-    crate::auth::require_recent_password(&user)?;
+    auth.require_step_up()?;
     labels::validate(&req.labels)?;
     get_repository(&state, &req.repository_id)
         .await?
