@@ -151,6 +151,9 @@ scope_markers! {
     SnapshotsRead => [Right::Token(Scope::SnapshotsRead)],
     SnapshotsDelete => [Right::Token(Scope::SnapshotsDelete)],
     RestoreDownload => [Right::Token(Scope::RestoreDownload)],
+    ReposRead => [Right::Session(SessionScope::ReposRead)],
+    ReposWrite => [Right::Session(SessionScope::ReposWrite)],
+    CatalogWrite => [Right::Session(SessionScope::CatalogWrite)],
     TokensRead => [Right::Session(SessionScope::TokensRead)],
     RestoreWrite => [
         Right::Token(Scope::RestoreHost),

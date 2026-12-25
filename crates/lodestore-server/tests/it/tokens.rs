@@ -534,34 +534,49 @@ async fn tokens_session_only_routes() {
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
         let base = ts.rest_url();
-        let all = bearer_client(&ts.issue_token(&ALL_SCOPES).await);
-        for (method, path) in [
-            ("GET", "/api/v1/tokens"),
-            ("POST", "/api/v1/tokens"),
-            ("POST", "/api/v1/tokens/nope/revoke"),
-            ("POST", "/api/v1/join-tokens"),
-            ("GET", "/api/v1/repositories"),
-            ("POST", "/api/v1/repositories/check"),
-            ("GET", "/api/v1/agent-policy"),
-            ("GET", "/api/v1/catalog"),
-            ("POST", "/api/v1/repositories/nope/catalog/sync"),
-            ("POST", "/api/v1/repositories/nope/catalog/rebuild"),
-            ("GET", "/api/v1/server/info"),
-            ("GET", "/api/v1/auth/session"),
-            ("POST", "/api/v1/auth/logout"),
+        let every: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
+        let all = bearer_client(&ts.issue_token(&every).await);
+        let anonymous = Client::new();
+        for (method, path, scope) in [
+            ("GET", "/api/v1/tokens", Some("tokens:read")),
+            ("POST", "/api/v1/tokens", None),
+            ("POST", "/api/v1/tokens/nope/revoke", None),
+            ("POST", "/api/v1/join-tokens", None),
+            ("GET", "/api/v1/repositories", Some("repos:read")),
+            ("POST", "/api/v1/repositories/check", Some("repos:write")),
+            ("GET", "/api/v1/agent-policy", Some("repos:read")),
+            ("GET", "/api/v1/catalog", Some("repos:read")),
+            (
+                "POST",
+                "/api/v1/repositories/nope/catalog/sync",
+                Some("catalog:write"),
+            ),
+            (
+                "POST",
+                "/api/v1/repositories/nope/catalog/rebuild",
+                Some("catalog:write"),
+            ),
+            ("GET", "/api/v1/server/info", None),
+            ("GET", "/api/v1/auth/session", None),
+            ("POST", "/api/v1/auth/logout", None),
         ] {
+            let name = backend.name();
             let response = send(&all, &base, method, path).await;
-            let want = if (method, path) == ("GET", "/api/v1/tokens") {
-                403
-            } else {
-                401
-            };
-            assert_eq!(
-                response.status(),
-                want,
-                "{method} {path} [{}]",
-                backend.name()
-            );
+            match scope {
+                Some(scope) => {
+                    assert_eq!(response.status(), 403, "{method} {path} [{name}]");
+                    let message =
+                        format!("An API token cannot hold the {scope} scope. Sign in to do this.");
+                    assert_eq!(
+                        error_of(response).await,
+                        ("forbidden".to_string(), message),
+                        "{method} {path} [{name}]"
+                    );
+                }
+                None => assert_eq!(response.status(), 401, "{method} {path} [{name}]"),
+            }
+            let response = send(&anonymous, &base, method, path).await;
+            assert_eq!(response.status(), 401, "{method} {path} anonymous [{name}]");
         }
         ts.stop().await;
     }

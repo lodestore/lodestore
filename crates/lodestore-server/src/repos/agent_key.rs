@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::AuthUser;
+use crate::auth::tokens::{ReposRead, ReposWrite, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::agent::{CAP_HOST_KEY, CAP_LOCATION, host_key_message, location_message};
@@ -190,7 +190,7 @@ pub fn storage_access_of(f: &db::StorageAccessFacts, now_ms: i64) -> StorageAcce
         agent credentials. Replacing credentials in Lodestore stops handing out the old ones; the \
         old key, service account key, SFTP key or static SAS keeps working at the provider until \
         it is disabled there.",
-    security(("session" = [])),
+    security(("session" = ["repos:read"])),
     path = "/api/v1/repositories/{id}/storage-access",
     params(("id" = String, Path, description = "Repository id")),
     responses(
@@ -200,7 +200,7 @@ pub fn storage_access_of(f: &db::StorageAccessFacts, now_ms: i64) -> StorageAcce
 )]
 async fn storage_access(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposRead>,
     Path(id): Path<String>,
 ) -> Result<Json<StorageAccess>, ApiError> {
     let facts = db::storage_access_facts(&state, &id)
@@ -356,7 +356,7 @@ async fn probe_new_key(
     description = "Measures the storage again with the stored keys and stores the measured level. \
         The accepted level rises when a higher level is measured and stays put otherwise; a check \
         that could not measure anything changes neither level.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/check",
     params(("id" = String, Path, description = "Repository id")),
     responses(
@@ -367,7 +367,7 @@ async fn probe_new_key(
 )]
 async fn recheck(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<CheckResult>, ApiError> {
     recheck_repository(&state, &id).await.map(Json)
@@ -467,7 +467,7 @@ pub async fn recheck_repository_at(
     post,
     tag = "Repositories",
     summary = "Check new agent credentials",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/agent-key/verify",
     params(("id" = String, Path, description = "Repository id")),
     request_body = Credentials,
@@ -479,7 +479,7 @@ pub async fn recheck_repository_at(
 )]
 async fn verify_key(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(new_key): Json<Credentials>,
 ) -> Result<Json<KeyVerification>, ApiError> {
@@ -498,7 +498,7 @@ async fn verify_key(
     summary = "Replace agent credentials",
     description = "Needs the password entered in the last 15 minutes. Replaces the key only after \
         a check with it passed; the current key stays when the check fails.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/agent-key",
     params(("id" = String, Path, description = "Repository id")),
     request_body = Credentials,
@@ -512,11 +512,11 @@ async fn verify_key(
 )]
 async fn replace_key(
     State(state): State<AppState>,
-    user: AuthUser,
+    auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(new_key): Json<Credentials>,
 ) -> Result<Json<KeyReplaced>, ApiError> {
-    crate::auth::require_recent_password(&user)?;
+    auth.require_step_up()?;
     let access = load(&state, &id).await?;
     require_s3(&access)?;
     let key: AccessKey = new_key.into();
@@ -604,7 +604,7 @@ async fn replace_key(
     summary = "Show the host key an SFTP server presents",
     description = "Runs the SSH handshake only and compares the key the server presents now with \
         the pinned one. Nothing is authenticated, written or changed.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/host-key/check",
     params(("id" = String, Path, description = "Repository id")),
     responses(
@@ -617,7 +617,7 @@ async fn replace_key(
 )]
 async fn check_host_key(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<HostKeyOffer>, ApiError> {
     let access = load(&state, &id).await?;
@@ -655,7 +655,7 @@ async fn check_host_key(
     description = "Needs the password entered in the last 15 minutes. Pins the key only after a \
         full check with it reached the storage, then sends it to the online agents. Nothing \
         changes when the check fails.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/host-key",
     params(("id" = String, Path, description = "Repository id")),
     request_body = HostKeyUpdate,
@@ -669,11 +669,11 @@ async fn check_host_key(
 )]
 async fn replace_host_key(
     State(state): State<AppState>,
-    user: AuthUser,
+    auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(update): Json<HostKeyUpdate>,
 ) -> Result<Json<HostKeyReplaced>, ApiError> {
-    crate::auth::require_recent_password(&user)?;
+    auth.require_step_up()?;
     let access = load(&state, &id).await?;
     require_sftp(&access)?;
     let host_key = update.host_key.trim().to_string();
@@ -785,7 +785,7 @@ async fn replace_host_key(
         15 minutes. Replaces the whole set of agent options after a full check with them reached the \
         storage, then sends the new location to the online agents; offline agents get it when they \
         connect. Nothing changes when the check fails. The values are never returned.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/agent-options",
     params(("id" = String, Path, description = "Repository id")),
     request_body = AgentOptionsUpdate,
@@ -799,11 +799,11 @@ async fn replace_host_key(
 )]
 async fn replace_agent_options(
     State(state): State<AppState>,
-    user: AuthUser,
+    auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(update): Json<AgentOptionsUpdate>,
 ) -> Result<Json<AgentOptionsReplaced>, ApiError> {
-    crate::auth::require_recent_password(&user)?;
+    auth.require_step_up()?;
     let access = load(&state, &id).await?;
     let backend = access.location.backend.clone();
     if matches!(backend.as_str(), "s3" | "local") {
@@ -949,7 +949,7 @@ async fn replace_agent_options(
     summary = "Accept the measured level",
     description = "Makes the level the last check measured the accepted one, provided it is still \
         `expected_level`, the level the user was shown.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/guarantee/accept",
     params(("id" = String, Path, description = "Repository id")),
     request_body = AcceptGuarantee,
@@ -961,7 +961,7 @@ async fn replace_agent_options(
 )]
 async fn accept_guarantee(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(body): Json<AcceptGuarantee>,
 ) -> Result<Json<GuaranteeState>, ApiError> {

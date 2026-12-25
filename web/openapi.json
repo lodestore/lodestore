@@ -235,7 +235,14 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "session": [
+              "repos:read"
+            ]
+          }
+        ]
       }
     },
     "/api/v1/agent-updates": {
@@ -965,7 +972,14 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "session": [
+              "repos:read"
+            ]
+          }
+        ]
       }
     },
     "/api/v1/downloads": {
@@ -3895,7 +3909,14 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "session": [
+              "repos:read"
+            ]
+          }
+        ]
       }
     },
     "/api/v1/repositories/check": {
@@ -3940,7 +3961,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -3997,7 +4020,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -4054,7 +4079,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -4132,7 +4159,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -4176,7 +4205,14 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "session": [
+              "repos:read"
+            ]
+          }
+        ]
       }
     },
     "/api/v1/repositories/{id}/agent-key": {
@@ -4263,7 +4299,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -4331,7 +4369,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -4420,7 +4460,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -4468,7 +4510,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "catalog:write"
+            ]
           }
         ]
       }
@@ -4536,7 +4580,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "catalog:write"
+            ]
           }
         ]
       }
@@ -4595,7 +4641,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -5763,7 +5811,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -5852,7 +5902,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -5931,7 +5983,9 @@
         "security": [
           {
             "csrf": [],
-            "session": []
+            "session": [
+              "repos:write"
+            ]
           }
         ]
       }
@@ -5979,7 +6033,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "repos:read"
+            ]
           }
         ]
       }
@@ -7767,7 +7823,14 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "session": [
+              "repos:read"
+            ]
+          }
+        ]
       }
     },
     "/api/v1/tokens": {
