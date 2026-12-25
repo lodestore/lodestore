@@ -25,8 +25,9 @@ impl ReqwestSend {
         Self(
             reqwest::Client::builder()
                 .timeout(REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_default(),
+                .expect("the HTTP client builds"),
         )
     }
 }
@@ -919,6 +920,17 @@ mod tests {
                 !requests[0].headers().contains_key("authorization"),
                 "{flag}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn gcs_lifecycle_does_not_follow_redirects() {
+        for status in [302, 307] {
+            let storage = lodestore_testkit::misdirect::Misdirect::start(status).await;
+            let at = location(&[("skip_signature", "true"), ("endpoint", storage.endpoint())]);
+            let verdict = check(&at).await;
+            assert!(!matches!(verdict, NoRules), "{status}: {verdict:?}");
+            assert_eq!((storage.asked(), storage.reached()), (1, 0), "{status}");
         }
     }
 }

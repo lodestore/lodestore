@@ -180,6 +180,7 @@ impl HttpFetcher {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy();
         if let Some(url) = net.https_proxy.as_ref().or(net.http_proxy.as_ref()) {
             builder = builder.proxy(

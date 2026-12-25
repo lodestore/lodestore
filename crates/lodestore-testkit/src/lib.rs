@@ -10,6 +10,7 @@ pub mod fault_proxy;
 pub mod gcs;
 pub mod minio;
 pub mod minisign;
+pub mod misdirect;
 pub mod mysql_engine;
 pub mod qemu;
 pub mod sshd;

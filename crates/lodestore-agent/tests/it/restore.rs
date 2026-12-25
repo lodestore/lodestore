@@ -32,6 +32,7 @@ use lodestore_proto::agent::v1::{
     RestoreSpec, RestoreTotals,
 };
 use lodestore_proto::agent::v1::{DatabaseTarget, GuestTarget, PgPitrTarget, restore_spec::Target};
+use lodestore_testkit::misdirect::Misdirect;
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2120,6 +2121,26 @@ fn make_served(delay: Duration, failures: &[u16]) -> Arc<Served> {
         failures: Mutex::new(failures.iter().copied().collect()),
         delay,
     })
+}
+
+#[tokio::test]
+async fn a_pack_link_is_not_followed_to_another_server() {
+    for status in [302, 307] {
+        let storage = Misdirect::start(status).await;
+        let access = PackAccess {
+            pack: 0,
+            pack_id: vec![0; 32],
+            key: Zeroizing::new([0; 32]),
+            url: Some(Zeroizing::new(format!("{}/pack", storage.endpoint()))),
+            expires_at_ms: i64::MAX,
+        };
+        let http = HttpFetcher::new(&Default::default())
+            .unwrap()
+            .with_pause(PAUSE);
+        let error = http.fetch(&access, 0, 2).await.unwrap_err();
+        assert!(matches!(error, FetchError::Failed(_)), "{error:?}");
+        assert_eq!((storage.asked(), storage.reached()), (1, 0), "{status}");
+    }
 }
 
 struct Linked {

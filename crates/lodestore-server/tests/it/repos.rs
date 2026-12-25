@@ -15,6 +15,7 @@ use lodestore_server::repos::db::{
     NewRepository, RepoExtras, RepoLocation, create_repository_ext, server_access,
 };
 use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
+use lodestore_testkit::misdirect::Misdirect;
 use serde_json::{Value, json};
 use sqlx::Row;
 use zeroize::Zeroizing;
@@ -1073,6 +1074,44 @@ async fn a_dropped_storage_check_frees_its_place() {
     })
     .await;
     assert!(started.is_ok(), "the dropped checks kept their places");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_storage_check_does_not_go_where_the_storage_points() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    for status in [200, 303, 307] {
+        let storage = Misdirect::start(status).await;
+        let endpoint = storage.endpoint();
+        let key = json!({ "access_key_id": "id", "secret_access_key": "secret" });
+        let drafts = [
+            json!({
+                "name": "s3",
+                "location": { "backend": "s3", "options": { "bucket": "b", "endpoint": endpoint } },
+                "server_credentials": key,
+                "agent_credentials": key,
+            }),
+            json!({
+                "name": "gcs",
+                "location": { "backend": "gcs", "options": {
+                    "bucket": "b", "endpoint": endpoint, "skip_signature": "true",
+                } },
+            }),
+        ];
+        for draft in drafts {
+            // Only a GCS upload takes an address from a successful answer.
+            if status == 200 && draft["name"] != "gcs" {
+                continue;
+            }
+            let before = storage.asked();
+            let checked = api.post("/api/v1/repositories/check", &draft).await;
+            let answer = body(checked).await;
+            assert_eq!(answer["blocking"], true, "{status}: {answer}");
+            assert!(storage.asked() > before, "nothing was asked: {answer}");
+            assert_eq!(storage.reached(), 0, "{answer}");
+        }
+    }
     ts.stop().await;
 }
 

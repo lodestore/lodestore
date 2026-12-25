@@ -10,6 +10,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use super::purge::{
     BlobPurge, PurgeOutcome, deleted_keys_op, purge_hidden_op, purge_op, rewritten_keys_op,
 };
+use super::transport::stay_on_endpoint;
 use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta, Presigned};
 use crate::error::{Error, Result};
 
@@ -314,18 +315,19 @@ pub struct S3Options {
 /// The timeout sits inside the retry, so a timed-out attempt is retried.
 /// Bodies are handed over as whole `Bytes`, which keeps a PUT replayable.
 pub(super) fn layered(op: Operator) -> Operator {
-    op.layer(
-        TimeoutLayer::new()
-            .with_timeout(Duration::from_secs(60))
-            .with_io_timeout(Duration::from_secs(120)),
-    )
-    .layer(
-        RetryLayer::new()
-            .with_jitter()
-            .with_min_delay(Duration::from_millis(200))
-            .with_max_delay(Duration::from_secs(10))
-            .with_max_times(RETRY_ATTEMPTS),
-    )
+    stay_on_endpoint(op)
+        .layer(
+            TimeoutLayer::new()
+                .with_timeout(Duration::from_secs(60))
+                .with_io_timeout(Duration::from_secs(120)),
+        )
+        .layer(
+            RetryLayer::new()
+                .with_jitter()
+                .with_min_delay(Duration::from_millis(200))
+                .with_max_delay(Duration::from_secs(10))
+                .with_max_times(RETRY_ATTEMPTS),
+        )
 }
 
 pub(super) async fn presign_op(

@@ -73,6 +73,7 @@ async fn fetch(
     signer.sign(&mut parts, None).await?;
     let mut response = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()?
         .get(&url)
         .headers(parts.headers)
@@ -481,6 +482,19 @@ mod tests {
     fn enabled_passes() {
         let body = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
         assert_eq!(verdict(200, body), (CheckStatus::Pass, None));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let storage = lodestore_testkit::misdirect::Misdirect::start(307).await;
+        let location = RepoLocation::new("s3", [("bucket", "b"), ("endpoint", storage.endpoint())]);
+        let creds = AccessKey {
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+        };
+        let (status, _) = fetch(&location, &creds, "object-lock").await.unwrap();
+        assert_eq!(status, 307);
+        assert_eq!((storage.asked(), storage.reached()), (1, 0));
     }
 
     #[test]
