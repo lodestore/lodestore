@@ -797,6 +797,7 @@ async fn replace_host_key(
         (status = 404, description = "Unknown repository", body = ErrorBody),
         (status = 409, description = "The repository is on S3 or local storage, was created with shared credentials, hands out server-signed SAS tokens, or its storage access changed during the check", body = ErrorBody),
         (status = 422, description = "An option is not allowed or empty, or the new options could not be verified", body = ErrorBody),
+        (status = 429, description = "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds", body = ErrorBody),
     )
 )]
 async fn replace_agent_options(
@@ -847,6 +848,7 @@ async fn replace_agent_options(
         access.agent_creds.clone(),
         new.clone(),
     )?;
+    let _probe = state.auth.limits.probe(&auth.session()?.id_hash)?;
     let report = run_probe_in(&state, &opened, Some(&id))
         .instrument(tracing::info_span!("agent_options_probe", repository_id = %id))
         .await?;

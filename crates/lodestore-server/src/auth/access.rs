@@ -621,6 +621,7 @@ mod tests {
     fn a_refusal_names_what_is_missing() {
         let session = |role| {
             Principal::Session(AuthUser {
+                id_hash: Vec::new(),
                 user_id: "u".into(),
                 username: "admin".into(),
                 csrf_token: "c".into(),

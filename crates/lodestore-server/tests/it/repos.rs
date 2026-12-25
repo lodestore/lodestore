@@ -1,16 +1,23 @@
 use crate::common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use common::{Api, Backend, TestServer, backends};
+use crate::agent_options_differential::serve_refusals;
+use common::{Api, Backend, TestServer, backends, wait_until};
 use lodestore_agent::{EnrollArgs, NetOptions};
-use lodestore_format::keys::WriteKeys;
+use lodestore_format::keys::{MasterKey, WriteKeys};
 use lodestore_format::repo::Repository;
 use lodestore_format::store::{BlobStore, LocalFsStore};
-use lodestore_server::repos::db::server_access;
+use lodestore_server::repos::db::{
+    NewRepository, RepoExtras, RepoLocation, create_repository_ext, server_access,
+};
 use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
 use serde_json::{Value, json};
 use sqlx::Row;
+use zeroize::Zeroizing;
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -906,6 +913,166 @@ async fn storage_checks_need_no_password() {
     ] {
         assert_eq!(api.post(&path, request).await.status(), expected, "{path}");
     }
+    ts.stop().await;
+}
+
+fn closed_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+fn sftp_draft(address: &str) -> Value {
+    json!({
+        "name": "probe",
+        "location": { "backend": "sftp", "options": { "endpoint": address } },
+    })
+}
+
+/// A stored repository whose agents have options of their own, on storage that
+/// refuses every request.
+async fn stored_azblob(ts: &TestServer) -> String {
+    let endpoint = serve_refusals().await;
+    create_repository_ext(
+        ts.state(),
+        NewRepository {
+            name: "stored-azblob".into(),
+            location: RepoLocation {
+                backend: "azblob".into(),
+                options: [
+                    ("container", "c"),
+                    ("account_name", "a"),
+                    ("endpoint", endpoint.as_str()),
+                    ("sas_token", "sv=1&sig=server"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+            },
+            format_repo_id: [3; 16],
+            config_hash: [4; 32],
+            master: MasterKey::from_bytes([5; 32]),
+            server_slot_secret: None,
+            server_creds: None,
+            agent_creds: None,
+        },
+        RepoExtras {
+            agent_options: [(
+                "sas_token".to_owned(),
+                Zeroizing::new("sv=1&sig=a".to_owned()),
+            )]
+            .into(),
+            ..RepoExtras::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_probes_are_limited_per_session() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let stored = stored_azblob(&ts).await;
+    let check = "/api/v1/repositories/check";
+    let sftp = sftp_draft(&closed_address());
+
+    let mut with_password = sftp.clone();
+    with_password["location"]["options"]["password"] = json!("x");
+    let no_path = json!({ "name": "probe", "location": { "backend": "local", "options": {} } });
+    for _ in 0..20 {
+        for draft in [&with_password, &no_path] {
+            assert_eq!(api.post(check, draft).await.status(), 422, "{draft}");
+        }
+    }
+    for n in 0..30 {
+        assert_eq!(api.post(check, &sftp).await.status(), 200, "check {n}");
+    }
+
+    let limited = api.post(check, &sftp).await;
+    assert_eq!(limited.status(), 429);
+    let wait: u64 = limited.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&wait), "{wait}");
+    let limited = body(limited).await;
+    assert_eq!(limited["code"], "rate_limited");
+    assert_eq!(
+        limited["message"],
+        "Too many connection checks in a minute. Try again shortly."
+    );
+
+    let draft = local_draft(&ts.local_repo_root("next"), "next");
+    for (path, request) in [
+        (check, &draft),
+        ("/api/v1/repositories/wizard", &draft),
+        (
+            "/api/v1/repositories/connect",
+            &json!({ "draft": draft, "password": PASSWORD }),
+        ),
+    ] {
+        assert_eq!(api.post(path, request).await.status(), 429, "{path}");
+    }
+    let options = json!({ "agent_options": { "sas_token": "sv=1&sig=new" } });
+    let path = format!("/api/v1/repositories/{stored}/agent-options");
+    assert_eq!(api.put(&path, &options).await.status(), 429);
+
+    let other = ts.api().await;
+    assert_eq!(other.post(check, &sftp).await.status(), 200);
+    assert_eq!(other.put(&path, &options).await.status(), 422);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_storage_check_frees_its_place() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let draft = sftp_draft(&listener.local_addr().unwrap().to_string());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let reached = |n| {
+        let accepted = accepted.clone();
+        wait_until(Duration::from_secs(5), move || {
+            std::future::ready(accepted.load(Ordering::SeqCst) >= n)
+        })
+    };
+    let check = || api.post("/api/v1/repositories/check", &draft);
+
+    let mut first = Box::pin(check());
+    let mut second = Box::pin(check());
+    tokio::select! {
+        _ = &mut first => panic!("a silent server answered"),
+        _ = &mut second => panic!("a silent server answered"),
+        both = reached(2) => assert!(both),
+    }
+    let third = check().await;
+    assert_eq!(third.status(), 429);
+    assert_eq!(third.headers()["retry-after"], "5");
+    assert_eq!(
+        body(third).await["message"],
+        "Two connection checks are already running in this session. Wait for one to finish."
+    );
+    drop((first, second));
+
+    let started = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                refused = check() => assert_eq!(refused.status(), 429),
+                new = reached(3) => break assert!(new),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(started.is_ok(), "the dropped checks kept their places");
     ts.stop().await;
 }
 

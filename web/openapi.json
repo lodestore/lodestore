@@ -2981,6 +2981,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3981,6 +3991,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4050,6 +4070,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4112,6 +4142,16 @@
           },
           "422": {
             "description": "The draft is malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
             "content": {
               "application/json": {
                 "schema": {
@@ -4503,6 +4543,16 @@
           },
           "422": {
             "description": "An option is not allowed or empty, or the new options could not be verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
             "content": {
               "application/json": {
                 "schema": {

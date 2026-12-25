@@ -7,7 +7,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
-use common::{Api, TestServer, backends, bearer_client};
+use common::{Api, Backend, TestServer, backends, bearer_client};
 use lodestore_server::alerts::model::AlertType;
 use lodestore_server::config::{ChannelSpec, ConfigChannel, Secret};
 use reqwest::Method;
@@ -857,4 +857,36 @@ async fn channels_api_thresholds() {
         assert_eq!(body["cert_days"], 21);
         ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_tests_share_the_probe_limit() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let rest = Rest::new(&ts).await;
+    let stub = Stub::start().await;
+    let draft = webhook("hook", &stub.url("/hook"), None);
+    let (status, created, text) = rest.post(CHANNELS, &draft).await;
+    assert_eq!(status, 201, "{text}");
+
+    let test = format!("{CHANNELS}/test");
+    let saved = json!({ "channel_id": created["id"] });
+    let unsaved = json!({ "channel": draft });
+    for n in 0..15 {
+        for input in [&saved, &unsaved] {
+            let (status, _, text) = rest.post(&test, input).await;
+            assert_eq!(status, 200, "pair {n}: {text}");
+        }
+    }
+    for input in [&saved, &unsaved] {
+        let (status, refused, text) = rest.post(&test, input).await;
+        assert_eq!(status, 429, "{text}");
+        assert_eq!(refused["code"], "rate_limited");
+    }
+    let storage = json!({
+        "location": { "backend": "sftp", "options": { "endpoint": "127.0.0.1:1" } },
+    });
+    let (status, _, text) = rest.post("/api/v1/repositories/check", &storage).await;
+    assert_eq!(status, 429, "{text}");
+    assert_eq!(stub.hits().len(), 30);
+    ts.stop().await;
 }

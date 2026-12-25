@@ -15,7 +15,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::AuthUser;
-use super::access::{Access, Right, SessionScope, UNDECLARED};
+use super::access::{Access, Right, SessionScope, TOKEN_REFUSED, UNDECLARED};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -243,6 +243,14 @@ impl<S: ScopeName> Scoped<S> {
         match &self.0 {
             Principal::Session(user) => super::require_recent_password(user),
             Principal::Token { .. } => Ok(()),
+        }
+    }
+
+    /// The signed-in session, for what is counted per session.
+    pub fn session(&self) -> Result<&AuthUser, ApiError> {
+        match &self.0 {
+            Principal::Session(user) => Ok(user),
+            Principal::Token { .. } => Err(ApiError::Forbidden(TOKEN_REFUSED.into())),
         }
     }
 
@@ -579,6 +587,7 @@ mod tests {
 
     fn session(role: Role, authenticated_at: Option<i64>) -> Scoped<RestoreWrite> {
         let user = AuthUser {
+            id_hash: Vec::new(),
             user_id: "u".into(),
             username: "admin".into(),
             csrf_token: String::new(),
