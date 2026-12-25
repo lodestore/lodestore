@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::time::Duration;
 
-use common::{ADMIN_PASSWORD, Api, TestServer, WAIT, backends, bearer_client, wait_until};
+use common::{
+    ADMIN_PASSWORD, Api, TestServer, Visitor, WAIT, backends, bearer_client, concrete, operations,
+    wait_until,
+};
 use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
 use lodestore_format::index::hex32;
 use lodestore_format::repo::Repository;
@@ -46,119 +49,6 @@ const SCHEMA_ONLY: &[(&str, &str)] = &[
     ),
 ];
 
-struct Reply {
-    status: u16,
-    headers: reqwest::header::HeaderMap,
-    text: String,
-}
-
-impl Reply {
-    fn code(&self) -> Option<String> {
-        serde_json::from_str::<Value>(&self.text)
-            .ok()?
-            .get("code")?
-            .as_str()
-            .map(str::to_string)
-    }
-
-    fn json(&self) -> Value {
-        serde_json::from_str(&self.text).unwrap_or_else(|_| panic!("not JSON: {}", self.text))
-    }
-}
-
-struct Visitor {
-    client: reqwest::Client,
-    base: String,
-    cookie: String,
-    csrf: String,
-}
-
-impl Visitor {
-    async fn establish(base: &str, path: &str, body: Option<Value>) -> Visitor {
-        let client = reqwest::Client::new();
-        let mut request = client.post(format!("{base}{path}"));
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request.send().await.unwrap();
-        assert_eq!(response.status(), 204, "signing in at {path}");
-        let cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-        let mut visitor = Visitor::with_cookie(base, &cookie);
-        let session = visitor
-            .call(Method::GET, "/api/v1/auth/session", None)
-            .await;
-        assert_eq!(session.status, 200, "{}", session.text);
-        visitor.csrf = session.json()["csrf_token"].as_str().unwrap().to_string();
-        visitor
-    }
-
-    async fn demo(ts: &TestServer) -> Visitor {
-        Visitor::establish(&ts.rest_url(), "/api/v1/auth/demo", None).await
-    }
-
-    async fn password(ts: &TestServer) -> Visitor {
-        let body = json!({ "username": "admin", "password": ADMIN_PASSWORD });
-        Visitor::establish(&ts.rest_url(), "/api/v1/auth/login", Some(body)).await
-    }
-
-    fn with_cookie(base: &str, cookie: &str) -> Visitor {
-        Visitor {
-            client: reqwest::Client::new(),
-            base: base.to_string(),
-            cookie: cookie.to_string(),
-            csrf: String::new(),
-        }
-    }
-
-    async fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-        csrf: bool,
-    ) -> reqwest::Response {
-        let mut request = self
-            .client
-            .request(method, format!("{}{path}", self.base))
-            .header("cookie", &self.cookie);
-        if csrf {
-            request = request.header("x-csrf-token", &self.csrf);
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        request.send().await.unwrap()
-    }
-
-    async fn send(&self, method: Method, path: &str, body: Option<Value>, csrf: bool) -> Reply {
-        let response = self.request(method, path, body, csrf).await;
-        let (status, headers) = (response.status().as_u16(), response.headers().clone());
-        Reply {
-            status,
-            headers,
-            text: response.text().await.unwrap_or_default(),
-        }
-    }
-
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
-        self.send(method, path, body, true).await
-    }
-
-    async fn get(&self, path: &str) -> Reply {
-        self.call(Method::GET, path, None).await
-    }
-
-    async fn post(&self, path: &str, body: Value) -> Reply {
-        self.call(Method::POST, path, Some(body)).await
-    }
-}
-
 async fn demo_server(backend: &common::Backend) -> TestServer {
     TestServer::start_with(backend, |c| {
         c.demo_mode = true;
@@ -174,36 +64,6 @@ async fn plain_server(backend: &common::Backend) -> TestServer {
 async fn into_demo(ts: &mut TestServer) {
     ts.config.demo_mode = true;
     ts.restart().await;
-}
-
-fn operations() -> Vec<(String, String)> {
-    let spec = serde_json::to_value(lodestore_server::api::openapi()).unwrap();
-    let mut out = Vec::new();
-    for (path, item) in spec["paths"].as_object().unwrap() {
-        for method in ["get", "post", "put", "delete", "patch", "head", "options"] {
-            if item.get(method).is_some() {
-                out.push((method.to_ascii_uppercase(), path.clone()));
-            }
-        }
-    }
-    out
-}
-
-fn concrete(template: &str) -> String {
-    let mut out = String::new();
-    let mut skipping = false;
-    for c in template.chars() {
-        match c {
-            '{' => {
-                skipping = true;
-                out.push('x');
-            }
-            '}' => skipping = false,
-            _ if !skipping => out.push(c),
-            _ => {}
-        }
-    }
-    out
 }
 
 fn is_allowed(method: &str, path: &str) -> bool {
