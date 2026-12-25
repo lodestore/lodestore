@@ -2234,12 +2234,12 @@ exit 0
             "psql",
             "",
             "sh",
-            b"trap 'kill $! 2>/dev/null; rm -f \"$f/run.$$\"; exit 143' TERM\n\
+            b"exec 2>/dev/null\n\
+              trap 'rm -f \"$f/run.$$\"; exit 143' TERM\n\
               touch \"$f/run.$$\"\n\
               ls \"$f\" | grep -c '^run\\.' >> \"$f/counts\"\n\
               echo $$ >> \"$f/pids\"\n\
-              sleep 30 &\n\
-              wait\n",
+              while :; do sleep 0.05; done\n",
         );
         let pve = host.root().join("pve");
         std::fs::create_dir(&pve).unwrap();
