@@ -100,6 +100,9 @@ fn pair(method: &str, path: &str) -> (String, String) {
     (method.to_string(), path.to_string())
 }
 
+/// Compares the router of the REST listener. The one router left out on purpose
+/// is `metrics::open_router`: it serves `/metrics` without a sign-in on the
+/// separate `metrics_listen` address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_mounted_route_is_declared() {
     let table = table();
