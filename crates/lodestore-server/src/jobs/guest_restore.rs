@@ -30,7 +30,7 @@ use super::restore::{
     insert_restore_job,
 };
 use super::vm_restore::{open_vm, vm_plan, vm_target_volumes};
-use crate::auth::tokens::{RestoreGuestWrite, Scope, Scoped};
+use crate::auth::tokens::{RestoreGuestPreview, RestoreGuestWrite, Scope, Scoped};
 use crate::browse::tree::{read_error, reader};
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::registry::{CAP_GUEST_RESTORE_CT, CAP_GUEST_RESTORE_VM};
@@ -630,8 +630,8 @@ pub async fn create_guest_restore(
         }
     };
     if replace {
-        auth.require_step_up()?;
         auth.require_also(Scope::RestoreGuestInPlace, REPLACE_PURPOSE)?;
+        auth.require_step_up()?;
     } else {
         auth.require_also(Scope::RestoreGuest, NEW_PURPOSE)?;
     }
@@ -835,7 +835,7 @@ pub fn kept_count(filtered: &Filtered) -> u64 {
     get,
     tag = "Restore",
     summary = "Preview a container snapshot and the config keys a restore drops",
-    security(("session" = []), ("bearer" = ["restore:guest"]), ("bearer" = ["restore:guest-in-place"])),
+    security(("session" = ["restore:preview"]), ("bearer" = ["restore:guest"]), ("bearer" = ["restore:guest-in-place"])),
     path = "/api/v1/restore/snapshots/{id}/container",
     params(("id" = String, Path, description = "Snapshot id"), PreviewQuery),
     responses(
@@ -848,7 +848,7 @@ pub fn kept_count(filtered: &Filtered) -> u64 {
 )]
 pub async fn container_preview(
     State(state): State<AppState>,
-    _auth: Scoped<RestoreGuestWrite>,
+    _auth: Scoped<RestoreGuestPreview>,
     Path(id): Path<String>,
     Query(query): Query<PreviewQuery>,
 ) -> Result<Json<ContainerFacts>, ApiError> {
@@ -1014,7 +1014,7 @@ fn target_volumes(
     get,
     tag = "Restore",
     summary = "List where a container or virtual machine snapshot can be restored",
-    security(("session" = []), ("bearer" = ["restore:guest"]), ("bearer" = ["restore:guest-in-place"])),
+    security(("session" = ["restore:preview"]), ("bearer" = ["restore:guest"]), ("bearer" = ["restore:guest-in-place"])),
     path = "/api/v1/restore/guest-targets",
     params(TargetsQuery),
     responses(
@@ -1027,7 +1027,7 @@ fn target_volumes(
 )]
 pub async fn guest_targets(
     State(state): State<AppState>,
-    _auth: Scoped<RestoreGuestWrite>,
+    _auth: Scoped<RestoreGuestPreview>,
     Query(query): Query<TargetsQuery>,
 ) -> Result<Json<GuestTargets>, ApiError> {
     let (row, kind) = load_guest_row(&state, &query.snapshot_id).await?;

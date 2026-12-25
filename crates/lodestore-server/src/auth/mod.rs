@@ -1,3 +1,4 @@
+pub mod access;
 pub mod account;
 pub mod limits;
 pub mod setup;
@@ -28,7 +29,9 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use self::access::{Role, TOKEN_REFUSED, UNDECLARED};
 use self::limits::GuardError;
+use self::tokens::Principal;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
@@ -112,9 +115,26 @@ pub struct AuthUser {
     pub user_id: String,
     pub username: String,
     pub csrf_token: String,
+    pub role: Role,
     /// When the password was last entered in this session; `None` for a
     /// session that never saw it (demo, or one older than the column).
     pub authenticated_at: Option<i64>,
+}
+
+/// The session of a route that needs no scope, only a signed-in person. The
+/// access layer says which role may use it; an API token never can.
+pub struct AnySession(pub AuthUser);
+
+impl FromRequestParts<AppState> for AnySession {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, ApiError> {
+        match parts.extensions.get::<Principal>() {
+            Some(Principal::Session(user)) => Ok(AnySession(user.clone())),
+            Some(Principal::Token { .. }) => Err(ApiError::Forbidden(TOKEN_REFUSED.into())),
+            None => Err(ApiError::Forbidden(UNDECLARED.into())),
+        }
+    }
 }
 
 /// Refuses a session whose password was not entered within the last 15
@@ -266,58 +286,55 @@ async fn unauthenticated(state: &AppState) -> ApiError {
     }
 }
 
-impl FromRequestParts<AppState> for AuthUser {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        if bearer_secret(&parts.headers).is_some() {
-            return Err(unauthenticated(state).await);
-        }
-        let jar = CookieJar::from_headers(&parts.headers);
-        let Some(cookie) = jar.get(SESSION_COOKIE) else {
-            return Err(unauthenticated(state).await);
-        };
-        let id_hash = session_hash(cookie.value());
-        let row = sqlx::query(
-            "SELECT s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_seen_at, \
+/// The session behind the request's cookie, past the CSRF check. A request
+/// with a bearer secret has none.
+pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> {
+    if bearer_secret(&parts.headers).is_some() {
+        return Err(unauthenticated(state).await);
+    }
+    let jar = CookieJar::from_headers(&parts.headers);
+    let Some(cookie) = jar.get(SESSION_COOKIE) else {
+        return Err(unauthenticated(state).await);
+    };
+    let id_hash = session_hash(cookie.value());
+    let row = sqlx::query(
+        "SELECT s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_seen_at, \
              s.authenticated_at, u.username \
              FROM sessions s JOIN admin_users u ON u.id = s.user_id WHERE s.id_hash = $1",
-        )
-        .bind(&id_hash)
-        .fetch_optional(&state.db.pool)
-        .await?;
-        let Some(row) = row else {
-            return Err(unauthenticated(state).await);
-        };
-        let now = now_ms();
-        let expires_at: i64 = row.try_get("expires_at")?;
-        if expires_at <= now {
-            return Err(ApiError::Unauthorized);
-        }
-        let user = AuthUser {
-            user_id: row.try_get("user_id")?,
-            username: row.try_get("username")?,
-            csrf_token: row.try_get("csrf_token")?,
-            authenticated_at: row.try_get("authenticated_at")?,
-        };
-        if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
-            check_csrf(parts, &user, &state.config.public_url)?;
-        }
-        let last_seen_at: i64 = row.try_get("last_seen_at")?;
-        if now - last_seen_at >= SESSION_TOUCH_MS {
-            let created_at: i64 = row.try_get("created_at")?;
-            let expires = (now + SESSION_DAYS * DAY_MS).min(created_at + SESSION_MAX_DAYS * DAY_MS);
-            sqlx::query(
-                "UPDATE sessions SET last_seen_at = $1, expires_at = $2 WHERE id_hash = $3",
-            )
+    )
+    .bind(&id_hash)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(unauthenticated(state).await);
+    };
+    let now = now_ms();
+    let expires_at: i64 = row.try_get("expires_at")?;
+    if expires_at <= now {
+        return Err(ApiError::Unauthorized);
+    }
+    let user = AuthUser {
+        user_id: row.try_get("user_id")?,
+        username: row.try_get("username")?,
+        csrf_token: row.try_get("csrf_token")?,
+        role: Role::of(&state.config),
+        authenticated_at: row.try_get("authenticated_at")?,
+    };
+    if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        check_csrf(parts, &user, &state.config.public_url)?;
+    }
+    let last_seen_at: i64 = row.try_get("last_seen_at")?;
+    if now - last_seen_at >= SESSION_TOUCH_MS {
+        let created_at: i64 = row.try_get("created_at")?;
+        let expires = (now + SESSION_DAYS * DAY_MS).min(created_at + SESSION_MAX_DAYS * DAY_MS);
+        sqlx::query("UPDATE sessions SET last_seen_at = $1, expires_at = $2 WHERE id_hash = $3")
             .bind(now)
             .bind(expires)
             .bind(&id_hash)
             .execute(&state.db.pool)
             .await?;
-        }
-        Ok(user)
     }
+    Ok(user)
 }
 
 fn check_csrf(parts: &Parts, user: &AuthUser, public_url: &str) -> Result<(), ApiError> {
@@ -580,7 +597,7 @@ async fn login(
 )]
 async fn logout(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _: AnySession,
     jar: CookieJar,
 ) -> Result<(CookieJar, StatusCode), ApiError> {
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
@@ -603,7 +620,7 @@ async fn logout(
         (status = 401, description = "Not signed in", body = ErrorBody),
     )
 )]
-async fn session(user: AuthUser) -> Json<SessionInfo> {
+async fn session(AnySession(user): AnySession) -> Json<SessionInfo> {
     Json(SessionInfo {
         username: user.username,
         csrf_token: user.csrf_token,

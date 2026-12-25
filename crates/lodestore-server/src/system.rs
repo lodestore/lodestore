@@ -6,7 +6,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::{AuthUser, admin_count};
+use crate::auth::{AnySession, admin_count};
 use crate::error::{ApiError, ErrorBody};
 use crate::install;
 use crate::state::AppState;
@@ -53,10 +53,7 @@ async fn status(State(state): State<AppState>) -> Result<Json<ServerStatus>, Api
         (status = 401, description = "Not signed in", body = ErrorBody),
     )
 )]
-async fn info(
-    State(state): State<AppState>,
-    _user: AuthUser,
-) -> Result<Json<ServerInfo>, ApiError> {
+async fn info(State(state): State<AppState>, _: AnySession) -> Result<Json<ServerInfo>, ApiError> {
     let unlock_key_source: String =
         sqlx::query("SELECT value FROM settings WHERE key = 'unlock_key_source'")
             .fetch_one(&state.db.pool)

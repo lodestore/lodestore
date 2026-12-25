@@ -16,8 +16,8 @@ use utoipa_axum::routes;
 
 use super::limits::{GuardError, client_ip};
 use super::{
-    AuthUser, MAX_SUBMITTED_PASSWORD_BYTES, SESSION_COOKIE, check_password, hash_password,
-    session_hash, session_password_failed, verify_password,
+    AnySession, AuthUser, MAX_SUBMITTED_PASSWORD_BYTES, SESSION_COOKIE, check_password,
+    hash_password, session_hash, session_password_failed, verify_password,
 };
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -134,7 +134,7 @@ async fn account_of(state: &AppState, user: &AuthUser) -> Result<Account, ApiErr
 )]
 async fn get_account(
     State(state): State<AppState>,
-    user: AuthUser,
+    AnySession(user): AnySession,
 ) -> Result<Json<Account>, ApiError> {
     Ok(Json(account_of(&state, &user).await?))
 }
@@ -156,7 +156,7 @@ async fn get_account(
 )]
 async fn update_account(
     State(state): State<AppState>,
-    user: AuthUser,
+    AnySession(user): AnySession,
     Json(input): Json<AccountInput>,
 ) -> Result<Json<Account>, AccountFailure> {
     let email = input
@@ -201,7 +201,7 @@ async fn change_password(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
-    user: AuthUser,
+    AnySession(user): AnySession,
     jar: CookieJar,
     Json(input): Json<PasswordChange>,
 ) -> Result<StatusCode, AccountFailure> {
@@ -321,7 +321,7 @@ async fn step_up(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
-    user: AuthUser,
+    AnySession(user): AnySession,
     jar: CookieJar,
     Json(input): Json<StepUp>,
 ) -> Result<StatusCode, AccountFailure> {

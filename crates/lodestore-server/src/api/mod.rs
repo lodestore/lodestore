@@ -19,14 +19,17 @@ use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 
+use crate::auth::access;
 use crate::error::ErrorBody;
 use crate::state::AppState;
 use crate::{
     agent_update, alerts, assets, auth, browse, catalog, demo, download, find, fleet, hosts,
-    install, jobs, maintenance, notify, policies, repos, sources, system,
+    install, jobs, maintenance, metrics, notify, policies, repos, sources, system,
 };
 
-mod docs;
+pub(crate) mod docs;
+
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(OpenApi)]
 #[openapi(
@@ -182,21 +185,45 @@ async fn json_errors(request: Request, next: Next) -> Response {
 }
 
 pub fn router(state: AppState) -> Router {
-    let (router, _) = api_router().split_for_parts();
-    let router = if state.config.demo_mode {
-        router.route_layer(axum::middleware::from_fn(demo::guard))
-    } else {
-        router
-    };
-    router
+    let demo_guard = state.config.demo_mode;
+    build(state, demo_guard)
+}
+
+/// The demo server's router without `demo::guard`, so a test sees what the
+/// role alone refuses.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn router_without_demo_guard(state: AppState) -> Router {
+    build(state, false)
+}
+
+fn build(state: AppState, demo_guard: bool) -> Router {
+    let (router, spec) = api_router().split_for_parts();
+    let router = router
         .merge(docs::routes())
         .layer(header(CACHE_CONTROL, "no-store"))
         .route("/healthz", get(|| async { "ok" }))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(60),
+            REQUEST_TIMEOUT,
         ))
-        .merge(install::router())
+        .merge(install::router());
+    let router = if state.config.demo_mode {
+        router
+    } else {
+        router.merge(metrics::routes())
+    };
+    // Every `merge` and `route` goes above this line: a route added below is unguarded.
+    let router = router.route_layer(axum::middleware::from_fn_with_state(
+        access::Ctx::new(state.clone(), &spec),
+        access::guard,
+    ));
+    let router = if demo_guard {
+        router.route_layer(axum::middleware::from_fn(demo::guard))
+    } else {
+        router
+    };
+    router
         .fallback(assets::fallback)
         .layer(header(CONTENT_SECURITY_POLICY, CSP))
         .layer(header(X_CONTENT_TYPE_OPTIONS, "nosniff"))

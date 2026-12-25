@@ -17,7 +17,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use zeroize::Zeroizing;
 
-use crate::auth::AuthUser;
+use crate::auth::tokens::{ReposRead, ReposWrite, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::maintenance::check::db::repo_checks_summary;
@@ -122,7 +122,7 @@ fn random_id() -> String {
     post,
     tag = "Repositories",
     summary = "Check storage access",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/check",
     request_body = RepositoryDraft,
     responses(
@@ -132,7 +132,7 @@ fn random_id() -> String {
 )]
 async fn check_storage(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Json(draft): Json<RepositoryDraft>,
 ) -> Result<Json<CheckResult>, ApiError> {
     let pinned = draft
@@ -185,7 +185,7 @@ async fn offer_host_key(draft: &RepositoryDraft) -> Result<CheckResult, ApiError
     post,
     tag = "Repositories",
     summary = "Start creating a repository",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/wizard",
     request_body = RepositoryDraft,
     responses(
@@ -196,7 +196,7 @@ async fn offer_host_key(draft: &RepositoryDraft) -> Result<CheckResult, ApiError
 )]
 async fn start_wizard(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Json(draft): Json<RepositoryDraft>,
 ) -> Result<Response, ApiError> {
     ensure_free_name(&state, &draft.name).await?;
@@ -263,7 +263,7 @@ async fn start_wizard(
     post,
     tag = "Repositories",
     summary = "Finish creating a repository",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/wizard/{id}/commit",
     params(("id" = String, Path, description = "Wizard id from the start response")),
     request_body = CommitRequest,
@@ -276,7 +276,7 @@ async fn start_wizard(
 )]
 async fn commit_wizard(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(req): Json<CommitRequest>,
 ) -> Result<(StatusCode, Json<RepositorySummary>), ApiError> {
@@ -439,7 +439,7 @@ const CONNECT_REFUSED: &str =
     post,
     tag = "Repositories",
     summary = "Connect an existing repository",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["repos:write"], "csrf" = [])),
     path = "/api/v1/repositories/connect",
     request_body = ConnectRequest,
     responses(
@@ -450,7 +450,7 @@ const CONNECT_REFUSED: &str =
 )]
 async fn connect_repository(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposWrite>,
     Json(req): Json<ConnectRequest>,
 ) -> Result<Response, ApiError> {
     use lodestore_format::Error as FormatError;
@@ -564,6 +564,7 @@ pub struct AgentPolicy {
     get,
     tag = "Repositories",
     summary = "Get a write-only IAM policy for agents",
+    security(("session" = ["repos:read"])),
     path = "/api/v1/agent-policy",
     params(PolicyQuery),
     responses(
@@ -572,7 +573,7 @@ pub struct AgentPolicy {
     )
 )]
 async fn agent_policy(
-    _user: AuthUser,
+    _auth: Scoped<ReposRead>,
     Query(q): Query<PolicyQuery>,
 ) -> Result<Json<AgentPolicy>, ApiError> {
     let bucket = q.bucket.as_deref().unwrap_or_default();
@@ -629,10 +630,11 @@ pub struct StoragePresetDto {
     get,
     tag = "Repositories",
     summary = "List the storage presets",
+    security(("session" = ["repos:read"])),
     path = "/api/v1/storage-presets",
     responses((status = 200, description = "The storage presets", body = Vec<StoragePresetDto>))
 )]
-async fn storage_presets(_user: AuthUser) -> Json<Vec<StoragePresetDto>> {
+async fn storage_presets(_auth: Scoped<ReposRead>) -> Json<Vec<StoragePresetDto>> {
     Json(
         STORAGE_PRESETS
             .iter()

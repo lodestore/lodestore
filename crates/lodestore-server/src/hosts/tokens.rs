@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use utoipa::ToSchema;
 
-use crate::auth::AuthUser;
+use crate::auth::tokens::{HostsEnroll, Scoped};
 use crate::db::{Db, now_ms};
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::HostStatus;
@@ -142,6 +142,7 @@ pub struct JoinTokenStatus {
     get,
     tag = "Hosts",
     summary = "Get join token status",
+    security(("session" = ["hosts:enroll"])),
     path = "/api/v1/join-tokens/{id}",
     params(("id" = String, Path, description = "Join token id")),
     responses(
@@ -151,7 +152,7 @@ pub struct JoinTokenStatus {
 )]
 pub async fn get_token(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<HostsEnroll>,
     Path(id): Path<String>,
 ) -> Result<Json<JoinTokenStatus>, ApiError> {
     let row = sqlx::query(

@@ -26,8 +26,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::AuthUser;
-use crate::auth::tokens::{Scoped, SnapshotsRead};
+use crate::auth::tokens::{CatalogWrite, ReposRead, Scoped, SnapshotsRead};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::grpc::dispatch::messages::clip;
@@ -1698,7 +1697,7 @@ fn sync_error(error: anyhow::Error) -> ApiError {
     post,
     tag = "Snapshots",
     summary = "Read new snapshots from storage",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["catalog:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/catalog/sync",
     params(("id" = String, Path, description = "Repository id")),
     responses(
@@ -1710,7 +1709,7 @@ fn sync_error(error: anyhow::Error) -> ApiError {
 )]
 async fn sync_catalog(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<CatalogWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<CatalogSyncResult>, ApiError> {
     get_repository(&state, &id)
@@ -2057,12 +2056,13 @@ async fn statuses(state: &AppState) -> anyhow::Result<Vec<CatalogStatus>> {
     get,
     tag = "Snapshots",
     summary = "Catalog rebuild status of every repository",
+    security(("session" = ["repos:read"])),
     path = "/api/v1/catalog",
     responses((status = 200, description = "Phase and progress per repository", body = Vec<CatalogStatus>))
 )]
 async fn list_catalog_status(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposRead>,
 ) -> Result<Json<Vec<CatalogStatus>>, ApiError> {
     Ok(Json(statuses(&state).await?))
 }
@@ -2071,7 +2071,7 @@ async fn list_catalog_status(
     post,
     tag = "Snapshots",
     summary = "Rebuild the catalog of a repository from storage",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["catalog:write"], "csrf" = [])),
     path = "/api/v1/repositories/{id}/catalog/rebuild",
     params(("id" = String, Path, description = "Repository id")),
     responses(
@@ -2081,7 +2081,7 @@ async fn list_catalog_status(
 )]
 async fn rebuild_catalog(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<CatalogWrite>,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<CatalogStatus>), ApiError> {
     get_repository(&state, &id)

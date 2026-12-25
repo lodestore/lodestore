@@ -15,6 +15,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::AuthUser;
+use super::access::{Access, Right, SessionScope, UNDECLARED};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -121,57 +122,61 @@ impl Scope {
     }
 }
 
+/// The rights of a route, any one of which opens it.
 pub trait ScopeName {
-    const SCOPES: &'static [Scope];
-    const NAME: &'static str;
+    const RIGHTS: &'static [Right];
 }
 
 macro_rules! scope_markers {
-    ($($marker:ident => $scope:ident),* $(,)?) => {
+    ($($marker:ident => [$($right:expr),+]),* $(,)?) => {
         $(
             pub struct $marker;
             impl ScopeName for $marker {
-                const SCOPES: &'static [Scope] = &[Scope::$scope];
-                const NAME: &'static str = Scope::$scope.as_str();
+                const RIGHTS: &'static [Right] = &[$($right),+];
             }
         )*
     };
 }
 
 scope_markers! {
-    HostsRead => HostsRead,
-    HostsWrite => HostsWrite,
-    AlertsWrite => AlertsWrite,
-    AgentsUpdate => AgentsUpdate,
-    PoliciesRead => PoliciesRead,
-    PoliciesWrite => PoliciesWrite,
-    JobsRead => JobsRead,
-    JobsRun => JobsRun,
-    MetricsRead => MetricsRead,
-    SnapshotsRead => SnapshotsRead,
-    SnapshotsDelete => SnapshotsDelete,
-    RestoreDownload => RestoreDownload,
-}
-
-pub struct RestoreWrite;
-
-impl ScopeName for RestoreWrite {
-    const SCOPES: &'static [Scope] = &[Scope::RestoreHost, Scope::RestoreInPlace];
-    const NAME: &'static str = "restore:host or restore:in-place";
-}
-
-pub struct RestoreGuestWrite;
-
-impl ScopeName for RestoreGuestWrite {
-    const SCOPES: &'static [Scope] = &[Scope::RestoreGuest, Scope::RestoreGuestInPlace];
-    const NAME: &'static str = "restore:guest or restore:guest-in-place";
-}
-
-pub struct RestoreDbWrite;
-
-impl ScopeName for RestoreDbWrite {
-    const SCOPES: &'static [Scope] = &[Scope::RestoreDb, Scope::RestoreDbInPlace];
-    const NAME: &'static str = "restore:db or restore:db-in-place";
+    HostsRead => [Right::Token(Scope::HostsRead)],
+    HostsWrite => [Right::Token(Scope::HostsWrite)],
+    AlertsWrite => [Right::Token(Scope::AlertsWrite)],
+    AgentsUpdate => [Right::Token(Scope::AgentsUpdate)],
+    PoliciesRead => [Right::Token(Scope::PoliciesRead)],
+    PoliciesWrite => [Right::Token(Scope::PoliciesWrite)],
+    JobsRead => [Right::Token(Scope::JobsRead)],
+    JobsRun => [Right::Token(Scope::JobsRun)],
+    MetricsRead => [Right::Token(Scope::MetricsRead)],
+    SnapshotsRead => [Right::Token(Scope::SnapshotsRead)],
+    SnapshotsDelete => [Right::Token(Scope::SnapshotsDelete)],
+    RestoreDownload => [Right::Token(Scope::RestoreDownload)],
+    ReposRead => [Right::Session(SessionScope::ReposRead)],
+    ReposWrite => [Right::Session(SessionScope::ReposWrite)],
+    CatalogWrite => [Right::Session(SessionScope::CatalogWrite)],
+    SettingsRead => [Right::Session(SessionScope::SettingsRead)],
+    SettingsWrite => [Right::Session(SessionScope::SettingsWrite)],
+    TokensWrite => [Right::Session(SessionScope::TokensWrite)],
+    HostsEnroll => [Right::Session(SessionScope::HostsEnroll)],
+    TokensRead => [Right::Session(SessionScope::TokensRead)],
+    RestoreWrite => [
+        Right::Token(Scope::RestoreHost),
+        Right::Token(Scope::RestoreInPlace)
+    ],
+    RestoreGuestWrite => [
+        Right::Token(Scope::RestoreGuest),
+        Right::Token(Scope::RestoreGuestInPlace)
+    ],
+    RestoreGuestPreview => [
+        Right::Session(SessionScope::RestorePreview),
+        Right::Token(Scope::RestoreGuest),
+        Right::Token(Scope::RestoreGuestInPlace)
+    ],
+    RestoreDb => [Right::Token(Scope::RestoreDb)],
+    RestoreDbWrite => [
+        Right::Token(Scope::RestoreDb),
+        Right::Token(Scope::RestoreDbInPlace)
+    ],
 }
 
 #[derive(Debug, Clone)]
@@ -186,35 +191,50 @@ pub enum Principal {
 
 pub struct Scoped<S: ScopeName>(Principal, PhantomData<S>);
 
+impl Principal {
+    /// A session holds what its role allows, a token what it was issued with.
+    pub fn allows(&self, right: Right) -> bool {
+        match self {
+            Principal::Session(user) => user.role.allows(right),
+            Principal::Token { scopes, .. } => {
+                matches!(right, Right::Token(scope) if scopes.contains(&scope))
+            }
+        }
+    }
+}
+
 impl<S: ScopeName> Scoped<S> {
     pub fn principal(&self) -> &Principal {
         &self.0
     }
 
+    /// A right the request body asks for on top of the route's own.
     pub fn require_also(
         &self,
         scope: Scope,
         purpose: impl Into<Cow<'static, str>>,
     ) -> Result<(), ApiError> {
-        match &self.0 {
-            Principal::Token { scopes, .. } if !scopes.contains(&scope) => {
-                Err(ApiError::MissingScopeFor(scope.as_str(), purpose.into()))
-            }
-            _ => Ok(()),
+        if self.0.allows(Right::Token(scope)) {
+            return Ok(());
         }
+        let (scope, purpose) = (scope.as_str(), purpose.into());
+        Err(ApiError::Forbidden(match &self.0 {
+            Principal::Session(_) => {
+                format!("Your role does not include the {scope} scope, needed to {purpose}.")
+            }
+            Principal::Token { .. } => format!("The token needs the {scope} scope to {purpose}."),
+        }))
     }
 
-    /// A token needs `scope`; a session needs the password entered in the
-    /// last 15 minutes. Use it where a session would otherwise pass unchecked.
+    /// `require_also`, then `require_step_up`. The scope goes first, so nobody
+    /// is asked for a password for an action they may not take.
     pub fn require_also_or_step_up(
         &self,
         scope: Scope,
         purpose: impl Into<Cow<'static, str>>,
     ) -> Result<(), ApiError> {
-        match &self.0 {
-            Principal::Session(user) => super::require_recent_password(user),
-            Principal::Token { .. } => self.require_also(scope, purpose),
-        }
+        self.require_also(scope, purpose)?;
+        self.require_step_up()
     }
 
     /// A session needs the password entered in the last 15 minutes; a token
@@ -234,11 +254,12 @@ impl<S: ScopeName> Scoped<S> {
     }
 }
 
-async fn verify_token(
+/// The token behind `secret`, if `access` admits it. A refusal is not
+/// recorded as a use of the token.
+pub(crate) async fn verify_token(
     state: &AppState,
     secret: &str,
-    needed: &[Scope],
-    name: &'static str,
+    access: &Access,
 ) -> Result<Principal, ApiError> {
     if !secret.starts_with(TOKEN_PREFIX) {
         return Err(ApiError::Unauthorized);
@@ -254,16 +275,12 @@ async fn verify_token(
     .await?
     .ok_or(ApiError::Unauthorized)?;
     let id: String = row.try_get("id")?;
-    let stored: Vec<serde_json::Value> =
-        serde_json::from_str(&row.try_get::<String, _>("scopes_json")?)
-            .map_err(|e| ApiError::Internal(e.into()))?;
-    let scopes: Vec<Scope> = stored
-        .into_iter()
-        .filter_map(|s| serde_json::from_value(s).ok())
-        .collect();
-    if !needed.iter().any(|n| scopes.contains(n)) {
-        return Err(ApiError::MissingScope(name));
-    }
+    let principal = Principal::Token {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)?,
+    };
+    access.check(&principal)?;
     let last_used_at: Option<i64> = row.try_get("last_used_at")?;
     if last_used_at.is_none_or(|t| now - t >= LAST_USED_TOUCH_MS)
         && let Err(error) = sqlx::query("UPDATE api_tokens SET last_used_at = $1 WHERE id = $2")
@@ -274,21 +291,32 @@ async fn verify_token(
     {
         tracing::warn!(%error, "recording the last use of an API token failed");
     }
-    Ok(Principal::Token {
-        id,
-        name: row.try_get("name")?,
-        scopes,
-    })
+    Ok(principal)
 }
 
+/// The scopes stored with a token. A name this version does not know, or one
+/// no token may hold, grants nothing and is not shown.
+fn parse_scopes(stored: &str) -> Result<Vec<Scope>, ApiError> {
+    let stored: Vec<serde_json::Value> =
+        serde_json::from_str(stored).map_err(|e| ApiError::Internal(e.into()))?;
+    Ok(stored
+        .into_iter()
+        .filter_map(|s| serde_json::from_value(s).ok())
+        .collect())
+}
+
+/// `access::guard` authenticates; this only reads what it left and checks the
+/// handler's own rights again, so a route the guard missed stays closed.
 impl<S: ScopeName> FromRequestParts<AppState> for Scoped<S> {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let principal = match super::bearer_secret(&parts.headers) {
-            Some(secret) => verify_token(state, secret, S::SCOPES, S::NAME).await?,
-            None => Principal::Session(AuthUser::from_request_parts(parts, state).await?),
-        };
+    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, ApiError> {
+        let principal = parts
+            .extensions
+            .get::<Principal>()
+            .cloned()
+            .ok_or_else(|| ApiError::Forbidden(UNDECLARED.into()))?;
+        Access::Needs(S::RIGHTS.to_vec()).check(&principal)?;
         Ok(Scoped(principal, PhantomData))
     }
 }
@@ -342,8 +370,7 @@ fn item_from_row(row: &AnyRow) -> Result<ApiTokenItem, ApiError> {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         prefix: row.try_get("prefix")?,
-        scopes: serde_json::from_str(&row.try_get::<String, _>("scopes_json")?)
-            .map_err(|e| ApiError::Internal(e.into()))?,
+        scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)?,
         created_at: row.try_get("created_at")?,
         expires_at: row.try_get("expires_at")?,
         last_used_at: row.try_get("last_used_at")?,
@@ -356,17 +383,18 @@ fn item_from_row(row: &AnyRow) -> Result<ApiTokenItem, ApiError> {
     get,
     tag = "Tokens",
     summary = "List API tokens",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["tokens:read"], "csrf" = [])),
     path = "/api/v1/tokens",
     params(TokensQuery),
     responses(
         (status = 200, description = "Tokens, newest first; the secret is never shown again", body = Vec<ApiTokenItem>),
         (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "An API token cannot hold the `tokens:read` scope", body = ErrorBody),
     )
 )]
 async fn list_tokens(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<TokensRead>,
     Query(query): Query<TokensQuery>,
 ) -> Result<Json<Vec<ApiTokenItem>>, ApiError> {
     let filter = match query.state {
@@ -389,7 +417,7 @@ async fn list_tokens(
     post,
     tag = "Tokens",
     summary = "Create an API token",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["tokens:write"], "csrf" = [])),
     path = "/api/v1/tokens",
     request_body = NewToken,
     responses(
@@ -400,10 +428,10 @@ async fn list_tokens(
 )]
 async fn create_token(
     State(state): State<AppState>,
-    user: AuthUser,
+    auth: Scoped<TokensWrite>,
     Json(input): Json<NewToken>,
 ) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
-    super::require_recent_password(&user)?;
+    auth.require_step_up()?;
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Err(ApiError::Validation("Enter a name for the token.".into()));
@@ -439,7 +467,7 @@ async fn create_token(
         expires_at,
         last_used_at: None,
         revoked_at: None,
-        created_by: user.username,
+        created_by: auth.actor(),
     };
     sqlx::query(
         "INSERT INTO api_tokens (id, name, prefix, token_hash, scopes_json, created_by, \
@@ -462,7 +490,7 @@ async fn create_token(
     post,
     tag = "Tokens",
     summary = "Revoke an API token",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["tokens:write"], "csrf" = [])),
     path = "/api/v1/tokens/{id}/revoke",
     params(("id" = String, Path, description = "Token id")),
     responses(
@@ -472,7 +500,7 @@ async fn create_token(
 )]
 async fn revoke_token(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<TokensWrite>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let revoked =
@@ -503,6 +531,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::access::Role;
 
     #[test]
     fn metrics_scope_round_trips() {
@@ -537,11 +566,83 @@ mod tests {
                 serde_json::from_str::<Scope>(&format!("\"{name}\"")).unwrap(),
                 scope
             );
-            assert!(!<RestoreWrite as ScopeName>::SCOPES.contains(&scope));
+            assert!(!<RestoreWrite as ScopeName>::RIGHTS.contains(&Right::Token(scope)));
         }
         assert_eq!(
-            <RestoreWrite as ScopeName>::SCOPES,
-            &[Scope::RestoreHost, Scope::RestoreInPlace]
+            <RestoreWrite as ScopeName>::RIGHTS,
+            &[
+                Right::Token(Scope::RestoreHost),
+                Right::Token(Scope::RestoreInPlace)
+            ]
         );
+    }
+
+    fn session(role: Role, authenticated_at: Option<i64>) -> Scoped<RestoreWrite> {
+        let user = AuthUser {
+            user_id: "u".into(),
+            username: "admin".into(),
+            csrf_token: String::new(),
+            role,
+            authenticated_at,
+        };
+        Scoped(Principal::Session(user), PhantomData)
+    }
+
+    fn token(scopes: &[Scope]) -> Scoped<RestoreWrite> {
+        let principal = Principal::Token {
+            id: "t".into(),
+            name: "ci".into(),
+            scopes: scopes.to_vec(),
+        };
+        Scoped(principal, PhantomData)
+    }
+
+    fn refusal(result: Result<(), ApiError>) -> String {
+        match result {
+            Err(ApiError::Forbidden(text)) => text,
+            other => panic!("expected a scope refusal, got {other:?}"),
+        }
+    }
+
+    const STALE: Option<i64> = Some(0);
+
+    #[test]
+    fn second_scope_is_checked_for_a_session() {
+        let demo = session(Role::Demo, Some(now_ms()));
+        assert_eq!(
+            refusal(demo.require_also(Scope::RestoreInPlace, "restore in place")),
+            "Your role does not include the restore:in-place scope, needed to restore in place."
+        );
+        let admin = session(Role::Admin, STALE);
+        assert!(
+            admin
+                .require_also(Scope::RestoreInPlace, "restore in place")
+                .is_ok()
+        );
+        assert_eq!(
+            refusal(token(&[]).require_also(Scope::RestoreInPlace, "restore in place")),
+            "The token needs the restore:in-place scope to restore in place."
+        );
+    }
+
+    #[test]
+    fn the_scope_comes_before_the_password() {
+        let check = |auth: Scoped<RestoreWrite>| {
+            auth.require_also_or_step_up(Scope::RestoreInPlace, "restore in place")
+        };
+        assert_eq!(
+            refusal(check(session(Role::Demo, STALE))),
+            "Your role does not include the restore:in-place scope, needed to restore in place."
+        );
+        assert!(matches!(
+            check(session(Role::Admin, STALE)),
+            Err(ApiError::StepUpRequired)
+        ));
+        assert!(check(session(Role::Admin, Some(now_ms()))).is_ok());
+        assert_eq!(
+            refusal(check(token(&[]))),
+            "The token needs the restore:in-place scope to restore in place."
+        );
+        assert!(check(token(&[Scope::RestoreInPlace])).is_ok());
     }
 }

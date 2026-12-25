@@ -60,11 +60,19 @@ pub struct ServerHandle {
     state: AppState,
     stop: CancellationToken,
     tasks: Vec<JoinHandle<anyhow::Result<()>>>,
+    #[cfg(feature = "test-hooks")]
+    router: axum::Router,
 }
 
 impl ServerHandle {
     pub fn state(&self) -> &AppState {
         &self.state
+    }
+
+    /// The REST router handed to the listener.
+    #[cfg(feature = "test-hooks")]
+    pub fn router(&self) -> axum::Router {
+        self.router.clone()
     }
 
     pub async fn shutdown(self) {
@@ -150,13 +158,8 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
         .transpose()?;
 
     let router = api::router(state.clone());
-    let router = if state.config.demo_mode {
-        router
-    } else {
-        router.merge(metrics::router(state.clone()))
-    };
     let rest_stop = stop.clone();
-    let rest = tokio::spawn(serve::serve_http(listeners.rest, router, rest_stop));
+    let rest = tokio::spawn(serve::serve_http(listeners.rest, router.clone(), rest_stop));
     let grpc = tokio::spawn(grpc::serve(state.clone(), listeners.grpc, stop.clone()));
     let janitor = tokio::spawn(auth::session_janitor(state.clone(), stop.clone()));
     let catalog = tokio::spawn(catalog::sync_loop(state.clone(), stop.clone()));
@@ -207,5 +210,7 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
         state,
         stop,
         tasks,
+        #[cfg(feature = "test-hooks")]
+        router,
     })
 }

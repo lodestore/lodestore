@@ -2,13 +2,14 @@ use crate::common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{Backend, TestServer, backends};
+use common::{Backend, TestServer, backends, concrete};
 use data_encoding::BASE64URL_NOPAD;
 use lodestore_agent::{NetOptions, connect, tls};
 use lodestore_proto::PROTOCOL_VERSION;
 use lodestore_proto::agent::v1::enrollment_client::EnrollmentClient;
 use lodestore_proto::agent::v1::{EnrollRequest, GetTrustAnchorRequest, Versions};
-use reqwest::{Client, Response};
+use lodestore_server::auth::access::{Access, Table};
+use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
 use sqlx::Row;
 use tonic::transport::Channel;
@@ -647,35 +648,94 @@ async fn rest_csrf_required() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rest_csrf_required_for_account_and_channels() {
+async fn rest_csrf_required_on_every_change() {
+    let table = Table::from_spec(&lodestore_server::api::openapi());
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
         let (client, base) = (Client::new(), ts.rest_url());
         let (cookie, _) = sign_in(&client, &base).await;
         let name = backend.name();
 
-        for (method, path) in [
-            ("PUT", "/api/v1/account"),
-            ("POST", "/api/v1/account/password"),
-            ("POST", "/api/v1/notifications/channels"),
-            ("POST", "/api/v1/notifications/channels/test"),
-            ("PUT", "/api/v1/notifications/channels/nope"),
-            ("DELETE", "/api/v1/notifications/channels/nope"),
-        ] {
-            let missing = client
-                .request(method.parse().unwrap(), format!("{base}{path}"))
-                .header("cookie", &cookie)
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(missing.status(), 403, "{method} {path} [{name}]");
-            assert_eq!(error_code(missing).await, "csrf", "{method} {path}");
+        let mut checked = Vec::new();
+        for (method, path, access) in table.entries() {
+            if *method == Method::GET || *access == Access::Public {
+                continue;
+            }
+            for wrong in [None, Some("not-the-token")] {
+                let mut request = client
+                    .request(method.clone(), format!("{base}{}", concrete(path)))
+                    .header("cookie", &cookie)
+                    .json(&json!({}));
+                if let Some(value) = wrong {
+                    request = request.header("x-csrf-token", value);
+                }
+                let refused = request.send().await.unwrap();
+                let context = format!("{method} {path} {wrong:?} [{name}]");
+                assert_eq!(refused.status(), 403, "{context}");
+                assert_eq!(error_code(refused).await, "csrf", "{context}");
+            }
+            checked.push(format!("{method} {path}"));
+        }
+        for part in ["agent-key", "host-key", "agent-options"] {
+            let route = format!("PUT /api/v1/repositories/{{id}}/{part}");
+            assert!(checked.contains(&route), "{route} [{name}]");
         }
 
         let anonymous = get(&client, &base, "/api/v1/account", None).await;
         assert_eq!(anonymous.status(), 401, "[{name}]");
         assert_eq!(error_code(anonymous).await, "unauthorized");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_undeclared_method_is_refused() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let (client, base) = (Client::new(), ts.rest_url());
+        let (cookie, csrf) = sign_in(&client, &base).await;
+        let token = ts.issue_token(&["jobs:read"]).await;
+        let name = backend.name();
+
+        for (method, path) in [
+            (Method::PATCH, "/api/v1/jobs"),
+            (Method::OPTIONS, "/api/v1/jobs"),
+            (Method::DELETE, "/healthz"),
+        ] {
+            let request = || client.request(method.clone(), format!("{base}{path}"));
+            let admin = request()
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf);
+            for (who, request) in [
+                ("admin", admin),
+                ("token", request().bearer_auth(&token)),
+                ("anonymous", request()),
+            ] {
+                let refused = request.send().await.unwrap();
+                let context = format!("{method} {path} {who} [{name}]");
+                assert_eq!(refused.status(), 403, "{context}");
+                assert_eq!(refused.headers()["cache-control"], "no-store", "{context}");
+                let body: Value = refused.json().await.unwrap();
+                assert_eq!(body["code"], "forbidden", "{context}");
+                assert_eq!(
+                    body["message"], "This request is not available.",
+                    "{context}"
+                );
+            }
+        }
+
+        let head = client
+            .head(format!("{base}/api/v1/jobs"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200, "[{name}]");
+        let unknown = get(&client, &base, "/api/v1/nope", None).await;
+        assert_eq!(unknown.status(), 404, "[{name}]");
+        let ui = get(&client, &base, "/", None).await;
+        let served = if cfg!(feature = "embed-ui") { 200 } else { 404 };
+        assert_eq!(ui.status(), served, "[{name}]");
         ts.stop().await;
     }
 }

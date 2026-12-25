@@ -5,14 +5,15 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 
-use crate::auth::AuthUser;
+use crate::auth::AnySession;
 use crate::state::AppState;
 
-const BUNDLE_PATH: &str = "/api/docs/scalar-1.74.0.js";
+pub(crate) const PAGE_PATH: &str = "/api/docs";
+pub(crate) const BUNDLE_PATH: &str = "/api/docs/scalar-1.74.0.js";
 const BUNDLE: &[u8] = include_bytes!("../../assets/scalar/standalone-1.74.0.js");
-const INIT_PATH: &str = "/api/docs/init.js";
+pub(crate) const INIT_PATH: &str = "/api/docs/init.js";
 const INIT: &str = include_str!("docs-init.js");
-const SPEC_PATH: &str = "/api/v1/openapi.json";
+pub(crate) const SPEC_PATH: &str = "/api/v1/openapi.json";
 
 const CONFIGURATION: &str = r#"{"withDefaultFonts":false,"telemetry":false,"hideTestRequestButton":true,"hideClientButton":true,"showDeveloperTools":"never","hideDarkModeToggle":true,"agent":{"disabled":true},"mcp":{"disabled":true}}"#;
 
@@ -41,10 +42,10 @@ fn spec() -> &'static str {
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/docs", get(|_: AuthUser| async { Html(page()) }))
+        .route(PAGE_PATH, get(|_: AnySession| async { Html(page()) }))
         .route(
             BUNDLE_PATH,
-            get(|_: AuthUser| async {
+            get(|_: AnySession| async {
                 (
                     [
                         (CONTENT_TYPE, "text/javascript; charset=utf-8"),
@@ -57,13 +58,13 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             INIT_PATH,
-            get(|_: AuthUser| async {
+            get(|_: AnySession| async {
                 ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], INIT).into_response()
             }),
         )
         .route(
             SPEC_PATH,
-            get(|_: AuthUser| async {
+            get(|_: AnySession| async {
                 ([(CONTENT_TYPE, "application/json")], spec()).into_response()
             }),
         )

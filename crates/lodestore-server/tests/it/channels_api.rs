@@ -370,26 +370,30 @@ async fn channels_api_session_only() {
         let base = ts.rest_url();
         let body = webhook("hook", "http://127.0.0.1:1/x", None);
 
-        let list = client
-            .get(format!("{base}{CHANNELS}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(list.status(), 401, "[{}]", backend.name());
-        let create = client
-            .post(format!("{base}{CHANNELS}"))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(create.status(), 401);
-        let test = client
-            .post(format!("{base}{CHANNELS}/test"))
-            .json(&json!({ "channel": body }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(test.status(), 401);
+        for (request, scope) in [
+            (client.get(format!("{base}{CHANNELS}")), "settings:read"),
+            (
+                client.post(format!("{base}{CHANNELS}")).json(&body),
+                "settings:write",
+            ),
+            (
+                client
+                    .post(format!("{base}{CHANNELS}/test"))
+                    .json(&json!({ "channel": body })),
+                "settings:write",
+            ),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 403, "[{}] {scope}", backend.name());
+            let refused: Value = response.json().await.unwrap();
+            assert_eq!(refused["code"], "forbidden");
+            assert_eq!(
+                refused["message"],
+                format!("An API token cannot hold the {scope} scope. Sign in to do this.")
+            );
+        }
+        let anonymous = reqwest::get(format!("{base}{CHANNELS}")).await.unwrap();
+        assert_eq!(anonymous.status(), 401, "[{}]", backend.name());
         let rest = Rest::new(&ts).await;
         let (_, list, _) = rest.get(CHANNELS).await;
         assert!(list.as_array().unwrap().is_empty());

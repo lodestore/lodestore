@@ -22,8 +22,8 @@ use crate::alerts::model::{
     AlertType, CERT_DAYS_KEY, CERT_DAYS_MAX, OFFLINE_AFTER_CEILING, OFFLINE_AFTER_FLOOR,
     OFFLINE_AFTER_KEY, load_thresholds,
 };
-use crate::auth::AuthUser;
 use crate::auth::account::admin_email;
+use crate::auth::tokens::{Scoped, SettingsRead, SettingsWrite};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::maintenance::gc::api::FieldError;
@@ -475,7 +475,7 @@ fn name_taken_error() -> ChannelFailure {
     summary = "List the notification channels",
     description = "Channels created here and channels defined in the server configuration. \
         Secrets are never returned; `secret_set` says whether one is stored.",
-    security(("session" = [])),
+    security(("session" = ["settings:read"])),
     path = "/api/v1/notifications/channels",
     responses(
         (status = 200, description = "The channels by name", body = Vec<ChannelDto>),
@@ -484,7 +484,7 @@ fn name_taken_error() -> ChannelFailure {
 )]
 async fn list_channels(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsRead>,
 ) -> Result<Json<Vec<ChannelDto>>, ApiError> {
     let rows = sqlx::query(select!("ORDER BY name"))
         .fetch_all(&state.db.pool)
@@ -501,7 +501,7 @@ async fn list_channels(
     tag = "Notifications",
     operation_id = "create_channel",
     summary = "Add a notification channel",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["settings:write"], "csrf" = [])),
     path = "/api/v1/notifications/channels",
     request_body = ChannelInput,
     responses(
@@ -512,7 +512,7 @@ async fn list_channels(
 )]
 async fn create_channel(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsWrite>,
     Json(input): Json<ChannelInput>,
 ) -> Result<(StatusCode, Json<ChannelDto>), ChannelFailure> {
     let admin = admin_email(&state).await?.is_some();
@@ -556,7 +556,7 @@ async fn create_channel(
     tag = "Notifications",
     operation_id = "get_channel",
     summary = "Get a notification channel",
-    security(("session" = [])),
+    security(("session" = ["settings:read"])),
     path = "/api/v1/notifications/channels/{id}",
     params(("id" = String, Path, description = "Channel id")),
     responses(
@@ -567,7 +567,7 @@ async fn create_channel(
 )]
 async fn get_channel(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsRead>,
     Path(id): Path<String>,
 ) -> Result<Json<ChannelDto>, ApiError> {
     Ok(Json(channel_dto(&state, &id).await?))
@@ -595,7 +595,7 @@ async fn record_test(state: &AppState, id: &str, error: Option<&str>) -> Result<
     description = "Tests a saved channel (`channel_id`) or a form draft (`channel`) without \
         saving it. The stored secret is reused only while the address stays the same. A failed \
         delivery answers 200 with `ok: false` and the error.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["settings:write"], "csrf" = [])),
     path = "/api/v1/notifications/channels/test",
     request_body = ChannelTestInput,
     responses(
@@ -607,7 +607,7 @@ async fn record_test(state: &AppState, id: &str, error: Option<&str>) -> Result<
 )]
 async fn test_channel(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsWrite>,
     Json(input): Json<ChannelTestInput>,
 ) -> Result<Json<ChannelTestResult>, ChannelFailure> {
     let saved = match &input.channel_id {
@@ -707,7 +707,7 @@ async fn stored(state: &AppState, id: &str) -> Result<Stored, ApiError> {
     summary = "Change a notification channel",
     description = "The type cannot change. Without a `secret` the stored one stays while the \
         address stays the same. Channels from the server configuration answer 409.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["settings:write"], "csrf" = [])),
     path = "/api/v1/notifications/channels/{id}",
     params(("id" = String, Path, description = "Channel id")),
     request_body = ChannelInput,
@@ -721,7 +721,7 @@ async fn stored(state: &AppState, id: &str) -> Result<Stored, ApiError> {
 )]
 async fn update_channel(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsWrite>,
     Path(id): Path<String>,
     Json(input): Json<ChannelInput>,
 ) -> Result<Json<ChannelDto>, ChannelFailure> {
@@ -789,7 +789,7 @@ async fn update_channel(
     summary = "Delete a notification channel",
     description = "Its pending and past deliveries go with it. Channels from the server \
         configuration answer 409.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["settings:write"], "csrf" = [])),
     path = "/api/v1/notifications/channels/{id}",
     params(("id" = String, Path, description = "Channel id")),
     responses(
@@ -801,7 +801,7 @@ async fn update_channel(
 )]
 async fn delete_channel(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsWrite>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let current = stored(&state, &id).await?;
@@ -841,7 +841,7 @@ fn thresholds_dto(offline_after: std::time::Duration, cert_days: u32) -> AlertTh
     tag = "Notifications",
     operation_id = "get_alert_thresholds",
     summary = "Get the alert thresholds",
-    security(("session" = [])),
+    security(("session" = ["settings:read"])),
     path = "/api/v1/notifications/thresholds",
     responses(
         (status = 200, description = "The thresholds in force", body = AlertThresholds),
@@ -850,7 +850,7 @@ fn thresholds_dto(offline_after: std::time::Duration, cert_days: u32) -> AlertTh
 )]
 async fn get_alert_thresholds(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsRead>,
 ) -> Result<Json<AlertThresholds>, ApiError> {
     let t = load_thresholds(&state).await?;
     Ok(Json(thresholds_dto(t.offline_after, t.cert_days)))
@@ -862,7 +862,7 @@ async fn get_alert_thresholds(
     operation_id = "put_alert_thresholds",
     summary = "Change the alert thresholds",
     description = "Takes effect from the next alert evaluation.",
-    security(("session" = [], "csrf" = [])),
+    security(("session" = ["settings:write"], "csrf" = [])),
     path = "/api/v1/notifications/thresholds",
     request_body = AlertThresholdsInput,
     responses(
@@ -873,7 +873,7 @@ async fn get_alert_thresholds(
 )]
 async fn put_alert_thresholds(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<SettingsWrite>,
     Json(input): Json<AlertThresholdsInput>,
 ) -> Result<Json<AlertThresholds>, ChannelFailure> {
     let mut errors = Vec::new();

@@ -203,22 +203,33 @@ async fn account_session_only() {
             .await;
         let client = bearer_client(&token);
 
-        let response = client.get(account_url(&ts, "")).send().await.unwrap();
-        assert_eq!(response.status(), 401, "[{}]", backend.name());
-        let response = client
-            .put(account_url(&ts, ""))
-            .json(&json!({ "email": "ops@example.com" }))
+        for request in [
+            client.get(account_url(&ts, "")),
+            client
+                .put(account_url(&ts, ""))
+                .json(&json!({ "email": "ops@example.com" })),
+            client
+                .post(account_url(&ts, "/password"))
+                .json(&json!({ "current_password": ADMIN_PASSWORD, "new_password": NEW_PASSWORD })),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 403, "[{}]", backend.name());
+            let refused: Value = response.json().await.unwrap();
+            assert_eq!(refused["code"], "forbidden");
+            assert_eq!(
+                refused["message"],
+                "An API token cannot be used here. Sign in to do this."
+            );
+        }
+        let anonymous = reqwest::get(account_url(&ts, "")).await.unwrap();
+        assert_eq!(anonymous.status(), 401, "[{}]", backend.name());
+        let still_the_old_one = reqwest::Client::new()
+            .post(format!("{}/api/v1/auth/login", ts.rest_url()))
+            .json(&json!({ "username": "admin", "password": ADMIN_PASSWORD }))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 401);
-        let response = client
-            .post(account_url(&ts, "/password"))
-            .json(&json!({ "current_password": ADMIN_PASSWORD, "new_password": NEW_PASSWORD }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 401);
+        assert_eq!(still_the_old_one.status(), 204, "[{}]", backend.name());
         assert_eq!(
             lodestore_server::auth::account::admin_email(ts.state())
                 .await

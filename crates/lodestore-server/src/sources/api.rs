@@ -684,5 +684,7 @@ pub(crate) async fn source_options(
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(host_sources, source_options))
+    OpenApiRouter::new()
+        .routes(routes!(host_sources))
+        .routes(routes!(source_options))
 }

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -79,24 +80,42 @@ pub const ALLOWED: &[(&str, &str)] = &[
     ("GET", "/api/v1/notifications/thresholds"),
 ];
 
-/// Default-deny by (method, route template): anything not listed in
-/// [`ALLOWED`] is refused, including HEAD, OPTIONS and wrong methods.
+/// Routes outside the OpenAPI document, served in the demo as anywhere else.
+const OUTSIDE_API: &[&str] = &[
+    "/healthz",
+    "/install.sh",
+    "/install/agent/{name}",
+    "/api/docs",
+    "/api/docs/scalar-1.74.0.js",
+    "/api/docs/init.js",
+    "/api/v1/openapi.json",
+];
+
+/// An answer of [`guard`] itself, which no inner layer marks.
+fn answer(response: impl IntoResponse) -> Response {
+    ([(CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+/// Default-deny by (method, route template): anything in neither [`ALLOWED`]
+/// nor [`OUTSIDE_API`] is refused, including HEAD, OPTIONS and wrong methods.
 pub async fn guard(request: Request, next: Next) -> Response {
-    if bearer_secret(request.headers()).is_some() {
-        return ApiError::DemoMode.into_response();
-    }
-    let Some(template) = request.extensions().get::<MatchedPath>() else {
-        return ApiError::DemoMode.into_response();
+    let template = request.extensions().get::<MatchedPath>();
+    let Some(template) = template.map(MatchedPath::as_str) else {
+        return answer(ApiError::DemoMode);
     };
-    let method = request.method();
-    if !ALLOWED
-        .iter()
-        .any(|(m, path)| *m == method.as_str() && *path == template.as_str())
-    {
-        return ApiError::DemoMode.into_response();
+    if OUTSIDE_API.contains(&template) {
+        return next.run(request).await;
     }
-    if method == Method::GET && template.as_str() == CHANNELS {
-        return Json(Vec::<()>::new()).into_response();
+    let method = request.method();
+    if bearer_secret(request.headers()).is_some()
+        || !ALLOWED
+            .iter()
+            .any(|(m, path)| *m == method.as_str() && *path == template)
+    {
+        return answer(ApiError::DemoMode);
+    }
+    if method == Method::GET && template == CHANNELS {
+        return answer(Json(Vec::<()>::new()));
     }
     next.run(request).await
 }
@@ -142,7 +161,7 @@ pub async fn reset_sessions_on_mode_change(state: &AppState) -> Result<(), sqlx:
     tag = "Auth",
     summary = "Sign in to the public demo",
     description = "Only exists on a server started with `demo_mode`; elsewhere it answers 404. \
-        Signs in as the administrator without a password for one hour.",
+        Opens a visitor's read-only session for one hour, without a password.",
     security(()),
     path = "/api/v1/auth/demo",
     responses(

@@ -16,7 +16,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::AuthUser;
+use crate::auth::tokens::{ReposRead, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::maintenance::check::ChecksSummary;
@@ -240,12 +240,13 @@ pub(crate) async fn unlock_with_server_slot(access: &db::ServerAccess) -> anyhow
     get,
     tag = "Repositories",
     summary = "List repositories",
+    security(("session" = ["repos:read"])),
     path = "/api/v1/repositories",
     responses((status = 200, description = "All repositories", body = Vec<RepositorySummary>))
 )]
 async fn list_repositories(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposRead>,
 ) -> Result<Json<Vec<RepositorySummary>>, ApiError> {
     let rows = db::list_repositories(&state).await?;
     let hosts = db::active_hosts(&state).await?;
@@ -269,6 +270,7 @@ async fn list_repositories(
     get,
     tag = "Repositories",
     summary = "Get a repository",
+    security(("session" = ["repos:read"])),
     path = "/api/v1/repositories/{id}",
     params(("id" = String, Path, description = "Repository id")),
     responses(
@@ -278,7 +280,7 @@ async fn list_repositories(
 )]
 async fn get_repository(
     State(state): State<AppState>,
-    _user: AuthUser,
+    _auth: Scoped<ReposRead>,
     Path(id): Path<String>,
 ) -> Result<Json<RepositoryDetail>, ApiError> {
     let row = db::find_repository(&state, &id)
