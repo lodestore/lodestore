@@ -128,22 +128,25 @@ fn random_id() -> String {
     responses(
         (status = 200, description = "Capability checks of the storage", body = CheckResult),
         (status = 422, description = "The location or keys are malformed", body = ErrorBody),
+        (status = 429, description = "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds", body = ErrorBody),
     )
 )]
 async fn check_storage(
     State(state): State<AppState>,
-    _auth: Scoped<ReposWrite>,
+    auth: Scoped<ReposWrite>,
     Json(draft): Json<RepositoryDraft>,
 ) -> Result<Json<CheckResult>, ApiError> {
+    let session = &auth.session()?.id_hash;
     let pinned = draft
         .location
         .options
         .get("host_key")
         .is_some_and(|k| !k.trim().is_empty());
     if draft.location.backend == "sftp" && !pinned {
-        return offer_host_key(&draft).await.map(Json);
+        return offer_host_key(&state, session, &draft).await.map(Json);
     }
     let opened = open_new(&state, &draft).await?;
+    let _probe = state.auth.limits.probe(session)?;
     Ok(Json(to_result(&run_probe_in(&state, &opened, None).await?)))
 }
 
@@ -159,9 +162,14 @@ async fn open_new(state: &AppState, draft: &RepositoryDraft) -> Result<Opened, A
 
 /// First contact with an SFTP server: only the handshake runs, so nothing is
 /// authenticated or written; the client confirms the key and sends it back.
-async fn offer_host_key(draft: &RepositoryDraft) -> Result<CheckResult, ApiError> {
+async fn offer_host_key(
+    state: &AppState,
+    session: &[u8],
+    draft: &RepositoryDraft,
+) -> Result<CheckResult, ApiError> {
     let location = format_location(&draft.location);
     location.validate_first_contact().map_err(invalid)?;
+    let _probe = state.auth.limits.probe(session)?;
     let endpoint = location.options.get("endpoint").map_or("", String::as_str);
     let offered = tokio::time::timeout(PROBE_TIMEOUT, SftpStore::offered_host_key(endpoint)).await;
     let report = match offered {
@@ -190,18 +198,22 @@ async fn offer_host_key(draft: &RepositoryDraft) -> Result<CheckResult, ApiError
     request_body = RepositoryDraft,
     responses(
         (status = 201, description = "A new recovery key; nothing is written to the storage yet", body = WizardStarted),
+        (status = 403, description = "`step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 409, description = "The storage failed a check, already holds a repository, or needs `accept_weaker_guarantee` (code `weaker_guarantee`)", body = ConflictBody),
         (status = 422, description = "The draft is malformed", body = ErrorBody),
+        (status = 429, description = "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds", body = ErrorBody),
     )
 )]
 async fn start_wizard(
     State(state): State<AppState>,
-    _auth: Scoped<ReposWrite>,
+    auth: Scoped<ReposWrite>,
     Json(draft): Json<RepositoryDraft>,
 ) -> Result<Response, ApiError> {
+    auth.require_step_up()?;
     ensure_free_name(&state, &draft.name).await?;
     let opened = open_new(&state, &draft).await?;
     let sas_vending = opened.sas_vending;
+    let _probe = state.auth.limits.probe(&auth.session()?.id_hash)?;
     let report = run_probe_in(&state, &opened, None).await?;
     let result = to_result(&report);
     if report.blocking() {
@@ -444,17 +456,20 @@ const CONNECT_REFUSED: &str =
     request_body = ConnectRequest,
     responses(
         (status = 201, description = "The existing repository was connected", body = RepositorySummary),
+        (status = 403, description = "`step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 409, description = "The storage failed a check, holds no repository, or needs `accept_weaker_guarantee` (code `weaker_guarantee`)", body = ConflictBody),
         (status = 422, description = "The secret does not open the repository", body = ErrorBody),
+        (status = 429, description = "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds", body = ErrorBody),
     )
 )]
 async fn connect_repository(
     State(state): State<AppState>,
-    _auth: Scoped<ReposWrite>,
+    auth: Scoped<ReposWrite>,
     Json(req): Json<ConnectRequest>,
 ) -> Result<Response, ApiError> {
     use lodestore_format::Error as FormatError;
 
+    auth.require_step_up()?;
     let password = req.password.filter(|p| !p.is_empty()).map(Zeroizing::new);
     let recovery = req
         .recovery_key
@@ -468,6 +483,7 @@ async fn connect_repository(
     let draft = req.draft;
     ensure_free_name(&state, &draft.name).await?;
     let opened = open_draft_with(&draft, false)?;
+    let _probe = state.auth.limits.probe(&auth.session()?.id_hash)?;
     let report = run_probe_in(&state, &opened, None).await?;
     let checks = to_result(&report);
     if report.blocking() {

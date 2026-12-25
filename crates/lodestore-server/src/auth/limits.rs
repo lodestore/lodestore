@@ -24,6 +24,9 @@ const LOGIN_PER_NAME_PER_HOUR: u32 = 60;
 const NAME_WINDOW: Duration = Duration::from_secs(3600);
 const KNOWN_BUCKETS_PER_NAME: usize = 16;
 const STEP_UP_FAILURES_PER_SESSION: u32 = 5;
+pub const PROBES_PER_SESSION: u32 = 2;
+pub const PROBES_PER_MINUTE: u32 = 30;
+const PROBE_BUSY_RETRY_AFTER_S: u64 = 5;
 const PRUNE_ABOVE: usize = 4096;
 const MAX_KEY_USERNAME_CHARS: usize = 64;
 
@@ -78,6 +81,8 @@ pub struct Limits {
     login_name: Arc<Attempts<String>>,
     known: Arc<Mutex<HashMap<String, VecDeque<IpAddr>>>>,
     step_up_failures: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
+    probes_running: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
+    probes: Arc<Attempts<Vec<u8>>>,
     setup: Arc<Attempts<IpAddr>>,
     demo: Arc<Attempts<IpAddr>>,
     enroll: Arc<DefaultKeyedRateLimiter<IpAddr>>,
@@ -91,6 +96,8 @@ impl Default for Limits {
             login_name: Arc::new(Attempts::new(LOGIN_PER_NAME_PER_HOUR, NAME_WINDOW)),
             known: Arc::default(),
             step_up_failures: Arc::default(),
+            probes_running: Arc::default(),
+            probes: Arc::new(Attempts::new(PROBES_PER_MINUTE, WINDOW)),
             setup: Arc::new(Attempts::new(SETUP_PER_MINUTE, WINDOW)),
             demo: Arc::new(Attempts::new(DEMO_PER_MINUTE, WINDOW)),
             enroll: Arc::new(RateLimiter::keyed(Quota::per_minute(
@@ -219,6 +226,37 @@ impl Limits {
         failures.remove(session);
     }
 
+    /// Takes a place for a connection to an address the request names, so the
+    /// server cannot be used as a fast network scanner.
+    pub fn probe(&self, session: &[u8]) -> Result<ProbePermit, ApiError> {
+        let permit = {
+            let mut running = self
+                .probes_running
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let count = running.entry(session.to_vec()).or_insert(0);
+            if *count >= PROBES_PER_SESSION {
+                return Err(ApiError::TooManyRuns {
+                    message: "Two connection checks are already running in this session. Wait for one to finish."
+                        .into(),
+                    retry_after_s: PROBE_BUSY_RETRY_AFTER_S,
+                });
+            }
+            *count += 1;
+            ProbePermit {
+                running: self.probes_running.clone(),
+                session: session.to_vec(),
+            }
+        };
+        self.probes
+            .hit(&permit.session)
+            .map_err(|retry_after_s| ApiError::TooManyRuns {
+                message: "Too many connection checks in a minute. Try again shortly.".into(),
+                retry_after_s,
+            })?;
+        Ok(permit)
+    }
+
     pub fn check_setup(&self, ip: IpAddr) -> Result<(), GuardError> {
         self.setup.hit(&bucket(ip)).map_err(GuardError::RateLimited)
     }
@@ -245,6 +283,26 @@ impl Limits {
         self.enroll
             .check_key(&ip)
             .map_err(|_| Status::resource_exhausted("too many enrollment attempts, retry later"))
+    }
+}
+
+/// One running connection check of a session; dropping it frees the place,
+/// however the request ended.
+#[derive(Debug)]
+pub struct ProbePermit {
+    running: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
+    session: Vec<u8>,
+}
+
+impl Drop for ProbePermit {
+    fn drop(&mut self) {
+        let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = running.get_mut(&self.session) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.session);
+            }
+        }
     }
 }
 
@@ -486,5 +544,41 @@ mod tests {
             client_ip(&Config::default(), peer("10.0.0.3"), &forged),
             ip("10.0.0.3")
         );
+    }
+
+    #[test]
+    fn a_session_runs_two_probes_at_once() {
+        let limits = Limits::default();
+        let first = limits.probe(b"one").unwrap();
+        let second = limits.probe(b"one").unwrap();
+        for _ in 0..40 {
+            assert!(matches!(
+                limits.probe(b"one"),
+                Err(ApiError::TooManyRuns {
+                    retry_after_s: 5,
+                    ..
+                })
+            ));
+        }
+        limits.probe(b"two").unwrap();
+        drop(first);
+        let third = limits.probe(b"one").unwrap();
+        assert_eq!(limits.probes.seen.lock().unwrap()[&b"one".to_vec()].1, 3);
+        drop((second, third));
+        assert!(limits.probes_running.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_starts_thirty_probes_a_minute() {
+        let limits = Limits::default();
+        for _ in 0..30 {
+            limits.probe(b"one").unwrap();
+        }
+        assert!(matches!(
+            limits.probe(b"one"),
+            Err(ApiError::TooManyRuns { retry_after_s, .. }) if (1..=60).contains(&retry_after_s)
+        ));
+        assert!(limits.probes_running.lock().unwrap().is_empty());
+        limits.probe(b"two").unwrap();
     }
 }

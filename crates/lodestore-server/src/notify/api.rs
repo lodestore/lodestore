@@ -603,11 +603,12 @@ async fn record_test(state: &AppState, id: &str, error: Option<&str>) -> Result<
         (status = 401, description = "Not signed in", body = ErrorBody),
         (status = 404, description = "No such channel", body = ErrorBody),
         (status = 422, description = "A field of the draft is not valid", body = FieldErrors),
+        (status = 429, description = "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds", body = ErrorBody),
     )
 )]
 async fn test_channel(
     State(state): State<AppState>,
-    _auth: Scoped<SettingsWrite>,
+    auth: Scoped<SettingsWrite>,
     Json(input): Json<ChannelTestInput>,
 ) -> Result<Json<ChannelTestResult>, ChannelFailure> {
     let saved = match &input.channel_id {
@@ -655,6 +656,8 @@ async fn test_channel(
             (channel, None)
         }
     };
+    // A saved channel counts too: saving and testing would get around the limit.
+    let _probe = state.auth.limits.probe(&auth.session()?.id_hash)?;
     let result = send_test(&state, &channel).await;
     if let Some(id) = record {
         let error = result.as_ref().err().map(ToString::to_string);

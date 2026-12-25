@@ -876,7 +876,7 @@
           "Auth"
         ],
         "summary": "Enter the password again",
-        "description": "A signed-in session must have entered its password within the last 15 minutes to create an API token or a join token; to start a restore that writes in place, restores owners or targets an agent without `restore_roots_v1`; to create, update or apply policies so that hooks or retention change, retention runs more often, or what or where a policy with retention backs up changes; to delete a policy with retention, directly or by an apply prune; to change host labels so that a policy with hooks reaches the host; to delete a snapshot, mark it suspicious or clear the mark; to start a cleanup, close its backup markers, exclude a quarantined snapshot or save the cleanup settings; and to start or resume an agent update. Otherwise those requests answer `403` `step_up_required`. A cleanup dry run or abort, and pausing, cancelling or dismissing an agent update, do not need it. This opens that window. Five wrong passwords in a row end the session.",
+        "description": "A signed-in session must have entered its password within the last 15 minutes to create an API token or a join token; to start a restore that writes in place, restores owners or targets an agent without `restore_roots_v1`; to create, update or apply policies so that hooks or retention change, retention runs more often, or what or where a policy with retention backs up changes; to delete a policy with retention, directly or by an apply prune; to change host labels so that a policy with hooks reaches the host; to delete a snapshot, mark it suspicious or clear the mark; to start a cleanup, close its backup markers, exclude a quarantined snapshot or save the cleanup settings; to start or resume an agent update; and to create or connect a repository, check or replace the agent key, replace the SFTP host key or the agents' options and accept the measured guarantee level. Otherwise those requests answer `403` `step_up_required`. A cleanup dry run or abort, and pausing, cancelling or dismissing an agent update, do not need it. This opens that window. Five wrong passwords in a row end the session.",
         "operationId": "step_up",
         "requestBody": {
           "content": {
@@ -2981,6 +2981,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3981,6 +3991,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4021,6 +4041,16 @@
               }
             }
           },
+          "403": {
+            "description": "`step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "409": {
             "description": "The storage failed a check, holds no repository, or needs `accept_weaker_guarantee` (code `weaker_guarantee`)",
             "content": {
@@ -4033,6 +4063,16 @@
           },
           "422": {
             "description": "The secret does not open the repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
             "content": {
               "application/json": {
                 "schema": {
@@ -4080,6 +4120,16 @@
               }
             }
           },
+          "403": {
+            "description": "`step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "409": {
             "description": "The storage failed a check, already holds a repository, or needs `accept_weaker_guarantee` (code `weaker_guarantee`)",
             "content": {
@@ -4092,6 +4142,16 @@
           },
           "422": {
             "description": "The draft is malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
             "content": {
               "application/json": {
                 "schema": {
@@ -4370,6 +4430,16 @@
               }
             }
           },
+          "403": {
+            "description": "`step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Unknown repository",
             "content": {
@@ -4473,6 +4543,16 @@
           },
           "422": {
             "description": "An option is not allowed or empty, or the new options could not be verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
             "content": {
               "application/json": {
                 "schema": {
@@ -5808,6 +5888,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GuaranteeState"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }

@@ -301,7 +301,9 @@ async fn change_password(
         labels so that a policy with hooks reaches the host; to \
         delete a snapshot, mark it suspicious or clear the mark; to start a cleanup, close \
         its backup markers, exclude a quarantined snapshot or save the cleanup settings; \
-        and to start or resume an agent update. Otherwise those requests answer `403` \
+        to start or resume an agent update; and to create or connect a repository, check or \
+        replace the agent key, replace the SFTP host key or the agents' options and accept \
+        the measured guarantee level. Otherwise those requests answer `403` \
         `step_up_required`. A cleanup dry run or abort, and pausing, cancelling or \
         dismissing an agent update, do not need it. This opens that window. Five wrong \
         passwords in a row end the session.",

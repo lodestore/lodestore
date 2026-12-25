@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderApp, repository, useSignedIn } from "@/test/app";
+import { apiError, renderApp, repository, useSignedIn } from "@/test/app";
 import { server, storagePresets } from "@/test/server";
 
 const PASSWORD = "correct horse battery";
@@ -213,6 +213,42 @@ describe("repository wizard with a local folder", () => {
 			await screen.findByText("lode-rk1-aaaa-bbbb-wxyz"),
 		).toBeInTheDocument();
 		expect(calls.wizard).toHaveLength(1);
+	});
+
+	it("asks for the password before the key and repeats the request once", async () => {
+		const calls = mockServer();
+		let refused = 0;
+		const stepUps: unknown[] = [];
+		server.use(
+			http.post(
+				"/api/v1/repositories/wizard",
+				() => {
+					refused += 1;
+					return apiError(403, "step_up_required", "password required");
+				},
+				{ once: true },
+			),
+			http.post("/api/v1/auth/step-up", async ({ request }) => {
+				stepUps.push(await request.json());
+				return new HttpResponse(null, { status: 204 });
+			}),
+		);
+		const user = userEvent.setup();
+		renderApp("/welcome");
+
+		await toAccess(user);
+		await checkStorage(user);
+		const dialog = await screen.findByRole("dialog", {
+			name: "Confirm your password",
+		});
+		await user.type(within(dialog).getByLabelText("Password"), PASSWORD);
+		await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+		expect(
+			await screen.findByText("lode-rk1-aaaa-bbbb-wxyz"),
+		).toBeInTheDocument();
+		expect(refused + calls.wizard.length).toBe(2);
+		expect(stepUps).toEqual([{ password: PASSWORD }]);
 	});
 
 	it("downloads the key under the repository name", async () => {

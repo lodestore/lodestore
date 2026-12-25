@@ -82,7 +82,7 @@ What each level means in practice:
 
 A repository whose measured level is **Host can overwrite or delete** or **Unchecked** is not created or connected until a person accepts it:
 
-- API: `POST /api/v1/repositories/wizard` and `.../connect` answer `409` with the code `weaker_guarantee` unless the draft has `accept_weaker_guarantee: true`. Nothing is written to the storage before that.
+- API: `POST /api/v1/repositories/wizard` and `.../connect` answer `409` with the code `weaker_guarantee` unless the draft has `accept_weaker_guarantee: true`. Nothing is written to the storage before that. Both need a session that entered its password in the last 15 minutes (see [Entering the password again](/docs/reference/api/#entering-the-password-again)).
 - Command line: `lode repo init` stops and creates nothing unless `--accept-weaker-guarantee` is given.
 - Web: the Agent rights step asks for a checkbox.
 

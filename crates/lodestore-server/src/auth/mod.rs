@@ -112,6 +112,8 @@ impl ArgonGate {
 
 #[derive(Debug, Clone)]
 pub struct AuthUser {
+    /// The hash of the session cookie, the key of its `sessions` row.
+    pub id_hash: Vec<u8>,
     pub user_id: String,
     pub username: String,
     pub csrf_token: String,
@@ -314,6 +316,7 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
         return Err(ApiError::Unauthorized);
     }
     let user = AuthUser {
+        id_hash: id_hash.clone(),
         user_id: row.try_get("user_id")?,
         username: row.try_get("username")?,
         csrf_token: row.try_get("csrf_token")?,

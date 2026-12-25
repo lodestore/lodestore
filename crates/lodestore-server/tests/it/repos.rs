@@ -1,16 +1,23 @@
 use crate::common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use common::{Api, Backend, TestServer, backends};
+use crate::agent_options_differential::serve_refusals;
+use common::{Api, Backend, TestServer, backends, wait_until};
 use lodestore_agent::{EnrollArgs, NetOptions};
-use lodestore_format::keys::WriteKeys;
+use lodestore_format::keys::{MasterKey, WriteKeys};
 use lodestore_format::repo::Repository;
 use lodestore_format::store::{BlobStore, LocalFsStore};
-use lodestore_server::repos::db::server_access;
+use lodestore_server::repos::db::{
+    NewRepository, RepoExtras, RepoLocation, create_repository_ext, server_access,
+};
 use lodestore_testkit::fault_proxy::{FaultAction, FaultPlan, FaultProxy, FaultRule};
 use serde_json::{Value, json};
 use sqlx::Row;
+use zeroize::Zeroizing;
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -36,6 +43,14 @@ fn other_group(group: &str) -> &'static str {
     } else {
         "AAAA"
     }
+}
+
+async fn age_session(ts: &TestServer) {
+    sqlx::query("UPDATE sessions SET authenticated_at = $1")
+        .bind(lodestore_server::db::now_ms() - 16 * 60_000)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
 }
 
 struct Created {
@@ -798,11 +813,7 @@ async fn agent_key_replacement_needs_a_recent_password() {
         let fresh = api.put(&path, &key).await;
         assert_eq!(fresh.status(), 409, "[{}]", backend.name());
 
-        sqlx::query("UPDATE sessions SET authenticated_at = $1")
-            .bind(lodestore_server::db::now_ms() - 16 * 60_000)
-            .execute(&ts.state().db.pool)
-            .await
-            .unwrap();
+        age_session(&ts).await;
         for target in [path.as_str(), "/api/v1/repositories/missing/agent-key"] {
             let refused = api.put(target, &key).await;
             assert_eq!(refused.status(), 403, "{target} [{}]", backend.name());
@@ -810,6 +821,259 @@ async fn agent_key_replacement_needs_a_recent_password() {
         }
         ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_changes_need_a_recent_password() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let name = backend.name();
+        let repo = create_local(&ts, &api, "main").await;
+        let level = body(api.get(&format!("/api/v1/repositories/{}", repo.id)).await).await
+            ["guarantee_level"]
+            .clone();
+        let started = api
+            .post(
+                "/api/v1/repositories/wizard",
+                &local_draft(&ts.local_repo_root("late"), "late"),
+            )
+            .await;
+        assert_eq!(started.status(), 201, "[{name}]");
+        let started = body(started).await;
+
+        let fresh = local_draft(&ts.local_repo_root("next"), "next");
+        let connect = json!({ "draft": fresh, "password": PASSWORD });
+        let key = json!({ "access_key_id": "AKIDNEW", "secret_access_key": "SECRETNEW" });
+        let accept = json!({ "expected_level": level });
+        let of = |id: &str, action: &str| format!("/api/v1/repositories/{id}/{action}");
+        let requests = [
+            ("/api/v1/repositories/wizard".to_owned(), &fresh, 201),
+            ("/api/v1/repositories/connect".to_owned(), &connect, 409),
+            (of(&repo.id, "agent-key/verify"), &key, 409),
+            (of("missing", "agent-key/verify"), &key, 404),
+            (of(&repo.id, "guarantee/accept"), &accept, 200),
+            (of("missing", "guarantee/accept"), &accept, 404),
+        ];
+
+        age_session(&ts).await;
+        for (path, request, _) in &requests {
+            let refused = api.post(path, request).await;
+            assert_eq!(refused.status(), 403, "{path} [{name}]");
+            assert_eq!(body(refused).await["code"], "step_up_required", "{path}");
+        }
+        let committed = api
+            .post(
+                &format!(
+                    "/api/v1/repositories/wizard/{}/commit",
+                    started["wizard_id"].as_str().unwrap()
+                ),
+                &json!({
+                    "password": PASSWORD,
+                    "recovery_key_last_group": last_group(started["recovery_key"].as_str().unwrap()),
+                }),
+            )
+            .await;
+        assert_eq!(committed.status(), 201, "[{name}]");
+
+        let stepped = api
+            .post(
+                "/api/v1/auth/step-up",
+                &json!({ "password": common::ADMIN_PASSWORD }),
+            )
+            .await;
+        assert_eq!(stepped.status(), 204, "[{name}]");
+        for (path, request, expected) in &requests {
+            let response = api.post(path, request).await;
+            assert_eq!(response.status(), *expected, "{path} [{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_checks_need_no_password() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let repo = create_local(&ts, &api, "main").await;
+    age_session(&ts).await;
+    let draft = local_draft(&ts.local_repo_root("next"), "next");
+    for (path, request, expected) in [
+        ("/api/v1/repositories/check".to_owned(), &draft, 200),
+        (
+            format!("/api/v1/repositories/{}/check", repo.id),
+            &json!({}),
+            200,
+        ),
+        (
+            format!("/api/v1/repositories/{}/host-key/check", repo.id),
+            &json!({}),
+            409,
+        ),
+    ] {
+        assert_eq!(api.post(&path, request).await.status(), expected, "{path}");
+    }
+    ts.stop().await;
+}
+
+fn closed_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+fn sftp_draft(address: &str) -> Value {
+    json!({
+        "name": "probe",
+        "location": { "backend": "sftp", "options": { "endpoint": address } },
+    })
+}
+
+/// A stored repository whose agents have options of their own, on storage that
+/// refuses every request.
+async fn stored_azblob(ts: &TestServer) -> String {
+    let endpoint = serve_refusals().await;
+    create_repository_ext(
+        ts.state(),
+        NewRepository {
+            name: "stored-azblob".into(),
+            location: RepoLocation {
+                backend: "azblob".into(),
+                options: [
+                    ("container", "c"),
+                    ("account_name", "a"),
+                    ("endpoint", endpoint.as_str()),
+                    ("sas_token", "sv=1&sig=server"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+            },
+            format_repo_id: [3; 16],
+            config_hash: [4; 32],
+            master: MasterKey::from_bytes([5; 32]),
+            server_slot_secret: None,
+            server_creds: None,
+            agent_creds: None,
+        },
+        RepoExtras {
+            agent_options: [(
+                "sas_token".to_owned(),
+                Zeroizing::new("sv=1&sig=a".to_owned()),
+            )]
+            .into(),
+            ..RepoExtras::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_probes_are_limited_per_session() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let stored = stored_azblob(&ts).await;
+    let check = "/api/v1/repositories/check";
+    let sftp = sftp_draft(&closed_address());
+
+    let mut with_password = sftp.clone();
+    with_password["location"]["options"]["password"] = json!("x");
+    let no_path = json!({ "name": "probe", "location": { "backend": "local", "options": {} } });
+    for _ in 0..20 {
+        for draft in [&with_password, &no_path] {
+            assert_eq!(api.post(check, draft).await.status(), 422, "{draft}");
+        }
+    }
+    for n in 0..30 {
+        assert_eq!(api.post(check, &sftp).await.status(), 200, "check {n}");
+    }
+
+    let limited = api.post(check, &sftp).await;
+    assert_eq!(limited.status(), 429);
+    let wait: u64 = limited.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&wait), "{wait}");
+    let limited = body(limited).await;
+    assert_eq!(limited["code"], "rate_limited");
+    assert_eq!(
+        limited["message"],
+        "Too many connection checks in a minute. Try again shortly."
+    );
+
+    let draft = local_draft(&ts.local_repo_root("next"), "next");
+    for (path, request) in [
+        (check, &draft),
+        ("/api/v1/repositories/wizard", &draft),
+        (
+            "/api/v1/repositories/connect",
+            &json!({ "draft": draft, "password": PASSWORD }),
+        ),
+    ] {
+        assert_eq!(api.post(path, request).await.status(), 429, "{path}");
+    }
+    let options = json!({ "agent_options": { "sas_token": "sv=1&sig=new" } });
+    let path = format!("/api/v1/repositories/{stored}/agent-options");
+    assert_eq!(api.put(&path, &options).await.status(), 429);
+
+    let other = ts.api().await;
+    assert_eq!(other.post(check, &sftp).await.status(), 200);
+    assert_eq!(other.put(&path, &options).await.status(), 422);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_storage_check_frees_its_place() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let draft = sftp_draft(&listener.local_addr().unwrap().to_string());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let reached = |n| {
+        let accepted = accepted.clone();
+        wait_until(Duration::from_secs(5), move || {
+            std::future::ready(accepted.load(Ordering::SeqCst) >= n)
+        })
+    };
+    let check = || api.post("/api/v1/repositories/check", &draft);
+
+    let mut first = Box::pin(check());
+    let mut second = Box::pin(check());
+    tokio::select! {
+        _ = &mut first => panic!("a silent server answered"),
+        _ = &mut second => panic!("a silent server answered"),
+        both = reached(2) => assert!(both),
+    }
+    let third = check().await;
+    assert_eq!(third.status(), 429);
+    assert_eq!(third.headers()["retry-after"], "5");
+    assert_eq!(
+        body(third).await["message"],
+        "Two connection checks are already running in this session. Wait for one to finish."
+    );
+    drop((first, second));
+
+    let started = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                refused = check() => assert_eq!(refused.status(), 429),
+                new = reached(3) => break assert!(new),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(started.is_ok(), "the dropped checks kept their places");
+    ts.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
