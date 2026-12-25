@@ -139,8 +139,14 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - The retention preview counts PostgreSQL WAL batches only in its new `wal` list: `total`, `forget`, `hosts`, `instances` and `multi_instance` leave them out.
 - `install.sh --uninstall`, with or without `--purge`, refuses while the WAL spool holds WAL that is not in the repository yet, or while `wal.spool_dir` in `agent.yaml` cannot be read, and says how to turn the archive off first; `--force` removes the agent and keeps the spool, and `--purge` deletes such WAL only with the new `--discard-wal`. See [Turning PITR off](https://lodestore.dev/docs/guides/postgresql-pitr/#turning-pitr-off).
 
+- A valid API token on a route that only a session can call gets `403` `forbidden` with the reason, instead of `401`. `401` now means only that the token is unknown, revoked or expired, or that nobody is signed in.
+- A session is checked against the scopes of its role by the same check as a token, before the request is handled. The administrator holds every scope and works as before. Nine scopes are for sessions only, among them `tokens:write` and `repos:write`, and cannot be issued to a token.
+- A method that a path does not have answers `403` instead of `405`, and so does a route that declares no access.
+- A visitor of a server in `demo_mode` gets a session with the read-only role `demo` instead of an administrator session. The demo allowlist stays as a second barrier.
+
 ### Fixed
 
+- The list of API tokens no longer answers `500` when a token in the database has a scope that the server does not know; the scope is ignored.
 - Messages of the server and the agent that started with a database, host or object name now start with a word, so the web interface no longer changes the case of a name.
 - Retention could forget a newer snapshot and keep an older one when several backups were stored within the same second on S3, which keeps object times in whole seconds. Such snapshots are now ordered by when the server catalogued them.
 - A snapshot that the storage stored ahead of the server clock is skipped when the server picks the latest snapshot of a source, as `lode` already did; the two no longer disagree.
