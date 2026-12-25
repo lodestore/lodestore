@@ -144,7 +144,7 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - A method that a path does not have answers `403` instead of `405`, and so does a route that declares no access.
 - A visitor of a server in `demo_mode` gets a session with the read-only role `demo` instead of an administrator session. The demo allowlist stays as a second barrier.
 - `POST /api/v1/repositories/wizard`, `POST /api/v1/repositories/connect`, `POST /api/v1/repositories/{id}/agent-key/verify` and `POST /api/v1/repositories/{id}/guarantee/accept` need the password entered in the last 15 minutes and answer `403` `step_up_required` otherwise. A script that creates a repository through the API has to sign in or call `POST /api/v1/auth/step-up` shortly before.
-- A session runs at most two connection checks at once and starts at most 30 in a minute: checking, creating or connecting a repository, replacing the agents' options and testing a notification channel. Over that the answer is `429` `rate_limited` with `Retry-After`.
+- A session runs at most two connection checks at once and starts at most 30 in a minute: checking storage before it is added (`POST /api/v1/repositories/check`), creating or connecting a repository, replacing the agents' options and testing a notification channel. Over that the answer is `429` `rate_limited` with `Retry-After`.
 
 ### Fixed
 
