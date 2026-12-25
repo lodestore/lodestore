@@ -630,8 +630,8 @@ pub async fn create_guest_restore(
         }
     };
     if replace {
-        auth.require_step_up()?;
         auth.require_also(Scope::RestoreGuestInPlace, REPLACE_PURPOSE)?;
+        auth.require_step_up()?;
     } else {
         auth.require_also(Scope::RestoreGuest, NEW_PURPOSE)?;
     }

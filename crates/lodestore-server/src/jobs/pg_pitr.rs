@@ -34,7 +34,7 @@ use super::api::RestoreCreated;
 use super::db_restore::MAX_MANIFEST_BYTES;
 use super::restore::{RestoreRecord, conflict_name, insert_restore_job_as};
 use crate::alerts::text::duration;
-use crate::auth::tokens::{RestoreDbWrite, Scope, Scoped};
+use crate::auth::tokens::{RestoreDb, Scope, Scoped};
 use crate::browse::tree::{read_error, reader};
 use crate::catalog::pg_chain::{
     ChainIndex, PgOtherHostDto, known_cluster, known_segments, load_chain, other_hosts,
@@ -945,7 +945,7 @@ async fn base_manifest(
 )]
 pub async fn create_pg_pitr(
     State(state): State<AppState>,
-    auth: Scoped<RestoreDbWrite>,
+    auth: Scoped<RestoreDb>,
     Json(body): Json<PgPitrBody>,
 ) -> Result<(StatusCode, Json<RestoreCreated>), PitrFailure> {
     auth.require_also(Scope::RestoreDb, PURPOSE)?;

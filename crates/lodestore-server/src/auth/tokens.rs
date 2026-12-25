@@ -172,6 +172,7 @@ scope_markers! {
         Right::Token(Scope::RestoreGuest),
         Right::Token(Scope::RestoreGuestInPlace)
     ],
+    RestoreDb => [Right::Token(Scope::RestoreDb)],
     RestoreDbWrite => [
         Right::Token(Scope::RestoreDb),
         Right::Token(Scope::RestoreDbInPlace)

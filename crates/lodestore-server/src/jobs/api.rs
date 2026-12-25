@@ -919,13 +919,6 @@ pub async fn create_restore(
         .iter()
         .map(|item| decode_b64(item))
         .collect::<Result<Vec<_>, _>>()?;
-    if let Principal::Session(user) = auth.principal()
-        && (body.in_place
-            || body.restore_owners
-            || !agent_declares_roots(&state, &body.target_host_id).await?)
-    {
-        require_recent_password(user)?;
-    }
     if body.in_place {
         auth.require_also(Scope::RestoreInPlace, RESTORE_IN_PLACE_PURPOSE)?;
     } else {
@@ -933,6 +926,13 @@ pub async fn create_restore(
     }
     if body.restore_owners {
         auth.require_also(Scope::RestoreInPlace, RESTORE_OWNERS_PURPOSE)?;
+    }
+    if let Principal::Session(user) = auth.principal()
+        && (body.in_place
+            || body.restore_owners
+            || !agent_declares_roots(&state, &body.target_host_id).await?)
+    {
+        require_recent_password(user)?;
     }
     if matches!(auth.principal(), Principal::Token { .. }) {
         require_roots_capability(&state, &body.target_host_id).await?;

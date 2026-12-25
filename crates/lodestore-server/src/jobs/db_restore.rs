@@ -529,8 +529,8 @@ pub async fn create_db_restore(
 ) -> Result<(StatusCode, Json<RestoreCreated>), ApiError> {
     let replace = body.mode == DbRestoreMode::Replace;
     if replace {
-        auth.require_step_up()?;
         auth.require_also(Scope::RestoreDbInPlace, REPLACE_PURPOSE)?;
+        auth.require_step_up()?;
     } else {
         auth.require_also(Scope::RestoreDb, NEW_PURPOSE)?;
     }
