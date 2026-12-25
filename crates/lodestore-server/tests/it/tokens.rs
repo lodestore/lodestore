@@ -1,5 +1,7 @@
 use crate::common;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use common::{Api, TestServer, backends, bearer_client};
 use data_encoding::BASE64URL_NOPAD;
 use lodestore_agent::{EnrollArgs, NetOptions};
@@ -7,29 +9,13 @@ use lodestore_format::index::hex32;
 use lodestore_format::repo::Repository;
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::writer::{BackupOptions, Writer};
-use lodestore_server::auth::access::SessionScope;
+use lodestore_server::auth::access::{Access, SessionScope, Table};
 use lodestore_server::auth::tokens::Scope;
 use lodestore_server::catalog::ingest_snapshot;
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
 use sqlx::Row;
-
-const ALL_SCOPES: [&str; 14] = [
-    "hosts:read",
-    "hosts:write",
-    "alerts:write",
-    "agents:update",
-    "policies:read",
-    "policies:write",
-    "hooks:write",
-    "jobs:read",
-    "jobs:run",
-    "snapshots:read",
-    "snapshots:delete",
-    "restore:download",
-    "restore:host",
-    "restore:in-place",
-];
+use utoipa::openapi::security::SecurityRequirement;
 
 async fn send(client: &Client, base: &str, method: &str, path: &str) -> Response {
     client
@@ -307,86 +293,316 @@ async fn tokens_schema() {
     }
 }
 
+/// The rights of every route that asks for a scope, written down by hand so that
+/// an annotation cannot change one on its own. Several names: any one is enough.
 const MATRIX: &[(&str, &str, &str)] = &[
     ("GET", "/api/v1/policies", "policies:read"),
-    ("GET", "/api/v1/policies/nope", "policies:read"),
+    ("GET", "/api/v1/policies/{name}", "policies:read"),
     ("POST", "/api/v1/policies/validate", "policies:read"),
-    ("GET", "/api/v1/hosts/nope/policies", "policies:read"),
+    ("GET", "/api/v1/hosts/{id}/policies", "policies:read"),
     ("POST", "/api/v1/policies", "policies:write"),
     ("POST", "/api/v1/policies/apply", "policies:write"),
     (
         "POST",
-        "/api/v1/policies/nope/retention-preview",
+        "/api/v1/policies/{name}/retention-preview",
         "policies:read",
     ),
-    ("PUT", "/api/v1/policies/nope", "policies:write"),
-    ("DELETE", "/api/v1/policies/nope", "policies:write"),
-    ("POST", "/api/v1/policies/nope/run", "jobs:run"),
-    ("POST", "/api/v1/hosts/nope/run", "jobs:run"),
+    ("PUT", "/api/v1/policies/{name}", "policies:write"),
+    ("DELETE", "/api/v1/policies/{name}", "policies:write"),
+    ("POST", "/api/v1/policies/{name}/run", "jobs:run"),
+    ("POST", "/api/v1/hosts/{id}/run", "jobs:run"),
     ("GET", "/api/v1/jobs", "jobs:read"),
-    ("GET", "/api/v1/jobs/nope", "jobs:read"),
-    ("GET", "/api/v1/jobs/nope/events", "jobs:read"),
-    ("POST", "/api/v1/jobs/nope/cancel", "jobs:run"),
-    ("POST", "/api/v1/jobs/nope/rerun", "jobs:run"),
+    ("GET", "/api/v1/jobs/{id}", "jobs:read"),
+    ("GET", "/api/v1/jobs/{id}/events", "jobs:read"),
+    ("POST", "/api/v1/jobs/{id}/cancel", "jobs:run"),
+    ("POST", "/api/v1/jobs/{id}/rerun", "jobs:run"),
     ("GET", "/api/v1/hosts", "hosts:read"),
     ("GET", "/api/v1/agent-updates", "hosts:read"),
     ("POST", "/api/v1/agent-updates", "agents:update"),
-    ("POST", "/api/v1/agent-updates/nope/pause", "agents:update"),
-    ("POST", "/api/v1/agent-updates/nope/resume", "agents:update"),
-    ("POST", "/api/v1/agent-updates/nope/cancel", "agents:update"),
+    ("POST", "/api/v1/agent-updates/{id}/pause", "agents:update"),
+    ("POST", "/api/v1/agent-updates/{id}/resume", "agents:update"),
+    ("POST", "/api/v1/agent-updates/{id}/cancel", "agents:update"),
     (
         "POST",
-        "/api/v1/agent-updates/nope/dismiss",
+        "/api/v1/agent-updates/{id}/dismiss",
         "agents:update",
     ),
-    ("GET", "/api/v1/hosts/nope", "hosts:read"),
-    ("GET", "/api/v1/hosts/nope/sources", "hosts:read"),
-    ("PUT", "/api/v1/hosts/nope/labels", "hosts:write"),
-    ("POST", "/api/v1/hosts/nope/revoke", "hosts:write"),
-    ("PUT", "/api/v1/hosts/nope/silence", "alerts:write"),
-    ("DELETE", "/api/v1/hosts/nope/silence", "alerts:write"),
+    ("GET", "/api/v1/hosts/{id}", "hosts:read"),
+    ("GET", "/api/v1/hosts/{id}/sources", "hosts:read"),
+    ("PUT", "/api/v1/hosts/{id}/labels", "hosts:write"),
+    ("POST", "/api/v1/hosts/{id}/revoke", "hosts:write"),
+    ("PUT", "/api/v1/hosts/{id}/silence", "alerts:write"),
+    ("DELETE", "/api/v1/hosts/{id}/silence", "alerts:write"),
     ("GET", "/api/v1/restore/hosts", "snapshots:read"),
     ("GET", "/api/v1/restore/snapshots", "snapshots:read"),
-    ("GET", "/api/v1/snapshots/nope", "snapshots:read"),
-    ("GET", "/api/v1/snapshots/nope/entries", "snapshots:read"),
-    ("GET", "/api/v1/snapshots/nope/search", "snapshots:read"),
-    ("POST", "/api/v1/snapshots/nope/summary", "snapshots:read"),
-    ("DELETE", "/api/v1/snapshots/nope", "snapshots:delete"),
+    ("GET", "/api/v1/snapshots/{id}", "snapshots:read"),
+    ("GET", "/api/v1/snapshots/{id}/entries", "snapshots:read"),
+    ("GET", "/api/v1/snapshots/{id}/search", "snapshots:read"),
+    ("POST", "/api/v1/snapshots/{id}/summary", "snapshots:read"),
+    ("DELETE", "/api/v1/snapshots/{id}", "snapshots:delete"),
     (
         "PUT",
-        "/api/v1/snapshots/nope/suspicious",
+        "/api/v1/snapshots/{id}/suspicious",
         "snapshots:delete",
     ),
-    ("GET", "/api/v1/hosts/nope/snapshots", "snapshots:read"),
+    ("GET", "/api/v1/hosts/{id}/snapshots", "snapshots:read"),
     ("POST", "/api/v1/downloads", "restore:download"),
-    ("GET", "/api/v1/downloads/nope/archive", "restore:download"),
+    ("GET", "/api/v1/downloads/{id}/archive", "restore:download"),
+    ("GET", "/metrics", "metrics:read"),
+    ("GET", "/api/v1/alerts", "hosts:read"),
+    ("GET", "/api/v1/alerts/count", "hosts:read"),
+    ("GET", "/api/v1/fleet", "hosts:read"),
+    ("GET", "/api/v1/fleet/hosts/{id}", "hosts:read"),
+    ("POST", "/api/v1/find", "snapshots:read"),
+    ("GET", "/api/v1/find/{id}", "snapshots:read"),
+    ("DELETE", "/api/v1/find/{id}", "snapshots:read"),
+    ("GET", "/api/v1/find/{id}/groups/{index}", "snapshots:read"),
+    (
+        "GET",
+        "/api/v1/hosts/{id}/postgres/{sysid}/recovery-window",
+        "snapshots:read",
+    ),
+    ("POST", "/api/v1/policies/source-options", "policies:read"),
+    ("GET", "/api/v1/repositories/{id}/checks", "jobs:read"),
+    (
+        "GET",
+        "/api/v1/repositories/{id}/checks/runs/{run_id}",
+        "jobs:read",
+    ),
+    (
+        "GET",
+        "/api/v1/repositories/{id}/checks/runs/{run_id}/report",
+        "jobs:read",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/checks/runs/{run_id}/cancel",
+        "jobs:run",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/checks/{level}/run",
+        "jobs:run",
+    ),
+    (
+        "PUT",
+        "/api/v1/repositories/{id}/checks/settings",
+        "policies:write",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/checks/settings/validate",
+        "jobs:read",
+    ),
+    ("GET", "/api/v1/repositories/{id}/gc", "jobs:read"),
+    (
+        "GET",
+        "/api/v1/repositories/{id}/gc/cycles/{cycle_id}/report",
+        "jobs:read",
+    ),
+    ("POST", "/api/v1/repositories/{id}/gc/abort", "jobs:run"),
+    ("POST", "/api/v1/repositories/{id}/gc/dry-run", "jobs:run"),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/gc/run",
+        "snapshots:delete",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/gc/unlock",
+        "snapshots:delete",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/gc/quarantine/{snapshot_id}/exclude",
+        "snapshots:delete",
+    ),
+    (
+        "PUT",
+        "/api/v1/repositories/{id}/gc/settings",
+        "snapshots:delete",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/gc/settings/validate",
+        "jobs:read",
+    ),
+    (
+        "GET",
+        "/api/v1/restore/snapshots/{id}/database",
+        "snapshots:read",
+    ),
+    (
+        "GET",
+        "/api/v1/restore/snapshots/{id}/database/targets",
+        "snapshots:read",
+    ),
+    ("GET", "/api/v1/restore/snapshots/{id}/vm", "snapshots:read"),
+    (
+        "GET",
+        "/api/v1/restore/snapshots/{id}/vm-config",
+        "restore:guest restore:guest-in-place",
+    ),
+    ("POST", "/api/v1/restores", "restore:host restore:in-place"),
+    (
+        "POST",
+        "/api/v1/restores/database",
+        "restore:db restore:db-in-place",
+    ),
+    (
+        "POST",
+        "/api/v1/restores/guest",
+        "restore:guest restore:guest-in-place",
+    ),
+    ("POST", "/api/v1/restores/postgres-pitr", "restore:db"),
+    // The demo reads these through `restore:preview`, which no token can hold.
+    (
+        "GET",
+        "/api/v1/restore/guest-targets",
+        "restore:preview restore:guest restore:guest-in-place",
+    ),
+    (
+        "GET",
+        "/api/v1/restore/snapshots/{id}/container",
+        "restore:preview restore:guest restore:guest-in-place",
+    ),
+    // Session only.
+    ("GET", "/api/v1/agent-policy", "repos:read"),
+    ("GET", "/api/v1/catalog", "repos:read"),
+    ("GET", "/api/v1/repositories", "repos:read"),
+    ("GET", "/api/v1/repositories/{id}", "repos:read"),
+    (
+        "GET",
+        "/api/v1/repositories/{id}/storage-access",
+        "repos:read",
+    ),
+    ("GET", "/api/v1/storage-presets", "repos:read"),
+    ("POST", "/api/v1/repositories/check", "repos:write"),
+    ("POST", "/api/v1/repositories/connect", "repos:write"),
+    ("POST", "/api/v1/repositories/wizard", "repos:write"),
+    (
+        "POST",
+        "/api/v1/repositories/wizard/{id}/commit",
+        "repos:write",
+    ),
+    ("PUT", "/api/v1/repositories/{id}/agent-key", "repos:write"),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/agent-key/verify",
+        "repos:write",
+    ),
+    (
+        "PUT",
+        "/api/v1/repositories/{id}/agent-options",
+        "repos:write",
+    ),
+    ("POST", "/api/v1/repositories/{id}/check", "repos:write"),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/guarantee/accept",
+        "repos:write",
+    ),
+    ("PUT", "/api/v1/repositories/{id}/host-key", "repos:write"),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/host-key/check",
+        "repos:write",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/catalog/sync",
+        "catalog:write",
+    ),
+    (
+        "POST",
+        "/api/v1/repositories/{id}/catalog/rebuild",
+        "catalog:write",
+    ),
+    ("GET", "/api/v1/notifications/channels", "settings:read"),
+    (
+        "GET",
+        "/api/v1/notifications/channels/{id}",
+        "settings:read",
+    ),
+    ("GET", "/api/v1/notifications/thresholds", "settings:read"),
+    ("POST", "/api/v1/notifications/channels", "settings:write"),
+    (
+        "POST",
+        "/api/v1/notifications/channels/test",
+        "settings:write",
+    ),
+    (
+        "PUT",
+        "/api/v1/notifications/channels/{id}",
+        "settings:write",
+    ),
+    (
+        "DELETE",
+        "/api/v1/notifications/channels/{id}",
+        "settings:write",
+    ),
+    ("PUT", "/api/v1/notifications/thresholds", "settings:write"),
+    ("GET", "/api/v1/tokens", "tokens:read"),
+    ("POST", "/api/v1/tokens", "tokens:write"),
+    ("POST", "/api/v1/tokens/{id}/revoke", "tokens:write"),
+    ("POST", "/api/v1/join-tokens", "hosts:enroll"),
+    ("GET", "/api/v1/join-tokens/{id}", "hosts:enroll"),
 ];
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tokens_scope_matrix() {
-    for backend in backends() {
-        let ts = TestServer::start(&backend).await;
-        let base = ts.rest_url();
-        for &(method, path, scope) in MATRIX {
-            let others: Vec<&str> = ALL_SCOPES.into_iter().filter(|s| *s != scope).collect();
-            let without = bearer_client(&ts.issue_token(&others).await);
-            let denied = send(&without, &base, method, path).await;
-            assert_eq!(denied.status(), 403, "{method} {path} [{}]", backend.name());
-            let (code, message) = error_of(denied).await;
-            assert_eq!(code, "forbidden");
-            assert_eq!(message, format!("The token needs the {scope} scope."));
-
-            let with = bearer_client(&ts.issue_token(&[scope]).await);
-            let allowed = send(&with, &base, method, path).await;
-            let status = allowed.status().as_u16();
-            assert!(
-                status != 401 && status != 403,
-                "{method} {path} with {scope} gave {status} [{}]",
-                backend.name()
-            );
+/// Where `table` asks for other rights than `expected` writes down.
+fn differences(expected: &[(&str, &str, &str)], table: &Table) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut listed = BTreeMap::new();
+    for &(method, path, rights) in expected {
+        let rights: BTreeSet<&str> = rights.split(' ').collect();
+        if listed.insert(format!("{method} {path}"), rights).is_some() {
+            found.push(format!("{method} {path} is listed twice"));
         }
-        ts.stop().await;
     }
+    for (method, path, access) in table.entries() {
+        let Access::Needs(rights) = access else {
+            continue;
+        };
+        let name = format!("{method} {path}");
+        let asked: BTreeSet<&str> = rights.iter().map(|right| right.as_str()).collect();
+        match listed.remove(&name) {
+            Some(expected) if expected == asked => {}
+            expected => found.push(format!("{name} asks for {asked:?}, expected {expected:?}")),
+        }
+    }
+    let gone = listed.into_keys();
+    found.extend(gone.map(|name| format!("{name} is listed and asks for no scope")));
+    found
+}
+
+fn post_security<'a>(
+    doc: &'a mut utoipa::openapi::OpenApi,
+    path: &str,
+) -> &'a mut Option<Vec<SecurityRequirement>> {
+    let item = doc.paths.paths.get_mut(path).unwrap();
+    &mut item.post.as_mut().unwrap().security
+}
+
+#[test]
+fn route_rights_match_the_expected_list() {
+    let spec = lodestore_server::api::openapi();
+    assert_eq!(
+        differences(MATRIX, &Table::from_spec(&spec)),
+        Vec::<String>::new()
+    );
+
+    // It must notice two routes that trade declarations.
+    let sync = "/api/v1/repositories/{id}/catalog/sync";
+    let recheck = "/api/v1/repositories/{id}/check";
+    let mut doc = spec;
+    let of_sync = post_security(&mut doc, sync).take();
+    let of_recheck = std::mem::replace(post_security(&mut doc, recheck), of_sync);
+    *post_security(&mut doc, sync) = of_recheck;
+    let swapped = Table::from_spec(&doc);
+    let found = differences(MATRIX, &swapped);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].starts_with(&format!("POST {sync} asks for {{\"repos:write\"}}")));
+    assert!(found[1].starts_with(&format!("POST {recheck} asks for {{\"catalog:write\"}}")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -525,59 +741,6 @@ async fn session_scope_route_refuses_every_token() {
         let with = bearer_client(&ts.issue_token(&["restore:guest"]).await);
         let found = send(&with, &base, "GET", targets).await;
         assert_eq!(found.status(), 404, "[{name}] past the scope check");
-        ts.stop().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tokens_session_only_routes() {
-    for backend in backends() {
-        let ts = TestServer::start(&backend).await;
-        let base = ts.rest_url();
-        let every: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
-        let all = bearer_client(&ts.issue_token(&every).await);
-        let anonymous = Client::new();
-        for (method, path, scope) in [
-            ("GET", "/api/v1/tokens", Some("tokens:read")),
-            ("POST", "/api/v1/tokens", Some("tokens:write")),
-            ("POST", "/api/v1/tokens/nope/revoke", Some("tokens:write")),
-            ("POST", "/api/v1/join-tokens", Some("hosts:enroll")),
-            ("GET", "/api/v1/join-tokens/nope", Some("hosts:enroll")),
-            ("GET", "/api/v1/repositories", Some("repos:read")),
-            ("POST", "/api/v1/repositories/check", Some("repos:write")),
-            ("GET", "/api/v1/agent-policy", Some("repos:read")),
-            ("GET", "/api/v1/catalog", Some("repos:read")),
-            (
-                "POST",
-                "/api/v1/repositories/nope/catalog/sync",
-                Some("catalog:write"),
-            ),
-            (
-                "POST",
-                "/api/v1/repositories/nope/catalog/rebuild",
-                Some("catalog:write"),
-            ),
-            ("GET", "/api/v1/server/info", None),
-            ("GET", "/api/v1/auth/session", None),
-            ("POST", "/api/v1/auth/logout", None),
-        ] {
-            let name = backend.name();
-            let response = send(&all, &base, method, path).await;
-            assert_eq!(response.status(), 403, "{method} {path} [{name}]");
-            let message = match scope {
-                Some(scope) => {
-                    format!("An API token cannot hold the {scope} scope. Sign in to do this.")
-                }
-                None => "An API token cannot be used here. Sign in to do this.".to_string(),
-            };
-            assert_eq!(
-                error_of(response).await,
-                ("forbidden".to_string(), message),
-                "{method} {path} [{name}]"
-            );
-            let response = send(&anonymous, &base, method, path).await;
-            assert_eq!(response.status(), 401, "{method} {path} anonymous [{name}]");
-        }
         ts.stop().await;
     }
 }
@@ -787,7 +950,7 @@ async fn step_up_rejects_wrong_password_and_needs_csrf() {
         assert_eq!(no_csrf.status(), 403, "[{}]", backend.name());
         let body: Value = no_csrf.json().await.unwrap();
         assert_eq!(body["code"], "csrf");
-        let token = bearer_client(&ts.issue_token(&ALL_SCOPES).await);
+        let token = bearer_client(&ts.issue_token(&Scope::ALL.map(Scope::as_str)).await);
         let by_token = token
             .post(format!("{base}/api/v1/auth/step-up"))
             .json(&json!({ "password": common::ADMIN_PASSWORD }))
