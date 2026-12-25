@@ -38,6 +38,14 @@ fn other_group(group: &str) -> &'static str {
     }
 }
 
+async fn age_session(ts: &TestServer) {
+    sqlx::query("UPDATE sessions SET authenticated_at = $1")
+        .bind(lodestore_server::db::now_ms() - 16 * 60_000)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
 struct Created {
     id: String,
     root: PathBuf,
@@ -798,11 +806,7 @@ async fn agent_key_replacement_needs_a_recent_password() {
         let fresh = api.put(&path, &key).await;
         assert_eq!(fresh.status(), 409, "[{}]", backend.name());
 
-        sqlx::query("UPDATE sessions SET authenticated_at = $1")
-            .bind(lodestore_server::db::now_ms() - 16 * 60_000)
-            .execute(&ts.state().db.pool)
-            .await
-            .unwrap();
+        age_session(&ts).await;
         for target in [path.as_str(), "/api/v1/repositories/missing/agent-key"] {
             let refused = api.put(target, &key).await;
             assert_eq!(refused.status(), 403, "{target} [{}]", backend.name());
@@ -810,6 +814,99 @@ async fn agent_key_replacement_needs_a_recent_password() {
         }
         ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_changes_need_a_recent_password() {
+    for backend in backends() {
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let name = backend.name();
+        let repo = create_local(&ts, &api, "main").await;
+        let level = body(api.get(&format!("/api/v1/repositories/{}", repo.id)).await).await
+            ["guarantee_level"]
+            .clone();
+        let started = api
+            .post(
+                "/api/v1/repositories/wizard",
+                &local_draft(&ts.local_repo_root("late"), "late"),
+            )
+            .await;
+        assert_eq!(started.status(), 201, "[{name}]");
+        let started = body(started).await;
+
+        let fresh = local_draft(&ts.local_repo_root("next"), "next");
+        let connect = json!({ "draft": fresh, "password": PASSWORD });
+        let key = json!({ "access_key_id": "AKIDNEW", "secret_access_key": "SECRETNEW" });
+        let accept = json!({ "expected_level": level });
+        let of = |id: &str, action: &str| format!("/api/v1/repositories/{id}/{action}");
+        let requests = [
+            ("/api/v1/repositories/wizard".to_owned(), &fresh, 201),
+            ("/api/v1/repositories/connect".to_owned(), &connect, 409),
+            (of(&repo.id, "agent-key/verify"), &key, 409),
+            (of("missing", "agent-key/verify"), &key, 404),
+            (of(&repo.id, "guarantee/accept"), &accept, 200),
+            (of("missing", "guarantee/accept"), &accept, 404),
+        ];
+
+        age_session(&ts).await;
+        for (path, request, _) in &requests {
+            let refused = api.post(path, request).await;
+            assert_eq!(refused.status(), 403, "{path} [{name}]");
+            assert_eq!(body(refused).await["code"], "step_up_required", "{path}");
+        }
+        let committed = api
+            .post(
+                &format!(
+                    "/api/v1/repositories/wizard/{}/commit",
+                    started["wizard_id"].as_str().unwrap()
+                ),
+                &json!({
+                    "password": PASSWORD,
+                    "recovery_key_last_group": last_group(started["recovery_key"].as_str().unwrap()),
+                }),
+            )
+            .await;
+        assert_eq!(committed.status(), 201, "[{name}]");
+
+        let stepped = api
+            .post(
+                "/api/v1/auth/step-up",
+                &json!({ "password": common::ADMIN_PASSWORD }),
+            )
+            .await;
+        assert_eq!(stepped.status(), 204, "[{name}]");
+        for (path, request, expected) in &requests {
+            let response = api.post(path, request).await;
+            assert_eq!(response.status(), *expected, "{path} [{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_checks_need_no_password() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let repo = create_local(&ts, &api, "main").await;
+    age_session(&ts).await;
+    let draft = local_draft(&ts.local_repo_root("next"), "next");
+    for (path, request, expected) in [
+        ("/api/v1/repositories/check".to_owned(), &draft, 200),
+        (
+            format!("/api/v1/repositories/{}/check", repo.id),
+            &json!({}),
+            200,
+        ),
+        (
+            format!("/api/v1/repositories/{}/host-key/check", repo.id),
+            &json!({}),
+            409,
+        ),
+    ] {
+        assert_eq!(api.post(&path, request).await.status(), expected, "{path}");
+    }
+    ts.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

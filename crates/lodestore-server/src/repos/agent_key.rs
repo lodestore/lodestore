@@ -473,16 +473,18 @@ pub async fn recheck_repository_at(
     request_body = Credentials,
     responses(
         (status = 200, description = "What the new key can do; nothing is changed", body = KeyVerification),
+        (status = 403, description = "`step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 404, description = "Unknown repository", body = ErrorBody),
         (status = 409, description = "The repository has no separate agent key", body = ErrorBody),
     )
 )]
 async fn verify_key(
     State(state): State<AppState>,
-    _auth: Scoped<ReposWrite>,
+    auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(new_key): Json<Credentials>,
 ) -> Result<Json<KeyVerification>, ApiError> {
+    auth.require_step_up()?;
     let access = load(&state, &id).await?;
     require_s3(&access)?;
     let report = probe_new_key(&id, &access, new_key.into()).await?;
@@ -955,16 +957,18 @@ async fn replace_agent_options(
     request_body = AcceptGuarantee,
     responses(
         (status = 200, description = "The measured level is now the accepted one", body = GuaranteeState),
+        (status = 403, description = "`step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 404, description = "Unknown repository", body = ErrorBody),
         (status = 409, description = "No level was measured, or the measured level is no longer `expected_level`", body = ErrorBody),
     )
 )]
 async fn accept_guarantee(
     State(state): State<AppState>,
-    _auth: Scoped<ReposWrite>,
+    auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
     Json(body): Json<AcceptGuarantee>,
 ) -> Result<Json<GuaranteeState>, ApiError> {
+    auth.require_step_up()?;
     if db::find_repository(&state, &id).await?.is_none() {
         return Err(ApiError::NotFound("repository not found".into()));
     }

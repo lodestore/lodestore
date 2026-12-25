@@ -190,15 +190,17 @@ async fn offer_host_key(draft: &RepositoryDraft) -> Result<CheckResult, ApiError
     request_body = RepositoryDraft,
     responses(
         (status = 201, description = "A new recovery key; nothing is written to the storage yet", body = WizardStarted),
+        (status = 403, description = "`step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 409, description = "The storage failed a check, already holds a repository, or needs `accept_weaker_guarantee` (code `weaker_guarantee`)", body = ConflictBody),
         (status = 422, description = "The draft is malformed", body = ErrorBody),
     )
 )]
 async fn start_wizard(
     State(state): State<AppState>,
-    _auth: Scoped<ReposWrite>,
+    auth: Scoped<ReposWrite>,
     Json(draft): Json<RepositoryDraft>,
 ) -> Result<Response, ApiError> {
+    auth.require_step_up()?;
     ensure_free_name(&state, &draft.name).await?;
     let opened = open_new(&state, &draft).await?;
     let sas_vending = opened.sas_vending;
@@ -444,17 +446,19 @@ const CONNECT_REFUSED: &str =
     request_body = ConnectRequest,
     responses(
         (status = 201, description = "The existing repository was connected", body = RepositorySummary),
+        (status = 403, description = "`step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 409, description = "The storage failed a check, holds no repository, or needs `accept_weaker_guarantee` (code `weaker_guarantee`)", body = ConflictBody),
         (status = 422, description = "The secret does not open the repository", body = ErrorBody),
     )
 )]
 async fn connect_repository(
     State(state): State<AppState>,
-    _auth: Scoped<ReposWrite>,
+    auth: Scoped<ReposWrite>,
     Json(req): Json<ConnectRequest>,
 ) -> Result<Response, ApiError> {
     use lodestore_format::Error as FormatError;
 
+    auth.require_step_up()?;
     let password = req.password.filter(|p| !p.is_empty()).map(Zeroizing::new);
     let recovery = req
         .recovery_key
