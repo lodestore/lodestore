@@ -161,7 +161,7 @@ pub async fn reset_sessions_on_mode_change(state: &AppState) -> Result<(), sqlx:
     tag = "Auth",
     summary = "Sign in to the public demo",
     description = "Only exists on a server started with `demo_mode`; elsewhere it answers 404. \
-        Signs in as the administrator without a password for one hour.",
+        Opens a visitor's read-only session for one hour, without a password.",
     security(()),
     path = "/api/v1/auth/demo",
     responses(

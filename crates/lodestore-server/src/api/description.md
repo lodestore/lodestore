@@ -21,4 +21,4 @@ A browser request that changes data must also come from the server's own origin 
 
 ## Errors
 
-Errors return a JSON body `{"code": "...", "message": "..."}`. `code` is stable and meant for programs; `message` is meant for people. `401` means there is no valid session, `403` with code `csrf` means the token or origin check failed, `422` means the request was understood but rejected.
+Errors return a JSON body `{"code": "...", "message": "..."}`. `code` is stable and meant for programs; `message` is meant for people. `401` means there is no valid session, `403` with code `forbidden` means the API token or the role of the session lacks the scope, or the request is not available, `403` with code `step_up_required` means the password has to be entered again, `403` with code `csrf` means the token or origin check failed, `422` means the request was understood but rejected.
