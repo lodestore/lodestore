@@ -6,6 +6,7 @@ mod gc_support;
 #[path = "../../../lodestore-format/tests/it/tree_support/mod.rs"]
 mod tree_support;
 
+mod access;
 mod account;
 mod adv_dedup;
 mod adv_distrust;

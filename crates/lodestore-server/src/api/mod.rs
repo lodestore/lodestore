@@ -185,6 +185,19 @@ async fn json_errors(request: Request, next: Next) -> Response {
 }
 
 pub fn router(state: AppState) -> Router {
+    let demo_guard = state.config.demo_mode;
+    build(state, demo_guard)
+}
+
+/// The demo server's router without `demo::guard`, so a test sees what the
+/// role alone refuses.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn router_without_demo_guard(state: AppState) -> Router {
+    build(state, false)
+}
+
+fn build(state: AppState, demo_guard: bool) -> Router {
     let (router, spec) = api_router().split_for_parts();
     let router = router
         .merge(docs::routes())
@@ -205,7 +218,7 @@ pub fn router(state: AppState) -> Router {
         access::Ctx::new(state.clone(), &spec),
         access::guard,
     ));
-    let router = if state.config.demo_mode {
+    let router = if demo_guard {
         router.route_layer(axum::middleware::from_fn(demo::guard))
     } else {
         router
