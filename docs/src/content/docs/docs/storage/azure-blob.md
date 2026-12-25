@@ -33,7 +33,7 @@ On the repository page, **Limit agent rights** replaces your own agent SAS after
 
 A repository gets a SAS from the server when all of these hold:
 
-- it was created through the wizard endpoint (`POST /api/v1/repositories/wizard`) with the storage account key and `account_name`;
+- it was created through the wizard endpoint (`POST /api/v1/repositories/wizard`, which needs the password entered in the last 15 minutes) with the storage account key and `account_name`;
 - it has no `agent_options`;
 - no other repository of this server uses the same container.
 
