@@ -15,6 +15,8 @@ use prost::Message;
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::access::{Right, Role};
+use crate::auth::tokens::Scope;
 use crate::catalog::RepositoryUnavailable;
 use crate::db::now_ms;
 use crate::grpc::registry::{
@@ -22,7 +24,7 @@ use crate::grpc::registry::{
     CAP_RESTORE,
 };
 use crate::jobs::guest_restore::REPLACE_TTL_MS;
-use crate::jobs::restore::{GuestRestoreKind, RestoreRecord};
+use crate::jobs::restore::{self as restore_jobs, GuestRestoreKind, RestoreRecord};
 use crate::jobs::{ACTIVE_STATES, source_of};
 use crate::maintenance::attest::load_distrusted;
 use crate::maintenance::gc::db as gc_db;
@@ -209,6 +211,23 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
         let kind: String = row.try_get("kind")?;
         let raw: Vec<u8> = row.try_get("spec")?;
         let (spec, restore) = if kind == KIND_RESTORE {
+            let record = row
+                .try_get::<Option<String>, _>("restore_json")?
+                .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
+            let author = record.as_ref().and_then(|r| r.started_by_id.as_deref());
+            let author_role = match author {
+                Some(author) => restore_jobs::author_role(&state.db.pool, author).await?,
+                None => None,
+            };
+            if author.is_some()
+                && !record
+                    .as_ref()
+                    .zip(author_role)
+                    .is_some_and(|(r, role)| r.allowed_to(role))
+            {
+                restore_jobs::cancel_lost_restore(&state.db.pool, &job_id).await?;
+                continue;
+            }
             if !state.registry.supports(&host_id, CAP_RESTORE) {
                 fail_job(
                     state,
@@ -219,9 +238,6 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 .await?;
                 continue;
             }
-            let record = row
-                .try_get::<Option<String>, _>("restore_json")?
-                .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
             // A guest restore goes only to an agent that declares the capability of its kind.
             let guest_cap = record
                 .as_ref()
@@ -283,18 +299,22 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 .await?;
                 continue;
             }
-            if record
+            // As at the request: a token, and a session that may not overwrite, need an agent
+            // that checks restore folders.
+            let token = record
                 .as_ref()
-                .is_some_and(|r| r.started_by.starts_with("token:"))
-                && !crate::jobs::restore::agent_declares_roots(state, &host_id).await?
+                .is_some_and(|r| r.started_by.starts_with("token:"));
+            let may_overwrite = author_role
+                .is_none_or(|role| Role::from(role).allows(Right::Token(Scope::RestoreInPlace)));
+            if (token || !may_overwrite)
+                && !restore_jobs::agent_declares_roots(state, &host_id).await?
             {
-                fail_job(
-                    state,
-                    &job_id,
-                    "restore_agent_outdated",
-                    crate::jobs::restore::ROOTS_OUTDATED,
-                )
-                .await?;
+                let message = if token {
+                    restore_jobs::ROOTS_OUTDATED
+                } else {
+                    restore_jobs::ROOTS_OUTDATED_SESSION
+                };
+                fail_job(state, &job_id, "restore_agent_outdated", message).await?;
                 continue;
             }
             let source = record.map(|record| record.source_repository_id);

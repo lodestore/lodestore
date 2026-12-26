@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::sync::Semaphore;
 
-use crate::auth::tokens::Principal;
+use crate::auth::access::{Right, Role, UserRole};
+use crate::auth::tokens::{Principal, Scope};
 use crate::browse::tree::{read_error, reader, require_items_exist};
 use crate::db::now_ms;
 use crate::error::ApiError;
@@ -49,6 +50,10 @@ pub struct RestoreRecord {
     pub conflict: String,
     pub restore_owners: bool,
     pub started_by: String,
+    /// The user who asked for it, or who owns the token that did. Absent in a restore queued
+    /// by an earlier version.
+    #[serde(default)]
+    pub started_by_id: Option<String>,
     /// The disk to restore whole as `NAME.img`; absent for a restore of files.
     #[serde(default)]
     pub image: Option<String>,
@@ -106,6 +111,32 @@ pub struct ExpectedTarget {
 }
 
 impl RestoreRecord {
+    /// Whether `role` may still start this restore: the scopes its handler asks for.
+    pub fn allowed_to(&self, role: UserRole) -> bool {
+        let allows = |scope| Role::from(role).allows(Right::Token(scope));
+        if self.pitr.is_some() {
+            allows(Scope::RestoreDb)
+        } else if let Some(database) = &self.database {
+            allows(if database.replace {
+                Scope::RestoreDbInPlace
+            } else {
+                Scope::RestoreDb
+            })
+        } else if let Some(guest) = &self.guest {
+            allows(if guest.replace {
+                Scope::RestoreGuestInPlace
+            } else {
+                Scope::RestoreGuest
+            })
+        } else if self.in_place {
+            allows(Scope::RestoreInPlace)
+        } else {
+            let overwrites = self.restore_owners
+                || self.conflict == conflict_name(ConflictPolicy::OverwriteChanged);
+            allows(Scope::RestoreHost) && (!overwrites || allows(Scope::RestoreInPlace))
+        }
+    }
+
     pub fn items(&self) -> Option<Vec<Vec<u8>>> {
         self.items_b64
             .iter()
@@ -120,6 +151,61 @@ pub fn conflict_name(policy: ConflictPolicy) -> &'static str {
         ConflictPolicy::StopIfNotEmpty => "stop_if_not_empty",
         ConflictPolicy::OverwriteChanged | ConflictPolicy::Unspecified => "overwrite_changed",
     }
+}
+
+/// The role of the author of a queued restore; `None` when they are gone or disabled.
+pub(crate) async fn author_role(
+    pool: &sqlx::AnyPool,
+    user_id: &str,
+) -> sqlx::Result<Option<UserRole>> {
+    let row = sqlx::query("SELECT role FROM admin_users WHERE id = $1 AND disabled_at IS NULL")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
+    let role: Option<String> = row.map(|row| row.try_get("role")).transpose()?;
+    Ok(role.as_deref().and_then(UserRole::parse))
+}
+
+/// Cancels a restore that has not started. It takes the pool, not a transaction: a statement
+/// that holds no other row while it waits cannot deadlock with those that change many jobs.
+pub(crate) async fn cancel_lost_restore(pool: &sqlx::AnyPool, job_id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE jobs SET state = 'cancelled', finished_at = $1, error_code = 'author_lost_access', \
+         error_message = $2 WHERE id = $3 AND state = 'queued'",
+    )
+    .bind(now_ms())
+    .bind("The restore did not start: the user who asked for it no longer has the right to it.")
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Cancels the queued restores of `user_id` that `role` does not allow; all of them without a
+/// role.
+pub(crate) async fn cancel_queued_restores(
+    pool: &sqlx::AnyPool,
+    user_id: &str,
+    role: Option<UserRole>,
+) -> sqlx::Result<()> {
+    let rows = sqlx::query(
+        "SELECT id, restore_json FROM jobs WHERE state = 'queued' AND kind = 'restore'",
+    )
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let record = row
+            .try_get::<Option<String>, _>("restore_json")?
+            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
+        let lost = record.is_some_and(|record| {
+            record.started_by_id.as_deref() == Some(user_id)
+                && !role.is_some_and(|role| record.allowed_to(role))
+        });
+        if lost {
+            cancel_lost_restore(pool, &row.try_get::<String, _>("id")?).await?;
+        }
+    }
+    Ok(())
 }
 
 fn invalid(message: &str) -> ApiError {
@@ -215,7 +301,7 @@ fn check_agent_roots(
 pub(crate) const ROOTS_OUTDATED: &str =
     "Update the agent on this host to restore to it with an API token.";
 
-const ROOTS_OUTDATED_SESSION: &str = "Update the agent on this host to restore to it. Only an \
+pub(crate) const ROOTS_OUTDATED_SESSION: &str = "Update the agent on this host to restore to it. Only an \
      administrator can restore to an agent this old.";
 
 /// Whether the host can take a token's restore. An agent that has not declared
@@ -272,7 +358,7 @@ pub async fn enqueue_restore(
     req: RestoreRequest,
     started_by: &str,
 ) -> Result<String, ApiError> {
-    enqueue_restore_checked(state, req, started_by, || Ok(())).await
+    enqueue_restore_checked(state, req, started_by, None, || Ok(())).await
 }
 
 /// [`enqueue_restore`] that calls `on_image_replace` when the restore could
@@ -282,6 +368,7 @@ pub async fn enqueue_restore_checked(
     state: &AppState,
     req: RestoreRequest,
     started_by: &str,
+    started_by_id: Option<&str>,
     on_image_replace: impl FnOnce() -> Result<(), ApiError>,
 ) -> Result<String, ApiError> {
     let destination = check_destination(&req)?;
@@ -399,6 +486,7 @@ pub async fn enqueue_restore_checked(
         conflict: conflict_name(req.conflict).to_string(),
         restore_owners: req.restore_owners,
         started_by: started_by.to_string(),
+        started_by_id: started_by_id.map(str::to_owned),
         image,
         guest: None,
         database: None,

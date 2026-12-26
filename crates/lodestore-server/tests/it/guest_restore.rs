@@ -213,7 +213,7 @@ fn new_body(snapshot: &str, host: &Host) -> Value {
     })
 }
 
-fn assigned_restore(body: ServerBody) -> Option<(String, RestoreSpec)> {
+pub(crate) fn assigned_restore(body: ServerBody) -> Option<(String, RestoreSpec)> {
     match body {
         ServerBody::JobAssign(a) => a.restore.map(|r| (a.job_id, r)),
         _ => None,
@@ -603,7 +603,7 @@ fn volume(key: &str, value: &str) -> ConfigLine {
     }
 }
 
-const SAME_UID: &str = "abcdefghijklmnopqrst";
+pub(crate) const SAME_UID: &str = "abcdefghijklmnopqrst";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guest_targets_from_facts() {
@@ -778,7 +778,7 @@ async fn guest_targets_destroyed_volumes() {
 const TARGET_UID: &str = "yyyyyyyyyyyyyyyyyyyy";
 
 /// CT 200 on pve1, stopped, on a node that allows replacing it.
-fn target(uid: &str) -> ProxmoxGuest {
+pub(crate) fn target(uid: &str) -> ProxmoxGuest {
     ProxmoxGuest {
         name: "dns".into(),
         pve_uid: uid.into(),
@@ -791,7 +791,7 @@ fn target(uid: &str) -> ProxmoxGuest {
     }
 }
 
-fn replace_facts(guest: ProxmoxGuest) -> ProxmoxFacts {
+pub(crate) fn replace_facts(guest: ProxmoxGuest) -> ProxmoxFacts {
     let mut facts = node_facts(CLUSTER, "pve1", vec![guest]);
     facts.guest_in_place_allowed = true;
     facts

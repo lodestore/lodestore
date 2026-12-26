@@ -8386,7 +8386,7 @@
           "Users"
         ],
         "summary": "Delete a user",
-        "description": "Revokes the user's API tokens, expires their unused join tokens, ends their sessions and withdraws the links they created. Deleting a user who has not joined withdraws the invitation. Policies, jobs and snapshots stay, and the name can be used again.",
+        "description": "Revokes the user's API tokens, expires their unused join tokens, ends their sessions, withdraws the links they created and cancels their restores that have not started. Deleting a user who has not joined withdraws the invitation. Policies, jobs and snapshots stay, and the name can be used again.",
         "operationId": "delete_user",
         "parameters": [
           {
@@ -8460,7 +8460,7 @@
           "Users"
         ],
         "summary": "Disable a user",
-        "description": "The user's sessions end and their API and join tokens stop working until the user is enabled again. Their unused link and the links they created are withdrawn.",
+        "description": "The user's sessions end and their API and join tokens stop working until the user is enabled again. Their unused link and the links they created are withdrawn, and their restores that have not started are cancelled.",
         "operationId": "disable_user",
         "parameters": [
           {
@@ -8534,7 +8534,7 @@
           "Users"
         ],
         "summary": "Enable a user",
-        "description": "The user can sign in again and their API and join tokens work again. Ended sessions and withdrawn links do not come back; a user disabled during a password reset needs a new reset link.",
+        "description": "The user can sign in again and their API and join tokens work again. Ended sessions, withdrawn links and cancelled restores do not come back; a user disabled during a password reset needs a new reset link.",
         "operationId": "enable_user",
         "parameters": [
           {
@@ -8760,7 +8760,7 @@
           "Users"
         ],
         "summary": "Change a user's role",
-        "description": "Takes effect on the next request of the user's sessions and API tokens. An unused invitation or password reset link of the user is withdrawn, and so are the links a user created who is no longer an administrator.",
+        "description": "Takes effect on the next request of the user's sessions and API tokens. An unused invitation or password reset link of the user is withdrawn, and so are the links a user created who is no longer an administrator. Restores of the user that have not started and that the new role does not allow are cancelled.",
         "operationId": "change_role",
         "parameters": [
           {

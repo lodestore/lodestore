@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
+use crate::jobs::restore::cancel_queued_restores;
 use crate::state::AppState;
 
 const INVITE_TTL_MS: i64 = 72 * 3_600_000;
@@ -424,6 +425,14 @@ async fn end_sessions(conn: &mut AnyConnection, user_id: &str) -> Result<(), sql
     Ok(())
 }
 
+/// Ends the queued restores a committed change took the right to. The access is gone already,
+/// so a failure is not the caller's: the dispatcher checks the author again.
+async fn end_restores(state: &AppState, user_id: &str, role: Option<UserRole>) {
+    if let Err(error) = cancel_queued_restores(&state.db.pool, user_id, role).await {
+        tracing::warn!(%error, user_id = %user_id, "cancelling queued restores failed");
+    }
+}
+
 #[utoipa::path(
     put,
     tag = "Users",
@@ -431,7 +440,8 @@ async fn end_sessions(conn: &mut AnyConnection, user_id: &str) -> Result<(), sql
     summary = "Change a user's role",
     description = "Takes effect on the next request of the user's sessions and API tokens. An \
         unused invitation or password reset link of the user is withdrawn, and so are the links \
-        a user created who is no longer an administrator.",
+        a user created who is no longer an administrator. Restores of the user that have not \
+        started and that the new role does not allow are cancelled.",
     security(("session" = ["users:write"], "csrf" = [])),
     path = "/api/v1/users/{id}/role",
     params(("id" = String, Path, description = "User id")),
@@ -478,6 +488,7 @@ async fn change_role(
     ensure_an_admin_remains(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(user_id = %id, %username, role = input.role.as_str(), by = %session.username, "role changed");
+    end_restores(&state, &id, Some(input.role)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -487,7 +498,8 @@ async fn change_role(
     operation_id = "disable_user",
     summary = "Disable a user",
     description = "The user's sessions end and their API and join tokens stop working until the \
-        user is enabled again. Their unused link and the links they created are withdrawn.",
+        user is enabled again. Their unused link and the links they created are withdrawn, and \
+        their restores that have not started are cancelled.",
     security(("session" = ["users:write"], "csrf" = [])),
     path = "/api/v1/users/{id}/disable",
     params(("id" = String, Path, description = "User id")),
@@ -534,6 +546,7 @@ async fn disable_user(
     ensure_an_admin_remains(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(user_id = %id, %username, by = %session.username, "user disabled");
+    end_restores(&state, &id, None).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -543,7 +556,7 @@ async fn disable_user(
     operation_id = "enable_user",
     summary = "Enable a user",
     description = "The user can sign in again and their API and join tokens work again. Ended \
-        sessions and withdrawn links do not come back; a user disabled \
+        sessions, withdrawn links and cancelled restores do not come back; a user disabled \
         during a password reset needs a new reset link.",
     security(("session" = ["users:write"], "csrf" = [])),
     path = "/api/v1/users/{id}/enable",
@@ -581,7 +594,8 @@ async fn enable_user(
     operation_id = "delete_user",
     summary = "Delete a user",
     description = "Revokes the user's API tokens, expires their unused join tokens, ends their \
-        sessions and withdraws the links they created. Deleting a user who has not joined withdraws the invitation. Policies, jobs and \
+        sessions, withdraws the links they created and cancels their restores that have not \
+        started. Deleting a user who has not joined withdraws the invitation. Policies, jobs and \
         snapshots stay, and the name can be used again.",
     security(("session" = ["users:write"], "csrf" = [])),
     path = "/api/v1/users/{id}",
@@ -624,6 +638,7 @@ async fn delete_user(
     ensure_an_admin_remains(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(user_id = %id, %username, by = %session.username, "user deleted");
+    end_restores(&state, &id, None).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

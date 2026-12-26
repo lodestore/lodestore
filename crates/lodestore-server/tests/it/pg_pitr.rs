@@ -66,7 +66,7 @@ async fn cluster_manifest(pg: &Pg) -> String {
 }
 
 /// A base of `db1` that starts in segment `segno`, with a manifest the server can open.
-async fn cluster_base(pg: &Pg, segno: u64, tli: u32) -> String {
+pub(crate) async fn cluster_base(pg: &Pg, segno: u64, tli: u32) -> String {
     let id = cluster_manifest(pg).await;
     let source = format!("postgres-cluster/{SYSID}");
     snapshot_row(&pg.ts, &pg.repo, &pg.host.id, &id, &source, T0).await;

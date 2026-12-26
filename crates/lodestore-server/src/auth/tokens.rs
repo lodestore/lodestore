@@ -267,6 +267,14 @@ impl<S: ScopeName> Scoped<S> {
         }
     }
 
+    /// The user behind the request: the session's, or the owner of the token.
+    pub fn user_id(&self) -> &str {
+        match &self.0 {
+            Principal::Session(user) => &user.user_id,
+            Principal::Token { owner_id, .. } => owner_id,
+        }
+    }
+
     pub fn actor(&self) -> String {
         match &self.0 {
             Principal::Session(user) => user.username.clone(),

@@ -1,8 +1,22 @@
 use crate::common;
+use crate::db_facts::db_snapshot;
+use crate::db_jobs::{pg_backup, server};
+use crate::guest_restore::{
+    CONFIG, SAME_UID, assigned_restore, files_snapshot, replace_facts, set_capabilities, target,
+    write_ct,
+};
+use crate::image_restore::write_image_snapshot;
+use crate::pg_pitr::cluster_base;
+use crate::pg_window::{Pg, SYSID, start_in};
 
 use std::time::Duration;
 
+use common::fake_agent::Fake;
 use common::{ADMIN_PASSWORD, Api, Backend, Reply, TestServer, backends};
+use lodestore_proto::agent::v1::{DatabaseKind, SourceFacts};
+use lodestore_server::auth::access::UserRole;
+use lodestore_server::db::now_ms;
+use lodestore_server::jobs::restore::RestoreRecord;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -924,6 +938,27 @@ async fn user_management_asks_scope_then_password_then_body() {
         assert_eq!(reply.status, 403, "{path}: {}", reply.text);
         assert_eq!(reply.code().as_deref(), Some("step_up_required"), "{path}");
     }
+    for what in [
+        Change::Role("admin"),
+        Change::Disable,
+        Change::Enable,
+        Change::Delete,
+    ] {
+        let reply = change(&operator, "nobody", what).await;
+        assert_eq!(reply.status, 403, "{what:?}: {}", reply.text);
+        assert_eq!(
+            reply.json()["message"],
+            "Your role does not include the users:write scope.",
+            "{what:?}"
+        );
+        let reply = change(&admin, "nobody", what).await;
+        assert_eq!(reply.status, 403, "{what:?}: {}", reply.text);
+        assert_eq!(
+            reply.code().as_deref(),
+            Some("step_up_required"),
+            "{what:?}"
+        );
+    }
     // Resetting yourself is refused too, but only after the password.
     let own: String = sqlx::query("SELECT id FROM admin_users WHERE username = 'admin'")
         .fetch_one(&ts.state().db.pool)
@@ -1195,6 +1230,8 @@ async fn deleting_revokes_and_frees_the_name() {
         assert_eq!(token_get(&ts, &token).await, 401, "[{name}]");
         assert!(!enrolls(&ts, &join, "after-delete").await, "[{name}]");
         assert_eq!(verify(&ts, &link).await.status, 404, "[{name}]");
+        let created = "admin_users WHERE link_created_by = 'user-boss' OR link_hash IS NOT NULL";
+        assert_eq!(count(&ts, created).await, 0, "[{name}]");
         let unused = format!(
             "join_tokens WHERE used_at IS NULL AND expires_at > {}",
             lodestore_server::db::now_ms()
@@ -1545,5 +1582,378 @@ async fn a_sign_in_cannot_outrun_a_delete() {
             cookie.unwrap_or_else(|e| panic!("[{name}] round {round}: {e:?}"));
         }
         ts.stop().await;
+    }
+}
+
+const CAPS: [&str; 6] = [
+    "restore_v1",
+    "restore_roots_v1",
+    "guest_restore_ct_v1",
+    "source:proxmox-ct",
+    "db_restore_v1",
+    "pg_pitr_v1",
+];
+
+/// One host that takes every kind of restore, with a snapshot for each.
+struct Stand {
+    pg: Pg,
+    /// Each kind: its name, the route and the request.
+    kinds: Vec<(&'static str, &'static str, Value)>,
+}
+
+async fn stand(backend: &Backend) -> Stand {
+    let mut pg = Pg::start(backend).await;
+    let (ts, repo, host) = (&pg.ts, pg.repo.clone(), pg.host.id.clone());
+    set_capabilities(ts, &pg.host, &json!(CAPS).to_string()).await;
+    let server = server(
+        DatabaseKind::Postgres,
+        (&SYSID.to_string(), 5432, "16.4"),
+        false,
+        &["app"],
+    );
+    let facts = SourceFacts {
+        proxmox: Some(replace_facts(target(SAME_UID))),
+        databases: vec![server],
+        db_in_place_allowed: true,
+        ..Default::default()
+    };
+    lodestore_server::sources::record(ts.state(), &host, &facts, &mut None, now_ms())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agents SET facts_json = $1 WHERE id = $2")
+        .bind(json!({ "restore": { "pitr_roots": ["/var/lib/lodestore-pitr"] } }).to_string())
+        .bind(&host)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+
+    let disk = ts.dir.path().join("disk.raw");
+    std::fs::write(&disk, vec![0x5a; 8192]).unwrap();
+    let image = write_image_snapshot(ts, &disk, "db1").await;
+    lodestore_server::catalog::sync_repository(ts.state(), &repo)
+        .await
+        .unwrap();
+    let files = files_snapshot(ts, &repo).await;
+    execute(
+        ts,
+        &format!(
+            "UPDATE snapshots SET verified_at = 1, verified_by = 'owner' WHERE id = '{files}'"
+        ),
+    )
+    .await;
+    let config = format!("{CONFIG}meta: uid={SAME_UID}\n");
+    let ct = write_ct(ts, &repo, &pg.host, 200, &config, None).await;
+    let dumped = ("postgres", pg_backup(SYSID, 16384));
+    let db = db_snapshot(ts, &repo, &pg.host, dumped).await;
+    cluster_base(&pg, 3, 1).await;
+    pg.wal(1, &[3, 4, 5], &[(start_in(3), start_in(3) + 0x200)])
+        .await;
+
+    let file = |snapshot: &str, in_place: bool, owners: bool, conflict: &str| {
+        json!({
+            "snapshot_id": snapshot,
+            "items": ["Lw"],
+            "target_host_id": host,
+            "destination": if in_place { "/" } else { "/srv/out" },
+            "in_place": in_place,
+            "conflict": conflict,
+            "restore_owners": owners,
+        })
+    };
+    let guest = |vmid: &str, id: u32| {
+        let mut body = json!({ "snapshot_id": ct, "target_host_id": host, "storage": "local-lvm" });
+        body[vmid] = json!(id);
+        body
+    };
+    let database = |mode: &str, extra: (&str, Value)| {
+        let mut body = json!({
+            "snapshot_id": db,
+            "target_host_id": host,
+            "server_id": SYSID.to_string(),
+            "mode": mode,
+        });
+        body[extra.0] = extra.1;
+        body
+    };
+    let pitr =
+        json!({ "host_id": host, "sysid": SYSID.to_string(), "target": { "kind": "latest" } });
+    let (files_url, guest_url) = ("/api/v1/restores", "/api/v1/restores/guest");
+    let db_url = "/api/v1/restores/database";
+    let kinds = vec![
+        (
+            "files",
+            files_url,
+            file(&files, false, false, "skip_existing"),
+        ),
+        (
+            "in place",
+            files_url,
+            file(&files, true, false, "skip_existing"),
+        ),
+        (
+            "owners",
+            files_url,
+            file(&files, false, true, "skip_existing"),
+        ),
+        (
+            "overwrite",
+            files_url,
+            file(&files, false, false, "overwrite_changed"),
+        ),
+        (
+            "image",
+            files_url,
+            file(&image, false, false, "overwrite_changed"),
+        ),
+        ("new guest", guest_url, guest("vmid", 105)),
+        ("replace guest", guest_url, guest("replace_vmid", 200)),
+        (
+            "new database",
+            db_url,
+            database("new", ("name", json!("app_new"))),
+        ),
+        (
+            "replace database",
+            db_url,
+            database("replace", ("expected_oid", json!(16384))),
+        ),
+        ("point in time", "/api/v1/restores/postgres-pitr", pitr),
+    ];
+    Stand { pg, kinds }
+}
+
+async fn queue(api: &Api, (name, url, body): &(&str, &str, Value)) -> String {
+    let reply = post(api, url, body.clone()).await;
+    assert_eq!(reply.status, 201, "{name}: {}", reply.text);
+    reply.json()["job_id"].as_str().unwrap().to_string()
+}
+
+/// The state of a job and why it ended.
+async fn job_state(ts: &TestServer, id: &str) -> (String, Option<String>) {
+    let row = sqlx::query("SELECT state, error_code, finished_at FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+    let code: Option<String> = row.get("error_code");
+    let finished: Option<i64> = row.get("finished_at");
+    let state: String = row.get("state");
+    assert_eq!(
+        finished.is_some(),
+        state != "queued" && code.is_some(),
+        "{id} {state}"
+    );
+    (state, code)
+}
+
+async fn record_of(ts: &TestServer, id: &str) -> RestoreRecord {
+    let json: String = sqlx::query("SELECT restore_json FROM jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get("restore_json");
+    serde_json::from_str(&json).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_restores_end_with_the_right_of_their_author() {
+    // What each role keeps, written by hand from what the handlers ask for.
+    const OPERATOR_KEEPS: [&str; 4] = ["files", "new guest", "new database", "point in time"];
+    let changes: [(Change, &[&str]); 4] = [
+        (Change::Role("operator"), &OPERATOR_KEEPS),
+        (Change::Role("viewer"), &[]),
+        (Change::Disable, &[]),
+        (Change::Delete, &[]),
+    ];
+    for backend in backends() {
+        let name = backend.name();
+        let Stand { pg, kinds } = stand(&backend).await;
+        let ts = &pg.ts;
+        let admin = ts.api().await;
+        common::seed_agent(ts, &pg.repo, "busy", "[]").await;
+        common::seed_backup_job(ts, "busy", 1, 60).await;
+        let lost = Some("author_lost_access".to_string());
+
+        for (what, keeps) in changes {
+            execute(
+                ts,
+                "DELETE FROM jobs WHERE kind = 'restore'; \
+                 DELETE FROM sessions WHERE user_id = 'user-boss'; \
+                 DELETE FROM admin_users WHERE username = 'boss'",
+            )
+            .await;
+            let boss = ts.user("boss", "admin").await;
+            let token = create_token(&boss, &["restore:in-place"]).await;
+            let other = queue(&admin, &kinds[1]).await;
+            let started = queue(&boss, &kinds[1]).await;
+            execute(
+                ts,
+                &format!("UPDATE jobs SET state = 'running' WHERE id = '{started}'"),
+            )
+            .await;
+            let mut queued = Vec::new();
+            for kind in &kinds {
+                queued.push((kind.0, queue(&boss, kind).await));
+            }
+            let url = format!("{}{}", ts.rest_url(), kinds[1].1);
+            let request = common::bearer_client(&token).post(url).json(&kinds[1].2);
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 201, "[{name}] by token");
+            let by_token: Value = response.json().await.unwrap();
+            let by_token = by_token["job_id"].as_str().unwrap().to_string();
+
+            // Revoking a token takes nothing from its owner.
+            execute(ts, "UPDATE api_tokens SET revoked_at = 1").await;
+            changed(&admin, "user-boss", what).await;
+
+            for (kind, id) in queued.iter().chain([&("by token", by_token)]) {
+                let expected = if keeps.contains(kind) {
+                    ("queued".to_string(), None)
+                } else {
+                    ("cancelled".to_string(), lost.clone())
+                };
+                assert_eq!(
+                    job_state(ts, id).await,
+                    expected,
+                    "[{name}] {what:?} {kind}"
+                );
+            }
+            assert_eq!(job_state(ts, &other).await.0, "queued", "[{name}] {what:?}");
+            assert_eq!(
+                job_state(ts, &started).await.0,
+                "running",
+                "[{name}] {what:?}"
+            );
+            assert_eq!(
+                job_state(ts, "busy").await.0,
+                "running",
+                "[{name}] {what:?}"
+            );
+            if what == Change::Disable {
+                changed(&admin, "user-boss", Change::Enable).await;
+                let cancelled = job_state(ts, &queued[0].1).await.0;
+                assert_eq!(cancelled, "cancelled", "[{name}] enabled again");
+            }
+        }
+        pg.ts.stop().await;
+    }
+}
+
+/// `allowed_to` and the handlers say the same about every role and kind of restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_is_kept_exactly_by_a_role_that_could_start_it() {
+    for backend in backends() {
+        let name = backend.name();
+        let Stand { pg, kinds } = stand(&backend).await;
+        let ts = &pg.ts;
+        let admin = ts.api().await;
+        let boss = ts.user("boss", "admin").await;
+        for kind in &kinds {
+            let record = record_of(ts, &queue(&admin, kind).await).await;
+            for role in [UserRole::Viewer, UserRole::Operator, UserRole::Admin] {
+                ts.set_role("boss", role.as_str()).await;
+                let reply = post(&boss, kind.1, kind.2.clone()).await;
+                let what = format!("[{name}] {} {role:?}: {}", kind.0, reply.text);
+                assert!(matches!(reply.status, 201 | 403), "{what}");
+                assert_eq!(reply.status == 201, record.allowed_to(role), "{what}");
+            }
+        }
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_takes_no_right_cancels_nothing() {
+    for backend in backends() {
+        let name = backend.name();
+        let Stand { pg, kinds } = stand(&backend).await;
+        let ts = &pg.ts;
+        let admin = ts.api().await;
+        let boss = ts.user("boss", "admin").await;
+        let mut queued = Vec::new();
+        for kind in &kinds {
+            queued.push(queue(&boss, kind).await);
+        }
+        changed(&admin, "user-boss", Change::Role("admin")).await;
+        assert_eq!(reset(&admin, "user-boss").await.status, 200, "[{name}]");
+        // A promotion: the operator's jobs stay.
+        ts.user("olga", "operator").await;
+        let olga = Api::login(&ts.rest_url(), "olga", ADMIN_PASSWORD).await;
+        queued.push(queue(&olga, &kinds[0]).await);
+        changed(&admin, "user-olga", Change::Role("admin")).await;
+        for id in &queued {
+            assert_eq!(job_state(ts, id).await.0, "queued", "[{name}]");
+        }
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_is_sent_only_while_its_author_may_start_it() {
+    for backend in backends() {
+        let name = backend.name();
+        let Stand { pg, kinds } = stand(&backend).await;
+        let ts = &pg.ts;
+        let admin = ts.api().await;
+        let gone = ts.user("gone", "admin").await;
+        let less = ts.user("less", "admin").await;
+        let disabled = queue(&gone, &kinds[0]).await;
+        let demoted = queue(&less, &kinds[1]).await;
+        let old = queue(&gone, &kinds[0]).await;
+        // Changed behind the API's back, so nothing was cancelled.
+        execute(
+            ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'gone'; \
+             UPDATE admin_users SET role = 'operator' WHERE username = 'less'",
+        )
+        .await;
+        // Queued by a version that did not record the author's id.
+        let mut record = serde_json::to_value(record_of(ts, &old).await).unwrap();
+        record.as_object_mut().unwrap().remove("started_by_id");
+        sqlx::query("UPDATE jobs SET restore_json = $1 WHERE id = $2")
+            .bind(record.to_string())
+            .bind(&old)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+
+        let mut agent = Fake::connect_with(ts, &pg.host, &CAPS).await;
+        assert_eq!(agent.recv(assigned_restore).await.0, old, "[{name}]");
+        for id in [&disabled, &demoted] {
+            let cancelled = (
+                "cancelled".to_string(),
+                Some("author_lost_access".to_string()),
+            );
+            assert_eq!(job_state(ts, id).await, cancelled, "[{name}]");
+        }
+        drop(agent);
+
+        // An agent that writes anywhere takes a restore only from who may overwrite.
+        execute(ts, "DELETE FROM jobs WHERE kind = 'restore'").await;
+        ts.user("op", "operator").await;
+        let op = Api::login(&ts.rest_url(), "op", ADMIN_PASSWORD).await;
+        let by_operator = queue(&op, &kinds[0]).await;
+        let by_admin = queue(&admin, &kinds[0]).await;
+        let mut agent = Fake::connect_with(ts, &pg.host, &["restore_v1"]).await;
+        assert_eq!(agent.recv(assigned_restore).await.0, by_admin, "[{name}]");
+        let row = sqlx::query("SELECT state, error_code, error_message FROM jobs WHERE id = $1")
+            .bind(&by_operator)
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(row.get::<String, _>("state"), "failed", "[{name}]");
+        assert_eq!(
+            row.get::<String, _>("error_code"),
+            "restore_agent_outdated",
+            "[{name}]"
+        );
+        let message: String = row.get("error_message");
+        assert!(
+            message.ends_with("Only an administrator can restore to an agent this old."),
+            "[{name}] {message}"
+        );
+        drop(agent);
+        pg.ts.stop().await;
     }
 }
