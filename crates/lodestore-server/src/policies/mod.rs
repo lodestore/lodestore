@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use lodestore_policy::jiff::{SignedDuration, Timestamp};
-use lodestore_policy::schedule::{DstNote, MinGap};
+use lodestore_policy::jiff::Timestamp;
+use lodestore_policy::schedule::DstNote;
 use lodestore_policy::source;
 use lodestore_policy::{
     BackupPolicy, Hooks, Problem, Retention, Schedule, Selector, parse_yaml, to_yaml, validate,
@@ -23,13 +23,12 @@ use self::matching::{
     AgentRow, HookWarning, Matching, SourceAvailability, availability, hook_warnings, load_agents,
     matching,
 };
-use crate::auth::tokens::{JobsRun, PoliciesRead, PoliciesWrite, Principal, Scope, Scoped};
+use crate::auth::tokens::{JobsRun, PoliciesRead, PoliciesWrite, Scope, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::labels::Label;
-use crate::jobs::{
-    ACTIVE_STATES, JobBrief, RunResult, check_run_rate, enqueue, job_spec, last_job,
-};
+use crate::jobs::{ACTIVE_STATES, JobBrief, RunResult, enqueue, job_spec, last_job, limit_runs};
+use crate::schedule::fingerprint;
 use crate::state::AppState;
 
 pub(crate) const RETENTION_PURPOSE: &str = "set or change retention";
@@ -38,8 +37,7 @@ pub(crate) fn retention_of(policy: &BackupPolicy) -> Option<&Retention> {
     policy.spec.retention.as_ref().filter(|r| !r.is_empty())
 }
 
-pub(crate) const SCHEDULE_PURPOSE: &str = "run a policy with retention more often";
-pub(crate) const SCHEDULE_HORIZON_DAYS: i64 = 366;
+pub(crate) const SCHEDULE_PURPOSE: &str = "change the schedule of a policy with retention";
 pub(crate) const CONTENT_PURPOSE: &str = "change what or where a policy with retention backs up";
 pub(crate) const DELETE_PURPOSE: &str = "delete a policy with retention";
 
@@ -74,55 +72,25 @@ fn zone(policy: &BackupPolicy) -> &str {
 /// Whether an edit changes the zone that day, week and month retention buckets are cut
 /// in. Another spelling of the same zone counts as a change: doubt goes to the gate.
 pub(crate) fn shifts_retention_buckets(old: &BackupPolicy, new: &BackupPolicy) -> bool {
-    (retention_of(old).is_some() || retention_of(new).is_some()) && zone(old) != zone(new)
+    // Dropping the schedule is allowed without snapshots:delete, its zone with it.
+    new.spec.schedule.is_some()
+        && (retention_of(old).is_some() || retention_of(new).is_some())
+        && zone(old) != zone(new)
 }
 
-const SHORTEST_GAP: SignedDuration = SignedDuration::from_secs(60);
-
-fn cadence(policy: &BackupPolicy) -> Option<(&str, &str)> {
-    let schedule = policy.spec.schedule.as_ref()?;
-    Some((
-        schedule.cron.trim(),
-        schedule.timezone.as_deref().unwrap_or("UTC"),
-    ))
+fn fingerprint_of(schedule: &Schedule) -> Option<String> {
+    Some(fingerprint(schedule, &schedule.compile().ok()?))
 }
 
-const MAX_SCHEDULE_RUNS: usize = 100_000;
-
-fn min_gap(policy: &BackupPolicy, from: Timestamp, stop_at: SignedDuration) -> Option<MinGap> {
-    Some(policy.spec.schedule.as_ref()?.compile().ok()?.min_gap(
-        from,
-        SignedDuration::from_hours(24 * SCHEDULE_HORIZON_DAYS),
-        stop_at,
-        MAX_SCHEDULE_RUNS,
-    ))
-}
-
-/// Whether `new` may run more often than `old`. Doubt counts as more often: a
-/// schedule with no two runs in the horizon replacing one that has them, or one
-/// too dense to scan within the cap.
-pub(crate) fn runs_more_often(old: &BackupPolicy, new: &BackupPolicy) -> bool {
-    if cadence(old) == cadence(new) {
-        return false;
-    }
-    let from = Timestamp::now();
-    let old_gap = min_gap(old, from, SHORTEST_GAP).and_then(|found| found.smallest);
-    if old_gap.is_some_and(|gap| gap <= SHORTEST_GAP) {
-        return false;
-    }
-    let stop_at = old_gap.map_or(SignedDuration::MAX, |gap| {
-        gap - SignedDuration::from_secs(1)
-    });
-    let Some(found) = min_gap(new, from, stop_at) else {
+/// Whether an edit moves the runs of a policy with retention. Each new fingerprint makes the
+/// scheduler run the latest slot again, so `keepLast` drops one more snapshot; how often the
+/// cron fires says nothing about that. Removing the schedule adds no run.
+pub(crate) fn changes_schedule(old: &BackupPolicy, new: &BackupPolicy) -> bool {
+    let (Some(_), Some(schedule)) = (retention_of(new), &new.spec.schedule) else {
         return false;
     };
-    if found.capped {
-        return true;
-    }
-    match found.smallest {
-        Some(gap) => old_gap.is_none_or(|old| gap < old),
-        None => old_gap.is_some(),
-    }
+    let new = fingerprint_of(schedule);
+    new.is_none() || old.spec.schedule.as_ref().and_then(fingerprint_of) != new
 }
 
 fn policy_conflict(name: &str) -> ApiError {
@@ -817,8 +785,7 @@ pub async fn update_policy(
     {
         auth.require_also_or_step_up(Scope::SnapshotsDelete, RETENTION_PURPOSE)?;
     }
-    if retention_of(&checked.policy).is_some() && runs_more_often(&current.policy, &checked.policy)
-    {
+    if changes_schedule(&current.policy, &checked.policy) {
         auth.require_also_or_step_up(Scope::SnapshotsDelete, SCHEDULE_PURPOSE)?;
     }
     if changes_retained_content(&current.policy, &checked.policy) {
@@ -933,9 +900,7 @@ pub async fn run_policy(
 ) -> Result<Json<RunResult>, ApiError> {
     let row = find_policy(&state, &name).await?;
     let hosts = hosts_of(&load_agents(&state).await?, &row);
-    if matches!(auth.principal(), Principal::Token { .. }) {
-        check_run_rate(&state, &row.id, &hosts).await?;
-    }
+    limit_runs(&state, auth.principal(), &row.id, &hosts).await?;
     let jobs = enqueue(&state, &row.id, &name, &hosts, &job_spec(&row.policy)).await?;
     Ok(Json(RunResult { jobs }))
 }
@@ -1012,10 +977,8 @@ pub async fn run_host(
         chosen = picked;
     }
     let target = [(host.id.clone(), host.hostname.clone())];
-    if matches!(auth.principal(), Principal::Token { .. }) {
-        for row in &chosen {
-            check_run_rate(&state, &row.id, &target).await?;
-        }
+    for row in &chosen {
+        limit_runs(&state, auth.principal(), &row.id, &target).await?;
     }
     let mut jobs = Vec::new();
     for row in chosen {

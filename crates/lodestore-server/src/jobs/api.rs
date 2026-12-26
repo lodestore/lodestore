@@ -14,8 +14,8 @@ use super::restore::{
 use super::{
     ACTIVE_STATES, AGENT_UPDATE_COLUMNS, AGENT_UPDATE_FROM, ConflictPolicyDto, DOWNLOAD_COLUMNS,
     JOB_COLUMNS, JOB_FROM, JobDetail, JobKind, JobProgressDto, JobSource, JobState, JobSummary,
-    RunJob, agent_update_summary, busy_hosts, check_run_rate, check_select, check_summary,
-    download_summary, enqueue, gc_select, gc_summary, job_spec, load_agent_update, load_download,
+    RunJob, agent_update_summary, busy_hosts, check_select, check_summary, download_summary,
+    enqueue, gc_select, gc_summary, job_spec, limit_runs, load_agent_update, load_download,
     load_job, summary_from_row,
 };
 use crate::auth::require_recent_password;
@@ -846,9 +846,7 @@ pub async fn rerun_job(
         ));
     };
     let host = [(job.summary.host_id.clone(), job.summary.hostname.clone())];
-    if matches!(auth.principal(), Principal::Token { .. }) {
-        check_run_rate(&state, &policy_id, &host).await?;
-    }
+    limit_runs(&state, auth.principal(), &policy_id, &host).await?;
     let run = enqueue(
         &state,
         &policy_id,

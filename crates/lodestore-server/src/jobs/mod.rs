@@ -24,6 +24,8 @@ use sqlx::any::AnyRow;
 use utoipa::ToSchema;
 
 use self::restore::RestoreRecord;
+use crate::auth::access::Right;
+use crate::auth::tokens::{Principal, Scope};
 use crate::db::now_ms;
 use crate::download::archive::ArchiveFormat;
 use crate::error::ApiError;
@@ -656,7 +658,23 @@ fn run_rate_message(hostname: &str, minutes: u64) -> String {
     )
 }
 
-pub async fn check_run_rate(
+/// Manual runs fill their own `keepLast` pool, so whoever starts them without a limit can
+/// push earlier ones out: only a session that may delete snapshots anyway does.
+pub async fn limit_runs(
+    state: &AppState,
+    principal: &Principal,
+    policy_id: &str,
+    hosts: &[(String, String)],
+) -> Result<(), ApiError> {
+    if matches!(principal, Principal::Session(_))
+        && principal.allows(Right::Token(Scope::SnapshotsDelete))
+    {
+        return Ok(());
+    }
+    check_run_rate(state, policy_id, hosts).await
+}
+
+async fn check_run_rate(
     state: &AppState,
     policy_id: &str,
     hosts: &[(String, String)],
