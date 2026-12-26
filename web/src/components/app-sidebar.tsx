@@ -14,6 +14,7 @@ import {
 	ShieldCheck,
 	Sun,
 } from "lucide-react";
+import { useId } from "react";
 import { useCountAlerts } from "@/api/gen/endpoints";
 import { LogoMark } from "@/components/brand/logo-mark";
 import { type Theme, useTheme } from "@/components/theme/theme-provider";
@@ -123,6 +124,7 @@ export function AppSidebar({ onOpenPalette }: { onOpenPalette: () => void }) {
 	const session = useQuery(sessionQuery).data;
 	const username = session?.username;
 	const role = session && user.roles[session.role];
+	const roleId = useId();
 	const signOut = useSignOut();
 	const { setOpenMobile } = useSidebar();
 	const { theme, setTheme } = useTheme();
@@ -212,7 +214,11 @@ export function AppSidebar({ onOpenPalette }: { onOpenPalette: () => void }) {
 				{username && (
 					<DropdownMenu>
 						<DropdownMenuTrigger asChild>
-							<SidebarMenuButton className="h-12 group-data-[collapsible=icon]:p-0!">
+							<SidebarMenuButton
+								aria-label={username}
+								aria-describedby={roleId}
+								className="h-12 group-data-[collapsible=icon]:p-0!"
+							>
 								<Avatar aria-hidden>
 									<AvatarFallback className="bg-primary-subtle text-sm font-semibold text-primary-strong">
 										{initialsOf(username)}
@@ -220,7 +226,10 @@ export function AppSidebar({ onOpenPalette }: { onOpenPalette: () => void }) {
 								</Avatar>
 								<span className="flex min-w-0 flex-col">
 									<span className="truncate">{username}</span>
-									<span className="truncate text-sm text-muted-foreground">
+									<span
+										id={roleId}
+										className="truncate text-sm text-muted-foreground"
+									>
 										{role}
 									</span>
 								</span>

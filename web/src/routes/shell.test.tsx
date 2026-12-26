@@ -62,7 +62,8 @@ describe("app shell", () => {
 	it("names the role under the username in the sidebar", async () => {
 		useSignedIn({ role: "viewer" });
 		await renderAt("/overview");
-		const account = screen.getByRole("button", { name: /admin/ });
+		const account = screen.getByRole("button", { name: "admin" });
+		expect(account).toHaveAccessibleDescription("Viewer");
 		expect(within(account).getByText("Viewer")).toBeInTheDocument();
 		await userEvent.click(account);
 		const menu = await screen.findByRole("menu");
