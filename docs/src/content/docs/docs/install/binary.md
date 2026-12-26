@@ -194,6 +194,8 @@ restore:
 
 A [point-in-time restore of PostgreSQL](/docs/guides/postgresql-pitr/#restoring-to-a-moment) uses the same key, but its default folder is `/var/lib/lodestore-pitr`. A list that you set replaces both defaults, so add `/var/lib/lodestore-pitr` to it to keep that folder. It also needs systemd on the host, and an LXC guest is refused.
 
+A file backup takes nothing of the agent's state directory except its `restore` folder, so do not keep other data there, and do not set another restore root or a database dump folder inside it (see [The agent's own files are not backed up](/docs/security/threat-model/#the-agents-own-files-are-not-backed-up)).
+
 A restore outside the roots fails with `restore_outside_roots`. The agent reports its roots and the `allow_in_place` flag to the server, so the web interface offers an allowed folder and the server refuses a wrong request with 400 before it reaches the host.
 
 The file belongs to root and must not be writable by group or others; otherwise, or when it does not parse, the agent ignores it with a warning and uses the defaults. The one exception is the point-in-time restore of PostgreSQL: because the file may forbid it, a host whose `agent.yaml` exists and cannot be used restores no cluster. The agent then reports no folder for it, and a job fails with `pitr_directory_not_allowed` and the reason. Without the file the default folder is allowed; to forbid these restores on a host, set `allowed_restore_roots: []`, which also forbids restoring files into a new folder.
