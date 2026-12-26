@@ -438,3 +438,464 @@ async fn a_new_username_is_checked() {
     ts.user(" spaced ", "viewer").await;
     ts.stop().await;
 }
+
+fn id_of(username: &str) -> String {
+    format!("user-{username}")
+}
+
+async fn renew(api: &Api, id: &str) -> Reply {
+    post(api, &format!("/api/v1/users/{id}/invite"), json!({})).await
+}
+
+async fn reset(api: &Api, id: &str) -> Reply {
+    post(
+        api,
+        &format!("/api/v1/users/{id}/password-reset"),
+        json!({}),
+    )
+    .await
+}
+
+async fn session_status(api: &Api) -> u16 {
+    api.get("/api/v1/auth/session").await.status().as_u16()
+}
+
+async fn sessions_of(ts: &TestServer, id: &str) -> i64 {
+    count(ts, &format!("sessions WHERE user_id = '{id}'")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_ends_sessions_and_the_old_password() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let first = ts.user("olga", "operator").await;
+        let second = Api::login(&ts.rest_url(), "olga", ADMIN_PASSWORD).await;
+        let body = json!({ "name": "ci", "scopes": ["hosts:read"], "expires_in_days": null });
+        let token = post(&first, "/api/v1/tokens", body).await.json();
+        let client = common::bearer_client(token["token"].as_str().unwrap());
+        assert_eq!(sessions_of(&ts, &id_of("olga")).await, 2, "[{name}]");
+
+        let before = lodestore_server::db::now_ms();
+        let reply = reset(&admin, &id_of("olga")).await;
+        let after = lodestore_server::db::now_ms();
+        assert_eq!(reply.status, 200, "[{name}] {}", reply.text);
+        assert_eq!(reply.headers["cache-control"], "no-store", "[{name}]");
+        let expires_at = reply.json()["expires_at"].as_i64().unwrap();
+        let ttl = 24 * HOUR_MS;
+        assert!(
+            (before + ttl..=after + ttl).contains(&expires_at),
+            "[{name}] {expires_at}"
+        );
+
+        // The rows, not only the answers: a session left behind would come back
+        // with the next password.
+        assert_eq!(sessions_of(&ts, &id_of("olga")).await, 0, "[{name}]");
+        for api in [&first, &second] {
+            assert_eq!(session_status(api).await, 401, "[{name}]");
+        }
+        let old = login(&ts, "olga", ADMIN_PASSWORD).await;
+        assert_eq!(old.status, 401, "[{name}]");
+        let hosts = format!("{}/api/v1/hosts", ts.rest_url());
+        let by_token = client.get(&hosts).send().await.unwrap();
+        assert_eq!(by_token.status(), 200, "[{name}] the API token");
+
+        let link = token_of(&reply.json());
+        let seen = verify(&ts, &link).await.json();
+        assert_eq!(seen["kind"], "password_reset", "[{name}]");
+        assert_eq!(seen["role"], "operator", "[{name}]");
+        let joined = text_of(&ts, "CAST(joined_at AS TEXT)", "olga").await;
+        let user = signed_in(&ts, &accept(&ts, &link, PASSWORD).await).await;
+        let session: Value = user.get("/api/v1/auth/session").await.json().await.unwrap();
+        assert_eq!(session["role"], "operator", "[{name}]");
+        assert_eq!(
+            text_of(&ts, "CAST(joined_at AS TEXT)", "olga").await,
+            joined,
+            "[{name}] a reset is no new join"
+        );
+        assert_eq!(session_status(&first).await, 401, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_link_replaces_the_old_one() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+
+        let created = create(&admin, "iryna", "viewer").await;
+        let invited = created["user"]["id"].as_str().unwrap();
+        let first = token_of(&created["link"]);
+        let renewed = renew(&admin, invited).await;
+        assert_eq!(renewed.status, 200, "[{name}] {}", renewed.text);
+        assert_eq!(renewed.headers["cache-control"], "no-store", "[{name}]");
+        let second = token_of(&renewed.json());
+
+        ts.user("olga", "operator").await;
+        let third = token_of(&reset(&admin, &id_of("olga")).await.json());
+        let fourth = token_of(&reset(&admin, &id_of("olga")).await.json());
+
+        for (old, new) in [(first, second), (third, fourth)] {
+            assert_eq!(verify(&ts, &old).await.status, 404, "[{name}]");
+            assert_eq!(accept(&ts, &old, PASSWORD).await.status, 404, "[{name}]");
+            assert_eq!(accept(&ts, &new, PASSWORD).await.status, 204, "[{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invite_never_lands_on_a_joined_account() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let created = create(&admin, "iryna", "viewer").await;
+        let id = created["user"]["id"].as_str().unwrap();
+
+        let path = format!("/api/v1/users/{id}/invite");
+        let body = json!({});
+        // What `accept` writes, which does not wait for the lock.
+        let response = ts
+            .while_users_are_locked(
+                admin.post(&path, &body),
+                "UPDATE admin_users SET password_hash = 'a stored hash', joined_at = 1, \
+                 link_hash = NULL, link_expires_at = NULL, link_created_by = NULL \
+                 WHERE username = 'iryna'",
+            )
+            .await;
+        assert_eq!(response.status(), 409, "[{name}]");
+        let refused: Value = response.json().await.unwrap();
+        assert_eq!(refused["code"], "already_joined", "[{name}]");
+        let untouched = "admin_users WHERE username = 'iryna' AND link_hash IS NULL \
+            AND password_hash = 'a stored hash'";
+        assert_eq!(count(&ts, untouched).await, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_in_progress_loses_to_a_reset() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        ts.user("olga", "operator").await;
+        let id = id_of("olga");
+
+        // A sign-in holds the user's row and writes its session before it commits.
+        let path = format!("/api/v1/users/{id}/password-reset");
+        let body = json!({});
+        let response = ts
+            .while_row_is_locked(
+                "UPDATE admin_users SET last_sign_in_at = 1 WHERE username = 'olga'",
+                admin.post(&path, &body),
+                "INSERT INTO sessions (id_hash, user_id, csrf_token, created_at, expires_at, \
+                 last_seen_at, demo) SELECT id_hash || id_hash, user_id, 'late', created_at, \
+                 expires_at, last_seen_at, 0 FROM sessions WHERE user_id = 'user-olga'",
+            )
+            .await;
+        assert_eq!(response.status(), 200, "[{name}]");
+        assert_eq!(sessions_of(&ts, &id).await, 0, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_cannot_outrun_a_reset() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        ts.user("olga", "operator").await;
+        let id = id_of("olga");
+        let hash = text_of(&ts, "password_hash", "olga").await;
+        for round in 0..50 {
+            sqlx::query("UPDATE admin_users SET password_hash = $1 WHERE username = 'olga'")
+                .bind(&hash)
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+            let sign_in = lodestore_server::auth::insert_session(ts.state(), &id, &hash);
+            // Each of the two goes first every other round.
+            let (cookie, reply) = if round % 2 == 0 {
+                tokio::join!(sign_in, reset(&admin, &id))
+            } else {
+                let (reply, cookie) = tokio::join!(reset(&admin, &id), sign_in);
+                (cookie, reply)
+            };
+            assert_eq!(reply.status, 200, "[{name}] round {round}: {}", reply.text);
+            assert_eq!(sessions_of(&ts, &id).await, 0, "[{name}] round {round}");
+            if let Some(cookie) = cookie.unwrap() {
+                let url = format!("{}/api/v1/auth/session", ts.rest_url());
+                let held = reqwest::Client::new()
+                    .get(url)
+                    .header("cookie", format!("lodestore_session={cookie}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(held.status(), 401, "[{name}] round {round}");
+            }
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_needs_a_live_session() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        ts.user("olga", "operator").await;
+        let hash = text_of(&ts, "password_hash", "olga").await;
+        invite(&admin, "iryna").await;
+        let invited: String = sqlx::query("SELECT id FROM admin_users WHERE username = 'iryna'")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .get("id");
+        let link = "SELECT link_expires_at AS v FROM admin_users WHERE username = 'iryna'";
+        let link_of_invited = || async {
+            sqlx::query(link)
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap()
+                .get::<i64, _>("v")
+        };
+        execute(
+            &ts,
+            "UPDATE admin_users SET link_expires_at = 1 WHERE username = 'iryna'",
+        )
+        .await;
+
+        for (boss, path) in [
+            (
+                "first",
+                format!("/api/v1/users/{}/password-reset", id_of("olga")),
+            ),
+            ("second", format!("/api/v1/users/{invited}/invite")),
+        ] {
+            let api = ts.user(boss, "admin").await;
+            let body = json!({});
+            let closed = format!("DELETE FROM sessions WHERE user_id = 'user-{boss}'");
+            let response = ts
+                .while_users_are_locked(api.post(&path, &body), &closed)
+                .await;
+            assert_eq!(response.status(), 401, "[{name}] {path}");
+        }
+        assert_eq!(
+            text_of(&ts, "password_hash", "olga").await,
+            hash,
+            "[{name}]"
+        );
+        let linked = "admin_users WHERE username = 'olga' AND link_hash IS NOT NULL";
+        assert_eq!(count(&ts, linked).await, 0, "[{name}]");
+        assert_eq!(link_of_invited().await, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_of_an_admin_withdraws_their_invitations() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let theirs = invite(&ts.user("boss", "admin").await, "theirs").await;
+        let mine = invite(&admin, "mine").await;
+
+        assert_eq!(reset(&admin, &id_of("boss")).await.status, 200, "[{name}]");
+        let linked = "admin_users WHERE username = 'theirs' AND link_hash IS NOT NULL";
+        assert_eq!(count(&ts, linked).await, 0, "[{name}]");
+        assert_eq!(verify(&ts, &theirs).await.status, 404, "[{name}]");
+        assert_eq!(verify(&ts, &mine).await.status, 200, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_is_refused_for_the_wrong_state() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let admin_id: String = sqlx::query("SELECT id FROM admin_users WHERE username = 'admin'")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .get("id");
+        let created = create(&admin, "iryna", "viewer").await;
+        let invited = created["user"]["id"].as_str().unwrap().to_string();
+        ts.user("olga", "operator").await;
+        ts.user("off", "operator").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'off'",
+        )
+        .await;
+
+        for (reply, status, code) in [
+            (renew(&admin, &id_of("olga")).await, 409, "already_joined"),
+            (renew(&admin, &id_of("off")).await, 409, "user_disabled"),
+            (renew(&admin, "nobody").await, 404, "not_found"),
+            (reset(&admin, &invited).await, 409, "not_joined"),
+            (reset(&admin, &id_of("off")).await, 409, "user_disabled"),
+            (reset(&admin, &admin_id).await, 409, "own_account"),
+            (reset(&admin, "nobody").await, 404, "not_found"),
+        ] {
+            assert_eq!(reply.status, status, "[{name}] {code}: {}", reply.text);
+            assert_eq!(reply.code().as_deref(), Some(code), "[{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_list_shows_states_and_live_links() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let invited = create(&admin, "invited", "viewer").await;
+        create(&admin, "lapsed", "viewer").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET link_expires_at = 1 WHERE username = 'lapsed'",
+        )
+        .await;
+        ts.user("pending", "operator").await;
+        let renewed = reset(&admin, &id_of("pending")).await.json();
+        ts.user("off", "operator").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'off'",
+        )
+        .await;
+        // Its creator is gone, so the link does not work.
+        create(&ts.user("boss", "admin").await, "orphan", "viewer").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET role = 'viewer' WHERE username = 'boss'",
+        )
+        .await;
+
+        let holder = ts.user("holder", "operator").await;
+        let mut ids = Vec::new();
+        for token in ["kept", "revoked", "expired"] {
+            let body = json!({ "name": token, "scopes": ["hosts:read"], "expires_in_days": null });
+            let created = post(&holder, "/api/v1/tokens", body).await.json();
+            ids.push(created["item"]["id"].as_str().unwrap().to_string());
+        }
+        let path = format!("/api/v1/tokens/{}/revoke", ids[1]);
+        assert_eq!(
+            post(&holder, &path, json!({})).await.status,
+            204,
+            "[{name}]"
+        );
+        let expire = format!(
+            "UPDATE api_tokens SET expires_at = 1 WHERE id = '{}'",
+            ids[2]
+        );
+        execute(&ts, &expire).await;
+
+        let reply = Reply::of(admin.get("/api/v1/users").await).await;
+        assert_eq!(reply.status, 200, "[{name}] {}", reply.text);
+        for secret in ["hash", "lsi_", "url", "$argon2"] {
+            assert!(
+                !reply.text.contains(secret),
+                "[{name}] {secret}: {}",
+                reply.text
+            );
+        }
+        let listed = reply.json();
+        let rows: Vec<(&str, &str, &str, Option<i64>, i64)> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| {
+                (
+                    user["username"].as_str().unwrap(),
+                    user["role"].as_str().unwrap(),
+                    user["state"].as_str().unwrap(),
+                    user["link_expires_at"].as_i64(),
+                    user["api_tokens"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        let live = |link: &Value| link["expires_at"].as_i64();
+        assert_eq!(
+            rows,
+            [
+                ("admin", "admin", "active", None, 0),
+                ("boss", "viewer", "active", None, 0),
+                ("holder", "operator", "active", None, 1),
+                ("invited", "viewer", "invited", live(&invited["link"]), 0),
+                ("lapsed", "viewer", "invited", None, 0),
+                ("off", "operator", "disabled", None, 0),
+                ("orphan", "viewer", "invited", None, 0),
+                ("pending", "operator", "reset_pending", live(&renewed), 0),
+            ],
+            "[{name}]"
+        );
+        assert!(listed[0]["last_sign_in_at"].is_i64(), "[{name}]");
+        assert!(listed[3]["last_sign_in_at"].is_null(), "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_admins_cannot_reset_each_other() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        ts.user("first", "admin").await;
+        ts.user("second", "admin").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'admin'",
+        )
+        .await;
+        let hash = text_of(&ts, "password_hash", "first").await;
+        let session = async |user: &str| {
+            let cookie = lodestore_server::auth::insert_session(ts.state(), &id_of(user), &hash)
+                .await
+                .unwrap()
+                .expect("a session");
+            Api::with_cookie(&ts.rest_url(), &format!("lodestore_session={cookie}")).await
+        };
+        for round in 0..50 {
+            sqlx::query(
+                "UPDATE admin_users SET password_hash = $1 WHERE username IN ('first', 'second')",
+            )
+            .bind(&hash)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+            let (first, second) = (session("first").await, session("second").await);
+            let password_entered = format!(
+                "UPDATE sessions SET authenticated_at = {}",
+                lodestore_server::db::now_ms()
+            );
+            execute(&ts, &password_entered).await;
+            let (second_id, first_id) = (id_of("second"), id_of("first"));
+            let (a, b) = tokio::join!(reset(&first, &second_id), reset(&second, &first_id));
+            let mut statuses = [a.status, b.status];
+            statuses.sort_unstable();
+            assert_eq!(
+                statuses,
+                [200, 401],
+                "[{name}] round {round}: {} {}",
+                a.text,
+                b.text
+            );
+            let left = "admin_users WHERE role = 'admin' AND disabled_at IS NULL \
+                AND password_hash <> ''";
+            assert_eq!(count(&ts, left).await, 1, "[{name}] round {round}");
+        }
+        ts.stop().await;
+    }
+}

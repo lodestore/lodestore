@@ -2,16 +2,18 @@
 //! a password: an invitation is a single-use link with which they set their own.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use sqlx::any::AnyRow;
+use sqlx::{AnyConnection, Row};
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::access::{Right, SessionScope, UserRole};
-use super::links::LINK_PREFIX;
-use super::tokens::{Scoped, UsersWrite};
+use super::links::{LINK_PREFIX, LIVE};
+use super::tokens::{Scoped, UsersRead, UsersWrite};
 use super::{begin_access_change, check_username, random_token};
 use crate::config::Config;
 use crate::db::now_ms;
@@ -20,6 +22,7 @@ use crate::hosts::tokens::hash_secret;
 use crate::state::AppState;
 
 const INVITE_TTL_MS: i64 = 72 * 3_600_000;
+const RESET_TTL_MS: i64 = 24 * 3_600_000;
 const BAD_USERNAME: &str =
     "A username can't start or end with a space or contain invisible characters.";
 const WRITE: [Right; 1] = [Right::Session(SessionScope::UsersWrite)];
@@ -99,6 +102,114 @@ fn check_new_username(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Withdraws every unused link that `user_id` created.
+pub(crate) async fn drop_links_created_by(
+    conn: &mut AnyConnection,
+    user_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE admin_users SET link_hash = NULL, link_expires_at = NULL, link_created_by = NULL \
+         WHERE link_created_by = $1",
+    )
+    .bind(user_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Refuses a change that would leave nobody who can sign in as an administrator.
+/// Only sound on a transaction that holds `users_lock`.
+async fn ensure_an_admin_remains(conn: &mut AnyConnection) -> Result<(), ApiError> {
+    let left: i64 = sqlx::query(
+        "SELECT COUNT(*) AS n FROM admin_users \
+         WHERE role = 'admin' AND disabled_at IS NULL AND password_hash <> ''",
+    )
+    .fetch_one(conn)
+    .await?
+    .try_get("n")?;
+    if left == 0 {
+        return Err(ApiError::ConflictCode(
+            "last_admin",
+            "You are the only administrator. Make someone else an administrator first.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the user of `id`, who is not disabled, has already set a first password.
+async fn has_joined(conn: &mut AnyConnection, id: &str) -> Result<bool, ApiError> {
+    let row = sqlx::query("SELECT joined_at, disabled_at FROM admin_users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+    if row.try_get::<Option<i64>, _>("disabled_at")?.is_some() {
+        return Err(ApiError::ConflictCode(
+            "user_disabled",
+            "This user is disabled. Enable them first.".into(),
+        ));
+    }
+    Ok(row.try_get::<Option<i64>, _>("joined_at")?.is_some())
+}
+
+fn item_from_row(row: &AnyRow) -> Result<UserItem, sqlx::Error> {
+    let state = if row.try_get::<Option<i64>, _>("disabled_at")?.is_some() {
+        UserState::Disabled
+    } else if row.try_get::<Option<i64>, _>("joined_at")?.is_none() {
+        UserState::Invited
+    } else if row.try_get::<String, _>("password_hash")?.is_empty() {
+        UserState::ResetPending
+    } else {
+        UserState::Active
+    };
+    Ok(UserItem {
+        id: row.try_get("id")?,
+        username: row.try_get("username")?,
+        role: UserRole::parse(&row.try_get::<String, _>("role")?),
+        state,
+        link_expires_at: row.try_get("live_until")?,
+        last_sign_in_at: row.try_get("last_sign_in_at")?,
+        api_tokens: row.try_get("api_tokens")?,
+    })
+}
+
+#[utoipa::path(
+    get,
+    tag = "Users",
+    operation_id = "list_users",
+    summary = "List users",
+    security(("session" = ["users:read"], "csrf" = [])),
+    path = "/api/v1/users",
+    responses(
+        (status = 200, description = "Every user, by name", body = Vec<UserItem>),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "The role does not include `users:read`; an API token cannot hold it", body = ErrorBody),
+    )
+)]
+async fn list_users(
+    State(state): State<AppState>,
+    _: Scoped<UsersRead>,
+) -> Result<Json<Vec<UserItem>>, ApiError> {
+    let users = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, username, role, password_hash, disabled_at, joined_at, last_sign_in_at, \
+         CASE WHEN {LIVE} THEN link_expires_at END AS live_until, \
+         COALESCE(held.n, 0) AS api_tokens \
+         FROM admin_users LEFT JOIN ( \
+             SELECT owner_user_id, COUNT(*) AS n FROM api_tokens \
+             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $1) \
+             GROUP BY owner_user_id \
+         ) AS held ON held.owner_user_id = admin_users.id \
+         ORDER BY username"
+    )))
+    .bind(now_ms())
+    .fetch_all(&state.db.pool)
+    .await?
+    .iter()
+    .map(item_from_row)
+    .collect::<Result<_, _>>()?;
+    Ok(Json(users))
+}
+
 #[utoipa::path(
     post,
     tag = "Users",
@@ -162,6 +273,122 @@ async fn create_user(
     Ok((StatusCode::CREATED, Json(UserCreated { user, link })))
 }
 
+#[utoipa::path(
+    post,
+    tag = "Users",
+    operation_id = "renew_invite",
+    summary = "Create a new invitation link",
+    description = "For a user who has not joined yet. The earlier link stops working.",
+    security(("session" = ["users:write"], "csrf" = [])),
+    path = "/api/v1/users/{id}/invite",
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 200, description = "The new link, shown only in this response; it works once, for 72 hours", body = UserLink),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 404, description = "Unknown user", body = ErrorBody),
+        (status = 409, description = "`already_joined` or `user_disabled`", body = ErrorBody),
+    )
+)]
+async fn renew_invite(
+    State(state): State<AppState>,
+    auth: Scoped<UsersWrite>,
+    Path(id): Path<String>,
+) -> Result<Json<UserLink>, ApiError> {
+    auth.require_step_up()?;
+    let session = auth.session()?;
+    let (link, hash) = new_link(&state.config, INVITE_TTL_MS);
+    let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    has_joined(&mut tx, &id).await?;
+    // Accepting a link does not take `users_lock`, so the statement that writes
+    // the link decides whether the user has joined.
+    let written = sqlx::query(
+        "UPDATE admin_users SET link_hash = $1, link_expires_at = $2, link_created_by = $3 \
+         WHERE id = $4 AND joined_at IS NULL AND password_hash = '' AND disabled_at IS NULL",
+    )
+    .bind(hash)
+    .bind(link.expires_at)
+    .bind(&session.user_id)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    if written.rows_affected() == 0 {
+        return Err(ApiError::ConflictCode(
+            "already_joined",
+            "This user has already joined. Reset their password instead.".into(),
+        ));
+    }
+    tx.commit().await?;
+    tracing::info!(user_id = %id, by = %session.username, "invitation renewed");
+    Ok(Json(link))
+}
+
+#[utoipa::path(
+    post,
+    tag = "Users",
+    operation_id = "reset_password",
+    summary = "Reset a user's password",
+    description = "The password stops working at once, the user's sessions end, and the links \
+        the user created are withdrawn. Their API tokens keep working. With the new link the user \
+        sets a new password; an earlier link stops working. Change your own password in Account.",
+    security(("session" = ["users:write"], "csrf" = [])),
+    path = "/api/v1/users/{id}/password-reset",
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 200, description = "The reset link, shown only in this response; it works once, for 24 hours", body = UserLink),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 404, description = "Unknown user", body = ErrorBody),
+        (status = 409, description = "`own_account`, `not_joined`, `user_disabled` or `last_admin`", body = ErrorBody),
+    )
+)]
+async fn reset_password(
+    State(state): State<AppState>,
+    auth: Scoped<UsersWrite>,
+    Path(id): Path<String>,
+) -> Result<Json<UserLink>, ApiError> {
+    auth.require_step_up()?;
+    let session = auth.session()?;
+    if id == session.user_id {
+        return Err(ApiError::ConflictCode(
+            "own_account",
+            "Change your own password in Account.".into(),
+        ));
+    }
+    let (link, hash) = new_link(&state.config, RESET_TTL_MS);
+    let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    if !has_joined(&mut tx, &id).await? {
+        return Err(ApiError::ConflictCode(
+            "not_joined",
+            "This user hasn't joined yet. Create a new invite link instead.".into(),
+        ));
+    }
+    // Before the sessions: a sign-in in progress holds this row until its session
+    // is written, so the DELETE below sees it.
+    sqlx::query(
+        "UPDATE admin_users SET password_hash = '', link_hash = $1, link_expires_at = $2, \
+         link_created_by = $3 WHERE id = $4",
+    )
+    .bind(hash)
+    .bind(link.expires_at)
+    .bind(&session.user_id)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    drop_links_created_by(&mut tx, &id).await?;
+    ensure_an_admin_remains(&mut tx).await?;
+    tx.commit().await?;
+    tracing::info!(user_id = %id, by = %session.username, "password reset");
+    Ok(Json(link))
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(create_user))
+    OpenApiRouter::new()
+        .routes(routes!(list_users, create_user))
+        .routes(routes!(renew_invite))
+        .routes(routes!(reset_password))
 }

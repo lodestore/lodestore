@@ -27,7 +27,7 @@ const UNUSABLE: &str = "This link doesn't work: it was already used, has expired
 
 /// Whether the link stored in a row of `admin_users` works at the time `$1`.
 /// The empty password is what keeps a link from replacing one that signs in.
-const LIVE: &str = "admin_users.link_expires_at > $1 \
+pub(super) const LIVE: &str = "admin_users.link_expires_at > $1 \
     AND admin_users.disabled_at IS NULL AND admin_users.password_hash = '' \
     AND EXISTS (SELECT 1 FROM admin_users AS creator \
         WHERE creator.id = admin_users.link_created_by \

@@ -15,6 +15,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::limits::{GuardError, client_ip};
+use super::users::drop_links_created_by;
 use super::{
     AnySession, AuthUser, MAX_SUBMITTED_PASSWORD_BYTES, SESSION_COOKIE, SESSION_LIFETIME,
     check_password, hash_password, insert_session_row, lock_users, session_cookie, session_hash,
@@ -303,14 +304,9 @@ async fn change_password(
     }
     // Whoever changes a password after a break-in must also close the invitations
     // the intruder could have created, with or without a token to revoke.
-    sqlx::query(
-        "UPDATE admin_users SET link_hash = NULL, link_expires_at = NULL, link_created_by = NULL \
-         WHERE link_created_by = $1",
-    )
-    .bind(&user.user_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(ApiError::from)?;
+    drop_links_created_by(&mut tx, &user.user_id)
+        .await
+        .map_err(ApiError::from)?;
     let cookie =
         insert_session_row(&mut tx, &user.user_id, SESSION_LIFETIME, Some(now), false).await?;
     tx.commit().await.map_err(ApiError::from)?;
