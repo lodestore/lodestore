@@ -1,14 +1,17 @@
 use crate::common;
 
-use common::{Api, TestServer, backends, bearer_client};
+use common::{AgentEnv, Api, TestServer, backends, bearer_client};
 use lodestore_agent::{EnrollArgs, NetOptions};
+use lodestore_policy::jiff::{SignedDuration, Timestamp};
 use lodestore_server::db::now_ms;
 use lodestore_server::policies::changes_retained_content;
+use lodestore_server::schedule::{jitter_offset, tick};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const DAILY: &str = "0 3 * * *";
 const SCHEDULE_REFUSED: &str =
-    "The token needs the snapshots:delete scope to run a policy with retention more often.";
+    "The token needs the snapshots:delete scope to change the schedule of a policy with retention.";
 const CONTENT_REFUSED: &str = "The token needs the snapshots:delete scope to change what or where a policy with retention backs up.";
 const RETENTION_REFUSED: &str =
     "The token needs the snapshots:delete scope to set or change retention.";
@@ -115,6 +118,18 @@ impl Session<'_> {
 
     async fn post(&self, path: &str) -> (u16, Value) {
         self.send(reqwest::Method::POST, path, &json!({})).await
+    }
+
+    async fn update(&self, yaml: String) -> (u16, Value) {
+        let response = self.api.get("/api/v1/policies/db").await;
+        assert_eq!(response.status(), 200);
+        let current: Value = response.json().await.unwrap();
+        self.send(
+            reqwest::Method::PUT,
+            "/api/v1/policies/db",
+            &json!({ "yaml": yaml, "base_revision": current["revision"] }),
+        )
+        .await
     }
 
     async fn create(&self, yaml: String) -> Value {
@@ -432,89 +447,243 @@ async fn retention_gates_faster_cron_needs_snapshots_delete() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_gates_month_restricted_cron_needs_snapshots_delete() {
-    for backend in backends() {
-        let ts = TestServer::start(&backend).await;
-        ts.create_local_repository("main").await;
-        let session = Session {
-            api: ts.api().await,
-            ts: &ts,
-        };
-        session.create(yaml(Some("0 3 * * 0"), true, "/etc")).await;
-        let plain = Token::new(&ts, &["policies:read", "policies:write"]).await;
-        let got = plain
-            .update(yaml(Some("0 3 * 12 *"), true, "/etc"), 1)
-            .await;
-        assert_schedule_refused(&got, backend.name());
-        ts.stop().await;
-    }
+fn scheduled(schedule: &[&str], retention: bool, role: &str) -> String {
+    let lines: String = schedule.iter().map(|l| format!("    {l}\n")).collect();
+    let schedule = match schedule.is_empty() {
+        true => String::new(),
+        false => format!("  schedule:\n{lines}"),
+    };
+    let retention = if retention {
+        "  retention:\n    keepLast: 3\n"
+    } else {
+        ""
+    };
+    format!(
+        "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: db\n\
+         spec:\n  repository: main\n  selector:\n    matchLabels:\n      role: {role}\n  \
+         paths:\n    - /etc\n{schedule}{retention}"
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_gates_cron_without_two_runs_in_a_year_counts_as_faster() {
+async fn retention_gates_any_schedule_change_needs_snapshots_delete() {
+    const BASE: &str = "cron: \"0 3 * * *\"";
+    let changed: [&[&str]; 5] = [
+        &["cron: \"30 4 * * *\""],
+        &["cron: \"0 3 * * 1\""],
+        &["cron: \"* * * * *\""],
+        &[BASE, "jitter: 1h"],
+        &[BASE, "catchUpWindow: 2h"],
+    ];
+    let kept = |schedule: &[&str]| scheduled(schedule, true, "db");
     for backend in backends() {
-        let ts = TestServer::start(&backend).await;
-        ts.create_local_repository("main").await;
-        let session = Session {
-            api: ts.api().await,
-            ts: &ts,
-        };
-        session.create(yaml(Some("0 2 * * *"), true, "/etc")).await;
-        let plain = Token::new(&ts, &["policies:read", "policies:write"]).await;
-        let got = plain
-            .update(yaml(Some("* * 29 2 *"), true, "/etc"), 1)
-            .await;
-        assert_schedule_refused(&got, backend.name());
-        ts.stop().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_gates_dense_cron_stops_scanning_and_counts_as_faster() {
-    for backend in backends() {
-        let ts = TestServer::start(&backend).await;
-        ts.create_local_repository("main").await;
-        let session = Session {
-            api: ts.api().await,
-            ts: &ts,
-        };
-        session
-            .create(yaml(Some("*/2 * * * *"), true, "/etc"))
-            .await;
-        let plain = Token::new(&ts, &["policies:read", "policies:write"]).await;
-        let started = std::time::Instant::now();
-        let got = plain
-            .update(yaml(Some("0-58/2 * * * *"), true, "/etc"), 1)
-            .await;
-        assert_schedule_refused(&got, backend.name());
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        ts.stop().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_gates_slower_or_shifted_cron_allowed() {
-    for backend in backends() {
-        let ts = TestServer::start(&backend).await;
-        ts.create_local_repository("main").await;
-        let session = Session {
-            api: ts.api().await,
-            ts: &ts,
-        };
-        session.create(yaml(Some(DAILY), true, "/etc")).await;
-        let plain = Token::new(&ts, &["policies:read", "policies:write"]).await;
         let what = backend.name();
+        let ts = TestServer::start(&backend).await;
+        ts.create_local_repository("main").await;
+        let session = Session {
+            api: ts.api().await,
+            ts: &ts,
+        };
+        let operator = Session {
+            api: ts.user("op", "operator").await,
+            ts: &ts,
+        };
+        session.create(kept(&[BASE])).await;
+        let plain = Token::new(&ts, &["policies:read", "policies:write"]).await;
+        let full = Token::new(
+            &ts,
+            &["policies:read", "policies:write", "snapshots:delete"],
+        )
+        .await;
 
-        let mut revision = 1;
-        for cron in ["30 4 * * *", "0 3 * * 1"] {
-            let (status, body) = plain.update(yaml(Some(cron), true, "/etc"), revision).await;
-            assert_eq!(status, 200, "[{what}] {cron}: {body}");
-            revision = body["revision"].as_i64().unwrap();
+        for schedule in changed {
+            let tag = format!("[{what}] {schedule:?}");
+            assert_schedule_refused(&plain.update(kept(schedule), 1).await, &tag);
+            for dry_run in [true, false] {
+                assert_schedule_refused(&plain.apply(kept(schedule), dry_run).await, &tag);
+            }
         }
-        let relabelled = yaml(Some("0 3 * * 1"), true, "/etc").replace("role: db", "role: web");
-        let (status, body) = plain.update(relabelled, revision).await;
-        assert_eq!(status, 200, "[{what}] unchanged schedule: {body}");
+        assert_eq!(plain.revision("db").await, 1, "[{what}] unchanged");
+
+        let relabelled = scheduled(&[BASE], true, "web");
+        let got = plain.update(relabelled, 1).await;
+        assert_eq!(got.0, 200, "[{what}] same schedule: {}", got.1);
+        let spelled_out = kept(&[BASE, "timezone: UTC", "jitter: 15m"]);
+        let got = plain.update(spelled_out, 2).await;
+        assert_eq!(got.0, 200, "[{what}] defaults written out: {}", got.1);
+        let got = full.update(kept(&[BASE, "jitter: 1h"]), 3).await;
+        assert_eq!(got.0, 200, "[{what}] {}", got.1);
+
+        let got = plain.update(kept(&[]), 4).await;
+        assert_eq!(got.0, 200, "[{what}] removing: {}", got.1);
+        assert_schedule_refused(&plain.update(kept(&[BASE]), 5).await, what);
+
+        let kyiv: &[&str] = &[BASE, "timezone: Europe/Kyiv"];
+        let got = full.update(kept(kyiv), 5).await;
+        assert_eq!(got.0, 200, "[{what}] {}", got.1);
+        let got = plain.update(kept(&[]), 6).await;
+        assert_eq!(got.0, 200, "[{what}] removing with a zone: {}", got.1);
+
+        let got = full.update(kept(&[BASE]), 7).await;
+        assert_eq!(got.0, 200, "[{what}] {}", got.1);
+        let got = operator.update(kept(&[])).await;
+        assert_eq!(got.0, 200, "[{what}] operator removes: {}", got.1);
+        let got = operator.update(kept(&[BASE])).await;
+        assert_eq!(got.0, 403, "[{what}] operator restores: {}", got.1);
+        assert_eq!(got.1["code"], "forbidden", "[{what}]");
+        assert_eq!(
+            got.1["message"],
+            "Your role does not include the snapshots:delete scope, needed to change the \
+             schedule of a policy with retention.",
+            "[{what}]"
+        );
+
+        let got = full.update(scheduled(&[], false, "db"), 9).await;
+        assert_eq!(got.0, 200, "[{what}] {}", got.1);
+        let mut revision = 10;
+        for schedule in changed {
+            let got = plain
+                .update(scheduled(schedule, false, "db"), revision)
+                .await;
+            assert_eq!(got.0, 200, "[{what}] no retention {schedule:?}: {}", got.1);
+            revision += 1;
+        }
+        let got = plain.update(kept(&[BASE]), revision).await;
+        assert_eq!(got.0, 403, "[{what}] {}", got.1);
+        assert_eq!(got.1["message"], RETENTION_REFUSED, "[{what}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_gates_a_series_of_shifts_adds_no_scheduled_run() {
+    for backend in backends() {
+        let what = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = ts.create_local_repository("main").await;
+        let env = AgentEnv::start_on(&ts, &repo, "main", "host-a").await;
+        std::fs::write(env.work.path().join("file"), "content").unwrap();
+        let yaml = |cron: &str, jitter: u64| {
+            format!(
+                "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: db\n\
+                 spec:\n  repository: main\n  selector:\n    matchLabels:\n      agent: host-a\n  \
+                 paths:\n    - {}\n  schedule:\n    cron: \"{cron}\"\n    jitter: {jitter}m\n  \
+                 retention:\n    keepLast: 3\n",
+                env.work.path().display()
+            )
+        };
+        let admin = Session {
+            api: ts.api().await,
+            ts: &ts,
+        };
+        admin.create(yaml("0 3 * * *", 0)).await;
+        let operator = Session {
+            api: ts.user("op", "operator").await,
+            ts: &ts,
+        };
+
+        let slot: Timestamp = "2026-06-01T03:00:00Z".parse().unwrap();
+        let run_due = async |after: Duration| {
+            let now = slot + SignedDuration::try_from(after).unwrap();
+            for job in tick(ts.state(), now).await.unwrap().queued {
+                env.wait_job(&job.job_id).await;
+            }
+        };
+        assert!(
+            tick(ts.state(), slot - SignedDuration::from_mins(1))
+                .await
+                .unwrap()
+                .queued
+                .is_empty()
+        );
+        run_due(Duration::from_secs(10)).await;
+
+        // Jitters that start this host's runs later and later.
+        let mut jitters: Vec<(Duration, u64)> = (1..=1440)
+            .map(|m| {
+                let jitter = Duration::from_secs(m * 60);
+                (jitter_offset(&env.host, "db", jitter), m)
+            })
+            .collect();
+        jitters.sort();
+        let mut previous = Duration::ZERO;
+        jitters.retain(|(offset, _)| {
+            let later = *offset >= previous + Duration::from_secs(120);
+            if later {
+                previous = *offset;
+            }
+            later
+        });
+        assert!(jitters.len() >= 7, "{jitters:?}");
+
+        let mut statuses = Vec::new();
+        let mut offset = Duration::ZERO;
+        for (i, (next, jitter)) in (1..).zip(jitters.into_iter().take(7)) {
+            let cron = format!("{i} 3 * * *");
+            statuses.push(operator.update(yaml(&cron, 0)).await.0);
+            run_due(Duration::from_secs(i * 60 + 10)).await;
+            statuses.push(operator.update(yaml("0 3 * * *", jitter)).await.0);
+            run_due(offset + Duration::from_secs(20)).await;
+            run_due(next + Duration::from_secs(10)).await;
+            offset = next;
+        }
+
+        let origins: Vec<String> = sqlx::query_scalar("SELECT origin FROM jobs")
+            .fetch_all(&ts.state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(origins, ["schedule"], "[{what}] one run of the slot");
+        assert_eq!(statuses, [403; 14], "[{what}]");
+        env.stop().await;
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_gates_run_now_limit_covers_an_operator() {
+    for backend in backends() {
+        let what = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let repo = ts.create_local_repository("main").await;
+        let admin = Session {
+            api: ts.api().await,
+            ts: &ts,
+        };
+        let host = admin.enroll(&repo).await;
+        admin.create(yaml(None, true, "/etc")).await;
+        let operator = Session {
+            api: ts.user("op", "operator").await,
+            ts: &ts,
+        };
+        let policy_run = "/api/v1/policies/db/run".to_string();
+        let host_run = format!("/api/v1/hosts/{host}/run");
+
+        let mut rerun = String::new();
+        for n in 1..=6 {
+            let path = [&rerun, &policy_run, &host_run][n % 3];
+            let path = if path.is_empty() { &policy_run } else { path };
+            let (status, body) = operator.post(path).await;
+            settle_jobs(&ts).await;
+            assert_eq!(status, 200, "[{what}] run {n} by {path}: {body}");
+            let id = body["jobs"][0]["id"].as_str().or(body["id"].as_str());
+            rerun = format!("/api/v1/jobs/{}/rerun", id.expect("a job id"));
+        }
+        for path in [&policy_run, &host_run, &rerun] {
+            let response = reqwest::Client::new()
+                .post(format!("{}{path}", ts.rest_url()))
+                .header("cookie", operator.api.cookie())
+                .header("x-csrf-token", &operator.api.csrf)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 429, "[{what}] {path}");
+            assert!(response.headers().contains_key("retry-after"), "{path}");
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["code"], "rate_limited", "[{what}] {path}");
+        }
+        let (status, body) = admin.post(&policy_run).await;
+        assert_eq!(status, 200, "[{what}] an admin is not limited: {body}");
         ts.stop().await;
     }
 }
@@ -573,7 +742,7 @@ async fn retention_gates_apply_faster_cron_dry_run() {
                 &apply("30 4 * * *", true),
             )
             .await;
-        assert_eq!(got.0, 200, "[{}] {}", backend.name(), got.1);
+        assert_schedule_refused(&got, backend.name());
         ts.stop().await;
     }
 }

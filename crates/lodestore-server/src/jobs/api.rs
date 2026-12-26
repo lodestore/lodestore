@@ -14,10 +14,11 @@ use super::restore::{
 use super::{
     ACTIVE_STATES, AGENT_UPDATE_COLUMNS, AGENT_UPDATE_FROM, ConflictPolicyDto, DOWNLOAD_COLUMNS,
     JOB_COLUMNS, JOB_FROM, JobDetail, JobKind, JobProgressDto, JobSource, JobState, JobSummary,
-    RunJob, agent_update_summary, busy_hosts, check_run_rate, check_select, check_summary,
-    download_summary, enqueue, gc_select, gc_summary, job_spec, load_agent_update, load_download,
+    RunJob, agent_update_summary, busy_hosts, check_select, check_summary, download_summary,
+    enqueue, gc_select, gc_summary, job_spec, limit_runs, load_agent_update, load_download,
     load_job, summary_from_row,
 };
+use crate::auth::access::Right;
 use crate::auth::require_recent_password;
 use crate::auth::tokens::{JobsRead, JobsRun, Principal, RestoreWrite, Scope, Scoped};
 use crate::browse::AGENTLESS;
@@ -846,9 +847,7 @@ pub async fn rerun_job(
         ));
     };
     let host = [(job.summary.host_id.clone(), job.summary.hostname.clone())];
-    if matches!(auth.principal(), Principal::Token { .. }) {
-        check_run_rate(&state, &policy_id, &host).await?;
-    }
+    limit_runs(&state, auth.principal(), &policy_id, &host).await?;
     let run = enqueue(
         &state,
         &policy_id,
@@ -869,6 +868,7 @@ fn downloads_refused() -> ApiError {
 const RESTORE_HOST_PURPOSE: &str = "restore into a folder on the host";
 const RESTORE_IN_PLACE_PURPOSE: &str = "restore in place";
 const RESTORE_OWNERS_PURPOSE: &str = "restore file owners, setuid/setgid bits or file capabilities";
+const RESTORE_OVERWRITE_PURPOSE: &str = "replace existing files";
 const RESTORE_IMAGE_OVERWRITE_PURPOSE: &str = "replace an existing disk image file";
 
 #[derive(Deserialize, ToSchema)]
@@ -927,15 +927,23 @@ pub async fn create_restore(
     if body.restore_owners {
         auth.require_also(Scope::RestoreInPlace, RESTORE_OWNERS_PURPOSE)?;
     }
-    if let Principal::Session(user) = auth.principal()
-        && (body.in_place
-            || body.restore_owners
-            || !agent_declares_roots(&state, &body.target_host_id).await?)
-    {
-        require_recent_password(user)?;
+    if matches!(body.conflict, ConflictPolicyDto::OverwriteChanged) {
+        auth.require_also(Scope::RestoreInPlace, RESTORE_OVERWRITE_PURPOSE)?;
     }
-    if matches!(auth.principal(), Principal::Token { .. }) {
-        require_roots_capability(&state, &body.target_host_id).await?;
+    // An agent that does not check restore folders writes anywhere: only who may
+    // overwrite gets to use one, and a session only with a recent password.
+    match auth.principal() {
+        Principal::Session(user)
+            if auth.principal().allows(Right::Token(Scope::RestoreInPlace)) =>
+        {
+            if body.in_place
+                || body.restore_owners
+                || !agent_declares_roots(&state, &body.target_host_id).await?
+            {
+                require_recent_password(user)?;
+            }
+        }
+        principal => require_roots_capability(&state, &body.target_host_id, principal).await?,
     }
     let job_id = enqueue_restore_checked(
         &state,

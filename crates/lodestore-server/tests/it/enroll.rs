@@ -246,6 +246,98 @@ async fn enroll_token_single_use() {
     }
 }
 
+async fn refusal(ts: &TestServer, token: &str) -> (tonic::Code, String) {
+    let status = raw_enroll(ts, token, csr_with(CertificateParams::default()))
+        .await
+        .expect_err("the token is refused");
+    (status.code(), status.message().to_string())
+}
+
+async fn execute(ts: &TestServer, sql: &'static str) {
+    sqlx::query(sql).execute(&ts.state().db.pool).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enroll_token_dies_with_the_right_of_its_owner() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let repo = ts.create_local_repository("main").await;
+        let second = ts.user("second", "admin").await;
+        let token = second.join_token(&repo, json!([])).await;
+        let never_issued = format!(
+            "lode1.{}",
+            BASE64URL_NOPAD.encode(
+                json!({ "s": BASE64URL_NOPAD.encode(&[7; 32]) })
+                    .to_string()
+                    .as_bytes()
+            )
+        );
+        let invalid = refusal(&ts, &never_issued).await;
+        assert_eq!(invalid.0, tonic::Code::PermissionDenied, "[{name}]");
+
+        ts.set_role("second", "operator").await;
+        assert_eq!(refusal(&ts, &token).await, invalid, "[{name}] demoted");
+        ts.set_role("second", "admin").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'second'",
+        )
+        .await;
+        assert_eq!(refusal(&ts, &token).await, invalid, "[{name}] disabled");
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = NULL WHERE username = 'second'",
+        )
+        .await;
+        execute(&ts, "UPDATE join_tokens SET owner_user_id = NULL").await;
+        assert_eq!(refusal(&ts, &token).await, invalid, "[{name}] no owner");
+        execute(&ts, "UPDATE join_tokens SET owner_user_id = 'user-second'").await;
+
+        // The owner is demoted while an Enroll is between reading the token and using it up.
+        let db = &ts.state().db;
+        let mut holder = db.begin_write().await.unwrap();
+        sqlx::query("UPDATE join_tokens SET labels_json = labels_json")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let mut enroll = Box::pin(refusal(&ts, &token));
+        tokio::select! {
+            refused = &mut enroll => panic!("[{name}] did not wait for the token row: {refused:?}"),
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        sqlx::query("UPDATE admin_users SET role = 'operator' WHERE username = 'second'")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+        assert_eq!(enroll.await, invalid, "[{name}] demoted mid-enrollment");
+
+        assert_eq!(count(&ts, "SELECT COUNT(*) AS n FROM agents").await, 0);
+        assert_eq!(
+            count(
+                &ts,
+                "SELECT COUNT(*) AS n FROM join_tokens WHERE used_at IS NULL"
+            )
+            .await,
+            1,
+            "[{name}] a refused Enroll uses nothing up"
+        );
+
+        ts.set_role("second", "admin").await;
+        raw_enroll(&ts, &token, csr_with(CertificateParams::default()))
+            .await
+            .expect("the same token works once its owner may connect hosts again");
+
+        let orphaned = second.join_token(&repo, json!([])).await;
+        execute(&ts, "DELETE FROM sessions WHERE user_id = 'user-second'").await;
+        execute(&ts, "DELETE FROM admin_users WHERE id = 'user-second'").await;
+        assert_eq!(refusal(&ts, &orphaned).await, invalid, "[{name}] deleted");
+        assert_eq!(count(&ts, "SELECT COUNT(*) AS n FROM agents").await, 1);
+        ts.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enroll_unavailable_repository_is_a_precondition() {
     for backend in backends() {
