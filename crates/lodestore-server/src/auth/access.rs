@@ -340,6 +340,8 @@ fn exempt() -> Vec<(Method, &'static str, Access)> {
         (Method::GET, "/api/v1/server/status", Public),
         (Method::POST, "/api/v1/setup", Public),
         (Method::POST, "/api/v1/setup/verify", Public),
+        (Method::POST, "/api/v1/auth/link/verify", Public),
+        (Method::POST, "/api/v1/auth/link/accept", Public),
         (Method::GET, "/healthz", Public),
         (Method::GET, "/install.sh", Public),
         (Method::GET, "/install/agent/{name}", Public),
@@ -693,7 +695,7 @@ mod tests {
             let listed = table.entries().filter(|(_, _, access)| **access == wanted);
             listed.count()
         };
-        assert_eq!(count(Access::Public), 8);
+        assert_eq!(count(Access::Public), 10);
         assert_eq!(count(Access::AnySession), 8);
         let own: Vec<(&str, &str)> = table
             .entries()
@@ -708,7 +710,7 @@ mod tests {
                 ("POST", "/api/v1/auth/step-up"),
             ]
         );
-        assert_eq!(table.entries().count(), 128);
+        assert_eq!(table.entries().count(), 131);
     }
 
     #[test]

@@ -1,8 +1,10 @@
 pub mod access;
 pub mod account;
 pub mod limits;
+pub mod links;
 pub mod setup;
 pub mod tokens;
+pub mod users;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
@@ -775,6 +777,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .merge(setup::routes())
         .merge(account::routes())
         .merge(tokens::routes())
+        .merge(users::routes())
+        .merge(links::routes())
 }
 
 #[cfg(test)]

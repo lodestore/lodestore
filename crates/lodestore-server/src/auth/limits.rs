@@ -18,6 +18,7 @@ use crate::error::{ApiError, ErrorBody};
 const LOGIN_PER_USER_PER_MINUTE: u32 = 5;
 const LOGIN_PER_CLIENT_PER_MINUTE: u32 = 30;
 const SETUP_PER_MINUTE: u32 = 10;
+const LINK_PER_MINUTE: u32 = 10;
 pub const DEMO_PER_MINUTE: u32 = 30;
 const ENROLL_PER_MINUTE: u32 = 20;
 const WINDOW: Duration = Duration::from_secs(60);
@@ -85,6 +86,7 @@ pub struct Limits {
     probes_running: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
     probes: Arc<Attempts<Vec<u8>>>,
     setup: Arc<Attempts<IpAddr>>,
+    link: Arc<Attempts<IpAddr>>,
     demo: Arc<Attempts<IpAddr>>,
     enroll: Arc<DefaultKeyedRateLimiter<IpAddr>>,
 }
@@ -100,6 +102,7 @@ impl Default for Limits {
             probes_running: Arc::default(),
             probes: Arc::new(Attempts::new(PROBES_PER_MINUTE, WINDOW)),
             setup: Arc::new(Attempts::new(SETUP_PER_MINUTE, WINDOW)),
+            link: Arc::new(Attempts::new(LINK_PER_MINUTE, WINDOW)),
             demo: Arc::new(Attempts::new(DEMO_PER_MINUTE, WINDOW)),
             enroll: Arc::new(RateLimiter::keyed(Quota::per_minute(
                 NonZeroU32::new(ENROLL_PER_MINUTE).expect("a non-zero quota"),
@@ -277,6 +280,15 @@ impl Limits {
     /// the server was busy.
     pub fn setup_released(&self, ip: IpAddr) {
         self.setup.refund(&bucket(ip));
+    }
+
+    pub fn check_link(&self, ip: IpAddr) -> Result<(), GuardError> {
+        self.link.hit(&bucket(ip)).map_err(GuardError::RateLimited)
+    }
+
+    /// Gives the attempt back for a link that works, so only guesses count.
+    pub fn link_released(&self, ip: IpAddr) {
+        self.link.refund(&bucket(ip));
     }
 
     pub fn check_demo(&self, ip: IpAddr) -> Result<(), GuardError> {

@@ -742,6 +742,129 @@
         ]
       }
     },
+    "/api/v1/auth/link/accept": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Set a password with a link and sign in",
+        "description": "The link works once.",
+        "operationId": "accept_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkPassword"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The password is set; the session cookie is set"
+          },
+          "404": {
+            "description": "The link was used, has expired, was withdrawn or never existed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The password is too short or too long; the link still works",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many links that do not work",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/auth/link/verify": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Check an invitation or password reset link",
+        "description": "Does not use the link up.",
+        "operationId": "verify_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The link works",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The link was used, has expired, was withdrawn or never existed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many links that do not work",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/api/v1/auth/login": {
       "post": {
         "tags": [
@@ -8126,6 +8249,86 @@
           }
         ]
       }
+    },
+    "/api/v1/users": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Invite a user",
+        "description": "Answers with a link that works once, for 72 hours. The server sends no email: pass the link to the person privately.",
+        "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The user is created; the link is shown only in this response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserCreated"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`username_taken`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid name or role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -14833,6 +15036,70 @@
           }
         }
       },
+      "LinkInfo": {
+        "type": "object",
+        "required": [
+          "kind",
+          "username",
+          "role",
+          "invited_by",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "invited_by": {
+            "type": "string",
+            "description": "Who created the link."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LinkKind"
+          },
+          "role": {
+            "$ref": "#/components/schemas/UserRole"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "LinkKind": {
+        "type": "string",
+        "enum": [
+          "invite",
+          "password_reset"
+        ]
+      },
+      "LinkPassword": {
+        "type": "object",
+        "required": [
+          "token",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string",
+            "description": "The part of the link after `#`."
+          }
+        }
+      },
+      "LinkToken": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The part of the link after `#`."
+          }
+        }
+      },
       "LocationDto": {
         "type": "object",
         "required": [
@@ -14989,6 +15256,22 @@
             "items": {
               "$ref": "#/components/schemas/Scope"
             }
+          }
+        }
+      },
+      "NewUser": {
+        "type": "object",
+        "required": [
+          "username",
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/UserRole"
+          },
+          "username": {
+            "type": "string",
+            "description": "The name they sign in with. It cannot be changed later."
           }
         }
       },
@@ -18864,6 +19147,89 @@
           }
         }
       },
+      "UserCreated": {
+        "type": "object",
+        "required": [
+          "user",
+          "link"
+        ],
+        "properties": {
+          "link": {
+            "$ref": "#/components/schemas/UserLink"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserItem"
+          }
+        }
+      },
+      "UserItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "state",
+          "api_tokens"
+        ],
+        "properties": {
+          "api_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many of the user's API tokens are neither revoked nor expired."
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_sign_in_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "link_expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the unused link stops working; `null` when no link of this user works."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRole",
+                "description": "`null` when the stored role is not one this version knows."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/UserState"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "UserLink": {
+        "type": "object",
+        "required": [
+          "url",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "url": {
+            "type": "string",
+            "description": "Shown only in this response. Anyone who has it can take the account."
+          }
+        }
+      },
       "UserRole": {
         "type": "string",
         "description": "The roles a user can be given. `demo` is not one of them, so no row in the\ndatabase and no request can assign it.",
@@ -18871,6 +19237,15 @@
           "admin",
           "operator",
           "viewer"
+        ]
+      },
+      "UserState": {
+        "type": "string",
+        "enum": [
+          "active",
+          "invited",
+          "reset_pending",
+          "disabled"
         ]
       },
       "ValidateRequest": {
@@ -19579,6 +19954,10 @@
     {
       "name": "Account",
       "description": "The administrator: email and password."
+    },
+    {
+      "name": "Users",
+      "description": "Who can sign in: invitations, roles and password resets."
     },
     {
       "name": "Hosts",

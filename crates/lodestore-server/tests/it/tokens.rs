@@ -542,6 +542,7 @@ const MATRIX: &[(&str, &str, &str)] = &[
         "settings:write",
     ),
     ("PUT", "/api/v1/notifications/thresholds", "settings:write"),
+    ("POST", "/api/v1/users", "users:write"),
     ("GET", "/api/v1/tokens", "tokens:read"),
     ("POST", "/api/v1/tokens", "tokens:write"),
     ("POST", "/api/v1/tokens/{id}/revoke", "tokens:write"),
