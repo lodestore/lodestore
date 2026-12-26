@@ -523,7 +523,7 @@ async fn image_restore_overwrite_needs_the_in_place_scope() {
         assert_eq!(status, 403, "[{}] {answer}", backend.name());
         assert_eq!(
             answer["message"],
-            "The token needs the restore:in-place scope to replace an existing disk image file."
+            "The token needs the restore:in-place scope to replace existing files."
         );
         assert_eq!(jobs_queued(env.ts()).await, 0);
 
@@ -537,15 +537,16 @@ async fn image_restore_overwrite_needs_the_in_place_scope() {
         let (status, answer) = post_as(&env, &both, &whole("d", "overwrite_changed")).await;
         assert_eq!(status, 201, "{answer}");
         queued.push(answer);
-        let segments = restore_body(
-            &env,
-            &snapshot,
-            "/disks/disk",
-            &out("e"),
-            false,
-            "overwrite_changed",
+        let segments = |name: &str, conflict: &str| {
+            restore_body(&env, &snapshot, "/disks/disk", &out(name), false, conflict)
+        };
+        let (status, answer) = post_as(&env, &host, &segments("e", "overwrite_changed")).await;
+        assert_eq!(status, 403, "{answer}");
+        assert_eq!(
+            answer["message"],
+            "The token needs the restore:in-place scope to replace existing files."
         );
-        let (status, answer) = post_as(&env, &host, &segments).await;
+        let (status, answer) = post_as(&env, &host, &segments("e", "skip_existing")).await;
         assert_eq!(status, 201, "{answer}");
         queued.push(answer);
 
