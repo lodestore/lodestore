@@ -948,6 +948,7 @@ enum Change {
     Disable,
     Enable,
     Delete,
+    Reset,
 }
 
 async fn change(api: &Api, id: &str, what: Change) -> Reply {
@@ -960,6 +961,10 @@ async fn change(api: &Api, id: &str, what: Change) -> Reply {
         Change::Disable => api.post(&format!("{user}/disable"), &json!({})).await,
         Change::Enable => api.post(&format!("{user}/enable"), &json!({})).await,
         Change::Delete => api.delete(&user).await,
+        Change::Reset => {
+            api.post(&format!("{user}/password-reset"), &json!({}))
+                .await
+        }
     };
     Reply::of(response).await
 }
@@ -1284,4 +1289,261 @@ async fn access_rows(ts: &TestServer) -> Vec<String> {
     }
     rows.sort();
     rows
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_access_change_waits_for_the_lock() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        create_token(&admin, &["hosts:read"]).await;
+        ts.user("boss", "admin").await;
+        ts.user("olga", "admin").await;
+        ts.user("off", "viewer").await;
+        changed(&admin, &id_of("off"), Change::Disable).await;
+        let (invited, _) = invitation(&admin, "iryna", "viewer").await;
+        let olga = format!("/api/v1/users/{}", id_of("olga"));
+        let off = format!("/api/v1/users/{}", id_of("off"));
+
+        // Every handler that changes who has access; `None` sends a DELETE.
+        let handlers: [(&str, String, Option<Value>); 10] = [
+            (
+                "post",
+                "/api/v1/users".into(),
+                Some(json!({ "username": "new", "role": "admin" })),
+            ),
+            (
+                "post",
+                format!("/api/v1/users/{invited}/invite"),
+                Some(json!({})),
+            ),
+            ("post", format!("{olga}/password-reset"), Some(json!({}))),
+            (
+                "put",
+                format!("{olga}/role"),
+                Some(json!({ "role": "viewer" })),
+            ),
+            ("post", format!("{olga}/disable"), Some(json!({}))),
+            ("post", format!("{off}/enable"), Some(json!({}))),
+            ("delete", olga.clone(), None),
+            (
+                "post",
+                "/api/v1/tokens".into(),
+                Some(json!({ "name": "t", "scopes": ["hosts:read"], "expires_in_days": null })),
+            ),
+            (
+                "post",
+                "/api/v1/join-tokens".into(),
+                Some(json!({ "repository_id": repo, "labels": [] })),
+            ),
+            (
+                "post",
+                "/api/v1/account/password".into(),
+                Some(json!({
+                    "current_password": ADMIN_PASSWORD,
+                    "new_password": PASSWORD,
+                    "revoke_tokens": true,
+                })),
+            ),
+        ];
+        for (method, path, body) in &handlers {
+            let asker = Api::login(&ts.rest_url(), "boss", ADMIN_PASSWORD).await;
+            let password = path.ends_with("/password");
+            let meanwhile = if password {
+                "UPDATE admin_users SET password_hash = password_hash || ' ' \
+                 WHERE username = 'boss'"
+            } else {
+                "DELETE FROM sessions WHERE user_id = 'user-boss'"
+            };
+            let mut expected = access_rows(&ts).await;
+            let request = async {
+                match (*method, body) {
+                    ("put", Some(body)) => asker.put(path, body).await,
+                    (_, Some(body)) => asker.post(path, body).await,
+                    (_, None) => asker.delete(path).await,
+                }
+            };
+            let response = ts.while_users_are_locked(request, meanwhile).await;
+            let status = if password { 422 } else { 401 };
+            assert_eq!(response.status(), status, "[{name}] {method} {path}");
+            // Nothing but what the holder of the lock changed.
+            if password {
+                let hash = text_of(&ts, "password_hash", "boss").await;
+                for row in &mut expected {
+                    if row.starts_with("user user-boss ") {
+                        *row = row.replace(hash.trim_end(), &hash);
+                    }
+                }
+                expected.sort();
+            } else {
+                expected.retain(|row| !row.starts_with("session user-boss "));
+            }
+            assert_eq!(access_rows(&ts).await, expected, "[{name}] {method} {path}");
+            execute(&ts, "DELETE FROM sessions WHERE user_id = 'user-boss'").await;
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_count_of_administrators_sees_the_change_it_waited_for() {
+    for backend in backends() {
+        let name = backend.name();
+        for what in [Change::Role("viewer"), Change::Disable, Change::Delete] {
+            let ts = TestServer::start(&backend).await;
+            let first = ts.user("first", "admin").await;
+            ts.user("second", "admin").await;
+            execute(
+                &ts,
+                "UPDATE admin_users SET disabled_at = 1 WHERE username = 'admin'",
+            )
+            .await;
+            let id = id_of("first");
+            let request = async {
+                match what {
+                    Change::Role(role) => {
+                        let path = format!("/api/v1/users/{id}/role");
+                        first.put(&path, &json!({ "role": role })).await
+                    }
+                    Change::Disable => {
+                        let path = format!("/api/v1/users/{id}/disable");
+                        first.post(&path, &json!({})).await
+                    }
+                    _ => first.delete(&format!("/api/v1/users/{id}")).await,
+                }
+            };
+            let demote = "UPDATE admin_users SET role = 'viewer' WHERE username = 'second'";
+            let reply = Reply::of(ts.while_users_are_locked(request, demote).await).await;
+            assert_eq!(reply.status, 409, "[{name}] {what:?}: {}", reply.text);
+            assert_eq!(reply.code().as_deref(), Some("last_admin"), "[{name}]");
+            ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_always_remains() {
+    // (what, on the actor themselves)
+    const ACTIONS: [(Change, bool); 5] = [
+        (Change::Role("viewer"), true),
+        (Change::Role("viewer"), false),
+        (Change::Disable, false),
+        (Change::Delete, false),
+        (Change::Reset, false),
+    ];
+    const LEFT: &str =
+        "admin_users WHERE role = 'admin' AND disabled_at IS NULL AND password_hash <> ''";
+    const USERS: [&str; 2] = ["first", "second"];
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        for user in USERS {
+            ts.user(user, "admin").await;
+        }
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'admin'",
+        )
+        .await;
+        let hash = text_of(&ts, "password_hash", "first").await;
+        let session = async |user: &str| {
+            let cookie = lodestore_server::auth::insert_session(ts.state(), &id_of(user), &hash)
+                .await
+                .unwrap()
+                .expect("a session");
+            Api::with_cookie(&ts.rest_url(), &format!("lodestore_session={cookie}")).await
+        };
+        for mine in ACTIONS {
+            for theirs in ACTIONS {
+                for round in 0..20 {
+                    execute(
+                        &ts,
+                        "DELETE FROM sessions; \
+                         DELETE FROM admin_users WHERE username IN ('first', 'second')",
+                    )
+                    .await;
+                    for user in USERS {
+                        sqlx::query(
+                            "INSERT INTO admin_users (id, username, password_hash, role, \
+                             created_at, joined_at) VALUES ($1, $2, $3, 'admin', 1, 1)",
+                        )
+                        .bind(id_of(user))
+                        .bind(user)
+                        .bind(&hash)
+                        .execute(&ts.state().db.pool)
+                        .await
+                        .unwrap();
+                    }
+                    let (first, second) = (session("first").await, session("second").await);
+                    let password_entered = format!(
+                        "UPDATE sessions SET authenticated_at = {}",
+                        lodestore_server::db::now_ms()
+                    );
+                    execute(&ts, &password_entered).await;
+                    let target =
+                        |actor: usize, own: bool| id_of(USERS[if own { actor } else { 1 - actor }]);
+                    let (of_first, of_second) = (target(0, mine.1), target(1, theirs.1));
+                    let a = change(&first, &of_first, mine.0);
+                    let b = change(&second, &of_second, theirs.0);
+                    // Each of the two goes first every other round.
+                    let (a, b) = if round % 2 == 0 {
+                        tokio::join!(a, b)
+                    } else {
+                        let (b, a) = tokio::join!(b, a);
+                        (a, b)
+                    };
+                    let what = format!("[{name}] {mine:?} {theirs:?} round {round}");
+                    for reply in [a, b] {
+                        assert!(
+                            matches!(reply.status, 200..=299 | 401 | 403 | 404 | 409),
+                            "{what}: {} {}",
+                            reply.status,
+                            reply.text
+                        );
+                    }
+                    assert!(count(&ts, LEFT).await >= 1, "{what}");
+                }
+            }
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_cannot_outrun_a_delete() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        ts.user("olga", "operator").await;
+        let id = id_of("olga");
+        let hash = text_of(&ts, "password_hash", "olga").await;
+        for round in 0..50 {
+            execute(
+                &ts,
+                "DELETE FROM sessions WHERE user_id = 'user-olga'; \
+                 DELETE FROM admin_users WHERE username = 'olga'; \
+                 INSERT INTO admin_users (id, username, password_hash, role, created_at, \
+                 joined_at) SELECT 'user-olga', 'olga', password_hash, 'operator', 1, 1 \
+                 FROM admin_users WHERE username = 'admin'",
+            )
+            .await;
+            let sign_in = lodestore_server::auth::insert_session(ts.state(), &id, &hash);
+            let delete = change(&admin, &id, Change::Delete);
+            // Each of the two goes first every other round.
+            let (cookie, reply) = if round % 2 == 0 {
+                tokio::join!(sign_in, delete)
+            } else {
+                let (reply, cookie) = tokio::join!(delete, sign_in);
+                (cookie, reply)
+            };
+            assert_eq!(reply.status, 204, "[{name}] round {round}: {}", reply.text);
+            assert_eq!(sessions_of(&ts, &id).await, 0, "[{name}] round {round}");
+            // Whatever cookie the sign-in got is one of no session.
+            cookie.unwrap_or_else(|e| panic!("[{name}] round {round}: {e:?}"));
+        }
+        ts.stop().await;
+    }
 }
