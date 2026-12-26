@@ -56,8 +56,8 @@ pub async fn issue(
     let now = now_ms();
     let expires_at = now + state.config.join_token_ttl_secs * 1000;
     let id = uuid::Uuid::now_v7().to_string();
-    let right = Right::Session(SessionScope::HostsEnroll);
-    let mut tx = begin_access_change(state, session, right).await?;
+    let rights = [Right::Session(SessionScope::HostsEnroll)];
+    let mut tx = begin_access_change(state, session, &rights).await?;
     sqlx::query(
         "INSERT INTO join_tokens (id, token_hash, repository_id, labels_json, created_at, expires_at, \
          owner_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",

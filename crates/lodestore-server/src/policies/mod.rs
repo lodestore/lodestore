@@ -82,8 +82,8 @@ fn fingerprint_of(schedule: &Schedule) -> Option<String> {
     Some(fingerprint(schedule, &schedule.compile().ok()?))
 }
 
-/// Whether an edit moves the runs of a policy with retention. Each new fingerprint makes the
-/// scheduler run the latest slot again, so `keepLast` drops one more snapshot; how often the
+/// Whether an edit moves the runs of a policy with retention. A cron or jitter moved to a later
+/// time makes the scheduler run once more, so `keepLast` drops one more snapshot; how often the
 /// cron fires says nothing about that. Removing the schedule adds no run.
 pub(crate) fn changes_schedule(old: &BackupPolicy, new: &BackupPolicy) -> bool {
     let (Some(_), Some(schedule)) = (retention_of(new), &new.spec.schedule) else {

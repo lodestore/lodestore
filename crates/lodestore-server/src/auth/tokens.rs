@@ -554,8 +554,9 @@ async fn create_token(
         BASE64URL_NOPAD.encode(&Entropy::os().bytes::<32>())
     );
     let id = uuid::Uuid::now_v7().to_string();
-    let right = Right::Session(SessionScope::TokensWrite);
-    let mut tx = begin_access_change(&state, session, right).await?;
+    let mut rights = vec![Right::Session(SessionScope::TokensWrite)];
+    rights.extend(scopes.iter().copied().map(Right::Token));
+    let mut tx = begin_access_change(&state, session, &rights).await?;
     sqlx::query(
         "INSERT INTO api_tokens (id, name, prefix, token_hash, scopes_json, created_by, \
          created_at, expires_at, owner_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",

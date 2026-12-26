@@ -383,6 +383,47 @@ async fn auth_login_failures_lock_out_only_their_own_client_and_user() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_limit_of_a_name_tells_no_account_apart() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| {
+            c.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+        })
+        .await;
+        ts.user("otto", "operator").await;
+        let visitor = ts.user("vera", "viewer").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'otto'",
+        )
+        .await;
+        execute(&ts, "UPDATE sessions SET demo = 1").await;
+        let client = Client::new();
+        let url = format!("{}/api/v1/auth/login", ts.rest_url());
+        for (username, cookie) in [
+            ("admin", ""),
+            ("otto", ""),
+            ("nobody", ""),
+            ("vera", visitor.cookie()),
+        ] {
+            for n in 0..=60 {
+                let response = client
+                    .post(&url)
+                    .header("x-forwarded-for", format!("198.51.100.{n}"))
+                    .header("cookie", cookie)
+                    .json(&json!({ "username": username, "password": "wrong password" }))
+                    .send()
+                    .await
+                    .unwrap();
+                let expected = if n < 60 { 401 } else { 429 };
+                assert_eq!(response.status(), expected, "[{name}] {username} {n}");
+            }
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auth_sessions_are_purged_and_capped() {
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
@@ -514,7 +555,7 @@ async fn a_disabled_or_invited_account_is_answered_like_an_unknown_one() {
         let ts = TestServer::start(&backend).await;
         let base = ts.rest_url();
         let disabled = ts.user("otto", "operator").await;
-        ts.user("ines", "viewer").await;
+        let invited = ts.user("ines", "viewer").await;
         execute(
             &ts,
             "UPDATE admin_users SET disabled_at = 1 WHERE username = 'otto'",
@@ -526,12 +567,10 @@ async fn a_disabled_or_invited_account_is_answered_like_an_unknown_one() {
         )
         .await;
 
-        let live = disabled.get("/api/v1/auth/session").await;
-        assert_eq!(
-            live.status(),
-            401,
-            "[{name}] a disabled user's live session"
-        );
+        for (who, api) in [("disabled", disabled), ("without a password", invited)] {
+            let live = api.get("/api/v1/auth/session").await;
+            assert_eq!(live.status(), 401, "[{name}] a live session, {who}");
+        }
 
         let unknown = try_login(&base, "nobody", common::ADMIN_PASSWORD).await;
         assert_eq!(unknown.0, 401, "[{name}]");
@@ -569,7 +608,6 @@ async fn a_sign_in_cannot_outrun_a_disable_or_a_reset() {
         let name = backend.name();
         let ts = TestServer::start(&backend).await;
         let db = &ts.state().db;
-        let (client, base) = (Client::new(), ts.rest_url());
         let row = sqlx::query("SELECT id, password_hash FROM admin_users")
             .fetch_one(&db.pool)
             .await
@@ -590,31 +628,33 @@ async fn a_sign_in_cannot_outrun_a_disable_or_a_reset() {
         execute(&ts, "UPDATE admin_users SET disabled_at = 1").await;
         assert!(sign_in().await.unwrap().is_none(), "[{name}] disabled");
 
-        let disable = || async {
+        let end_access = |change: &'static str| async move {
             let mut tx = db.begin_write().await.unwrap();
-            sqlx::query("UPDATE admin_users SET disabled_at = 1")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            sqlx::query("DELETE FROM sessions")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
+            for sql in [change, "DELETE FROM sessions"] {
+                sqlx::query(sql).execute(&mut *tx).await.unwrap();
+            }
             tx.commit().await.unwrap();
         };
-        for round in 0..50 {
+        for round in 0..100 {
             execute(&ts, "UPDATE admin_users SET disabled_at = NULL").await;
-            // Each of the two goes first every other round.
-            let cookie = if round % 2 == 0 {
-                tokio::join!(sign_in(), disable()).0
+            store_hash(&hash).await.unwrap();
+            let change = if round % 4 < 2 {
+                "UPDATE admin_users SET disabled_at = 1"
             } else {
-                tokio::join!(disable(), sign_in()).1
+                "UPDATE admin_users SET password_hash = ''"
             };
-            if let Some(cookie) = cookie.unwrap() {
-                let cookie = format!("lodestore_session={cookie}");
-                let after = get(&client, &base, "/api/v1/auth/session", Some(&cookie)).await;
-                assert_eq!(after.status(), 401, "[{name}] round {round}");
+            // Each of the two goes first every other round.
+            if round % 2 == 0 {
+                tokio::join!(sign_in(), end_access(change)).0.unwrap();
+            } else {
+                tokio::join!(end_access(change), sign_in()).1.unwrap();
             }
+            let left: i64 = sqlx::query("SELECT COUNT(*) AS n FROM sessions")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+                .get("n");
+            assert_eq!(left, 0, "[{name}] round {round}: {change}");
         }
         ts.stop().await;
     }
@@ -673,6 +713,14 @@ async fn a_closed_session_creates_no_token() {
             refused["message"], "Your role does not include the hosts:enroll scope.",
             "[{name}]"
         );
+        let (api, id) = admin().await;
+        let demote = format!("UPDATE admin_users SET role = 'viewer' WHERE id = '{id}'");
+        let body =
+            json!({ "name": "late", "scopes": ["snapshots:delete"], "expires_in_days": null });
+        let response = ts
+            .while_users_are_locked(api.post("/api/v1/tokens", &body), &demote)
+            .await;
+        assert_eq!(response.status(), 403, "[{name}] a scope the role lost");
         assert_eq!(count("api_tokens").await, 0, "[{name}]");
         assert_eq!(count("join_tokens").await, 0, "[{name}]");
 

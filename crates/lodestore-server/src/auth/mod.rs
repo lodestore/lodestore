@@ -308,7 +308,7 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
     let id_hash = session_hash(cookie.value());
     let row = sqlx::query(
         "SELECT s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_seen_at, \
-             s.authenticated_at, s.demo, u.username, u.role, u.disabled_at \
+             s.authenticated_at, s.demo, u.username, u.role, u.disabled_at, u.password_hash \
              FROM sessions s JOIN admin_users u ON u.id = s.user_id WHERE s.id_hash = $1",
     )
     .bind(&id_hash)
@@ -353,7 +353,9 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
 /// The role a session acts with, read from its row joined to its user's; `None`
 /// when the session may not act at all.
 fn session_role(config: &Config, row: &AnyRow) -> Result<Option<Role>, sqlx::Error> {
-    if row.try_get::<Option<i64>, _>("disabled_at")?.is_some() {
+    if row.try_get::<Option<i64>, _>("disabled_at")?.is_some()
+        || row.try_get::<String, _>("password_hash")?.is_empty()
+    {
         return Ok(None);
     }
     if config.demo_mode {
@@ -387,7 +389,7 @@ pub(crate) async fn lock_users(conn: &mut AnyConnection) -> Result<(), ApiError>
 pub(crate) async fn begin_access_change(
     state: &AppState,
     session: &AuthUser,
-    right: Right,
+    rights: &[Right],
 ) -> Result<Transaction<'static, Any>, ApiError> {
     let mut tx = state.db.begin_write().await?;
     lock_users(&mut tx).await?;
@@ -399,8 +401,7 @@ pub(crate) async fn begin_access_change(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::Unauthorized)?;
-    let live = row.try_get::<i64, _>("expires_at")? > now_ms()
-        && !row.try_get::<String, _>("password_hash")?.is_empty();
+    let live = row.try_get::<i64, _>("expires_at")? > now_ms();
     let role = match session_role(&state.config, &row)? {
         Some(role) if live => role,
         _ => return Err(ApiError::Unauthorized),
@@ -409,7 +410,11 @@ pub(crate) async fn begin_access_change(
         role,
         ..session.clone()
     };
-    Access::Needs(vec![right]).check(&Principal::Session(current))?;
+    let current = Principal::Session(current);
+    // `Needs` with several rights asks for any one of them; here every one is needed.
+    for &right in rights {
+        Access::Needs(vec![right]).check(&current)?;
+    }
     Ok(tx)
 }
 
@@ -592,7 +597,8 @@ async fn live_session(
     };
     let id_hash = session_hash(cookie.value());
     let live = sqlx::query(
-        "SELECT 1 FROM sessions WHERE id_hash = $1 AND user_id = $2 AND expires_at > $3",
+        "SELECT 1 FROM sessions WHERE id_hash = $1 AND user_id = $2 AND expires_at > $3 \
+         AND demo = 0",
     )
     .bind(&id_hash)
     .bind(user_id)
@@ -660,15 +666,19 @@ async fn login(
         ),
         None => (None, None),
     };
-    let mut name_counted = false;
-    let mut session = None;
-    if let Some(id) = &user_id {
-        session = live_session(&state, &jar, id).await?;
-        name_counted = state
-            .auth
-            .limits
-            .check_login_name(client, id, session.is_some())?;
-    }
+    let session = match &user_id {
+        Some(id) => live_session(&state, &jar, id).await?,
+        None => None,
+    };
+    // A name nobody can sign in with has the same limit, or the 429 would tell it apart.
+    let name_key = match &user_id {
+        Some(id) => id.clone(),
+        None => limits::unknown_name(&req.username),
+    };
+    let name_counted = state
+        .auth
+        .limits
+        .check_login_name(client, &name_key, session.is_some())?;
     let password = req.password;
     let verified = stored.clone();
     let judged = state
@@ -683,9 +693,7 @@ async fn login(
         Ok(ok) => ok,
         Err(busy) => {
             state.auth.limits.login_released(client, &req.username);
-            if let Some(id) = &user_id {
-                state.auth.limits.name_released(id, name_counted);
-            }
+            state.auth.limits.name_released(&name_key, name_counted);
             return Err(busy);
         }
     };

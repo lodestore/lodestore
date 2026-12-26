@@ -122,6 +122,12 @@ fn user_key(ip: IpAddr, username: &str) -> (IpAddr, String) {
     )
 }
 
+/// The key of `check_login_name` for a name without a user who can sign in.
+pub fn unknown_name(username: &str) -> String {
+    let name: String = username.chars().take(MAX_KEY_USERNAME_CHARS).collect();
+    format!("name:{name}")
+}
+
 impl Limits {
     /// Counts a login attempt before the password is checked, so parallel
     /// guesses cannot slip past the limit. A success gives the attempt back,
@@ -137,7 +143,7 @@ impl Limits {
         Ok(())
     }
 
-    /// Counts a failed-login budget for an existing account across every
+    /// Counts a failed-login budget for one account or unknown name across every
     /// address, so rotating clients cannot guess one password forever. An
     /// address bucket that already signed in as this account (or a request
     /// carrying its live session) is neither counted nor blocked, so an
