@@ -11,12 +11,13 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use utoipa::ToSchema;
 
 use super::tokens::{self, Principal, Scope};
 use super::{bearer_secret, session_of};
 use crate::api::{REQUEST_TIMEOUT, docs};
-use crate::config::Config;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -36,10 +37,12 @@ pub enum SessionScope {
     TokensWrite,
     HostsEnroll,
     RestorePreview,
+    UsersRead,
+    UsersWrite,
 }
 
 impl SessionScope {
-    pub const ALL: [SessionScope; 9] = [
+    pub const ALL: [SessionScope; 11] = [
         SessionScope::ReposRead,
         SessionScope::ReposWrite,
         SessionScope::SettingsRead,
@@ -49,6 +52,8 @@ impl SessionScope {
         SessionScope::TokensWrite,
         SessionScope::HostsEnroll,
         SessionScope::RestorePreview,
+        SessionScope::UsersRead,
+        SessionScope::UsersWrite,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -62,6 +67,8 @@ impl SessionScope {
             SessionScope::TokensWrite => "tokens:write",
             SessionScope::HostsEnroll => "hosts:enroll",
             SessionScope::RestorePreview => "restore:preview",
+            SessionScope::UsersRead => "users:read",
+            SessionScope::UsersWrite => "users:write",
         }
     }
 }
@@ -81,24 +88,134 @@ impl Right {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
+/// The roles a user can be given. `demo` is not one of them, so no row in the
+/// database and no request can assign it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
     Admin,
-    Demo,
+    Operator,
+    Viewer,
 }
 
-impl Role {
-    pub fn of(config: &Config) -> Role {
-        if config.demo_mode {
-            Role::Demo
-        } else {
-            Role::Admin
+impl UserRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            UserRole::Admin => "admin",
+            UserRole::Operator => "operator",
+            UserRole::Viewer => "viewer",
         }
     }
 
+    pub fn parse(stored: &str) -> Option<UserRole> {
+        [UserRole::Admin, UserRole::Operator, UserRole::Viewer]
+            .into_iter()
+            .find(|role| role.as_str() == stored)
+    }
+}
+
+/// What a session acts with: its user's role, or a demo visitor's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Operator,
+    Viewer,
+    Demo,
+}
+
+impl From<UserRole> for Role {
+    fn from(role: UserRole) -> Role {
+        match role {
+            UserRole::Admin => Role::Admin,
+            UserRole::Operator => Role::Operator,
+            UserRole::Viewer => Role::Viewer,
+        }
+    }
+}
+
+/// Every right there is.
+pub fn every_right() -> impl Iterator<Item = Right> {
+    let token = Scope::ALL.into_iter().map(Right::Token);
+    token.chain(SessionScope::ALL.into_iter().map(Right::Session))
+}
+
+impl Role {
     pub fn allows(self, right: Right) -> bool {
         match self {
             Role::Admin => true,
+            Role::Operator => match right {
+                Right::Token(scope) => match scope {
+                    Scope::HostsRead
+                    | Scope::AlertsWrite
+                    | Scope::PoliciesRead
+                    | Scope::PoliciesWrite
+                    | Scope::JobsRead
+                    | Scope::JobsRun
+                    | Scope::MetricsRead
+                    | Scope::SnapshotsRead
+                    | Scope::RestoreDownload
+                    | Scope::RestoreHost
+                    | Scope::RestoreGuest
+                    | Scope::RestoreDb => true,
+                    Scope::HostsWrite
+                    | Scope::AgentsUpdate
+                    | Scope::HooksWrite
+                    | Scope::SnapshotsDelete
+                    | Scope::RestoreInPlace
+                    | Scope::RestoreGuestInPlace
+                    | Scope::RestoreDbInPlace => false,
+                },
+                Right::Session(scope) => match scope {
+                    SessionScope::ReposRead
+                    | SessionScope::TokensRead
+                    | SessionScope::TokensWrite
+                    | SessionScope::RestorePreview => true,
+                    SessionScope::ReposWrite
+                    | SessionScope::SettingsRead
+                    | SessionScope::SettingsWrite
+                    | SessionScope::CatalogWrite
+                    | SessionScope::HostsEnroll
+                    | SessionScope::UsersRead
+                    | SessionScope::UsersWrite => false,
+                },
+            },
+            Role::Viewer => match right {
+                Right::Token(scope) => match scope {
+                    Scope::HostsRead
+                    | Scope::PoliciesRead
+                    | Scope::JobsRead
+                    | Scope::MetricsRead
+                    | Scope::SnapshotsRead => true,
+                    Scope::HostsWrite
+                    | Scope::AlertsWrite
+                    | Scope::AgentsUpdate
+                    | Scope::PoliciesWrite
+                    | Scope::HooksWrite
+                    | Scope::JobsRun
+                    | Scope::SnapshotsDelete
+                    | Scope::RestoreDownload
+                    | Scope::RestoreHost
+                    | Scope::RestoreInPlace
+                    | Scope::RestoreGuest
+                    | Scope::RestoreGuestInPlace
+                    | Scope::RestoreDb
+                    | Scope::RestoreDbInPlace => false,
+                },
+                Right::Session(scope) => match scope {
+                    SessionScope::ReposRead
+                    | SessionScope::TokensRead
+                    | SessionScope::TokensWrite => true,
+                    SessionScope::ReposWrite
+                    | SessionScope::SettingsRead
+                    | SessionScope::SettingsWrite
+                    | SessionScope::CatalogWrite
+                    | SessionScope::HostsEnroll
+                    | SessionScope::RestorePreview
+                    | SessionScope::UsersRead
+                    | SessionScope::UsersWrite => false,
+                },
+            },
             Role::Demo => match right {
                 Right::Token(scope) => match scope {
                     Scope::HostsRead
@@ -130,7 +247,9 @@ impl Role {
                     | SessionScope::SettingsWrite
                     | SessionScope::CatalogWrite
                     | SessionScope::TokensWrite
-                    | SessionScope::HostsEnroll => false,
+                    | SessionScope::HostsEnroll
+                    | SessionScope::UsersRead
+                    | SessionScope::UsersWrite => false,
                 },
             },
         }
@@ -160,7 +279,7 @@ impl Access {
         let refusal = match (self, principal) {
             (Access::Public, _) | (Access::AnySession, Principal::Session(_)) => return Ok(()),
             (Access::OwnAccount, Principal::Session(user)) => match user.role {
-                Role::Admin => return Ok(()),
+                Role::Admin | Role::Operator | Role::Viewer => return Ok(()),
                 Role::Demo => "Your role cannot change this account.".into(),
             },
             (Access::AnySession | Access::OwnAccount, Principal::Token { .. }) => {
@@ -178,7 +297,7 @@ impl Access {
 }
 
 fn missing(rights: &[Right], principal: &Principal) -> String {
-    let names = |shown: fn(&Right) -> bool| {
+    let names = |shown: &dyn Fn(&Right) -> bool| {
         let names: Vec<&str> = rights
             .iter()
             .filter(|right| shown(right))
@@ -186,14 +305,22 @@ fn missing(rights: &[Right], principal: &Principal) -> String {
             .collect();
         names.join(" or ")
     };
-    let all = names(|_| true);
+    let all = names(&|_| true);
     if all.is_empty() {
         return UNDECLARED.into();
     }
     match principal {
         Principal::Session(_) => format!("Your role does not include the {all} scope."),
-        Principal::Token { .. } => {
-            let issuable = names(|right| matches!(right, Right::Token(_)));
+        Principal::Token { scopes, .. } => {
+            // Issued and still refused: only the owner's role can be the reason.
+            let withheld =
+                names(&|right| matches!(right, Right::Token(scope) if scopes.contains(scope)));
+            if !withheld.is_empty() {
+                return format!(
+                    "The role of the token's owner does not include the {withheld} scope."
+                );
+            }
+            let issuable = names(&|right| matches!(right, Right::Token(_)));
             if issuable.is_empty() {
                 format!("An API token cannot hold the {all} scope. Sign in to do this.")
             } else {
@@ -589,19 +716,69 @@ mod tests {
         assert!(!Access::Needs(Vec::new()).permits(|_| true));
     }
 
-    fn rights() -> impl Iterator<Item = Right> {
-        let token = Scope::ALL.into_iter().map(Right::Token);
-        token.chain(SessionScope::ALL.into_iter().map(Right::Session))
+    fn allowed(role: Role) -> Vec<&'static str> {
+        every_right()
+            .filter(|&right| role.allows(right))
+            .map(Right::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn the_operator_role_restores_to_new_places_and_deletes_nothing() {
+        assert_eq!(
+            allowed(Role::Operator),
+            [
+                "hosts:read",
+                "alerts:write",
+                "policies:read",
+                "policies:write",
+                "jobs:read",
+                "jobs:run",
+                "metrics:read",
+                "snapshots:read",
+                "restore:download",
+                "restore:host",
+                "restore:guest",
+                "restore:db",
+                "repos:read",
+                "tokens:read",
+                "tokens:write",
+                "restore:preview",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_viewer_role_sees_everything_but_content() {
+        assert_eq!(
+            allowed(Role::Viewer),
+            [
+                "hosts:read",
+                "policies:read",
+                "jobs:read",
+                "metrics:read",
+                "snapshots:read",
+                "repos:read",
+                "tokens:read",
+                "tokens:write",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_three_user_roles_are_read_from_a_row() {
+        for role in [UserRole::Admin, UserRole::Operator, UserRole::Viewer] {
+            assert_eq!(UserRole::parse(role.as_str()), Some(role));
+        }
+        for stored in ["", "demo", "Admin", "root"] {
+            assert_eq!(UserRole::parse(stored), None, "{stored:?}");
+        }
     }
 
     #[test]
     fn the_demo_role_reads_and_downloads_only() {
-        let allowed: Vec<&str> = rights()
-            .filter(|&right| Role::Demo.allows(right))
-            .map(Right::as_str)
-            .collect();
         assert_eq!(
-            allowed,
+            allowed(Role::Demo),
             [
                 "hosts:read",
                 "policies:read",
@@ -614,7 +791,7 @@ mod tests {
                 "restore:preview",
             ]
         );
-        assert!(rights().all(|right| Role::Admin.allows(right)));
+        assert!(every_right().all(|right| Role::Admin.allows(right)));
     }
 
     #[test]
@@ -633,6 +810,8 @@ mod tests {
             id: "t".into(),
             name: "ci".into(),
             scopes: Scope::ALL.to_vec(),
+            owner_id: "u".into(),
+            owner_role: UserRole::Admin,
         };
         let refusal = |access: Access, principal: &Principal| match access.check(principal) {
             Err(ApiError::Forbidden(message)) => message,
@@ -645,7 +824,9 @@ mod tests {
             "Your role does not include the repos:write scope."
         );
         assert!(Access::AnySession.check(&session(Role::Demo)).is_ok());
-        assert!(Access::OwnAccount.check(&session(Role::Admin)).is_ok());
+        for role in [Role::Admin, Role::Operator, Role::Viewer] {
+            assert!(Access::OwnAccount.check(&session(role)).is_ok());
+        }
         assert_eq!(
             refusal(Access::OwnAccount, &session(Role::Demo)),
             "Your role cannot change this account."

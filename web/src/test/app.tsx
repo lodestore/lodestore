@@ -35,18 +35,89 @@ export function apiError(status: number, code: string, message: string) {
 	return HttpResponse.json({ code, message }, { status });
 }
 
+const viewerScopes = [
+	"hosts:read",
+	"policies:read",
+	"jobs:read",
+	"metrics:read",
+	"snapshots:read",
+	"repos:read",
+	"tokens:read",
+	"tokens:write",
+];
+
+export const roleScopes = {
+	admin: [
+		"hosts:read",
+		"hosts:write",
+		"alerts:write",
+		"agents:update",
+		"policies:read",
+		"policies:write",
+		"hooks:write",
+		"jobs:read",
+		"jobs:run",
+		"metrics:read",
+		"snapshots:read",
+		"snapshots:delete",
+		"restore:download",
+		"restore:host",
+		"restore:in-place",
+		"restore:guest",
+		"restore:guest-in-place",
+		"restore:db",
+		"restore:db-in-place",
+		"repos:read",
+		"repos:write",
+		"settings:read",
+		"settings:write",
+		"catalog:write",
+		"tokens:read",
+		"tokens:write",
+		"hosts:enroll",
+		"restore:preview",
+	],
+	operator: [
+		...viewerScopes,
+		"alerts:write",
+		"policies:write",
+		"jobs:run",
+		"restore:download",
+		"restore:host",
+		"restore:guest",
+		"restore:db",
+		"restore:preview",
+	],
+	viewer: viewerScopes,
+	demo: [
+		"hosts:read",
+		"policies:read",
+		"jobs:read",
+		"snapshots:read",
+		"restore:download",
+		"repos:read",
+		"settings:read",
+		"tokens:read",
+		"restore:preview",
+	],
+};
+
 export function useSignedIn(
 	options: {
 		repositories?: unknown[];
 		info?: Partial<typeof serverInfo>;
 		csrf?: string;
+		role?: keyof typeof roleScopes;
 	} = {},
 ) {
+	const role = options.role ?? "admin";
 	server.use(
 		http.get("/api/v1/auth/session", () =>
 			HttpResponse.json({
 				username: "admin",
 				csrf_token: options.csrf ?? "csrf-1",
+				role,
+				scopes: roleScopes[role],
 			}),
 		),
 		http.get("/api/v1/server/status", () =>

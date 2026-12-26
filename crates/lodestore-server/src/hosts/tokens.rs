@@ -6,9 +6,12 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use sqlx::any::AnyRow;
 use utoipa::ToSchema;
 
+use crate::auth::access::{Right, Role, SessionScope, UserRole};
 use crate::auth::tokens::{HostsEnroll, Scoped};
+use crate::auth::{AuthUser, begin_access_change};
 use crate::db::{Db, now_ms};
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::HostStatus;
@@ -42,8 +45,10 @@ pub fn decode_secret(encoded: &str) -> Option<[u8; 32]> {
         .ok()
 }
 
+/// A join token owned by the user of `session`, which must still be alive.
 pub async fn issue(
     state: &AppState,
+    session: &AuthUser,
     repository_id: &str,
     labels: &[Label],
 ) -> Result<IssuedToken, ApiError> {
@@ -51,9 +56,11 @@ pub async fn issue(
     let now = now_ms();
     let expires_at = now + state.config.join_token_ttl_secs * 1000;
     let id = uuid::Uuid::now_v7().to_string();
+    let rights = [Right::Session(SessionScope::HostsEnroll)];
+    let mut tx = begin_access_change(state, session, &rights).await?;
     sqlx::query(
-        "INSERT INTO join_tokens (id, token_hash, repository_id, labels_json, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO join_tokens (id, token_hash, repository_id, labels_json, created_at, expires_at, \
+         owner_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&id)
     .bind(hash_secret(&secret))
@@ -61,8 +68,10 @@ pub async fn issue(
     .bind(serde_json::to_string(labels).map_err(|e| ApiError::Internal(e.into()))?)
     .bind(now)
     .bind(expires_at)
-    .execute(&state.db.pool)
+    .bind(&session.user_id)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let payload = json!({
         "s": BASE64URL_NOPAD.encode(&secret),
         "u": state.config.public_url,
@@ -79,17 +88,36 @@ pub async fn issue(
     })
 }
 
+/// Whether the user in `owner`, read with `disabled_at IS NULL`, may connect hosts.
+fn may_enroll(owner: Option<AnyRow>) -> Result<bool, sqlx::Error> {
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    let right = Right::Session(SessionScope::HostsEnroll);
+    Ok(UserRole::parse(&owner.try_get::<String, _>("role")?)
+        .is_some_and(|role| Role::from(role).allows(right)))
+}
+
+/// The repository of a join token that is unused, unexpired and owned by a user who may
+/// still connect hosts.
 pub async fn peek(db: &Db, token_hash: &[u8]) -> Result<Option<String>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT repository_id FROM join_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2",
+        "SELECT t.repository_id, u.role FROM join_tokens t \
+         JOIN admin_users u ON u.id = t.owner_user_id AND u.disabled_at IS NULL \
+         WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > $2",
     )
     .bind(token_hash.to_vec())
     .bind(now_ms())
     .fetch_optional(&db.pool)
     .await?;
-    row.map(|r| r.try_get("repository_id")).transpose()
+    let repository_id = row
+        .as_ref()
+        .map(|r| r.try_get("repository_id"))
+        .transpose()?;
+    Ok(may_enroll(row)?.then_some(repository_id).flatten())
 }
 
+/// Uses the token up. `None` leaves a write behind, so the caller must roll back.
 pub async fn consume(
     conn: &mut sqlx::AnyConnection,
     token_hash: &[u8],
@@ -98,20 +126,27 @@ pub async fn consume(
     let row = sqlx::query(
         "UPDATE join_tokens SET used_at = $1, used_by_agent_id = $2 \
          WHERE token_hash = $3 AND used_at IS NULL AND expires_at > $1 \
-         RETURNING repository_id, labels_json",
+         RETURNING repository_id, labels_json, owner_user_id",
     )
     .bind(now_ms())
     .bind(agent_id)
     .bind(token_hash.to_vec())
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    row.map(|r| {
-        Ok(Consumed {
-            repository_id: r.try_get("repository_id")?,
-            labels_json: r.try_get("labels_json")?,
-        })
-    })
-    .transpose()
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let owner = sqlx::query("SELECT role FROM admin_users WHERE id = $1 AND disabled_at IS NULL")
+        .bind(row.try_get::<Option<String>, _>("owner_user_id")?)
+        .fetch_optional(conn)
+        .await?;
+    if !may_enroll(owner)? {
+        return Ok(None);
+    }
+    Ok(Some(Consumed {
+        repository_id: row.try_get("repository_id")?,
+        labels_json: row.try_get("labels_json")?,
+    }))
 }
 
 #[derive(Serialize, ToSchema, Debug, PartialEq, Eq)]

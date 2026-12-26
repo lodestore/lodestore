@@ -14,6 +14,7 @@ import {
 	ShieldCheck,
 	Sun,
 } from "lucide-react";
+import { useId } from "react";
 import { useCountAlerts } from "@/api/gen/endpoints";
 import { LogoMark } from "@/components/brand/logo-mark";
 import { type Theme, useTheme } from "@/components/theme/theme-provider";
@@ -44,6 +45,7 @@ import {
 	useSidebar,
 } from "@/components/ui/sidebar";
 import { copy } from "@/copy";
+import { user } from "@/copy.user";
 import { infoQuery, sessionQuery } from "@/lib/session";
 import { useSignOut } from "@/lib/sign-out";
 
@@ -119,7 +121,10 @@ const initialsOf = (name: string) =>
 export function AppSidebar({ onOpenPalette }: { onOpenPalette: () => void }) {
 	const pathname = useRouterState({ select: (s) => s.location.pathname });
 	const version = useQuery(infoQuery).data?.version;
-	const username = useQuery(sessionQuery).data?.username;
+	const session = useQuery(sessionQuery).data;
+	const username = session?.username;
+	const role = session && user.roles[session.role];
+	const roleId = useId();
 	const signOut = useSignOut();
 	const { setOpenMobile } = useSidebar();
 	const { theme, setTheme } = useTheme();
@@ -209,13 +214,25 @@ export function AppSidebar({ onOpenPalette }: { onOpenPalette: () => void }) {
 				{username && (
 					<DropdownMenu>
 						<DropdownMenuTrigger asChild>
-							<SidebarMenuButton className="h-12 group-data-[collapsible=icon]:p-0!">
+							<SidebarMenuButton
+								aria-label={username}
+								aria-describedby={roleId}
+								className="h-12 group-data-[collapsible=icon]:p-0!"
+							>
 								<Avatar aria-hidden>
 									<AvatarFallback className="bg-primary-subtle text-sm font-semibold text-primary-strong">
 										{initialsOf(username)}
 									</AvatarFallback>
 								</Avatar>
-								<span className="truncate">{username}</span>
+								<span className="flex min-w-0 flex-col">
+									<span className="truncate">{username}</span>
+									<span
+										id={roleId}
+										className="truncate text-sm text-muted-foreground"
+									>
+										{role}
+									</span>
+								</span>
 								<ChevronsUpDown className="ml-auto" />
 							</SidebarMenuButton>
 						</DropdownMenuTrigger>
@@ -223,6 +240,9 @@ export function AppSidebar({ onOpenPalette }: { onOpenPalette: () => void }) {
 							<DropdownMenuLabel className="flex flex-col">
 								<span className="truncate text-base font-semibold text-foreground">
 									{username}
+								</span>
+								<span className="text-sm font-normal text-muted-foreground">
+									{role}
 								</span>
 								{version && (
 									<span className="font-mono text-sm font-normal text-muted-foreground">

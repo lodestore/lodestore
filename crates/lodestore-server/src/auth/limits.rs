@@ -9,6 +9,7 @@ use axum::Json;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER};
 use axum::response::{IntoResponse, Response};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use crate::config::{Config, parse_proxies};
@@ -122,6 +123,13 @@ fn user_key(ip: IpAddr, username: &str) -> (IpAddr, String) {
     )
 }
 
+/// The key of `check_login_name` for a name without a user who can sign in. Names share
+/// 65536 keys, so that a client sending new names cannot grow the map without bound.
+pub fn unknown_name(username: &str) -> String {
+    let hash = Sha256::digest(username);
+    format!("name:{:02x}{:02x}", hash[0], hash[1])
+}
+
 impl Limits {
     /// Counts a login attempt before the password is checked, so parallel
     /// guesses cannot slip past the limit. A success gives the attempt back,
@@ -137,7 +145,7 @@ impl Limits {
         Ok(())
     }
 
-    /// Counts a failed-login budget for an existing account across every
+    /// Counts a failed-login budget for one account or unknown name across every
     /// address, so rotating clients cannot guess one password forever. An
     /// address bucket that already signed in as this account (or a request
     /// carrying its live session) is neither counted nor blocked, so an
@@ -470,6 +478,14 @@ mod tests {
         let known = limits.known.lock().unwrap();
         assert_eq!(known["user-3"].len(), KNOWN_BUCKETS_PER_NAME);
         assert!(!known["user-3"].contains(&ip("192.0.2.0")));
+    }
+
+    #[test]
+    fn unknown_names_share_a_bounded_set_of_keys() {
+        let keys: std::collections::HashSet<_> = (0..200_000)
+            .map(|n| unknown_name(&format!("user{n}")))
+            .collect();
+        assert!((50_000..=65_536).contains(&keys.len()), "{}", keys.len());
     }
 
     #[test]

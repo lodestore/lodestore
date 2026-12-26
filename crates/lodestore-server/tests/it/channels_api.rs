@@ -769,6 +769,56 @@ async fn channels_api_email_default_recipient() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channels_api_email_goes_to_an_enabled_admin() {
+    use lodestore_server::auth::account::admin_email;
+
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let run = async |sql: &str| {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+        };
+        let recipient = async || admin_email(ts.state()).await.unwrap();
+        // All older than the bootstrap admin, who has no address.
+        run(
+            "INSERT INTO admin_users (id, username, password_hash, role, created_at, email) VALUES \
+             ('v', 'vic', '', 'viewer', 1, 'vic@example.com'), \
+             ('a', 'ann', '', 'admin', 2, 'ann@example.com'), \
+             ('b', 'bea', '', 'admin', 3, 'bea@example.com')",
+        )
+        .await;
+        assert_eq!(
+            recipient().await.as_deref(),
+            Some("ann@example.com"),
+            "[{name}]"
+        );
+        run("UPDATE admin_users SET disabled_at = 1 WHERE username = 'ann'").await;
+        assert_eq!(
+            recipient().await.as_deref(),
+            Some("bea@example.com"),
+            "[{name}]"
+        );
+        for none in ["NULL", "''"] {
+            run(&format!(
+                "UPDATE admin_users SET disabled_at = NULL, email = {none} WHERE username = 'ann'"
+            ))
+            .await;
+            assert_eq!(
+                recipient().await.as_deref(),
+                Some("bea@example.com"),
+                "[{name}] {none}"
+            );
+        }
+        run("UPDATE admin_users SET email = NULL WHERE role = 'admin'").await;
+        assert_eq!(recipient().await, None, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn channels_api_thresholds() {
     const URL: &str = "/api/v1/notifications/thresholds";
     for backend in backends() {

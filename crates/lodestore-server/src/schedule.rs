@@ -137,7 +137,7 @@ pub async fn tick(state: &AppState, now: Timestamp) -> anyhow::Result<TickReport
     Ok(report)
 }
 
-fn fingerprint(schedule: &Schedule, compiled: &CompiledSchedule) -> String {
+pub(crate) fn fingerprint(schedule: &Schedule, compiled: &CompiledSchedule) -> String {
     format!(
         "{}|{}|{}|{}",
         schedule.cron.trim(),

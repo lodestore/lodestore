@@ -1,6 +1,12 @@
 export const user = {
 	title: "User",
 	lead: "Your administrator account.",
+	roles: {
+		admin: "Admin",
+		operator: "Operator",
+		viewer: "Viewer",
+		demo: "Demo",
+	},
 	account: {
 		title: "Account",
 		username: "Username",

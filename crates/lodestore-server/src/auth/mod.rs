@@ -22,16 +22,18 @@ use data_encoding::BASE64URL_NOPAD;
 use lodestore_format::crypto::Entropy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::any::AnyRow;
+use sqlx::{Any, AnyConnection, Row, Transaction};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use self::access::{Role, TOKEN_REFUSED, UNDECLARED};
+use self::access::{Access, Right, Role, TOKEN_REFUSED, UNDECLARED, UserRole, every_right};
 use self::limits::GuardError;
 use self::tokens::Principal;
+use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
@@ -163,6 +165,9 @@ pub struct LoginRequest {
 pub struct SessionInfo {
     pub username: String,
     pub csrf_token: String,
+    pub role: Role,
+    /// The names of the rights the role allows.
+    pub scopes: Vec<String>,
 }
 
 pub fn check_username(username: &str) -> Result<(), &'static str> {
@@ -263,11 +268,13 @@ pub async fn bootstrap_admin(state: &AppState) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("hashing the admin password: {e:?}"))??;
     sqlx::query(
-        "INSERT INTO admin_users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO admin_users (id, username, password_hash, role, created_at, joined_at) \
+         VALUES ($1, $2, $3, $4, $5, $5)",
     )
     .bind(uuid::Uuid::now_v7().to_string())
     .bind(&state.config.admin_username)
     .bind(hash)
+    .bind(UserRole::Admin.as_str())
     .bind(now_ms())
     .execute(&state.db.pool)
     .await?;
@@ -301,7 +308,7 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
     let id_hash = session_hash(cookie.value());
     let row = sqlx::query(
         "SELECT s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_seen_at, \
-             s.authenticated_at, u.username \
+             s.authenticated_at, s.demo, u.username, u.role, u.disabled_at, u.password_hash \
              FROM sessions s JOIN admin_users u ON u.id = s.user_id WHERE s.id_hash = $1",
     )
     .bind(&id_hash)
@@ -315,12 +322,15 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
     if expires_at <= now {
         return Err(ApiError::Unauthorized);
     }
+    let Some(role) = session_role(&state.config, &row)? else {
+        return Err(ApiError::Unauthorized);
+    };
     let user = AuthUser {
         id_hash: id_hash.clone(),
         user_id: row.try_get("user_id")?,
         username: row.try_get("username")?,
         csrf_token: row.try_get("csrf_token")?,
-        role: Role::of(&state.config),
+        role,
         authenticated_at: row.try_get("authenticated_at")?,
     };
     if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
@@ -338,6 +348,74 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
             .await?;
     }
     Ok(user)
+}
+
+/// The role a session acts with, read from its row joined to its user's; `None`
+/// when the session may not act at all.
+fn session_role(config: &Config, row: &AnyRow) -> Result<Option<Role>, sqlx::Error> {
+    if row.try_get::<Option<i64>, _>("disabled_at")?.is_some()
+        || row.try_get::<String, _>("password_hash")?.is_empty()
+    {
+        return Ok(None);
+    }
+    if config.demo_mode {
+        return Ok(Some(Role::Demo));
+    }
+    // A visitor's session, opened by a server in demo mode on the same database.
+    if row.try_get::<i64, _>("demo")? != 0 {
+        return Ok(None);
+    }
+    Ok(UserRole::parse(&row.try_get::<String, _>("role")?).map(Role::from))
+}
+
+/// Serialises every change of who has access. SQLite's write transaction does
+/// that by itself; PostgreSQL needs a row to lock.
+pub(crate) async fn lock_users(conn: &mut AnyConnection) -> Result<(), ApiError> {
+    let locked = sqlx::query("UPDATE settings SET value = value WHERE key = 'users_lock'")
+        .execute(conn)
+        .await?
+        .rows_affected();
+    if locked == 0 {
+        return Err(ApiError::Internal(anyhow::anyhow!(
+            "the users_lock row is missing"
+        )));
+    }
+    Ok(())
+}
+
+/// The transaction for a request that creates access, so that ending its session
+/// and creating the access cannot overlap. It holds `users_lock` and has read
+/// the session again: the access layer read it before the body arrived.
+pub(crate) async fn begin_access_change(
+    state: &AppState,
+    session: &AuthUser,
+    rights: &[Right],
+) -> Result<Transaction<'static, Any>, ApiError> {
+    let mut tx = state.db.begin_write().await?;
+    lock_users(&mut tx).await?;
+    let row = sqlx::query(
+        "SELECT s.expires_at, s.demo, u.role, u.disabled_at, u.password_hash \
+         FROM sessions s JOIN admin_users u ON u.id = s.user_id WHERE s.id_hash = $1",
+    )
+    .bind(&session.id_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    let live = row.try_get::<i64, _>("expires_at")? > now_ms();
+    let role = match session_role(&state.config, &row)? {
+        Some(role) if live => role,
+        _ => return Err(ApiError::Unauthorized),
+    };
+    let current = AuthUser {
+        role,
+        ..session.clone()
+    };
+    let current = Principal::Session(current);
+    // `Needs` with several rights asks for any one of them; here every one is needed.
+    for &right in rights {
+        Access::Needs(vec![right]).check(&current)?;
+    }
+    Ok(tx)
 }
 
 fn check_csrf(parts: &Parts, user: &AuthUser, public_url: &str) -> Result<(), ApiError> {
@@ -387,14 +465,14 @@ fn origin_allowed(origin: &str, host: Option<&str>, public_url: &str) -> bool {
 }
 
 /// Records a new session for `user_id` and returns the cookie value.
-/// `None` when the account no longer has `password_hash`, so a sign-in that
-/// verified a password which was changed meanwhile gets no session.
+/// `None` when the account is disabled or no longer has `password_hash`, so a
+/// sign-in that verified a password which was changed meanwhile gets no session.
 pub async fn insert_session(
     state: &AppState,
     user_id: &str,
     password_hash: &str,
 ) -> Result<Option<String>, ApiError> {
-    insert_session_for(state, user_id, password_hash, SESSION_LIFETIME, None).await
+    insert_session_for(state, user_id, password_hash, SESSION_LIFETIME, None, false).await
 }
 
 pub(crate) async fn insert_session_for(
@@ -403,23 +481,54 @@ pub(crate) async fn insert_session_for(
     password_hash: &str,
     lifetime: Duration,
     authenticated_at: Option<i64>,
+    demo: bool,
 ) -> Result<Option<String>, ApiError> {
+    let now = now_ms();
+    let mut tx = state.db.begin_write().await?;
+    // The first statement, so that it holds the user's row: a disable or a reset running
+    // now is either seen here, or its `DELETE FROM sessions` sees the new session.
+    let current = sqlx::query(
+        "UPDATE admin_users SET last_sign_in_at = COALESCE($1, last_sign_in_at) \
+         WHERE id = $2 AND password_hash = $3 AND disabled_at IS NULL",
+    )
+    .bind((!demo).then_some(now))
+    .bind(user_id)
+    .bind(password_hash)
+    .execute(&mut *tx)
+    .await?;
+    if current.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let cookie_value =
+        insert_session_row(&mut tx, user_id, lifetime, authenticated_at, demo).await?;
+    tx.commit().await?;
+    Ok(Some(cookie_value))
+}
+
+/// Writes a session row on the caller's transaction and returns its cookie value.
+pub(crate) async fn insert_session_row(
+    conn: &mut AnyConnection,
+    user_id: &str,
+    lifetime: Duration,
+    authenticated_at: Option<i64>,
+    demo: bool,
+) -> Result<String, ApiError> {
     let cookie_value = random_token();
     let now = now_ms();
-    let inserted = sqlx::query(
-        "INSERT INTO sessions (id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, authenticated_at) \
-         SELECT $1, $2, $3, $4, $5, $4, $7 FROM admin_users WHERE id = $2 AND password_hash = $6",
+    sqlx::query(
+        "INSERT INTO sessions (id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, \
+         authenticated_at, demo) VALUES ($1, $2, $3, $4, $5, $4, $6, $7)",
     )
     .bind(session_hash(&cookie_value))
     .bind(user_id)
     .bind(random_token())
     .bind(now)
     .bind(now + i64::try_from(lifetime.as_millis()).unwrap_or(i64::MAX / 2))
-    .bind(password_hash)
     .bind(authenticated_at)
-    .execute(&state.db.pool)
+    .bind(i64::from(demo))
+    .execute(conn)
     .await?;
-    Ok((inserted.rows_affected() > 0).then_some(cookie_value))
+    Ok(cookie_value)
 }
 
 pub(crate) async fn start_session(
@@ -435,6 +544,7 @@ pub(crate) async fn start_session(
         password_hash,
         SESSION_LIFETIME,
         Some(now_ms()),
+        false,
     )
     .await
 }
@@ -446,12 +556,27 @@ pub(crate) async fn start_session_for(
     password_hash: &str,
     lifetime: Duration,
     authenticated_at: Option<i64>,
+    demo: bool,
 ) -> Result<CookieJar, ApiError> {
-    let cookie_value =
-        insert_session_for(state, user_id, password_hash, lifetime, authenticated_at)
-            .await?
-            .ok_or(ApiError::Unauthorized)?;
-    let cookie = Cookie::build((SESSION_COOKIE, cookie_value))
+    let cookie_value = insert_session_for(
+        state,
+        user_id,
+        password_hash,
+        lifetime,
+        authenticated_at,
+        demo,
+    )
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    Ok(jar.add(session_cookie(state, cookie_value, lifetime)))
+}
+
+pub(crate) fn session_cookie(
+    state: &AppState,
+    value: String,
+    lifetime: Duration,
+) -> Cookie<'static> {
+    Cookie::build((SESSION_COOKIE, value))
         .http_only(true)
         .same_site(SameSite::Strict)
         .secure(state.config.public_url.starts_with("https://"))
@@ -459,8 +584,7 @@ pub(crate) async fn start_session_for(
         .max_age(time::Duration::seconds(
             i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX / 2),
         ))
-        .build();
-    Ok(jar.add(cookie))
+        .build()
 }
 
 async fn live_session(
@@ -473,7 +597,8 @@ async fn live_session(
     };
     let id_hash = session_hash(cookie.value());
     let live = sqlx::query(
-        "SELECT 1 FROM sessions WHERE id_hash = $1 AND user_id = $2 AND expires_at > $3",
+        "SELECT 1 FROM sessions WHERE id_hash = $1 AND user_id = $2 AND expires_at > $3 \
+         AND demo = 0",
     )
     .bind(&id_hash)
     .bind(user_id)
@@ -526,10 +651,14 @@ async fn login(
     if admin_count(&state).await? == 0 {
         return Err(ApiError::SetupRequired.into());
     }
-    let user = sqlx::query("SELECT id, password_hash FROM admin_users WHERE username = $1")
-        .bind(&req.username)
-        .fetch_optional(&state.db.pool)
-        .await?;
+    // A disabled account and one without a password are answered like an unknown name.
+    let user = sqlx::query(
+        "SELECT id, password_hash FROM admin_users \
+         WHERE username = $1 AND disabled_at IS NULL AND password_hash <> ''",
+    )
+    .bind(&req.username)
+    .fetch_optional(&state.db.pool)
+    .await?;
     let (user_id, stored) = match user {
         Some(row) => (
             Some(row.try_get::<String, _>("id")?),
@@ -537,15 +666,19 @@ async fn login(
         ),
         None => (None, None),
     };
-    let mut name_counted = false;
-    let mut session = None;
-    if let Some(id) = &user_id {
-        session = live_session(&state, &jar, id).await?;
-        name_counted = state
-            .auth
-            .limits
-            .check_login_name(client, id, session.is_some())?;
-    }
+    let session = match &user_id {
+        Some(id) => live_session(&state, &jar, id).await?,
+        None => None,
+    };
+    // A name nobody can sign in with has the same limit, or the 429 would tell it apart.
+    let name_key = match &user_id {
+        Some(id) => id.clone(),
+        None => limits::unknown_name(&req.username),
+    };
+    let name_counted = state
+        .auth
+        .limits
+        .check_login_name(client, &name_key, session.is_some())?;
     let password = req.password;
     let verified = stored.clone();
     let judged = state
@@ -560,9 +693,7 @@ async fn login(
         Ok(ok) => ok,
         Err(busy) => {
             state.auth.limits.login_released(client, &req.username);
-            if let Some(id) = &user_id {
-                state.auth.limits.name_released(id, name_counted);
-            }
+            state.auth.limits.name_released(&name_key, name_counted);
             return Err(busy);
         }
     };
@@ -624,9 +755,15 @@ async fn logout(
     )
 )]
 async fn session(AnySession(user): AnySession) -> Json<SessionInfo> {
+    let scopes = every_right()
+        .filter(|&right| user.role.allows(right))
+        .map(|right| right.as_str().to_string())
+        .collect();
     Json(SessionInfo {
         username: user.username,
         csrf_token: user.csrf_token,
+        role: user.role,
+        scopes,
     })
 }
 

@@ -407,7 +407,7 @@ pub struct ServerRestoreArgs {
     /// Confirm --in-place
     #[arg(long)]
     pub yes: bool,
-    /// What to do with a file that already exists
+    /// What to do with a file that already exists; overwrite-changed needs the restore:in-place scope
     #[arg(long, value_enum, default_value = "overwrite-changed")]
     pub conflict: ConflictArg,
     /// Do not restore file owners, setuid/setgid bits or file capabilities

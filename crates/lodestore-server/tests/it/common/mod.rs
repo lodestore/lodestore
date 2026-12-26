@@ -17,6 +17,7 @@ use lodestore_format::keys::KdfCost;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::store::LocalFsStore;
 use lodestore_server::config::{Config, GrpcConfig, NotificationsConfig, Secret};
+use lodestore_server::db::Dialect;
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation, create_repository};
 use lodestore_server::state::AppState;
 use lodestore_server::{Listeners, ServerHandle, serve};
@@ -203,6 +204,105 @@ impl TestServer {
         Api::login(&self.rest_url(), "admin", ADMIN_PASSWORD).await
     }
 
+    /// A signed-in user with `role` and the administrator's password.
+    pub async fn user(&self, name: &str, role: &str) -> Api {
+        sqlx::query(
+            "INSERT INTO admin_users (id, username, password_hash, role, created_at, joined_at) \
+             SELECT $1, $2, password_hash, $3, $4, $4 FROM admin_users WHERE username = 'admin'",
+        )
+        .bind(format!("user-{name}"))
+        .bind(name)
+        .bind(role)
+        .bind(lodestore_server::db::now_ms())
+        .execute(&self.state().db.pool)
+        .await
+        .expect("adding a user");
+        Api::login(&self.rest_url(), name, ADMIN_PASSWORD).await
+    }
+
+    pub async fn set_role(&self, name: &str, role: &str) {
+        let changed = sqlx::query("UPDATE admin_users SET role = $1 WHERE username = $2")
+            .bind(role)
+            .bind(name)
+            .execute(&self.state().db.pool)
+            .await
+            .expect("changing a role")
+            .rows_affected();
+        assert_eq!(changed, 1, "no user {name}");
+    }
+
+    /// Runs `request` while another transaction holds `users_lock`, applies `change_sql` in
+    /// that transaction and returns the answer the request gets after the commit.
+    // On SQLite this proves only the answer after the change, not that the handler waits.
+    pub async fn while_users_are_locked(
+        &self,
+        request: impl Future<Output = reqwest::Response>,
+        change_sql: &str,
+    ) -> reqwest::Response {
+        let db = &self.state().db;
+        let mut holder = db.begin_write().await.expect("the holding transaction");
+        let pid: Option<i32> = match db.dialect {
+            Dialect::Sqlite => None,
+            Dialect::Postgres => Some(
+                sqlx::query("SELECT pg_backend_pid() AS pid")
+                    .fetch_one(&mut *holder)
+                    .await
+                    .and_then(|row| row.try_get("pid"))
+                    .expect("the holder's backend pid"),
+            ),
+        };
+        let locked = sqlx::query("UPDATE settings SET value = value WHERE key = 'users_lock'")
+            .execute(&mut *holder)
+            .await
+            .expect("taking users_lock")
+            .rows_affected();
+        assert_eq!(locked, 1, "the users_lock row is missing");
+
+        let waiting = async {
+            let Some(pid) = pid else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return;
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let blocked: i64 = sqlx::query(
+                    "SELECT COUNT(*) AS n FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(pid)
+                .fetch_one(&db.pool)
+                .await
+                .and_then(|row| row.try_get("n"))
+                .expect("reading pg_stat_activity");
+                if blocked > 0 {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no backend waits for users_lock");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::pin!(request);
+        let early = tokio::select! {
+            response = &mut request => Some(response),
+            () = waiting => None,
+        };
+        if let (Some(_), Some(response)) = (pid, &early) {
+            panic!(
+                "the request finished without waiting for users_lock: {}",
+                response.status()
+            );
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(change_sql.to_string()))
+            .execute(&mut *holder)
+            .await
+            .expect("the change made under the lock");
+        holder.commit().await.expect("releasing users_lock");
+        match early {
+            Some(response) => response,
+            None => request.await,
+        }
+    }
+
     pub async fn issue_token(&self, scopes: &[&str]) -> String {
         let response = self
             .api()
@@ -354,7 +454,14 @@ impl Api {
             .to_str()
             .unwrap()
             .to_string();
-        let cookie = set_cookie.split(';').next().unwrap().to_string();
+        let cookie = set_cookie.split(';').next().unwrap();
+        Api::with_cookie(base, cookie).await
+    }
+
+    /// The client of a session cookie that was already issued.
+    pub async fn with_cookie(base: &str, cookie: &str) -> Api {
+        let client = reqwest::Client::new();
+        let cookie = cookie.to_string();
         let session: Value = client
             .get(format!("{base}/api/v1/auth/session"))
             .header("cookie", &cookie)

@@ -2,7 +2,7 @@ use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::{Api, TestServer, backends, bearer_client};
+use common::{ADMIN_PASSWORD, Api, TestServer, backends, bearer_client};
 use data_encoding::BASE64URL_NOPAD;
 use lodestore_agent::{EnrollArgs, NetOptions};
 use lodestore_format::index::hex32;
@@ -1023,6 +1023,294 @@ async fn tokens_accept_restore_scopes_by_source_type() {
             assert!(got.contains(&scope), "{scope} missing [{}]", backend.name());
         }
         assert_eq!(got.len(), 4);
+        ts.stop().await;
+    }
+}
+
+async fn issue_with(api: &Api, scopes: &[&str]) -> Client {
+    let created = create(api, "ci", scopes, Value::Null).await;
+    bearer_client(created["token"].as_str().unwrap())
+}
+
+async fn refused(client: &Client, base: &str, method: &str, path: &str) -> String {
+    let response = send(client, base, method, path).await;
+    assert_eq!(response.status(), 403, "{method} {path}");
+    error_of(response).await.1
+}
+
+async fn run_sql(ts: &TestServer, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+async fn used_tokens(ts: &TestServer) -> i64 {
+    sqlx::query("SELECT COUNT(*) AS n FROM api_tokens WHERE last_used_at IS NOT NULL")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_never_exceed_the_role_of_their_owner() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let api = ts.api().await;
+        let every: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
+        let all = issue_with(&api, &every).await;
+        let narrow = issue_with(&api, &["hosts:read"]).await;
+        assert_eq!(
+            refused(&narrow, &base, "GET", "/api/v1/policies").await,
+            "The token needs the policies:read scope.",
+            "[{name}]"
+        );
+
+        ts.set_role("admin", "viewer").await;
+        assert_eq!(
+            refused(&all, &base, "POST", "/api/v1/downloads").await,
+            "The role of the token's owner does not include the restore:download scope.",
+            "[{name}]"
+        );
+        assert_eq!(used_tokens(&ts).await, 0, "[{name}] a refusal is not a use");
+        let hosts = send(&all, &base, "GET", "/api/v1/hosts").await;
+        assert_eq!(hosts.status(), 200, "[{name}]");
+
+        ts.set_role("admin", "operator").await;
+        let download = send(&all, &base, "POST", "/api/v1/downloads").await;
+        assert_eq!(download.status(), 422, "[{name}] past the scope check");
+        assert_eq!(
+            refused(&all, &base, "DELETE", "/api/v1/snapshots/x").await,
+            "The role of the token's owner does not include the snapshots:delete scope.",
+            "[{name}]"
+        );
+        assert_eq!(
+            refused(&narrow, &base, "DELETE", "/api/v1/snapshots/x").await,
+            "The token needs the snapshots:delete scope.",
+            "[{name}]"
+        );
+
+        ts.set_role("admin", "admin").await;
+        assert_eq!(
+            refused(&narrow, &base, "GET", "/api/v1/policies").await,
+            "The token needs the policies:read scope.",
+            "[{name}] a promotion adds nothing"
+        );
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_of_a_disabled_owner_stop_and_resume() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let client = issue_with(&ts.api().await, &["hosts:read"]).await;
+        let status = async || {
+            let response = send(&client, &base, "GET", "/api/v1/hosts").await;
+            response.status().as_u16()
+        };
+
+        run_sql(&ts, "UPDATE admin_users SET disabled_at = 1").await;
+        assert_eq!(status().await, 401, "[{name}] disabled");
+        assert_eq!(used_tokens(&ts).await, 0, "[{name}] a 401 is not a use");
+        run_sql(&ts, "UPDATE admin_users SET disabled_at = NULL").await;
+        assert_eq!(status().await, 200, "[{name}] enabled again");
+
+        run_sql(&ts, "UPDATE admin_users SET password_hash = ''").await;
+        assert_eq!(status().await, 200, "[{name}] awaiting a password reset");
+
+        run_sql(&ts, "UPDATE admin_users SET role = 'root'").await;
+        assert_eq!(status().await, 401, "[{name}] unknown role");
+        run_sql(&ts, "UPDATE admin_users SET role = 'admin'").await;
+
+        run_sql(&ts, "UPDATE api_tokens SET owner_user_id = 'gone'").await;
+        assert_eq!(status().await, 401, "[{name}] no such owner");
+        run_sql(&ts, "UPDATE api_tokens SET owner_user_id = NULL").await;
+        assert_eq!(status().await, 401, "[{name}] no owner");
+        ts.stop().await;
+    }
+}
+
+fn one_scope(scope: &str) -> Value {
+    json!({ "name": "ci", "scopes": [scope], "expires_in_days": null })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_beyond_the_role_cannot_be_issued() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let viewer = ts.user("vic", "viewer").await;
+        age_sessions(&ts, 16).await;
+
+        let beyond = viewer
+            .post("/api/v1/tokens", &one_scope("restore:download"))
+            .await;
+        assert_eq!(beyond.status(), 403, "[{name}]");
+        assert_eq!(
+            error_of(beyond).await,
+            (
+                "forbidden".to_string(),
+                "Your role does not include the restore:download scope, needed to issue a token with it."
+                    .to_string()
+            ),
+            "[{name}]"
+        );
+        assert_eq!(token_rows(&ts).await, 0, "[{name}]");
+
+        let stale = viewer
+            .post("/api/v1/tokens", &one_scope("hosts:read"))
+            .await;
+        assert_eq!(stale.status(), 403, "[{name}]");
+        assert_eq!(error_of(stale).await.0, "step_up_required", "[{name}]");
+        let entered = viewer
+            .post(
+                "/api/v1/auth/step-up",
+                &json!({ "password": ADMIN_PASSWORD }),
+            )
+            .await;
+        assert_eq!(entered.status(), 204, "[{name}]");
+        let created = create(&viewer, "ci", &["hosts:read"], Value::Null).await;
+        assert_eq!(created["item"]["owner"]["username"], "vic", "[{name}]");
+        assert_eq!(created["item"]["effective_scopes"], json!(["hosts:read"]));
+        ts.stop().await;
+    }
+}
+
+async fn revoke(api: &Api, id: &str) -> (u16, String) {
+    let response = api
+        .post(&format!("/api/v1/tokens/{id}/revoke"), &json!({}))
+        .await;
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap())
+}
+
+fn names(tokens: &[Value]) -> BTreeSet<&str> {
+    tokens.iter().map(|t| t["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_are_listed_and_revoked_by_their_owner() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let admin = ts.api().await;
+        let operator = ts.user("olga", "operator").await;
+        let viewer = ts.user("vic", "viewer").await;
+        create(&admin, "of-admin", &["hosts:read"], Value::Null).await;
+        create(
+            &operator,
+            "of-operator",
+            &["hosts:read", "jobs:run"],
+            Value::Null,
+        )
+        .await;
+        let theirs = create(&viewer, "of-viewer", &["hosts:read"], Value::Null).await;
+        let token = bearer_client(theirs["token"].as_str().unwrap());
+        let id = theirs["item"]["id"].as_str().unwrap();
+
+        for (api, own) in [
+            (&admin, "of-admin"),
+            (&operator, "of-operator"),
+            (&viewer, "of-viewer"),
+        ] {
+            assert_eq!(names(&list(api, "").await), [own].into(), "[{name}]");
+        }
+        let all = list(&admin, "?owner=all&state=active").await;
+        assert_eq!(
+            names(&all),
+            ["of-admin", "of-operator", "of-viewer"].into(),
+            "[{name}]"
+        );
+        let of_viewer = all.iter().find(|t| t["name"] == "of-viewer").unwrap();
+        assert_eq!(
+            of_viewer["owner"],
+            json!({ "id": "user-vic", "username": "vic", "role": "viewer", "disabled": false }),
+            "[{name}]"
+        );
+        let refused = operator.get("/api/v1/tokens?owner=all").await;
+        assert_eq!(refused.status(), 403, "[{name}]");
+        assert_eq!(
+            error_of(refused).await.1,
+            "Your role does not include the users:read scope, needed to list the tokens of other users.",
+            "[{name}]"
+        );
+        let unknown_filter = admin.get("/api/v1/tokens?owner=vic").await;
+        assert_eq!(unknown_filter.status(), 400, "[{name}]");
+
+        let foreign = revoke(&operator, id).await;
+        assert_eq!(foreign.0, 404, "[{name}]");
+        assert_eq!(
+            foreign,
+            revoke(&operator, "no-such-token").await,
+            "[{name}]"
+        );
+        let hosts = send(&token, &base, "GET", "/api/v1/hosts").await;
+        assert_eq!(hosts.status(), 200, "[{name}]");
+        assert_eq!(revoke(&admin, id).await.0, 204, "[{name}]");
+        let hosts = send(&token, &base, "GET", "/api/v1/hosts").await;
+        assert_eq!(hosts.status(), 401, "[{name}]");
+        assert_eq!(revoke(&viewer, id).await.0, 204, "[{name}] own, again");
+
+        ts.set_role("olga", "viewer").await;
+        let narrowed = list(&operator, "").await;
+        assert_eq!(narrowed[0]["scopes"], json!(["hosts:read", "jobs:run"]));
+        assert_eq!(narrowed[0]["effective_scopes"], json!(["hosts:read"]));
+        run_sql(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'olga'",
+        )
+        .await;
+        let of_disabled = list(&admin, "?owner=all").await;
+        let of_disabled = of_disabled
+            .iter()
+            .find(|t| t["name"] == "of-operator")
+            .unwrap();
+        assert_eq!(of_disabled["owner"]["disabled"], true, "[{name}]");
+        assert_eq!(of_disabled["effective_scopes"], json!([]), "[{name}]");
+
+        run_sql(&ts, "DELETE FROM sessions WHERE user_id = 'user-vic'").await;
+        run_sql(&ts, "DELETE FROM admin_users WHERE username = 'vic'").await;
+        let orphaned = list(&admin, "?owner=all&state=revoked").await;
+        assert_eq!(names(&orphaned), ["of-viewer"].into(), "[{name}]");
+        assert!(orphaned[0]["owner"].is_null(), "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_malformed_row_is_listed_without_scopes() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let api = ts.api().await;
+        let created = create(&api, "ci", &["hosts:read"], Value::Null).await;
+        let client = bearer_client(created["token"].as_str().unwrap());
+
+        for stored in ["{", "", "null", r#""hosts:read""#, r#"{"a":1}"#, "[1]"] {
+            sqlx::query("UPDATE api_tokens SET scopes_json = $1")
+                .bind(stored)
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+            let listed = list(&api, "").await;
+            assert_eq!(listed[0]["scopes"], json!([]), "[{name}] {stored:?}");
+            let status = send(&client, &base, "GET", "/api/v1/hosts")
+                .await
+                .status()
+                .as_u16();
+            assert!([401, 403].contains(&status), "[{name}] {stored:?} {status}");
+        }
+        let id = created["item"]["id"].as_str().unwrap();
+        assert_eq!(revoke(&api, id).await.0, 204, "[{name}]");
         ts.stop().await;
     }
 }

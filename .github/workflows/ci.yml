@@ -71,6 +71,19 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: lodestore
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 1g
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -92,6 +105,11 @@ jobs:
         run: |
           cargo nextest run --workspace --profile ci --no-fail-fast 2>&1 | tee nextest.log
           grep -E '^ +FLAKY' nextest.log >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Run the access tests on PostgreSQL
+        env:
+          LODESTORE_TEST_POSTGRES_URL: postgres://postgres:lodestore@127.0.0.1:5432/postgres
+          LODESTORE_TEST_REQUIRE_POSTGRES: "1"
+        run: cargo nextest run --workspace --profile ci --no-fail-fast -E 'package(lodestore-server) & test(/^(access|account|auth|demo_mode|enroll|token_upgrade|tokens)::/)'
       - name: Run the compromised-agent suite
         shell: bash
         run: cargo nextest run --workspace --profile adversarial --no-fail-fast

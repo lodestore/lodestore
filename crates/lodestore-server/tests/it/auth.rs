@@ -383,6 +383,47 @@ async fn auth_login_failures_lock_out_only_their_own_client_and_user() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_limit_of_a_name_tells_no_account_apart() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| {
+            c.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+        })
+        .await;
+        ts.user("otto", "operator").await;
+        let visitor = ts.user("vera", "viewer").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'otto'",
+        )
+        .await;
+        execute(&ts, "UPDATE sessions SET demo = 1").await;
+        let client = Client::new();
+        let url = format!("{}/api/v1/auth/login", ts.rest_url());
+        for (username, cookie) in [
+            ("admin", ""),
+            ("otto", ""),
+            ("nobody", ""),
+            ("vera", visitor.cookie()),
+        ] {
+            for n in 0..=60 {
+                let response = client
+                    .post(&url)
+                    .header("x-forwarded-for", format!("198.51.100.{n}"))
+                    .header("cookie", cookie)
+                    .json(&json!({ "username": username, "password": "wrong password" }))
+                    .send()
+                    .await
+                    .unwrap();
+                let expected = if n < 60 { 401 } else { 429 };
+                assert_eq!(response.status(), expected, "[{name}] {username} {n}");
+            }
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auth_sessions_are_purged_and_capped() {
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
@@ -454,6 +495,282 @@ async fn api_sets_security_headers() {
             .contains("frame-ancestors 'none'")
     );
     ts.stop().await;
+}
+
+async fn session_of(api: &common::Api) -> Value {
+    let response = api.get("/api/v1/auth/session").await;
+    assert_eq!(response.status(), 200);
+    response.json().await.expect("session body")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_session_is_held_to_its_role() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.user("vera", "viewer").await;
+
+        assert_eq!(api.get("/api/v1/hosts").await.status(), 200, "[{name}]");
+        let channels = api.get("/api/v1/notifications/channels").await;
+        assert_eq!(channels.status(), 403, "[{name}]");
+        let channels: Value = channels.json().await.unwrap();
+        assert_eq!(channels["code"], "forbidden", "[{name}]");
+        assert_eq!(
+            channels["message"], "Your role does not include the settings:read scope.",
+            "[{name}]"
+        );
+
+        let viewer = session_of(&api).await;
+        assert_eq!(viewer["role"], "viewer", "[{name}]");
+        assert_eq!(viewer["scopes"].as_array().unwrap().len(), 8, "[{name}]");
+
+        ts.set_role("vera", "operator").await;
+        let operator = session_of(&api).await;
+        assert_eq!(operator["role"], "operator", "[{name}]");
+        assert_eq!(operator["scopes"].as_array().unwrap().len(), 16, "[{name}]");
+
+        ts.set_role("vera", "viewer").await;
+        let again = session_of(&api).await;
+        assert_eq!(again["scopes"], viewer["scopes"], "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// Status and body of a sign-in.
+async fn try_login(base: &str, username: &str, password: &str) -> (u16, Vec<u8>) {
+    let body = json!({ "username": username, "password": password });
+    let response = post(&Client::new(), base, "/api/v1/auth/login", body).await;
+    let status = response.status().as_u16();
+    (status, response.bytes().await.expect("a body").to_vec())
+}
+
+async fn execute(ts: &TestServer, sql: &'static str) {
+    sqlx::query(sql).execute(&ts.state().db.pool).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disabled_or_invited_account_is_answered_like_an_unknown_one() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let disabled = ts.user("otto", "operator").await;
+        let invited = ts.user("ines", "viewer").await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE username = 'otto'",
+        )
+        .await;
+        execute(
+            &ts,
+            "UPDATE admin_users SET password_hash = '' WHERE username = 'ines'",
+        )
+        .await;
+
+        for (who, api) in [("disabled", disabled), ("without a password", invited)] {
+            let live = api.get("/api/v1/auth/session").await;
+            assert_eq!(live.status(), 401, "[{name}] a live session, {who}");
+        }
+
+        let unknown = try_login(&base, "nobody", common::ADMIN_PASSWORD).await;
+        assert_eq!(unknown.0, 401, "[{name}]");
+        for (username, password) in [
+            ("otto", common::ADMIN_PASSWORD),
+            ("ines", ""),
+            ("ines", common::ADMIN_PASSWORD),
+            ("ines", "4cbb0a6f9d2e81c7"),
+        ] {
+            let refused = try_login(&base, username, password).await;
+            assert_eq!(refused, unknown, "[{name}] {username} {password:?}");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_without_a_known_role_opens_nothing() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.user("rolf", "admin").await;
+        for (role, status) in [("", 401), ("root", 401), ("demo", 401), ("viewer", 200)] {
+            ts.set_role("rolf", role).await;
+            let session = api.get("/api/v1/auth/session").await;
+            assert_eq!(session.status(), status, "[{name}] {role:?}");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_cannot_outrun_a_disable_or_a_reset() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let db = &ts.state().db;
+        let row = sqlx::query("SELECT id, password_hash FROM admin_users")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let (id, hash): (String, String) = (row.get("id"), row.get("password_hash"));
+        let sign_in = || lodestore_server::auth::insert_session(ts.state(), &id, &hash);
+        let store_hash = |stored: &str| {
+            sqlx::query("UPDATE admin_users SET password_hash = $1")
+                .bind(stored.to_string())
+                .execute(&db.pool)
+        };
+
+        for changed in ["another hash", ""] {
+            store_hash(changed).await.unwrap();
+            assert!(sign_in().await.unwrap().is_none(), "[{name}] {changed:?}");
+        }
+        store_hash(&hash).await.unwrap();
+        execute(&ts, "UPDATE admin_users SET disabled_at = 1").await;
+        assert!(sign_in().await.unwrap().is_none(), "[{name}] disabled");
+
+        let end_access = |change: &'static str| async move {
+            let mut tx = db.begin_write().await.unwrap();
+            for sql in [change, "DELETE FROM sessions"] {
+                sqlx::query(sql).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        };
+        for round in 0..100 {
+            execute(&ts, "UPDATE admin_users SET disabled_at = NULL").await;
+            store_hash(&hash).await.unwrap();
+            let change = if round % 4 < 2 {
+                "UPDATE admin_users SET disabled_at = 1"
+            } else {
+                "UPDATE admin_users SET password_hash = ''"
+            };
+            // Each of the two goes first every other round.
+            if round % 2 == 0 {
+                tokio::join!(sign_in(), end_access(change)).0.unwrap();
+            } else {
+                tokio::join!(end_access(change), sign_in()).1.unwrap();
+            }
+            let left: i64 = sqlx::query("SELECT COUNT(*) AS n FROM sessions")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+                .get("n");
+            assert_eq!(left, 0, "[{name}] round {round}: {change}");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_session_creates_no_token() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let repo = ts.create_local_repository("main").await;
+        let token = json!({ "name": "late", "scopes": ["hosts:read"], "expires_in_days": null });
+        let join = json!({ "repository_id": repo, "labels": [] });
+        let paths = [("/api/v1/tokens", &token), ("/api/v1/join-tokens", &join)];
+        let count = |table: &'static str| {
+            let pool = &ts.state().db.pool;
+            async move {
+                let sql = format!("SELECT COUNT(*) AS n FROM {table}");
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+                    .get::<i64, _>("n")
+            }
+        };
+        let mut users = 0;
+        let mut admin = async || {
+            users += 1;
+            let username = format!("u{users}");
+            let api = ts.user(&username, "admin").await;
+            (api, format!("user-{username}"))
+        };
+
+        for (path, body) in paths {
+            for change in [
+                "DELETE FROM sessions WHERE user_id = 'ID'",
+                "UPDATE admin_users SET disabled_at = 1 WHERE id = 'ID'",
+            ] {
+                let (api, id) = admin().await;
+                let change = change.replace("ID", &id);
+                let response = ts
+                    .while_users_are_locked(api.post(path, body), &change)
+                    .await;
+                assert_eq!(response.status(), 401, "[{name}] {path}: {change}");
+            }
+        }
+
+        let (api, id) = admin().await;
+        let demote = format!("UPDATE admin_users SET role = 'viewer' WHERE id = '{id}'");
+        let response = ts
+            .while_users_are_locked(api.post("/api/v1/join-tokens", &join), &demote)
+            .await;
+        assert_eq!(response.status(), 403, "[{name}]");
+        let refused: Value = response.json().await.unwrap();
+        assert_eq!(
+            refused["message"], "Your role does not include the hosts:enroll scope.",
+            "[{name}]"
+        );
+        let (api, id) = admin().await;
+        let demote = format!("UPDATE admin_users SET role = 'viewer' WHERE id = '{id}'");
+        let body =
+            json!({ "name": "late", "scopes": ["snapshots:delete"], "expires_in_days": null });
+        let response = ts
+            .while_users_are_locked(api.post("/api/v1/tokens", &body), &demote)
+            .await;
+        assert_eq!(response.status(), 403, "[{name}] a scope the role lost");
+        assert_eq!(count("api_tokens").await, 0, "[{name}]");
+        assert_eq!(count("join_tokens").await, 0, "[{name}]");
+
+        for (path, body) in paths {
+            let (api, id) = admin().await;
+            let response = ts
+                .while_users_are_locked(api.post(path, body), "SELECT 1")
+                .await;
+            assert_eq!(response.status(), 201, "[{name}] {path}");
+            let table = if path.ends_with("join-tokens") {
+                "join_tokens"
+            } else {
+                "api_tokens"
+            };
+            let sql = format!("SELECT owner_user_id FROM {table}");
+            let owner: String = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap()
+                .get("owner_user_id");
+            assert_eq!(owner, id, "[{name}] {path}");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operators_and_viewers_run_their_own_account() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        for role in ["operator", "viewer"] {
+            let api = ts.user(role, role).await;
+            let email = json!({ "email": format!("{role}@example.com") });
+            let saved = api.put("/api/v1/account", &email).await;
+            assert_eq!(saved.status(), 200, "[{name}] {role}");
+            let password = json!({ "password": common::ADMIN_PASSWORD });
+            let stepped = api.post("/api/v1/auth/step-up", &password).await;
+            assert_eq!(stepped.status(), 204, "[{name}] {role}");
+            let signed_in: Option<i64> =
+                sqlx::query("SELECT last_sign_in_at FROM admin_users WHERE username = $1")
+                    .bind(role)
+                    .fetch_one(&ts.state().db.pool)
+                    .await
+                    .unwrap()
+                    .get("last_sign_in_at");
+            assert!(signed_in.is_some(), "[{name}] {role}");
+        }
+        ts.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

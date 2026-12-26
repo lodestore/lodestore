@@ -15,11 +15,11 @@
         "tags": [
           "Account"
         ],
-        "summary": "Get the administrator's account",
+        "summary": "Get your account",
         "operationId": "get_account",
         "responses": {
           "200": {
-            "description": "The signed-in administrator",
+            "description": "The signed-in user",
             "content": {
               "application/json": {
                 "schema": {
@@ -49,8 +49,8 @@
         "tags": [
           "Account"
         ],
-        "summary": "Change the administrator's email",
-        "description": "The address is where email channels send alerts unless a channel names its own.",
+        "summary": "Change your email",
+        "description": "An email channel without recipients sends alerts to the address of the oldest enabled administrator who has one.",
         "operationId": "update_account",
         "requestBody": {
           "content": {
@@ -107,8 +107,8 @@
         "tags": [
           "Account"
         ],
-        "summary": "Change the administrator's password",
-        "description": "Every other session is signed out; the current one stays. With `revoke_tokens`, every API token is revoked and every unused join token expires. A wrong current password answers 422, not 401, so the interface does not take it for an expired session.",
+        "summary": "Change your password",
+        "description": "Every session is closed, the answer sets a new session cookie, and the CSRF token changes; read it again from `GET /auth/session`. Invitation and password reset links you created stop working. With `revoke_tokens`, your API tokens are revoked and your unused join tokens expire. A wrong current password answers 422, not 401, so the interface does not take it for an expired session.",
         "operationId": "change_password",
         "requestBody": {
           "content": {
@@ -122,7 +122,7 @@
         },
         "responses": {
           "204": {
-            "description": "The password is changed"
+            "description": "The password is changed; a new session cookie is set"
           },
           "401": {
             "description": "Not signed in",
@@ -876,7 +876,7 @@
           "Auth"
         ],
         "summary": "Enter the password again",
-        "description": "A signed-in session must have entered its password within the last 15 minutes to create an API token or a join token; to start a restore that writes in place, restores owners or targets an agent without `restore_roots_v1`; to create, update or apply policies so that hooks or retention change, retention runs more often, or what or where a policy with retention backs up changes; to delete a policy with retention, directly or by an apply prune; to change host labels so that a policy with hooks reaches the host; to delete a snapshot, mark it suspicious or clear the mark; to start a cleanup, close its backup markers, exclude a quarantined snapshot or save the cleanup settings; to start or resume an agent update; and to create or connect a repository, check or replace the agent key, replace the SFTP host key or the agents' options and accept the measured guarantee level. Otherwise those requests answer `403` `step_up_required`. A cleanup dry run or abort, and pausing, cancelling or dismissing an agent update, do not need it. This opens that window. Five wrong passwords in a row end the session.",
+        "description": "A signed-in session must have entered its password within the last 15 minutes to create an API token or a join token; to start a restore that writes in place, restores owners or targets an agent without `restore_roots_v1`; to create, update or apply policies so that hooks or retention change, or the schedule (cron, time zone, jitter or catch-up window), or what or where a policy with retention backs up, changes; to delete a policy with retention, directly or by an apply prune; to change host labels so that a policy with hooks reaches the host; to delete a snapshot, mark it suspicious or clear the mark; to start a cleanup, close its backup markers, exclude a quarantined snapshot or save the cleanup settings; to start or resume an agent update; and to create or connect a repository, check or replace the agent key, replace the SFTP host key or the agents' options and accept the measured guarantee level. Otherwise those requests answer `403` `step_up_required`. A cleanup dry run or abort, and pausing, cancelling or dismissing an agent update, do not need it. This opens that window. Five wrong passwords in a row end the session.",
         "operationId": "step_up",
         "requestBody": {
           "content": {
@@ -2006,7 +2006,7 @@
             }
           },
           "429": {
-            "description": "A policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds)",
+            "description": "A policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`",
             "content": {
               "application/json": {
                 "schema": {
@@ -2683,7 +2683,7 @@
             }
           },
           "429": {
-            "description": "This policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds)",
+            "description": "This policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`",
             "content": {
               "application/json": {
                 "schema": {
@@ -3370,7 +3370,7 @@
             }
           },
           "403": {
-            "description": "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention or a more frequent cron. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)",
+            "description": "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3442,7 +3442,7 @@
             }
           },
           "403": {
-            "description": "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, a more frequent cron, a change of source, paths, exclude, oneFileSystem, excludeCaches, repository or schedule.timezone of a policy with retention, or a --prune that deletes a policy with retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)",
+            "description": "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, any change of the schedule (cron, time zone, jitter or catch-up window) of a policy with retention, a change of source, paths, exclude, oneFileSystem, excludeCaches or repository of one, or a --prune that deletes a policy with retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3670,7 +3670,7 @@
             }
           },
           "403": {
-            "description": "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, a more frequent cron, or a change of source, paths, exclude, oneFileSystem, excludeCaches, repository or schedule.timezone of a policy with retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)",
+            "description": "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, any change of the schedule (cron, time zone, jitter or catch-up window) of a policy with retention, or a change of source, paths, exclude, oneFileSystem, excludeCaches or repository of one; removing the schedule needs no extra scope. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3900,7 +3900,7 @@
             }
           },
           "429": {
-            "description": "The policy was started on one of its hosts 6 times in the last hour (code rate_limited, Retry-After in seconds)",
+            "description": "The policy was started on one of its hosts 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`",
             "content": {
               "application/json": {
                 "schema": {
@@ -6830,7 +6830,7 @@
             }
           },
           "400": {
-            "description": "`restore_destination_root`: a restore into a new folder names `/`; `restore_in_place_not_empty`: a restore in place with `stop_if_not_empty`; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot be restored in place; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `restore_outside_roots`: the new folder is outside the folders the agent restores into; `restore_in_place_disabled`: the agent does not allow restores in place; `restore_agent_outdated`: a token cannot restore to an agent that does not check restore folders",
+            "description": "`restore_destination_root`: a restore into a new folder names `/`; `restore_in_place_not_empty`: a restore in place with `stop_if_not_empty`; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot be restored in place; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `restore_outside_roots`: the new folder is outside the folders the agent restores into; `restore_in_place_disabled`: the agent does not allow restores in place; `restore_agent_outdated`: a token, or a session without `restore:in-place`, cannot restore to an agent that does not check restore folders",
             "content": {
               "application/json": {
                 "schema": {
@@ -6840,7 +6840,7 @@
             }
           },
           "403": {
-            "description": "The token lacks `restore:host` for a new folder, or `restore:in-place` for a restore in place, with `restore_owners`, or for a whole disk image (`/`) with `overwrite_changed`, which could replace an existing disk image file; or `step_up_required`: a session restores in place, with `restore_owners`, replaces a disk image file, or restores to an agent that does not check restore folders, and the password was not entered in the last 15 minutes",
+            "description": "The token or the session lacks `restore:host` for a new folder, or `restore:in-place` for a restore in place, with `restore_owners`, or with `overwrite_changed`, for any snapshot and in a new folder too; or `step_up_required`: a session with `restore:in-place` restores in place, with `restore_owners`, replaces a disk image file, or restores to an agent that does not check restore folders, and the password was not entered in the last 15 minutes",
             "content": {
               "application/json": {
                 "schema": {
@@ -7954,6 +7954,7 @@
           "Tokens"
         ],
         "summary": "List API tokens",
+        "description": "Your own tokens. With `owner=all`, the tokens of every user.",
         "operationId": "list_tokens",
         "parameters": [
           {
@@ -7965,6 +7966,18 @@
               "enum": [
                 "active",
                 "revoked"
+              ]
+            }
+          },
+          {
+            "name": "owner",
+            "in": "query",
+            "description": "`all` lists every user's tokens and needs `users:read`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all"
               ]
             }
           }
@@ -7994,7 +8007,7 @@
             }
           },
           "403": {
-            "description": "An API token cannot hold the `tokens:read` scope",
+            "description": "An API token cannot hold the `tokens:read` scope; `owner=all` needs `users:read`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8041,7 +8054,7 @@
             }
           },
           "403": {
-            "description": "`step_up_required`: the password was not entered in the last 15 minutes",
+            "description": "`forbidden`: your role does not include a requested scope. `step_up_required`: the password was not entered in the last 15 minutes",
             "content": {
               "application/json": {
                 "schema": {
@@ -8094,7 +8107,7 @@
             "description": "The token no longer works; revoking it again changes nothing"
           },
           "404": {
-            "description": "Unknown token",
+            "description": "Unknown token, or one of another user without `users:write`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8924,7 +8937,8 @@
           "prefix",
           "scopes",
           "created_at",
-          "created_by"
+          "created_by",
+          "effective_scopes"
         ],
         "properties": {
           "created_at": {
@@ -8933,6 +8947,13 @@
           },
           "created_by": {
             "type": "string"
+          },
+          "effective_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scope"
+            },
+            "description": "What a request with the token gets now: `scopes` held to the owner's\nrole, and nothing while the owner is disabled."
           },
           "expires_at": {
             "type": [
@@ -8953,6 +8974,17 @@
           },
           "name": {
             "type": "string"
+          },
+          "owner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TokenOwner",
+                "description": "`null` when the user is gone."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "prefix": {
             "type": "string"
@@ -15066,7 +15098,7 @@
           },
           "revoke_tokens": {
             "type": "boolean",
-            "description": "Also revokes every API token and expires every unused join token.\nThe server has a single administrator, so tokens are not tied to a\nuser id and all of them go."
+            "description": "Also revokes your API tokens and expires your unused join tokens.\nThose of other users are not touched."
           }
         }
       },
@@ -16395,7 +16427,8 @@
             "description": "Must be true to restore a snapshot that nothing signed; such a snapshot cannot be restored in place."
           },
           "conflict": {
-            "$ref": "#/components/schemas/ConflictPolicyDto"
+            "$ref": "#/components/schemas/ConflictPolicyDto",
+            "description": "What to do with a file that is already there. `overwrite_changed` needs `restore:in-place`, for any snapshot and in a new folder too; without that scope send `skip_existing` or `stop_if_not_empty`."
           },
           "destination": {
             "type": "string",
@@ -16409,7 +16442,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Selected paths as base64url bytes without padding. For a disk image snapshot, `/` restores the whole image as one file NAME.img; replacing an existing file (`overwrite_changed`) needs `restore:in-place`; a disk image cannot be restored in place."
+            "description": "Selected paths as base64url bytes without padding. For a disk image snapshot, `/` restores the whole image as one file NAME.img; a disk image cannot be restored in place."
           },
           "restore_owners": {
             "type": "boolean",
@@ -16957,6 +16990,16 @@
           "running",
           "done",
           "skipped"
+        ]
+      },
+      "Role": {
+        "type": "string",
+        "description": "What a session acts with: its user's role, or a demo visitor's.",
+        "enum": [
+          "admin",
+          "operator",
+          "viewer",
+          "demo"
         ]
       },
       "Rollout": {
@@ -17543,11 +17586,23 @@
         "type": "object",
         "required": [
           "username",
-          "csrf_token"
+          "csrf_token",
+          "role",
+          "scopes"
         ],
         "properties": {
           "csrf_token": {
             "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the rights the role allows."
           },
           "username": {
             "type": "string"
@@ -18753,6 +18808,36 @@
           }
         }
       },
+      "TokenOwner": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "disabled"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRole",
+                "description": "`null` when the stored role is not one this version knows."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
       "TokenStatus": {
         "type": "string",
         "enum": [
@@ -18778,6 +18863,15 @@
             "type": "string"
           }
         }
+      },
+      "UserRole": {
+        "type": "string",
+        "description": "The roles a user can be given. `demo` is not one of them, so no row in the\ndatabase and no request can assign it.",
+        "enum": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
       },
       "ValidateRequest": {
         "type": "object",

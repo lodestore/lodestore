@@ -12,8 +12,8 @@ use utoipa::ToSchema;
 
 use super::{
     CONTENT_PURPOSE, Checked, DELETE_PURPOSE, Failure, PolicyRow, RETENTION_PURPOSE,
-    SCHEDULE_PURPOSE, all_policies, changes_retained_content, gains_hook_hosts, hooks_purpose,
-    resolve, retention_of, runs_more_often, shifts_retention_buckets,
+    SCHEDULE_PURPOSE, all_policies, changes_retained_content, changes_schedule, gains_hook_hosts,
+    hooks_purpose, resolve, retention_of, shifts_retention_buckets,
 };
 use crate::auth::tokens::{PoliciesWrite, Scope, Scoped};
 use crate::db::now_ms;
@@ -299,7 +299,7 @@ struct Plan {
     steps: Vec<Step>,
     unchanged: u64,
     retention_changed: bool,
-    schedule_faster: bool,
+    schedule_changed: bool,
     content_changed: bool,
     retention_deleted: bool,
     hooks_policies: Vec<String>,
@@ -327,7 +327,7 @@ fn plan(
     let mut updates = Vec::new();
     let mut unchanged = 0;
     let mut retention_changed = false;
-    let mut schedule_faster = false;
+    let mut schedule_changed = false;
     let mut content_changed = false;
     let mut hooks_policies = Vec::new();
     let mut wanted = BTreeSet::new();
@@ -389,8 +389,7 @@ fn plan(
         }
         retention_changed |= retention_of(&row.policy) != retention_of(&input.checked.policy)
             || shifts_retention_buckets(&row.policy, &input.checked.policy);
-        schedule_faster |= retention_of(&input.checked.policy).is_some()
-            && runs_more_often(&row.policy, &input.checked.policy);
+        schedule_changed |= changes_schedule(&row.policy, &input.checked.policy);
         content_changed |= changes_retained_content(&row.policy, &input.checked.policy);
         if gains_hook_hosts(
             Some((&row.repository_id, &row.policy)),
@@ -440,7 +439,7 @@ fn plan(
         steps,
         unchanged,
         retention_changed,
-        schedule_faster,
+        schedule_changed,
         content_changed,
         retention_deleted,
         hooks_policies,
@@ -546,7 +545,7 @@ fn spec_json(policy: &BackupPolicy) -> Result<String, ApiError> {
     request_body = ApplyRequest,
     responses(
         (status = 200, description = "The plan; applied unless dry_run is set", body = ApplyResponse),
-        (status = 403, description = "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, a more frequent cron, a change of source, paths, exclude, oneFileSystem, excludeCaches, repository or schedule.timezone of a policy with retention, or a --prune that deletes a policy with retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)", body = ErrorBody),
+        (status = 403, description = "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, any change of the schedule (cron, time zone, jitter or catch-up window) of a policy with retention, a change of source, paths, exclude, oneFileSystem, excludeCaches or repository of one, or a --prune that deletes a policy with retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)", body = ErrorBody),
         (status = 409, description = "A policy to delete has jobs in progress, or policies changed while applying", body = ErrorBody),
         (status = 422, description = "Invalid input; nothing is applied", body = ApplyErrorBody),
     )
@@ -580,7 +579,7 @@ pub async fn apply_policies(
         steps,
         unchanged,
         retention_changed,
-        schedule_faster,
+        schedule_changed,
         content_changed,
         retention_deleted,
         hooks_policies,
@@ -588,7 +587,7 @@ pub async fn apply_policies(
     if retention_changed {
         auth.require_also_or_step_up(Scope::SnapshotsDelete, RETENTION_PURPOSE)?;
     }
-    if schedule_faster {
+    if schedule_changed {
         auth.require_also_or_step_up(Scope::SnapshotsDelete, SCHEDULE_PURPOSE)?;
     }
     if content_changed {

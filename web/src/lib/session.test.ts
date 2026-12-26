@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { safeNext } from "./session";
+import { holds, safeNext } from "./session";
+
+describe("holds", () => {
+	it("answers from the session's scopes, and no before it is loaded", () => {
+		const session = {
+			username: "vera",
+			csrf_token: "c",
+			role: "viewer" as const,
+			scopes: ["hosts:read"],
+		};
+		expect(holds(session, "hosts:read")).toBe(true);
+		expect(holds(session, "repos:write")).toBe(false);
+		expect(holds(undefined, "hosts:read")).toBe(false);
+	});
+});
 
 describe("safeNext", () => {
 	it.each(["/hosts", "/hosts?tab=jobs", "/%2F/x"])("keeps %s", (next) => {

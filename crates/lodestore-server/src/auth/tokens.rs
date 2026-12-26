@@ -14,8 +14,8 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::AuthUser;
-use super::access::{Access, Right, SessionScope, TOKEN_REFUSED, UNDECLARED};
+use super::access::{Access, Right, Role, SessionScope, TOKEN_REFUSED, UNDECLARED, UserRole};
+use super::{AuthUser, begin_access_change};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -158,6 +158,8 @@ scope_markers! {
     SettingsWrite => [Right::Session(SessionScope::SettingsWrite)],
     TokensWrite => [Right::Session(SessionScope::TokensWrite)],
     HostsEnroll => [Right::Session(SessionScope::HostsEnroll)],
+    UsersRead => [Right::Session(SessionScope::UsersRead)],
+    UsersWrite => [Right::Session(SessionScope::UsersWrite)],
     TokensRead => [Right::Session(SessionScope::TokensRead)],
     RestoreWrite => [
         Right::Token(Scope::RestoreHost),
@@ -185,19 +187,26 @@ pub enum Principal {
     Token {
         id: String,
         name: String,
+        /// What it was issued with; `allows` narrows it to the owner's role.
         scopes: Vec<Scope>,
+        owner_id: String,
+        owner_role: UserRole,
     },
 }
 
 pub struct Scoped<S: ScopeName>(Principal, PhantomData<S>);
 
 impl Principal {
-    /// A session holds what its role allows, a token what it was issued with.
+    /// A session holds what its role allows, a token what it was issued with
+    /// and its owner's role still allows.
     pub fn allows(&self, right: Right) -> bool {
         match self {
             Principal::Session(user) => user.role.allows(right),
-            Principal::Token { scopes, .. } => {
+            Principal::Token {
+                scopes, owner_role, ..
+            } => {
                 matches!(right, Right::Token(scope) if scopes.contains(&scope))
+                    && Role::from(*owner_role).allows(right)
             }
         }
     }
@@ -217,12 +226,16 @@ impl<S: ScopeName> Scoped<S> {
         if self.0.allows(Right::Token(scope)) {
             return Ok(());
         }
-        let (scope, purpose) = (scope.as_str(), purpose.into());
+        let purpose = purpose.into();
+        let name = scope.as_str();
         Err(ApiError::Forbidden(match &self.0 {
             Principal::Session(_) => {
-                format!("Your role does not include the {scope} scope, needed to {purpose}.")
+                format!("Your role does not include the {name} scope, needed to {purpose}.")
             }
-            Principal::Token { .. } => format!("The token needs the {scope} scope to {purpose}."),
+            Principal::Token { scopes, .. } if scopes.contains(&scope) => format!(
+                "The role of the token's owner does not include the {name} scope, needed to {purpose}."
+            ),
+            Principal::Token { .. } => format!("The token needs the {name} scope to {purpose}."),
         }))
     }
 
@@ -274,8 +287,10 @@ pub(crate) async fn verify_token(
     }
     let now = now_ms();
     let row = sqlx::query(
-        "SELECT id, name, scopes_json, last_used_at FROM api_tokens \
-         WHERE token_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)",
+        "SELECT t.id, t.name, t.scopes_json, t.last_used_at, t.owner_user_id, u.role \
+         FROM api_tokens t JOIN admin_users u ON u.id = t.owner_user_id \
+         WHERE t.token_hash = $1 AND t.revoked_at IS NULL \
+         AND (t.expires_at IS NULL OR t.expires_at > $2) AND u.disabled_at IS NULL",
     )
     .bind(hash_secret(secret.as_bytes()))
     .bind(now)
@@ -283,10 +298,15 @@ pub(crate) async fn verify_token(
     .await?
     .ok_or(ApiError::Unauthorized)?;
     let id: String = row.try_get("id")?;
+    // An owner awaiting a password reset keeps their tokens, so no password check.
+    let owner_role = UserRole::parse(&row.try_get::<String, _>("role")?);
     let principal = Principal::Token {
+        owner_id: row.try_get("owner_user_id")?,
+        owner_role: owner_role.ok_or(ApiError::Unauthorized)?,
         id: row.try_get("id")?,
         name: row.try_get("name")?,
-        scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)?,
+        scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)
+            .map_err(|_| ApiError::Unauthorized)?,
     };
     access.check(&principal)?;
     let last_used_at: Option<i64> = row.try_get("last_used_at")?;
@@ -304,9 +324,8 @@ pub(crate) async fn verify_token(
 
 /// The scopes stored with a token. A name this version does not know, or one
 /// no token may hold, grants nothing and is not shown.
-fn parse_scopes(stored: &str) -> Result<Vec<Scope>, ApiError> {
-    let stored: Vec<serde_json::Value> =
-        serde_json::from_str(stored).map_err(|e| ApiError::Internal(e.into()))?;
+fn parse_scopes(stored: &str) -> Result<Vec<Scope>, serde_json::Error> {
+    let stored: Vec<serde_json::Value> = serde_json::from_str(stored)?;
     Ok(stored
         .into_iter()
         .filter_map(|s| serde_json::from_value(s).ok())
@@ -340,6 +359,20 @@ pub struct ApiTokenItem {
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
     pub created_by: String,
+    /// `null` when the user is gone.
+    pub owner: Option<TokenOwner>,
+    /// What a request with the token gets now: `scopes` held to the owner's
+    /// role, and nothing while the owner is disabled.
+    pub effective_scopes: Vec<Scope>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct TokenOwner {
+    pub id: String,
+    pub username: String,
+    /// `null` when the stored role is not one this version knows.
+    pub role: Option<UserRole>,
+    pub disabled: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -363,22 +396,58 @@ pub enum TokenState {
     Revoked,
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenOwners {
+    All,
+}
+
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct TokensQuery {
     #[param(inline)]
     state: Option<TokenState>,
+    /// `all` lists every user's tokens and needs `users:read`.
+    #[param(inline)]
+    owner: Option<TokenOwners>,
 }
 
-const TOKEN_SELECT: &str = "SELECT id, name, prefix, scopes_json, created_by, created_at, \
-    expires_at, last_used_at, revoked_at FROM api_tokens";
+const TOKEN_SELECT: &str = "SELECT t.id, t.name, t.prefix, t.scopes_json, t.created_by, \
+    t.created_at, t.expires_at, t.last_used_at, t.revoked_at, u.id AS owner_id, \
+    u.username AS owner_name, u.role AS owner_role, u.disabled_at AS owner_disabled_at \
+    FROM api_tokens t LEFT JOIN admin_users u ON u.id = t.owner_user_id";
 
 fn item_from_row(row: &AnyRow) -> Result<ApiTokenItem, ApiError> {
+    let id: String = row.try_get("id")?;
+    // One damaged row must not hide the list it has to be revoked from.
+    let scopes = parse_scopes(&row.try_get::<String, _>("scopes_json")?).unwrap_or_else(|_| {
+        tracing::warn!(token_id = %id, "the stored scopes of an API token cannot be read");
+        Vec::new()
+    });
+    let owner = match row.try_get::<Option<String>, _>("owner_id")? {
+        Some(owner_id) => Some(TokenOwner {
+            id: owner_id,
+            username: row.try_get("owner_name")?,
+            role: UserRole::parse(&row.try_get::<String, _>("owner_role")?),
+            disabled: row
+                .try_get::<Option<i64>, _>("owner_disabled_at")?
+                .is_some(),
+        }),
+        None => None,
+    };
+    let role = owner.as_ref().filter(|o| !o.disabled).and_then(|o| o.role);
+    let effective_scopes = scopes
+        .iter()
+        .copied()
+        .filter(|&scope| role.is_some_and(|r| Role::from(r).allows(Right::Token(scope))))
+        .collect();
     Ok(ApiTokenItem {
-        id: row.try_get("id")?,
+        id,
         name: row.try_get("name")?,
         prefix: row.try_get("prefix")?,
-        scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)?,
+        scopes,
+        owner,
+        effective_scopes,
         created_at: row.try_get("created_at")?,
         expires_at: row.try_get("expires_at")?,
         last_used_at: row.try_get("last_used_at")?,
@@ -391,28 +460,42 @@ fn item_from_row(row: &AnyRow) -> Result<ApiTokenItem, ApiError> {
     get,
     tag = "Tokens",
     summary = "List API tokens",
+    description = "Your own tokens. With `owner=all`, the tokens of every user.",
     security(("session" = ["tokens:read"], "csrf" = [])),
     path = "/api/v1/tokens",
     params(TokensQuery),
     responses(
         (status = 200, description = "Tokens, newest first; the secret is never shown again", body = Vec<ApiTokenItem>),
         (status = 401, description = "Not signed in", body = ErrorBody),
-        (status = 403, description = "An API token cannot hold the `tokens:read` scope", body = ErrorBody),
+        (status = 403, description = "An API token cannot hold the `tokens:read` scope; `owner=all` needs `users:read`", body = ErrorBody),
     )
 )]
 async fn list_tokens(
     State(state): State<AppState>,
-    _auth: Scoped<TokensRead>,
+    auth: Scoped<TokensRead>,
     Query(query): Query<TokensQuery>,
 ) -> Result<Json<Vec<ApiTokenItem>>, ApiError> {
+    let all = query.owner.is_some();
+    if all
+        && !auth
+            .principal()
+            .allows(Right::Session(SessionScope::UsersRead))
+    {
+        return Err(ApiError::Forbidden(
+            "Your role does not include the users:read scope, needed to list the tokens of other users.".into(),
+        ));
+    }
     let filter = match query.state {
         None => "",
-        Some(TokenState::Active) => " WHERE revoked_at IS NULL",
-        Some(TokenState::Revoked) => " WHERE revoked_at IS NOT NULL",
+        Some(TokenState::Active) => " AND t.revoked_at IS NULL",
+        Some(TokenState::Revoked) => " AND t.revoked_at IS NOT NULL",
     };
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "{TOKEN_SELECT}{filter} ORDER BY created_at DESC, id DESC"
+        "{TOKEN_SELECT} WHERE ($1 = 1 OR t.owner_user_id = $2){filter} \
+         ORDER BY t.created_at DESC, t.id DESC"
     )))
+    .bind(i64::from(all))
+    .bind(&auth.session()?.user_id)
     .fetch_all(&state.db.pool)
     .await?
     .iter()
@@ -430,7 +513,7 @@ async fn list_tokens(
     request_body = NewToken,
     responses(
         (status = 201, description = "The token; its secret is shown only in this response", body = CreatedToken),
-        (status = 403, description = "`step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 403, description = "`forbidden`: your role does not include a requested scope. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 422, description = "Invalid name, scopes or expiry", body = ErrorBody),
     )
 )]
@@ -439,7 +522,11 @@ async fn create_token(
     auth: Scoped<TokensWrite>,
     Json(input): Json<NewToken>,
 ) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
+    for &scope in &input.scopes {
+        auth.require_also(scope, "issue a token with it")?;
+    }
     auth.require_step_up()?;
+    let session = auth.session()?;
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Err(ApiError::Validation("Enter a name for the token.".into()));
@@ -466,31 +553,33 @@ async fn create_token(
         "{TOKEN_PREFIX}{}",
         BASE64URL_NOPAD.encode(&Entropy::os().bytes::<32>())
     );
-    let item = ApiTokenItem {
-        id: uuid::Uuid::now_v7().to_string(),
-        name,
-        prefix: token.chars().take(SHOWN_PREFIX_CHARS).collect(),
-        scopes,
-        created_at: now,
-        expires_at,
-        last_used_at: None,
-        revoked_at: None,
-        created_by: auth.actor(),
-    };
+    let id = uuid::Uuid::now_v7().to_string();
+    let mut rights = vec![Right::Session(SessionScope::TokensWrite)];
+    rights.extend(scopes.iter().copied().map(Right::Token));
+    let mut tx = begin_access_change(&state, session, &rights).await?;
     sqlx::query(
         "INSERT INTO api_tokens (id, name, prefix, token_hash, scopes_json, created_by, \
-         created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         created_at, expires_at, owner_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
-    .bind(&item.id)
-    .bind(&item.name)
-    .bind(&item.prefix)
+    .bind(&id)
+    .bind(&name)
+    .bind(token.chars().take(SHOWN_PREFIX_CHARS).collect::<String>())
     .bind(hash_secret(token.as_bytes()))
-    .bind(serde_json::to_string(&item.scopes).map_err(|e| ApiError::Internal(e.into()))?)
-    .bind(&item.created_by)
-    .bind(item.created_at)
-    .bind(item.expires_at)
-    .execute(&state.db.pool)
+    .bind(serde_json::to_string(&scopes).map_err(|e| ApiError::Internal(e.into()))?)
+    .bind(auth.actor())
+    .bind(now)
+    .bind(expires_at)
+    .bind(&session.user_id)
+    .execute(&mut *tx)
     .await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{TOKEN_SELECT} WHERE t.id = $1"
+    )))
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let item = item_from_row(&row)?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(CreatedToken { token, item })))
 }
 
@@ -503,24 +592,37 @@ async fn create_token(
     params(("id" = String, Path, description = "Token id")),
     responses(
         (status = 204, description = "The token no longer works; revoking it again changes nothing"),
-        (status = 404, description = "Unknown token", body = ErrorBody),
+        (status = 404, description = "Unknown token, or one of another user without `users:write`", body = ErrorBody),
     )
 )]
 async fn revoke_token(
     State(state): State<AppState>,
-    _auth: Scoped<TokensWrite>,
+    auth: Scoped<TokensWrite>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let revoked =
-        sqlx::query("UPDATE api_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
-            .bind(now_ms())
-            .bind(&id)
-            .execute(&state.db.pool)
-            .await?
-            .rows_affected();
+    // Without `users:write` another user's token does not exist. No password:
+    // revoking only takes rights away.
+    let any = i64::from(
+        auth.principal()
+            .allows(Right::Session(SessionScope::UsersWrite)),
+    );
+    let user_id = &auth.session()?.user_id;
+    let revoked = sqlx::query(
+        "UPDATE api_tokens SET revoked_at = $1 \
+         WHERE id = $2 AND revoked_at IS NULL AND ($3 = 1 OR owner_user_id = $4)",
+    )
+    .bind(now_ms())
+    .bind(&id)
+    .bind(any)
+    .bind(user_id)
+    .execute(&state.db.pool)
+    .await?
+    .rows_affected();
     if revoked == 0
-        && sqlx::query("SELECT 1 FROM api_tokens WHERE id = $1")
+        && sqlx::query("SELECT 1 FROM api_tokens WHERE id = $1 AND ($2 = 1 OR owner_user_id = $3)")
             .bind(&id)
+            .bind(any)
+            .bind(user_id)
             .fetch_optional(&state.db.pool)
             .await?
             .is_none()
@@ -602,6 +704,8 @@ mod tests {
             id: "t".into(),
             name: "ci".into(),
             scopes: scopes.to_vec(),
+            owner_id: "u".into(),
+            owner_role: UserRole::Admin,
         };
         Scoped(principal, PhantomData)
     }
@@ -631,6 +735,23 @@ mod tests {
         assert_eq!(
             refusal(token(&[]).require_also(Scope::RestoreInPlace, "restore in place")),
             "The token needs the restore:in-place scope to restore in place."
+        );
+    }
+
+    #[test]
+    fn a_token_is_refused_for_the_role_of_its_owner() {
+        let Scoped(mut principal, marker) = token(&[Scope::RestoreInPlace]);
+        if let Principal::Token { owner_role, .. } = &mut principal {
+            *owner_role = UserRole::Operator;
+        }
+        let operator: Scoped<RestoreWrite> = Scoped(principal, marker);
+        assert_eq!(
+            refusal(operator.require_also(Scope::RestoreInPlace, "restore in place")),
+            "The role of the token's owner does not include the restore:in-place scope, needed to restore in place."
+        );
+        assert_eq!(
+            refusal(operator.require_also(Scope::RestoreHost, "restore")),
+            "The token needs the restore:host scope to restore."
         );
     }
 

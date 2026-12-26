@@ -281,6 +281,78 @@ function mockTokens(expiries: (number | null)[]) {
 	);
 }
 
+/** The session answers with `csrf-2` once the password is changed. */
+function mockRenewal(options: { held?: Promise<void>; lost?: boolean } = {}) {
+	const calls = { changed: 0, renewed: 0, saved: [] as (string | null)[] };
+	server.use(
+		http.get("/api/v1/auth/session", () => {
+			if (calls.changed > 0) calls.renewed += 1;
+			if (calls.changed > 0 && options.lost) {
+				return apiError(401, "unauthorized", "not signed in");
+			}
+			return HttpResponse.json({
+				username: "admin",
+				csrf_token: calls.changed > 0 ? "csrf-2" : "csrf-1",
+				role: "admin",
+				scopes: [],
+			});
+		}),
+		http.post("/api/v1/account/password", async () => {
+			calls.changed += 1;
+			await options.held;
+			return new HttpResponse(null, { status: 204 });
+		}),
+		http.put("/api/v1/account", ({ request }) => {
+			calls.saved.push(request.headers.get("x-csrf-token"));
+			return HttpResponse.json({ username: "admin", email: "a@b.co" });
+		}),
+	);
+	return calls;
+}
+
+describe("user: password renews the session", () => {
+	const passwords: [string, string, string] = [
+		"old-password",
+		"a-long-enough-password",
+		"a-long-enough-password",
+	];
+
+	it("sends the new CSRF token after the change, even after leaving the page", async () => {
+		mockAccount();
+		let answer = () => {};
+		const held = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const user = userEvent.setup();
+		const { router } = await openUser();
+		const calls = mockRenewal({ held });
+		await fill(user, passwords);
+		await user.click(changeButton());
+		await waitFor(() => expect(calls.changed).toBe(1));
+		await router.navigate({ to: "/settings/tokens" });
+		await waitFor(() =>
+			expect(screen.queryByLabelText("Current password")).toBeNull(),
+		);
+		answer();
+		await waitFor(() => expect(calls.renewed).toBe(1));
+
+		await router.navigate({ to: "/settings/user" });
+		await user.type(await emailInput(), "a@b.co");
+		await user.click(saveButton());
+		await waitFor(() => expect(calls.saved).toEqual(["csrf-2"]));
+	});
+
+	it("opens the sign-in page when the session cannot be read again", async () => {
+		mockAccount();
+		const user = userEvent.setup();
+		const { router } = await openUser();
+		mockRenewal({ lost: true });
+		await fill(user, passwords);
+		await user.click(changeButton());
+		await waitFor(() => expect(router.state.location.pathname).toBe("/login"));
+	});
+});
+
 describe("user: password revokes tokens", () => {
 	const passwords: [string, string, string] = [
 		"old-password",

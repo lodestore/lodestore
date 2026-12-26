@@ -24,6 +24,8 @@ use sqlx::any::AnyRow;
 use utoipa::ToSchema;
 
 use self::restore::RestoreRecord;
+use crate::auth::access::Right;
+use crate::auth::tokens::{Principal, Scope};
 use crate::db::now_ms;
 use crate::download::archive::ArchiveFormat;
 use crate::error::ApiError;
@@ -656,7 +658,23 @@ fn run_rate_message(hostname: &str, minutes: u64) -> String {
     )
 }
 
-pub async fn check_run_rate(
+/// Manual runs fill their own `keepLast` pool, so whoever starts them without a limit can
+/// push earlier ones out: only a session that may delete snapshots anyway does.
+pub async fn limit_runs(
+    state: &AppState,
+    principal: &Principal,
+    policy_id: &str,
+    hosts: &[(String, String)],
+) -> Result<(), ApiError> {
+    if matches!(principal, Principal::Session(_))
+        && principal.allows(Right::Token(Scope::SnapshotsDelete))
+    {
+        return Ok(());
+    }
+    check_run_rate(state, policy_id, hosts).await
+}
+
+async fn check_run_rate(
     state: &AppState,
     policy_id: &str,
     hosts: &[(String, String)],
@@ -666,7 +684,7 @@ pub async fn check_run_rate(
         let row = sqlx::query(
             "SELECT COUNT(DISTINCT queued_at) AS n, MIN(queued_at) AS oldest FROM jobs \
              WHERE policy_id = $1 AND host_id = $2 AND kind = 'backup' \
-             AND source = 'manual' AND origin = 'manual' AND queued_at > $3",
+             AND source = 'manual' AND origin = 'manual' AND follow_up = 0 AND queued_at > $3",
         )
         .bind(policy_id)
         .bind(host_id)

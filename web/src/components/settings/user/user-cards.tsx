@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
 import { toast } from "sonner";
-import { ApiError } from "@/api/fetcher";
+import { ApiError, notifyUnauthorized } from "@/api/fetcher";
 import {
 	getGetAccountQueryKey,
 	getListTokensQueryKey,
@@ -27,6 +27,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { sessionQuery } from "@/lib/session";
 
 const TOAST_MS = 4000;
 const PASSWORD_TOAST_MS = 6000;
@@ -155,7 +156,19 @@ const password = copy.user.password;
 
 export function PasswordCard() {
 	const queryClient = useQueryClient();
-	const change = useChangePassword();
+	const change = useChangePassword({
+		mutation: {
+			// Here and not on `mutate`: this one runs even after the card is gone,
+			// and the tab needs the CSRF token of the new session.
+			onSuccess: async () => {
+				try {
+					await queryClient.fetchQuery({ ...sessionQuery, staleTime: 0 });
+				} catch {
+					notifyUnauthorized();
+				}
+			},
+		},
+	});
 	const tokens = useListTokens({ state: "active" });
 	const [revoke, setRevoke] = useState(true);
 	const now = Date.now();

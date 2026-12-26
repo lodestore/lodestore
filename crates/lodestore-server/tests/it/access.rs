@@ -7,9 +7,13 @@ use axum::Router;
 use axum::http::Method;
 use axum::routing::{any, get};
 use common::{Api, Backend, Reply, TestServer, Visitor, bearer_client, concrete};
-use lodestore_server::auth::access::{Access, Right, Role, Table};
-use lodestore_server::auth::tokens::Scope;
+use lodestore_server::auth::AuthUser;
+use lodestore_server::auth::access::{Access, Right, Role, Table, UserRole};
+use lodestore_server::auth::tokens::{Principal, Scope};
 use lodestore_server::demo::ALLOWED;
+use proptest::prelude::*;
+use proptest::sample::{select, subsequence};
+use proptest::test_runner::{Config, TestRunner};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -196,9 +200,12 @@ impl Route {
         scopes.collect()
     }
 
-    /// Whether a session of the demo is meant to get past the access layer.
-    fn open_to_demo(&self) -> bool {
-        self.access != Access::OwnAccount && self.access.permits(|right| Role::Demo.allows(right))
+    /// Whether a session of `role` is meant to get past the access layer.
+    fn open_to(&self, role: Role) -> bool {
+        match self.access {
+            Access::OwnAccount => role != Role::Demo,
+            _ => self.access.permits(|right| role.allows(right)),
+        }
     }
 
     fn body(&self) -> Option<Value> {
@@ -250,6 +257,9 @@ enum Who {
     OwnScope,
     EveryScope,
     Administrator,
+    Operator,
+    Viewer,
+    DemotedToken,
     Demo,
 }
 
@@ -437,6 +447,17 @@ async fn every_route_accepts_its_own_scope() {
     ts.stop().await;
 }
 
+/// What a token is told on a route no token can be issued for.
+fn no_token_for(route: &Route) -> String {
+    match route.access {
+        Access::Needs(_) => {
+            let needed = names(route.rights().iter().map(|right| right.as_str()));
+            format!("An API token cannot hold the {needed} scope. Sign in to do this.")
+        }
+        _ => "An API token cannot be used here. Sign in to do this.".to_string(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_only_routes_refuse_every_token() {
     let ts = server(false).await;
@@ -447,15 +468,8 @@ async fn session_only_routes_refuse_every_token() {
         if route.access == Access::Public || !route.scopes().is_empty() {
             continue;
         }
-        let needed = names(route.rights().iter().map(|right| right.as_str()));
-        let message = match route.access {
-            Access::Needs(_) => {
-                format!("An API token cannot hold the {needed} scope. Sign in to do this.")
-            }
-            _ => "An API token cannot be used here. Sign in to do this.".to_string(),
-        };
         let reply = send(&client, &base, route).await;
-        walk.check(route, &reply, Expect::Forbidden(message));
+        walk.check(route, &reply, Expect::Forbidden(no_token_for(route)));
     }
     walk.end();
     ts.stop().await;
@@ -475,6 +489,278 @@ async fn the_administrator_is_never_refused() {
     ts.stop().await;
 }
 
+/// The routes with a scope an operator may call. Written by hand from what the
+/// role is for, never from `Role::allows`, the access table or the OpenAPI
+/// document: widening the role has to be done here too.
+const OPERATOR: &[&str] = &[
+    // What a viewer reads.
+    "GET /api/v1/agent-policy",
+    "GET /api/v1/agent-updates",
+    "GET /api/v1/alerts",
+    "GET /api/v1/alerts/count",
+    "GET /api/v1/catalog",
+    "GET /api/v1/find/{id}",
+    "DELETE /api/v1/find/{id}",
+    "GET /api/v1/find/{id}/groups/{index}",
+    "POST /api/v1/find",
+    "GET /api/v1/fleet",
+    "GET /api/v1/fleet/hosts/{id}",
+    "GET /api/v1/hosts",
+    "GET /api/v1/hosts/{id}",
+    "GET /api/v1/hosts/{id}/policies",
+    "GET /api/v1/hosts/{id}/postgres/{sysid}/recovery-window",
+    "GET /api/v1/hosts/{id}/snapshots",
+    "GET /api/v1/hosts/{id}/sources",
+    "GET /api/v1/jobs",
+    "GET /api/v1/jobs/{id}",
+    "GET /api/v1/jobs/{id}/events",
+    "GET /api/v1/policies",
+    "GET /api/v1/policies/{name}",
+    "POST /api/v1/policies/{name}/retention-preview",
+    "POST /api/v1/policies/source-options",
+    "POST /api/v1/policies/validate",
+    "GET /api/v1/repositories",
+    "GET /api/v1/repositories/{id}",
+    "GET /api/v1/repositories/{id}/checks",
+    "GET /api/v1/repositories/{id}/checks/runs/{run_id}",
+    "GET /api/v1/repositories/{id}/checks/runs/{run_id}/report",
+    "POST /api/v1/repositories/{id}/checks/settings/validate",
+    "GET /api/v1/repositories/{id}/gc",
+    "GET /api/v1/repositories/{id}/gc/cycles/{cycle_id}/report",
+    "POST /api/v1/repositories/{id}/gc/settings/validate",
+    "GET /api/v1/repositories/{id}/storage-access",
+    "GET /api/v1/restore/hosts",
+    "GET /api/v1/restore/snapshots",
+    "GET /api/v1/restore/snapshots/{id}/database",
+    "GET /api/v1/restore/snapshots/{id}/database/targets",
+    "GET /api/v1/restore/snapshots/{id}/vm",
+    "GET /api/v1/snapshots/{id}",
+    "GET /api/v1/snapshots/{id}/entries",
+    "GET /api/v1/snapshots/{id}/search",
+    "POST /api/v1/snapshots/{id}/summary",
+    "GET /api/v1/storage-presets",
+    "GET /metrics",
+    // Their own API tokens.
+    "GET /api/v1/tokens",
+    "POST /api/v1/tokens",
+    "POST /api/v1/tokens/{id}/revoke",
+    // Policies and check schedules, without retention rights.
+    "POST /api/v1/policies",
+    "POST /api/v1/policies/apply",
+    "PUT /api/v1/policies/{name}",
+    "DELETE /api/v1/policies/{name}",
+    "PUT /api/v1/repositories/{id}/checks/settings",
+    // Runs and cancels. A dry run deletes nothing, an abort only delays deletion.
+    "POST /api/v1/policies/{name}/run",
+    "POST /api/v1/hosts/{id}/run",
+    "POST /api/v1/jobs/{id}/cancel",
+    "POST /api/v1/jobs/{id}/rerun",
+    "POST /api/v1/repositories/{id}/checks/{level}/run",
+    "POST /api/v1/repositories/{id}/checks/runs/{run_id}/cancel",
+    "POST /api/v1/repositories/{id}/gc/abort",
+    "POST /api/v1/repositories/{id}/gc/dry-run",
+    // Silences.
+    "PUT /api/v1/hosts/{id}/silence",
+    "DELETE /api/v1/hosts/{id}/silence",
+    // Downloads and restores that write something new.
+    "POST /api/v1/downloads",
+    "GET /api/v1/downloads/{id}/archive",
+    "POST /api/v1/restores",
+    "POST /api/v1/restores/database",
+    "POST /api/v1/restores/guest",
+    "POST /api/v1/restores/postgres-pitr",
+    "GET /api/v1/restore/guest-targets",
+    "GET /api/v1/restore/snapshots/{id}/container",
+    "GET /api/v1/restore/snapshots/{id}/vm-config",
+];
+
+/// The routes with a scope a viewer may call: everything but content and
+/// anything that starts or changes something, except their own API tokens.
+const VIEWER: &[&str] = &[
+    "GET /api/v1/agent-policy",
+    "GET /api/v1/agent-updates",
+    "GET /api/v1/alerts",
+    "GET /api/v1/alerts/count",
+    "GET /api/v1/catalog",
+    "GET /api/v1/find/{id}",
+    "DELETE /api/v1/find/{id}",
+    "GET /api/v1/find/{id}/groups/{index}",
+    "POST /api/v1/find",
+    "GET /api/v1/fleet",
+    "GET /api/v1/fleet/hosts/{id}",
+    "GET /api/v1/hosts",
+    "GET /api/v1/hosts/{id}",
+    "GET /api/v1/hosts/{id}/policies",
+    "GET /api/v1/hosts/{id}/postgres/{sysid}/recovery-window",
+    "GET /api/v1/hosts/{id}/snapshots",
+    "GET /api/v1/hosts/{id}/sources",
+    "GET /api/v1/jobs",
+    "GET /api/v1/jobs/{id}",
+    "GET /api/v1/jobs/{id}/events",
+    "GET /api/v1/policies",
+    "GET /api/v1/policies/{name}",
+    "POST /api/v1/policies/{name}/retention-preview",
+    "POST /api/v1/policies/source-options",
+    "POST /api/v1/policies/validate",
+    "GET /api/v1/repositories",
+    "GET /api/v1/repositories/{id}",
+    "GET /api/v1/repositories/{id}/checks",
+    "GET /api/v1/repositories/{id}/checks/runs/{run_id}",
+    "GET /api/v1/repositories/{id}/checks/runs/{run_id}/report",
+    "POST /api/v1/repositories/{id}/checks/settings/validate",
+    "GET /api/v1/repositories/{id}/gc",
+    "GET /api/v1/repositories/{id}/gc/cycles/{cycle_id}/report",
+    "POST /api/v1/repositories/{id}/gc/settings/validate",
+    "GET /api/v1/repositories/{id}/storage-access",
+    "GET /api/v1/restore/hosts",
+    "GET /api/v1/restore/snapshots",
+    "GET /api/v1/restore/snapshots/{id}/database",
+    "GET /api/v1/restore/snapshots/{id}/database/targets",
+    "GET /api/v1/restore/snapshots/{id}/vm",
+    "GET /api/v1/snapshots/{id}",
+    "GET /api/v1/snapshots/{id}/entries",
+    "GET /api/v1/snapshots/{id}/search",
+    "POST /api/v1/snapshots/{id}/summary",
+    "GET /api/v1/storage-presets",
+    "GET /metrics",
+    "GET /api/v1/tokens",
+    "POST /api/v1/tokens",
+    "POST /api/v1/tokens/{id}/revoke",
+];
+
+/// `list` as a set: each entry names a route that asks for a scope, once.
+fn listed(routes: &[Route], list: &[&str]) -> BTreeSet<String> {
+    let scoped: BTreeSet<String> = routes
+        .iter()
+        .filter(|route| !route.rights().is_empty())
+        .map(Route::name)
+        .collect();
+    let mut found = BTreeSet::new();
+    for &name in list {
+        assert!(
+            scoped.contains(name),
+            "{name} is listed and is no route with a scope"
+        );
+        assert!(found.insert(name.to_string()), "{name} is listed twice");
+    }
+    found
+}
+
+/// A signed-in user with `role`, whose password was just entered, on every
+/// route: 403 then means the scope and nothing else.
+async fn walk_as_user(who: Who, role: &str, list: &[&str]) {
+    let ts = server(false).await;
+    let api = ts.user("someone", role).await;
+    let mut user = Visitor::with_cookie(&ts.rest_url(), api.cookie());
+    user.csrf = api.csrf.clone();
+    let routes = routes();
+    let allowed = listed(&routes, list);
+    let mut walk = Walk::new(who);
+    for route in &routes {
+        let expect = if route.rights().is_empty() || allowed.contains(&route.name()) {
+            Expect::Pass
+        } else {
+            let needed = names(route.rights().iter().map(|right| right.as_str()));
+            Expect::Forbidden(format!("Your role does not include the {needed} scope."))
+        };
+        let url = concrete(&route.path);
+        let reply = user.call(route.method.clone(), &url, route.body()).await;
+        walk.check(route, &reply, expect);
+    }
+    walk.end();
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_reaches_only_its_routes() {
+    walk_as_user(Who::Operator, "operator", OPERATOR).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_reaches_only_its_routes() {
+    walk_as_user(Who::Viewer, "viewer", VIEWER).await;
+}
+
+/// One token with every scope, issued while its owner was an administrator,
+/// gets what a session of the role the owner has now gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demoted_token_equals_its_owners_session() {
+    let ts = server(false).await;
+    let base = ts.rest_url();
+    let client = Tokens::new(&ts).await.with(&Scope::ALL).await;
+    let routes = routes();
+    for (role, list) in [("operator", OPERATOR), ("viewer", VIEWER)] {
+        ts.set_role("admin", role).await;
+        let allowed = listed(&routes, list);
+        let mut walk = Walk::new(Who::DemotedToken);
+        for route in &routes {
+            let scopes = names(route.scopes().iter().map(|scope| scope.as_str()));
+            let expect = if route.access == Access::Public {
+                Expect::Pass
+            } else if scopes.is_empty() {
+                Expect::Forbidden(no_token_for(route))
+            } else if allowed.contains(&route.name()) {
+                Expect::Pass
+            } else {
+                Expect::Forbidden(format!(
+                    "The role of the token's owner does not include the {scopes} scope."
+                ))
+            };
+            walk.check(route, &send(&client, &base, route).await, expect);
+        }
+        walk.end();
+    }
+    ts.stop().await;
+}
+
+/// A token is let through exactly where one of the route's rights was both
+/// issued to it and is its owner's, and never where the owner's session is not.
+/// The HTTP walks above show that the served router asks this same function.
+#[test]
+fn effective_rights_stay_within_the_role() {
+    let routes = routes();
+    let roles = vec![UserRole::Admin, UserRole::Operator, UserRole::Viewer];
+    let issued = subsequence(Scope::ALL.to_vec(), 0..=Scope::ALL.len());
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let held = runner.run(&(issued, select(roles)), |(issued, role)| {
+        let token = Principal::Token {
+            id: "token".into(),
+            name: "token".into(),
+            scopes: issued.clone(),
+            owner_id: "user".into(),
+            owner_role: role,
+        };
+        let session = Principal::Session(AuthUser {
+            id_hash: Vec::new(),
+            user_id: "user".into(),
+            username: "user".into(),
+            csrf_token: String::new(),
+            role: role.into(),
+            authenticated_at: None,
+        });
+        for route in &routes {
+            let within = match &route.access {
+                Access::Public => true,
+                Access::AnySession | Access::OwnAccount => false,
+                Access::Needs(rights) => rights.iter().any(|&right| {
+                    matches!(right, Right::Token(scope) if issued.contains(&scope))
+                        && Role::from(role).allows(right)
+                }),
+            };
+            let passed = route.access.check(&token).is_ok();
+            prop_assert_eq!(passed, within, "{}", route.name());
+            if passed {
+                prop_assert!(route.access.check(&session).is_ok(), "{}", route.name());
+            }
+        }
+        Ok(())
+    });
+    held.unwrap();
+}
+
 /// `demo::guard` answers before the role is asked, so the same demo session
 /// walks a second listener that does not have it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -489,7 +775,7 @@ async fn demo_role_is_refused_without_the_guard() {
 
     let mut walk = Walk::new(Who::Demo);
     for route in &routes() {
-        let expect = if route.open_to_demo() {
+        let expect = if route.open_to(Role::Demo) {
             Expect::Pass
         } else if route.access == Access::OwnAccount {
             Expect::Forbidden("Your role cannot change this account.".into())
@@ -516,11 +802,11 @@ fn demo_allowlist_is_within_the_demo_role() {
             .iter()
             .find(|route| route.method.as_str() == method && route.path == path)
             .unwrap_or_else(|| panic!("{method} {path} is allowed and is no route"));
-        assert!(route.open_to_demo(), "{method} {path}");
+        assert!(route.open_to(Role::Demo), "{method} {path}");
     }
     let wider: BTreeSet<String> = routes
         .iter()
-        .filter(|route| !route.rights().is_empty() && route.open_to_demo())
+        .filter(|route| !route.rights().is_empty() && route.open_to(Role::Demo))
         .filter(|route| {
             let listed = |&(m, p): &(&str, &str)| route.method.as_str() == m && route.path == p;
             !ALLOWED.iter().any(listed)

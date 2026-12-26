@@ -1004,3 +1004,179 @@ async fn policy_scopes_source_change_needs_snapshots_delete() {
         ts.stop().await;
     }
 }
+
+const DAILY_CRON: &str = "  schedule:\n    cron: \"0 3 * * *\"\n";
+
+/// Every policy and its revision, and how many jobs exist.
+async fn state_of(ts: &TestServer) -> (Vec<(String, i64)>, i64) {
+    let policies = sqlx::query("SELECT name, revision FROM policies ORDER BY name")
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get("name"), row.get("revision")))
+        .collect();
+    let jobs = sqlx::query("SELECT COUNT(*) AS n FROM jobs")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get("n");
+    (policies, jobs)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_meets_every_second_check() {
+    const DELETE: &str = "snapshots:delete";
+    const HOOKS: &str = "hooks:write";
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        ts.create_local_repository("main").await;
+        ts.create_local_repository("other").await;
+        let admin = Session {
+            api: ts.api().await,
+            ts: &ts,
+        };
+        let operator = Session {
+            api: ts.user("op", "operator").await,
+            ts: &ts,
+        };
+
+        let retained = format!("{DAILY_CRON}{KEEP_THREE}");
+        let kept = |extra: &str| yaml("kept", "main", "db", extra);
+        admin.create(kept(&retained)).await;
+        admin.create(yaml("plain", "main", "db", "")).await;
+        admin.create(yaml("hooked", "main", "db", DUMP)).await;
+        let apply = |documents: &[String], prune: bool, dry_run: bool| {
+            json!({
+                "documents": documents
+                    .iter()
+                    .map(|y| json!({ "source": "p.yaml", "yaml": y }))
+                    .collect::<Vec<_>>(),
+                "adopt": true,
+                "prune": prune,
+                "dry_run": dry_run,
+            })
+        };
+        let managed_plain = yaml("ps", "main", "db", "");
+        let managed = [yaml("pk", "main", "db", KEEP_THREE), managed_plain.clone()];
+        let (status, body) = admin
+            .post("/api/v1/policies/apply", &apply(&managed, false, false))
+            .await;
+        assert_eq!(status, 200, "{body}");
+
+        let five = format!("{DAILY_CRON}  retention:\n    keepLast: 5\n");
+        let edits = [
+            ("plain", yaml("plain", "main", "db", KEEP_THREE), DELETE),
+            ("kept", kept(&five), DELETE),
+            ("kept", kept(DAILY_CRON), DELETE),
+            ("kept", kept(&retained.replace("0 3", "30 4")), DELETE),
+            (
+                "kept",
+                kept(&format!(
+                    "{DAILY_CRON}    timezone: Europe/Kyiv\n{KEEP_THREE}"
+                )),
+                DELETE,
+            ),
+            (
+                "kept",
+                kept(&format!("{DAILY_CRON}    jitter: 1h\n{KEEP_THREE}")),
+                DELETE,
+            ),
+            ("kept", kept(&retained).replace("- /etc", "- /srv"), DELETE),
+            (
+                "kept",
+                kept(&format!("  exclude: [\"*.log\"]\n{retained}")),
+                DELETE,
+            ),
+            ("kept", yaml("kept", "other", "db", &retained), DELETE),
+            ("plain", yaml("plain", "main", "db", DUMP), HOOKS),
+            ("hooked", yaml("hooked", "main", "db", DUMP_ARGS), HOOKS),
+            ("hooked", yaml("hooked", "main", "web", DUMP), HOOKS),
+        ];
+        let creates = [
+            (yaml("fresh", "main", "db", KEEP_THREE), DELETE),
+            (yaml("fresh", "main", "db", DUMP), HOOKS),
+        ];
+
+        let post = reqwest::Method::POST;
+        let mut rows = Vec::new();
+        for (policy, document, scope) in &edits {
+            rows.push((
+                reqwest::Method::PUT,
+                format!("/api/v1/policies/{policy}"),
+                Some(update(document.clone(), 1)),
+                *scope,
+            ));
+        }
+        for (document, scope) in &creates {
+            rows.push((
+                post.clone(),
+                "/api/v1/policies".to_string(),
+                Some(json!({ "yaml": document })),
+                *scope,
+            ));
+        }
+        for dry_run in [true, false] {
+            let documents = edits
+                .iter()
+                .map(|(_, document, scope)| (document, *scope))
+                .chain(creates.iter().map(|(document, scope)| (document, *scope)));
+            for (document, scope) in documents {
+                rows.push((
+                    post.clone(),
+                    "/api/v1/policies/apply".to_string(),
+                    Some(apply(std::slice::from_ref(document), false, dry_run)),
+                    scope,
+                ));
+            }
+            rows.push((
+                post.clone(),
+                "/api/v1/policies/apply".to_string(),
+                Some(apply(std::slice::from_ref(&managed_plain), true, dry_run)),
+                DELETE,
+            ));
+        }
+        rows.push((
+            reqwest::Method::DELETE,
+            "/api/v1/policies/kept".to_string(),
+            None,
+            DELETE,
+        ));
+
+        let before = state_of(&ts).await;
+        for password in ["fresh", "stale"] {
+            if password == "stale" {
+                age_sessions(&ts).await;
+            }
+            for (method, path, body, scope) in &rows {
+                let what = format!("{method} {path} {body:?} {password} [{name}]");
+                let (status, answer) = operator.send(method.clone(), path, body.as_ref()).await;
+                assert_eq!(status, 403, "{what}: {answer}");
+                assert_eq!(answer["code"], "forbidden", "{what}: {answer}");
+                let message = answer["message"].as_str().unwrap();
+                assert!(
+                    message.contains(&format!("the {scope} scope")),
+                    "{what}: {message}"
+                );
+                assert_eq!(state_of(&ts).await, before, "{what}");
+            }
+        }
+
+        step_up(&operator).await;
+        let own = yaml("own", "main", "db", "");
+        operator.create(own.clone()).await;
+        let got = operator
+            .put(
+                "/api/v1/policies/own",
+                &update(own.replace("- /etc", "- /srv"), 1),
+            )
+            .await;
+        assert_eq!(got.0, 200, "[{name}] {}", got.1);
+        let got = operator
+            .send(reqwest::Method::DELETE, "/api/v1/policies/own", None)
+            .await;
+        assert_eq!(got.0, 204, "[{name}] {}", got.1);
+        ts.stop().await;
+    }
+}

@@ -18,6 +18,7 @@ function makeToken(
 		name,
 		prefix: "lsk_a1b2c3",
 		scopes: ["policies:read"],
+		effective_scopes: ["policies:read"],
 		created_at: Date.now() - DAY,
 		created_by: "admin",
 		expires_at: Date.now() + 60 * DAY,

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::sync::Semaphore;
 
+use crate::auth::tokens::Principal;
 use crate::browse::tree::{read_error, reader, require_items_exist};
 use crate::db::now_ms;
 use crate::error::ApiError;
@@ -214,6 +215,9 @@ fn check_agent_roots(
 pub(crate) const ROOTS_OUTDATED: &str =
     "Update the agent on this host to restore to it with an API token.";
 
+const ROOTS_OUTDATED_SESSION: &str = "Update the agent on this host to restore to it. Only an \
+     administrator can restore to an agent this old.";
+
 /// Whether the host can take a token's restore. An agent that has not declared
 /// `restore_roots_v1` writes wherever a job says. An unknown host passes and is
 /// left to `enqueue_restore` to report.
@@ -232,23 +236,28 @@ pub(crate) async fn agent_declares_roots(state: &AppState, host_id: &str) -> sql
     Ok(capabilities.iter().any(|c| c == CAP_RESTORE_ROOTS))
 }
 
-/// An API token must not queue a restore on an agent that does not declare
-/// `restore_roots_v1`.
+/// An API token, and a session that may not overwrite, must not queue a restore on an
+/// agent that does not declare `restore_roots_v1`.
 pub(crate) async fn require_roots_capability(
     state: &AppState,
     host_id: &str,
+    principal: &Principal,
 ) -> Result<(), ApiError> {
     if agent_declares_roots(state, host_id).await? {
         return Ok(());
     }
+    let message = match principal {
+        Principal::Token { .. } => ROOTS_OUTDATED,
+        Principal::Session(_) => ROOTS_OUTDATED_SESSION,
+    };
     Err(ApiError::BadRequest(
         "restore_agent_outdated",
-        ROOTS_OUTDATED.into(),
+        message.into(),
     ))
 }
 
 /// Whether the restore could replace an existing file with the whole image;
-/// only that needs more than `restore:host`.
+/// a session is then asked for its password.
 fn replaces_a_disk_image(source_type: &str, req: &RestoreRequest) -> bool {
     source_type == "image"
         && req.items == [b"/".to_vec()]
