@@ -218,6 +218,7 @@ async fn backup_paths(
                     exclude,
                     one_file_system: flags.one_file_system,
                     exclude_caches: flags.exclude_caches,
+                    ..Default::default()
                 },
                 cancel: cancel_on_ctrl_c(),
                 prescan: true,

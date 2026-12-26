@@ -555,6 +555,18 @@ async fn ct_backup_mount_points() {
     refused(&lab, "source_invalid").await;
 }
 
+/// A mount point of the container can lead to the agent's own files.
+#[tokio::test(flavor = "multi_thread")]
+async fn ct_backup_leaves_out_the_agents_own_files() {
+    let lab = Lab::new().await;
+    std::fs::hard_link(lab.agent.paths.writer_keys(), lab.ct.join("etc/keys")).unwrap();
+    let done = lab.run().await;
+    assert_eq!(done.outcome, JobOutcome::Succeeded as i32, "{done:?}");
+    let (_, _, nodes) = lab.container().await;
+    assert!(!nodes.contains_key("/fs/etc/keys"), "{nodes:?}");
+    assert!(nodes.contains_key("/fs/etc/hostname"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ct_backup_empty_rootfs() {
     let lab = Lab::new().await;

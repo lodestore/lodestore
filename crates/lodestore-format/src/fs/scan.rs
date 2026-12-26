@@ -1,7 +1,8 @@
 //! Counting what a backup is going to read, ahead of the backup itself.
 //!
 //! The walk applies the same filters as the backup's own (`exclude`,
-//! `one_file_system`, `exclude_caches`) so that, once it is done, the totals
+//! `one_file_system`, `exclude_caches`, `own_state`; the last two through the
+//! same [`WalkOptions`] methods) so that, once it is done, the totals
 //! equal what the backup read or reused. Directories it cannot read are
 //! skipped silently: the backup reports them.
 
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rustix::fs::Stat;
 
 use super::conv;
-use super::walk::{CACHEDIR_TAG, WalkOptions, Walker};
+use super::walk::{WalkOptions, Walker};
 use crate::pb;
 
 /// Regular files and their bytes seen so far; final once `done()`.
@@ -96,6 +97,9 @@ impl Scan<'_> {
             return self.dir(&fd, b"");
         };
         for name in parents {
+            if self.walk.hides(&fd, name, &Walker::stat(&fd, name)?)? {
+                return Ok(());
+            }
             fd = Walker::open_dir(&fd, name)?;
             path.push(b'/');
             path.extend_from_slice(name);
@@ -103,7 +107,7 @@ impl Scan<'_> {
         path.push(b'/');
         path.extend_from_slice(last);
         let st = Walker::stat(&fd, last)?;
-        if self.excluded(&path, &st) {
+        if self.walk.hides(&fd, last, &st)? || self.excluded(&path, &st) {
             return Ok(());
         }
         self.root_dev = conv(st.st_dev);
@@ -139,11 +143,7 @@ impl Scan<'_> {
     }
 
     fn dir(&self, dirfd: &OwnedFd, path: &[u8]) -> rustix::io::Result<()> {
-        let mut entries = Walker::read_dir(dirfd)?;
-        if self.walk.exclude_caches && Walker::has_cache_tag(dirfd) {
-            entries.retain(|e| e.name == CACHEDIR_TAG);
-        }
-        for entry in entries {
+        for entry in self.walk.read_dir(dirfd)? {
             if self.stopped() {
                 return Ok(());
             }

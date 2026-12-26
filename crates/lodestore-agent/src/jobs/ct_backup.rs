@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use lodestore_format::ct::{CtMeta, CtMode, config_lines};
 use lodestore_format::fs::filter::PathMatcher;
+use lodestore_format::fs::walk::WalkOptions;
 use lodestore_format::source::{MAX_META_VALUE_LEN, Meta, SourceKey, SourceType};
 use lodestore_format::writer::{
     BackupOptions, BackupProgress, CtBackup, Deadline, IssueEvent, PendingContainer, Writer,
@@ -27,8 +28,8 @@ use tokio::sync::watch;
 
 use super::parent_table::ParentTables;
 use super::runner::{
-    backup_error, gc_locks_gate, interrupted, open_writer_with, read_write_keys, record_progress,
-    report_issue, time_limit, written,
+    backup_error, gc_locks_gate, interrupted, open_writer_with, own_state, read_write_keys,
+    record_progress, report_issue, time_limit, written,
 };
 use super::throttle::Throttled;
 use super::{JobCtx, distrusted, failed};
@@ -635,9 +636,15 @@ impl Run<'_> {
             exclude: Some(exclude),
         };
         let ctx = self.ctx;
+        // A mount point of the container can lead to the agent's own files.
+        let own_state = own_state(ctx.paths()).map_err(|e| refuse("backup_failed", &e))?;
         let cell = ctx.progress_cell();
         let progress = move |p: &BackupProgress| record_progress(&cell, p);
         let options = BackupOptions {
+            walk: WalkOptions {
+                own_state: Some(own_state),
+                ..Default::default()
+            },
             tags: self.spec.tags.clone(),
             prescan: true,
             on_issue: Some(Box::new(|issue: &IssueEvent<'_>| report_issue(ctx, issue))),

@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Arc;
 
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, SeekFrom, Stat, fstat, openat, seek, statat,
@@ -20,7 +23,11 @@ const NOATIME: OFlags = OFlags::NOATIME;
 #[cfg(not(target_os = "linux"))]
 const NOATIME: OFlags = OFlags::empty();
 
-fn open_quiet(parent: &OwnedFd, name: &[u8], flags: OFlags) -> rustix::io::Result<OwnedFd> {
+fn open_quiet<Fd: AsFd + Copy>(
+    parent: Fd,
+    name: &[u8],
+    flags: OFlags,
+) -> rustix::io::Result<OwnedFd> {
     match openat(parent, name, flags | NOATIME, Mode::empty()) {
         // O_NOATIME is only allowed on files we own.
         Err(Errno::PERM) => openat(parent, name, flags, Mode::empty()),
@@ -103,6 +110,121 @@ pub struct WalkOptions {
     pub one_file_system: bool,
     /// A directory holding a valid `CACHEDIR.TAG` keeps only that file.
     pub exclude_caches: bool,
+    /// The agent's own files, which no path or pattern gets into a snapshot.
+    pub own_state: Option<Arc<OwnState>>,
+}
+
+impl WalkOptions {
+    /// The entries of `dirfd` the walk looks at, before `exclude`. The backup
+    /// and the prescan both list through here, so that they agree.
+    pub(crate) fn read_dir(&self, dirfd: &OwnedFd) -> rustix::io::Result<Vec<DirEntry>> {
+        let mut entries = Walker::read_dir(dirfd)?;
+        if self.exclude_caches && Walker::has_cache_tag(dirfd) {
+            entries.retain(|e| e.name == CACHEDIR_TAG);
+        }
+        if let Some(own) = &self.own_state {
+            let parent = fstat(dirfd)?;
+            entries.retain(|e| !own.hides(&parent, &e.name, e.stat.as_ref().ok()));
+        }
+        Ok(entries)
+    }
+
+    /// The same for one component on the way to a backed-up path.
+    pub(crate) fn hides(
+        &self,
+        dirfd: &OwnedFd,
+        name: &[u8],
+        st: &Stat,
+    ) -> rustix::io::Result<bool> {
+        match &self.own_state {
+            Some(own) => Ok(own.hides(&fstat(dirfd)?, name, Some(st))),
+            None => Ok(false),
+        }
+    }
+}
+
+/// The agent's state folder, told apart by device and inode: the walk keeps the
+/// folder and its entry `keep`, and nothing else in it, however it got there.
+/// The regular files of its top level are left out under any other name too.
+#[derive(Debug)]
+pub struct OwnState {
+    dir: (u64, u64),
+    keep: Vec<u8>,
+    files: HashSet<(u64, u64)>,
+    /// Open until the backup ends, so that no other file gets one of these
+    /// inodes and silently drops out of the backup.
+    _open: Vec<OwnedFd>,
+}
+
+impl OwnState {
+    pub fn open(dir: &Path, keep: &str) -> std::io::Result<OwnState> {
+        let fd = open_quiet(
+            CWD,
+            dir.as_os_str().as_bytes(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        )?;
+        let mut files = HashSet::new();
+        let mut open = Vec::new();
+        for entry in Walker::read_dir(&fd)? {
+            if entry.name == keep.as_bytes() {
+                continue;
+            }
+            match own_file(&fd, &entry) {
+                Ok(Some(file)) => {
+                    let st = fstat(&file)?;
+                    if Walker::node_type(&st) == Some(pb::NodeType::File) {
+                        files.insert(identity(&st));
+                        open.push(file);
+                    }
+                }
+                // Gone since the listing, or a link that leads nowhere.
+                Ok(None) | Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let dir = identity(&fstat(&fd)?);
+        open.push(fd);
+        Ok(OwnState {
+            dir,
+            keep: keep.as_bytes().to_vec(),
+            files,
+            _open: open,
+        })
+    }
+
+    fn hides(&self, parent: &Stat, name: &[u8], entry: Option<&Stat>) -> bool {
+        (identity(parent) == self.dir && name != self.keep)
+            || entry.is_some_and(|st| self.files.contains(&identity(st)))
+    }
+}
+
+/// Opens the file a top-level entry of the state folder stands for: the entry
+/// itself or where it links to, since the agent reads its files through links.
+fn own_file(dir: &OwnedFd, entry: &DirEntry) -> rustix::io::Result<Option<OwnedFd>> {
+    let name = entry.name.as_slice();
+    match Walker::node_type(&entry.stat?) {
+        Some(pb::NodeType::File) => match Walker::open_file(dir, name) {
+            // Swapped for a link since the `stat`.
+            Err(Errno::LOOP) => {}
+            opened => return opened.map(Some),
+        },
+        Some(pb::NodeType::Symlink) => {}
+        _ => return Ok(None),
+    }
+    // `stat` before the open: opening a device can act on it.
+    if Walker::node_type(&statat(dir, name, AtFlags::empty())?) != Some(pb::NodeType::File) {
+        return Ok(None);
+    }
+    open_quiet(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+    )
+    .map(Some)
+}
+
+fn identity(st: &Stat) -> (u64, u64) {
+    (conv(st.st_dev), conv(st.st_ino))
 }
 
 pub const CACHEDIR_TAG: &[u8] = b"CACHEDIR.TAG";
@@ -194,9 +316,7 @@ impl Walker {
             return 0;
         }
         let next = groups.len() as u64 + 1;
-        *groups
-            .entry((conv(st.st_dev), conv(st.st_ino)))
-            .or_insert(next)
+        *groups.entry(identity(st)).or_insert(next)
     }
 
     pub fn node_type(st: &Stat) -> Option<pb::NodeType> {
