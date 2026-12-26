@@ -5,6 +5,7 @@ import { find } from "@/copy.find";
 import { gc } from "@/copy.gc";
 import { hostBackup, snapshots } from "@/copy.host";
 import { jobs } from "@/copy.jobs";
+import { join } from "@/copy.join";
 import { notifications } from "@/copy.notifications";
 import { overview } from "@/copy.overview";
 import { policies } from "@/copy.policies";
@@ -29,6 +30,7 @@ export const copy = {
 	find,
 	gc,
 	jobs,
+	join,
 	notifications,
 	overview,
 	policies,
