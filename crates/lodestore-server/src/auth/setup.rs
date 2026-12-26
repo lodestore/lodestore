@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use super::access::UserRole;
 use super::limits::{GuardError, client_ip};
 use super::{
     admin_count, check_password, check_username, hash_password, random_token, start_session,
@@ -149,11 +150,13 @@ async fn create_admin(
     }
     let user_id = uuid::Uuid::now_v7().to_string();
     let inserted = sqlx::query(
-        "INSERT INTO admin_users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO admin_users (id, username, password_hash, role, created_at, joined_at) \
+         VALUES ($1, $2, $3, $4, $5, $5)",
     )
     .bind(&user_id)
     .bind(&req.username)
     .bind(&hash)
+    .bind(UserRole::Admin.as_str())
     .bind(now_ms())
     .execute(&state.db.pool)
     .await;

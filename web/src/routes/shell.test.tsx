@@ -59,6 +59,16 @@ describe("app shell", () => {
 		).toHaveFocus();
 	});
 
+	it("names the role under the username in the sidebar", async () => {
+		useSignedIn({ role: "viewer" });
+		await renderAt("/overview");
+		const account = screen.getByRole("button", { name: /admin/ });
+		expect(within(account).getByText("Viewer")).toBeInTheDocument();
+		await userEvent.click(account);
+		const menu = await screen.findByRole("menu");
+		expect(within(menu).getByText("Viewer")).toBeInTheDocument();
+	});
+
 	it("lists the six sections in order inside the main navigation", async () => {
 		await renderAt("/overview");
 		const nav = screen.getByRole("navigation", { name: "Main navigation" });

@@ -456,6 +456,45 @@ async fn api_sets_security_headers() {
     ts.stop().await;
 }
 
+async fn session_of(api: &common::Api) -> Value {
+    let response = api.get("/api/v1/auth/session").await;
+    assert_eq!(response.status(), 200);
+    response.json().await.expect("session body")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_session_is_held_to_its_role() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.user("vera", "viewer").await;
+
+        assert_eq!(api.get("/api/v1/hosts").await.status(), 200, "[{name}]");
+        let channels = api.get("/api/v1/notifications/channels").await;
+        assert_eq!(channels.status(), 403, "[{name}]");
+        let channels: Value = channels.json().await.unwrap();
+        assert_eq!(channels["code"], "forbidden", "[{name}]");
+        assert_eq!(
+            channels["message"], "Your role does not include the settings:read scope.",
+            "[{name}]"
+        );
+
+        let viewer = session_of(&api).await;
+        assert_eq!(viewer["role"], "viewer", "[{name}]");
+        assert_eq!(viewer["scopes"].as_array().unwrap().len(), 8, "[{name}]");
+
+        ts.set_role("vera", "operator").await;
+        let operator = session_of(&api).await;
+        assert_eq!(operator["role"], "operator", "[{name}]");
+        assert_eq!(operator["scopes"].as_array().unwrap().len(), 16, "[{name}]");
+
+        ts.set_role("vera", "viewer").await;
+        let again = session_of(&api).await;
+        assert_eq!(again["scopes"], viewer["scopes"], "[{name}]");
+        ts.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auth_logout_ends_session() {
     for backend in backends() {

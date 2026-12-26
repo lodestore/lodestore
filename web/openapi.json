@@ -16959,6 +16959,16 @@
           "skipped"
         ]
       },
+      "Role": {
+        "type": "string",
+        "description": "What a session acts with: its user's role, or a demo visitor's.",
+        "enum": [
+          "admin",
+          "operator",
+          "viewer",
+          "demo"
+        ]
+      },
       "Rollout": {
         "type": "object",
         "required": [
@@ -17543,11 +17553,23 @@
         "type": "object",
         "required": [
           "username",
-          "csrf_token"
+          "csrf_token",
+          "role",
+          "scopes"
         ],
         "properties": {
           "csrf_token": {
             "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the rights the role allows."
           },
           "username": {
             "type": "string"

@@ -203,6 +203,33 @@ impl TestServer {
         Api::login(&self.rest_url(), "admin", ADMIN_PASSWORD).await
     }
 
+    /// A signed-in user with `role` and the administrator's password.
+    pub async fn user(&self, name: &str, role: &str) -> Api {
+        sqlx::query(
+            "INSERT INTO admin_users (id, username, password_hash, role, created_at, joined_at) \
+             SELECT $1, $2, password_hash, $3, $4, $4 FROM admin_users WHERE username = 'admin'",
+        )
+        .bind(format!("user-{name}"))
+        .bind(name)
+        .bind(role)
+        .bind(lodestore_server::db::now_ms())
+        .execute(&self.state().db.pool)
+        .await
+        .expect("adding a user");
+        Api::login(&self.rest_url(), name, ADMIN_PASSWORD).await
+    }
+
+    pub async fn set_role(&self, name: &str, role: &str) {
+        let changed = sqlx::query("UPDATE admin_users SET role = $1 WHERE username = $2")
+            .bind(role)
+            .bind(name)
+            .execute(&self.state().db.pool)
+            .await
+            .expect("changing a role")
+            .rows_affected();
+        assert_eq!(changed, 1, "no user {name}");
+    }
+
     pub async fn issue_token(&self, scopes: &[&str]) -> String {
         let response = self
             .api()

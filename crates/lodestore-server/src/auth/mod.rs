@@ -29,7 +29,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use self::access::{Role, TOKEN_REFUSED, UNDECLARED};
+use self::access::{Role, TOKEN_REFUSED, UNDECLARED, UserRole, every_right};
 use self::limits::GuardError;
 use self::tokens::Principal;
 use crate::db::now_ms;
@@ -163,6 +163,9 @@ pub struct LoginRequest {
 pub struct SessionInfo {
     pub username: String,
     pub csrf_token: String,
+    pub role: Role,
+    /// The names of the rights the role allows.
+    pub scopes: Vec<String>,
 }
 
 pub fn check_username(username: &str) -> Result<(), &'static str> {
@@ -263,11 +266,13 @@ pub async fn bootstrap_admin(state: &AppState) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("hashing the admin password: {e:?}"))??;
     sqlx::query(
-        "INSERT INTO admin_users (id, username, password_hash, created_at) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO admin_users (id, username, password_hash, role, created_at, joined_at) \
+         VALUES ($1, $2, $3, $4, $5, $5)",
     )
     .bind(uuid::Uuid::now_v7().to_string())
     .bind(&state.config.admin_username)
     .bind(hash)
+    .bind(UserRole::Admin.as_str())
     .bind(now_ms())
     .execute(&state.db.pool)
     .await?;
@@ -301,7 +306,7 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
     let id_hash = session_hash(cookie.value());
     let row = sqlx::query(
         "SELECT s.user_id, s.csrf_token, s.created_at, s.expires_at, s.last_seen_at, \
-             s.authenticated_at, u.username \
+             s.authenticated_at, u.username, u.role \
              FROM sessions s JOIN admin_users u ON u.id = s.user_id WHERE s.id_hash = $1",
     )
     .bind(&id_hash)
@@ -315,12 +320,20 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
     if expires_at <= now {
         return Err(ApiError::Unauthorized);
     }
+    let role = if state.config.demo_mode {
+        Role::Demo
+    } else {
+        match UserRole::parse(&row.try_get::<String, _>("role")?) {
+            Some(role) => role.into(),
+            None => return Err(unauthenticated(state).await),
+        }
+    };
     let user = AuthUser {
         id_hash: id_hash.clone(),
         user_id: row.try_get("user_id")?,
         username: row.try_get("username")?,
         csrf_token: row.try_get("csrf_token")?,
-        role: Role::of(&state.config),
+        role,
         authenticated_at: row.try_get("authenticated_at")?,
     };
     if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
@@ -624,9 +637,15 @@ async fn logout(
     )
 )]
 async fn session(AnySession(user): AnySession) -> Json<SessionInfo> {
+    let scopes = every_right()
+        .filter(|&right| user.role.allows(right))
+        .map(|right| right.as_str().to_string())
+        .collect();
     Json(SessionInfo {
         username: user.username,
         csrf_token: user.csrf_token,
+        role: user.role,
+        scopes,
     })
 }
 
