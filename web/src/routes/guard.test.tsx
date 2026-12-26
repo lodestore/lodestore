@@ -85,6 +85,16 @@ describe("route guards", () => {
 		expect(router.state.location.pathname).toBe("/welcome");
 	});
 
+	it.each(["operator", "viewer"] as const)(
+		"keeps a %s without repositories on the page they asked for",
+		async (role) => {
+			useSignedIn({ repositories: [], role });
+			const { router } = renderApp("/hosts");
+			await screen.findByRole("navigation", { name: "Main navigation" });
+			expect(router.state.location.pathname).toBe("/hosts");
+		},
+	);
+
 	it("sends a signed-in user with a repository from /welcome to /hosts", async () => {
 		useSignedIn();
 		const { router } = renderApp("/welcome");

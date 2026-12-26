@@ -1,4 +1,8 @@
-import { type QueryClient, queryOptions } from "@tanstack/react-query";
+import {
+	type QueryClient,
+	queryOptions,
+	useQuery,
+} from "@tanstack/react-query";
 import { redirect } from "@tanstack/react-router";
 import { ApiError, setCsrfToken } from "@/api/fetcher";
 import {
@@ -9,6 +13,7 @@ import {
 	getStatusQueryOptions,
 	session,
 } from "@/api/gen/endpoints";
+import type { Scope, SessionInfo } from "@/api/gen/model";
 
 export const sessionQuery = queryOptions({
 	...getSessionQueryOptions({ query: { retry: false, staleTime: Infinity } }),
@@ -18,6 +23,30 @@ export const sessionQuery = queryOptions({
 		return current;
 	},
 });
+
+/** Every right a route can ask for: the token scopes and the session-only ones. */
+export type AnyScope =
+	| Scope
+	| "repos:read"
+	| "repos:write"
+	| "settings:read"
+	| "settings:write"
+	| "catalog:write"
+	| "tokens:read"
+	| "tokens:write"
+	| "hosts:enroll"
+	| "restore:preview"
+	| "users:read"
+	| "users:write";
+
+export function holds(session: SessionInfo | undefined, scope: AnyScope) {
+	return session?.scopes.includes(scope) ?? false;
+}
+
+export function useCan() {
+	const session = useQuery(sessionQuery).data;
+	return (scope: AnyScope) => holds(session, scope);
+}
 
 export const statusQuery = getStatusQueryOptions({
 	query: { retry: false, staleTime: 30_000 },

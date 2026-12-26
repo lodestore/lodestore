@@ -11,7 +11,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
 import { useFocusHeading } from "@/lib/focus-heading";
-import { infoQuery, repositoriesQuery, requireSession } from "@/lib/session";
+import {
+	holds,
+	infoQuery,
+	repositoriesQuery,
+	requireSession,
+	sessionQuery,
+} from "@/lib/session";
 
 export const Route = createFileRoute("/_app")({
 	beforeLoad: async ({ context: { queryClient }, location }) => {
@@ -20,7 +26,9 @@ export const Route = createFileRoute("/_app")({
 			queryClient.ensureQueryData(infoQuery),
 			queryClient.fetchQuery(repositoriesQuery),
 		]);
-		if (repositories.length === 0) {
+		// The wizard is closed to a role that cannot add a repository.
+		const session = queryClient.getQueryData(sessionQuery.queryKey);
+		if (repositories.length === 0 && holds(session, "repos:write")) {
 			throw redirect({ to: "/welcome" });
 		}
 	},
