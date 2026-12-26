@@ -531,6 +531,16 @@ impl Api {
             .expect("PUT request")
     }
 
+    pub async fn delete(&self, path: &str) -> reqwest::Response {
+        self.client
+            .delete(format!("{}{path}", self.base))
+            .header("cookie", &self.cookie)
+            .header("x-csrf-token", &self.csrf)
+            .send()
+            .await
+            .expect("DELETE request")
+    }
+
     pub async fn join_token(&self, repository_id: &str, labels: Value) -> String {
         let response = self
             .post(

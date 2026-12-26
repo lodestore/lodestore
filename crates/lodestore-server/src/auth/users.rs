@@ -53,6 +53,11 @@ pub struct UserItem {
 }
 
 #[derive(Deserialize, ToSchema)]
+pub struct RoleChange {
+    pub role: UserRole,
+}
+
+#[derive(Deserialize, ToSchema)]
 pub struct NewUser {
     /// The name they sign in with. It cannot be changed later.
     pub username: String,
@@ -142,7 +147,7 @@ async fn has_joined(conn: &mut AnyConnection, id: &str) -> Result<bool, ApiError
         .bind(id)
         .fetch_optional(conn)
         .await?
-        .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+        .ok_or_else(unknown_user)?;
     if row.try_get::<Option<i64>, _>("disabled_at")?.is_some() {
         return Err(ApiError::ConflictCode(
             "user_disabled",
@@ -375,10 +380,7 @@ async fn reset_password(
     .bind(&id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
+    end_sessions(&mut tx, &id).await?;
     drop_links_created_by(&mut tx, &id).await?;
     ensure_an_admin_remains(&mut tx).await?;
     tx.commit().await?;
@@ -386,9 +388,252 @@ async fn reset_password(
     Ok(Json(link))
 }
 
+fn unknown_user() -> ApiError {
+    ApiError::NotFound("user not found".into())
+}
+
+/// Takes the API tokens of `user_id` away for good and expires their unused join tokens.
+pub(super) async fn revoke_own_tokens(
+    conn: &mut AnyConnection,
+    user_id: &str,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE api_tokens SET revoked_at = $1 WHERE revoked_at IS NULL AND owner_user_id = $2",
+    )
+    .bind(now)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE join_tokens SET expires_at = $1 \
+         WHERE used_at IS NULL AND expires_at > $1 AND owner_user_id = $2",
+    )
+    .bind(now)
+    .bind(user_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn end_sessions(conn: &mut AnyConnection, user_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+#[utoipa::path(
+    put,
+    tag = "Users",
+    operation_id = "change_role",
+    summary = "Change a user's role",
+    description = "Takes effect on the next request of the user's sessions and API tokens. An \
+        unused invitation or password reset link of the user is withdrawn, and so are the links \
+        a user created who is no longer an administrator.",
+    security(("session" = ["users:write"], "csrf" = [])),
+    path = "/api/v1/users/{id}/role",
+    params(("id" = String, Path, description = "User id")),
+    request_body = RoleChange,
+    responses(
+        (status = 204, description = "The user has the role; the role they already had changes nothing"),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 404, description = "Unknown user", body = ErrorBody),
+        (status = 409, description = "`last_admin`", body = ErrorBody),
+        (status = 422, description = "Invalid role", body = ErrorBody),
+    )
+)]
+async fn change_role(
+    State(state): State<AppState>,
+    auth: Scoped<UsersWrite>,
+    Path(id): Path<String>,
+    Json(input): Json<RoleChange>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_step_up()?;
+    let session = auth.session()?;
+    let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    // The link goes with the role it was to give: whoever sends one now answers for it.
+    let changed = sqlx::query(
+        "UPDATE admin_users SET role = $1, link_hash = NULL, link_expires_at = NULL, \
+         link_created_by = NULL WHERE id = $2 AND role <> $1 RETURNING username",
+    )
+    .bind(input.role.as_str())
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(changed) = changed else {
+        sqlx::query("SELECT 1 FROM admin_users WHERE id = $1")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(unknown_user)?;
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    let username: String = changed.try_get("username")?;
+    if input.role != UserRole::Admin {
+        drop_links_created_by(&mut tx, &id).await?;
+    }
+    ensure_an_admin_remains(&mut tx).await?;
+    tx.commit().await?;
+    tracing::info!(user_id = %id, %username, role = input.role.as_str(), by = %session.username, "role changed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    tag = "Users",
+    operation_id = "disable_user",
+    summary = "Disable a user",
+    description = "The user's sessions end and their API and join tokens stop working until the \
+        user is enabled again. Their unused link and the links they created are withdrawn.",
+    security(("session" = ["users:write"], "csrf" = [])),
+    path = "/api/v1/users/{id}/disable",
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 204, description = "The user is disabled; disabling them again changes nothing"),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 404, description = "Unknown user", body = ErrorBody),
+        (status = 409, description = "`not_joined` or `last_admin`", body = ErrorBody),
+    )
+)]
+async fn disable_user(
+    State(state): State<AppState>,
+    auth: Scoped<UsersWrite>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_step_up()?;
+    let session = auth.session()?;
+    let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    // Before the sessions, as in a reset.
+    let disabled = sqlx::query(
+        "UPDATE admin_users SET disabled_at = COALESCE(disabled_at, $1), link_hash = NULL, \
+         link_expires_at = NULL, link_created_by = NULL \
+         WHERE id = $2 AND joined_at IS NOT NULL RETURNING username",
+    )
+    .bind(now_ms())
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(disabled) = disabled else {
+        sqlx::query("SELECT 1 FROM admin_users WHERE id = $1")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(unknown_user)?;
+        return Err(ApiError::ConflictCode(
+            "not_joined",
+            "This user hasn't joined yet. Delete them to withdraw the invitation.".into(),
+        ));
+    };
+    let username: String = disabled.try_get("username")?;
+    drop_links_created_by(&mut tx, &id).await?;
+    end_sessions(&mut tx, &id).await?;
+    ensure_an_admin_remains(&mut tx).await?;
+    tx.commit().await?;
+    tracing::info!(user_id = %id, %username, by = %session.username, "user disabled");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    tag = "Users",
+    operation_id = "enable_user",
+    summary = "Enable a user",
+    description = "The user can sign in again and their API and join tokens work again. Ended \
+        sessions and withdrawn links do not come back; a user disabled \
+        during a password reset needs a new reset link.",
+    security(("session" = ["users:write"], "csrf" = [])),
+    path = "/api/v1/users/{id}/enable",
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 204, description = "The user is enabled; enabling an enabled user changes nothing"),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 404, description = "Unknown user", body = ErrorBody),
+    )
+)]
+async fn enable_user(
+    State(state): State<AppState>,
+    auth: Scoped<UsersWrite>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_step_up()?;
+    let session = auth.session()?;
+    let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    let enabled =
+        sqlx::query("UPDATE admin_users SET disabled_at = NULL WHERE id = $1 RETURNING username")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(unknown_user)?;
+    let username: String = enabled.try_get("username")?;
+    tx.commit().await?;
+    tracing::info!(user_id = %id, %username, by = %session.username, "user enabled");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    delete,
+    tag = "Users",
+    operation_id = "delete_user",
+    summary = "Delete a user",
+    description = "Revokes the user's API tokens, expires their unused join tokens, ends their \
+        sessions and withdraws the links they created. Deleting a user who has not joined withdraws the invitation. Policies, jobs and \
+        snapshots stay, and the name can be used again.",
+    security(("session" = ["users:write"], "csrf" = [])),
+    path = "/api/v1/users/{id}",
+    params(("id" = String, Path, description = "User id")),
+    responses(
+        (status = 204, description = "The user is deleted"),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 404, description = "Unknown user", body = ErrorBody),
+        (status = 409, description = "`last_admin`", body = ErrorBody),
+    )
+)]
+async fn delete_user(
+    State(state): State<AppState>,
+    auth: Scoped<UsersWrite>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_step_up()?;
+    let session = auth.session()?;
+    let now = now_ms();
+    let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    // Holds the row first, so a sign-in in progress is seen by the DELETE of the sessions.
+    let deleted = sqlx::query(
+        "UPDATE admin_users SET disabled_at = COALESCE(disabled_at, $1) WHERE id = $2 \
+         RETURNING username",
+    )
+    .bind(now)
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(unknown_user)?;
+    let username: String = deleted.try_get("username")?;
+    revoke_own_tokens(&mut tx, &id, now).await?;
+    drop_links_created_by(&mut tx, &id).await?;
+    end_sessions(&mut tx, &id).await?;
+    sqlx::query("DELETE FROM admin_users WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    ensure_an_admin_remains(&mut tx).await?;
+    tx.commit().await?;
+    tracing::info!(user_id = %id, %username, by = %session.username, "user deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_users, create_user))
         .routes(routes!(renew_invite))
         .routes(routes!(reset_password))
+        .routes(routes!(change_role))
+        .routes(routes!(disable_user))
+        .routes(routes!(enable_user))
+        .routes(routes!(delete_user))
 }

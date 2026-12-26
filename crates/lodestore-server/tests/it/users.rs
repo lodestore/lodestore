@@ -940,3 +940,348 @@ async fn user_management_asks_scope_then_password_then_body() {
     assert_eq!(reply.status, 422, "{}", reply.text);
     ts.stop().await;
 }
+
+/// What an administrator does to an account besides inviting and resetting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    Role(&'static str),
+    Disable,
+    Enable,
+    Delete,
+}
+
+async fn change(api: &Api, id: &str, what: Change) -> Reply {
+    let user = format!("/api/v1/users/{id}");
+    let response = match what {
+        Change::Role(role) => {
+            let body = json!({ "role": role });
+            api.put(&format!("{user}/role"), &body).await
+        }
+        Change::Disable => api.post(&format!("{user}/disable"), &json!({})).await,
+        Change::Enable => api.post(&format!("{user}/enable"), &json!({})).await,
+        Change::Delete => api.delete(&user).await,
+    };
+    Reply::of(response).await
+}
+
+async fn changed(api: &Api, id: &str, what: Change) {
+    let reply = change(api, id, what).await;
+    assert_eq!(reply.status, 204, "{what:?} {id}: {}", reply.text);
+}
+
+/// An invited user's id and the secret of their link.
+async fn invitation(api: &Api, username: &str, role: &str) -> (String, String) {
+    let created = create(api, username, role).await;
+    let id = created["user"]["id"].as_str().unwrap().to_string();
+    (id, token_of(&created["link"]))
+}
+
+async fn create_token(api: &Api, scopes: &[&str]) -> String {
+    let body = json!({ "name": "t", "scopes": scopes, "expires_in_days": null });
+    let reply = post(api, "/api/v1/tokens", body).await;
+    assert_eq!(reply.status, 201, "{}", reply.text);
+    reply.json()["token"].as_str().unwrap().to_string()
+}
+
+async fn token_post(ts: &TestServer, token: &str, path: &str) -> u16 {
+    let url = format!("{}{path}", ts.rest_url());
+    let request = common::bearer_client(token).post(url).json(&json!({}));
+    request.send().await.unwrap().status().as_u16()
+}
+
+async fn token_get(ts: &TestServer, token: &str) -> u16 {
+    let url = format!("{}/api/v1/hosts", ts.rest_url());
+    let response = common::bearer_client(token).get(url).send().await;
+    response.unwrap().status().as_u16()
+}
+
+async fn enrolls(ts: &TestServer, join_token: &str, host: &str) -> bool {
+    lodestore_agent::enroll(lodestore_agent::EnrollArgs {
+        token: join_token.to_string(),
+        paths: ts.agent_paths(host),
+        hostname: Some(host.to_string()),
+        net: lodestore_agent::NetOptions::default(),
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_change_reaches_open_sessions() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let olga = ts.user("olga", "operator").await;
+        let token = create_token(&olga, &["restore:download"]).await;
+        let id = id_of("olga");
+        let download = "/api/v1/downloads";
+        let session = async || post(&olga, download, json!({})).await.status;
+
+        for (role, open) in [("viewer", false), ("operator", true), ("operator", true)] {
+            changed(&admin, &id, Change::Role(role)).await;
+            assert_eq!(text_of(&ts, "role", "olga").await, role, "[{name}]");
+            for status in [session().await, token_post(&ts, &token, download).await] {
+                assert_eq!(status != 403, open, "{role} {status} [{name}]");
+                assert_ne!(status, 401, "{role} [{name}]");
+            }
+            assert_eq!(sessions_of(&ts, &id).await, 1, "{role} [{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_stay_dead_when_their_creator_returns() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let boss = ts.user("boss", "admin").await;
+        let id = id_of("boss");
+
+        let (_, demoted) = invitation(&boss, "one", "viewer").await;
+        changed(&admin, &id, Change::Role("operator")).await;
+        changed(&admin, &id, Change::Role("admin")).await;
+        assert_eq!(verify(&ts, &demoted).await.status, 404, "[{name}] demoted");
+
+        let boss = Api::login(&ts.rest_url(), "boss", ADMIN_PASSWORD).await;
+        let (_, disabled) = invitation(&boss, "two", "viewer").await;
+        changed(&admin, &id, Change::Disable).await;
+        changed(&admin, &id, Change::Enable).await;
+        assert_eq!(
+            verify(&ts, &disabled).await.status,
+            404,
+            "[{name}] disabled"
+        );
+        let left = "admin_users WHERE link_hash IS NOT NULL";
+        assert_eq!(count(&ts, left).await, 0, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_change_withdraws_the_link() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let boss = ts.user("boss", "admin").await;
+        let (invited, first) = invitation(&admin, "iryna", "viewer").await;
+        ts.user("olga", "viewer").await;
+        let reset_id = id_of("olga");
+        let reply = reset(&admin, &reset_id).await;
+        assert_eq!(reply.status, 200, "[{name}] {}", reply.text);
+        let pending = token_of(&reply.json());
+
+        for (id, link, username, state) in [
+            (&invited, &first, "iryna", "invited"),
+            (&reset_id, &pending, "olga", "reset_pending"),
+        ] {
+            changed(&boss, id, Change::Role("viewer")).await;
+            assert_eq!(verify(&ts, link).await.status, 200, "[{name}] same role");
+            changed(&boss, id, Change::Role("admin")).await;
+            assert_eq!(verify(&ts, link).await.status, 404, "[{name}] {username}");
+            let users: Value = admin.get("/api/v1/users").await.json().await.unwrap();
+            let listed = users.as_array().unwrap().iter();
+            let item = listed.clone().find(|u| u["username"] == username).unwrap();
+            assert_eq!(item["state"], state, "[{name}]");
+            assert_eq!(item["link_expires_at"], Value::Null, "[{name}]");
+        }
+
+        let send = async |id: &str, route: &str| {
+            let path = format!("/api/v1/users/{id}/{route}");
+            let reply = post(&boss, &path, json!({})).await;
+            assert_eq!(reply.status, 200, "[{name}] {}", reply.text);
+            token_of(&reply.json())
+        };
+        let link = send(&invited, "invite").await;
+        let user = signed_in(&ts, &accept(&ts, &link, PASSWORD).await).await;
+        let session: Value = user.get("/api/v1/auth/session").await.json().await.unwrap();
+        assert_eq!(session["role"], "admin", "[{name}]");
+
+        let link = send(&reset_id, "password-reset").await;
+        changed(&admin, &reset_id, Change::Role("viewer")).await;
+        assert_eq!(accept(&ts, &link, PASSWORD).await.status, 404, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_stops_everything_and_enabling_resumes() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let boss = ts.user("boss", "admin").await;
+        let id = id_of("boss");
+        let token = create_token(&boss, &["hosts:read"]).await;
+        let join = boss.join_token(&repo, json!([])).await;
+
+        changed(&admin, &id, Change::Disable).await;
+        assert_eq!(sessions_of(&ts, &id).await, 0, "[{name}]");
+        assert_eq!(session_status(&boss).await, 401, "[{name}]");
+        let signed = login(&ts, "boss", ADMIN_PASSWORD).await;
+        assert_eq!(signed.status, 401, "[{name}]");
+        assert_eq!(token_get(&ts, &token).await, 401, "[{name}]");
+        assert!(!enrolls(&ts, &join, "while-disabled").await, "[{name}]");
+        let users: Value = admin.get("/api/v1/users").await.json().await.unwrap();
+        let listed = users.as_array().unwrap().iter();
+        let item = listed.clone().find(|u| u["username"] == "boss").unwrap();
+        assert_eq!(item["state"], "disabled", "[{name}]");
+
+        let since = text_of(&ts, "CAST(disabled_at AS TEXT)", "boss").await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        changed(&admin, &id, Change::Disable).await;
+        let again = text_of(&ts, "CAST(disabled_at AS TEXT)", "boss").await;
+        assert_eq!(again, since, "[{name}]");
+
+        changed(&admin, &id, Change::Enable).await;
+        changed(&admin, &id, Change::Enable).await;
+        assert_eq!(session_status(&boss).await, 401, "[{name}] old cookie");
+        assert_eq!(sessions_of(&ts, &id).await, 0, "[{name}]");
+        let signed = login(&ts, "boss", ADMIN_PASSWORD).await;
+        assert_eq!(signed.status, 204, "[{name}]");
+        assert_eq!(token_get(&ts, &token).await, 200, "[{name}]");
+        assert!(enrolls(&ts, &join, "enabled-again").await, "[{name}]");
+
+        // Disabled in the middle of a reset: the link does not come back.
+        ts.user("olga", "operator").await;
+        let olga = id_of("olga");
+        let link = token_of(&reset(&admin, &olga).await.json());
+        changed(&admin, &olga, Change::Disable).await;
+        assert_eq!(verify(&ts, &link).await.status, 404, "[{name}]");
+        changed(&admin, &olga, Change::Enable).await;
+        assert_eq!(verify(&ts, &link).await.status, 404, "[{name}]");
+        assert_eq!(accept(&ts, &link, PASSWORD).await.status, 404, "[{name}]");
+
+        let (invited, _) = invitation(&admin, "iryna", "viewer").await;
+        let reply = change(&admin, &invited, Change::Disable).await;
+        assert_eq!(reply.status, 409, "[{name}] {}", reply.text);
+        assert_eq!(reply.code().as_deref(), Some("not_joined"), "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_revokes_and_frees_the_name() {
+    const POLICY: &str = "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\n\
+        metadata:\n  name: nightly\nspec:\n  repository: main\n  selector:\n    \
+        matchLabels:\n      role: db\n  paths:\n    - /etc\n";
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let boss = ts.user("boss", "admin").await;
+        let id = id_of("boss");
+        let token = create_token(&boss, &["hosts:read"]).await;
+        let join = boss.join_token(&repo, json!([])).await;
+        let created = post(&boss, "/api/v1/policies", json!({ "yaml": POLICY })).await;
+        assert_eq!(created.status, 201, "[{name}] {}", created.text);
+        common::seed_agent(&ts, &repo, "host", "[]").await;
+        common::seed_backup_job(&ts, "host", 1, 60).await;
+        let (_, link) = invitation(&boss, "guest", "viewer").await;
+
+        changed(&admin, &id, Change::Delete).await;
+        assert_eq!(session_status(&boss).await, 401, "[{name}]");
+        assert_eq!(sessions_of(&ts, &id).await, 0, "[{name}]");
+        assert_eq!(token_get(&ts, &token).await, 401, "[{name}]");
+        assert!(!enrolls(&ts, &join, "after-delete").await, "[{name}]");
+        assert_eq!(verify(&ts, &link).await.status, 404, "[{name}]");
+        let unused = format!(
+            "join_tokens WHERE used_at IS NULL AND expires_at > {}",
+            lodestore_server::db::now_ms()
+        );
+        assert_eq!(count(&ts, &unused).await, 0, "[{name}]");
+        let tokens: Value = admin
+            .get("/api/v1/tokens?owner=all&state=revoked")
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tokens.as_array().unwrap().len(), 1, "[{name}] {tokens}");
+        assert_eq!(tokens[0]["owner"], Value::Null, "[{name}]");
+        assert_eq!(tokens[0]["created_by"], "boss", "[{name}]");
+        assert_eq!(count(&ts, "policies").await, 1, "[{name}]");
+        assert_eq!(count(&ts, "jobs").await, 1, "[{name}]");
+
+        let (again, link) = invitation(&admin, "boss", "admin").await;
+        assert_ne!(again, id, "[{name}]");
+        let new = signed_in(&ts, &accept(&ts, &link, PASSWORD).await).await;
+        let own: Value = new.get("/api/v1/tokens").await.json().await.unwrap();
+        assert_eq!(own, json!([]), "[{name}]");
+        assert_eq!(token_get(&ts, &token).await, 401, "[{name}]");
+
+        // Deleting someone who has not joined withdraws the invitation.
+        let (invited, link) = invitation(&admin, "iryna", "viewer").await;
+        changed(&admin, &invited, Change::Delete).await;
+        assert_eq!(verify(&ts, &link).await.status, 404, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_administrator_stays() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let id: String = sqlx::query("SELECT id FROM admin_users WHERE username = 'admin'")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .get("id");
+        // Administrators who cannot sign in do not count.
+        invitation(&admin, "iryna", "admin").await;
+        ts.user("olga", "admin").await;
+        assert_eq!(reset(&admin, &id_of("olga")).await.status, 200, "[{name}]");
+
+        let before = access_rows(&ts).await;
+        for what in [Change::Role("operator"), Change::Disable, Change::Delete] {
+            let reply = change(&admin, &id, what).await;
+            assert_eq!(reply.status, 409, "[{name}] {what:?}: {}", reply.text);
+            assert_eq!(reply.code().as_deref(), Some("last_admin"), "[{name}]");
+            assert_eq!(access_rows(&ts).await, before, "[{name}] {what:?}");
+        }
+        changed(&admin, &id, Change::Role("admin")).await;
+
+        let all = [
+            Change::Role("viewer"),
+            Change::Disable,
+            Change::Enable,
+            Change::Delete,
+        ];
+        for what in all {
+            let reply = change(&admin, "nobody", what).await;
+            assert_eq!(reply.status, 404, "[{name}] {what:?}: {}", reply.text);
+        }
+        ts.stop().await;
+    }
+}
+
+/// Every row that gives access, as text.
+async fn access_rows(ts: &TestServer) -> Vec<String> {
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT 'user ' || id || ' ' || role || ' ' || password_hash || ' ' \
+         || COALESCE(CAST(disabled_at AS TEXT), '-') || ' ' \
+         || COALESCE(CAST(link_expires_at AS TEXT), '-') || ' ' \
+         || COALESCE(link_created_by, '-') AS v FROM admin_users",
+        "SELECT 'session ' || user_id || ' ' || csrf_token AS v FROM sessions",
+        "SELECT 'token ' || id || ' ' || COALESCE(CAST(revoked_at AS TEXT), '-') AS v \
+         FROM api_tokens",
+        "SELECT 'join ' || id || ' ' || CAST(expires_at AS TEXT) AS v FROM join_tokens",
+    ] {
+        for row in sqlx::query(sql)
+            .fetch_all(&ts.state().db.pool)
+            .await
+            .unwrap()
+        {
+            rows.push(row.get("v"));
+        }
+    }
+    rows.sort();
+    rows
+}
