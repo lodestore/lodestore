@@ -446,12 +446,33 @@ pub fn max_runtime_of(policy: &BackupPolicy) -> Duration {
         .unwrap_or(DEFAULT_MAX_RUNTIME)
 }
 
+/// The agent's own files in its default state folder, for released agents that
+/// do not leave that folder out themselves. Names, not the whole folder: a
+/// server keeps its data under the same path.
+const AGENT_OWN_FILES: [&str; 9] = [
+    "/var/lib/lodestore/agent.*",
+    "/var/lib/lodestore/writer-keys",
+    "/var/lib/lodestore/s3-credentials.json",
+    "/var/lib/lodestore/repository.json",
+    "/var/lib/lodestore/identity.json",
+    "/var/lib/lodestore/.*",
+    "/var/lib/lodestore/.*/**",
+    "/var/lib/lodestore/db-restore",
+    "/var/lib/lodestore/db-restore/**",
+];
+
 pub fn job_spec(policy: &BackupPolicy) -> JobSpec {
     let spec = &policy.spec;
+    let source = normalized(&spec.source).map(selector_of);
+    let mut exclude = spec.exclude.clone();
+    if source.is_none() {
+        // Last, so that no `!` of the policy brings them back.
+        exclude.extend(AGENT_OWN_FILES.map(String::from));
+    }
     JobSpec {
         policy_name: policy.metadata.name.clone(),
         paths: spec.paths.clone(),
-        exclude: spec.exclude.clone(),
+        exclude,
         one_file_system: spec.one_file_system,
         exclude_caches: spec.exclude_caches,
         before: spec.hooks.before.iter().map(hook_spec).collect(),
@@ -471,7 +492,7 @@ pub fn job_spec(policy: &BackupPolicy) -> JobSpec {
         max_runtime_s: max_runtime_of(policy).as_secs(),
         gc_locks_required: false,
         distrusted_shards: Vec::new(),
-        source: normalized(&spec.source).map(selector_of),
+        source,
         ..Default::default()
     }
 }
@@ -1313,6 +1334,8 @@ mod run_rate_message_tests {
 
 #[cfg(test)]
 mod tests {
+    use lodestore_format::fs::filter::PathMatcher;
+
     use super::*;
 
     fn policy(spec: &str) -> BackupPolicy {
@@ -1384,6 +1407,51 @@ mod tests {
             ..Default::default()
         };
         assert!(source_of(&odd).is_err());
+    }
+
+    #[test]
+    fn files_jobs_leave_out_what_the_agent_keeps_for_itself() {
+        let hidden = |sent: &JobSpec, path: &str| {
+            PathMatcher::new(&sent.exclude)
+                .unwrap()
+                .is_match(format!("/var/lib/lodestore{path}").as_bytes(), false)
+        };
+        let theirs = [
+            "*.log",
+            "!/var/lib/lodestore/agent.key",
+            "!/var/lib/lodestore/**",
+        ];
+        let sent = job_spec(&policy(&format!(
+            "  paths: [/var/lib]\n  exclude: ['{}']\n",
+            theirs.join("', '")
+        )));
+        assert_eq!(sent.exclude[..theirs.len()], theirs);
+        for path in [
+            "/agent.key",
+            "/agent.key.new",
+            "/agent.crt",
+            "/.agent.key.tmp",
+            "/.old-1/agent.key",
+            "/writer-keys",
+            "/s3-credentials.json",
+            "/repository.json",
+            "/identity.json",
+            "/db-restore/a.cnf",
+        ] {
+            assert!(hidden(&sent, path), "{path}");
+        }
+        // A server keeps its data under the same path.
+        for path in ["", "/lodestore.db", "/restore/a", "/jobs/x", "-pitr/x"] {
+            assert!(!hidden(&sent, path), "{path}");
+        }
+
+        let sent = job_spec(&policy("  paths: [/var/lib]\n  exclude: [restore/]\n"));
+        assert!(hidden(&sent, "/restore/a"));
+
+        for source in ["proxmox-ct\n    pool: prod", "postgres"] {
+            let sent = job_spec(&policy(&format!("  source:\n    type: {source}\n")));
+            assert!(sent.exclude.is_empty(), "{source}");
+        }
     }
 
     #[test]
