@@ -120,9 +120,9 @@ pub async fn guard(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Sessions of one mode must not outlive a restart in the other: a demo
-/// cookie would otherwise stay a full administrator session once the flag is
-/// switched off, and an administrator session would survive into the demo.
+/// Sessions of one mode must not outlive a restart in the other. `session_of`
+/// already refuses a visitor's cookie outside the demo; this also removes such
+/// sessions, and an administrator's, from the database.
 pub async fn reset_sessions_on_mode_change(state: &AppState) -> Result<(), sqlx::Error> {
     let current = if state.config.demo_mode { "1" } else { "0" };
     let stored: Option<String> = sqlx::query("SELECT value FROM settings WHERE key = $1")
@@ -182,11 +182,14 @@ async fn auth_demo(
     }
     let client = limits::client_ip(&state.config, peer, &headers);
     state.auth.limits.check_demo(client)?;
-    let admin =
-        sqlx::query("SELECT id, password_hash FROM admin_users ORDER BY created_at LIMIT 1")
-            .fetch_optional(&state.db.pool)
-            .await?
-            .ok_or(ApiError::SetupRequired)?;
+    let admin = sqlx::query(
+        "SELECT id, password_hash FROM admin_users \
+         WHERE role = 'admin' AND disabled_at IS NULL AND password_hash <> '' \
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .fetch_optional(&state.db.pool)
+    .await?
+    .ok_or(ApiError::SetupRequired)?;
     let jar = start_session_for(
         &state,
         jar,
@@ -194,6 +197,7 @@ async fn auth_demo(
         &admin.try_get::<String, _>("password_hash")?,
         SESSION_LIFETIME,
         None,
+        true,
     )
     .await?;
     Ok((jar, StatusCode::NO_CONTENT))

@@ -21,6 +21,7 @@ use lodestore_server::repos::db::server_access;
 use lodestore_testkit::minio::MinioServer;
 use reqwest::Method;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 
 const REPO_PASSWORD: &str = "correct horse battery";
@@ -404,6 +405,80 @@ async fn changing_the_mode_ends_every_session() {
             .try_get("n")
             .unwrap();
         assert_eq!(count, 0);
+        ts.stop().await;
+    }
+}
+
+/// Two servers of different modes on one database, both running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demo_cookie_is_no_session_outside_the_demo() {
+    for backend in backends() {
+        let name = backend.name();
+        let demo = demo_server(&backend).await;
+        let database = demo.config.database_url.clone();
+        let plain = TestServer::start_with(&backend, |c| {
+            c.database_url = database;
+            c.schedule_tick_secs = 0;
+        })
+        .await;
+        let last_sign_in = || async {
+            sqlx::query("SELECT last_sign_in_at FROM admin_users")
+                .fetch_one(&plain.state().db.pool)
+                .await
+                .unwrap()
+                .try_get::<Option<i64>, _>("last_sign_in_at")
+                .unwrap()
+        };
+
+        let visitor = Visitor::demo(&demo).await;
+        assert_eq!(last_sign_in().await, None, "[{name}]");
+        let replayed = Visitor::with_cookie(&plain.rest_url(), &visitor.cookie)
+            .get("/api/v1/auth/session")
+            .await;
+        assert_eq!(replayed.status, 401, "[{name}] a demo cookie outside");
+
+        let admin = Visitor::password(&plain).await;
+        assert!(last_sign_in().await.is_some(), "[{name}]");
+        let inside = Visitor::with_cookie(&demo.rest_url(), &admin.cookie)
+            .get("/api/v1/auth/session")
+            .await;
+        assert_eq!(inside.status, 200, "[{name}] {}", inside.text);
+        assert_eq!(inside.json()["role"], "demo", "[{name}]");
+
+        plain.stop().await;
+        demo.stop().await;
+    }
+}
+
+/// A demo server of 0.2 that still runs on the upgraded database writes no `demo` column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_inserted_without_the_demo_column_does_not_count() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = plain_server(&backend).await;
+        let cookie = "written-by-an-older-server";
+        let now = now_ms();
+        let pool = &ts.state().db.pool;
+        let inserted = sqlx::query(
+            "INSERT INTO sessions (id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at) \
+             SELECT $1, id, 'x', $2, $3, $2 FROM admin_users WHERE username = 'admin'",
+        )
+        .bind(Sha256::digest(cookie.as_bytes()).to_vec())
+        .bind(now)
+        .bind(now + 3_600_000)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+
+        let visitor = Visitor::with_cookie(&ts.rest_url(), &format!("lodestore_session={cookie}"));
+        let refused = visitor.get("/api/v1/auth/session").await;
+        assert_eq!(refused.status, 401, "[{name}]");
+        sqlx::query("UPDATE sessions SET demo = 0")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(visitor.get("/api/v1/auth/session").await.status, 200);
         ts.stop().await;
     }
 }

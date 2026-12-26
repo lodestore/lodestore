@@ -14,8 +14,8 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::AuthUser;
 use super::access::{Access, Right, SessionScope, TOKEN_REFUSED, UNDECLARED};
+use super::{AuthUser, begin_access_change};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -440,6 +440,7 @@ async fn create_token(
     Json(input): Json<NewToken>,
 ) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
     auth.require_step_up()?;
+    let session = auth.session()?;
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Err(ApiError::Validation("Enter a name for the token.".into()));
@@ -477,9 +478,11 @@ async fn create_token(
         revoked_at: None,
         created_by: auth.actor(),
     };
+    let right = Right::Session(SessionScope::TokensWrite);
+    let mut tx = begin_access_change(&state, session, right).await?;
     sqlx::query(
         "INSERT INTO api_tokens (id, name, prefix, token_hash, scopes_json, created_by, \
-         created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         created_at, expires_at, owner_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&item.id)
     .bind(&item.name)
@@ -489,8 +492,10 @@ async fn create_token(
     .bind(&item.created_by)
     .bind(item.created_at)
     .bind(item.expires_at)
-    .execute(&state.db.pool)
+    .bind(&session.user_id)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(CreatedToken { token, item })))
 }
 

@@ -91,7 +91,7 @@ async fn create_join_token(
     get_repository(&state, &req.repository_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("repository not found".into()))?;
-    let issued = tokens::issue(&state, &req.repository_id, &req.labels).await?;
+    let issued = tokens::issue(&state, auth.session()?, &req.repository_id, &req.labels).await?;
     let command = crate::install::install_command(&state.config.public_url, &issued.token);
     Ok((
         StatusCode::CREATED,
