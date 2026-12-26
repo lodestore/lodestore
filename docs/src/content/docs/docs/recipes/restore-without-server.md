@@ -134,3 +134,5 @@ A recovery key that does not parse or fails its checksum makes `lode` exit with 
 ## After the restore
 
 Check the result before you declare it good: compare a few files, or run with `--verify`.
+
+After a whole host is restored and you have a server again, enrol its agent with `install.sh --force` and a new join token. Do not count on the agent's keys being in the backup (see [The agent's own files are not backed up](/docs/security/threat-model/#the-agents-own-files-are-not-backed-up)).

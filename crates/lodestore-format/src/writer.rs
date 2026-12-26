@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::fs::scan::{self, ScanTotals};
 use prost::Message;
 
-use crate::fs::walk::{CACHEDIR_TAG, ExtentReader, WalkOptions, Walker, data_extents};
+use crate::fs::walk::{ExtentReader, WalkOptions, Walker, data_extents};
 use crate::fs::{conv, hostname, meta, now};
 use crate::index::{
     INDEX_PREFIX, Index, SHARD_TARGET_SIZE, SupersedesTrust, index_object_key, parse_hex32,
@@ -1274,6 +1274,13 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
                 let full = join(path, name);
                 let st = Walker::stat(dirfd, name)
                     .map_err(|e| Error::InvalidInput(format!("{}: {e}", lossy(&full))))?;
+                if self
+                    .walk
+                    .hides(dirfd, name, &st)
+                    .map_err(|e| Error::InvalidInput(format!("{}: {e}", lossy(&full))))?
+                {
+                    continue;
+                }
                 if child.is_root {
                     if self.excluded(&full, &st) {
                         continue;
@@ -1313,16 +1320,13 @@ impl<'a, 'p, S: BlobStore> Session<'a, 'p, S> {
         path: &'b [u8],
     ) -> Fut<'b, Vec<pb::Node>> {
         Box::pin(async move {
-            let mut entries = match Walker::read_dir(dirfd) {
+            let entries = match self.walk.read_dir(dirfd) {
                 Ok(entries) => entries,
                 Err(e) => {
                     self.io_issue(path, e);
                     return Ok(Vec::new());
                 }
             };
-            if self.walk.exclude_caches && Walker::has_cache_tag(dirfd) {
-                entries.retain(|e| e.name == CACHEDIR_TAG);
-            }
             let mut nodes = Vec::new();
             let mut below = 0;
             let mut below_bytes = 0;

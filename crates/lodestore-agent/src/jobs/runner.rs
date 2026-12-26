@@ -10,7 +10,7 @@ use data_encoding::HEXLOWER;
 use lodestore_format::Error;
 use lodestore_format::crypto::BlobId;
 use lodestore_format::fs::filter::PathMatcher;
-use lodestore_format::fs::walk::WalkOptions;
+use lodestore_format::fs::walk::{OwnState, WalkOptions};
 use lodestore_format::index::hex32;
 use lodestore_format::keys::WriteKeys;
 use lodestore_format::locks::DEFAULT_MAX_RUNTIME;
@@ -38,7 +38,7 @@ use super::throttle::Throttled;
 use super::{JobCtx, ProgressCell, failed};
 use super::{ct_backup, db_backup, vm_backup};
 use crate::Paths;
-use crate::config::AgentSettings;
+use crate::config::{AgentSettings, DEFAULT_RESTORE_DIR};
 use crate::hooks::{HookError, HookPhase, HookRun, HookSpec, run_hook};
 
 const OUTPUT_CHUNK: usize = 8 * 1024;
@@ -79,6 +79,43 @@ pub(super) fn read_write_keys(paths: &Paths) -> Result<WriteKeys, String> {
             .map_err(|e| format!("{}: {e}", paths.writer_keys().display()))?,
     );
     WriteKeys::from_file_text(&text).map_err(|e| format!("writer keys: {e}"))
+}
+
+/// What a backup leaves out of the agent's state folder. A job that cannot
+/// tell does not run.
+pub(super) fn own_state(paths: &Paths) -> Result<Arc<OwnState>, String> {
+    OwnState::open(&paths.state_dir, DEFAULT_RESTORE_DIR)
+        .map(Arc::new)
+        .map_err(|e| {
+            format!(
+                "cannot keep the agent's own files in {} out of the backup: {e}",
+                paths.state_dir.display()
+            )
+        })
+}
+
+/// Says so when a path of the policy is one the backup leaves out.
+fn report_own_paths(ctx: &JobCtx, paths: &[String]) {
+    let Ok(state) = ctx.paths().state_dir.canonicalize() else {
+        return;
+    };
+    let restore = state.join(DEFAULT_RESTORE_DIR);
+    for path in paths {
+        if std::fs::canonicalize(path)
+            .is_ok_and(|p| p.starts_with(&state) && !p.starts_with(&restore))
+        {
+            ctx.event(
+                JobEventLevel::Info,
+                "own_files_skipped",
+                path.as_bytes(),
+                "",
+                &format!(
+                    "the agent does not back up its own files: of its state folder only \
+                     {DEFAULT_RESTORE_DIR}/ goes into a snapshot"
+                ),
+            );
+        }
+    }
 }
 
 fn sas_source(paths: &Paths, first: Zeroizing<String>) -> SasSource {
@@ -628,6 +665,11 @@ async fn backup(ctx: &JobCtx, spec: &JobSpec, deadline: Deadline) -> JobFinished
             }
         }
     };
+    let own_state = match own_state(ctx.paths()) {
+        Ok(own_state) => own_state,
+        Err(e) => return failed("backup_failed", &e),
+    };
+    report_own_paths(ctx, &spec.paths);
     let cell = ctx.progress_cell();
     let progress = move |p: &BackupProgress| record_progress(&cell, p);
     let on_issue = |issue: &IssueEvent<'_>| report_issue(ctx, issue);
@@ -641,6 +683,7 @@ async fn backup(ctx: &JobCtx, spec: &JobSpec, deadline: Deadline) -> JobFinished
                     exclude,
                     one_file_system: spec.one_file_system,
                     exclude_caches: spec.exclude_caches,
+                    own_state: Some(own_state),
                 },
                 parent,
                 prescan: true,

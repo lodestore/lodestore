@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lodestore_format::Error;
 use lodestore_format::crypto::{BLOB_TYPE_TREE, BlobId, Entropy};
 use lodestore_format::fs::filter::PathMatcher;
-use lodestore_format::fs::walk::WalkOptions;
+use lodestore_format::fs::walk::{OwnState, WalkOptions};
 use lodestore_format::keys::KdfCost;
 use lodestore_format::pb;
 use lodestore_format::reader::{Reader, RestoreOptions};
@@ -625,7 +625,7 @@ async fn backup_large_dir_split() {
 mod linux {
     use std::process::Command;
 
-    use lodestore_format::fs::walk::WalkOptions;
+    use lodestore_format::fs::walk::{OwnState, WalkOptions};
 
     use super::*;
 
@@ -634,6 +634,61 @@ mod linux {
     impl Drop for Mounted {
         fn drop(&mut self) {
             let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    fn bind(from: &Path, to: &Path) -> Mounted {
+        let status = Command::new("mount")
+            .arg("--bind")
+            .args([from, to])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mount --bind needs root");
+        Mounted(to.to_path_buf())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root; run scripts/test-linux.sh --root backup_root_"]
+    async fn backup_root_own_state_bind_mounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo_dir, src) = (tmp.path().join("repo"), tmp.path().join("src"));
+        let state = src.join("state");
+        for dir in [
+            &repo_dir,
+            &state.join("restore"),
+            &state.join("jobs"),
+            &state.join("pve-staging"),
+            &src.join("bind-state"),
+            &src.join("foreign"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(state.join("agent.key"), b"key").unwrap();
+        fs::write(state.join("jobs/x"), b"job").unwrap();
+        fs::write(state.join("restore/x"), b"restored").unwrap();
+        fs::write(src.join("bind-key"), b"").unwrap();
+        fs::write(src.join("foreign/f"), b"not the agent's").unwrap();
+        let _state = bind(&state, &src.join("bind-state"));
+        let _key = bind(&state.join("agent.key"), &src.join("bind-key"));
+        let _foreign = bind(&src.join("foreign"), &state.join("pve-staging"));
+        let own = Arc::new(OwnState::open(&state, "restore").unwrap());
+
+        let store = init_repo(&repo_dir).await;
+        let mut w = writer(&store).await;
+        let restored: &[(&str, &[u8])] = &[
+            ("bind-state/restore/x", b"restored"),
+            ("foreign/f", b"not the agent's"),
+            ("state/restore/x", b"restored"),
+        ];
+        for (i, (root, expected)) in [
+            (src.clone(), restored),
+            (src.join("bind-state/jobs/x"), &[]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let files = backed_up(&store, &mut w, &root, &src, &own, &[], tmp.path(), i).await;
+            assert_eq!(files, owned(expected), "{}", root.display());
         }
     }
 
@@ -690,6 +745,188 @@ mod linux {
         assert!(restored.join("mnt").is_dir());
         assert_eq!(fs::read_dir(restored.join("mnt")).unwrap().count(), 0);
     }
+}
+
+/// Every regular file below `dir` with its contents, by relative path.
+fn files_below(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                let name = entry
+                    .path()
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .display()
+                    .to_string();
+                out.insert(name, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn owned(files: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
+    files
+        .iter()
+        .map(|(name, data)| (name.to_string(), data.to_vec()))
+        .collect()
+}
+
+/// Backs `root` up with `own` kept out, checks that the prescan counted what
+/// was read, and returns the files the snapshot restores below `base`.
+#[allow(clippy::too_many_arguments)]
+async fn backed_up(
+    store: &LocalFsStore,
+    w: &mut Writer<&LocalFsStore>,
+    root: &Path,
+    base: &Path,
+    own: &Arc<OwnState>,
+    exclude: &[String],
+    scratch: &Path,
+    run: usize,
+) -> BTreeMap<String, Vec<u8>> {
+    let reports = RefCell::new(Vec::<BackupProgress>::new());
+    let outcome = w
+        .backup(
+            &[root.to_path_buf()],
+            BackupOptions {
+                prescan: true,
+                walk: WalkOptions {
+                    exclude: (!exclude.is_empty()).then(|| PathMatcher::new(exclude).unwrap()),
+                    own_state: Some(Arc::clone(own)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &|p| reports.borrow_mut().push(p.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.incomplete);
+
+    let last = reports.into_inner().pop().unwrap();
+    let stats = outcome.stats;
+    assert!(last.scan_done);
+    assert_eq!(
+        (last.files_total, last.bytes_total),
+        (
+            stats.files_new + stats.files_changed + stats.files_unchanged,
+            stats.bytes_total
+        ),
+        "{}",
+        root.display()
+    );
+
+    let target = scratch.join(format!("out-{run}"));
+    reader(store)
+        .await
+        .restore(
+            &outcome.snapshot_id,
+            &target,
+            &RestoreOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    files_below(&restored_path(&target, base))
+}
+
+#[tokio::test]
+async fn own_state_is_left_out_and_prescan_agrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo_dir, src, link) = (
+        tmp.path().join("repo"),
+        tmp.path().join("src"),
+        tmp.path().join("link"),
+    );
+    let (state, other) = (src.join("state"), src.join("other"));
+    for dir in [
+        &repo_dir,
+        &state.join("restore"),
+        &state.join("jobs"),
+        &other,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(state.join("agent.key"), b"key").unwrap();
+    fs::write(state.join("jobs/x"), b"job").unwrap();
+    fs::write(state.join("restore/x"), b"restored").unwrap();
+    fs::write(other.join("plain"), b"plain").unwrap();
+    fs::write(other.join("keys"), b"writer keys").unwrap();
+    fs::hard_link(state.join("agent.key"), other.join("copy")).unwrap();
+    let symlink = |to: &Path, name: &str| {
+        std::os::unix::fs::symlink(to, state.join(name)).unwrap();
+    };
+    symlink(&other.join("keys"), "writer-keys");
+    symlink(&state.join("nowhere"), "dangling");
+    symlink(&state.join("loop"), "loop");
+    symlink(&other, "folder");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    let own = Arc::new(OwnState::open(&link, "restore").unwrap());
+    fs::write(state.join("agent.key.new"), b"renewed after the start").unwrap();
+
+    let store = init_repo(&repo_dir).await;
+    let mut w = writer(&store).await;
+    let plain: (&str, &[u8]) = ("other/plain", b"plain");
+    let restored: (&str, &[u8]) = ("state/restore/x", b"restored");
+    let again = format!("!{}/agent.key", state.canonicalize().unwrap().display());
+    let cases = [
+        (src.clone(), vec![], vec![plain, restored]),
+        (state.clone(), vec![again], vec![restored]),
+        (link.clone(), vec![], vec![restored]),
+        (state.join("agent.key"), vec![], vec![]),
+        (state.join("jobs/x"), vec![], vec![]),
+        (state.join("agent.key.new"), vec![], vec![]),
+        (state.join("restore/x"), vec![], vec![restored]),
+        (other.join("copy"), vec![], vec![]),
+        (other.join("keys"), vec![], vec![]),
+    ];
+    for (i, (root, exclude, expected)) in cases.into_iter().enumerate() {
+        let files = backed_up(&store, &mut w, &root, &src, &own, &exclude, tmp.path(), i).await;
+        assert_eq!(files, owned(&expected), "{}", root.display());
+    }
+
+    // The files stay open until the backup ends, so their inodes are not
+    // given to anything else.
+    let held = Arc::downgrade(&own);
+    let calls = Cell::new(0);
+    w.backup(
+        std::slice::from_ref(&src),
+        BackupOptions {
+            walk: WalkOptions {
+                own_state: Some(own),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &|_| {
+            assert!(held.upgrade().is_some());
+            calls.set(calls.get() + 1);
+        },
+    )
+    .await
+    .unwrap();
+    assert!(calls.get() > 0);
+}
+
+#[test]
+fn own_state_that_cannot_be_read_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(OwnState::open(&tmp.path().join("missing"), "restore").is_err());
+    // Root reads a file whatever its mode says.
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let key = tmp.path().join("agent.key");
+    fs::write(&key, b"key").unwrap();
+    fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    assert!(OwnState::open(tmp.path(), "restore").is_err());
 }
 
 fn make_fifo(path: &Path) {

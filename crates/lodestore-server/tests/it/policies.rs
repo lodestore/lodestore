@@ -199,6 +199,10 @@ async fn policies_create_run_lists_queued_job() {
         let spec = job_spec(&ts, job["id"].as_str().unwrap()).await;
         assert_eq!(spec.tags, vec!["policy=nightly".to_string()]);
         assert_eq!(spec.paths, vec!["/etc".to_string()]);
+        let own = "/var/lib/lodestore/writer-keys".to_string();
+        assert!(spec.exclude.contains(&own), "{:?}", spec.exclude);
+        let (_, stored) = http.get("/api/v1/policies/nightly").await;
+        assert!(!stored.to_string().contains(&own), "{stored}");
         ts.stop().await;
     }
 }
