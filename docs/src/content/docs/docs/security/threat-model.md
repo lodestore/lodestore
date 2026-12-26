@@ -88,22 +88,23 @@ The agent's state folder (`/var/lib/lodestore`, or `--state-dir`) holds its priv
 
 - A file backup keeps the state folder itself and its `restore/` folder. Nothing else in it goes into a snapshot, whatever `paths` and `exclude` say, a pattern with `!` included. The agent recognises the folder by its device and inode, so reaching it through `/`, a parent folder, a symlink or a bind mount changes nothing.
 - The regular files at the top level of the folder, and the files that symlinks there point to, are left out under any other name too: a hard link or a bind mount of one of them is not backed up.
-- A job that cannot read the state folder or one of these files fails and writes no snapshot. A policy path inside the folder, other than under `restore/`, is noted in the job log as `own_files_skipped`.
-- An agent of an older version does not leave the folder out by itself. For its file jobs the server adds excludes for `/var/lib/lodestore`: `agent.*`, `writer-keys`, `s3-credentials.json`, `repository.json`, `identity.json`, names that start with `.` and the folder `db-restore`. Other files there are still backed up, and another `--state-dir`, a symlink, a bind mount or a hard link is not covered. Update the agent.
+- A job that cannot read the state folder or one of these files fails and writes no snapshot. A policy path that is the folder or lies inside it, other than under `restore/`, is noted in the job log as `own_files_skipped`.
+- An agent of an older version does not leave the folder out by itself. The server therefore adds excludes for `/var/lib/lodestore` to every file job, whatever the version of the agent: `agent.*`, `writer-keys`, `s3-credentials.json`, `repository.json`, `identity.json`, names that start with `.` and the folder `db-restore`. Other files there are still backed up, and another `--state-dir`, a symlink, a bind mount or a hard link is not covered. Update the agent.
 
 What this does not cover:
 
+- `lode backup` with paths, run by hand on a host. It works without the agent and leaves nothing out by itself: add `--exclude /var/lib/lodestore`.
 - An image of a disk that holds the state folder, such as a virtual machine backup, a snapshot of the file system (LVM, btrfs, ZFS), or a container backup of such files that `vzdump` reads from a snapshot or a copy. These are other devices or other inodes.
 - Copies of the files, including copies restored into `restore/`.
 - A hard link or a bind mount of anything inside a subfolder of the state folder, a bind mount of a subfolder elsewhere, and what a symlink inside a subfolder or to a folder points to.
-- A hard link to a key file that the agent replaced before the job started.
+- A hard link to a key file, or the former target of a symlink in place of one, once the agent has replaced that file: a renewal of the certificate writes a new file over the link and leaves the old key where it was.
 - `/etc/lodestore`, which is backed up like any other folder. It can hold the password of a proxy (`agent.env`) and the credentials files of database servers that you put there; exclude them if the people who may download restores must not see them.
 
-**Snapshots made before this change.** A file snapshot that an older agent took of the state folder or of a folder above it can contain the agent's private key, writer keys and storage credentials, and it stays in the repository until retention or a person removes it. Before you give `restore:download` to someone you would not trust with the storage:
+**Snapshots made before this change.** A file snapshot that an older agent took of the state folder or of a folder above it can contain the agent's private key, writer keys and storage credentials, and it stays in the repository until retention or a person removes it. Before you give `restore:download` or `restore:host` to someone you would not trust with the storage:
 
 1. Revoke those hosts, so that the server no longer accepts their old certificates and keys. Enrolling a host again does not do this by itself.
 2. Replace the agents' storage credentials. The points above on revoking a host say how, and what it cannot do.
-3. Enrol the hosts again with `install.sh --force` and a new join token. Each one registers as a new host.
+3. Enrol the hosts again with `install.sh --force` and a new join token. Each one registers as a new host with a new id and only the labels of the join token: add it to the policies that list hosts by id, set its labels again, and check that its next backup runs.
 
 The writer keys stay the same for the life of the repository. They cannot decrypt backed-up files, but together with read access to the storage they show whether the repository already holds a piece of data that their holder knows.
 
