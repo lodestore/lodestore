@@ -15,11 +15,11 @@
         "tags": [
           "Account"
         ],
-        "summary": "Get the administrator's account",
+        "summary": "Get your account",
         "operationId": "get_account",
         "responses": {
           "200": {
-            "description": "The signed-in administrator",
+            "description": "The signed-in user",
             "content": {
               "application/json": {
                 "schema": {
@@ -49,8 +49,8 @@
         "tags": [
           "Account"
         ],
-        "summary": "Change the administrator's email",
-        "description": "The address is where email channels send alerts unless a channel names its own.",
+        "summary": "Change your email",
+        "description": "An email channel without recipients sends alerts to the address of the oldest enabled administrator who has one.",
         "operationId": "update_account",
         "requestBody": {
           "content": {
@@ -107,8 +107,8 @@
         "tags": [
           "Account"
         ],
-        "summary": "Change the administrator's password",
-        "description": "Every other session is signed out; the current one stays. With `revoke_tokens`, every API token is revoked and every unused join token expires. A wrong current password answers 422, not 401, so the interface does not take it for an expired session.",
+        "summary": "Change your password",
+        "description": "Every session is closed, the answer sets a new session cookie, and the CSRF token changes; read it again from `GET /auth/session`. Invitation and password reset links you created stop working. With `revoke_tokens`, your API tokens are revoked and your unused join tokens expire. A wrong current password answers 422, not 401, so the interface does not take it for an expired session.",
         "operationId": "change_password",
         "requestBody": {
           "content": {
@@ -122,7 +122,7 @@
         },
         "responses": {
           "204": {
-            "description": "The password is changed"
+            "description": "The password is changed; a new session cookie is set"
           },
           "401": {
             "description": "Not signed in",
@@ -15098,7 +15098,7 @@
           },
           "revoke_tokens": {
             "type": "boolean",
-            "description": "Also revokes every API token and expires every unused join token.\nThe server has a single administrator, so tokens are not tied to a\nuser id and all of them go."
+            "description": "Also revokes your API tokens and expires your unused join tokens.\nThose of other users are not touched."
           }
         }
       },

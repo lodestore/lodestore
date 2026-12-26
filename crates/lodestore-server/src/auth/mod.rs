@@ -478,7 +478,6 @@ pub(crate) async fn insert_session_for(
     authenticated_at: Option<i64>,
     demo: bool,
 ) -> Result<Option<String>, ApiError> {
-    let cookie_value = random_token();
     let now = now_ms();
     let mut tx = state.db.begin_write().await?;
     // The first statement, so that it holds the user's row: a disable or a reset running
@@ -495,6 +494,22 @@ pub(crate) async fn insert_session_for(
     if current.rows_affected() == 0 {
         return Ok(None);
     }
+    let cookie_value =
+        insert_session_row(&mut tx, user_id, lifetime, authenticated_at, demo).await?;
+    tx.commit().await?;
+    Ok(Some(cookie_value))
+}
+
+/// Writes a session row on the caller's transaction and returns its cookie value.
+pub(crate) async fn insert_session_row(
+    conn: &mut AnyConnection,
+    user_id: &str,
+    lifetime: Duration,
+    authenticated_at: Option<i64>,
+    demo: bool,
+) -> Result<String, ApiError> {
+    let cookie_value = random_token();
+    let now = now_ms();
     sqlx::query(
         "INSERT INTO sessions (id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, \
          authenticated_at, demo) VALUES ($1, $2, $3, $4, $5, $4, $6, $7)",
@@ -506,10 +521,9 @@ pub(crate) async fn insert_session_for(
     .bind(now + i64::try_from(lifetime.as_millis()).unwrap_or(i64::MAX / 2))
     .bind(authenticated_at)
     .bind(i64::from(demo))
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
-    Ok(Some(cookie_value))
+    Ok(cookie_value)
 }
 
 pub(crate) async fn start_session(
@@ -549,7 +563,15 @@ pub(crate) async fn start_session_for(
     )
     .await?
     .ok_or(ApiError::Unauthorized)?;
-    let cookie = Cookie::build((SESSION_COOKIE, cookie_value))
+    Ok(jar.add(session_cookie(state, cookie_value, lifetime)))
+}
+
+pub(crate) fn session_cookie(
+    state: &AppState,
+    value: String,
+    lifetime: Duration,
+) -> Cookie<'static> {
+    Cookie::build((SESSION_COOKIE, value))
         .http_only(true)
         .same_site(SameSite::Strict)
         .secure(state.config.public_url.starts_with("https://"))
@@ -557,8 +579,7 @@ pub(crate) async fn start_session_for(
         .max_age(time::Duration::seconds(
             i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX / 2),
         ))
-        .build();
-    Ok(jar.add(cookie))
+        .build()
 }
 
 async fn live_session(

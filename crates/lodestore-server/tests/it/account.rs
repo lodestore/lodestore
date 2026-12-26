@@ -1,5 +1,7 @@
 use crate::common;
 
+use std::time::Duration;
+
 use common::{ADMIN_PASSWORD, Api, TestServer, backends, bearer_client};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -39,6 +41,13 @@ async fn change_password(
 
 async fn session_status(api: &Api) -> u16 {
     api.get("/api/v1/auth/session").await.status().as_u16()
+}
+
+/// The session a password change answers with.
+async fn renewed(ts: &TestServer, response: reqwest::Response) -> Api {
+    let set_cookie = response.headers()["set-cookie"].to_str().unwrap();
+    let cookie = set_cookie.split(';').next().unwrap();
+    Api::with_cookie(&ts.rest_url(), cookie).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -164,7 +173,9 @@ async fn account_password_signs_out_other_sessions() {
 
         let response = change_password(&ts, &first, ADMIN_PASSWORD, NEW_PASSWORD).await;
         assert_eq!(response.status(), 204, "[{}]", backend.name());
-        assert_eq!(session_status(&first).await, 200);
+        let current = renewed(&ts, response).await;
+        assert_eq!(session_status(&current).await, 200);
+        assert_eq!(session_status(&first).await, 401);
         assert_eq!(session_status(&second).await, 401);
 
         let client = reqwest::Client::new();
@@ -375,6 +386,7 @@ async fn change_password_revokes_tokens_when_asked() {
         assert_eq!(hosts_status(&second, &ts).await, 401, "[{name}]");
         assert_eq!(live_join_tokens(&ts).await, 0, "[{name}]");
         assert_eq!(session_status(&other).await, 401, "[{name}]");
+        let api = renewed(&ts, ok).await;
         assert_eq!(session_status(&api).await, 200, "[{name}]");
         let created = api
             .post(
@@ -402,6 +414,7 @@ async fn change_password_keeps_tokens_by_default() {
         assert_eq!(ok.status(), 204, "[{name}]");
         assert_eq!(hosts_status(&token, &ts).await, 200, "[{name}]");
         assert_eq!(live_join_tokens(&ts).await, 1, "[{name}]");
+        let api = renewed(&ts, ok).await;
         let again = change_password_with(&ts, &api, NEW_PASSWORD, Some(false)).await;
         assert_eq!(again.status(), 204, "[{name}]");
         assert_eq!(hosts_status(&token, &ts).await, 200, "[{name}]");
@@ -438,11 +451,224 @@ async fn a_correct_current_password_resets_the_failure_count() {
         }
         let changed = change_password(&ts, &api, ADMIN_PASSWORD, NEW_PASSWORD).await;
         assert_eq!(changed.status(), 204, "[{name}]");
+        let api = renewed(&ts, changed).await;
         for _ in 0..2 {
             let wrong = change_password(&ts, &api, "not the password", ADMIN_PASSWORD).await;
             assert_eq!(wrong.status(), 422, "[{name}]");
         }
         assert_eq!(session_status(&api).await, 200, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+async fn run_sql(ts: &TestServer, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+async fn count(ts: &TestServer, sql: &str) -> i64 {
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get("n")
+}
+
+async fn hash_of_admin(ts: &TestServer) -> String {
+    sqlx::query("SELECT password_hash FROM admin_users WHERE username = 'admin'")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get("password_hash")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_password_spares_the_tokens_of_others() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let admin = ts.api().await;
+        let operator = ts.user("olga", "operator").await;
+        let repo = ts.create_local_repository("main").await;
+        admin.join_token(&repo, json!([])).await;
+        admin.join_token(&repo, json!([])).await;
+        // An operator cannot create a join token; one was made before a demotion.
+        run_sql(
+            &ts,
+            "UPDATE join_tokens SET owner_user_id = 'user-olga' \
+             WHERE id = (SELECT MIN(id) FROM join_tokens)",
+        )
+        .await;
+        let of_admin = bearer_client(&ts.issue_token(&["hosts:read"]).await);
+        let created = operator
+            .post(
+                "/api/v1/tokens",
+                &json!({ "name": "ci", "scopes": ["hosts:read"], "expires_in_days": null }),
+            )
+            .await;
+        assert_eq!(created.status(), 201, "[{name}]");
+        let created: Value = created.json().await.unwrap();
+        let of_operator = bearer_client(created["token"].as_str().unwrap());
+
+        let ok = change_password_with(&ts, &operator, ADMIN_PASSWORD, Some(true)).await;
+        assert_eq!(ok.status(), 204, "[{name}]");
+        assert_eq!(hosts_status(&of_operator, &ts).await, 401, "[{name}]");
+        assert_eq!(hosts_status(&of_admin, &ts).await, 200, "[{name}]");
+        assert_eq!(live_join_tokens(&ts).await, 1, "[{name}]");
+        let of_olga = "SELECT COUNT(*) AS n FROM join_tokens \
+             WHERE owner_user_id = 'user-olga' AND expires_at > created_at + 60000";
+        assert_eq!(count(&ts, of_olga).await, 0, "[{name}]");
+        assert_eq!(session_status(&admin).await, 200, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_password_replaces_the_session() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        run_sql(&ts, "UPDATE admin_users SET last_sign_in_at = 1").await;
+        run_sql(&ts, "UPDATE sessions SET authenticated_at = 1").await;
+
+        for (current, new) in [
+            ("not the password", NEW_PASSWORD),
+            (ADMIN_PASSWORD, "short"),
+        ] {
+            let refused = change_password(&ts, &api, current, new).await;
+            assert_eq!(refused.status(), 422, "[{name}]");
+            assert!(refused.headers().get("set-cookie").is_none(), "[{name}]");
+        }
+        assert_eq!(session_status(&api).await, 200, "[{name}]");
+
+        let ok = change_password(&ts, &api, ADMIN_PASSWORD, NEW_PASSWORD).await;
+        assert_eq!(ok.status(), 204, "[{name}]");
+        let new = renewed(&ts, ok).await;
+
+        let token = json!({ "name": "ci", "scopes": ["hosts:read"], "expires_in_days": null });
+        let join = json!({ "repository_id": repo, "labels": [] });
+        assert_eq!(session_status(&api).await, 401, "[{name}]");
+        assert_eq!(api.post("/api/v1/tokens", &token).await.status(), 401);
+        assert_eq!(api.post("/api/v1/join-tokens", &join).await.status(), 401);
+
+        assert_ne!(new.cookie(), api.cookie(), "[{name}]");
+        assert_ne!(new.csrf, api.csrf, "[{name}]");
+        assert_eq!(new.post("/api/v1/tokens", &token).await.status(), 201);
+        let sessions = "SELECT COUNT(*) AS n FROM sessions";
+        assert_eq!(count(&ts, sessions).await, 1, "[{name}]");
+        let own = "SELECT COUNT(*) AS n FROM sessions WHERE demo = 0";
+        assert_eq!(count(&ts, own).await, 1, "[{name}]");
+        let signed_in = "SELECT last_sign_in_at AS n FROM admin_users";
+        assert_eq!(count(&ts, signed_in).await, 1, "[{name}] not a sign-in");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_password_does_not_undo_a_reset() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+
+        // With every Argon2 slot taken the handler has read the hash and waits.
+        let argon = &ts.state().auth.argon;
+        let held: Vec<_> = (0..argon.available())
+            .map(|_| {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let argon = argon.clone();
+                let task = tokio::spawn(async move { argon.run(move || wait.recv()).await });
+                (release, task)
+            })
+            .collect();
+        while argon.available() > 0 {
+            tokio::task::yield_now().await;
+        }
+        let reset = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            run_sql(&ts, "UPDATE admin_users SET password_hash = ''").await;
+            for (release, _) in &held {
+                release.send(()).unwrap();
+            }
+        };
+        let (response, ()) = tokio::join!(
+            change_password(&ts, &api, ADMIN_PASSWORD, NEW_PASSWORD),
+            reset
+        );
+        assert_eq!(response.status(), 422, "[{name}]");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "wrong_password", "[{name}]");
+        assert_eq!(hash_of_admin(&ts).await, "", "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_password_withdraws_the_links_it_created() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let _boss = ts.user("boss", "admin").await;
+        let admin_id: String = sqlx::query("SELECT id FROM admin_users WHERE username = 'admin'")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .get("id");
+        for (invited, by) in [("mine", admin_id.as_str()), ("theirs", "user-boss")] {
+            sqlx::query(
+                "INSERT INTO admin_users (id, username, password_hash, role, created_at, \
+                 link_hash, link_expires_at, link_created_by) VALUES ($1, $1, '', 'viewer', 1, \
+                 $2, $3, $4)",
+            )
+            .bind(invited)
+            .bind(invited.as_bytes().to_vec())
+            .bind(i64::MAX)
+            .bind(by)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        }
+
+        let ok = change_password_with(&ts, &api, ADMIN_PASSWORD, Some(false)).await;
+        assert_eq!(ok.status(), 204, "[{name}]");
+        let linked = |user: &str| {
+            format!(
+                "SELECT COUNT(*) AS n FROM admin_users WHERE username = '{user}' AND \
+                 (link_hash IS NOT NULL OR link_expires_at IS NOT NULL \
+                 OR link_created_by IS NOT NULL)"
+            )
+        };
+        assert_eq!(count(&ts, &linked("mine")).await, 0, "[{name}]");
+        assert_eq!(count(&ts, &linked("theirs")).await, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_password_waits_for_the_users_lock() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+
+        let response = ts
+            .while_users_are_locked(
+                change_password(&ts, &api, ADMIN_PASSWORD, NEW_PASSWORD),
+                "UPDATE admin_users SET password_hash = ''",
+            )
+            .await;
+        assert_eq!(response.status(), 422, "[{name}]");
+        assert!(response.headers().get("set-cookie").is_none(), "[{name}]");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "wrong_password", "[{name}]");
+        assert_eq!(hash_of_admin(&ts).await, "", "[{name}]");
+        let sessions = "SELECT COUNT(*) AS n FROM sessions";
+        assert_eq!(count(&ts, sessions).await, 1, "[{name}] no new session");
         ts.stop().await;
     }
 }

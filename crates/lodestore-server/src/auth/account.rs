@@ -1,4 +1,4 @@
-//! The administrator's own account: the email that alerts go to by default
+//! The signed-in user's own account: the email that alerts go to by default
 //! and the password. Session only: an API token never reaches these routes.
 
 use std::net::SocketAddr;
@@ -16,8 +16,9 @@ use utoipa_axum::routes;
 
 use super::limits::{GuardError, client_ip};
 use super::{
-    AnySession, AuthUser, MAX_SUBMITTED_PASSWORD_BYTES, SESSION_COOKIE, check_password,
-    hash_password, session_hash, session_password_failed, verify_password,
+    AnySession, AuthUser, MAX_SUBMITTED_PASSWORD_BYTES, SESSION_COOKIE, SESSION_LIFETIME,
+    check_password, hash_password, insert_session_row, lock_users, session_cookie, session_hash,
+    session_password_failed, verify_password,
 };
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -43,9 +44,8 @@ pub struct AccountInput {
 pub struct PasswordChange {
     pub current_password: String,
     pub new_password: String,
-    /// Also revokes every API token and expires every unused join token.
-    /// The server has a single administrator, so tokens are not tied to a
-    /// user id and all of them go.
+    /// Also revokes your API tokens and expires your unused join tokens.
+    /// Those of other users are not touched.
     #[serde(default)]
     pub revoke_tokens: bool,
 }
@@ -98,11 +98,15 @@ impl IntoResponse for AccountFailure {
     }
 }
 
-/// The address of the administrator, when one is set.
+/// The address of the oldest administrator who can sign in and has set one.
 pub async fn admin_email(state: &AppState) -> anyhow::Result<Option<String>> {
-    let row = sqlx::query("SELECT email FROM admin_users ORDER BY created_at, id LIMIT 1")
-        .fetch_optional(&state.db.pool)
-        .await?;
+    let row = sqlx::query(
+        "SELECT email FROM admin_users \
+         WHERE role = 'admin' AND disabled_at IS NULL AND email IS NOT NULL AND email <> '' \
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .fetch_optional(&state.db.pool)
+    .await?;
     Ok(row
         .map(|row| row.try_get::<Option<String>, _>("email"))
         .transpose()?
@@ -124,11 +128,11 @@ async fn account_of(state: &AppState, user: &AuthUser) -> Result<Account, ApiErr
     get,
     tag = "Account",
     operation_id = "get_account",
-    summary = "Get the administrator's account",
+    summary = "Get your account",
     security(("session" = [])),
     path = "/api/v1/account",
     responses(
-        (status = 200, description = "The signed-in administrator", body = Account),
+        (status = 200, description = "The signed-in user", body = Account),
         (status = 401, description = "Not signed in", body = ErrorBody),
     )
 )]
@@ -143,8 +147,9 @@ async fn get_account(
     put,
     tag = "Account",
     operation_id = "update_account",
-    summary = "Change the administrator's email",
-    description = "The address is where email channels send alerts unless a channel names its own.",
+    summary = "Change your email",
+    description = "An email channel without recipients sends alerts to the address of the oldest \
+        enabled administrator who has one.",
     security(("session" = [], "csrf" = [])),
     path = "/api/v1/account",
     request_body = AccountInput,
@@ -182,15 +187,17 @@ async fn update_account(
     post,
     tag = "Account",
     operation_id = "change_password",
-    summary = "Change the administrator's password",
-    description = "Every other session is signed out; the current one stays. With `revoke_tokens`, \
-        every API token is revoked and every unused join token expires. A wrong current \
-        password answers 422, not 401, so the interface does not take it for an expired session.",
+    summary = "Change your password",
+    description = "Every session is closed, the answer sets a new session cookie, and the CSRF \
+        token changes; read it again from `GET /auth/session`. Invitation and password reset \
+        links you created stop working. With `revoke_tokens`, your API tokens are revoked and \
+        your unused join tokens expire. A wrong current password answers 422, not 401, so the \
+        interface does not take it for an expired session.",
     security(("session" = [], "csrf" = [])),
     path = "/api/v1/account/password",
     request_body = PasswordChange,
     responses(
-        (status = 204, description = "The password is changed"),
+        (status = 204, description = "The password is changed; a new session cookie is set"),
         (status = 401, description = "Not signed in", body = ErrorBody),
         (status = 422, description = "`wrong_password` or `weak_password`", body = ErrorBody),
         (status = 429, description = "Too many attempts", body = ErrorBody),
@@ -204,7 +211,7 @@ async fn change_password(
     AnySession(user): AnySession,
     jar: CookieJar,
     Json(input): Json<PasswordChange>,
-) -> Result<StatusCode, AccountFailure> {
+) -> Result<(CookieJar, StatusCode), AccountFailure> {
     if let Err(message) = check_password(&input.new_password) {
         return Err(AccountFailure::Rejected("weak_password", message));
     }
@@ -221,10 +228,11 @@ async fn change_password(
         .map_err(ApiError::from)?;
     let current_hash: String = row.try_get("password_hash").map_err(ApiError::from)?;
     let current = input.current_password;
+    let checked = current_hash.clone();
     let correct = match state
         .auth
         .argon
-        .run(move || verify_password(&current, &current_hash))
+        .run(move || verify_password(&current, &checked))
         .await
     {
         Ok(correct) => correct,
@@ -248,43 +256,66 @@ async fn change_password(
 
     let new = input.new_password;
     let new_hash = state.auth.argon.run(move || hash_password(&new)).await??;
-    let keep = session;
-    let mut tx = state.db.pool.begin().await.map_err(ApiError::from)?;
-    sqlx::query("UPDATE admin_users SET password_hash = $1 WHERE id = $2")
-        .bind(new_hash)
+    let mut tx = state.db.begin_write().await.map_err(ApiError::from)?;
+    // The lock every creation of access takes, so a request of a session closed here
+    // cannot add a token afterwards. The links below are other users' rows.
+    lock_users(&mut tx).await?;
+    // A reset or a change that committed since the check above wins.
+    let changed = sqlx::query(
+        "UPDATE admin_users SET password_hash = $1 \
+         WHERE id = $2 AND password_hash = $3 AND disabled_at IS NULL",
+    )
+    .bind(new_hash)
+    .bind(&user.user_id)
+    .bind(current_hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(ApiError::from)?;
+    if changed.rows_affected() == 0 {
+        return Err(AccountFailure::Rejected("wrong_password", WRONG_PASSWORD));
+    }
+    // This session too: a stolen copy of its cookie is the same session.
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(ApiError::from)?;
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id_hash <> $2")
-        .bind(&user.user_id)
-        .bind(&keep)
         .execute(&mut *tx)
         .await
         .map_err(ApiError::from)?;
     let now = now_ms();
     if input.revoke_tokens {
-        sqlx::query("UPDATE api_tokens SET revoked_at = $1 WHERE revoked_at IS NULL")
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(ApiError::from)?;
         sqlx::query(
-            "UPDATE join_tokens SET expires_at = $1 WHERE used_at IS NULL AND expires_at > $1",
+            "UPDATE api_tokens SET revoked_at = $1 \
+             WHERE revoked_at IS NULL AND owner_user_id = $2",
         )
         .bind(now)
+        .bind(&user.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::from)?;
+        sqlx::query(
+            "UPDATE join_tokens SET expires_at = $1 \
+             WHERE used_at IS NULL AND expires_at > $1 AND owner_user_id = $2",
+        )
+        .bind(now)
+        .bind(&user.user_id)
         .execute(&mut *tx)
         .await
         .map_err(ApiError::from)?;
     }
-    sqlx::query("UPDATE sessions SET authenticated_at = $1 WHERE id_hash = $2")
-        .bind(now)
-        .bind(&keep)
-        .execute(&mut *tx)
-        .await
-        .map_err(ApiError::from)?;
+    // Whoever changes a password after a break-in must also close the invitations
+    // the intruder could have created, with or without a token to revoke.
+    sqlx::query(
+        "UPDATE admin_users SET link_hash = NULL, link_expires_at = NULL, link_created_by = NULL \
+         WHERE link_created_by = $1",
+    )
+    .bind(&user.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(ApiError::from)?;
+    let cookie =
+        insert_session_row(&mut tx, &user.user_id, SESSION_LIFETIME, Some(now), false).await?;
     tx.commit().await.map_err(ApiError::from)?;
-    Ok(StatusCode::NO_CONTENT)
+    let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
+    Ok((jar, StatusCode::NO_CONTENT))
 }
 
 #[utoipa::path(

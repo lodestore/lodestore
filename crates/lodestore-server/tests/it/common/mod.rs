@@ -454,7 +454,14 @@ impl Api {
             .to_str()
             .unwrap()
             .to_string();
-        let cookie = set_cookie.split(';').next().unwrap().to_string();
+        let cookie = set_cookie.split(';').next().unwrap();
+        Api::with_cookie(base, cookie).await
+    }
+
+    /// The client of a session cookie that was already issued.
+    pub async fn with_cookie(base: &str, cookie: &str) -> Api {
+        let client = reqwest::Client::new();
+        let cookie = cookie.to_string();
         let session: Value = client
             .get(format!("{base}/api/v1/auth/session"))
             .header("cookie", &cookie)
