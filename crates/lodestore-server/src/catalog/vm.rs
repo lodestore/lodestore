@@ -268,10 +268,13 @@ pub async fn needs_verification(
         return Ok(false);
     }
     let window = i64::from(verify_every.max(1));
-    let counted = if planned {
-        "AND COALESCE(s.origin, '') <> 'manual'"
+    let (counted, same_kind) = if planned {
+        (
+            "AND COALESCE(s.origin, '') <> 'manual'",
+            "origin <> 'manual'",
+        )
     } else {
-        ""
+        ("", "origin = 'manual'")
     };
     let newest = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT s.id, j.spec FROM snapshots s JOIN jobs j ON j.id = s.job_id \
@@ -346,10 +349,13 @@ pub async fn needs_verification(
     if !run.values().any(|(count, _)| *count >= verify_every) {
         return Ok(false);
     }
-    let last = sqlx::query(
+    // Of planned and manual runs each looks at its own last job: a manual run in between must
+    // not make a planned read that fails repeat, nor a cancelled manual read put it off.
+    let last = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT state, spec FROM jobs WHERE source_ref = $1 AND COALESCE(policy_name, '') = $2 \
-         AND state NOT IN ('queued', 'assigned', 'running') ORDER BY queued_at DESC LIMIT 1",
-    )
+         AND {same_kind} AND state NOT IN ('queued', 'assigned', 'running') \
+         ORDER BY queued_at DESC LIMIT 1"
+    )))
     .bind(source_ref)
     .bind(policy)
     .fetch_optional(&state.db.pool)
@@ -431,8 +437,8 @@ pub async fn queue_after_verification(state: &AppState, snapshot_id: &str) -> an
     };
     let queued = sqlx::query(
         "INSERT INTO jobs (id, host_id, policy_id, policy_name, source, state, spec, queued_at, \
-         origin, source_ref, source_meta_json) \
-         VALUES ($1, $2, $3, $4, 'manual', 'queued', $5, $6, $7, $8, $9) \
+         origin, source_ref, source_meta_json, follow_up) \
+         VALUES ($1, $2, $3, $4, 'manual', 'queued', $5, $6, $7, $8, $9, 1) \
          ON CONFLICT DO NOTHING",
     )
     .bind(uuid::Uuid::now_v7().to_string())

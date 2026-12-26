@@ -1064,6 +1064,17 @@ async fn vm_catalog_manual_runs_bring_no_planned_verification() {
             .await
             .unwrap();
         assert!(needs_as(&env, VM_A, 3, true).await, "[{name}] the third");
+        full_read(
+            &env,
+            &env.host,
+            &one_disk(VM_A, 8, true),
+            FullReason::Verification,
+        )
+        .await;
+        assert!(
+            !needs_as(&env, VM_A, 3, true).await,
+            "[{name}] a manual verification read is the newest"
+        );
         env.ts.stop().await;
     }
 }
@@ -1161,6 +1172,28 @@ async fn vm_catalog_failed_verification_is_not_repeated() {
             "an ordinary run follows a failed verification [{}]",
             backend.name()
         );
+        for sql in [
+            "UPDATE snapshots SET origin = 'schedule'",
+            "UPDATE jobs SET origin = 'schedule' WHERE id <> 'failed-verification'",
+        ] {
+            sqlx::query(sql).execute(env.pool()).await.unwrap();
+        }
+        assert!(
+            needs_as(&env, VM_A, 3, true).await,
+            "a failed manual read puts no planned one off [{}]",
+            backend.name()
+        );
+        for sql in [
+            "UPDATE jobs SET origin = 'manual'",
+            "UPDATE jobs SET origin = 'schedule' WHERE id = 'failed-verification'",
+        ] {
+            sqlx::query(sql).execute(env.pool()).await.unwrap();
+        }
+        assert!(
+            !needs_as(&env, VM_A, 3, true).await,
+            "manual runs do not repeat a planned read that failed [{}]",
+            backend.name()
+        );
         env.ts.stop().await;
     }
 }
@@ -1189,7 +1222,7 @@ async fn seed_vm_policy(env: &Env, every: u32) {
 
 /// Queues a run of the policy and lets the agent list its guests after it, so that the server
 /// expands the run into the instance of VM 100.
-async fn run_and_list(env: &Env, agent: &mut Fake) -> JobSpec {
+async fn run_and_list(env: &Env, agent: &mut Fake, origin: &str) -> JobSpec {
     let run = env
         .api
         .post(
@@ -1198,6 +1231,11 @@ async fn run_and_list(env: &Env, agent: &mut Fake) -> JobSpec {
         )
         .await;
     assert_eq!(run.status(), 200);
+    sqlx::query("UPDATE jobs SET origin = $1 WHERE state = 'queued'")
+        .bind(origin)
+        .execute(env.pool())
+        .await
+        .unwrap();
     let guest = ProxmoxGuest {
         kind: GuestKind::Vm as i32,
         vmid: 100,
@@ -1228,7 +1266,7 @@ async fn vm_catalog_dispatch_marks_the_verification_run() {
         increments(&env, VM_A, 2).await;
         let mut agent = Fake::connect_with(&env.ts, &env.host, &["source:proxmox-vm"]).await;
 
-        let spec = run_and_list(&env, &mut agent).await;
+        let spec = run_and_list(&env, &mut agent, "manual").await;
         let instance = spec.instance.expect("the run names the instance");
         assert_eq!(instance.key, key_of(CLUSTER, VM_A));
         assert!(spec.vm_verify, "[{}]", backend.name());
@@ -1246,6 +1284,59 @@ async fn vm_catalog_dispatch_marks_the_verification_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_dispatch_counts_no_manual_runs_for_a_planned_one() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        seed_vm_policy(&env, 2).await;
+        increments(&env, VM_A, 2).await;
+        let mut agent = Fake::connect_with(&env.ts, &env.host, &["source:proxmox-vm"]).await;
+
+        let spec = run_and_list(&env, &mut agent, "schedule").await;
+        assert!(spec.instance.is_some());
+        assert!(!spec.vm_verify, "[{}]", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_follow_ups_take_no_manual_run() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        seed_vm_policy(&env, 7).await;
+        let operator = env.ts.user("op", "operator").await;
+        let now = now_ms();
+        let insert = async |n: i64, follow_up: i64| {
+            sqlx::query(
+                "INSERT INTO jobs (id, host_id, policy_id, policy_name, source, state, spec, \
+                 queued_at, origin, follow_up) \
+                 VALUES ($1, $2, $3, $3, 'manual', 'succeeded', $4, $5, 'manual', $6)",
+            )
+            .bind(format!("run-{n}"))
+            .bind(&env.host.id)
+            .bind(POLICY)
+            .bind(JobSpec::default().encode_to_vec())
+            .bind(now - n * 1000)
+            .bind(follow_up)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        };
+        let run = format!("/api/v1/policies/{POLICY}/run");
+        for n in 1..=10 {
+            insert(n, 1).await;
+        }
+        let allowed = operator.post(&run, &serde_json::json!({})).await;
+        assert_eq!(allowed.status(), 200, "[{}]", backend.name());
+        for n in 11..=16 {
+            insert(n, 0).await;
+        }
+        let limited = operator.post(&run, &serde_json::json!({})).await;
+        assert_eq!(limited.status(), 429, "[{}]", backend.name());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vm_catalog_dispatch_leaves_an_ordinary_run_alone() {
     for backend in backends() {
         let env = Env::new(&backend).await;
@@ -1253,7 +1344,7 @@ async fn vm_catalog_dispatch_leaves_an_ordinary_run_alone() {
         increments(&env, VM_A, 2).await;
         let mut agent = Fake::connect_with(&env.ts, &env.host, &["source:proxmox-vm"]).await;
 
-        let spec = run_and_list(&env, &mut agent).await;
+        let spec = run_and_list(&env, &mut agent, "manual").await;
         assert!(spec.instance.is_some());
         assert!(!spec.vm_verify, "[{}]", backend.name());
         env.ts.stop().await;

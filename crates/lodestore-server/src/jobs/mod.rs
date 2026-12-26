@@ -684,7 +684,7 @@ async fn check_run_rate(
         let row = sqlx::query(
             "SELECT COUNT(DISTINCT queued_at) AS n, MIN(queued_at) AS oldest FROM jobs \
              WHERE policy_id = $1 AND host_id = $2 AND kind = 'backup' \
-             AND source = 'manual' AND origin = 'manual' AND queued_at > $3",
+             AND source = 'manual' AND origin = 'manual' AND follow_up = 0 AND queued_at > $3",
         )
         .bind(policy_id)
         .bind(host_id)
