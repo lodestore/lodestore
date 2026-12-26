@@ -37,10 +37,12 @@ pub enum SessionScope {
     TokensWrite,
     HostsEnroll,
     RestorePreview,
+    UsersRead,
+    UsersWrite,
 }
 
 impl SessionScope {
-    pub const ALL: [SessionScope; 9] = [
+    pub const ALL: [SessionScope; 11] = [
         SessionScope::ReposRead,
         SessionScope::ReposWrite,
         SessionScope::SettingsRead,
@@ -50,6 +52,8 @@ impl SessionScope {
         SessionScope::TokensWrite,
         SessionScope::HostsEnroll,
         SessionScope::RestorePreview,
+        SessionScope::UsersRead,
+        SessionScope::UsersWrite,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -63,6 +67,8 @@ impl SessionScope {
             SessionScope::TokensWrite => "tokens:write",
             SessionScope::HostsEnroll => "hosts:enroll",
             SessionScope::RestorePreview => "restore:preview",
+            SessionScope::UsersRead => "users:read",
+            SessionScope::UsersWrite => "users:write",
         }
     }
 }
@@ -169,7 +175,9 @@ impl Role {
                     | SessionScope::SettingsRead
                     | SessionScope::SettingsWrite
                     | SessionScope::CatalogWrite
-                    | SessionScope::HostsEnroll => false,
+                    | SessionScope::HostsEnroll
+                    | SessionScope::UsersRead
+                    | SessionScope::UsersWrite => false,
                 },
             },
             Role::Viewer => match right {
@@ -203,7 +211,9 @@ impl Role {
                     | SessionScope::SettingsWrite
                     | SessionScope::CatalogWrite
                     | SessionScope::HostsEnroll
-                    | SessionScope::RestorePreview => false,
+                    | SessionScope::RestorePreview
+                    | SessionScope::UsersRead
+                    | SessionScope::UsersWrite => false,
                 },
             },
             Role::Demo => match right {
@@ -237,7 +247,9 @@ impl Role {
                     | SessionScope::SettingsWrite
                     | SessionScope::CatalogWrite
                     | SessionScope::TokensWrite
-                    | SessionScope::HostsEnroll => false,
+                    | SessionScope::HostsEnroll
+                    | SessionScope::UsersRead
+                    | SessionScope::UsersWrite => false,
                 },
             },
         }
@@ -285,7 +297,7 @@ impl Access {
 }
 
 fn missing(rights: &[Right], principal: &Principal) -> String {
-    let names = |shown: fn(&Right) -> bool| {
+    let names = |shown: &dyn Fn(&Right) -> bool| {
         let names: Vec<&str> = rights
             .iter()
             .filter(|right| shown(right))
@@ -293,14 +305,22 @@ fn missing(rights: &[Right], principal: &Principal) -> String {
             .collect();
         names.join(" or ")
     };
-    let all = names(|_| true);
+    let all = names(&|_| true);
     if all.is_empty() {
         return UNDECLARED.into();
     }
     match principal {
         Principal::Session(_) => format!("Your role does not include the {all} scope."),
-        Principal::Token { .. } => {
-            let issuable = names(|right| matches!(right, Right::Token(_)));
+        Principal::Token { scopes, .. } => {
+            // Issued and still refused: only the owner's role can be the reason.
+            let withheld =
+                names(&|right| matches!(right, Right::Token(scope) if scopes.contains(scope)));
+            if !withheld.is_empty() {
+                return format!(
+                    "The role of the token's owner does not include the {withheld} scope."
+                );
+            }
+            let issuable = names(&|right| matches!(right, Right::Token(_)));
             if issuable.is_empty() {
                 format!("An API token cannot hold the {all} scope. Sign in to do this.")
             } else {
@@ -790,6 +810,8 @@ mod tests {
             id: "t".into(),
             name: "ci".into(),
             scopes: Scope::ALL.to_vec(),
+            owner_id: "u".into(),
+            owner_role: UserRole::Admin,
         };
         let refusal = |access: Access, principal: &Principal| match access.check(principal) {
             Err(ApiError::Forbidden(message)) => message,

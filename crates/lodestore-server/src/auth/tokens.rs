@@ -14,7 +14,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::access::{Access, Right, SessionScope, TOKEN_REFUSED, UNDECLARED};
+use super::access::{Access, Right, Role, SessionScope, TOKEN_REFUSED, UNDECLARED, UserRole};
 use super::{AuthUser, begin_access_change};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -158,6 +158,8 @@ scope_markers! {
     SettingsWrite => [Right::Session(SessionScope::SettingsWrite)],
     TokensWrite => [Right::Session(SessionScope::TokensWrite)],
     HostsEnroll => [Right::Session(SessionScope::HostsEnroll)],
+    UsersRead => [Right::Session(SessionScope::UsersRead)],
+    UsersWrite => [Right::Session(SessionScope::UsersWrite)],
     TokensRead => [Right::Session(SessionScope::TokensRead)],
     RestoreWrite => [
         Right::Token(Scope::RestoreHost),
@@ -185,19 +187,26 @@ pub enum Principal {
     Token {
         id: String,
         name: String,
+        /// What it was issued with; `allows` narrows it to the owner's role.
         scopes: Vec<Scope>,
+        owner_id: String,
+        owner_role: UserRole,
     },
 }
 
 pub struct Scoped<S: ScopeName>(Principal, PhantomData<S>);
 
 impl Principal {
-    /// A session holds what its role allows, a token what it was issued with.
+    /// A session holds what its role allows, a token what it was issued with
+    /// and its owner's role still allows.
     pub fn allows(&self, right: Right) -> bool {
         match self {
             Principal::Session(user) => user.role.allows(right),
-            Principal::Token { scopes, .. } => {
+            Principal::Token {
+                scopes, owner_role, ..
+            } => {
                 matches!(right, Right::Token(scope) if scopes.contains(&scope))
+                    && Role::from(*owner_role).allows(right)
             }
         }
     }
@@ -217,12 +226,16 @@ impl<S: ScopeName> Scoped<S> {
         if self.0.allows(Right::Token(scope)) {
             return Ok(());
         }
-        let (scope, purpose) = (scope.as_str(), purpose.into());
+        let purpose = purpose.into();
+        let name = scope.as_str();
         Err(ApiError::Forbidden(match &self.0 {
             Principal::Session(_) => {
-                format!("Your role does not include the {scope} scope, needed to {purpose}.")
+                format!("Your role does not include the {name} scope, needed to {purpose}.")
             }
-            Principal::Token { .. } => format!("The token needs the {scope} scope to {purpose}."),
+            Principal::Token { scopes, .. } if scopes.contains(&scope) => format!(
+                "The role of the token's owner does not include the {name} scope, needed to {purpose}."
+            ),
+            Principal::Token { .. } => format!("The token needs the {name} scope to {purpose}."),
         }))
     }
 
@@ -274,8 +287,10 @@ pub(crate) async fn verify_token(
     }
     let now = now_ms();
     let row = sqlx::query(
-        "SELECT id, name, scopes_json, last_used_at FROM api_tokens \
-         WHERE token_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)",
+        "SELECT t.id, t.name, t.scopes_json, t.last_used_at, t.owner_user_id, u.role \
+         FROM api_tokens t JOIN admin_users u ON u.id = t.owner_user_id \
+         WHERE t.token_hash = $1 AND t.revoked_at IS NULL \
+         AND (t.expires_at IS NULL OR t.expires_at > $2) AND u.disabled_at IS NULL",
     )
     .bind(hash_secret(secret.as_bytes()))
     .bind(now)
@@ -283,7 +298,11 @@ pub(crate) async fn verify_token(
     .await?
     .ok_or(ApiError::Unauthorized)?;
     let id: String = row.try_get("id")?;
+    // An owner awaiting a password reset keeps their tokens, so no password check.
+    let owner_role = UserRole::parse(&row.try_get::<String, _>("role")?);
     let principal = Principal::Token {
+        owner_id: row.try_get("owner_user_id")?,
+        owner_role: owner_role.ok_or(ApiError::Unauthorized)?,
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)?,
@@ -607,6 +626,8 @@ mod tests {
             id: "t".into(),
             name: "ci".into(),
             scopes: scopes.to_vec(),
+            owner_id: "u".into(),
+            owner_role: UserRole::Admin,
         };
         Scoped(principal, PhantomData)
     }
@@ -636,6 +657,23 @@ mod tests {
         assert_eq!(
             refusal(token(&[]).require_also(Scope::RestoreInPlace, "restore in place")),
             "The token needs the restore:in-place scope to restore in place."
+        );
+    }
+
+    #[test]
+    fn a_token_is_refused_for_the_role_of_its_owner() {
+        let Scoped(mut principal, marker) = token(&[Scope::RestoreInPlace]);
+        if let Principal::Token { owner_role, .. } = &mut principal {
+            *owner_role = UserRole::Operator;
+        }
+        let operator: Scoped<RestoreWrite> = Scoped(principal, marker);
+        assert_eq!(
+            refusal(operator.require_also(Scope::RestoreInPlace, "restore in place")),
+            "The role of the token's owner does not include the restore:in-place scope, needed to restore in place."
+        );
+        assert_eq!(
+            refusal(operator.require_also(Scope::RestoreHost, "restore")),
+            "The token needs the restore:host scope to restore."
         );
     }
 

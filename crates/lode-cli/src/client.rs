@@ -72,14 +72,24 @@ fn refusal(status: StatusCode, body: &[u8]) -> Option<TokenRefused> {
             if err.code != "forbidden" {
                 return None;
             }
-            let need = err
-                .message
-                .strip_prefix("The token needs the ")
-                .and_then(|rest| rest.strip_suffix('.'));
-            Some(TokenRefused(match need {
-                Some(need) => format!("The token was refused: it needs the {need}."),
-                None => "The token was refused: it may not use this request.".into(),
-            }))
+            let after = |prefix| {
+                err.message
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix('.'))
+            };
+            Some(TokenRefused(
+                if let Some(need) = after("The token needs the ") {
+                    format!("The token was refused: it needs the {need}.")
+                } else if let Some(missing) =
+                    after("The role of the token's owner does not include the ")
+                {
+                    format!(
+                        "The token was refused: the role of its owner does not include the {missing}."
+                    )
+                } else {
+                    "The token was refused: it may not use this request.".into()
+                },
+            ))
         }
         _ => None,
     }
@@ -271,6 +281,11 @@ mod tests {
         assert_eq!(
             refusal(StatusCode::FORBIDDEN, body).unwrap().0,
             "The token was refused: it needs the snapshots:delete scope to set or change retention."
+        );
+        let body = br#"{"code":"forbidden","message":"The role of the token's owner does not include the jobs:run scope."}"#;
+        assert_eq!(
+            refusal(StatusCode::FORBIDDEN, body).unwrap().0,
+            "The token was refused: the role of its owner does not include the jobs:run scope."
         );
         assert!(refusal(StatusCode::FORBIDDEN, br#"{"code":"csrf","message":"x"}"#).is_none());
         assert!(refusal(StatusCode::NOT_FOUND, b"").is_none());

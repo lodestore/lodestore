@@ -1026,3 +1026,113 @@ async fn tokens_accept_restore_scopes_by_source_type() {
         ts.stop().await;
     }
 }
+
+async fn issue_with(api: &Api, scopes: &[&str]) -> Client {
+    let created = create(api, "ci", scopes, Value::Null).await;
+    bearer_client(created["token"].as_str().unwrap())
+}
+
+async fn refused(client: &Client, base: &str, method: &str, path: &str) -> String {
+    let response = send(client, base, method, path).await;
+    assert_eq!(response.status(), 403, "{method} {path}");
+    error_of(response).await.1
+}
+
+async fn run_sql(ts: &TestServer, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+async fn used_tokens(ts: &TestServer) -> i64 {
+    sqlx::query("SELECT COUNT(*) AS n FROM api_tokens WHERE last_used_at IS NOT NULL")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_never_exceed_the_role_of_their_owner() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let api = ts.api().await;
+        let every: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
+        let all = issue_with(&api, &every).await;
+        let narrow = issue_with(&api, &["hosts:read"]).await;
+        assert_eq!(
+            refused(&narrow, &base, "GET", "/api/v1/policies").await,
+            "The token needs the policies:read scope.",
+            "[{name}]"
+        );
+
+        ts.set_role("admin", "viewer").await;
+        assert_eq!(
+            refused(&all, &base, "POST", "/api/v1/downloads").await,
+            "The role of the token's owner does not include the restore:download scope.",
+            "[{name}]"
+        );
+        assert_eq!(used_tokens(&ts).await, 0, "[{name}] a refusal is not a use");
+        let hosts = send(&all, &base, "GET", "/api/v1/hosts").await;
+        assert_eq!(hosts.status(), 200, "[{name}]");
+
+        ts.set_role("admin", "operator").await;
+        let download = send(&all, &base, "POST", "/api/v1/downloads").await;
+        assert_eq!(download.status(), 422, "[{name}] past the scope check");
+        assert_eq!(
+            refused(&all, &base, "DELETE", "/api/v1/snapshots/x").await,
+            "The role of the token's owner does not include the snapshots:delete scope.",
+            "[{name}]"
+        );
+        assert_eq!(
+            refused(&narrow, &base, "DELETE", "/api/v1/snapshots/x").await,
+            "The token needs the snapshots:delete scope.",
+            "[{name}]"
+        );
+
+        ts.set_role("admin", "admin").await;
+        assert_eq!(
+            refused(&narrow, &base, "GET", "/api/v1/policies").await,
+            "The token needs the policies:read scope.",
+            "[{name}] a promotion adds nothing"
+        );
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_of_a_disabled_owner_stop_and_resume() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let base = ts.rest_url();
+        let client = issue_with(&ts.api().await, &["hosts:read"]).await;
+        let status = async || {
+            let response = send(&client, &base, "GET", "/api/v1/hosts").await;
+            response.status().as_u16()
+        };
+
+        run_sql(&ts, "UPDATE admin_users SET disabled_at = 1").await;
+        assert_eq!(status().await, 401, "[{name}] disabled");
+        assert_eq!(used_tokens(&ts).await, 0, "[{name}] a 401 is not a use");
+        run_sql(&ts, "UPDATE admin_users SET disabled_at = NULL").await;
+        assert_eq!(status().await, 200, "[{name}] enabled again");
+
+        run_sql(&ts, "UPDATE admin_users SET password_hash = ''").await;
+        assert_eq!(status().await, 200, "[{name}] awaiting a password reset");
+
+        run_sql(&ts, "UPDATE admin_users SET role = 'root'").await;
+        assert_eq!(status().await, 401, "[{name}] unknown role");
+        run_sql(&ts, "UPDATE admin_users SET role = 'admin'").await;
+
+        run_sql(&ts, "UPDATE api_tokens SET owner_user_id = 'gone'").await;
+        assert_eq!(status().await, 401, "[{name}] no such owner");
+        run_sql(&ts, "UPDATE api_tokens SET owner_user_id = NULL").await;
+        assert_eq!(status().await, 401, "[{name}] no owner");
+        ts.stop().await;
+    }
+}
