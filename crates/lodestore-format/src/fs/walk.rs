@@ -362,3 +362,24 @@ impl Walker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_state_holds_every_file_it_leaves_out() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent.key"), b"k").unwrap();
+        std::fs::write(dir.path().join("writer-keys"), b"w").unwrap();
+        std::fs::create_dir(dir.path().join("restore")).unwrap();
+        let own = OwnState::open(dir.path(), "restore").unwrap();
+        let held: HashSet<_> = own
+            ._open
+            .iter()
+            .map(|fd| identity(&fstat(fd).unwrap()))
+            .collect();
+        assert_eq!(own.files.len(), 2);
+        assert!(own.files.is_subset(&held));
+    }
+}
