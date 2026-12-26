@@ -819,12 +819,17 @@ async fn vm_catalog_foreign_verification_ignored() {
 }
 
 async fn needs(env: &Env, uuid: &str, every: u32) -> bool {
+    needs_as(env, uuid, every, false).await
+}
+
+async fn needs_as(env: &Env, uuid: &str, every: u32, planned: bool) -> bool {
     needs_verification(
         env.ts.state(),
         &env.repo,
         POLICY,
         &key_of(CLUSTER, uuid),
         every,
+        planned,
     )
     .await
     .unwrap()
@@ -981,9 +986,9 @@ async fn vm_catalog_queues_run_after_verification() {
                 env.host.id.clone(),
                 key_of(CLUSTER, VM_A),
                 false,
-                "schedule".into()
+                "manual".into()
             )],
-            "[{}]",
+            "a manual read, a manual run [{}]",
             backend.name()
         );
         assert!(
@@ -992,6 +997,23 @@ async fn vm_catalog_queues_run_after_verification() {
                 .unwrap(),
             "one run waits already"
         );
+        for origin in ["schedule", "catchup"] {
+            for sql in [
+                "DELETE FROM jobs WHERE state = 'queued'".to_string(),
+                format!("UPDATE jobs SET origin = '{origin}'"),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .execute(env.pool())
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                queue_after_verification(env.ts.state(), &f.id)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(queued_runs(&env).await[0].3, "schedule", "{origin}");
+        }
         sqlx::query("UPDATE jobs SET state = 'succeeded' WHERE state = 'queued'")
             .execute(env.pool())
             .await
@@ -1010,6 +1032,38 @@ async fn vm_catalog_queues_run_after_verification() {
             "an ordinary snapshot queues nothing"
         );
         assert!(queued_runs(&env).await.is_empty());
+        env.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_catalog_manual_runs_bring_no_planned_verification() {
+    for backend in backends() {
+        let env = Env::new(&backend).await;
+        let mut last = increments(&env, VM_A, 2).await;
+        sqlx::query("UPDATE snapshots SET origin = 'schedule'")
+            .execute(env.pool())
+            .await
+            .unwrap();
+        for order in 4..7 {
+            last = increment(&env, &env.host, &last, &one_disk(VM_A, order, false), None).await;
+        }
+        let name = backend.name();
+        assert!(
+            needs_as(&env, VM_A, 3, false).await,
+            "[{name}] a manual run"
+        );
+        assert!(
+            !needs_as(&env, VM_A, 3, true).await,
+            "[{name}] two planned increments of three"
+        );
+        let planned = increment(&env, &env.host, &last, &one_disk(VM_A, 7, false), None).await;
+        sqlx::query("UPDATE snapshots SET origin = 'schedule' WHERE id = $1")
+            .bind(&planned.id)
+            .execute(env.pool())
+            .await
+            .unwrap();
+        assert!(needs_as(&env, VM_A, 3, true).await, "[{name}] the third");
         env.ts.stop().await;
     }
 }

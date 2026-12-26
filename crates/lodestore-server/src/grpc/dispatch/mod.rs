@@ -343,7 +343,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                                         let policy: Option<String> = row.try_get("policy_name")?;
                                         spec.vm_verify = decide_vm_verify(
                                             state,
-                                            (&job_id, &host_id),
+                                            &job_id,
                                             (policy.as_deref().unwrap_or_default(), &instance.key),
                                             guests.verify_every_or_default(),
                                             (&raw, spec.vm_verify),
@@ -473,22 +473,26 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
 /// spec of the job: the role of the snapshot the job writes is read from there.
 async fn decide_vm_verify(
     state: &AppState,
-    (job_id, host_id): (&str, &str),
+    job_id: &str,
     (policy, source_ref): (&str, &str),
     verify_every: u32,
     (raw, stored): (&[u8], bool),
 ) -> anyhow::Result<bool> {
-    let repository: String = sqlx::query("SELECT repository_id FROM agents WHERE id = $1")
-        .bind(host_id)
-        .fetch_one(&state.db.pool)
-        .await?
-        .try_get("repository_id")?;
+    let job = sqlx::query(
+        "SELECT a.repository_id, j.origin FROM jobs j JOIN agents a ON a.id = j.host_id \
+         WHERE j.id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&state.db.pool)
+    .await?;
+    let repository: String = job.try_get("repository_id")?;
     let wanted = crate::catalog::vm::needs_verification(
         state,
         &repository,
         policy,
         source_ref,
         verify_every,
+        job.try_get::<String, _>("origin")? != "manual",
     )
     .await?;
     if wanted != stored {
