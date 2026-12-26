@@ -7954,6 +7954,7 @@
           "Tokens"
         ],
         "summary": "List API tokens",
+        "description": "Your own tokens. With `owner=all`, the tokens of every user.",
         "operationId": "list_tokens",
         "parameters": [
           {
@@ -7965,6 +7966,18 @@
               "enum": [
                 "active",
                 "revoked"
+              ]
+            }
+          },
+          {
+            "name": "owner",
+            "in": "query",
+            "description": "`all` lists every user's tokens and needs `users:read`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all"
               ]
             }
           }
@@ -7994,7 +8007,7 @@
             }
           },
           "403": {
-            "description": "An API token cannot hold the `tokens:read` scope",
+            "description": "An API token cannot hold the `tokens:read` scope; `owner=all` needs `users:read`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8041,7 +8054,7 @@
             }
           },
           "403": {
-            "description": "`step_up_required`: the password was not entered in the last 15 minutes",
+            "description": "`forbidden`: your role does not include a requested scope. `step_up_required`: the password was not entered in the last 15 minutes",
             "content": {
               "application/json": {
                 "schema": {
@@ -8094,7 +8107,7 @@
             "description": "The token no longer works; revoking it again changes nothing"
           },
           "404": {
-            "description": "Unknown token",
+            "description": "Unknown token, or one of another user without `users:write`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8924,7 +8937,8 @@
           "prefix",
           "scopes",
           "created_at",
-          "created_by"
+          "created_by",
+          "effective_scopes"
         ],
         "properties": {
           "created_at": {
@@ -8933,6 +8947,13 @@
           },
           "created_by": {
             "type": "string"
+          },
+          "effective_scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scope"
+            },
+            "description": "What a request with the token gets now: `scopes` held to the owner's\nrole, and nothing while the owner is disabled."
           },
           "expires_at": {
             "type": [
@@ -8953,6 +8974,17 @@
           },
           "name": {
             "type": "string"
+          },
+          "owner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TokenOwner",
+                "description": "`null` when the user is gone."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "prefix": {
             "type": "string"
@@ -18775,6 +18807,36 @@
           }
         }
       },
+      "TokenOwner": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "disabled"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRole",
+                "description": "`null` when the stored role is not one this version knows."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
       "TokenStatus": {
         "type": "string",
         "enum": [
@@ -18800,6 +18862,15 @@
             "type": "string"
           }
         }
+      },
+      "UserRole": {
+        "type": "string",
+        "description": "The roles a user can be given. `demo` is not one of them, so no row in the\ndatabase and no request can assign it.",
+        "enum": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
       },
       "ValidateRequest": {
         "type": "object",
