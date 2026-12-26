@@ -802,7 +802,7 @@ pub async fn cancel_job(
         (status = 200, description = "The queued job of the same host and policy", body = RunJob),
         (status = 404, description = "Unknown job", body = ErrorBody),
         (status = 409, description = "The job cannot be repeated", body = ErrorBody),
-        (status = 429, description = "This policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds)", body = ErrorBody),
+        (status = 429, description = "This policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`", body = ErrorBody),
     )
 )]
 pub async fn rerun_job(
@@ -874,12 +874,13 @@ const RESTORE_IMAGE_OVERWRITE_PURPOSE: &str = "replace an existing disk image fi
 #[derive(Deserialize, ToSchema)]
 pub struct RestoreBody {
     pub snapshot_id: String,
-    /// Selected paths as base64url bytes without padding. For a disk image snapshot, `/` restores the whole image as one file NAME.img; replacing an existing file (`overwrite_changed`) needs `restore:in-place`; a disk image cannot be restored in place.
+    /// Selected paths as base64url bytes without padding. For a disk image snapshot, `/` restores the whole image as one file NAME.img; a disk image cannot be restored in place.
     pub items: Vec<String>,
     pub target_host_id: String,
     /// Absolute path of the folder to restore into; `/` with `in_place`.
     pub destination: String,
     pub in_place: bool,
+    /// What to do with a file that is already there. `overwrite_changed` needs `restore:in-place`, for any snapshot and in a new folder too; without that scope send `skip_existing` or `stop_if_not_empty`.
     pub conflict: ConflictPolicyDto,
     /// Restores file owners, setuid/setgid bits and file capabilities. An API token needs the `restore:in-place` scope for it. The owners of files of an unprivileged container are shifted by its id map, as the node sees them.
     pub restore_owners: bool,
@@ -902,8 +903,8 @@ pub struct RestoreCreated {
     request_body = RestoreBody,
     responses(
         (status = 201, description = "The restore job is queued", body = RestoreCreated),
-        (status = 400, description = "`restore_destination_root`: a restore into a new folder names `/`; `restore_in_place_not_empty`: a restore in place with `stop_if_not_empty`; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot be restored in place; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `restore_outside_roots`: the new folder is outside the folders the agent restores into; `restore_in_place_disabled`: the agent does not allow restores in place; `restore_agent_outdated`: a token cannot restore to an agent that does not check restore folders", body = ErrorBody),
-        (status = 403, description = "The token lacks `restore:host` for a new folder, or `restore:in-place` for a restore in place, with `restore_owners`, or for a whole disk image (`/`) with `overwrite_changed`, which could replace an existing disk image file; or `step_up_required`: a session restores in place, with `restore_owners`, replaces a disk image file, or restores to an agent that does not check restore folders, and the password was not entered in the last 15 minutes", body = ErrorBody),
+        (status = 400, description = "`restore_destination_root`: a restore into a new folder names `/`; `restore_in_place_not_empty`: a restore in place with `stop_if_not_empty`; `restore_unverified_in_place`: nothing signed the snapshot, so it cannot be restored in place; `restore_unverified_not_confirmed`: nothing signed the snapshot and `accept_unverified` is not set; `restore_outside_roots`: the new folder is outside the folders the agent restores into; `restore_in_place_disabled`: the agent does not allow restores in place; `restore_agent_outdated`: a token, or a session without `restore:in-place`, cannot restore to an agent that does not check restore folders", body = ErrorBody),
+        (status = 403, description = "The token or the session lacks `restore:host` for a new folder, or `restore:in-place` for a restore in place, with `restore_owners`, or with `overwrite_changed`, for any snapshot and in a new folder too; or `step_up_required`: a session with `restore:in-place` restores in place, with `restore_owners`, replaces a disk image file, or restores to an agent that does not check restore folders, and the password was not entered in the last 15 minutes", body = ErrorBody),
         (status = 404, description = "Unknown snapshot or host, or a selected path is missing", body = ErrorBody),
         (status = 422, description = "The selection, destination or host is not valid; the snapshot is neither a files backup, a container snapshot nor a disk image restored whole (select `/`); a disk image or a container snapshot cannot be restored in place; or the disk image has too many holes to restore through the server; `ct_idmap_unsupported`: `restore_owners` for a container whose id map gives an id to root of the node or cannot be recorded", body = ErrorBody),
         (status = 502, description = "The repository storage is unavailable", body = ErrorBody),

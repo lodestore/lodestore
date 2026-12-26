@@ -684,7 +684,7 @@ pub async fn list_policies(
     request_body = PolicyInput,
     responses(
         (status = 201, description = "The created policy", body = PolicyDetail),
-        (status = 403, description = "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention or a more frequent cron. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)", body = ErrorBody),
+        (status = 403, description = "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)", body = ErrorBody),
         (status = 409, description = "The name is taken", body = ErrorBody),
         (status = 422, description = "Invalid policy", body = ErrorBody),
     )
@@ -760,7 +760,7 @@ pub async fn get_policy(
     request_body = PolicyUpdate,
     responses(
         (status = 200, description = "The updated policy", body = PolicyDetail),
-        (status = 403, description = "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, a more frequent cron, or a change of source, paths, exclude, oneFileSystem, excludeCaches, repository or schedule.timezone of a policy with retention. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)", body = ErrorBody),
+        (status = 403, description = "The token lacks a scope this change needs: hooks:write for hooks or a wider selector or repository, snapshots:delete for retention, any change of the schedule (cron, time zone, jitter or catch-up window) of a policy with retention, or a change of source, paths, exclude, oneFileSystem, excludeCaches or repository of one; removing the schedule needs no extra scope. A session needs the password entered in the last 15 minutes for those changes (code step_up_required)", body = ErrorBody),
         (status = 404, description = "Unknown policy", body = ErrorBody),
         (status = 409, description = "The policy changed since base_revision (code policy_conflict)", body = ErrorBody),
         (status = 422, description = "Invalid policy or changed name", body = ErrorBody),
@@ -890,7 +890,7 @@ fn hosts_of(agents: &[AgentRow], row: &PolicyRow) -> Vec<(String, String)> {
     responses(
         (status = 200, description = "One job per matching host; existing active jobs are returned as is", body = RunResult),
         (status = 404, description = "Unknown policy", body = ErrorBody),
-        (status = 429, description = "The policy was started on one of its hosts 6 times in the last hour (code rate_limited, Retry-After in seconds)", body = ErrorBody),
+        (status = 429, description = "The policy was started on one of its hosts 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`", body = ErrorBody),
     )
 )]
 pub async fn run_policy(
@@ -951,7 +951,7 @@ pub(crate) fn policies_of_host<'a>(host: &AgentRow, rows: &'a [PolicyRow]) -> Ve
         (status = 404, description = "Unknown host", body = ErrorBody),
         (status = 409, description = "The host is revoked", body = ErrorBody),
         (status = 422, description = "A policy does not apply to the host", body = ErrorBody),
-        (status = 429, description = "A policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds)", body = ErrorBody),
+        (status = 429, description = "A policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`", body = ErrorBody),
     )
 )]
 pub async fn run_host(
