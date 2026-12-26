@@ -320,7 +320,8 @@ async fn change_password(
     operation_id = "step_up",
     summary = "Enter the password again",
     description = "A signed-in session must have entered its password within the last 15 \
-        minutes to create an API token or a join token; to start a restore that writes in \
+        minutes to create an API token or a join token; to invite a user, create a new \
+        invitation link or reset a password; to start a restore that writes in \
         place, restores owners or targets an agent without `restore_roots_v1`; to create, \
         update or apply policies so that hooks or retention change, or the schedule \
         (cron, time zone, jitter or catch-up window), or what or where a policy with \

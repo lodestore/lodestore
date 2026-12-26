@@ -899,3 +899,44 @@ async fn two_admins_cannot_reset_each_other() {
         ts.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_management_asks_scope_then_password_then_body() {
+    let ts = TestServer::start(&Backend::Sqlite).await;
+    let admin = ts.api().await;
+    let operator = ts.user("olga", "operator").await;
+    execute(&ts, "UPDATE sessions SET authenticated_at = 0").await;
+    let bad = json!({ "username": "", "role": "admin" });
+    let paths = [
+        "/api/v1/users",
+        "/api/v1/users/nobody/invite",
+        "/api/v1/users/nobody/password-reset",
+    ];
+    for path in paths {
+        let reply = post(&operator, path, bad.clone()).await;
+        assert_eq!(reply.status, 403, "{path}: {}", reply.text);
+        assert_eq!(
+            reply.json()["message"],
+            "Your role does not include the users:write scope.",
+            "{path}"
+        );
+        let reply = post(&admin, path, bad.clone()).await;
+        assert_eq!(reply.status, 403, "{path}: {}", reply.text);
+        assert_eq!(reply.code().as_deref(), Some("step_up_required"), "{path}");
+    }
+    // Resetting yourself is refused too, but only after the password.
+    let own: String = sqlx::query("SELECT id FROM admin_users WHERE username = 'admin'")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+        .get("id");
+    let reply = reset(&admin, &own).await;
+    assert_eq!(reply.code().as_deref(), Some("step_up_required"));
+
+    let entered = json!({ "password": ADMIN_PASSWORD });
+    let reply = post(&admin, "/api/v1/auth/step-up", entered).await;
+    assert_eq!(reply.status, 204, "{}", reply.text);
+    let reply = post(&admin, "/api/v1/users", bad).await;
+    assert_eq!(reply.status, 422, "{}", reply.text);
+    ts.stop().await;
+}
