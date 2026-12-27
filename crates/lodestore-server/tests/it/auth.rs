@@ -141,6 +141,10 @@ async fn creates_admin(backend: &Backend, logs: &LogBuffer) {
     assert_eq!(verify(token.clone()).await.status(), 204);
     assert_eq!(verify("not-the-token".to_string()).await.status(), 404);
 
+    let reserved = json!({ "token": token, "username": "anomaly", "password": SETUP_PASSWORD });
+    let reserved = post(&client, &base, "/api/v1/setup", reserved).await;
+    assert_eq!(reserved.status(), 422, "[{name}]");
+
     let short = post(
         &client,
         &base,
@@ -493,31 +497,38 @@ async fn the_limit_of_a_name_tells_no_account_apart() {
 /// must not show whether the name has an account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn names_that_share_a_counter_tell_no_account_apart() {
-    let ts = TestServer::start_with(&Backend::Sqlite, |c| {
-        c.trusted_proxies = vec!["127.0.0.0/8".to_string()];
-    })
-    .await;
-    let client = Client::new();
-    let url = format!("{}/api/v1/auth/login", ts.rest_url());
-    for username in ["admin", "nobody"] {
-        let shared = (0..)
-            .map(|n| format!("guess{n}"))
-            .find(|other| name_key(other) == name_key(username))
-            .unwrap();
-        for n in 0..=60 {
-            let asked = if n < 60 { shared.as_str() } else { username };
-            let response = client
-                .post(&url)
-                .header("x-forwarded-for", format!("198.51.100.{n}"))
-                .json(&json!({ "username": asked, "password": "wrong password" }))
-                .send()
-                .await
+    for backend in backends() {
+        let ts = TestServer::start_with(&backend, |c| {
+            c.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+        })
+        .await;
+        let client = Client::new();
+        let url = format!("{}/api/v1/auth/login", ts.rest_url());
+        for username in ["admin", "nobody"] {
+            let shared = (0..)
+                .map(|n| format!("guess{n}"))
+                .find(|other| name_key(other) == name_key(username))
                 .unwrap();
-            let expected = if n < 60 { 401 } else { 429 };
-            assert_eq!(response.status(), expected, "{username} {n}");
+            for n in 0..=60 {
+                let asked = if n < 60 { shared.as_str() } else { username };
+                let response = client
+                    .post(&url)
+                    .header("x-forwarded-for", format!("198.51.100.{n}"))
+                    .json(&json!({ "username": asked, "password": "wrong password" }))
+                    .send()
+                    .await
+                    .unwrap();
+                let expected = if n < 60 { 401 } else { 429 };
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "[{}] {username} {n}",
+                    backend.name()
+                );
+            }
         }
+        ts.stop().await;
     }
-    ts.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

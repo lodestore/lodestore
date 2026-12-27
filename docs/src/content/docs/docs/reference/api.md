@@ -64,8 +64,6 @@ A restore or download started with a token records `token:<name>` as who started
 
 Each user has one role: `admin`, `operator` or `viewer`. What each may do is listed in [Users and roles](/docs/security/threat-model/#users-and-roles). `demo` cannot be given to a user.
 
-A new name has 1 to 64 characters, no space at either end and no invisible characters. The names `anomaly`, `schedule` and `server` and names that start with `token:` are refused, because the server records them for other things. Letters of different alphabets that look alike are not told apart: check the name before you pass on a link.
-
 The list needs a session with `users:read`. Every change needs a session with `users:write`, the CSRF token and [the password entered again](#entering-the-password-again). Of the three roles only `admin` has these two scopes, and an API token cannot hold them.
 
 | Request | Body | Answer |
@@ -79,7 +77,9 @@ The list needs a session with `users:read`. Every change needs a session with `u
 | `POST /api/v1/users/{id}/enable` | none | `204`. |
 | `DELETE /api/v1/users/{id}` | none | `204`. The user's API tokens are revoked and unused join tokens expire. Policies, jobs and snapshots stay, and the name can be used again. |
 
-A name has 1 to 64 characters, no white space at either end and no invisible characters, and cannot be changed later. A link is shown only in the answer that creates it; the server does not send it anywhere.
+A name has 1 to 64 characters, no white space at either end and no invisible characters, and cannot be changed later. The names `anomaly`, `schedule` and `server` and names that start with `token:` are refused, because the server records them for other things. The same rules hold for the first administrator. Names that only look alike (letters of another alphabet, an accent written as a separate character) are different names: check the name before you pass on a link.
+
+A link is shown only in the answer that creates it; the server does not send it anywhere.
 
 An unknown user id answers `404`, and an invalid name or role `422`. A request that the state of the account does not allow answers `409` with one of these codes:
 
@@ -99,7 +99,7 @@ The person who got a link uses two routes that need no session and no CSRF token
 | Request | Body | Answer |
 | --- | --- | --- |
 | `POST /api/v1/auth/link/verify` | `{"token": "..."}` | `200` with `kind` (`invite` or `password_reset`), `username`, `role`, `invited_by` and `expires_at`. It does not use the link up. |
-| `POST /api/v1/auth/link/accept` | `{"token": "...", "password": "..."}` | `204` and the session cookie. A password shorter than 12 characters or longer than 1024 bytes answers `422`, and the link still works. |
+| `POST /api/v1/auth/link/accept` | `{"token": "...", "password": "..."}` | `204` and the session cookie. A password shorter than 12 characters or longer than 1024 bytes answers `422`, and the link still works. `401` means that the password is set but the account was disabled or reset at the same moment, so no session was opened. |
 
 A link that was used, has expired, was withdrawn or never existed answers `404` `not_found`, the same for all four. After 10 such requests in a minute from one client address the answer is `429` for every link from that address.
 

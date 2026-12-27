@@ -154,10 +154,7 @@ pub fn conflict_name(policy: ConflictPolicy) -> &'static str {
 }
 
 /// The role of the author of a queued restore; `None` when they are gone or disabled.
-pub(crate) async fn author_role(
-    pool: &sqlx::AnyPool,
-    user_id: &str,
-) -> sqlx::Result<Option<UserRole>> {
+async fn author_role(pool: &sqlx::AnyPool, user_id: &str) -> sqlx::Result<Option<UserRole>> {
     let row = sqlx::query("SELECT role FROM admin_users WHERE id = $1 AND disabled_at IS NULL")
         .bind(user_id)
         .fetch_optional(pool)
@@ -187,8 +184,10 @@ pub(crate) async fn author_of(
     })
 }
 
-/// Cancels a restore that has not started. It takes the pool, not a transaction: a statement
-/// that holds no other row while it waits cannot deadlock with those that change many jobs.
+/// Cancels a restore that has not started. One an agent may have received already gets a cancel
+/// request, which also ends it when it goes back to the queue. It takes the pool, not a
+/// transaction: a statement that holds no other row while it waits cannot deadlock with those
+/// that change many jobs.
 pub(crate) async fn cancel_lost_restore(pool: &sqlx::AnyPool, job_id: &str) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE jobs SET state = 'cancelled', finished_at = $1, error_code = 'author_lost_access', \
@@ -199,30 +198,30 @@ pub(crate) async fn cancel_lost_restore(pool: &sqlx::AnyPool, job_id: &str) -> s
     .bind(job_id)
     .execute(pool)
     .await?;
+    sqlx::query("UPDATE jobs SET cancel_requested = 1 WHERE id = $1 AND state = 'assigned'")
+        .bind(job_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
-/// Cancels the queued restores of `user_id` that `role` does not allow; all of them without a
-/// role.
+/// Cancels the restores of `user_id` that have not started and that they have no right to now.
 pub(crate) async fn cancel_queued_restores(
     pool: &sqlx::AnyPool,
     user_id: &str,
-    role: Option<UserRole>,
 ) -> sqlx::Result<()> {
     let rows = sqlx::query(
-        "SELECT id, restore_json FROM jobs WHERE state = 'queued' AND kind = 'restore'",
+        "SELECT id, restore_json FROM jobs \
+         WHERE state IN ('queued', 'assigned') AND kind = 'restore'",
     )
     .fetch_all(pool)
     .await?;
     for row in rows {
         let record = row
             .try_get::<Option<String>, _>("restore_json")?
-            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
-        let lost = record.is_some_and(|record| {
-            record.started_by_id.as_deref() == Some(user_id)
-                && !role.is_some_and(|role| record.allowed_to(role))
-        });
-        if lost {
+            .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok())
+            .filter(|record| record.started_by_id.as_deref() == Some(user_id));
+        if matches!(author_of(pool, record.as_ref()).await?, Author::LostRight) {
             cancel_lost_restore(pool, &row.try_get::<String, _>("id")?).await?;
         }
     }

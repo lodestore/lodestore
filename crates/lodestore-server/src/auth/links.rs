@@ -141,6 +141,7 @@ async fn verify(
     request_body = LinkPassword,
     responses(
         (status = 204, description = "The password is set; the session cookie is set"),
+        (status = 401, description = "The password was set, but the account was disabled or reset at the same moment, so no session was opened", body = ErrorBody),
         (status = 404, description = "The link was used, has expired, was withdrawn or never existed", body = ErrorBody),
         (status = 422, description = "The password is too short or too long; the link still works", body = ErrorBody),
         (status = 429, description = "Too many links that do not work", body = ErrorBody),

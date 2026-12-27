@@ -210,12 +210,12 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
         }
         let kind: String = row.try_get("kind")?;
         let raw: Vec<u8> = row.try_get("spec")?;
+        let mut author_role = None;
         let (spec, restore) = if kind == KIND_RESTORE {
             let record = row
                 .try_get::<Option<String>, _>("restore_json")?
                 .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
-            let author_role = match restore_jobs::author_of(&state.db.pool, record.as_ref()).await?
-            {
+            author_role = match restore_jobs::author_of(&state.db.pool, record.as_ref()).await? {
                 Author::Unrecorded => None,
                 Author::May(role) => Some(role),
                 Author::LostRight => {
@@ -438,13 +438,21 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 let record: Option<String> = row.try_get("restore_json")?;
                 match with_source_keys(state, spec, record.as_deref()).await {
                     Ok(spec) => {
-                        // Again after the claim: a cancellation that ran beside it found the
-                        // job neither queued nor started.
+                        // Again after the claim: a change of the author's access that ran
+                        // beside it saw no queued job. The next pass repeats every check.
                         let record = record.and_then(|json| serde_json::from_str(&json).ok());
-                        let author = restore_jobs::author_of(&state.db.pool, record.as_ref());
-                        if matches!(author.await?, Author::LostRight) {
+                        let author = restore_jobs::author_of(&state.db.pool, record.as_ref()).await;
+                        let unchanged = match &author {
+                            Ok(Author::Unrecorded) => true,
+                            Ok(Author::May(role)) => author_role == Some(*role),
+                            Ok(Author::LostRight) => false,
+                            Err(error) => {
+                                tracing::warn!(%error, job_id, "checking the author of a restore failed");
+                                false
+                            }
+                        };
+                        if !unchanged {
                             requeue_assigned(state, &job_id, &host_id).await?;
-                            restore_jobs::cancel_lost_restore(&state.db.pool, &job_id).await?;
                             continue;
                         }
                         Some(spec)

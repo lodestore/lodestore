@@ -430,6 +430,7 @@ async fn a_new_username_is_checked() {
         ("admin\u{61c}", invisible),
         ("admin\u{fe0f}", invisible),
         ("adm\u{e0020}in", invisible),
+        ("admin\u{1d173}", invisible),
         ("token:ci", reserved),
         ("Token:ci", reserved),
         ("anomaly", reserved),
@@ -1900,37 +1901,58 @@ async fn a_change_that_takes_no_right_cancels_nothing() {
     }
 }
 
-/// The author is disabled in the moment the restore is claimed, after the first check.
+/// The access of the author changes in the moment the restore is claimed, after the first
+/// checks. An operator's restore needs an agent that checks restore folders; an administrator's
+/// does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_claimed_while_its_author_is_disabled_is_not_sent() {
-    for backend in backends() {
-        let name = backend.name();
-        let Stand { pg, kinds } = stand(&backend).await;
-        let ts = &pg.ts;
-        let gone = ts.user("gone", "admin").await;
-        let lost = queue(&gone, &kinds[1]).await;
-        let sent = queue(&ts.api().await, &kinds[1]).await;
-        let disable = "UPDATE admin_users SET disabled_at = 1 WHERE username = 'gone';";
-        let when = "AFTER UPDATE ON jobs FOR EACH ROW WHEN (NEW.state = 'assigned')";
-        let trigger = match backend {
-            Backend::Sqlite => format!("CREATE TRIGGER claimed {when} BEGIN {disable} END"),
-            _ => format!(
-                "CREATE FUNCTION claimed() RETURNS trigger LANGUAGE plpgsql AS \
+async fn a_restore_claimed_while_its_author_loses_access_is_not_sent() {
+    let old_agent: &[&str] = &["restore_v1"];
+    for (change, caps, kind, state, code) in [
+        (
+            "disabled_at = 1",
+            &CAPS[..],
+            1,
+            "cancelled",
+            "author_lost_access",
+        ),
+        (
+            "role = 'operator'",
+            old_agent,
+            0,
+            "failed",
+            "restore_agent_outdated",
+        ),
+    ] {
+        for backend in backends() {
+            let name = backend.name();
+            let Stand { pg, kinds } = stand(&backend).await;
+            let ts = &pg.ts;
+            let gone = ts.user("gone", "admin").await;
+            let lost = queue(&gone, &kinds[kind]).await;
+            let sent = queue(&ts.api().await, &kinds[kind]).await;
+            let disable = format!("UPDATE admin_users SET {change} WHERE username = 'gone';");
+            let when = "AFTER UPDATE ON jobs FOR EACH ROW WHEN (NEW.state = 'assigned')";
+            let trigger = match backend {
+                Backend::Sqlite => format!("CREATE TRIGGER claimed {when} BEGIN {disable} END"),
+                _ => format!(
+                    "CREATE FUNCTION claimed() RETURNS trigger LANGUAGE plpgsql AS \
                  $$ BEGIN {disable} RETURN NULL; END $$; \
                  CREATE TRIGGER claimed {when} EXECUTE FUNCTION claimed()"
-            ),
-        };
-        execute(ts, &trigger).await;
+                ),
+            };
+            execute(ts, &trigger).await;
 
-        let mut agent = Fake::connect_with(ts, &pg.host, &CAPS).await;
-        assert_eq!(agent.recv(assigned_restore).await.0, sent, "[{name}]");
-        let cancelled = (
-            "cancelled".to_string(),
-            Some("author_lost_access".to_string()),
-        );
-        assert_eq!(job_state(ts, &lost).await, cancelled, "[{name}]");
-        drop(agent);
-        pg.ts.stop().await;
+            let mut agent = Fake::connect_with(ts, &pg.host, caps).await;
+            assert_eq!(
+                agent.recv(assigned_restore).await.0,
+                sent,
+                "[{name}] {change}"
+            );
+            let ended = (state.to_string(), Some(code.to_string()));
+            assert_eq!(job_state(ts, &lost).await, ended, "[{name}] {change}");
+            drop(agent);
+            pg.ts.stop().await;
+        }
     }
 }
 
@@ -1955,8 +1977,23 @@ async fn a_right_that_returns_revives_no_restore() {
                 &format!("UPDATE admin_users SET {missed} WHERE username = '{user}'"),
             )
             .await;
+            // Handed to an agent that never answered; it would go back to the queue.
+            let assigned = queue(&admin, &kinds[1]).await;
+            let mut record = serde_json::to_value(record_of(ts, &assigned).await).unwrap();
+            record["started_by_id"] = json!(id_of(user));
+            execute(
+                ts,
+                &format!(
+                    "UPDATE jobs SET state = 'assigned', assigned_at = 1, restore_json = '{record}' \
+                     WHERE id = '{assigned}'"
+                ),
+            )
+            .await;
             changed(&admin, &id_of(user), back).await;
             assert_eq!(job_state(ts, &lost).await.0, "cancelled", "[{name}] {user}");
+            let requested = format!("jobs WHERE id = '{assigned}' AND cancel_requested = 1");
+            assert_eq!(count(ts, &requested).await, 1, "[{name}] {user}");
+            execute(ts, &format!("DELETE FROM jobs WHERE id = '{assigned}'")).await;
             let expected = if user == "off" { "cancelled" } else { "queued" };
             assert_eq!(job_state(ts, &kept).await.0, expected, "[{name}] {user}");
         }

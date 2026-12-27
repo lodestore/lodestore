@@ -260,7 +260,7 @@ pub async fn bootstrap_admin(state: &AppState) -> anyhow::Result<()> {
         setup::announce(state);
         return Ok(());
     };
-    check_username(&state.config.admin_username).map_err(anyhow::Error::msg)?;
+    users::check_new_username(&state.config.admin_username).map_err(anyhow::Error::msg)?;
     check_password(password.expose()).map_err(anyhow::Error::msg)?;
     let pw = password.expose().to_owned();
     let hash = state
@@ -694,10 +694,8 @@ async fn login(
         ),
         None => (None, None),
     };
-    let session = match &user_id {
-        Some(id) => live_session(&state, &jar, id).await?,
-        None => None,
-    };
+    // Asked for an unknown name too, so that the time of the answer tells nothing.
+    let session = live_session(&state, &jar, user_id.as_deref().unwrap_or_default()).await?;
     let name_counted = state.auth.limits.check_login_name(
         client,
         &req.username,

@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
-use crate::jobs::restore::{author_role, cancel_queued_restores};
+use crate::jobs::restore::cancel_queued_restores;
 use crate::state::AppState;
 
 const INVITE_TTL_MS: i64 = 72 * 3_600_000;
@@ -96,6 +96,7 @@ fn invisible(c: char) -> bool {
             | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}')
 }
 
@@ -107,7 +108,7 @@ fn reserved(name: &str) -> bool {
 
 /// Stricter than the sign-in check: a name is never renamed, and existing names
 /// are left as they are.
-fn check_new_username(name: &str) -> Result<(), &'static str> {
+pub(super) fn check_new_username(name: &str) -> Result<(), &'static str> {
     check_username(name)?;
     if name.starts_with(char::is_whitespace)
         || name.ends_with(char::is_whitespace)
@@ -454,10 +455,10 @@ async fn end_sessions(conn: &mut AnyConnection, user_id: &str) -> Result<(), sql
 }
 
 /// Ends the queued restores a committed change took the right to. The access is gone already,
-/// so a failure is not the caller's: the dispatcher checks the author again, and
-/// `end_lost_restores` does before the user can get the right back.
-async fn end_restores(state: &AppState, user_id: &str, role: Option<UserRole>) {
-    if let Err(error) = cancel_queued_restores(&state.db.pool, user_id, role).await {
+/// so a failure is not the caller's: the dispatcher checks the author again, and so does
+/// `end_lost_restores` before the user can get the right back.
+async fn end_restores(state: &AppState, user_id: &str) {
+    if let Err(error) = cancel_queued_restores(&state.db.pool, user_id).await {
         tracing::warn!(%error, user_id = %user_id, "cancelling queued restores failed");
     }
 }
@@ -466,8 +467,7 @@ async fn end_restores(state: &AppState, user_id: &str, role: Option<UserRole>) {
 /// give the right back: a restore that `end_restores` missed, because it failed or the job
 /// was still being written, would start then.
 async fn end_lost_restores(state: &AppState, user_id: &str) -> Result<(), sqlx::Error> {
-    let role = author_role(&state.db.pool, user_id).await?;
-    cancel_queued_restores(&state.db.pool, user_id, role).await
+    cancel_queued_restores(&state.db.pool, user_id).await
 }
 
 #[utoipa::path(
@@ -526,7 +526,7 @@ async fn change_role(
     ensure_an_admin_remains(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(user_id = %id, %username, role = input.role.as_str(), by = %session.username, "role changed");
-    end_restores(&state, &id, Some(input.role)).await;
+    end_restores(&state, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -584,7 +584,7 @@ async fn disable_user(
     ensure_an_admin_remains(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(user_id = %id, %username, by = %session.username, "user disabled");
-    end_restores(&state, &id, None).await;
+    end_restores(&state, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -677,7 +677,7 @@ async fn delete_user(
     ensure_an_admin_remains(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(user_id = %id, %username, by = %session.username, "user deleted");
-    end_restores(&state, &id, None).await;
+    end_restores(&state, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

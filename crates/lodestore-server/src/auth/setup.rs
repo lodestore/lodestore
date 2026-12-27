@@ -12,9 +12,9 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::limits::{GuardError, client_ip};
+use super::users::check_new_username;
 use super::{
-    admin_count, check_password, check_username, hash_password, insert_first_admin, random_token,
-    start_session,
+    admin_count, check_password, hash_password, insert_first_admin, random_token, start_session,
 };
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
@@ -42,13 +42,8 @@ impl SetupState {
         guard.is_some_and(|stored| ct_eq(&stored, &hash_token(candidate)))
     }
 
-    fn take(&self, candidate: &str) -> bool {
-        let mut guard = self.token_hash.lock().expect("setup token lock");
-        if guard.is_some_and(|stored| ct_eq(&stored, &hash_token(candidate))) {
-            *guard = None;
-            return true;
-        }
-        false
+    fn disarm(&self) {
+        *self.token_hash.lock().expect("setup token lock") = None;
     }
 }
 
@@ -137,7 +132,7 @@ async fn create_admin(
     if !state.auth.setup.matches(&req.token) {
         return Err(ApiError::NotFound("the setup link is invalid or already used".into()).into());
     }
-    check_username(&req.username).map_err(|m| ApiError::Validation(m.into()))?;
+    check_new_username(&req.username).map_err(|m| ApiError::Validation(m.into()))?;
     check_password(&req.password).map_err(|m| ApiError::Validation(m.into()))?;
 
     let password = req.password;
@@ -148,17 +143,11 @@ async fn create_admin(
             return Err(busy);
         }
     };
-    if !state.auth.setup.take(&req.token) {
-        return Err(ApiError::NotFound("the setup link is invalid or already used".into()).into());
-    }
-    let user_id = match insert_first_admin(&state, &req.username, &hash).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return Err(admin_exists().into()),
-        Err(e) => {
-            state.auth.setup.arm(&req.token);
-            return Err(e.into());
-        }
-    };
+    // The link stays usable until an administrator exists, also when this request is dropped.
+    let user_id = insert_first_admin(&state, &req.username, &hash)
+        .await?
+        .ok_or_else(admin_exists)?;
+    state.auth.setup.disarm();
     tracing::info!(username = %req.username, "admin account created");
     state.auth.limits.setup_succeeded(client);
     state.auth.limits.remember(client, &user_id);
