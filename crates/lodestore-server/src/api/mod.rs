@@ -38,7 +38,7 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
     security(("session" = [])),
     tags(
         (name = "Auth", description = "Sign in and out, read the session and its CSRF token."),
-        (name = "Account", description = "The administrator: email and password."),
+        (name = "Account", description = "Your own email and password."),
         (name = "Users", description = "Who can sign in: invitations, roles and password resets."),
         (name = "Hosts", description = "Enrolled hosts, their labels, join tokens and manual backups."),
         (name = "Tokens", description = "API tokens for CI and the CLI, limited to the scopes they are issued with."),

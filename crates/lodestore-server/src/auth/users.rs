@@ -19,13 +19,14 @@ use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
-use crate::jobs::restore::cancel_queued_restores;
+use crate::jobs::restore::{author_role, cancel_queued_restores};
 use crate::state::AppState;
 
 const INVITE_TTL_MS: i64 = 72 * 3_600_000;
 const RESET_TTL_MS: i64 = 24 * 3_600_000;
 const BAD_USERNAME: &str =
     "A username can't start or end with a space or contain invisible characters.";
+const RESERVED_USERNAME: &str = "Lodestore uses this name itself. Choose another one.";
 const WRITE: [Right; 1] = [Right::Session(SessionScope::UsersWrite)];
 
 #[derive(Serialize, ToSchema)]
@@ -91,8 +92,17 @@ fn new_link(config: &Config, ttl_ms: i64) -> (UserLink, Vec<u8>) {
 
 fn invisible(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Names that mean something else where the server records who did a thing.
+fn reserved(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.starts_with("token:") || matches!(name.as_str(), "anomaly" | "schedule" | "server")
 }
 
 /// Stricter than the sign-in check: a name is never renamed, and existing names
@@ -105,7 +115,25 @@ fn check_new_username(name: &str) -> Result<(), &'static str> {
     {
         return Err(BAD_USERNAME);
     }
+    if reserved(name) {
+        return Err(RESERVED_USERNAME);
+    }
     Ok(())
+}
+
+/// Whether a user has this name or one that differs only in case. Compared here, because
+/// SQLite lowers ASCII letters only.
+async fn name_is_taken(conn: &mut AnyConnection, name: &str) -> Result<bool, sqlx::Error> {
+    let wanted = name.to_lowercase();
+    for row in sqlx::query("SELECT username FROM admin_users")
+        .fetch_all(conn)
+        .await?
+    {
+        if row.try_get::<String, _>("username")?.to_lowercase() == wanted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Withdraws every unused link that `user_id` created.
@@ -230,7 +258,7 @@ async fn list_users(
         (status = 201, description = "The user is created; the link is shown only in this response", body = UserCreated),
         (status = 401, description = "Not signed in", body = ErrorBody),
         (status = 403, description = "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes", body = ErrorBody),
-        (status = 409, description = "`username_taken`", body = ErrorBody),
+        (status = 409, description = "`username_taken`: a user has this name, or one that differs only in case", body = ErrorBody),
         (status = 422, description = "Invalid name or role", body = ErrorBody),
     )
 )]
@@ -245,10 +273,16 @@ async fn create_user(
     let (link, hash) = new_link(&state.config, INVITE_TTL_MS);
     let id = uuid::Uuid::now_v7().to_string();
     let mut tx = begin_access_change(&state, session, &WRITE).await?;
-    let inserted = sqlx::query(
+    if name_is_taken(&mut tx, &input.username).await? {
+        return Err(ApiError::ConflictCode(
+            "username_taken",
+            "This name is already taken.".into(),
+        ));
+    }
+    sqlx::query(
         "INSERT INTO admin_users (id, username, password_hash, role, auth_source, created_at, \
          link_hash, link_expires_at, link_created_by) \
-         VALUES ($1, $2, '', $3, 'local', $4, $5, $6, $7) ON CONFLICT (username) DO NOTHING",
+         VALUES ($1, $2, '', $3, 'local', $4, $5, $6, $7)",
     )
     .bind(&id)
     .bind(&input.username)
@@ -259,12 +293,6 @@ async fn create_user(
     .bind(&session.user_id)
     .execute(&mut *tx)
     .await?;
-    if inserted.rows_affected() == 0 {
-        return Err(ApiError::ConflictCode(
-            "username_taken",
-            "This name is already taken.".into(),
-        ));
-    }
     tx.commit().await?;
     tracing::info!(user_id = %id, by = %session.username, "user invited");
     let user = UserItem {
@@ -426,11 +454,20 @@ async fn end_sessions(conn: &mut AnyConnection, user_id: &str) -> Result<(), sql
 }
 
 /// Ends the queued restores a committed change took the right to. The access is gone already,
-/// so a failure is not the caller's: the dispatcher checks the author again.
+/// so a failure is not the caller's: the dispatcher checks the author again, and
+/// `end_lost_restores` does before the user can get the right back.
 async fn end_restores(state: &AppState, user_id: &str, role: Option<UserRole>) {
     if let Err(error) = cancel_queued_restores(&state.db.pool, user_id, role).await {
         tracing::warn!(%error, user_id = %user_id, "cancelling queued restores failed");
     }
+}
+
+/// Ends the queued restores the user has no right to now. It runs before a change that may
+/// give the right back: a restore that `end_restores` missed, because it failed or the job
+/// was still being written, would start then.
+async fn end_lost_restores(state: &AppState, user_id: &str) -> Result<(), sqlx::Error> {
+    let role = author_role(&state.db.pool, user_id).await?;
+    cancel_queued_restores(&state.db.pool, user_id, role).await
 }
 
 #[utoipa::path(
@@ -463,6 +500,7 @@ async fn change_role(
 ) -> Result<StatusCode, ApiError> {
     auth.require_step_up()?;
     let session = auth.session()?;
+    end_lost_restores(&state, &id).await?;
     let mut tx = begin_access_change(&state, session, &WRITE).await?;
     // The link goes with the role it was to give: whoever sends one now answers for it.
     let changed = sqlx::query(
@@ -575,6 +613,7 @@ async fn enable_user(
 ) -> Result<StatusCode, ApiError> {
     auth.require_step_up()?;
     let session = auth.session()?;
+    end_lost_restores(&state, &id).await?;
     let mut tx = begin_access_change(&state, session, &WRITE).await?;
     let enabled =
         sqlx::query("UPDATE admin_users SET disabled_at = NULL WHERE id = $1 RETURNING username")

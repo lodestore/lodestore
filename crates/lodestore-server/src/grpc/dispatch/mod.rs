@@ -24,7 +24,7 @@ use crate::grpc::registry::{
     CAP_RESTORE,
 };
 use crate::jobs::guest_restore::REPLACE_TTL_MS;
-use crate::jobs::restore::{self as restore_jobs, GuestRestoreKind, RestoreRecord};
+use crate::jobs::restore::{self as restore_jobs, Author, GuestRestoreKind, RestoreRecord};
 use crate::jobs::{ACTIVE_STATES, source_of};
 use crate::maintenance::attest::load_distrusted;
 use crate::maintenance::gc::db as gc_db;
@@ -214,20 +214,15 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
             let record = row
                 .try_get::<Option<String>, _>("restore_json")?
                 .and_then(|json| serde_json::from_str::<RestoreRecord>(&json).ok());
-            let author = record.as_ref().and_then(|r| r.started_by_id.as_deref());
-            let author_role = match author {
-                Some(author) => restore_jobs::author_role(&state.db.pool, author).await?,
-                None => None,
-            };
-            if author.is_some()
-                && !record
-                    .as_ref()
-                    .zip(author_role)
-                    .is_some_and(|(r, role)| r.allowed_to(role))
+            let author_role = match restore_jobs::author_of(&state.db.pool, record.as_ref()).await?
             {
-                restore_jobs::cancel_lost_restore(&state.db.pool, &job_id).await?;
-                continue;
-            }
+                Author::Unrecorded => None,
+                Author::May(role) => Some(role),
+                Author::LostRight => {
+                    restore_jobs::cancel_lost_restore(&state.db.pool, &job_id).await?;
+                    continue;
+                }
+            };
             if !state.registry.supports(&host_id, CAP_RESTORE) {
                 fail_job(
                     state,
@@ -442,7 +437,18 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
             Some(spec) => {
                 let record: Option<String> = row.try_get("restore_json")?;
                 match with_source_keys(state, spec, record.as_deref()).await {
-                    Ok(spec) => Some(spec),
+                    Ok(spec) => {
+                        // Again after the claim: a cancellation that ran beside it found the
+                        // job neither queued nor started.
+                        let record = record.and_then(|json| serde_json::from_str(&json).ok());
+                        let author = restore_jobs::author_of(&state.db.pool, record.as_ref());
+                        if matches!(author.await?, Author::LostRight) {
+                            requeue_assigned(state, &job_id, &host_id).await?;
+                            restore_jobs::cancel_lost_restore(&state.db.pool, &job_id).await?;
+                            continue;
+                        }
+                        Some(spec)
+                    }
                     Err(error) => {
                         tracing::warn!(%error, job_id, "preparing a restore job failed");
                         match error.downcast_ref::<RepositoryUnavailable>() {

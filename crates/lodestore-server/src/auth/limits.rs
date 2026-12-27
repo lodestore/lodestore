@@ -80,7 +80,7 @@ impl<K: Hash + Eq + Clone> Attempts<K> {
 pub struct Limits {
     login_user: Arc<Attempts<(IpAddr, String)>>,
     login_client: Arc<Attempts<IpAddr>>,
-    login_name: Arc<Attempts<String>>,
+    login_name: Arc<Attempts<[u8; 2]>>,
     known: Arc<Mutex<HashMap<String, VecDeque<IpAddr>>>>,
     step_up_failures: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
     probes_running: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
@@ -126,11 +126,12 @@ fn user_key(ip: IpAddr, username: &str) -> (IpAddr, String) {
     )
 }
 
-/// The key of `check_login_name` for a name without a user who can sign in. Names share
-/// 65536 keys, so that a client sending new names cannot grow the map without bound.
-pub fn unknown_name(username: &str) -> String {
+/// The key of `check_login_name`. Names share 65536 keys, so that a client sending new names
+/// cannot grow the map without bound. A name that exists has the same kind of key as one that
+/// does not: names that share a key would otherwise tell the two apart.
+pub fn name_key(username: &str) -> [u8; 2] {
     let hash = Sha256::digest(username);
-    format!("name:{:02x}{:02x}", hash[0], hash[1])
+    [hash[0], hash[1]]
 }
 
 impl Limits {
@@ -148,23 +149,24 @@ impl Limits {
         Ok(())
     }
 
-    /// Counts a failed-login budget for one account or unknown name across every
+    /// Counts a failed-login budget for one name, with an account or not, across every
     /// address, so rotating clients cannot guess one password forever. An
     /// address bucket that already signed in as this account (or a request
     /// carrying its live session) is neither counted nor blocked, so an
     /// attacker cannot lock the administrator out. Returns whether an attempt
-    /// was counted; pass that to `name_succeeded` or `name_released`.
+    /// was counted; pass that to `name_released`.
     pub fn check_login_name(
         &self,
         ip: IpAddr,
-        user_id: &str,
+        username: &str,
+        user_id: Option<&str>,
         has_session: bool,
     ) -> Result<bool, GuardError> {
-        if has_session || self.is_known(ip, user_id) {
+        if has_session || user_id.is_some_and(|id| self.is_known(ip, id)) {
             return Ok(false);
         }
         self.login_name
-            .hit(&user_id.to_owned())
+            .hit(&name_key(username))
             .map_err(GuardError::RateLimited)?;
         Ok(true)
     }
@@ -184,9 +186,9 @@ impl Limits {
         self.login_client.refund(&key.0);
     }
 
-    pub fn name_released(&self, user_id: &str, counted: bool) {
+    pub fn name_released(&self, username: &str, counted: bool) {
         if counted {
-            self.login_name.refund(&user_id.to_owned());
+            self.login_name.refund(&name_key(username));
         }
     }
 
@@ -194,9 +196,9 @@ impl Limits {
         self.login_released(ip, username);
     }
 
-    /// Known addresses live in memory only and are forgotten on restart.
-    pub fn name_succeeded(&self, ip: IpAddr, user_id: &str, counted: bool) {
-        self.name_released(user_id, counted);
+    /// Remembers the address as one where the user has signed in. Known addresses live in
+    /// memory only and are forgotten on restart.
+    pub fn remember(&self, ip: IpAddr, user_id: &str) {
         let mut known = self.known.lock().unwrap_or_else(|p| p.into_inner());
         let buckets = known.entry(user_id.to_owned()).or_default();
         let bucket = bucket(ip);
@@ -457,35 +459,41 @@ mod tests {
     #[test]
     fn login_name_limit_spares_known_buckets() {
         let limits = Limits::default();
-        let id = "user-1";
+        let (name, id) = ("olena", Some("user-1"));
         let known = ip("203.0.113.1");
-        assert!(limits.check_login_name(known, id, false).unwrap());
-        limits.name_succeeded(known, id, true);
+        assert!(limits.check_login_name(known, name, id, false).unwrap());
+        limits.name_released(name, true);
+        limits.remember(known, "user-1");
         assert_eq!(limits.login_name.seen.lock().unwrap().len(), 0);
 
         for n in 0..60u8 {
             let from = ip(&format!("10.0.0.{n}"));
-            assert!(limits.check_login_name(from, id, false).unwrap());
+            assert!(limits.check_login_name(from, name, id, false).unwrap());
         }
         assert!(matches!(
-            limits.check_login_name(ip("10.0.1.1"), id, false),
+            limits.check_login_name(ip("10.0.1.1"), name, id, false),
             Err(GuardError::RateLimited(secs)) if (1..=3600).contains(&secs)
         ));
-        let before = limits.login_name.seen.lock().unwrap()[id].1;
-        assert!(!limits.check_login_name(known, id, false).unwrap());
-        assert!(!limits.check_login_name(ip("10.0.1.1"), id, true).unwrap());
-        assert_eq!(limits.login_name.seen.lock().unwrap()[id].1, before);
-
-        let v6 = ip("2001:db8:0:ab::1");
-        limits.name_succeeded(v6, "user-2", false);
+        let key = name_key(name);
+        let before = limits.login_name.seen.lock().unwrap()[&key].1;
+        assert!(!limits.check_login_name(known, name, id, false).unwrap());
         assert!(
             !limits
-                .check_login_name(ip("2001:db8:0:ff::2"), "user-2", false)
+                .check_login_name(ip("10.0.1.1"), name, id, true)
+                .unwrap()
+        );
+        assert_eq!(limits.login_name.seen.lock().unwrap()[&key].1, before);
+
+        let v6 = ip("2001:db8:0:ab::1");
+        limits.remember(v6, "user-2");
+        assert!(
+            !limits
+                .check_login_name(ip("2001:db8:0:ff::2"), "vera", Some("user-2"), false)
                 .unwrap()
         );
 
         for n in 0..40u8 {
-            limits.name_succeeded(ip(&format!("192.0.2.{n}")), "user-3", false);
+            limits.remember(ip(&format!("192.0.2.{n}")), "user-3");
         }
         let known = limits.known.lock().unwrap();
         assert_eq!(known["user-3"].len(), KNOWN_BUCKETS_PER_NAME);
@@ -493,25 +501,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_names_share_a_bounded_set_of_keys() {
+    fn names_share_a_bounded_set_of_keys() {
         let keys: std::collections::HashSet<_> = (0..200_000)
-            .map(|n| unknown_name(&format!("user{n}")))
+            .map(|n| name_key(&format!("user{n}")))
             .collect();
         assert!((50_000..=65_536).contains(&keys.len()), "{}", keys.len());
     }
 
     #[test]
-    fn name_attempts_are_refunded_on_success_and_when_released() {
+    fn name_attempts_are_refunded_when_released() {
         let limits = Limits::default();
-        let id = "user-1";
         for n in 0..100u8 {
             let from = ip(&format!("10.1.0.{n}"));
-            let counted = limits.check_login_name(from, id, false).unwrap();
-            if n % 2 == 0 {
-                limits.name_released(id, counted);
-            } else {
-                limits.name_succeeded(from, id, counted);
-            }
+            let counted = limits
+                .check_login_name(from, "olena", Some("user-1"), false)
+                .unwrap();
+            limits.name_released("olena", counted);
         }
     }
 

@@ -11,12 +11,11 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::access::UserRole;
 use super::limits::{GuardError, client_ip};
 use super::{
-    admin_count, check_password, check_username, hash_password, random_token, start_session,
+    admin_count, check_password, check_username, hash_password, insert_first_admin, random_token,
+    start_session,
 };
-use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 
@@ -51,6 +50,10 @@ impl SetupState {
         }
         false
     }
+}
+
+fn admin_exists() -> ApiError {
+    ApiError::Conflict("an administrator already exists".into())
 }
 
 pub fn announce(state: &AppState) {
@@ -129,7 +132,7 @@ async fn create_admin(
     let client = client_ip(&state.config, peer, &headers);
     state.auth.limits.check_setup(client)?;
     if admin_count(&state).await? > 0 {
-        return Err(ApiError::Conflict("an administrator already exists".into()).into());
+        return Err(admin_exists().into());
     }
     if !state.auth.setup.matches(&req.token) {
         return Err(ApiError::NotFound("the setup link is invalid or already used".into()).into());
@@ -148,24 +151,17 @@ async fn create_admin(
     if !state.auth.setup.take(&req.token) {
         return Err(ApiError::NotFound("the setup link is invalid or already used".into()).into());
     }
-    let user_id = uuid::Uuid::now_v7().to_string();
-    let inserted = sqlx::query(
-        "INSERT INTO admin_users (id, username, password_hash, role, created_at, joined_at) \
-         VALUES ($1, $2, $3, $4, $5, $5)",
-    )
-    .bind(&user_id)
-    .bind(&req.username)
-    .bind(&hash)
-    .bind(UserRole::Admin.as_str())
-    .bind(now_ms())
-    .execute(&state.db.pool)
-    .await;
-    if let Err(e) = inserted {
-        state.auth.setup.arm(&req.token);
-        return Err(e.into());
-    }
+    let user_id = match insert_first_admin(&state, &req.username, &hash).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return Err(admin_exists().into()),
+        Err(e) => {
+            state.auth.setup.arm(&req.token);
+            return Err(e.into());
+        }
+    };
     tracing::info!(username = %req.username, "admin account created");
     state.auth.limits.setup_succeeded(client);
+    state.auth.limits.remember(client, &user_id);
     let jar = start_session(&state, jar, &user_id, &hash).await?;
     Ok((jar, StatusCode::NO_CONTENT))
 }

@@ -17,7 +17,7 @@ limits:
     note: PostgreSQL, MySQL and MariaDB are dumped and restored by the agent from the next release. PostgreSQL physical backups with a continuous WAL archive and restore to a moment in time also come with the next release. For other engines, dump the database in a pre-backup hook and back up the dump.
   - title: Roles for teams (RBAC)
     status: Next
-    note: Today, API tokens carry scopes that limit what each token can do.
+    note: From the next release, users have the roles admin, operator and viewer, managed over the API. The screen for it is next. API tokens carry scopes that limit what each token can do.
   - title: Windows and macOS agents
     status: Later
   - title: WebDAV and other storage

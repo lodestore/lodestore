@@ -413,6 +413,7 @@ async fn a_new_username_is_checked() {
     let admin = ts.api().await;
     let invisible = "A username can't start or end with a space or contain invisible characters.";
     let length = "Username must be 1 to 64 characters.";
+    let reserved = "Lodestore uses this name itself. Choose another one.";
     let long = "a".repeat(65);
     for (username, message) in [
         ("", length),
@@ -425,6 +426,15 @@ async fn a_new_username_is_checked() {
         ("iry\u{202e}na", invisible),
         ("iry\u{2066}na", invisible),
         ("iryna\u{feff}", invisible),
+        ("admin\u{3164}", invisible),
+        ("admin\u{61c}", invisible),
+        ("admin\u{fe0f}", invisible),
+        ("adm\u{e0020}in", invisible),
+        ("token:ci", reserved),
+        ("Token:ci", reserved),
+        ("anomaly", reserved),
+        ("schedule", reserved),
+        ("server", reserved),
     ] {
         let body = json!({ "username": username, "role": "viewer" });
         let reply = post(&admin, "/api/v1/users", body).await;
@@ -438,13 +448,14 @@ async fn a_new_username_is_checked() {
         let reply = post(&admin, "/api/v1/users", body).await;
         assert_eq!(reply.status, 422, "{role}: {}", reply.text);
     }
-    for username in ["admin", "Iryna K"] {
+    create(&admin, "Žofie", "viewer").await;
+    for username in ["admin", "Admin", "Iryna K", "iryna k", "žofie"] {
         let body = json!({ "username": username, "role": "viewer" });
         let reply = post(&admin, "/api/v1/users", body).await;
         assert_eq!(reply.status, 409, "{username}: {}", reply.text);
         assert_eq!(reply.code().as_deref(), Some("username_taken"));
     }
-    assert_eq!(count(&ts, "admin_users").await, 2);
+    assert_eq!(count(&ts, "admin_users").await, 3);
     // Taking a name over must not touch the account that has it.
     assert_ne!(text_of(&ts, "password_hash", "admin").await, "");
 
@@ -1884,6 +1895,70 @@ async fn a_change_that_takes_no_right_cancels_nothing() {
         changed(&admin, "user-olga", Change::Role("admin")).await;
         for id in &queued {
             assert_eq!(job_state(ts, id).await.0, "queued", "[{name}]");
+        }
+        pg.ts.stop().await;
+    }
+}
+
+/// The author is disabled in the moment the restore is claimed, after the first check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_claimed_while_its_author_is_disabled_is_not_sent() {
+    for backend in backends() {
+        let name = backend.name();
+        let Stand { pg, kinds } = stand(&backend).await;
+        let ts = &pg.ts;
+        let gone = ts.user("gone", "admin").await;
+        let lost = queue(&gone, &kinds[1]).await;
+        let sent = queue(&ts.api().await, &kinds[1]).await;
+        let disable = "UPDATE admin_users SET disabled_at = 1 WHERE username = 'gone';";
+        let when = "AFTER UPDATE ON jobs FOR EACH ROW WHEN (NEW.state = 'assigned')";
+        let trigger = match backend {
+            Backend::Sqlite => format!("CREATE TRIGGER claimed {when} BEGIN {disable} END"),
+            _ => format!(
+                "CREATE FUNCTION claimed() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN {disable} RETURN NULL; END $$; \
+                 CREATE TRIGGER claimed {when} EXECUTE FUNCTION claimed()"
+            ),
+        };
+        execute(ts, &trigger).await;
+
+        let mut agent = Fake::connect_with(ts, &pg.host, &CAPS).await;
+        assert_eq!(agent.recv(assigned_restore).await.0, sent, "[{name}]");
+        let cancelled = (
+            "cancelled".to_string(),
+            Some("author_lost_access".to_string()),
+        );
+        assert_eq!(job_state(ts, &lost).await, cancelled, "[{name}]");
+        drop(agent);
+        pg.ts.stop().await;
+    }
+}
+
+/// A restore that a disable or demotion missed does not start once the right is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_right_that_returns_revives_no_restore() {
+    for backend in backends() {
+        let name = backend.name();
+        let Stand { pg, kinds } = stand(&backend).await;
+        let ts = &pg.ts;
+        let admin = ts.api().await;
+        for (user, missed, back) in [
+            ("off", "disabled_at = 1", Change::Enable),
+            ("less", "role = 'operator'", Change::Role("admin")),
+        ] {
+            let api = ts.user(user, "admin").await;
+            let kept = queue(&api, &kinds[0]).await;
+            let lost = queue(&api, &kinds[1]).await;
+            // Behind the API's back, as when the cancellation after the commit fails.
+            execute(
+                ts,
+                &format!("UPDATE admin_users SET {missed} WHERE username = '{user}'"),
+            )
+            .await;
+            changed(&admin, &id_of(user), back).await;
+            assert_eq!(job_state(ts, &lost).await.0, "cancelled", "[{name}] {user}");
+            let expected = if user == "off" { "cancelled" } else { "queued" };
+            assert_eq!(job_state(ts, &kept).await.0, expected, "[{name}] {user}");
         }
         pg.ts.stop().await;
     }

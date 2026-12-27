@@ -166,6 +166,27 @@ pub(crate) async fn author_role(
     Ok(role.as_deref().and_then(UserRole::parse))
 }
 
+/// What the author of a queued restore may do now.
+pub(crate) enum Author {
+    /// Queued by an earlier version, which did not record them.
+    Unrecorded,
+    May(UserRole),
+    LostRight,
+}
+
+pub(crate) async fn author_of(
+    pool: &sqlx::AnyPool,
+    record: Option<&RestoreRecord>,
+) -> sqlx::Result<Author> {
+    let Some((record, id)) = record.and_then(|r| Some((r, r.started_by_id.as_deref()?))) else {
+        return Ok(Author::Unrecorded);
+    };
+    Ok(match author_role(pool, id).await? {
+        Some(role) if record.allowed_to(role) => Author::May(role),
+        _ => Author::LostRight,
+    })
+}
+
 /// Cancels a restore that has not started. It takes the pool, not a transaction: a statement
 /// that holds no other row while it waits cannot deadlock with those that change many jobs.
 pub(crate) async fn cancel_lost_restore(pool: &sqlx::AnyPool, job_id: &str) -> sqlx::Result<()> {

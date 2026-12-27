@@ -64,6 +64,8 @@ A restore or download started with a token records `token:<name>` as who started
 
 Each user has one role: `admin`, `operator` or `viewer`. What each may do is listed in [Users and roles](/docs/security/threat-model/#users-and-roles). `demo` cannot be given to a user.
 
+A new name has 1 to 64 characters, no space at either end and no invisible characters. The names `anomaly`, `schedule` and `server` and names that start with `token:` are refused, because the server records them for other things. Letters of different alphabets that look alike are not told apart: check the name before you pass on a link.
+
 The list needs a session with `users:read`. Every change needs a session with `users:write`, the CSRF token and [the password entered again](#entering-the-password-again). Of the three roles only `admin` has these two scopes, and an API token cannot hold them.
 
 | Request | Body | Answer |
@@ -83,7 +85,7 @@ An unknown user id answers `404`, and an invalid name or role `422`. A request t
 
 | Code | When |
 | --- | --- |
-| `username_taken` | A user with this name exists. |
+| `username_taken` | A user with this name, or with one that differs only in case, exists. |
 | `already_joined` | A new invitation for a user who has set a password. Reset the password instead. |
 | `not_joined` | A password reset or a disable of a user who has not joined. Delete them to withdraw the invitation. |
 | `user_disabled` | A link for a disabled user. Enable them first. |

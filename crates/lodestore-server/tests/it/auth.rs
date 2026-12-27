@@ -9,6 +9,7 @@ use lodestore_proto::PROTOCOL_VERSION;
 use lodestore_proto::agent::v1::enrollment_client::EnrollmentClient;
 use lodestore_proto::agent::v1::{EnrollRequest, GetTrustAnchorRequest, Versions};
 use lodestore_server::auth::access::{Access, Table};
+use lodestore_server::auth::limits::name_key;
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -207,6 +208,71 @@ async fn setup_link_creates_admin() {
     for backend in backends() {
         creates_admin(&backend, &logs).await;
     }
+}
+
+/// The other holder of the lock stands for a second process with the same database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setup_creates_no_second_admin_beside_another_process() {
+    let logs = capture_logs();
+    for backend in backends() {
+        let name = backend.name();
+        logs.take();
+        let ts = start_without_admin(&backend).await;
+        let token = setup_token(setup_lines(&logs.take())[0]);
+        let (client, base) = (Client::new(), ts.rest_url());
+        let body = json!({ "token": token, "username": "second", "password": SETUP_PASSWORD });
+        let request = post(&client, &base, "/api/v1/setup", body);
+        let first = "INSERT INTO admin_users (id, username, password_hash, role, created_at) \
+                     VALUES ('first', 'first', 'x', 'admin', 1)";
+        let response = ts.while_users_are_locked(request, first).await;
+        assert_eq!(response.status(), 409, "[{name}]");
+        let users: i64 = sqlx::query("SELECT COUNT(*) AS n FROM admin_users")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(users, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// An address where a user set their password by a link stays open when strangers use up the
+/// limit of the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_that_accepted_a_link_is_known() {
+    let ts = TestServer::start_with(&Backend::Sqlite, |c| {
+        c.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+    })
+    .await;
+    let invited = json!({ "username": "iryna", "role": "viewer" });
+    let created = ts.api().await.post("/api/v1/users", &invited).await;
+    let created: Value = created.json().await.unwrap();
+    let url = created["link"]["url"].as_str().unwrap();
+    let token = url.split_once('#').unwrap().1;
+    let send = |path: &'static str, address: String, body: Value| {
+        let request = Client::new()
+            .post(format!("{}{path}", ts.rest_url()))
+            .header("x-forwarded-for", address)
+            .json(&body);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    let home = || "203.0.113.7".to_string();
+    let accepted = json!({ "token": token, "password": SETUP_PASSWORD });
+    assert_eq!(
+        send("/api/v1/auth/link/accept", home(), accepted).await,
+        204
+    );
+    let login = "/api/v1/auth/login";
+    let wrong = json!({ "username": "iryna", "password": "wrong password" });
+    for n in 0..60 {
+        let address = format!("198.51.100.{n}");
+        assert_eq!(send(login, address, wrong.clone()).await, 401, "{n}");
+    }
+    let right = json!({ "username": "iryna", "password": SETUP_PASSWORD });
+    let stranger = "198.51.100.99".to_string();
+    assert_eq!(send(login, stranger, right.clone()).await, 429);
+    assert_eq!(send(login, home(), right).await, 204);
+    ts.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -421,6 +487,37 @@ async fn the_limit_of_a_name_tells_no_account_apart() {
         }
         ts.stop().await;
     }
+}
+
+/// Names share the counters of that limit, so using up the counter of a name through others
+/// must not show whether the name has an account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_that_share_a_counter_tell_no_account_apart() {
+    let ts = TestServer::start_with(&Backend::Sqlite, |c| {
+        c.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+    })
+    .await;
+    let client = Client::new();
+    let url = format!("{}/api/v1/auth/login", ts.rest_url());
+    for username in ["admin", "nobody"] {
+        let shared = (0..)
+            .map(|n| format!("guess{n}"))
+            .find(|other| name_key(other) == name_key(username))
+            .unwrap();
+        for n in 0..=60 {
+            let asked = if n < 60 { shared.as_str() } else { username };
+            let response = client
+                .post(&url)
+                .header("x-forwarded-for", format!("198.51.100.{n}"))
+                .json(&json!({ "username": asked, "password": "wrong password" }))
+                .send()
+                .await
+                .unwrap();
+            let expected = if n < 60 { 401 } else { 429 };
+            assert_eq!(response.status(), expected, "{username} {n}");
+        }
+    }
+    ts.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

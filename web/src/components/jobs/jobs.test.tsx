@@ -1675,6 +1675,22 @@ describe("Container backup job errors", () => {
 			),
 		).toBeVisible();
 	});
+
+	it("says why a restore did not start when its author lost the right to it", async () => {
+		mockJob(
+			makeRestore({
+				state: "cancelled",
+				error_code: "author_lost_access",
+				error_message: "x",
+			}),
+		);
+		await openJob();
+		expect(
+			await screen.findByText(
+				"Not started: the user who asked for this restore no longer has the right to it.",
+			),
+		).toBeVisible();
+	});
 });
 
 function makeDbRestore(

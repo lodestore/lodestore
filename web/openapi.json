@@ -8350,7 +8350,7 @@
             }
           },
           "409": {
-            "description": "`username_taken`",
+            "description": "`username_taken`: a user has this name, or one that differs only in case",
             "content": {
               "application/json": {
                 "schema": {
@@ -20482,7 +20482,7 @@
     },
     {
       "name": "Account",
-      "description": "The administrator: email and password."
+      "description": "Your own email and password."
     },
     {
       "name": "Users",

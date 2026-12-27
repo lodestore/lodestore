@@ -175,7 +175,9 @@ async fn accept(
     .fetch_optional(&state.db.pool)
     .await?
     .ok_or_else(unusable)?;
-    let jar = start_session(&state, jar, &user.try_get::<String, _>("id")?, &hash).await?;
+    let user_id: String = user.try_get("id")?;
+    state.auth.limits.remember(client, &user_id);
+    let jar = start_session(&state, jar, &user_id, &hash).await?;
     Ok((jar, StatusCode::NO_CONTENT))
 }
 
