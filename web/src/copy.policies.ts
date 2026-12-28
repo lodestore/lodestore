@@ -261,6 +261,9 @@ export const policies = {
 	},
 	schedule: {
 		legend: "Schedule",
+		adminOnly:
+			"Only an administrator can change the schedule of a policy with retention.",
+		remove: "Remove schedule",
 		cron: "Cron",
 		cronPlaceholder: "30 2 * * *",
 		cronHelper:
@@ -327,6 +330,7 @@ export const policies = {
 	},
 	retention: {
 		legend: "Retention",
+		adminOnly: "Only an administrator can change retention.",
 		helper:
 			"Applied per host and source to this policy's snapshots after each successful backup. Snapshots from lode runs and other policies are not touched, except PostgreSQL WAL that no base backup needs.",
 		none: "Keeps everything. Nothing is forgotten until you set a rule.",

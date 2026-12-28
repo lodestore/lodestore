@@ -6,6 +6,7 @@ import { PoliciesTable } from "@/components/policies/policies-table";
 import { RunNowDialog } from "@/components/policies/run-now-dialog";
 import { Button } from "@/components/ui/button";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 export const Route = createFileRoute("/_app/policies/")({
 	component: PoliciesPage,
@@ -15,6 +16,7 @@ const REFRESH_MS = 15_000;
 
 function PoliciesPage() {
 	const menuOrigin = useRef<string>(undefined);
+	const can = useCan();
 	const [running, setRunning] = useState<string>();
 	const [deleting, setDeleting] = useState<string>();
 	const policies = useListPolicies({
@@ -37,9 +39,11 @@ function PoliciesPage() {
 				<h1 data-page-title className="text-2xl font-semibold">
 					{copy.policies.title}
 				</h1>
-				<Button asChild>
-					<Link to="/policies/new">{copy.policies.create}</Link>
-				</Button>
+				{can("policies:write") && (
+					<Button asChild>
+						<Link to="/policies/new">{copy.policies.create}</Link>
+					</Button>
+				)}
 			</div>
 			<PoliciesTable
 				policies={policies.data}
@@ -47,6 +51,9 @@ function PoliciesPage() {
 				isError={policies.isError}
 				onRetry={() => void policies.refetch()}
 				hasRepositories={(repositories.data?.length ?? 1) > 0}
+				canRun={can("jobs:run")}
+				canWrite={can("policies:write")}
+				canAddRepository={can("repos:write")}
 				onRun={(name) => {
 					menuOrigin.current = name;
 					setRunning(name);

@@ -14,6 +14,7 @@ import type {
 } from "@/api/gen/model";
 import { LabelsEditor } from "@/components/labels-editor";
 import { OptionRow } from "@/components/option-row";
+import { PathText } from "@/components/path-text";
 import {
 	ErrorText,
 	type FieldProblems,
@@ -57,6 +58,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
 import type { LabelRow } from "@/lib/labels";
+import { useCan } from "@/lib/session";
 import type { SourceType } from "@/lib/source-type";
 
 const API_VERSION = "lodestore.io/v1alpha1";
@@ -672,14 +674,70 @@ function HookGroup({
 	);
 }
 
+function HookList({
+	kind,
+	hooks,
+}: {
+	kind: "before" | "after";
+	hooks: HookDraft[];
+}) {
+	const form = copy.policies.form;
+	if (hooks.length === 0) return null;
+	return (
+		<section className="flex flex-col gap-2">
+			<h4 className="text-sm font-semibold">
+				{kind === "before" ? form.before : form.after}
+			</h4>
+			<p className="text-sm text-muted-foreground">
+				{kind === "before" ? form.beforeHelper : form.afterHelper}
+			</p>
+			<ol className="flex flex-col gap-2">
+				{hooks.map((hook, i) => {
+					const { script, command, args, timeout } = hookFromDraft(hook);
+					return (
+						<li
+							key={hook.key}
+							className="flex gap-2 rounded-lg border p-4 text-sm"
+						>
+							<span className="font-semibold tabular-nums">
+								{form.step(i + 1)}
+							</span>
+							<dl className="flex min-w-0 flex-col gap-2 [&_dd]:font-mono [&_dd]:wrap-anywhere [&_dd]:whitespace-pre-wrap [&_dt]:text-muted-foreground">
+								<div>
+									<dt>{command == null ? form.script : form.command}</dt>
+									<dd>{command ?? <PathText value={script ?? ""} />}</dd>
+								</div>
+								{args && (
+									<div>
+										<dt>{form.arguments}</dt>
+										<dd>{args.join("\n")}</dd>
+									</div>
+								)}
+								{timeout && (
+									<div>
+										<dt>{form.timeout}</dt>
+										<dd>{timeout}</dd>
+									</div>
+								)}
+							</dl>
+						</li>
+					);
+				})}
+			</ol>
+		</section>
+	);
+}
+
 function HostPicker({
 	repositoryId,
 	value,
 	onChange,
+	readOnly,
 }: {
 	repositoryId?: string;
 	value: string[];
 	onChange: (hosts: string[]) => void;
+	readOnly?: boolean;
 }) {
 	const form = copy.policies.form;
 	const hosts = useListHosts();
@@ -705,7 +763,8 @@ function HostPicker({
 				`${l.key}=${l.value}`.toLowerCase().includes(needle),
 			),
 	);
-	const listed = all || needle !== "" ? shown : shown.slice(0, HOSTS_LISTED);
+	const listed =
+		readOnly || all || needle !== "" ? shown : shown.slice(0, HOSTS_LISTED);
 	const picked = new Set(value);
 	const toggle = (id: string, on: boolean) =>
 		onChange(on ? [...value, id] : value.filter((v) => v !== id));
@@ -957,7 +1016,13 @@ export function PolicyForm({
 	retentionPreview,
 	availability,
 	sourceState = "failed",
+	readOnly,
+	retained,
 }: {
+	/** The role cannot save: every field is shown and none can be changed. */
+	readOnly?: boolean;
+	/** The stored policy has retention, so its schedule is an administrator's. */
+	retained?: boolean;
 	availability?: SourceAvailability[];
 	sourceState?: SourceTypeState;
 	draft: PolicyDraft;
@@ -984,6 +1049,9 @@ export function PolicyForm({
 	const isPostgres = draft.source.type === "postgres";
 	const physical = isPostgres && draft.source.pgMode === "physical";
 	const nothingPicked = !isFiles && sourceFromDraft(draft.source) === undefined;
+	const can = useCan();
+	const adminOnly = !readOnly && !can("snapshots:delete");
+	const hooksEditable = !readOnly && can("hooks:write");
 
 	return (
 		<form
@@ -992,319 +1060,349 @@ export function PolicyForm({
 			onSubmit={(event) => event.preventDefault()}
 		>
 			<FieldGroup className="gap-6">
-				<RowField
-					label={form.name}
-					helper={nameLocked ? form.nameLocked : form.nameHelper}
-					error={
-						nameTaken
-							? copy.policies.validation.nameTaken(draft.name.trim())
-							: problems.get("metadata.name")
-					}
-				>
-					{(a11y) => (
-						<Input
-							{...a11y}
-							autoComplete="off"
-							spellCheck={false}
-							disabled={nameLocked}
-							placeholder={form.namePlaceholder}
-							value={draft.name}
-							onChange={(e) => set({ name: e.target.value })}
+				<fieldset disabled={readOnly} className="contents">
+					<RowField
+						label={form.name}
+						helper={nameLocked ? form.nameLocked : form.nameHelper}
+						error={
+							nameTaken
+								? copy.policies.validation.nameTaken(draft.name.trim())
+								: problems.get("metadata.name")
+						}
+					>
+						{(a11y) => (
+							<Input
+								{...a11y}
+								autoComplete="off"
+								spellCheck={false}
+								disabled={nameLocked}
+								placeholder={form.namePlaceholder}
+								value={draft.name}
+								onChange={(e) => set({ name: e.target.value })}
+							/>
+						)}
+					</RowField>
+
+					<Field data-invalid={problems.has("spec.repository") || undefined}>
+						<FieldLabel htmlFor={repoId}>{form.repository}</FieldLabel>
+						<Select
+							value={draft.repository}
+							onValueChange={(repository) => set({ repository })}
+						>
+							<SelectTrigger
+								id={repoId}
+								className="w-full"
+								aria-invalid={problems.has("spec.repository") || undefined}
+							>
+								<SelectValue placeholder={form.repositoryPlaceholder} />
+							</SelectTrigger>
+							<SelectContent>
+								{repositories.map((repo) => (
+									<SelectItem key={repo.id} value={repo.name}>
+										{repo.name}
+										<span className="text-muted-foreground">
+											{repo.backend}
+										</span>
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+						<FieldDescription>{form.repositoryHelper}</FieldDescription>
+						<ErrorText
+							id={`${repoId}-error`}
+							message={problems.get("spec.repository")}
+						/>
+					</Field>
+
+					<FieldSet className="gap-2">
+						<FieldLegend variant="label" className="mb-0">
+							{form.hosts}
+						</FieldLegend>
+						<ToggleGroup
+							type="single"
+							variant="outline"
+							size="sm"
+							spacing={0}
+							aria-label={form.hostMode}
+							className="mb-2"
+							value={draft.hostMode}
+							onValueChange={(value) => {
+								if (value === "labels" || value === "list") {
+									set({ hostMode: value });
+								}
+							}}
+						>
+							<ToggleGroupItem
+								value="labels"
+								className="px-4 data-[state=on]:bg-primary-subtle data-[state=on]:text-primary-strong"
+							>
+								{form.byLabels}
+							</ToggleGroupItem>
+							<ToggleGroupItem
+								value="list"
+								className="px-4 data-[state=on]:bg-primary-subtle data-[state=on]:text-primary-strong"
+							>
+								{form.pickHosts}
+							</ToggleGroupItem>
+						</ToggleGroup>
+						{draft.hostMode === "labels" ? (
+							<>
+								<FieldDescription>{form.hostsHelper}</FieldDescription>
+								<LabelsEditor
+									value={draft.labels}
+									onChange={(labels) =>
+										set({ labels: labels.length > 0 ? labels : [BLANK_LABEL] })
+									}
+								/>
+								<ErrorText
+									id={`${repoId}-labels-error`}
+									message={problems.get("spec.selector.matchLabels")}
+								/>
+							</>
+						) : (
+							<>
+								<FieldDescription>{form.pickHostsHelper}</FieldDescription>
+								<HostPicker
+									repositoryId={
+										repositories.find((r) => r.name === draft.repository)?.id
+									}
+									value={draft.hosts}
+									onChange={(hosts) => set({ hosts })}
+									readOnly={readOnly}
+								/>
+								<ErrorText
+									id={`${repoId}-hosts-error`}
+									message={
+										problems.get("spec.selector") ??
+										[...problems]
+											.find(([path]) => path.startsWith("spec.selector.hosts"))
+											?.at(1)
+									}
+								/>
+							</>
+						)}
+					</FieldSet>
+
+					<SourceTypeCards
+						value={draft.source.type}
+						onChange={(type) =>
+							set({
+								source: {
+									...draft.source,
+									type,
+									nonTransactional: undefined,
+									pgMode: "dump",
+								},
+							})
+						}
+						availability={availability}
+						state={sourceState}
+					/>
+
+					{isPostgres && (
+						<PgModeChoice
+							value={draft.source.pgMode}
+							onChange={(pgMode) =>
+								set({ source: { ...draft.source, pgMode } })
+							}
+							error={problems.get("spec.source.mode")}
 						/>
 					)}
-				</RowField>
 
-				<Field data-invalid={problems.has("spec.repository") || undefined}>
-					<FieldLabel htmlFor={repoId}>{form.repository}</FieldLabel>
-					<Select
-						value={draft.repository}
-						onValueChange={(repository) => set({ repository })}
-					>
-						<SelectTrigger
-							id={repoId}
-							className="w-full"
-							aria-invalid={problems.has("spec.repository") || undefined}
-						>
-							<SelectValue placeholder={form.repositoryPlaceholder} />
-						</SelectTrigger>
-						<SelectContent>
-							{repositories.map((repo) => (
-								<SelectItem key={repo.id} value={repo.name}>
-									{repo.name}
-									<span className="text-muted-foreground">{repo.backend}</span>
-								</SelectItem>
-							))}
-						</SelectContent>
-					</Select>
-					<FieldDescription>{form.repositoryHelper}</FieldDescription>
-					<ErrorText
-						id={`${repoId}-error`}
-						message={problems.get("spec.repository")}
-					/>
-				</Field>
-
-				<FieldSet className="gap-2">
-					<FieldLegend variant="label" className="mb-0">
-						{form.hosts}
-					</FieldLegend>
-					<ToggleGroup
-						type="single"
-						variant="outline"
-						size="sm"
-						spacing={0}
-						aria-label={form.hostMode}
-						className="mb-2"
-						value={draft.hostMode}
-						onValueChange={(value) => {
-							if (value === "labels" || value === "list") {
-								set({ hostMode: value });
+					{pickNoun && !physical && (
+						<SourcePicker
+							value={draft.source}
+							onChange={(source) => set({ source })}
+							noun={pickNoun}
+							repository={draft.repository}
+							selector={selectorFromDraft(draft)}
+							hostsSelected={
+								draft.hostMode !== "list" || draft.hosts.length > 0
 							}
-						}}
-					>
-						<ToggleGroupItem
-							value="labels"
-							className="px-4 data-[state=on]:bg-primary-subtle data-[state=on]:text-primary-strong"
-						>
-							{form.byLabels}
-						</ToggleGroupItem>
-						<ToggleGroupItem
-							value="list"
-							className="px-4 data-[state=on]:bg-primary-subtle data-[state=on]:text-primary-strong"
-						>
-							{form.pickHosts}
-						</ToggleGroupItem>
-					</ToggleGroup>
-					{draft.hostMode === "labels" ? (
+							policyName={draft.name.trim()}
+							readOnly={readOnly}
+							error={
+								[...problems]
+									.filter(([path]) => path.startsWith("spec.source."))
+									.map(([, message]) => message)
+									.join(" ") || undefined
+							}
+							notice={
+								nothingPicked ? form.source.pickAtLeastOne(pickNoun) : undefined
+							}
+						/>
+					)}
+
+					{isFiles && (
 						<>
-							<FieldDescription>{form.hostsHelper}</FieldDescription>
-							<LabelsEditor
-								value={draft.labels}
-								onChange={(labels) =>
-									set({ labels: labels.length > 0 ? labels : [BLANK_LABEL] })
-								}
-							/>
-							<ErrorText
-								id={`${repoId}-labels-error`}
-								message={problems.get("spec.selector.matchLabels")}
-							/>
-						</>
-					) : (
-						<>
-							<FieldDescription>{form.pickHostsHelper}</FieldDescription>
-							<HostPicker
-								repositoryId={
-									repositories.find((r) => r.name === draft.repository)?.id
-								}
-								value={draft.hosts}
-								onChange={(hosts) => set({ hosts })}
-							/>
-							<ErrorText
-								id={`${repoId}-hosts-error`}
-								message={
-									problems.get("spec.selector") ??
-									[...problems]
-										.find(([path]) => path.startsWith("spec.selector.hosts"))
-										?.at(1)
-								}
-							/>
+							<FieldSet className="gap-2">
+								<FieldLegend variant="label" className="mb-0">
+									{form.paths}
+								</FieldLegend>
+								<FieldDescription>{form.pathsHelper}</FieldDescription>
+								{draft.paths.map((path, i) => (
+									<PathRow
+										key={i}
+										path={path}
+										label={form.paths}
+										placeholder={form.pathPlaceholder}
+										removeLabel={form.removePath}
+										error={pathProblem(i)}
+										errorId={`${repoId}-path-${i}`}
+										onChange={(next) =>
+											set({
+												paths: draft.paths.map((p, j) => (j === i ? next : p)),
+											})
+										}
+										onRemove={() =>
+											set({ paths: draft.paths.filter((_, j) => j !== i) })
+										}
+									/>
+								))}
+								<ErrorText
+									id={`${repoId}-paths-error`}
+									message={problems.get("spec.paths")}
+								/>
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									className="self-start"
+									onClick={() => set({ paths: [...draft.paths, ""] })}
+								>
+									<Plus aria-hidden />
+									{form.addPath}
+								</Button>
+							</FieldSet>
+
+							<RowField
+								label={form.exclude}
+								helper={form.excludeHelper}
+								error={excludeProblem || undefined}
+							>
+								{(a11y) => (
+									<Textarea
+										{...a11y}
+										className="min-h-[4lh] font-mono"
+										rows={4}
+										spellCheck={false}
+										autoCapitalize="off"
+										value={draft.exclude}
+										onChange={(e) => set({ exclude: e.target.value })}
+									/>
+								)}
+							</RowField>
 						</>
 					)}
-				</FieldSet>
 
-				<SourceTypeCards
-					value={draft.source.type}
-					onChange={(type) =>
-						set({
-							source: {
-								...draft.source,
-								type,
-								nonTransactional: undefined,
-								pgMode: "dump",
-							},
-						})
-					}
-					availability={availability}
-					state={sourceState}
-				/>
-
-				{isPostgres && (
-					<PgModeChoice
-						value={draft.source.pgMode}
-						onChange={(pgMode) => set({ source: { ...draft.source, pgMode } })}
-						error={problems.get("spec.source.mode")}
+					<SchedulePanel
+						draft={draft.schedule}
+						onChange={(next) => set({ schedule: next })}
+						problems={problems}
+						info={schedule}
+						pending={schedulePending}
+						locked={adminOnly && retained}
 					/>
-				)}
-
-				{pickNoun && !physical && (
-					<SourcePicker
-						value={draft.source}
-						onChange={(source) => set({ source })}
-						noun={pickNoun}
-						repository={draft.repository}
-						selector={selectorFromDraft(draft)}
-						hostsSelected={draft.hostMode !== "list" || draft.hosts.length > 0}
-						policyName={draft.name.trim()}
-						error={
-							[...problems]
-								.filter(([path]) => path.startsWith("spec.source."))
-								.map(([, message]) => message)
-								.join(" ") || undefined
-						}
-						notice={
-							nothingPicked ? form.source.pickAtLeastOne(pickNoun) : undefined
-						}
-					/>
-				)}
-
-				{isFiles && (
-					<>
-						<FieldSet className="gap-2">
-							<FieldLegend variant="label" className="mb-0">
-								{form.paths}
-							</FieldLegend>
-							<FieldDescription>{form.pathsHelper}</FieldDescription>
-							{draft.paths.map((path, i) => (
-								<PathRow
-									key={i}
-									path={path}
-									label={form.paths}
-									placeholder={form.pathPlaceholder}
-									removeLabel={form.removePath}
-									error={pathProblem(i)}
-									errorId={`${repoId}-path-${i}`}
-									onChange={(next) =>
-										set({
-											paths: draft.paths.map((p, j) => (j === i ? next : p)),
-										})
-									}
-									onRemove={() =>
-										set({ paths: draft.paths.filter((_, j) => j !== i) })
-									}
-								/>
-							))}
-							<ErrorText
-								id={`${repoId}-paths-error`}
-								message={problems.get("spec.paths")}
-							/>
-							<Button
-								type="button"
-								variant="outline"
-								size="sm"
-								className="self-start"
-								onClick={() => set({ paths: [...draft.paths, ""] })}
-							>
-								<Plus aria-hidden />
-								{form.addPath}
-							</Button>
-						</FieldSet>
-
-						<RowField
-							label={form.exclude}
-							helper={form.excludeHelper}
-							error={excludeProblem || undefined}
-						>
-							{(a11y) => (
-								<Textarea
-									{...a11y}
-									className="min-h-[4lh] font-mono"
-									rows={4}
-									spellCheck={false}
-									autoCapitalize="off"
-									value={draft.exclude}
-									onChange={(e) => set({ exclude: e.target.value })}
-								/>
-							)}
-						</RowField>
-					</>
-				)}
-
-				<SchedulePanel
-					draft={draft.schedule}
-					onChange={(next) => set({ schedule: next })}
-					problems={problems}
-					info={schedule}
-					pending={schedulePending}
-				/>
+				</fieldset>
 
 				<RetentionPanel
 					draft={draft.retention}
 					onChange={(next) => set({ retention: next })}
 					problems={problems}
+					locked={adminOnly}
+					readOnly={readOnly}
 				>
 					{retentionPreview}
 				</RetentionPanel>
 
-				{isFiles && (
-					<FieldSet className="gap-4">
-						<FieldLegend variant="label" className="mb-0">
-							{form.options}
-						</FieldLegend>
-						<Field orientation="horizontal">
-							<Switch
-								id={`${repoId}-one-fs`}
-								checked={draft.oneFileSystem}
-								onCheckedChange={(oneFileSystem) => set({ oneFileSystem })}
-							/>
-							<div className="flex flex-col gap-1">
-								<FieldLabel htmlFor={`${repoId}-one-fs`}>
-									{form.oneFileSystem}
-								</FieldLabel>
-								<FieldDescription>{form.oneFileSystemHelper}</FieldDescription>
-							</div>
-						</Field>
-						<Field orientation="horizontal">
-							<Switch
-								id={`${repoId}-cache-tag`}
-								checked={draft.excludeCaches}
-								onCheckedChange={(excludeCaches) => set({ excludeCaches })}
-							/>
-							<div className="flex flex-col gap-1">
-								<FieldLabel htmlFor={`${repoId}-cache-tag`}>
-									{form.cacheDirTag}
-								</FieldLabel>
-								<FieldDescription>{form.cacheDirTagHelper}</FieldDescription>
-							</div>
-						</Field>
-					</FieldSet>
+				<fieldset disabled={readOnly} className="contents">
+					{isFiles && (
+						<FieldSet className="gap-4">
+							<FieldLegend variant="label" className="mb-0">
+								{form.options}
+							</FieldLegend>
+							<Field orientation="horizontal">
+								<Switch
+									id={`${repoId}-one-fs`}
+									checked={draft.oneFileSystem}
+									onCheckedChange={(oneFileSystem) => set({ oneFileSystem })}
+								/>
+								<div className="flex flex-col gap-1">
+									<FieldLabel htmlFor={`${repoId}-one-fs`}>
+										{form.oneFileSystem}
+									</FieldLabel>
+									<FieldDescription>
+										{form.oneFileSystemHelper}
+									</FieldDescription>
+								</div>
+							</Field>
+							<Field orientation="horizontal">
+								<Switch
+									id={`${repoId}-cache-tag`}
+									checked={draft.excludeCaches}
+									onCheckedChange={(excludeCaches) => set({ excludeCaches })}
+								/>
+								<div className="flex flex-col gap-1">
+									<FieldLabel htmlFor={`${repoId}-cache-tag`}>
+										{form.cacheDirTag}
+									</FieldLabel>
+									<FieldDescription>{form.cacheDirTagHelper}</FieldDescription>
+								</div>
+							</Field>
+						</FieldSet>
+					)}
+
+					<LimitsPanel
+						draft={draft.limits}
+						onChange={(next) => set({ limits: next })}
+						problems={problems}
+					/>
+				</fieldset>
+
+				{(hooksEditable || hasHooks) && (
+					<Collapsible defaultOpen={hasHooks} className="flex flex-col gap-4">
+						<CollapsibleTrigger asChild>
+							<Button
+								type="button"
+								variant="outline"
+								size="sm"
+								className="group/hooks self-start"
+							>
+								<ChevronDown
+									aria-hidden
+									className="transition-transform group-data-[state=closed]/hooks:-rotate-90"
+								/>
+								{form.hooks}
+							</Button>
+						</CollapsibleTrigger>
+						<CollapsibleContent className="flex flex-col gap-4">
+							<p className="text-sm text-muted-foreground">
+								{form.hooksHelper}
+							</p>
+							{hooksEditable ? (
+								<>
+									<HookGroup
+										kind="before"
+										hooks={draft.before}
+										problems={problems}
+										onChange={(before) => set({ before })}
+									/>
+									<HookGroup
+										kind="after"
+										hooks={draft.after}
+										problems={problems}
+										onChange={(after) => set({ after })}
+									/>
+								</>
+							) : (
+								<>
+									<HookList kind="before" hooks={draft.before} />
+									<HookList kind="after" hooks={draft.after} />
+								</>
+							)}
+						</CollapsibleContent>
+					</Collapsible>
 				)}
-
-				<LimitsPanel
-					draft={draft.limits}
-					onChange={(next) => set({ limits: next })}
-					problems={problems}
-				/>
-
-				<Collapsible defaultOpen={hasHooks} className="flex flex-col gap-4">
-					<CollapsibleTrigger asChild>
-						<Button
-							type="button"
-							variant="outline"
-							size="sm"
-							className="group/hooks self-start"
-						>
-							<ChevronDown
-								aria-hidden
-								className="transition-transform group-data-[state=closed]/hooks:-rotate-90"
-							/>
-							{form.hooks}
-						</Button>
-					</CollapsibleTrigger>
-					<CollapsibleContent className="flex flex-col gap-4">
-						<p className="text-sm text-muted-foreground">{form.hooksHelper}</p>
-						<HookGroup
-							kind="before"
-							hooks={draft.before}
-							problems={problems}
-							onChange={(before) => set({ before })}
-						/>
-						<HookGroup
-							kind="after"
-							hooks={draft.after}
-							problems={problems}
-							onChange={(after) => set({ after })}
-						/>
-					</CollapsibleContent>
-				</Collapsible>
 			</FieldGroup>
 		</form>
 	);

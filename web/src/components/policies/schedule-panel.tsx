@@ -1,5 +1,5 @@
 import { ChevronDown, Info } from "lucide-react";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { DstNote, ScheduleInfo } from "@/api/gen/model";
 import {
 	ErrorText,
@@ -100,6 +100,7 @@ export function SchedulePanel({
 	showOptions = true,
 	showJitter = true,
 	cronHelper,
+	locked,
 }: {
 	draft: ScheduleDraft;
 	onChange: (draft: ScheduleDraft) => void;
@@ -109,6 +110,8 @@ export function SchedulePanel({
 	showOptions?: boolean;
 	showJitter?: boolean;
 	cronHelper?: string;
+	/** A policy with retention for a role that may remove its schedule, not change it. */
+	locked?: boolean;
 }) {
 	const text = copy.policies.schedule;
 	const set = (patch: Partial<ScheduleDraft>) =>
@@ -127,12 +130,42 @@ export function SchedulePanel({
 	const [open, setOpen] = useState(changed);
 	const zoneId = useId();
 	const zoneErrorId = `${zoneId}-error`;
+	const reasonId = useId();
+	const reason = useRef<HTMLParagraphElement>(null);
 
 	return (
-		<FieldSet className="gap-4">
+		<FieldSet
+			className="gap-4"
+			aria-describedby={locked ? reasonId : undefined}
+		>
 			<FieldLegend variant="label" className="mb-2">
 				{text.legend}
 			</FieldLegend>
+			{locked && (
+				<p
+					ref={reason}
+					id={reasonId}
+					tabIndex={-1}
+					className="text-sm outline-none"
+				>
+					{text.adminOnly}
+				</p>
+			)}
+			{locked && hasCron && (
+				<Button
+					type="button"
+					variant="outline"
+					size="sm"
+					className="self-start"
+					onClick={() => {
+						set({ cron: "" });
+						// The button leaves with the cron: keep the keyboard place.
+						reason.current?.focus();
+					}}
+				>
+					{text.remove}
+				</Button>
+			)}
 			<RowField
 				label={text.cron}
 				helper={cronHelper ?? text.cronHelper}
@@ -146,6 +179,7 @@ export function SchedulePanel({
 						autoCapitalize="off"
 						spellCheck={false}
 						placeholder={text.cronPlaceholder}
+						disabled={locked}
 						value={draft.cron}
 						onChange={(e) => set({ cron: e.target.value })}
 					/>
@@ -156,7 +190,7 @@ export function SchedulePanel({
 				<TimezonePicker
 					id={zoneId}
 					value={draft.timezone || "UTC"}
-					disabled={!hasCron}
+					disabled={!hasCron || locked}
 					invalid={zoneError ? true : undefined}
 					describedBy={zoneError ? zoneErrorId : undefined}
 					onChange={(timezone) => set({ timezone })}
@@ -201,7 +235,7 @@ export function SchedulePanel({
 									autoComplete="off"
 									spellCheck={false}
 									placeholder={text.jitterPlaceholder}
-									disabled={!hasCron}
+									disabled={!hasCron || locked}
 									value={draft.jitter}
 									onChange={(e) => set({ jitter: e.target.value })}
 								/>
@@ -215,7 +249,7 @@ export function SchedulePanel({
 									autoComplete="off"
 									spellCheck={false}
 									placeholder={text.catchUpPlaceholder}
-									disabled={!hasCron}
+									disabled={!hasCron || locked}
 									value={draft.catchUpWindow}
 									onChange={(e) => set({ catchUpWindow: e.target.value })}
 								/>

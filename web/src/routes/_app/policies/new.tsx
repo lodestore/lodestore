@@ -1,5 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useListRepositories } from "@/api/gen/endpoints";
+import { ScopeGate } from "@/components/no-access";
 import { PolicyEditor } from "@/components/policies/policy-editor";
 import {
 	BLANK_LABEL,
@@ -44,10 +45,19 @@ function quickstart(repository: string): PolicyDraft {
 	};
 }
 
-function NewPolicyPage() {
-	const repositories = useListRepositories();
-	const repos = repositories.data;
+function NewPolicy() {
+	const repos = useListRepositories().data;
+	return repos ? (
+		<PolicyEditor
+			starter={quickstart(repos.length === 1 ? repos[0].name : "")}
+			repositories={repos}
+		/>
+	) : (
+		<Skeleton className="h-96 w-full" />
+	);
+}
 
+function NewPolicyPage() {
 	return (
 		<div className="flex flex-col gap-6 pb-8">
 			<Breadcrumb>
@@ -66,14 +76,9 @@ function NewPolicyPage() {
 			<h1 data-page-title className="text-2xl font-semibold">
 				{copy.policies.newTitle}
 			</h1>
-			{repos ? (
-				<PolicyEditor
-					starter={quickstart(repos.length === 1 ? repos[0].name : "")}
-					repositories={repos}
-				/>
-			) : (
-				<Skeleton className="h-96 w-full" />
-			)}
+			<ScopeGate scope="policies:write">
+				<NewPolicy />
+			</ScopeGate>
 		</div>
 	);
 }
