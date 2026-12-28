@@ -515,7 +515,7 @@ Root on any node of a Proxmox VE cluster can change `/etc/pve`, which every node
 
 ## Users and roles
 
-A server has one or more users, and each has one role. An administrator creates a user with a name and a role through the [REST API](/docs/reference/api/#users) and passes on the link that comes back; the person who opens it sets a password. The role is kept with the account and read from the database on every request. It covers the whole server: no role is limited to some hosts, repositories or policies.
+A server has one or more users, and each has one role. An administrator creates a user with a name and a role under [Settings, Users](/docs/guides/users/) or through the [REST API](/docs/reference/api/#users) and passes on the link that comes back; the person who opens it sets a password. The role is kept with the account and read from the database on every request. It covers the whole server: no role is limited to some hosts, repositories or policies.
 
 The first nineteen scopes below are the ones an [API token](#api-tokens) can carry; the last eleven exist only for sessions. A session has every scope of its role. A token has the scopes it was issued with that the role of its owner still allows. `demo` is the role of a visitor of the [demo](#demo-mode) and cannot be given to a user.
 

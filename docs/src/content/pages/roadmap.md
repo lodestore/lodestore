@@ -15,9 +15,6 @@ limits:
   - title: Physical database backup and point-in-time recovery for MySQL and MariaDB
     status: Next
     note: PostgreSQL, MySQL and MariaDB are dumped and restored by the agent from the next release. PostgreSQL physical backups with a continuous WAL archive and restore to a moment in time also come with the next release. For other engines, dump the database in a pre-backup hook and back up the dump.
-  - title: Roles for teams (RBAC)
-    status: Next
-    note: From the next release, users have the roles admin, operator and viewer, managed over the API. The screen for it is next. API tokens carry scopes that limit what each token can do.
   - title: Windows and macOS agents
     status: Later
   - title: WebDAV and other storage
@@ -25,6 +22,7 @@ limits:
     note: Azure Blob Storage, Google Cloud Storage and SFTP come with the next release. Today, S3-compatible storage or a local or network folder.
   - title: Single sign-on
     status: Later
+    note: Users with roles (admin, operator and viewer) come with the next release.
 ---
 The roadmap is public and lives in the repository, so it changes together with the code. It lists directions, not dates. Missing something? [Open an issue on GitHub](https://github.com/lodestore/lodestore/issues).
 
