@@ -21,6 +21,7 @@ import {
 } from "@/copy.storage";
 import { tokens } from "@/copy.tokens";
 import { user } from "@/copy.user";
+import { users } from "@/copy.users";
 import { sentence } from "@/lib/sentence";
 
 export const copy = {
@@ -38,6 +39,7 @@ export const copy = {
 	sources,
 	tokens,
 	user,
+	users,
 	hostBackup,
 	snapshots,
 	presets,
@@ -63,6 +65,7 @@ export const copy = {
 		label: "Settings sections",
 		repositories: "Repositories",
 		notifications: "Notifications",
+		users: "Users",
 		tokens: "API tokens",
 		account: "Account",
 	},

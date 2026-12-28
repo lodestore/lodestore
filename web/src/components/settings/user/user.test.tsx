@@ -47,6 +47,7 @@ describe("user: account", () => {
 		expect(names).toEqual([
 			"Repositories",
 			"Notifications",
+			"Users",
 			"API tokens",
 			"Account",
 		]);

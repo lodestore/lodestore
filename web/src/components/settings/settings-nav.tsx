@@ -5,6 +5,7 @@ import { copy } from "@/copy";
 import { useCan } from "@/lib/session";
 
 function activeTab(pathname: string) {
+	if (pathname.startsWith("/settings/users")) return "users";
 	if (pathname.startsWith("/settings/user")) return "user";
 	if (pathname.startsWith("/settings/tokens")) return "tokens";
 	if (pathname.startsWith("/settings/notifications")) return "notifications";
@@ -49,6 +50,15 @@ export function SettingsNav() {
 						<Link to="/settings/notifications">
 							{copy.settingsNav.notifications}
 						</Link>
+					</TabsTrigger>
+				)}
+				{can("users:read") && (
+					<TabsTrigger
+						value="users"
+						asChild
+						className="after:bg-primary-strong"
+					>
+						<Link to="/settings/users">{copy.settingsNav.users}</Link>
 					</TabsTrigger>
 				)}
 				<TabsTrigger value="tokens" asChild className="after:bg-primary-strong">

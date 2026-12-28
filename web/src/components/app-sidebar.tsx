@@ -110,7 +110,7 @@ const themeOptions: { value: Theme; label: string; icon: LucideIcon }[] = [
 
 const sectionOf = (to: string) => `/${to.split("/")[1]}`;
 
-const initialsOf = (name: string) =>
+export const initialsOf = (name: string) =>
 	name
 		.split(/[\s._@-]+/)
 		.filter(Boolean)

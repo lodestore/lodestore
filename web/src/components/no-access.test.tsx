@@ -51,7 +51,10 @@ describe("a page the role does not open", () => {
 
 describe("settings tabs by role", () => {
 	for (const [role, tabs] of [
-		["admin", ["Repositories", "Notifications", "API tokens", "Account"]],
+		[
+			"admin",
+			["Repositories", "Notifications", "Users", "API tokens", "Account"],
+		],
 		["operator", ["Repositories", "API tokens", "Account"]],
 		["viewer", ["Repositories", "API tokens", "Account"]],
 	] as const) {

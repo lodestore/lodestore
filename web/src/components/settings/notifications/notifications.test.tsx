@@ -16,13 +16,19 @@ const row = (name: string) => {
 };
 
 describe("notifications: tabs and list", () => {
-	it("shows four settings tabs", async () => {
+	it("shows five settings tabs", async () => {
 		mockChannels([]);
 		await openNotifications();
 		const tabs = screen.getByRole("tablist", { name: "Settings sections" });
 		expect(
 			Array.from(tabs.querySelectorAll("a")).map((a) => a.textContent),
-		).toEqual(["Repositories", "Notifications", "API tokens", "Account"]);
+		).toEqual([
+			"Repositories",
+			"Notifications",
+			"Users",
+			"API tokens",
+			"Account",
+		]);
 		expect(
 			within(tabs).getByRole("tab", { name: "Notifications" }),
 		).toHaveAttribute("aria-selected", "true");

@@ -14,6 +14,7 @@ import {
 	ShieldCheck,
 	Sun,
 	UserRound,
+	Users,
 } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { getListHostsQueryOptions } from "@/api/gen/endpoints";
@@ -45,6 +46,13 @@ const EXTRA_PAGES: Page[] = [
 		to: "/settings/notifications",
 		icon: Bell,
 		scope: "settings:read",
+		group: copy.shell.groups.system,
+	},
+	{
+		label: copy.users.title,
+		to: "/settings/users",
+		icon: Users,
+		scope: "users:read",
 		group: copy.shell.groups.system,
 	},
 	{

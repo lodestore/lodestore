@@ -520,3 +520,32 @@ describe("command palette by role", () => {
 		});
 	});
 });
+
+describe("command palette: users", () => {
+	beforeEach(() => mockHosts([]));
+
+	it("offers an administrator the page", async () => {
+		useSignedIn();
+		server.use(http.get("/api/v1/users", () => HttpResponse.json([])));
+		const { user, dialog, router } = await openPalette();
+		await user.keyboard("user");
+		expect(
+			within(dialog)
+				.getAllByRole("option")
+				.map((o) => o.textContent),
+		).toEqual(["Users"]);
+
+		await user.click(screen.getByRole("option", { name: "Users" }));
+		await screen.findByRole("heading", { level: 1, name: "Users" });
+		expect(router.state.location.pathname).toBe("/settings/users");
+	});
+
+	for (const role of ["operator", "viewer"] as const) {
+		it(`offers the ${role} neither`, async () => {
+			useSignedIn({ role });
+			const { user, dialog } = await openPalette();
+			await user.keyboard("user");
+			expect(within(dialog).queryAllByRole("option")).toEqual([]);
+		});
+	}
+});
