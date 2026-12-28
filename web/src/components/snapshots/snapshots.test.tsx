@@ -126,6 +126,56 @@ async function openSnapshots(items: SnapshotItem[]) {
 	return screen.findByRole("table");
 }
 
+describe("Host snapshots by role", () => {
+	it.each(["viewer", "operator"] as const)(
+		"shows the %s the files of a snapshot and no menu or catalog sync",
+		async (role) => {
+			const items = [makeSnapshot({ suspicious: manual })];
+			mockHost(items);
+			// Two source types keep the toolbar that holds the catalog sync.
+			server.use(
+				http.get(`/api/v1/hosts/${detail.id}/snapshots`, () =>
+					HttpResponse.json({
+						items,
+						page: 1,
+						page_size: 50,
+						wal_days: [],
+						total: 2,
+						source_counts: [
+							{ source_type: "files", count: 1 },
+							{ source_type: "proxmox-vm", count: 1 },
+						],
+					}),
+				),
+			);
+			useSignedIn({ role });
+			renderApp(`/hosts/${detail.id}?tab=snapshots`);
+			const table = await screen.findByRole("table");
+			await within(table).findByRole("link", { name: /^Browse files/ });
+			expect(screen.getByRole("radiogroup")).toBeVisible();
+
+			expect(within(table).queryByRole("button")).toBeNull();
+			expect(
+				screen.queryByRole("button", {
+					name: "Check storage for new snapshots",
+				}),
+			).toBeNull();
+		},
+	);
+
+	it("shows an administrator both", async () => {
+		const table = await openSnapshots([makeSnapshot()]);
+		expect(
+			await within(table).findByRole("button", {
+				name: /^Actions for snapshot/,
+			}),
+		).toBeVisible();
+		expect(
+			screen.getByRole("button", { name: "Check storage for new snapshots" }),
+		).toBeVisible();
+	});
+});
+
 async function openMenu(item: string) {
 	const user = userEvent.setup();
 	await user.click(
@@ -535,11 +585,31 @@ describe("Restore: suspicious", () => {
 		restoreSnapshot(ORPHAN, { policy_deleted: true }),
 	];
 
-	function openRestore(snapshots: RestoreSnapshot[], selected = SNAP) {
+	function openRestore(
+		snapshots: RestoreSnapshot[],
+		selected = SNAP,
+		role?: "viewer" | "operator",
+	) {
 		mockRestore(snapshots);
-		useSignedIn();
+		useSignedIn({ role });
 		renderApp(`/restore?host=${HOST}&snapshot=${selected}`);
 	}
+
+	it.each(["viewer", "operator"] as const)(
+		"tells the %s why the snapshot is suspicious and leaves the mark to an administrator",
+		async (role) => {
+			openRestore(suspiciousSnapshots(), SNAP, role);
+			await screen.findByText(/62% fewer files than before/, {
+				selector: "li",
+			});
+
+			expect(
+				screen.queryByRole("button", {
+					name: /Clear mark|Delete snapshot|^Actions for snapshot/,
+				}),
+			).toBeNull();
+		},
+	);
 
 	it("timeline shows suspicious and policy deleted", async () => {
 		openRestore(suspiciousSnapshots());

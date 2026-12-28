@@ -9,7 +9,10 @@ import type {
 	VmFacts,
 } from "@/api/gen/model";
 import { formatDay } from "@/lib/format";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import { apiError, renderApp, repository, useSignedIn } from "@/test/app";
+import { ctSnapshot, mockContainer } from "@/test/container";
+import { DB_SNAP, dbSnapshot, mockDb, pgFacts } from "@/test/db";
+import { recordRequests } from "@/test/requests";
 import { server } from "@/test/server";
 import {
 	mockVm,
@@ -496,6 +499,29 @@ describe("Restore states", () => {
 		);
 	});
 
+	it.each([
+		["viewer", [], null],
+		["operator", [], null],
+		["viewer", [repository], null],
+		["operator", [repository], "Create policy"],
+	] as const)(
+		"offers the %s only the way out that the role opens",
+		async (role, repositories, link) => {
+			mockRestore({ hosts: [] });
+			useSignedIn({ role, repositories: [...repositories] });
+			renderApp("/restore");
+			const empty = (await screen.findByText("Nothing to restore yet")).closest(
+				'[data-slot="empty"]',
+			) as HTMLElement;
+
+			expect(
+				within(empty)
+					.queryAllByRole("link")
+					.map((a) => a.textContent),
+			).toEqual(link ? [link] : []);
+		},
+	);
+
 	it("says so when the chosen host has no snapshots", async () => {
 		mockRestore({
 			hosts: hosts.map((h) => (h.key === DB ? { ...h, snapshot_count: 0 } : h)),
@@ -736,4 +762,82 @@ describe("Restore states", () => {
 			).toBeVisible();
 		});
 	});
+});
+
+describe("Snapshot header by role", { timeout: 30_000 }, () => {
+	const guests = [
+		{
+			kind: "container",
+			button: "Restore container",
+			reads: "/entries",
+			mock: () => {
+				mockContainer();
+				return ctSnapshot;
+			},
+		},
+		{
+			kind: "virtual machine",
+			button: "Restore VM",
+			reads: "/vm",
+			mock: () => {
+				const snapshot = vmSnapshot(vmId("a"), 27);
+				mockVm([snapshot]);
+				return snapshot;
+			},
+		},
+		{
+			kind: "database",
+			button: "Restore database",
+			reads: "/database",
+			mock: () => {
+				const snapshot = dbSnapshot(DB_SNAP);
+				mockDb(snapshot, pgFacts());
+				return snapshot;
+			},
+		},
+	];
+
+	async function openAs(
+		role: "viewer" | "operator",
+		mock: () => RestoreSnapshot,
+	) {
+		const snapshot = mock();
+		useSignedIn({ role });
+		renderApp(`/restore?host=${snapshot.host_key}&snapshot=${snapshot.id}`);
+		await screen.findByRole("heading", {
+			name: new RegExp(snapshot.id.slice(0, 8)),
+		});
+	}
+
+	it.each(guests)(
+		"shows a viewer a $kind snapshot without asking for what a restore needs",
+		async ({ mock, button, reads }) => {
+			const sent = recordRequests();
+			await openAs("viewer", mock);
+			await waitFor(() =>
+				expect(sent.some((path) => path.endsWith(reads))).toBe(true),
+			);
+
+			expect(screen.queryByRole("button", { name: button })).toBeNull();
+			expect(
+				screen.queryByRole("button", { name: /^Actions for snapshot/ }),
+			).toBeNull();
+			expect(
+				sent.filter((path) =>
+					/\/(container|vm-config|guest-targets|downloads|restores)/.test(path),
+				),
+			).toEqual([]);
+		},
+	);
+
+	it.each(guests)(
+		"offers an operator to restore a $kind",
+		async ({ mock, button }) => {
+			await openAs("operator", mock);
+			expect(await screen.findByRole("button", { name: button })).toBeVisible();
+			expect(
+				screen.queryByRole("button", { name: /^Actions for snapshot/ }),
+			).toBeNull();
+		},
+	);
 });

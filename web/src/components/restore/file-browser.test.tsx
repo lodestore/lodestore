@@ -9,7 +9,14 @@ import type {
 	RestoreSnapshot,
 } from "@/api/gen/model";
 import { decodeB64, decodeText, encodeB64 } from "@/lib/names";
-import { apiError, renderApp, useSignedIn, useSignedOut } from "@/test/app";
+import {
+	apiError,
+	renderApp,
+	type roleScopes,
+	useSignedIn,
+	useSignedOut,
+} from "@/test/app";
+import { recordRequests } from "@/test/requests";
 import { server } from "@/test/server";
 
 const HOST = "agent-web";
@@ -808,4 +815,77 @@ describe("File browser filter", { timeout: 30_000 }, () => {
 		await announced("1 item selected");
 		expect(screen.getByRole("button", { name: "Restore…" })).toBeVisible();
 	});
+});
+
+describe("File browser by role", { timeout: 30_000 }, () => {
+	async function openAs(role: keyof typeof roleScopes, select?: string) {
+		mockBrowser();
+		useSignedIn({ role });
+		const search = new URLSearchParams({
+			host: HOST,
+			snapshot: SNAP,
+			path: enc("/docs"),
+		});
+		if (select) search.set("select", enc(select));
+		renderApp(`/restore?${search}`);
+		const heading = await screen.findByRole("heading", {
+			name: "Contents of /docs",
+		});
+		await screen.findByRole("button", { name: "Open folder deep" });
+		const browser = heading.parentElement as HTMLElement;
+		const buttons = () =>
+			within(browser)
+				.getAllByRole("button")
+				.map((b) => b.getAttribute("aria-label") ?? b.textContent);
+		return { browser, buttons };
+	}
+
+	it("lets a viewer open folders and search, and offers no way to take a file", async () => {
+		server.use(
+			http.get("/api/v1/snapshots/:id/search", () =>
+				HttpResponse.text(
+					`${JSON.stringify({ match: { ...entry("found.txt"), parent: "/docs", parent_b64: enc("/docs") } })}\n${JSON.stringify({ done: { count: 1, truncated: false } })}\n`,
+				),
+			),
+		);
+		const sent = recordRequests();
+		const user = userEvent.setup();
+		const { browser, buttons } = await openAs("viewer", "/docs/readme.txt");
+
+		expect(buttons()).toEqual(["Snapshot root", "Open folder deep"]);
+		expect(within(browser).queryAllByRole("checkbox")).toHaveLength(0);
+		expect(within(browser).queryByText(/Select files or folders/)).toBeNull();
+		expect(screen.queryByText("1 item selected")).toBeNull();
+
+		await user.type(within(browser).getByRole("searchbox"), "found");
+		expect(await within(browser).findByText("found.txt")).toBeVisible();
+		expect(within(browser).queryAllByRole("checkbox")).toHaveLength(0);
+		expect(
+			within(browser).queryByRole("button", { name: /Download|Restore/ }),
+		).toBeNull();
+		expect(sent.filter((path) => /\/(downloads|restores)/.test(path))).toEqual(
+			[],
+		);
+	});
+
+	it.each([
+		["operator", ["Download…", "Restore…"]],
+		["demo", ["Download…"]],
+	] as const)(
+		"offers the %s the actions of the role",
+		async (role, actions) => {
+			const user = userEvent.setup();
+			const { browser } = await openAs(role);
+
+			await user.click(
+				within(browser).getByRole("checkbox", { name: "Select readme.txt" }),
+			);
+
+			expect(
+				within(browser)
+					.getAllByRole("button", { name: /^(Download|Restore)/ })
+					.map((b) => b.textContent),
+			).toEqual(actions);
+		},
+	);
 });

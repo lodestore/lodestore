@@ -4,7 +4,7 @@ import { HttpResponse, http } from "msw";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RestoreHost, RestoreSnapshot } from "@/api/gen/model";
 import { encodeB64 } from "@/lib/names";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import { apiError, renderApp, type roleScopes, useSignedIn } from "@/test/app";
 import {
 	findGroup,
 	findHandlers,
@@ -84,8 +84,9 @@ function mockRestore() {
 function openFind(
 	groups = [findGroup(0)],
 	url = "/restore?tab=find&find=nginx.conf",
+	role?: keyof typeof roleScopes,
 ) {
-	useSignedIn();
+	useSignedIn({ role });
 	findHandlers([findSession({ state: "done", groups })]);
 	return renderApp(url);
 }
@@ -122,6 +123,27 @@ describe("Find file version actions", { timeout: 30_000 }, () => {
 			"true",
 		);
 	});
+
+	it.each([
+		["viewer", []],
+		["demo", ["Download"]],
+		["operator", ["Restore", "Download"]],
+	] as const)(
+		"shows the %s the versions and the actions of the role",
+		async (role, actions) => {
+			openFind([findGroup(0)], undefined, role);
+			const [show] = await screen.findAllByRole("link", {
+				name: /^Show \/etc\/nginx\/nginx\.conf in the/,
+			});
+			const version = show.closest("li") as HTMLElement;
+
+			expect(
+				within(version)
+					.queryAllByRole("button", { name: /^(Restore|Download)/ })
+					.map((b) => b.textContent?.trim().replace("…", "")),
+			).toEqual(actions);
+		},
+	);
 
 	it("links each snapshot chip to its own snapshot", async () => {
 		openFind();

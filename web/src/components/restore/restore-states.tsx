@@ -11,7 +11,7 @@ import {
 	EmptyTitle,
 } from "@/components/ui/empty";
 import { copy } from "@/copy";
-import { repositoriesQuery } from "@/lib/session";
+import { repositoriesQuery, useCan } from "@/lib/session";
 
 export function RetryAlert({
 	children,
@@ -34,7 +34,9 @@ export function RetryAlert({
 
 export function NothingToRestore() {
 	const repositories = useQuery(repositoriesQuery);
+	const can = useCan();
 	const hasRepository = (repositories.data ?? []).length > 0;
+	const toPolicy = hasRepository || repositories.isPending;
 	return (
 		<Empty className="py-24">
 			<EmptyHeader>
@@ -47,17 +49,19 @@ export function NothingToRestore() {
 				<EmptyTitle>{copy.restore.empty.heading}</EmptyTitle>
 				<EmptyDescription>{copy.restore.empty.body}</EmptyDescription>
 			</EmptyHeader>
-			<EmptyContent>
-				<Button asChild>
-					{hasRepository || repositories.isPending ? (
-						<Link to="/policies/new">{copy.restore.empty.createPolicy}</Link>
-					) : (
-						<Link to="/settings/repositories/new">
-							{copy.restore.empty.addRepository}
-						</Link>
-					)}
-				</Button>
-			</EmptyContent>
+			{can(toPolicy ? "policies:write" : "repos:write") && (
+				<EmptyContent>
+					<Button asChild>
+						{toPolicy ? (
+							<Link to="/policies/new">{copy.restore.empty.createPolicy}</Link>
+						) : (
+							<Link to="/settings/repositories/new">
+								{copy.restore.empty.addRepository}
+							</Link>
+						)}
+					</Button>
+				</EmptyContent>
+			)}
 		</Empty>
 	);
 }

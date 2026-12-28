@@ -11,6 +11,7 @@ import {
 	PAGE_SIZE,
 	rowsOf,
 	useFolderEntries,
+	useRestoreRights,
 } from "@/components/restore/entries-table";
 import { isRestoreTarget } from "@/components/restore/host-picker";
 import { PathBar } from "@/components/restore/path-bar";
@@ -39,6 +40,7 @@ import {
 	displayName,
 	pathParts,
 } from "@/lib/names";
+import { useCan } from "@/lib/session";
 
 const route = getRouteApi("/_app/restore");
 
@@ -72,8 +74,14 @@ export function FileBrowser({
 	const settled = listing.isSuccess && !listing.isPlaceholderData;
 
 	const detail = useGetSnapshot(snapshot);
+	const can = useCan();
+	const rights = useRestoreRights();
+	const selectable = rights.download || rights.restore;
 	const container = useContainerPreview(snapshot, undefined, {
-		query: { enabled: detail.data?.source_type === "proxmox-ct" },
+		query: {
+			enabled:
+				detail.data?.source_type === "proxmox-ct" && can("restore:preview"),
+		},
 	}).data;
 	const volumes = useMemo(
 		() =>
@@ -101,14 +109,14 @@ export function FileBrowser({
 	const preselected = useRef(false);
 	const selectItem = selection.selectFolder;
 	useEffect(() => {
-		if (!preselect || preselected.current) return;
+		if (!selectable || !preselect || preselected.current) return;
 		preselected.current = true;
 		selectItem({
 			pathB64: absolutePath(pathParts(preselect)),
 			display: displayName(decodeText(decodeB64(preselect))),
 			isDir: false,
 		});
-	}, [preselect, selectItem]);
+	}, [selectable, preselect, selectItem]);
 
 	const [noMatch, setNoMatch] = useState(false);
 	const [opened, setOpened] = useState(0);
@@ -258,20 +266,26 @@ export function FileBrowser({
 					)}
 				</>
 			)}
-			<SelectionBar
-				selection={selection}
-				hint={!(q ? noMatch : rows?.length === 0)}
-				actions={
-					<SelectionActions
-						ready={detail.data !== undefined}
-						canRestore={canRestore}
-						restoreRef={restoreButton}
-						onRestore={() => setDialog("restore")}
-						downloadRef={downloadButton}
-						onDownload={() => setDialog("download")}
-					/>
-				}
-			/>
+			{selectable && (
+				<SelectionBar
+					selection={selection}
+					hint={!(q ? noMatch : rows?.length === 0)}
+					actions={
+						<SelectionActions
+							ready={detail.data !== undefined}
+							canRestore={canRestore}
+							restoreRef={restoreButton}
+							onRestore={
+								rights.restore ? () => setDialog("restore") : undefined
+							}
+							downloadRef={downloadButton}
+							onDownload={
+								rights.download ? () => setDialog("download") : undefined
+							}
+						/>
+					}
+				/>
+			)}
 			<RestoreDialog
 				open={dialog === "restore"}
 				onOpenChange={(open) => !open && setDialog(undefined)}

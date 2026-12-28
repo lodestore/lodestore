@@ -61,8 +61,8 @@ export function SelectionActions({
 	/** False until the snapshot details the dialogs need have loaded. */
 	ready: boolean;
 	canRestore: boolean;
-	onRestore: () => void;
-	restoreRef: React.Ref<HTMLButtonElement>;
+	onRestore?: () => void;
+	restoreRef?: React.Ref<HTMLButtonElement>;
 	onDownload?: () => void;
 	downloadRef?: React.Ref<HTMLButtonElement>;
 }) {
@@ -90,16 +90,17 @@ export function SelectionActions({
 					{text.download}
 				</Button>
 			)}
-			{canRestore || !ready ? (
-				restore
-			) : (
-				<Tooltip>
-					<TooltipTrigger asChild>
-						<span tabIndex={0}>{restore}</span>
-					</TooltipTrigger>
-					<TooltipContent>{text.noTarget}</TooltipContent>
-				</Tooltip>
-			)}
+			{onRestore &&
+				(canRestore || !ready ? (
+					restore
+				) : (
+					<Tooltip>
+						<TooltipTrigger asChild>
+							<span tabIndex={0}>{restore}</span>
+						</TooltipTrigger>
+						<TooltipContent>{text.noTarget}</TooltipContent>
+					</Tooltip>
+				))}
 		</>
 	);
 }

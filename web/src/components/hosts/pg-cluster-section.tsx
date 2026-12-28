@@ -26,6 +26,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
 import { formatBytes, formatDuration, formatMoment } from "@/lib/format";
 import { gapRanges, onPath, timelineSwitches } from "@/lib/pitr";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 const text = copy.sources.host.pg;
@@ -299,6 +300,7 @@ function WindowBody({
 	window: RecoveryWindowDto;
 	now: Date;
 }) {
+	const can = useCan();
 	if (archiveBroken(window.archive) && window.archive) {
 		return <NotSetUp archive={window.archive} now={now} />;
 	}
@@ -314,7 +316,7 @@ function WindowBody({
 			{onPath(window).intervals.length === 0 && (
 				<div className="flex flex-wrap items-center gap-4 text-sm">
 					<p>{text.noBase}</p>
-					<RunBackupButton host={host} />
+					{can("jobs:run") && <RunBackupButton host={host} />}
 				</div>
 			)}
 			<ArchiveBlock archive={window.archive} now={now} />
@@ -351,6 +353,7 @@ export function PgClusterSection({
 	onRestoreToMoment?: (button: HTMLButtonElement) => void;
 }) {
 	const titleId = useId();
+	const can = useCan();
 	const query = useRecoveryWindow(host.id, group.server_id ?? "", {
 		query: {
 			enabled: Boolean(group.server_id),
@@ -379,7 +382,7 @@ export function PgClusterSection({
 						{text.wholeCluster(group.physical_policies.join(", "))}
 					</p>
 				</div>
-				{onRestoreToMoment && (
+				{onRestoreToMoment && can("restore:db") && (
 					<Button
 						size="lg"
 						disabled={window == null || onPath(window).intervals.length === 0}
