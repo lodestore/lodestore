@@ -3,6 +3,7 @@ import type { AgentUpdateStatus } from "@/api/gen/model";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const text = copy.agentUpdate;
 
@@ -17,6 +18,7 @@ export function OutdatedBanner({
 	differs: boolean;
 	onUpdate: () => void;
 }) {
+	const can = useCan();
 	if (!status || status.rollout) return null;
 	if (!status.signed) {
 		if (!differs) return null;
@@ -42,12 +44,14 @@ export function OutdatedBanner({
 				</strong>{" "}
 				{text.banner.body(status.target_version ?? "")}
 			</AlertDescription>
-			<div className="col-start-2 mt-2">
-				<Button variant="outline" onClick={onUpdate}>
-					<CircleArrowUp aria-hidden />
-					{text.updateOutdated}
-				</Button>
-			</div>
+			{can("agents:update") && (
+				<div className="col-start-2 mt-2">
+					<Button variant="outline" onClick={onUpdate}>
+						<CircleArrowUp aria-hidden />
+						{text.updateOutdated}
+					</Button>
+				</div>
+			)}
 		</Alert>
 	);
 }

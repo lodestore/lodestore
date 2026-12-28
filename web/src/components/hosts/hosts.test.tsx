@@ -701,3 +701,49 @@ describe("Revoke host", () => {
 		expect(screen.queryByRole("menuitem", { name: "Edit labels" })).toBeNull();
 	});
 });
+
+describe.each(["viewer", "operator"] as const)("Hosts page as %s", (role) => {
+	async function open(path = "/hosts") {
+		useSignedIn({ role });
+		const app = renderApp(path);
+		await screen.findByRole("heading", { name: "Hosts" });
+		return app;
+	}
+
+	it("lists hosts with no action but opening one", async () => {
+		mockHosts([makeHost("web-1")]);
+		mockAgentUpdates(
+			agentUpdateStatus([
+				hostUpdate(makeHost("web-1").id, { outdated: true, updatable: true }),
+			]),
+		);
+		await open();
+		expect(
+			await screen.findByRole("button", { name: "Outdated · 1" }),
+		).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Add host" })).toBeNull();
+		expect(screen.queryByRole("checkbox")).toBeNull();
+
+		await userEvent.click(
+			screen.getByRole("button", { name: "Actions for web-1" }),
+		);
+		expect(
+			screen.getAllByRole("menuitem").map((item) => item.textContent),
+		).toEqual(["View details"]);
+	});
+
+	it("ignores ?add=1", async () => {
+		mockHosts([makeHost("web-1")]);
+		const { router } = await open("/hosts?add=1");
+		await screen.findByText("web-1");
+		await waitFor(() => expect(router.state.location.search).toEqual({}));
+		expect(screen.queryByRole("dialog")).toBeNull();
+	});
+
+	it("shows the empty list without a button to add a host", async () => {
+		mockHosts([]);
+		await open();
+		expect(await screen.findByText("No hosts yet")).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Add host" })).toBeNull();
+	});
+});

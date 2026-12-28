@@ -16,7 +16,7 @@ import { RetryAlert } from "@/components/restore/restore-states";
 import { StatTile } from "@/components/stat-tile";
 import { Button } from "@/components/ui/button";
 import { copy } from "@/copy";
-import { infoQuery } from "@/lib/session";
+import { infoQuery, useCan } from "@/lib/session";
 
 export const Route = createFileRoute("/_app/hosts/")({
 	validateSearch: (search: Record<string, unknown>): { add?: true } => ({
@@ -32,6 +32,7 @@ const REFRESH_MS = 10_000;
 function HostsPage() {
 	const menuOrigin = useRef<string>(undefined);
 	const { add } = Route.useSearch();
+	const canEnroll = useCan()("hosts:enroll");
 	const navigate = useNavigate();
 	const [adding, setAdding] = useState(add === true);
 	const [editing, setEditing] = useState<Host>();
@@ -101,7 +102,9 @@ function HostsPage() {
 				<h1 data-page-title className="text-2xl font-semibold">
 					{copy.hosts.title}
 				</h1>
-				<Button onClick={() => setAdding(true)}>{copy.hosts.addHost}</Button>
+				{canEnroll && (
+					<Button onClick={() => setAdding(true)}>{copy.hosts.addHost}</Button>
+				)}
 			</div>
 			{(hosts.isPending || active.length > 0) && (
 				<div className="hidden grid-cols-3 gap-4 md:grid">
@@ -194,7 +197,7 @@ function HostsPage() {
 					}
 				/>
 			)}
-			<AddHostDialog open={adding} onOpenChange={setAdding} />
+			{canEnroll && <AddHostDialog open={adding} onOpenChange={setAdding} />}
 			<EditLabelsDialog
 				host={editing}
 				onClose={() => setEditing(undefined)}

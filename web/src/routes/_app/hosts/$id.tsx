@@ -44,6 +44,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const TABS = ["overview", "sources", "snapshots", "jobs"] as const;
 const JOBS_REFRESH_MS = 5_000;
@@ -153,6 +154,7 @@ function HostPage() {
 	const { tab: requested = "overview" } = Route.useSearch();
 	const navigate = Route.useNavigate();
 	const query = useGetHost(id);
+	const can = useCan();
 	const host = query.data;
 	const hasSources = (host?.source_types ?? []).length > 0;
 	const tab = requested === "sources" && !hasSources ? "overview" : requested;
@@ -239,25 +241,29 @@ function HostPage() {
 							)}
 						</div>
 						{!revoked && (
-							<div className="flex flex-wrap gap-2">
-								<RunBackupButton host={host} />
-								{health && (
+							<div className="flex flex-wrap gap-2 empty:hidden">
+								{can("jobs:run") && <RunBackupButton host={host} />}
+								{health && can("alerts:write") && (
 									<SilenceMenu
 										hostId={host.id}
 										hostname={host.hostname}
 										silenced={health.silenced}
 									/>
 								)}
-								<Button variant="outline" onClick={() => setEditing(host)}>
-									{copy.hostPage.editLabels}
-								</Button>
-								<Button
-									variant="outline"
-									className="text-destructive"
-									onClick={() => setRevoking(host)}
-								>
-									{copy.hostPage.revoke}
-								</Button>
+								{can("hosts:write") && (
+									<>
+										<Button variant="outline" onClick={() => setEditing(host)}>
+											{copy.hostPage.editLabels}
+										</Button>
+										<Button
+											variant="outline"
+											className="text-destructive"
+											onClick={() => setRevoking(host)}
+										>
+											{copy.hostPage.revoke}
+										</Button>
+									</>
+								)}
 							</div>
 						)}
 					</header>

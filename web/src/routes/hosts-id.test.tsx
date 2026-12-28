@@ -1143,3 +1143,55 @@ describe("Host page", () => {
 		});
 	});
 });
+
+describe("Host page by role", () => {
+	// Every button of the page but the two of the application header.
+	const names = () =>
+		within(screen.getByRole("main"))
+			.queryAllByRole("button")
+			.map((b) => b.getAttribute("aria-label") ?? b.textContent ?? "")
+			.filter((name) => !/^(Toggle sidebar|Search)/.test(name));
+
+	it.each([
+		["viewer", []],
+		["operator", ["Run backup", "Silence alerts for web-1"]],
+		[
+			"admin",
+			["Run backup", "Silence alerts for web-1", "Edit labels", "Revoke host"],
+		],
+	] as const)(
+		"offers %s only the actions of the role",
+		async (role, actions) => {
+			const host = makeDetail("web-1", { source_types: ["postgres"] });
+			mockHealth(host);
+			mockDetail(host, { policies: [{ name: "etc", last_job: null }] });
+			useSignedIn({ role });
+			renderApp(`/hosts/${host.id}`);
+
+			await screen.findByRole("link", { name: "etc" });
+			await screen.findByText("Protected");
+			expect(screen.getByRole("tab", { name: "Sources" })).toBeInTheDocument();
+			expect(
+				screen.getByRole("tab", { name: "Snapshots" }),
+			).toBeInTheDocument();
+			await waitFor(() =>
+				expect(names().sort()).toEqual(["Copy agent ID", ...actions].sort()),
+			);
+		},
+	);
+
+	it.each([
+		["viewer", 0],
+		["operator", 1],
+	] as const)("links %s to a new policy %i times", async (role, links) => {
+		const host = makeDetail("web-1");
+		mockDetail(host);
+		useSignedIn({ role });
+		renderApp(`/hosts/${host.id}`);
+
+		await screen.findByText(/^No policy applies to this host/);
+		expect(
+			screen.queryAllByRole("link", { name: "Create policy" }),
+		).toHaveLength(links);
+	});
+});

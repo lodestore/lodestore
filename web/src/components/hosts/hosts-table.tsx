@@ -55,6 +55,7 @@ import {
 } from "@/components/ui/tooltip";
 import { copy } from "@/copy";
 import { expiresInDays } from "@/lib/plural";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
@@ -276,6 +277,7 @@ export function HostsTable({
 	onRevoke: (host: Host) => void;
 }) {
 	const navigate = useNavigate();
+	const can = useCan();
 	const openHost = (host: Host) =>
 		navigate({ to: "/hosts/$id", params: { id: host.id } });
 	const [query, setQuery] = useState("");
@@ -292,7 +294,7 @@ export function HostsTable({
 	const active = (hosts ?? []).filter((h) => h.status !== "revoked");
 	const outdatedCount = selectable ? active.filter(isOutdated).length : 0;
 	const outdatedOnly = onlyOutdated && outdatedCount > 0;
-	const showSelect = active.some(canSelect);
+	const showSelect = can("agents:update") && active.some(canSelect);
 	const inFilter = (hosts ?? []).filter((h) =>
 		filter === "revoked"
 			? h.status === "revoked"
@@ -340,7 +342,11 @@ export function HostsTable({
 					heading={copy.hosts.emptyHeading}
 					body={copy.hosts.emptyBody}
 					illustration="hosts-empty"
-					action={<Button onClick={onAdd}>{copy.hosts.addHost}</Button>}
+					action={
+						can("hosts:enroll") && (
+							<Button onClick={onAdd}>{copy.hosts.addHost}</Button>
+						)
+					}
 				/>
 			);
 	} else if (rows.length === 0) {
@@ -623,7 +629,7 @@ export function HostsTable({
 													>
 														{copy.hosts.viewDetails}
 													</DropdownMenuItem>
-													{host.status !== "revoked" && (
+													{host.status !== "revoked" && can("hosts:write") && (
 														<>
 															<DropdownMenuItem
 																onSelect={() => onEditLabels(host)}

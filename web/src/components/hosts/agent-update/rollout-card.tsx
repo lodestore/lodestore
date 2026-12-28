@@ -24,6 +24,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 const text = copy.agentUpdate;
@@ -95,6 +96,7 @@ export function RolloutCard({
 	onDismiss: (id: string) => void;
 }) {
 	const titleId = useId();
+	const canUpdate = useCan()("agents:update");
 	const [cancelling, setCancelling] = useState(false);
 	const cancelButton = useRef<HTMLButtonElement>(null);
 	const s = status(rollout);
@@ -133,48 +135,50 @@ export function RolloutCard({
 							</span>
 						</p>
 					</div>
-					<div className="flex flex-wrap gap-2">
-						{rollout.state === "running" && (
-							<Button
-								variant="outline"
-								disabled={pending}
-								onClick={() => onPause(rollout.id)}
-							>
-								<Pause aria-hidden />
-								{text.pause}
-							</Button>
-						)}
-						{rollout.state === "paused" && (
-							<Button
-								variant="outline"
-								disabled={pending}
-								onClick={() => onResume(rollout.id)}
-							>
-								<Play aria-hidden />
-								{text.resume}
-							</Button>
-						)}
-						{!finished && (
-							<Button
-								ref={cancelButton}
-								variant="outline"
-								className="text-destructive"
-								disabled={pending}
-								onClick={() => setCancelling(true)}
-							>
-								{text.cancel}
-							</Button>
-						)}
-						{finished && (
-							<Button
-								variant="outline"
-								disabled={pending}
-								onClick={() => onDismiss(rollout.id)}
-							>
-								{text.dismiss}
-							</Button>
-						)}
-					</div>
+					{canUpdate && (
+						<div className="flex flex-wrap gap-2">
+							{rollout.state === "running" && (
+								<Button
+									variant="outline"
+									disabled={pending}
+									onClick={() => onPause(rollout.id)}
+								>
+									<Pause aria-hidden />
+									{text.pause}
+								</Button>
+							)}
+							{rollout.state === "paused" && (
+								<Button
+									variant="outline"
+									disabled={pending}
+									onClick={() => onResume(rollout.id)}
+								>
+									<Play aria-hidden />
+									{text.resume}
+								</Button>
+							)}
+							{!finished && (
+								<Button
+									ref={cancelButton}
+									variant="outline"
+									className="text-destructive"
+									disabled={pending}
+									onClick={() => setCancelling(true)}
+								>
+									{text.cancel}
+								</Button>
+							)}
+							{finished && (
+								<Button
+									variant="outline"
+									disabled={pending}
+									onClick={() => onDismiss(rollout.id)}
+								>
+									{text.dismiss}
+								</Button>
+							)}
+						</div>
+					)}
 				</div>
 				<RolloutSteps waves={rollout.waves} state={rollout.state} />
 				{rollbacks.length > 0 && (
