@@ -706,6 +706,7 @@ describe("users: reset, disable, delete, cancel, enable", () => {
 			"Signed out everywhere, and the old password stops working now",
 			"You get a one-time link that works for 24 hours",
 			"1 API token keeps working",
+			"Queued restores and unused join tokens stay. Disable the user to stop them.",
 		]);
 		const confirm = within(box).getByRole("button", {
 			name: "Create reset link",

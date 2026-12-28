@@ -100,6 +100,8 @@ export const users = {
 		link: "You get a one-time link that works for 24 hours",
 		tokens: (n: number) =>
 			`${n} API ${n === 1 ? "token keeps" : "tokens keep"} working`,
+		stays:
+			"Queued restores and unused join tokens stay. Disable the user to stop them.",
 		confirm: "Create reset link",
 		action: "create the reset link",
 	},

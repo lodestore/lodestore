@@ -138,6 +138,7 @@ export function UserActionDialog({
 					KeyRound,
 					text.resetDialog.tokens(user.api_tokens),
 				],
+				[TriangleAlert, text.resetDialog.stays],
 			] as (Consequence | false)[],
 		},
 		disable: {
