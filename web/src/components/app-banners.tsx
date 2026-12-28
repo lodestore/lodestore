@@ -193,6 +193,7 @@ export function AppBanners() {
 
 	const showUnlock =
 		can("settings:write") &&
+		!info.data?.demo_mode &&
 		info.data?.unlock_key_source === "data_dir" &&
 		!dismissed.has(UNLOCK_KEY);
 	const showUnencrypted =

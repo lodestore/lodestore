@@ -93,7 +93,7 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 - Disabling or deleting a user, or lowering their role, cancels the restores they queued that they could no longer start (`author_lost_access`).
 - `GET /api/v1/auth/session` returns the `role` of the session and the `scopes` it allows, and the web interface shows the role next to the account name.
 - `GET /api/v1/tokens` returns the `owner` of each token and its `effective_scopes`; `?owner=all` lists the tokens of every account.
-- The web interface follows the role. Actions the role cannot take are hidden, or disabled with the reason, and a page it cannot open names the missing scope. Settings, API tokens offers only the scopes of your role, shows the owner of each token to an administrator and marks the scopes the owner's role no longer allows.
+- The web interface follows the role. Actions the role cannot take are hidden, or disabled with the reason, and a page it cannot open names the missing scope. The public demo still shows them, except the management of users, and the server refuses them. Settings, API tokens offers only the scopes of your role, shows the owner of each token to an administrator and marks the scopes the owner's role no longer allows.
 
 ### Changed
 
