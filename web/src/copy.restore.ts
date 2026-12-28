@@ -484,6 +484,8 @@ export const restore = {
 		noTarget: "Add a host to restore to.",
 	},
 	viewJob: "View job",
+	roleCannotOverwrite: "Your role can't overwrite live data.",
+	roleCannotReplaceFiles: "Your role can't overwrite existing files.",
 	restoreDialog: {
 		title: (n: number) => `Restore ${itemCount(n)}`,
 		suspiciousWarning:

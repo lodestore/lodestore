@@ -58,6 +58,7 @@ async function open(
 		verified?: boolean;
 		post?: (body: DbRestoreBody) => Response | undefined;
 		stepUp?: boolean;
+		role?: "admin" | "operator";
 	} = {},
 ) {
 	const type = options.type ?? "postgres";
@@ -96,7 +97,7 @@ async function open(
 			apiError(404, "not_found", "no such job"),
 		),
 	);
-	useSignedIn();
+	useSignedIn({ role: options.role });
 	const app = renderApp(PAGE);
 	const user = userEvent.setup();
 	await user.click(
@@ -555,4 +556,42 @@ describe("Database restore dialog", { timeout: 30_000 }, () => {
 			),
 		).toBeVisible();
 	});
+});
+
+describe("Database restore dialog for an operator", { timeout: 30_000 }, () => {
+	it.each([true, false])(
+		"restores into a new database and never replaces (signed: %s)",
+		async (verified) => {
+			const { posts, user, dialog } = await open({
+				role: "operator",
+				verified,
+			});
+			const view = within(dialog);
+			const replace = await view.findByRole("radio", {
+				name: "Replace orders",
+			});
+			expect(replace).toBeDisabled();
+			expect(replace).toHaveAccessibleDescription(
+				"Your role can't overwrite live data.",
+			);
+			expect(radio(dialog, "New database")).toBeChecked();
+
+			if (!verified) {
+				await user.click(view.getByRole("checkbox"));
+			}
+			await user.click(view.getByRole("button", { name: "Restore" }));
+			await waitFor(() =>
+				expect(posts).toStrictEqual([
+					{
+						snapshot_id: DB_SNAP,
+						target_host_id: dbTarget().host_id,
+						server_id: dbTarget().server_id,
+						mode: "new",
+						name: "orders_restored_2026_12_01",
+						...(!verified && { accept_unverified: true }),
+					},
+				]),
+			);
+		},
+	);
 });
