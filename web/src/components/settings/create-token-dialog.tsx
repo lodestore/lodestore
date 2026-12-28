@@ -1,13 +1,13 @@
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, CircleAlert, TriangleAlert } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import {
 	getCreateTokenMutationKey,
 	getListTokensQueryKey,
 	useCreateToken,
 } from "@/api/gen/endpoints";
 import { Scope } from "@/api/gen/model";
-import { CodeBlock } from "@/components/code-block";
+import { SecretView } from "@/components/settings/secret-view";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,14 +35,12 @@ import {
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
-import { copyText } from "@/lib/clipboard";
 import { useCan } from "@/lib/session";
 
 const text = copy.tokens;
 const SCOPES = Object.values(Scope);
 const EXPIRIES = ["30", "90", "365", "never"] as const;
 type Expiry = (typeof EXPIRIES)[number];
-const COPIED_MS = 2000;
 const NAME_MAX = 64;
 
 function FieldMessage({ id, children }: { id: string; children: string }) {
@@ -51,59 +49,6 @@ function FieldMessage({ id, children }: { id: string; children: string }) {
 			<CircleAlert aria-hidden className="mt-1 size-4 shrink-0" />
 			{children}
 		</p>
-	);
-}
-
-function TokenSecretView({
-	token,
-	onDone,
-}: {
-	token: string;
-	onDone: () => void;
-}) {
-	const [copied, setCopied] = useState(false);
-	const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-
-	useEffect(() => () => clearTimeout(timer.current), []);
-
-	async function onCopy() {
-		if (!(await copyText(token))) return;
-		setCopied(true);
-		clearTimeout(timer.current);
-		timer.current = setTimeout(() => setCopied(false), COPIED_MS);
-	}
-
-	return (
-		<>
-			<DialogHeader>
-				<DialogTitle className="text-2xl">{text.secret.title}</DialogTitle>
-			</DialogHeader>
-			<div className="flex flex-col gap-4">
-				<Alert role="status">
-					<TriangleAlert aria-hidden className="text-warning" />
-					<AlertDescription>{text.secret.warning}</AlertDescription>
-				</Alert>
-				<div data-sensitive>
-					<CodeBlock
-						text={token}
-						object={text.secret.object}
-						className="[&_pre]:text-sm"
-					/>
-				</div>
-				<p className="text-sm text-muted-foreground">{text.secret.hint}</p>
-			</div>
-			<DialogFooter>
-				<Button type="button" variant="outline" onClick={onDone}>
-					{text.secret.done}
-				</Button>
-				<Button type="button" onClick={onCopy}>
-					{copied ? text.secret.copied : text.secret.copy}
-				</Button>
-			</DialogFooter>
-			<span role="status" className="sr-only">
-				{copied ? text.secret.copied : ""}
-			</span>
-		</>
 	);
 }
 
@@ -134,7 +79,18 @@ function CreateTokenBody({
 	const [submitted, setSubmitted] = useState(false);
 
 	if (create.data) {
-		return <TokenSecretView token={create.data.token} onDone={onDone} />;
+		return (
+			<SecretView
+				title={text.secret.title}
+				warning={text.secret.warning}
+				value={create.data.token}
+				object={text.secret.object}
+				copyLabel={text.secret.copy}
+				doneLabel={text.secret.done}
+				onDone={onDone}
+				hint={text.secret.hint}
+			/>
+		);
 	}
 
 	const nameError =

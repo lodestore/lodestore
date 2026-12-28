@@ -524,7 +524,7 @@ describe("command palette by role", () => {
 describe("command palette: users", () => {
 	beforeEach(() => mockHosts([]));
 
-	it("offers an administrator the page", async () => {
+	it("offers an administrator the page and the invite action", async () => {
 		useSignedIn();
 		server.use(http.get("/api/v1/users", () => HttpResponse.json([])));
 		const { user, dialog, router } = await openPalette();
@@ -533,10 +533,10 @@ describe("command palette: users", () => {
 			within(dialog)
 				.getAllByRole("option")
 				.map((o) => o.textContent),
-		).toEqual(["Users"]);
+		).toEqual(["Users", "Invite user"]);
 
-		await user.click(screen.getByRole("option", { name: "Users" }));
-		await screen.findByRole("heading", { level: 1, name: "Users" });
+		await user.click(screen.getByRole("option", { name: "Invite user" }));
+		await screen.findByRole("dialog", { name: "Invite user" });
 		expect(router.state.location.pathname).toBe("/settings/users");
 	});
 

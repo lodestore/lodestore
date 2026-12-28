@@ -89,7 +89,6 @@ export const tokens = {
 		object: "token",
 		hint: "Use it as LODESTORE_TOKEN, with the server address in LODESTORE_SERVER.",
 		copy: "Copy token",
-		copied: "Copied",
 		done: "I've copied the token",
 	},
 	revoke: {

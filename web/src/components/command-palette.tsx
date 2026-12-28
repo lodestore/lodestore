@@ -13,6 +13,7 @@ import {
 	Server,
 	ShieldCheck,
 	Sun,
+	UserPlus,
 	UserRound,
 	Users,
 } from "lucide-react";
@@ -284,6 +285,12 @@ function PaletteBody({
 			icon: ShieldCheck,
 			scope: "policies:write",
 			run: go({ to: "/policies/new" }),
+		},
+		{
+			label: copy.users.invite,
+			icon: UserPlus,
+			scope: "users:write",
+			run: go({ to: "/settings/users", search: { invite: true } }),
 		},
 		{
 			label: copy.palette.createApiToken,

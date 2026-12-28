@@ -1,11 +1,11 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, describe, expect, it } from "vitest";
 import type { UserItem } from "@/api/gen/model";
 import { apiError, renderApp, roleScopes, useSignedIn } from "@/test/app";
 import { server } from "@/test/server";
-import { DAY, HOUR, makeUser, me, mockUsers } from "@/test/users";
+import { DAY, HOUR, LINK, makeUser, me, mockUsers } from "@/test/users";
 
 afterEach(() => server.events.removeAllListeners());
 
@@ -49,6 +49,24 @@ const rowOf = async (name: string) => {
 	});
 	return button.closest("tr") as HTMLTableRowElement;
 };
+
+type User = ReturnType<typeof userEvent.setup>;
+
+async function choose(user: User, name: string, item: string) {
+	await user.click(
+		await screen.findByRole("button", { name: `Actions for ${name}` }),
+	);
+	await user.click(await screen.findByRole("menuitem", { name: item }));
+}
+
+const dialog = (name: string) => screen.findByRole("dialog", { name });
+const radio = (box: HTMLElement, role: string) =>
+	within(box).getByRole("radio", { name: new RegExp(`^${role}`) });
+const closed = () =>
+	waitFor(() => {
+		expect(screen.queryByRole("dialog")).toBeNull();
+		expect(screen.queryByRole("alertdialog")).toBeNull();
+	});
 
 describe("users: the table", () => {
 	it("says the role, state, last sign-in and tokens of everyone", async () => {
@@ -244,4 +262,206 @@ describe("users: the table", () => {
 			),
 		).toBeInTheDocument();
 	});
+});
+
+async function openInvite() {
+	const app = await openUsers();
+	await rowOf("admin");
+	await app.user.click(screen.getByRole("button", { name: "Invite user" }));
+	const box = await dialog("Invite user");
+	return { ...app, box };
+}
+
+const createLink = (user: User, box: HTMLElement) =>
+	user.click(within(box).getByRole("button", { name: "Create invite link" }));
+
+describe("users: invite", () => {
+	it("starts as a viewer and says what each role can and cannot do", async () => {
+		mockUsers([me]);
+		const { box } = await openInvite();
+
+		expect(radio(box, "Viewer")).toBeChecked();
+		expect(radio(box, "Admin")).not.toBeChecked();
+		expect(radio(box, "Operator")).not.toBeChecked();
+		for (const sentence of [
+			"You get a link to send them. They choose their own password.",
+			"They sign in with this name. It can't be changed later.",
+			"Everything, including users, repositories and deleting snapshots.",
+			"Runs backups, changes policies that keep all snapshots, and restores next to live data.",
+			"Can't overwrite live data or delete snapshots. Restoring guests and databases gives root-like access to those servers.",
+			"Sees hosts, jobs, snapshots, and the names of files and databases.",
+			"Can't download, restore or change anything.",
+		]) {
+			expect(within(box).getByText(sentence)).toBeInTheDocument();
+		}
+	});
+
+	it("asks for a name before it sends anything", async () => {
+		const calls = mockUsers([me]);
+		const { user, box } = await openInvite();
+		await createLink(user, box);
+		expect(within(box).getByText("Enter a username.")).toBeInTheDocument();
+		expect(within(box).getByLabelText("Username")).toBeInvalid();
+		expect(calls).toEqual([]);
+	});
+
+	for (const [status, code, message] of [
+		[409, "username_taken", "This name is already taken."],
+		[422, "validation", "This name is used by the server itself."],
+	] as const) {
+		it(`shows ${code} under the name and keeps what was typed`, async () => {
+			mockUsers([me]);
+			server.use(
+				http.post("/api/v1/users", () => apiError(status, code, message)),
+			);
+			const { user, box } = await openInvite();
+			const name = within(box).getByLabelText("Username");
+			await user.type(name, "server");
+			await user.click(radio(box, "Operator"));
+			await createLink(user, box);
+
+			await waitFor(() => expect(name).toBeInvalid());
+			expect(name).toHaveAccessibleDescription(
+				expect.stringContaining(message),
+			);
+			expect(within(box).queryByRole("alert")).toBeNull();
+			expect(name).toHaveValue("server");
+			expect(radio(box, "Operator")).toBeChecked();
+
+			await user.type(name, "2");
+			expect(within(box).queryByText(message)).toBeNull();
+		});
+	}
+
+	it("shows the link once, leaves only by its button and forgets it", async () => {
+		const calls = mockUsers([me]);
+		const { user, queryClient } = await openInvite();
+		const box = await dialog("Invite user");
+		await user.type(within(box).getByLabelText("Username"), " iryna.audit ");
+		await createLink(user, box);
+
+		const shown = await dialog("Send this link to iryna.audit");
+		expect(calls).toEqual([
+			{
+				method: "POST",
+				path: "",
+				body: { username: "iryna.audit", role: "viewer" },
+			},
+		]);
+		expect(shown).toHaveAccessibleDescription(
+			/^It works once and expires on \w{3} \d+, \d\d:\d\d\. Lodestore doesn't send it for you\.$/,
+		);
+		expect(
+			within(shown).getByText(
+				"Copy it now, it isn't shown again. Anyone who has it can take this account, so send it privately.",
+			),
+		).toBeInTheDocument();
+		expect(shown.querySelector("[data-sensitive]")).toHaveTextContent(LINK);
+		expect(within(shown).queryByRole("button", { name: "Close" })).toBeNull();
+
+		await user.click(within(shown).getByRole("button", { name: "Copy link" }));
+		expect(await navigator.clipboard.readText()).toBe(LINK);
+
+		await user.keyboard("{Escape}");
+		await userEvent.setup({ pointerEventsCheck: 0 }).click(document.body);
+		expect(
+			screen.getByRole("dialog", { name: "Send this link to iryna.audit" }),
+		).toBeInTheDocument();
+
+		await user.click(
+			within(shown).getByRole("button", { name: "I've copied the link" }),
+		);
+		await closed();
+		const row = await rowOf("iryna.audit");
+		await waitFor(() => expect(row).toHaveFocus());
+		expect(document.body.textContent).not.toContain(LINK);
+		await waitFor(() =>
+			expect(
+				JSON.stringify([
+					queryClient
+						.getMutationCache()
+						.getAll()
+						.map((m) => m.state),
+					queryClient
+						.getQueryCache()
+						.getAll()
+						.map((q) => q.state.data),
+				]),
+			).not.toContain(LINK),
+		);
+		expect(JSON.stringify({ ...localStorage })).not.toContain(LINK);
+		expect(window.location.href).not.toContain(LINK);
+	});
+
+	it("asks for the password and repeats the request", async () => {
+		mockUsers([me]);
+		let asked = 0;
+		server.use(
+			http.post("/api/v1/users", () => {
+				asked += 1;
+				return asked === 1
+					? apiError(403, "step_up_required", "password required")
+					: HttpResponse.json(
+							{
+								user: makeUser("iryna", { state: "invited" }),
+								link: { url: LINK, expires_at: soon(DAY) },
+							},
+							{ status: 201 },
+						);
+			}),
+			http.post(
+				"/api/v1/auth/step-up",
+				() => new HttpResponse(null, { status: 204 }),
+			),
+		);
+		const { user, box } = await openInvite();
+		await user.type(within(box).getByLabelText("Username"), "iryna");
+		await createLink(user, box);
+
+		const password = await dialog("Confirm your password");
+		await user.type(
+			within(password).getByLabelText("Password"),
+			"hunter2hunter2",
+		);
+		await user.click(within(password).getByRole("button", { name: "Confirm" }));
+
+		await dialog("Send this link to iryna");
+		expect(asked).toBe(2);
+	});
+
+	it("opens from the address and drops the flag", async () => {
+		mockUsers([me]);
+		const { router } = await openUsers("/settings/users?invite=true");
+		await dialog("Invite user");
+		await waitFor(() =>
+			expect(router.state.location.search).not.toHaveProperty("invite"),
+		);
+	});
+
+	for (const [target, path] of [
+		[petro, "/id-petro/invite"],
+		[oncall, "/id-oncall/password-reset"],
+	] as const) {
+		it(`creates a new link for a user who is ${target.state}`, async () => {
+			const calls = mockUsers(everyone);
+			const { user } = await openUsers();
+			await choose(user, target.username, "Create new link");
+
+			const shown = await dialog(`Send this link to ${target.username}`);
+			expect(calls).toEqual([{ method: "POST", path, body: undefined }]);
+			expect(shown.querySelector("[data-sensitive]")).toHaveTextContent(LINK);
+			await user.click(
+				within(shown).getByRole("button", { name: "I've copied the link" }),
+			);
+			await closed();
+			expect(document.body.textContent).not.toContain(LINK);
+			await waitFor(() =>
+				expect(
+					screen.getByRole("button", {
+						name: `Actions for ${target.username}`,
+					}),
+				).toHaveFocus(),
+			);
+		});
+	}
 });
