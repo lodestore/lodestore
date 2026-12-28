@@ -641,7 +641,7 @@ describe("Restore: suspicious", () => {
 		).toBeInTheDocument();
 		expect(
 			within(alert).getByText(
-				"Retention does not count it and does not forget it. Review it, then clear the mark or delete the snapshot.",
+				"It is marked suspicious, so retention does not count it and does not forget it.",
 			),
 		).toBeInTheDocument();
 		expect(

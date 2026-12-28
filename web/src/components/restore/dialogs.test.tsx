@@ -750,7 +750,7 @@ describe("Restore dialog", { timeout: 30_000 }, () => {
 				.parentElement as HTMLElement,
 		);
 		expect(
-			(await screen.findAllByText("Add a host to restore to."))[0],
+			(await screen.findAllByText("No host can receive a restore yet."))[0],
 		).toBeVisible();
 	});
 });
