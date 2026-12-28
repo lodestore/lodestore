@@ -22,6 +22,7 @@ import {
 import { ItemGroup } from "@/components/ui/item";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 export const CHECKS_ANCHOR = "checks";
 
@@ -29,6 +30,7 @@ const text = copy.checks;
 
 export function ChecksCard({ repositoryId }: { repositoryId: string }) {
 	const query = useCheckStatus(repositoryId);
+	const can = useCan();
 	const hash = useRouterState({ select: (s) => s.location.hash });
 	const heading = useRef<HTMLHeadingElement>(null);
 	const hint = useId();
@@ -99,7 +101,9 @@ export function ChecksCard({ repositoryId }: { repositoryId: string }) {
 								{text.blocked[reason]}
 							</p>
 						)}
-						<CheckSettings repositoryId={repositoryId} status={status} />
+						{can("policies:write") && (
+							<CheckSettings repositoryId={repositoryId} status={status} />
+						)}
 					</>
 				) : query.isError ? (
 					<Alert variant="destructive">

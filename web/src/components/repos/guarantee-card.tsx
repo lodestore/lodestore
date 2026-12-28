@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 function why(repository: RepositoryDetail): string {
 	const [code] = repository.guarantee_notes;
@@ -43,6 +44,7 @@ export function GuaranteeCard({
 }) {
 	const queryClient = useQueryClient();
 	const [error, setError] = useState<string>();
+	const canWrite = useCan()("repos:write");
 	const recheck = useRecheck({
 		mutation: {
 			onMutate: () => setError(undefined),
@@ -108,23 +110,25 @@ export function GuaranteeCard({
 						<dd>{why(repository)}</dd>
 					</dl>
 				</div>
-				<div className="flex flex-col items-start gap-2 md:items-end">
-					{actions}
-					<Button
-						type="button"
-						variant="outline"
-						disabled={recheck.isPending}
-						onClick={() => recheck.mutate({ id: repository.id })}
-					>
-						{recheck.isPending ? <Spinner /> : <RefreshCw aria-hidden />}
-						{copy.guarantee.checkNow}
-					</Button>
-					{error && (
-						<p role="alert" className="text-sm text-destructive">
-							{error}
-						</p>
-					)}
-				</div>
+				{canWrite && (
+					<div className="flex flex-col items-start gap-2 md:items-end">
+						{actions}
+						<Button
+							type="button"
+							variant="outline"
+							disabled={recheck.isPending}
+							onClick={() => recheck.mutate({ id: repository.id })}
+						>
+							{recheck.isPending ? <Spinner /> : <RefreshCw aria-hidden />}
+							{copy.guarantee.checkNow}
+						</Button>
+						{error && (
+							<p role="alert" className="text-sm text-destructive">
+								{error}
+							</p>
+						)}
+					</div>
+				)}
 			</CardContent>
 		</Card>
 	);

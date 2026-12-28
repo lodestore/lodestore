@@ -26,6 +26,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const text = copy.gc.markers;
 const ROWS_SHOWN = 5;
@@ -139,6 +140,7 @@ export function WriterMarkersAlert({
 	repositoryId: string;
 	markers: WriterMarkerDto[];
 }) {
+	const canUnlock = useCan()("snapshots:delete");
 	const shown = markers.slice(0, ROWS_SHOWN);
 	const more = markers.length - shown.length;
 	return (
@@ -166,7 +168,9 @@ export function WriterMarkersAlert({
 						<li className="text-muted-foreground">{text.more(more)}</li>
 					)}
 				</ul>
-				<UnlockMarkersDialog repositoryId={repositoryId} markers={markers} />
+				{canUnlock && (
+					<UnlockMarkersDialog repositoryId={repositoryId} markers={markers} />
+				)}
 			</AlertDescription>
 		</Alert>
 	);

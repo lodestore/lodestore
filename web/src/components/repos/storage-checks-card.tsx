@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 export function StorageChecksCard({
 	repositoryId,
@@ -45,6 +46,7 @@ export function StorageChecksCard({
 }) {
 	const queryClient = useQueryClient();
 	const [error, setError] = useState<string>();
+	const can = useCan();
 	const recheck = useRecheck({
 		mutation: {
 			onMutate: () => setError(undefined),
@@ -102,17 +104,19 @@ export function StorageChecksCard({
 				)}
 				<CapabilityChecklist rows={rows} />
 			</CardContent>
-			<CardFooter>
-				<Button
-					type="button"
-					variant="secondary"
-					disabled={recheck.isPending}
-					onClick={() => recheck.mutate({ id: repositoryId })}
-				>
-					{recheck.isPending && <Spinner />}
-					{recheck.isPending ? copy.check.running : copy.repos.checkAgain}
-				</Button>
-			</CardFooter>
+			{can("repos:write") && (
+				<CardFooter>
+					<Button
+						type="button"
+						variant="secondary"
+						disabled={recheck.isPending}
+						onClick={() => recheck.mutate({ id: repositoryId })}
+					>
+						{recheck.isPending && <Spinner />}
+						{recheck.isPending ? copy.check.running : copy.repos.checkAgain}
+					</Button>
+				</CardFooter>
+			)}
 		</Card>
 	);
 }

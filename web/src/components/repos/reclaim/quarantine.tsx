@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/collapsible";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const text = copy.gc.quarantine;
 export const QUARANTINE_SHOWN = 10;
@@ -124,6 +125,7 @@ export function QuarantineAlert({
 	repositoryId: string;
 	items: GcQuarantineDto[];
 }) {
+	const canExclude = useCan()("snapshots:delete");
 	const open = items.filter((item) => item.confirmed_at == null);
 	const shown = open.slice(0, QUARANTINE_SHOWN);
 	const more = open.length - shown.length;
@@ -152,13 +154,15 @@ export function QuarantineAlert({
 										<PathText value={item.key} />
 									</span>
 									<span className="text-muted-foreground">{item.reason}</span>
-									{item.confirmable ? (
-										<ExcludeSnapshotDialog
-											repositoryId={repositoryId}
-											item={item}
-										/>
-									) : (
+									{!item.confirmable ? (
 										<span className="text-muted-foreground">{text.bound}</span>
+									) : (
+										canExclude && (
+											<ExcludeSnapshotDialog
+												repositoryId={repositoryId}
+												item={item}
+											/>
+										)
 									)}
 								</li>
 							))}

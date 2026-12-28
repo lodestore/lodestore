@@ -3,13 +3,21 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import { ReclaimReport } from "@/components/repos/reclaim/reclaim-report";
-import { apiError, renderApp, repository, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	renderApp,
+	repository,
+	roleScopes,
+	useSignedIn,
+} from "@/test/app";
 import {
 	card,
 	GIB,
+	gcCycle,
 	gcStatus,
 	openRepository,
 	gcReport as report,
+	useRepository,
 } from "@/test/gc";
 import { server } from "@/test/server";
 
@@ -247,5 +255,66 @@ describe("free up space card", () => {
 			"aria-selected",
 			"true",
 		);
+	});
+});
+
+describe("free up space by role", () => {
+	function openAs(role: "operator" | "viewer") {
+		useRepository();
+		useSignedIn({ role });
+		server.use(
+			http.get("/api/v1/repositories/repo-1/gc", () =>
+				HttpResponse.json(gcStatus({ last_dry_run: report() })),
+			),
+		);
+		renderApp("/settings/repositories/repo-1");
+	}
+
+	it("gives an operator the dry run but no run, switch or settings", async () => {
+		openAs("operator");
+		const view = await card();
+		await view.findByText("Cleanup is off");
+
+		expect(
+			view.getAllByRole("button").map((button) => button.textContent),
+		).toEqual(["Dry run", "Download full report"]);
+		expect(view.queryByRole("switch")).toBeNull();
+		expect(view.queryByText(/Turn on scheduled cleanup/)).toBeNull();
+	});
+
+	it("gives a viewer the report alone", async () => {
+		openAs("viewer");
+		const view = await card();
+		await view.findByText("Cleanup is off");
+
+		expect(
+			view.getAllByRole("button").map((button) => button.textContent),
+		).toEqual(["Download full report"]);
+		expect(view.queryByRole("switch")).toBeNull();
+	});
+
+	it("keeps the dry run behind jobs:run even when cleanup may be changed", async () => {
+		useRepository();
+		server.use(
+			http.get("/api/v1/auth/session", () =>
+				HttpResponse.json({
+					username: "admin",
+					csrf_token: "csrf-1",
+					role: "admin",
+					scopes: roleScopes.admin.filter((scope) => scope !== "jobs:run"),
+				}),
+			),
+			http.get("/api/v1/repositories/repo-1/gc", () =>
+				HttpResponse.json(gcStatus({ enabled: true, cycle: gcCycle() })),
+			),
+		);
+		renderApp("/settings/repositories/repo-1");
+		const view = await card();
+
+		expect(
+			await view.findByRole("button", { name: "Run cleanup" }),
+		).toBeInTheDocument();
+		expect(view.queryByRole("button", { name: "Dry run" })).toBeNull();
+		expect(view.queryByRole("button", { name: "Abort cycle" })).toBeNull();
 	});
 });
