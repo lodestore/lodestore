@@ -32,6 +32,7 @@ import {
 import { copy } from "@/copy";
 import { copyText } from "@/lib/clipboard";
 import { formatBytes, formatDateTime } from "@/lib/format";
+import { useCan } from "@/lib/session";
 
 const FILESYSTEMS_SHOWN = 20;
 function formatUptime(seconds: number) {
@@ -243,11 +244,13 @@ const BUSY_ROLLOUT = ["running", "paused"];
 
 function HostAgentVersion({ host }: { host: HostDetail }) {
 	const rollout = useRollout();
+	const can = useCan();
 	const [confirming, setConfirming] = useState(false);
 	const { status } = rollout;
 	const update = rollout.byHost.get(host.id);
 	const busy = BUSY_ROLLOUT.includes(status?.rollout?.state ?? "");
-	const canUpdate = update?.outdated && update.updatable && !busy;
+	const canUpdate =
+		can("agents:update") && update?.outdated && update.updatable && !busy;
 	const reason =
 		update?.outdated && !update.updatable
 			? blockerReason(update, status)

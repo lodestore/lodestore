@@ -1,14 +1,29 @@
+import type { Role } from "@/api/gen/model";
 import { dayCount, scopeCount } from "@/lib/plural";
 
 export const tokens = {
 	title: "API tokens",
-	lead: "Tokens let the lode CLI and CI pipelines use this server without your password. A token cannot manage tokens, repositories, notification channels or the admin password.",
+	lead: "Tokens let the lode CLI and CI pipelines use this server without your password. A token cannot manage tokens, repositories, notification channels or passwords.",
+	roleLead: {
+		admin: "A token never does more than its owner's role allows.",
+		operator:
+			"A token never does more than your role allows. You are an operator.",
+		viewer: "A token never does more than your role allows. You are a viewer.",
+		demo: "A token never does more than your role allows. You are a demo visitor.",
+	} satisfies Record<Role, string>,
+	ownerFilterLabel: "Whose tokens",
+	ownerMine: "Mine",
+	ownerAll: "All users",
+	deletedUser: "Deleted user",
+	ownerDisabled: "Disabled, token stopped",
+	notInRole: (list: string) => `${list} not in role`,
 	create: "Create token",
 	filterLabel: "Show tokens",
 	filterActive: "Active",
 	filterRevoked: "Revoked",
 	columns: {
 		name: "Name",
+		owner: "Owner",
 		scopes: "Scopes",
 		expires: "Expires",
 		lastUsed: "Last used",
@@ -40,8 +55,11 @@ export const tokens = {
 		name: "Name",
 		namePlaceholder: "ci-gitops",
 		permissions: "Permissions",
-		scopesHint:
-			"For CI that applies policies, choose policies:read and policies:write. Policies with retention also need snapshots:delete, and policies with hooks need hooks:write. For Prometheus, choose metrics:read.",
+		policiesHint:
+			"For CI that applies policies, choose policies:read and policies:write.",
+		retentionHooksHint:
+			"Policies with retention also need snapshots:delete, and policies with hooks need hooks:write.",
+		prometheusHint: "For Prometheus, choose metrics:read.",
 		forPrometheus: "For Prometheus",
 		deletesData: "Deletes data",
 		writesOverHost: "Overwrites files on hosts",
@@ -71,7 +89,6 @@ export const tokens = {
 		object: "token",
 		hint: "Use it as LODESTORE_TOKEN, with the server address in LODESTORE_SERVER.",
 		copy: "Copy token",
-		copied: "Copied",
 		done: "I've copied the token",
 	},
 	revoke: {

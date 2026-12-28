@@ -17,7 +17,7 @@ Every one of these values is wrapped with XChaCha20-Poly1305 under a 32-byte **u
 
 The server also keeps a search cache in `<data_dir>/find-cache/`: the list of file paths of every snapshot that a fleet-wide find has walked. Each frame of a cache file is compressed and sealed with the same AEAD under the unlock key, with the snapshot id, the frame position and the end of the file bound in as associated data, so the file holds no path in the clear and a reordered or truncated file is rejected. A file is deleted together with its snapshot and whenever it fails to open (a different unlock key included); the server rebuilds it from the bucket on the next search. The cache is only an accelerator: restoring needs nothing from it.
 
-The unlock key comes from `LODESTORE_UNLOCK_KEY` or `LODESTORE_UNLOCK_KEY_FILE`. If neither is set, the server generates one on first start in `<data_dir>/unlock.key` (mode 0600, created exclusively), logs a warning that the key sits next to the database, and shows a banner in the UI until the key is moved. The server then unlocks the secrets by itself on every start: there is no prompt.
+The unlock key comes from `LODESTORE_UNLOCK_KEY` or `LODESTORE_UNLOCK_KEY_FILE`. If neither is set, the server generates one on first start in `<data_dir>/unlock.key` (mode 0600, created exclusively), logs a warning that the key sits next to the database, and shows administrators a banner in the UI until the key is moved. The server then unlocks the secrets by itself on every start: there is no prompt.
 
 ## What an attacker gets
 
@@ -515,7 +515,7 @@ Root on any node of a Proxmox VE cluster can change `/etc/pve`, which every node
 
 ## Users and roles
 
-A server has one or more users, and each has one role. An administrator creates a user with a name and a role through the [REST API](/docs/reference/api/#users) and passes on the link that comes back; the person who opens it sets a password. The role is kept with the account and read from the database on every request. It covers the whole server: no role is limited to some hosts, repositories or policies.
+A server has one or more users, and each has one role. An administrator creates a user with a name and a role under [Settings, Users](/docs/guides/users/) or through the [REST API](/docs/reference/api/#users) and passes on the link that comes back; the person who opens it sets a password. The role is kept with the account and read from the database on every request. It covers the whole server: no role is limited to some hosts, repositories or policies.
 
 The first nineteen scopes below are the ones an [API token](#api-tokens) can carry; the last eleven exist only for sessions. A session has every scope of its role. A token has the scopes it was issued with that the role of its owner still allows. `demo` is the role of a visitor of the [demo](#demo-mode) and cannot be given to a user.
 
@@ -845,7 +845,7 @@ The catalog, the signatures and the retention decisions are the server's too. Wh
 
 **Sign-in.** `POST /api/v1/auth/demo` opens a visitor's session without a password. It belongs to that account and has the role `demo`. The session lasts one hour and is not extended. The endpoint exists only with the flag on and answers 404 otherwise. Sign-ins are rate limited per client address, so behind a reverse proxy `trusted_proxies` must be set, or every visitor shares one bucket.
 
-**Two barriers.** The role `demo` holds only `hosts:read`, `policies:read`, `jobs:read`, `snapshots:read`, `restore:download`, `repos:read`, `settings:read`, `tokens:read` and `restore:preview`, and it cannot change the account it is signed in to: its email, its password or the time of its last step-up. The allowlist below stands in front of the role and is narrower. A test keeps the allowlist within the role and lists the routes where the role is wider, and another calls every route as a visitor on a server without the allowlist.
+**Two barriers.** The role `demo` holds only `hosts:read`, `policies:read`, `jobs:read`, `snapshots:read`, `restore:download`, `repos:read`, `settings:read`, `tokens:read` and `restore:preview`, and it cannot change the account it is signed in to: its email, its password or the time of its last step-up. The allowlist below stands in front of the role and is narrower. A test keeps the allowlist within the role and lists the routes where the role is wider, and another calls every route as a visitor on a server without the allowlist. The web interface shows a visitor the actions of an administrator, except the management of users, so that the demo shows what the product does; the server refuses them.
 
 **What is open.** A default-deny allowlist of (method, route template) pairs, `ALLOWED` in [`demo.rs`](https://github.com/lodestore/lodestore/blob/main/crates/lodestore-server/src/demo.rs), which is the full list:
 

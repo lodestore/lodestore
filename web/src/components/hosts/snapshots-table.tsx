@@ -62,6 +62,7 @@ import {
 	formatMoment,
 	formatMonthDay,
 } from "@/lib/format";
+import { useCan } from "@/lib/session";
 import {
 	parseSourceType,
 	SOURCE_TYPES,
@@ -592,6 +593,7 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 		},
 	);
 	const sync = useSyncCatalog();
+	const canSync = useCan()("catalog:write");
 	const data = query.data;
 	const first = data ? (data.page - 1) * data.page_size : 0;
 	const lastPage = data
@@ -687,39 +689,43 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 
 	return (
 		<div className="flex flex-col gap-4 pt-4">
-			<div className="@container">
-				<div
-					className={cn(
-						"flex",
-						several
-							? "flex-col gap-4 @min-[680px]:flex-row @min-[680px]:flex-wrap @min-[680px]:items-center @min-[680px]:justify-between"
-							: "justify-end",
-					)}
-				>
-					{several && (
-						<SourceTypeFilter
-							counts={counts}
-							value={type}
-							onChange={selectType}
-						/>
-					)}
-					<Button
-						variant="outline"
-						size="sm"
+			{(several || canSync) && (
+				<div className="@container">
+					<div
 						className={cn(
-							several &&
-								"self-start @min-[680px]:ml-auto @min-[680px]:self-center",
+							"flex",
+							several
+								? "flex-col gap-4 @min-[680px]:flex-row @min-[680px]:flex-wrap @min-[680px]:items-center @min-[680px]:justify-between"
+								: "justify-end",
 						)}
-						disabled={sync.isPending}
-						onClick={checkStorage}
 					>
-						{sync.isPending ? <Spinner /> : <RefreshCw aria-hidden />}
-						{sync.isPending
-							? copy.snapshots.syncing
-							: copy.snapshots.syncCatalog}
-					</Button>
+						{several && (
+							<SourceTypeFilter
+								counts={counts}
+								value={type}
+								onChange={selectType}
+							/>
+						)}
+						{canSync && (
+							<Button
+								variant="outline"
+								size="sm"
+								className={cn(
+									several &&
+										"self-start @min-[680px]:ml-auto @min-[680px]:self-center",
+								)}
+								disabled={sync.isPending}
+								onClick={checkStorage}
+							>
+								{sync.isPending ? <Spinner /> : <RefreshCw aria-hidden />}
+								{sync.isPending
+									? copy.snapshots.syncing
+									: copy.snapshots.syncCatalog}
+							</Button>
+						)}
+					</div>
 				</div>
-			</div>
+			)}
 
 			{data === undefined && query.isError && (
 				<Alert variant="destructive" role="alert">

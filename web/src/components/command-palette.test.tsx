@@ -377,17 +377,17 @@ describe("command palette hosts and repositories", () => {
 		);
 	});
 
-	it("offers the user command", async () => {
+	it("offers the account command", async () => {
 		mockHosts([]);
 		const { user, dialog, router } = await openPalette();
-		await user.keyboard("user");
+		await user.keyboard("account");
 		expect(
 			within(dialog)
 				.getAllByRole("option")
 				.map((o) => o.textContent),
-		).toEqual(["User"]);
+		).toEqual(["Account"]);
 
-		await user.click(screen.getByRole("option", { name: "User" }));
+		await user.click(screen.getByRole("option", { name: "Account" }));
 		await waitFor(() =>
 			expect(router.state.location.pathname).toBe("/settings/user"),
 		);
@@ -458,4 +458,94 @@ describe("command palette hosts and repositories", () => {
 		const { dialog } = await openPalette();
 		expect(dialog.querySelectorAll('[data-slot="skeleton"]')).toHaveLength(3);
 	});
+});
+
+describe("command palette by role", () => {
+	beforeEach(() => mockHosts([]));
+
+	const actions = [
+		"Add host",
+		"Add repository",
+		"Create policy",
+		"Create API token",
+		"Add notification channel",
+		"Free up space",
+		"Find file…",
+		"Switch to dark theme",
+		"Sign out",
+	];
+
+	async function offered(role: "admin" | "operator" | "viewer") {
+		useSignedIn({ role });
+		const { dialog } = await openPalette();
+		await screen.findByRole("option", { name: /main/ });
+		const names = within(dialog)
+			.getAllByRole("option")
+			.map((o) => o.textContent ?? "");
+		return {
+			actions: actions.filter((action) => names.includes(action)),
+			notifications: names.includes("Notifications"),
+		};
+	}
+
+	it("offers an administrator every action", async () => {
+		expect(await offered("admin")).toEqual({
+			actions,
+			notifications: true,
+		});
+	});
+
+	it("offers an operator only what the role allows", async () => {
+		expect(await offered("operator")).toEqual({
+			actions: [
+				"Create policy",
+				"Create API token",
+				"Find file…",
+				"Switch to dark theme",
+				"Sign out",
+			],
+			notifications: false,
+		});
+	});
+
+	it("offers a viewer no action that changes the server", async () => {
+		expect(await offered("viewer")).toEqual({
+			actions: [
+				"Create API token",
+				"Find file…",
+				"Switch to dark theme",
+				"Sign out",
+			],
+			notifications: false,
+		});
+	});
+});
+
+describe("command palette: users", () => {
+	beforeEach(() => mockHosts([]));
+
+	it("offers an administrator the page and the invite action", async () => {
+		useSignedIn();
+		server.use(http.get("/api/v1/users", () => HttpResponse.json([])));
+		const { user, dialog, router } = await openPalette();
+		await user.keyboard("user");
+		expect(
+			within(dialog)
+				.getAllByRole("option")
+				.map((o) => o.textContent),
+		).toEqual(["Users", "Invite user"]);
+
+		await user.click(screen.getByRole("option", { name: "Invite user" }));
+		await screen.findByRole("dialog", { name: "Invite user" });
+		expect(router.state.location.pathname).toBe("/settings/users");
+	});
+
+	for (const role of ["operator", "viewer"] as const) {
+		it(`offers the ${role} neither`, async () => {
+			useSignedIn({ role });
+			const { user, dialog } = await openPalette();
+			await user.keyboard("user");
+			expect(within(dialog).queryAllByRole("option")).toEqual([]);
+		});
+	}
 });

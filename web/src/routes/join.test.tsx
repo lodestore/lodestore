@@ -129,11 +129,11 @@ describe("join", () => {
 	it.each([
 		[
 			"admin",
-			"olena.k invited you as an administrator. Everything, including users, repositories and deleting snapshots.",
+			"olena.k invited you as an administrator. You can do everything, including managing users and repositories and deleting snapshots.",
 		],
 		[
 			"operator",
-			"olena.k invited you as an operator. Runs backups, changes policies that keep all snapshots, and restores next to live data.",
+			"olena.k invited you as an operator. You can run backups, change policies that keep all snapshots, and restore next to live data.",
 		],
 	])("says what the %s role gives", async (role, text) => {
 		useSignedOut();

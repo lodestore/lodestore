@@ -65,7 +65,7 @@ test('every Next and Later item carries its own status tag', () => {
 	const html = page('roadmap/index.html');
 	const next = items(section(html, 'next'));
 	const later = items(section(html, 'later'));
-	assert.ok(next.length + later.length >= 7, `expected at least 7 limits, found ${next.length + later.length}`);
+	assert.ok(next.length + later.length >= 6, `expected at least 6 limits, found ${next.length + later.length}`);
 	for (const i of next) assert.equal(i.status, 'Next', `"${i.text}" sits under Next`);
 	for (const i of later) assert.equal(i.status, 'Later', `"${i.text}" sits under Later`);
 });
@@ -83,7 +83,7 @@ test('every Not-in-0.x category of D-04 is on the roadmap', () => {
 
 test('limits in roadmap.md and limitKeywords match both ways', () => {
 	const titles = limitTitles();
-	assert.ok(titles.length >= 7, `expected at least 7 limits in roadmap.md, found ${titles.length}`);
+	assert.ok(titles.length >= 6, `expected at least 6 limits in roadmap.md, found ${titles.length}`);
 	for (const t of titles) {
 		assert.ok(
 			limitKeywords.some((re) => re.test(t)),

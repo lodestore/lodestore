@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
 	createMemoryHistory,
 	createRootRoute,
@@ -8,7 +9,10 @@ import {
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import type { SessionInfo } from "@/api/gen/model";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { sessionQuery } from "@/lib/session";
+import { roleScopes } from "@/test/app";
 import { type JobRow, type JobState, JobsTable, toJobRow } from "./jobs-table";
 
 const NOW = Date.now();
@@ -40,11 +44,17 @@ function job(over: Partial<JobRow> = {}): JobRow {
 }
 
 function renderTable(props: Parameters<typeof JobsTable>[0]) {
+	const client = new QueryClient();
+	client.setQueryData(sessionQuery.queryKey, {
+		scopes: roleScopes.admin,
+	} as SessionInfo);
 	const root = createRootRoute({
 		component: () => (
-			<TooltipProvider>
-				<JobsTable {...props} />
-			</TooltipProvider>
+			<QueryClientProvider client={client}>
+				<TooltipProvider>
+					<JobsTable {...props} />
+				</TooltipProvider>
+			</QueryClientProvider>
 		),
 	});
 	const stub = (path: string) =>

@@ -50,6 +50,7 @@ import {
 	formatDateTime,
 	formatMonthDay,
 } from "@/lib/format";
+import { useCan } from "@/lib/session";
 import { shortId, snapshotFiles, snapshotSource } from "@/lib/snapshot";
 import { cn } from "@/lib/utils";
 
@@ -211,9 +212,10 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 	const [action, setAction] = useState<SnapshotAction>();
 	const [restoring, setRestoring] = useState(false);
 	const restoreButton = useRef<HTMLButtonElement>(null);
+	const can = useCan();
 	const isContainer = snapshot?.source_type === "proxmox-ct";
 	const container = useContainerPreview(snapshot?.id ?? "", undefined, {
-		query: { enabled: isContainer },
+		query: { enabled: isContainer && can("restore:preview") },
 	}).data;
 	const isVm = snapshot?.source_type === "proxmox-vm";
 	const vm = useVmFacts(snapshot?.id ?? "", {
@@ -239,6 +241,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 		);
 	}
 	const reasons = suspicionReasons(snapshot);
+	const mayRestore = can(isDb ? "restore:db" : "restore:guest");
 	return (
 		<div className="flex flex-col gap-4">
 			<div className="flex flex-col gap-2 rounded-lg border bg-card p-4">
@@ -310,7 +313,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 							)}
 						</dl>
 					</div>
-					{isContainer && (
+					{isContainer && mayRestore && (
 						<Button
 							ref={restoreButton}
 							type="button"
@@ -320,7 +323,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 							{copy.restore.container.open}
 						</Button>
 					)}
-					{isVm && (
+					{isVm && mayRestore && (
 						<Button
 							ref={restoreButton}
 							type="button"
@@ -331,7 +334,7 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 							{vmText.open}
 						</Button>
 					)}
-					{isDb && (
+					{isDb && mayRestore && (
 						<Button
 							ref={restoreButton}
 							type="button"
@@ -375,24 +378,26 @@ export const SnapshotHeader = memo(function SnapshotHeader({
 							</ul>
 						)}
 						<p>{copy.restore.header.suspiciousBody}</p>
-						<div className="flex flex-wrap gap-2">
-							<Button
-								type="button"
-								variant="outline"
-								size="sm"
-								onClick={() => setAction("clear")}
-							>
-								{copy.restore.header.clearMark}
-							</Button>
-							<Button
-								type="button"
-								variant="outline"
-								size="sm"
-								onClick={() => setAction("delete")}
-							>
-								{copy.restore.header.deleteSnapshot}
-							</Button>
-						</div>
+						{can("snapshots:delete") && (
+							<div className="flex flex-wrap gap-2">
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									onClick={() => setAction("clear")}
+								>
+									{copy.restore.header.clearMark}
+								</Button>
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									onClick={() => setAction("delete")}
+								>
+									{copy.restore.header.deleteSnapshot}
+								</Button>
+							</div>
+						)}
 					</AlertDescription>
 				</Alert>
 			)}

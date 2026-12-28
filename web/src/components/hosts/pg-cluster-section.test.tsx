@@ -3,15 +3,18 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getListHostPoliciesQueryKey } from "@/api/gen/endpoints";
 import type {
 	HostDetail,
 	HostSources,
 	RecoveryWindowDto,
+	SessionInfo,
 	SourceGroup,
 } from "@/api/gen/model";
 import { PgClusterSection } from "@/components/hosts/pg-cluster-section";
 import { formatMoment } from "@/lib/format";
-import { renderApp, useSignedIn } from "@/test/app";
+import { sessionQuery } from "@/lib/session";
+import { renderApp, roleScopes, useSignedIn } from "@/test/app";
 import {
 	archiveNotSetUp,
 	archiveOk,
@@ -87,9 +90,18 @@ async function openSources(
 	return app;
 }
 
-function renderSection(onRestoreToMoment?: () => void) {
+function renderSection(
+	onRestoreToMoment?: () => void,
+	role: keyof typeof roleScopes = "admin",
+) {
 	const queryClient = new QueryClient({
 		defaultOptions: { queries: { retry: false } },
+	});
+	queryClient.setQueryData(sessionQuery.queryKey, {
+		username: "admin",
+		csrf_token: "csrf-1",
+		role,
+		scopes: roleScopes[role] as SessionInfo["scopes"],
 	});
 	render(
 		<QueryClientProvider client={queryClient}>
@@ -100,6 +112,7 @@ function renderSection(onRestoreToMoment?: () => void) {
 			/>
 		</QueryClientProvider>,
 	);
+	return queryClient;
 }
 
 const section = () => screen.findByRole("region", { name: /postgres:5432/ });
@@ -220,6 +233,54 @@ describe("PostgreSQL cluster section on the Sources tab", () => {
 		await user.click(button);
 		expect(open).toHaveBeenCalledOnce();
 	});
+});
+
+describe("by role", () => {
+	it.each([
+		["viewer", false],
+		["operator", true],
+	] as const)(
+		"shows the %s the window, and a restore only with the right",
+		async (role, offered) => {
+			mockRecoveryWindow(ID, recoveryWindow());
+			renderSection(() => {}, role);
+			await screen.findByText("Restorable from");
+			expect(
+				screen.queryByRole("button", { name: "Restore to a moment" }) !== null,
+			).toBe(offered);
+		},
+	);
+
+	it.each([
+		["viewer", false],
+		["operator", true],
+	] as const)(
+		"offers the %s a first backup only with the right to run jobs",
+		async (role, offered) => {
+			mockRecoveryWindow(
+				ID,
+				recoveryWindow({
+					intervals: [],
+					gaps: [],
+					bases: [],
+					timeline: null,
+					timelines: [],
+					last_segment: null,
+				}),
+			);
+			// Seeded, so that the button does not wait for a request of its own.
+			renderSection(undefined, role).setQueryData(
+				getListHostPoliciesQueryKey(ID),
+				[{ name: "pg-physical" }],
+			);
+			await screen.findByText(
+				"No base backup yet. The first one runs on the policy schedule.",
+			);
+			expect(
+				screen.queryByRole("button", { name: "Run backup" }) !== null,
+			).toBe(offered);
+		},
+	);
 });
 
 describe("timeline and gaps", () => {

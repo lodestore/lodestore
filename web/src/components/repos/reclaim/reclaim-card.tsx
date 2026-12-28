@@ -52,6 +52,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { copy } from "@/copy";
 import { formatBytes, formatDateTime } from "@/lib/format";
+import { useCan } from "@/lib/session";
 
 export const RECLAIM_ANCHOR = "free-up-space";
 export const BUSY = "aria-disabled:opacity-50";
@@ -239,6 +240,9 @@ function Actions({
 	status: GcStatus;
 }) {
 	const client = useQueryClient();
+	const can = useCan();
+	const canRun = can("jobs:run");
+	const canDelete = can("snapshots:delete");
 	const hint = useId();
 	const refresh = () =>
 		Promise.all([
@@ -301,30 +305,34 @@ function Actions({
 				</Alert>
 			)}
 			<div className="flex flex-wrap items-center gap-2">
-				<Button
-					type="button"
-					variant="outline"
-					disabled={runOff || blocked}
-					aria-disabled={runBusy || undefined}
-					aria-describedby={runOff ? hint : undefined}
-					className={BUSY}
-					onClick={() => start(run, runBusy)}
-				>
-					{run.isPending ? <Spinner /> : <Play aria-hidden />}
-					{text.run}
-				</Button>
-				<Button
-					type="button"
-					variant="outline"
-					disabled={!status.preflight.dry_run_allowed}
-					aria-disabled={dryBusy || undefined}
-					className={BUSY}
-					onClick={() => start(dry, dryBusy)}
-				>
-					{dry.isPending ? <Spinner /> : <FlaskConical aria-hidden />}
-					{text.dryRun}
-				</Button>
-				{status.cycle && status.cycle.state !== "sweeping" && (
+				{canDelete && (
+					<Button
+						type="button"
+						variant="outline"
+						disabled={runOff || blocked}
+						aria-disabled={runBusy || undefined}
+						aria-describedby={runOff ? hint : undefined}
+						className={BUSY}
+						onClick={() => start(run, runBusy)}
+					>
+						{run.isPending ? <Spinner /> : <Play aria-hidden />}
+						{text.run}
+					</Button>
+				)}
+				{canRun && (
+					<Button
+						type="button"
+						variant="outline"
+						disabled={!status.preflight.dry_run_allowed}
+						aria-disabled={dryBusy || undefined}
+						className={BUSY}
+						onClick={() => start(dry, dryBusy)}
+					>
+						{dry.isPending ? <Spinner /> : <FlaskConical aria-hidden />}
+						{text.dryRun}
+					</Button>
+				)}
+				{canRun && status.cycle && status.cycle.state !== "sweeping" && (
 					<Button
 						type="button"
 						variant="outline"
@@ -339,7 +347,7 @@ function Actions({
 					</Button>
 				)}
 			</div>
-			{runOff && (
+			{canDelete && runOff && (
 				<p id={hint} className="text-sm text-muted-foreground">
 					{text.runOff}
 				</p>
@@ -505,9 +513,11 @@ function ReclaimBody({
 	status: GcStatus;
 }) {
 	const failure = gcFailure(status);
+	const can = useCan();
+	const canDelete = can("snapshots:delete");
 	return (
 		<>
-			<ToggleRow repositoryId={repositoryId} status={status} />
+			{canDelete && <ToggleRow repositoryId={repositoryId} status={status} />}
 			{status.preflight.problems.length > 0 && (
 				<ReclaimPreflight
 					repositoryId={repositoryId}
@@ -528,10 +538,16 @@ function ReclaimBody({
 				/>
 			)}
 			<ReclaimStatus status={status} />
-			<Actions repositoryId={repositoryId} status={status} />
+			{(canDelete || can("jobs:run")) && (
+				<Actions repositoryId={repositoryId} status={status} />
+			)}
 			<Separator />
-			<ReclaimSettings repositoryId={repositoryId} status={status} />
-			<Separator />
+			{canDelete && (
+				<>
+					<ReclaimSettings repositoryId={repositoryId} status={status} />
+					<Separator />
+				</>
+			)}
 			<ReclaimReport
 				repositoryId={repositoryId}
 				cleanup={status.last_cleanup}

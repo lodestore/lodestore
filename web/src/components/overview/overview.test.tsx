@@ -1681,3 +1681,63 @@ describe("sidebar alert badge", () => {
 		expect(screen.queryByRole("img", { name: /active alert/ })).toBeNull();
 	});
 });
+
+describe.each(["viewer", "operator"] as const)("overview as %s", (role) => {
+	const signIn = () =>
+		useSignedIn({ role, info: { unlock_key_source: "data_dir" } });
+	const protectedHost = fleetHost("healthy", { id: "h1", hostname: "a" });
+	const unprotected = fleetHost("not_protected", { id: "h2", hostname: "b" });
+
+	it("asks for nothing the server would refuse", async () => {
+		signIn();
+		let asked = 0;
+		server.use(
+			http.get("/api/v1/notifications/channels", () => {
+				asked += 1;
+				return new HttpResponse(null, { status: 403 });
+			}),
+		);
+		useFleet(fleetOf([protectedHost]));
+		const { queryClient } = await renderOverview();
+		await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+		expect(asked).toBe(0);
+		expect(screen.queryByText(copy.notifications.overviewHint.text)).toBeNull();
+		expect(screen.queryByText(/unlock key is stored/)).toBeNull();
+	});
+
+	it("offers only the row actions of the role", async () => {
+		signIn();
+		useFleet(fleetOf([protectedHost, unprotected]));
+		await renderOverview();
+		const operator = role === "operator";
+
+		await userEvent.click(
+			screen.getByRole("button", { name: "Actions for a" }),
+		);
+		expect(
+			screen.getAllByRole("menuitem").map((item) => item.textContent),
+		).toEqual(
+			operator ? ["View host", "Silence alerts", "Run backup"] : ["View host"],
+		);
+		await userEvent.keyboard("{Escape}");
+
+		expect(
+			screen.getByRole("link", {
+				name: operator ? "Add policy for b" : "Open host b",
+			}),
+		).toBeInTheDocument();
+		expect(
+			screen.queryAllByRole("link", { name: "Add policy for b" }),
+		).toHaveLength(operator ? 1 : 0);
+	});
+
+	it("shows the empty overview without a button to add a host", async () => {
+		signIn();
+		useFleet(fleetOverview());
+		renderApp("/overview");
+		await screen.findByText(copy.overview.empty.heading);
+		expect(
+			screen.queryByRole("link", { name: copy.overview.empty.action }),
+		).toBeNull();
+	});
+});

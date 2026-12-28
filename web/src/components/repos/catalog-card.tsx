@@ -28,6 +28,7 @@ import {
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const ACTIVE_POLL_MS = 2_000;
 const IDLE_POLL_MS = 15_000;
@@ -123,6 +124,7 @@ function SkippedAlert({ status }: { status: CatalogStatus }) {
 
 export function CatalogCard({ repositoryId }: { repositoryId: string }) {
 	const queryClient = useQueryClient();
+	const can = useCan();
 	const statuses = useCatalogStatus();
 	const status = statuses.data?.find(
 		(item) => item.repository_id === repositoryId,
@@ -197,17 +199,19 @@ export function CatalogCard({ repositoryId }: { repositoryId: string }) {
 					<SkippedAlert status={status} />
 				)}
 			</CardContent>
-			<CardFooter>
-				<Button
-					type="button"
-					variant="outline"
-					disabled={running}
-					onClick={() => rebuild.mutate({ id: repositoryId })}
-				>
-					{running && <Spinner />}
-					{copy.catalog.rebuild}
-				</Button>
-			</CardFooter>
+			{can("catalog:write") && (
+				<CardFooter>
+					<Button
+						type="button"
+						variant="outline"
+						disabled={running}
+						onClick={() => rebuild.mutate({ id: repositoryId })}
+					>
+						{running && <Spinner />}
+						{copy.catalog.rebuild}
+					</Button>
+				</CardFooter>
+			)}
 		</Card>
 	);
 }

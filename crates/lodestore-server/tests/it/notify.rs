@@ -925,7 +925,7 @@ async fn notify_email_no_recipient() {
         assert_eq!(deliveries.len(), 1, "[{}]", backend.name());
         assert_eq!(
             deliveries[0].2.as_deref(),
-            Some("Enter a recipient or set an admin email in Settings, User.")
+            Some("Enter a recipient or set an admin email in Settings, Account.")
         );
         env.stop().await;
     }

@@ -21,6 +21,8 @@ import {
 } from "@/components/jobs/jobs-table";
 import { DeletePolicyDialog } from "@/components/policies/delete-policy-dialog";
 import { PolicyEditor } from "@/components/policies/policy-editor";
+import { draftFromPolicy } from "@/components/policies/policy-form";
+import { hasRetention } from "@/components/policies/retention-panel";
 import { RunNowDialog } from "@/components/policies/run-now-dialog";
 import { RelativeTime } from "@/components/relative-time";
 import { StatusBadge } from "@/components/status-badge";
@@ -51,6 +53,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
 import { hostCount } from "@/lib/plural";
+import { useCan } from "@/lib/session";
 
 export const Route = createFileRoute("/_app/policies/$name")({
 	validateSearch: z.object({
@@ -215,6 +218,12 @@ function PolicyPage() {
 	const [running, setRunning] = useState<string>();
 	const [deleting, setDeleting] = useState<string>();
 	const detail = query.data;
+	const can = useCan();
+	const canDelete =
+		detail !== undefined &&
+		can("policies:write") &&
+		(can("snapshots:delete") ||
+			!hasRetention(draftFromPolicy(detail.policy).retention));
 	const notFound =
 		query.error instanceof ApiError && query.error.status === 404;
 
@@ -270,34 +279,38 @@ function PolicyPage() {
 							</p>
 						</div>
 						<div className="flex gap-2">
-							<Button
-								variant={changed ? "outline" : "default"}
-								onClick={() => setRunning(detail.name)}
-							>
-								{copy.policies.runNow}
-							</Button>
-							<DropdownMenu modal={false}>
-								<DropdownMenuTrigger asChild>
-									<Button
-										variant="outline"
-										size="icon"
-										aria-label={copy.policies.moreActions}
-										onClick={(e) => {
-											menuOrigin.current = e.currentTarget;
-										}}
-									>
-										<MoreHorizontal aria-hidden />
-									</Button>
-								</DropdownMenuTrigger>
-								<DropdownMenuContent align="end">
-									<DropdownMenuItem
-										variant="destructive"
-										onSelect={() => setDeleting(detail.name)}
-									>
-										{copy.policies.delete}
-									</DropdownMenuItem>
-								</DropdownMenuContent>
-							</DropdownMenu>
+							{can("jobs:run") && (
+								<Button
+									variant={changed ? "outline" : "default"}
+									onClick={() => setRunning(detail.name)}
+								>
+									{copy.policies.runNow}
+								</Button>
+							)}
+							{canDelete && (
+								<DropdownMenu modal={false}>
+									<DropdownMenuTrigger asChild>
+										<Button
+											variant="outline"
+											size="icon"
+											aria-label={copy.policies.moreActions}
+											onClick={(e) => {
+												menuOrigin.current = e.currentTarget;
+											}}
+										>
+											<MoreHorizontal aria-hidden />
+										</Button>
+									</DropdownMenuTrigger>
+									<DropdownMenuContent align="end">
+										<DropdownMenuItem
+											variant="destructive"
+											onSelect={() => setDeleting(detail.name)}
+										>
+											{copy.policies.delete}
+										</DropdownMenuItem>
+									</DropdownMenuContent>
+								</DropdownMenu>
+							)}
 						</div>
 					</header>
 					<PolicyEditor

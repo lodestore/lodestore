@@ -8,11 +8,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const REFRESH_MS = 10_000;
 
 export function HostPolicies({ host }: { host: HostDetail }) {
 	const revoked = host.status === "revoked";
+	const canCreate = useCan()("policies:write");
 	const query = useListHostPolicies(host.id, {
 		query: {
 			enabled: !revoked,
@@ -55,9 +57,11 @@ export function HostPolicies({ host }: { host: HostDetail }) {
 				{policies?.length === 0 && (
 					<>
 						<p className="text-sm">{copy.hostBackup.noPolicy}</p>
-						<Button asChild variant="link" className="h-auto self-start p-0">
-							<Link to="/policies/new">{copy.hostBackup.createPolicy}</Link>
-						</Button>
+						{canCreate && (
+							<Button asChild variant="link" className="h-auto self-start p-0">
+								<Link to="/policies/new">{copy.hostBackup.createPolicy}</Link>
+							</Button>
+						)}
 					</>
 				)}
 				{policies && policies.length > 0 && (

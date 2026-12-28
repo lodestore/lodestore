@@ -1,6 +1,6 @@
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
 import { File, FileQuestion, Folder, Link as LinkIcon } from "lucide-react";
-import { memo, useCallback, useRef } from "react";
+import { memo, useCallback, useEffect, useRef } from "react";
 import {
 	getListSnapshotEntriesQueryKey,
 	listSnapshotEntries,
@@ -42,6 +42,7 @@ import {
 	displayName,
 	pathParts,
 } from "@/lib/names";
+import { useCan } from "@/lib/session";
 
 export const PAGE_SIZE = 200;
 /** Keeps at most 1,000 rows in the DOM; older pages drop off as new ones load. */
@@ -58,6 +59,15 @@ export interface EntryRow {
 	pathB64: string;
 	display: string;
 	parent?: { display: string; pathB64: string };
+}
+
+/** What the signed-in user can do with a selection of files. */
+export function useRestoreRights() {
+	const can = useCan();
+	return {
+		download: can("restore:download"),
+		restore: can("restore:host"),
+	};
 }
 
 export const itemOf = (row: EntryRow): SelectedItem => ({
@@ -181,10 +191,10 @@ function EntryName({
 	);
 }
 
-function SkeletonRows() {
+function SkeletonRows({ selectable }: { selectable: boolean }) {
 	return Array.from({ length: SKELETON_ROWS }, (_, i) => (
 		<TableRow key={i} aria-hidden className="h-12">
-			<TableCell className="w-10 pl-4" />
+			{selectable && <TableCell className="w-10 pl-4" />}
 			<TableCell className="w-full max-w-0 px-4">
 				<Skeleton className="h-4 w-48 max-w-full" />
 			</TableCell>
@@ -207,40 +217,52 @@ function SkeletonRows() {
 const EntryRowView = memo(function EntryRowView({
 	row,
 	volume,
+	selectable,
 	selected,
 	includedWith,
+	shown,
 	onToggle,
 	onOpen,
 }: {
 	row: EntryRow;
 	volume?: string;
+	selectable: boolean;
 	selected: boolean;
+	shown: boolean;
 	includedWith?: string;
 	onToggle: (row: EntryRow, range: boolean) => void;
 	onOpen: (pathB64: string) => void;
 }) {
 	const { entry } = row;
+	const element = useRef<HTMLTableRowElement>(null);
+	useEffect(() => {
+		if (shown) element.current?.scrollIntoView?.({ block: "center" });
+	}, [shown]);
 	return (
 		<TableRow
+			ref={element}
 			className="h-12 data-[state=selected]:bg-primary-subtle"
-			data-state={selected ? "selected" : undefined}
+			data-state={selected || shown ? "selected" : undefined}
+			aria-current={shown || undefined}
 		>
-			<TableCell className="w-10 pl-4">
-				<Checkbox
-					aria-label={copy.restore.selection.select(displayName(entry.name))}
-					checked={selected}
-					disabled={includedWith !== undefined}
-					title={
-						includedWith && copy.restore.selection.includedWith(includedWith)
-					}
-					onClick={(event) => {
-						if (!event.shiftKey) return;
-						event.preventDefault();
-						onToggle(row, true);
-					}}
-					onCheckedChange={() => onToggle(row, false)}
-				/>
-			</TableCell>
+			{selectable && (
+				<TableCell className="w-10 pl-4">
+					<Checkbox
+						aria-label={copy.restore.selection.select(displayName(entry.name))}
+						checked={selected}
+						disabled={includedWith !== undefined}
+						title={
+							includedWith && copy.restore.selection.includedWith(includedWith)
+						}
+						onClick={(event) => {
+							if (!event.shiftKey) return;
+							event.preventDefault();
+							onToggle(row, true);
+						}}
+						onCheckedChange={() => onToggle(row, false)}
+					/>
+				</TableCell>
+			)}
 			<TableCell className="w-full max-w-0 px-4">
 				<EntryName row={row} volume={volume} onOpen={onOpen} />
 				{row.parent && (
@@ -299,9 +321,12 @@ export function EntriesTable({
 	selection,
 	complete,
 	volumes,
+	shown,
 	onOpen,
 }: {
 	complete?: boolean;
+	/** Path of the file a link pointed at, marked for a role that cannot select it. */
+	shown?: string;
 	/** Mount point of a container volume by the key it has in the config, such as `mp0`. */
 	volumes?: Map<string, string>;
 	rows: EntryRow[] | undefined;
@@ -309,6 +334,8 @@ export function EntriesTable({
 	selection: Selection;
 	onOpen: (pathB64: string) => void;
 }) {
+	const rights = useRestoreRights();
+	const selectable = rights.download || rights.restore;
 	const covers = new Map<Uint8Array[], SelectedItem | undefined>();
 	const coveredBy = (dir: Uint8Array[]) => {
 		if (!covers.has(dir)) covers.set(dir, coveringFolder(selection.items, dir));
@@ -341,35 +368,37 @@ export function EntriesTable({
 		<Table>
 			<TableHeader className="bg-muted">
 				<TableRow>
-					<TableHead className="w-10 pl-4">
-						{folder && (
-							<Checkbox
-								aria-label={copy.restore.selection.selectAll}
-								checked={
-									folderCover !== undefined ||
-									everyRow ||
-									(folderPartly && "indeterminate")
-								}
-								disabled={
-									folderCover !== undefined &&
-									folderCover.pathB64 !== folder.pathB64
-								}
-								title={
-									folderCover && folderCover.pathB64 !== folder.pathB64
-										? copy.restore.selection.includedWith(folderCover.display)
-										: undefined
-								}
-								onCheckedChange={() => {
-									if (everyRow) {
-										for (const row of rows ?? [])
-											selection.selectFolder(itemOf(row));
-									} else {
-										selection.selectFolder(folder);
+					{selectable && (
+						<TableHead className="w-10 pl-4">
+							{folder && (
+								<Checkbox
+									aria-label={copy.restore.selection.selectAll}
+									checked={
+										folderCover !== undefined ||
+										everyRow ||
+										(folderPartly && "indeterminate")
 									}
-								}}
-							/>
-						)}
-					</TableHead>
+									disabled={
+										folderCover !== undefined &&
+										folderCover.pathB64 !== folder.pathB64
+									}
+									title={
+										folderCover && folderCover.pathB64 !== folder.pathB64
+											? copy.restore.selection.includedWith(folderCover.display)
+											: undefined
+									}
+									onCheckedChange={() => {
+										if (everyRow) {
+											for (const row of rows ?? [])
+												selection.selectFolder(itemOf(row));
+										} else {
+											selection.selectFolder(folder);
+										}
+									}}
+								/>
+							)}
+						</TableHead>
+					)}
 					<TableHead className="px-4">
 						{copy.restore.browser.columns.name}
 					</TableHead>
@@ -389,7 +418,7 @@ export function EntriesTable({
 			</TableHeader>
 			<TableBody>
 				{rows === undefined ? (
-					<SkeletonRows />
+					<SkeletonRows selectable={selectable} />
 				) : (
 					rows.map((row) => {
 						const cover = coveredBy(row.dir);
@@ -402,10 +431,13 @@ export function EntriesTable({
 										? volumes?.get(decodeText(decodeB64(row.pathB64)))
 										: undefined
 								}
+								selectable={selectable}
 								selected={
 									cover !== undefined || selection.items.has(row.pathB64)
 								}
 								includedWith={cover?.display}
+								// shortcut: a file past the loaded pages is not marked; page to it when folders that large matter.
+								shown={!selectable && row.pathB64 === shown}
 								onToggle={onToggle}
 								onOpen={onOpen}
 							/>

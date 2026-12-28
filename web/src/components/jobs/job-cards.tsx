@@ -45,6 +45,7 @@ import {
 } from "@/lib/format";
 import { browserOffset } from "@/lib/pitr";
 import { itemCount } from "@/lib/plural";
+import { useCan } from "@/lib/session";
 import { shortId } from "@/lib/snapshot";
 import { sourceTypeNoun } from "@/lib/source-type";
 import { cn } from "@/lib/utils";
@@ -265,8 +266,12 @@ export function useGuestLabels(job: JobDetail) {
 	const guest = job.restore?.guest;
 	const id = job.restore?.snapshot_id ?? "";
 	const vm = guest?.kind === "vm";
+	const can = useCan();
+	const previews = (
+		["restore:preview", "restore:guest", "restore:guest-in-place"] as const
+	).some(can);
 	const container = useContainerPreview(id, undefined, {
-		query: { enabled: !!guest && !vm, retry: false },
+		query: { enabled: !!guest && !vm && previews, retry: false },
 	}).data;
 	const vmFacts = useVmFacts(id, {
 		query: { enabled: !!guest && vm, retry: false },
@@ -1369,7 +1374,14 @@ function pitrOutcome(job: JobDetail, info: PgPitrInfo): Outcome {
 				: undefined;
 	switch (job.state) {
 		case "cancelled":
-			return { title: c.cancelled, after };
+			return {
+				title: c.cancelled,
+				text:
+					job.error_code === "author_lost_access"
+						? copy.jobs.errors.authorLostAccess
+						: undefined,
+				after,
+			};
 		case "interrupted":
 			return {
 				title: c.interrupted,

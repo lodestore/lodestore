@@ -21,6 +21,7 @@ import {
 } from "@/copy.storage";
 import { tokens } from "@/copy.tokens";
 import { user } from "@/copy.user";
+import { users } from "@/copy.users";
 import { sentence } from "@/lib/sentence";
 
 export const copy = {
@@ -38,6 +39,7 @@ export const copy = {
 	sources,
 	tokens,
 	user,
+	users,
 	hostBackup,
 	snapshots,
 	presets,
@@ -63,8 +65,13 @@ export const copy = {
 		label: "Settings sections",
 		repositories: "Repositories",
 		notifications: "Notifications",
+		users: "Users",
 		tokens: "API tokens",
-		user: "User",
+		account: "Account",
+	},
+	noAccess: {
+		body: (scope: string) => `Your role does not include the ${scope} scope.`,
+		overview: "Go to Overview",
 	},
 	soon: "Soon",
 	brand: "Lodestore",
@@ -435,7 +442,7 @@ export const copy = {
 		addHost: "Add host",
 		emptyHeading: "No hosts yet",
 		emptyBody:
-			"Add a host to start protecting it. Installing the agent takes about a minute.",
+			"Hosts appear here once their agent enrolls. Installing it takes about a minute.",
 		revokedEmptyHeading: "No revoked hosts",
 		revokedEmptyBody:
 			"Hosts you revoke appear here. They stay listed so their history is not lost.",
@@ -564,7 +571,7 @@ export const copy = {
 			`What the server found: ${reason}. Cleanup, checks, restores and browsing are stopped until this is fixed.`,
 		add: "Add repository",
 		emptyHeading: "No repositories yet",
-		emptyBody: "Create a repository to give your hosts somewhere to back up.",
+		emptyBody: "A repository is where your hosts back up to.",
 		agentKeyVerified: "Write-only verified",
 		agentKeyCanDelete: "Can delete",
 		agentKeyCanOverwrite: "Can overwrite",

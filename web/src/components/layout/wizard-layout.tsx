@@ -24,20 +24,21 @@ function Brand({ className }: { className?: string }) {
 export function WizardLayout({
 	mode,
 	steps,
-	current,
+	current = 0,
 	wide = false,
 	children,
 }: {
 	mode: WizardLayoutMode;
-	steps: readonly StepperStep[];
-	current: number;
+	/** Absent on a page that refuses the wizard. */
+	steps?: readonly StepperStep[];
+	current?: number;
 	wide?: boolean;
 	children: ReactNode;
 }) {
-	const progress = copy.wizard.progress(current + 1, steps.length);
-	const name = steps[current]?.title ?? "";
-	return (
-		<div className="grid min-h-svh lg:h-svh lg:grid-cols-[320px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
+	const progress = steps && copy.wizard.progress(current + 1, steps.length);
+	const name = steps?.[current]?.title ?? "";
+	const rail = steps && (
+		<>
 			<aside className="hidden flex-col gap-6 overflow-y-auto bg-sidebar p-8 lg:flex">
 				<Brand />
 				<Stepper steps={steps} current={current} />
@@ -69,6 +70,22 @@ export function WizardLayout({
 					/>
 				</div>
 			</header>
+		</>
+	);
+	return (
+		<div
+			className={cn(
+				"grid min-h-svh",
+				steps
+					? "lg:h-svh lg:grid-cols-[320px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]"
+					: "grid-rows-[auto_1fr]",
+			)}
+		>
+			{rail || (
+				<header className="flex h-16 items-center border-b px-6">
+					<Brand />
+				</header>
+			)}
 			<main
 				id="main"
 				tabIndex={-1}

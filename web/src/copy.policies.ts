@@ -28,8 +28,8 @@ export const policies = {
 	delete: "Delete policy",
 	emptyHeading: "No policies yet",
 	emptyBody:
-		"A policy chooses which hosts to back up by label and what to include. Create one, then run it on your hosts.",
-	noRepoBody: "Policies back up into a repository. Add one first.",
+		"A policy chooses which hosts to back up by label and what to include.",
+	noRepoBody: "Policies back up into a repository.",
 	addRepository: "Add repository",
 	loadFailed:
 		"Couldn't load policies. Check that the server is reachable, then retry.",
@@ -261,6 +261,9 @@ export const policies = {
 	},
 	schedule: {
 		legend: "Schedule",
+		adminOnly:
+			"Only an administrator can change the schedule of a policy with retention.",
+		remove: "Remove schedule",
 		cron: "Cron",
 		cronPlaceholder: "30 2 * * *",
 		cronHelper:
@@ -327,6 +330,7 @@ export const policies = {
 	},
 	retention: {
 		legend: "Retention",
+		adminOnly: "Only an administrator can change retention.",
 		helper:
 			"Applied per host and source to this policy's snapshots after each successful backup. Snapshots from lode runs and other policies are not touched, except PostgreSQL WAL that no base backup needs.",
 		none: "Keeps everything. Nothing is forgotten until you set a rule.",
@@ -507,7 +511,7 @@ export const policies = {
 		},
 		skipped: (m: number) => `${m} use another repository and are skipped`,
 		emptySelector: "No labels selected: every host in this repository matches.",
-		zero: "No hosts match yet. Check the labels, or add a label to a host.",
+		zero: "No hosts match yet. A host needs all of these labels.",
 		separator: " · ",
 		show: "Show hosts",
 		hide: "Hide hosts",

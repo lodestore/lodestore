@@ -10,6 +10,7 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 import { shortId } from "@/lib/snapshot";
 
 const text = copy.snapshots.menu;
@@ -21,6 +22,8 @@ export function SnapshotActionsMenu({
 	snapshot: SnapshotItem;
 	onAction: (action: SnapshotAction) => void;
 }) {
+	const can = useCan();
+	if (!can("snapshots:delete")) return null;
 	return (
 		<DropdownMenu modal={false}>
 			<DropdownMenuTrigger asChild>

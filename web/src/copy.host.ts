@@ -6,11 +6,11 @@ export const hostBackup = {
 	allPolicies: (n: number) => `All policies (${n})`,
 	policiesCard: "Policies",
 	noPolicy:
-		"No policy applies to this host. Add a label that a policy selects, or create a policy.",
+		"No policy applies to this host. A policy selects hosts by their labels.",
 	createPolicy: "Create policy",
 	noPolicyReason: "No policy applies to this host.",
 	jobsEmptyHeading: "No jobs on this host yet",
-	jobsEmptyBody: "Run a policy on this host and its jobs appear here.",
+	jobsEmptyBody: "Jobs appear here when a policy runs on this host.",
 	openInJobs: "Open in Jobs",
 	alertsTitle: "Alerts for this host",
 	runs: {
@@ -102,7 +102,7 @@ export const snapshots = {
 	policyDeleted: "Policy deleted",
 	policyDeletedInline: "policy deleted",
 	policyDeletedTip:
-		"The policy was deleted. Retention no longer applies to this snapshot. Delete it by hand when you no longer need it.",
+		"The policy was deleted. Retention no longer applies to this snapshot. It stays until someone deletes it.",
 	suspiciousLabel: (reasons: string) => `Suspicious. ${reasons}`,
 	unreliable: "Unreliable",
 	unverified: "Unverified",

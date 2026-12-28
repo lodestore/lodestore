@@ -160,7 +160,13 @@ function SkeletonRows() {
 	));
 }
 
-function PoliciesEmpty({ hasRepositories }: { hasRepositories: boolean }) {
+function PoliciesEmpty({
+	hasRepositories,
+	canCreate,
+}: {
+	hasRepositories: boolean;
+	canCreate: boolean;
+}) {
 	return (
 		<Empty className="py-24">
 			<EmptyHeader>
@@ -175,17 +181,19 @@ function PoliciesEmpty({ hasRepositories }: { hasRepositories: boolean }) {
 					{hasRepositories ? copy.policies.emptyBody : copy.policies.noRepoBody}
 				</EmptyDescription>
 			</EmptyHeader>
-			<EmptyContent>
-				<Button asChild>
-					{hasRepositories ? (
-						<Link to="/policies/new">{copy.policies.create}</Link>
-					) : (
-						<Link to="/settings/repositories/new">
-							{copy.policies.addRepository}
-						</Link>
-					)}
-				</Button>
-			</EmptyContent>
+			{canCreate && (
+				<EmptyContent>
+					<Button asChild>
+						{hasRepositories ? (
+							<Link to="/policies/new">{copy.policies.create}</Link>
+						) : (
+							<Link to="/settings/repositories/new">
+								{copy.policies.addRepository}
+							</Link>
+						)}
+					</Button>
+				</EmptyContent>
+			)}
 		</Empty>
 	);
 }
@@ -196,6 +204,9 @@ export function PoliciesTable({
 	isError,
 	onRetry,
 	hasRepositories,
+	canRun,
+	canWrite,
+	canAddRepository,
 	onRun,
 	onDelete,
 }: {
@@ -204,6 +215,9 @@ export function PoliciesTable({
 	isError: boolean;
 	onRetry: () => void;
 	hasRepositories: boolean;
+	canRun: boolean;
+	canWrite: boolean;
+	canAddRepository: boolean;
 	onRun: (name: string) => void;
 	onDelete: (name: string) => void;
 }) {
@@ -226,7 +240,10 @@ export function PoliciesTable({
 		return (
 			<>
 				{error}
-				<PoliciesEmpty hasRepositories={hasRepositories} />
+				<PoliciesEmpty
+					hasRepositories={hasRepositories}
+					canCreate={hasRepositories ? canWrite : canAddRepository}
+				/>
 			</>
 		);
 	}
@@ -313,52 +330,59 @@ export function PoliciesTable({
 											className="px-4"
 											onClick={(e) => e.stopPropagation()}
 										>
-											<DropdownMenu modal={false}>
-												<DropdownMenuTrigger asChild>
-													<Button
-														variant="ghost"
-														size="icon"
-														data-policy-actions={policy.name}
-														aria-label={copy.policies.actionsFor(policy.name)}
-													>
-														<MoreHorizontal aria-hidden />
-													</Button>
-												</DropdownMenuTrigger>
-												<DropdownMenuContent align="end">
-													{policy.hosts === 0 ? (
-														<Tooltip>
-															<TooltipTrigger asChild>
-																<span>
-																	<DropdownMenuItem disabled>
-																		{copy.policies.runNow}
-																	</DropdownMenuItem>
-																</span>
-															</TooltipTrigger>
-															<TooltipContent>
-																{copy.policies.runNowDisabled}
-															</TooltipContent>
-														</Tooltip>
-													) : (
-														<DropdownMenuItem
-															onSelect={() => onRun(policy.name)}
+											{(canRun || canWrite) && (
+												<DropdownMenu modal={false}>
+													<DropdownMenuTrigger asChild>
+														<Button
+															variant="ghost"
+															size="icon"
+															data-policy-actions={policy.name}
+															aria-label={copy.policies.actionsFor(policy.name)}
 														>
-															{copy.policies.runNow}
-														</DropdownMenuItem>
-													)}
-													<DropdownMenuItem
-														onSelect={() => void open(policy.name)}
-													>
-														{copy.policies.edit}
-													</DropdownMenuItem>
-													<DropdownMenuSeparator />
-													<DropdownMenuItem
-														variant="destructive"
-														onSelect={() => onDelete(policy.name)}
-													>
-														{copy.policies.delete}
-													</DropdownMenuItem>
-												</DropdownMenuContent>
-											</DropdownMenu>
+															<MoreHorizontal aria-hidden />
+														</Button>
+													</DropdownMenuTrigger>
+													<DropdownMenuContent align="end">
+														{canRun &&
+															(policy.hosts === 0 ? (
+																<Tooltip>
+																	<TooltipTrigger asChild>
+																		<span>
+																			<DropdownMenuItem disabled>
+																				{copy.policies.runNow}
+																			</DropdownMenuItem>
+																		</span>
+																	</TooltipTrigger>
+																	<TooltipContent>
+																		{copy.policies.runNowDisabled}
+																	</TooltipContent>
+																</Tooltip>
+															) : (
+																<DropdownMenuItem
+																	onSelect={() => onRun(policy.name)}
+																>
+																	{copy.policies.runNow}
+																</DropdownMenuItem>
+															))}
+														{canWrite && (
+															<>
+																<DropdownMenuItem
+																	onSelect={() => void open(policy.name)}
+																>
+																	{copy.policies.edit}
+																</DropdownMenuItem>
+																<DropdownMenuSeparator />
+																<DropdownMenuItem
+																	variant="destructive"
+																	onSelect={() => onDelete(policy.name)}
+																>
+																	{copy.policies.delete}
+																</DropdownMenuItem>
+															</>
+														)}
+													</DropdownMenuContent>
+												</DropdownMenu>
+											)}
 										</TableCell>
 									</TableRow>
 								))}

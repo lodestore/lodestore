@@ -42,6 +42,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
 import { formatBytes, formatDateTime } from "@/lib/format";
+import { useCan } from "@/lib/session";
 import { shortId } from "@/lib/snapshot";
 
 const text = copy.restore.db;
@@ -262,7 +263,10 @@ function Form({
 		(a, b) => Number(b.is_source) - Number(a.is_source),
 	);
 	const sourceRow = servers.find((t) => t.is_source);
-	const help = replaceHelp(sourceRow, db, engine, unverified);
+	const canReplace = useCan()("restore:db-in-place");
+	const help = canReplace
+		? replaceHelp(sourceRow, db, engine, unverified)
+		: copy.restore.roleCannotOverwrite;
 	const [wantReplace, setWantReplace] = useState(false);
 	const replacing = wantReplace && help === undefined && sourceRow != null;
 

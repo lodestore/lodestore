@@ -52,7 +52,7 @@ test('the scope limits equal the limits of /roadmap/', () => {
 	const scope = pairs(section(dist('index.html'), 'scope'));
 	const limits = dist('roadmap/index.html').match(/<ul class="limits">[\s\S]*?<\/ul>/g) ?? [];
 	const roadmap = limits.flatMap(pairs);
-	assert.ok(scope.length >= 7, `expected at least 7 limits on the landing, found ${scope.length}`);
+	assert.ok(scope.length >= 6, `expected at least 6 limits on the landing, found ${scope.length}`);
 	assert.deepEqual([...scope].sort(), [...roadmap].sort());
 });
 

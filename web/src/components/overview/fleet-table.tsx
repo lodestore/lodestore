@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/table";
 import { copy } from "@/copy";
 import { formatBytes, formatDateTime } from "@/lib/format";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import { order } from "./active-alerts";
 import { HOST_STATES, HostStateBadge } from "./host-state";
@@ -184,6 +185,7 @@ function RowActions({ host, tab }: { host: FleetHost; tab: number }) {
 	const navigate = useNavigate();
 	const { silence, resume } = useSilence(host.id, host.hostname);
 	const runAll = useRunAll(host);
+	const can = useCan();
 	return (
 		<DropdownMenu modal={false}>
 			<DropdownMenuTrigger asChild>
@@ -205,19 +207,21 @@ function RowActions({ host, tab }: { host: FleetHost; tab: number }) {
 				>
 					{text.viewHost}
 				</DropdownMenuItem>
-				<DropdownMenuSub>
-					<DropdownMenuSubTrigger>
-						{copy.overview.alerts.silence.trigger}
-					</DropdownMenuSubTrigger>
-					<DropdownMenuSubContent>
-						<SilenceItems
-							silenced={host.silenced}
-							onSilence={silence}
-							onResume={resume}
-						/>
-					</DropdownMenuSubContent>
-				</DropdownMenuSub>
-				{host.has_policy && (
+				{can("alerts:write") && (
+					<DropdownMenuSub>
+						<DropdownMenuSubTrigger>
+							{copy.overview.alerts.silence.trigger}
+						</DropdownMenuSubTrigger>
+						<DropdownMenuSubContent>
+							<SilenceItems
+								silenced={host.silenced}
+								onSilence={silence}
+								onResume={resume}
+							/>
+						</DropdownMenuSubContent>
+					</DropdownMenuSub>
+				)}
+				{host.has_policy && can("jobs:run") && (
 					<DropdownMenuItem onSelect={runAll}>
 						{text.runBackup}
 					</DropdownMenuItem>
@@ -229,6 +233,7 @@ function RowActions({ host, tab }: { host: FleetHost; tab: number }) {
 
 function FixButton({ host, tab }: { host: FleetHost; tab: number }) {
 	const pair = host.worst;
+	const can = useCan();
 	let target: ReactElement;
 	if ((host.state === "failed" || host.state === "overdue") && pair) {
 		target = (
@@ -250,7 +255,11 @@ function FixButton({ host, tab }: { host: FleetHost; tab: number }) {
 				{text.fix.agent}
 			</Link>
 		);
-	} else if (host.state === "not_protected" && !host.has_policy) {
+	} else if (
+		host.state === "not_protected" &&
+		!host.has_policy &&
+		can("policies:write")
+	) {
 		target = (
 			<Link to="/policies/new" aria-label={text.fixFor.add(host.hostname)}>
 				{text.fix.add}

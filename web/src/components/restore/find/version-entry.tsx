@@ -5,6 +5,7 @@ import { ApiError } from "@/api/fetcher";
 import { useGetFindGroup, useGetSnapshot } from "@/api/gen/endpoints";
 import type { FindGroup, FindSnapshotRef, FindVersion } from "@/api/gen/model";
 import { DownloadDialog } from "@/components/restore/download-dialog";
+import { useRestoreRights } from "@/components/restore/entries-table";
 import { RestoreDialog } from "@/components/restore/restore-dialog";
 import {
 	OwnerSignedBadge,
@@ -43,6 +44,7 @@ export function VersionEntry({
 	const [expanded, setExpanded] = useState(false);
 	const restoreButton = useRef<HTMLButtonElement>(null);
 	const downloadButton = useRef<HTMLButtonElement>(null);
+	const rights = useRestoreRights();
 	const newestRef = version.snapshots[0];
 	const snapshot = useGetSnapshot(newestRef?.id ?? "", {
 		query: { enabled: dialog !== undefined && newestRef !== undefined },
@@ -108,21 +110,23 @@ export function VersionEntry({
 				{copy.find.version.modified(formatMonthDayTime(version.mtime_ms))}
 			</p>
 			<div className="flex flex-wrap items-center gap-2">
-				<Button
-					ref={restoreButton}
-					type="button"
-					variant={newest ? "default" : "outline"}
-					aria-label={copy.find.version.restoreLabel(
-						path,
-						group.hostname,
-						first,
-						last,
-					)}
-					onClick={() => setDialog("restore")}
-				>
-					<RotateCcw aria-hidden />
-					{copy.find.version.restore}
-				</Button>
+				{rights.restore && (
+					<Button
+						ref={restoreButton}
+						type="button"
+						variant={newest ? "default" : "outline"}
+						aria-label={copy.find.version.restoreLabel(
+							path,
+							group.hostname,
+							first,
+							last,
+						)}
+						onClick={() => setDialog("restore")}
+					>
+						<RotateCcw aria-hidden />
+						{copy.find.version.restore}
+					</Button>
+				)}
 				{newestRef && (
 					<Link
 						to="/restore"
@@ -133,20 +137,22 @@ export function VersionEntry({
 						{copy.find.version.show}
 					</Link>
 				)}
-				<button
-					ref={downloadButton}
-					type="button"
-					className={LINK}
-					aria-label={copy.find.version.downloadLabel(
-						path,
-						group.hostname,
-						first,
-						last,
-					)}
-					onClick={() => setDialog("download")}
-				>
-					{copy.find.version.download}
-				</button>
+				{rights.download && (
+					<button
+						ref={downloadButton}
+						type="button"
+						className={LINK}
+						aria-label={copy.find.version.downloadLabel(
+							path,
+							group.hostname,
+							first,
+							last,
+						)}
+						onClick={() => setDialog("download")}
+					>
+						{copy.find.version.download}
+					</button>
+				)}
 			</div>
 			{forgotten && (
 				<Alert role="alert">

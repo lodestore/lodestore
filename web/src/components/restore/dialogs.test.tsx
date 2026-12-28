@@ -127,8 +127,8 @@ function mockServer(hosts = fleet, shown = snapshot) {
 
 const unsigned: RestoreSnapshot = { ...snapshot, verified_by: null };
 
-async function openRestore() {
-	useSignedIn();
+async function openRestore(role: "admin" | "operator" = "admin") {
+	useSignedIn({ role });
 	const app = renderApp(`/restore?host=${HOST}&snapshot=${SNAP}`);
 	const user = userEvent.setup();
 	await user.click(
@@ -750,7 +750,7 @@ describe("Restore dialog", { timeout: 30_000 }, () => {
 				.parentElement as HTMLElement,
 		);
 		expect(
-			(await screen.findAllByText("Add a host to restore to."))[0],
+			(await screen.findAllByText("No host can receive a restore yet."))[0],
 		).toBeVisible();
 	});
 });
@@ -995,5 +995,119 @@ describe("Download dialog", { timeout: 30_000 }, () => {
 		).toBeVisible();
 		await waitFor(() => expect(screen.queryAllByText(STARTED)).toEqual([]));
 		expect(frames()).toEqual([]);
+	});
+});
+
+describe("Restore dialog for an operator", { timeout: 30_000 }, () => {
+	const LIVE = "Your role can't overwrite live data.";
+	const FILES = "Your role can't overwrite existing files.";
+	const day = new Intl.DateTimeFormat("en-CA").format(snapshot.time);
+
+	function mockRestores(answer?: () => Response) {
+		const bodies: unknown[] = [];
+		server.use(
+			http.post("/api/v1/restores", async ({ request }) => {
+				bodies.push(await request.json());
+				return (
+					answer?.() ?? HttpResponse.json({ job_id: "job-1" }, { status: 201 })
+				);
+			}),
+		);
+		return bodies;
+	}
+
+	const safe = {
+		snapshot_id: SNAP,
+		items: [enc("/file-001.log")],
+		target_host_id: HOST,
+		destination: `/var/lib/lodestore/restore/${day}-aaaaaaaa`,
+		in_place: false,
+		conflict: "skip_existing",
+		restore_owners: false,
+		accept_unverified: false,
+	};
+
+	it("restores next to the live files and says what is closed", async () => {
+		mockServer();
+		const bodies = mockRestores();
+		const { dialog, user } = await openRestore("operator");
+		const view = within(dialog);
+
+		const original = view.getByRole("radio", { name: "Original location" });
+		expect(original).toBeDisabled();
+		expect(original).toHaveAccessibleDescription(LIVE);
+		expect(view.getByRole("radio", { name: /New folder/ })).toBeChecked();
+
+		const options = view.getByRole("button", { name: /^Options/ });
+		expect(options).toHaveTextContent(
+			"Skip existing files · Agent user (root)",
+		);
+		await user.click(options);
+		const owners = view.getByRole("switch", {
+			name: "Restore original owners",
+		});
+		expect(owners).toBeDisabled();
+		expect(owners).not.toBeChecked();
+		expect(owners).toHaveAccessibleDescription(LIVE);
+		const conflict = view.getByRole("combobox", {
+			name: "If a file already exists",
+		});
+		expect(conflict).toHaveTextContent("Skip existing files");
+		expect(conflict).toHaveAccessibleDescription(FILES);
+		await user.click(conflict);
+		expect(
+			await screen.findByRole("option", { name: "Overwrite changed files" }),
+		).toHaveAttribute("aria-disabled", "true");
+		expect(
+			screen.getByRole("option", { name: "Stop if the folder is not empty" }),
+		).not.toHaveAttribute("aria-disabled");
+		await user.keyboard("{Escape}");
+
+		await user.click(view.getByRole("button", { name: "Start restore" }));
+		await waitFor(() => expect(bodies).toStrictEqual([safe]));
+	});
+
+	it("may stop on a folder that is not empty", async () => {
+		mockServer();
+		const bodies = mockRestores();
+		const { dialog, user } = await openRestore("operator");
+		const view = within(dialog);
+		await user.click(view.getByRole("button", { name: /^Options/ }));
+		await user.click(
+			view.getByRole("combobox", { name: "If a file already exists" }),
+		);
+		await user.click(
+			await screen.findByRole("option", {
+				name: "Stop if the folder is not empty",
+			}),
+		);
+		await user.click(view.getByRole("button", { name: "Start restore" }));
+		await waitFor(() =>
+			expect(bodies).toStrictEqual([
+				{ ...safe, conflict: "stop_if_not_empty" },
+			]),
+		);
+	});
+
+	it("names the role before any other reason", async () => {
+		mockServer([host({ allow_in_place: false })], unsigned);
+		const { dialog } = await openRestore("operator");
+		expect(
+			within(dialog).getByRole("radio", { name: "Original location" }),
+		).toHaveAccessibleDescription(LIVE);
+	});
+
+	it("shows why an old agent is refused", async () => {
+		mockServer();
+		mockRestores(() =>
+			apiError(400, "restore_agent_outdated", "Update the agent on web-1"),
+		);
+		const { dialog, user } = await openRestore("operator");
+		await user.click(
+			within(dialog).getByRole("button", { name: "Start restore" }),
+		);
+		expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+			"Update the agent on web-1",
+		);
 	});
 });

@@ -20,9 +20,12 @@ import { server } from "@/test/server";
 
 const PAGE = `/restore?host=${CT_HOST}&snapshot=${CT_SNAP}`;
 
-async function open(options: Parameters<typeof mockContainer>[0] = {}) {
+async function open(
+	options: Parameters<typeof mockContainer>[0] = {},
+	role: "admin" | "operator" = "admin",
+) {
 	const mock = mockContainer(options);
-	useSignedIn();
+	useSignedIn({ role });
 	const app = renderApp(PAGE);
 	const user = userEvent.setup();
 	const button = await screen.findByRole("button", {
@@ -529,5 +532,32 @@ describe("Container restore dialog", { timeout: 30_000 }, () => {
 		await user.click(start);
 		await waitFor(() => expect(mock.posts).toHaveLength(1));
 		expect(mock.posts[0]).toMatchObject({ accept_unverified: true });
+	});
+});
+
+describe("Container restore dialog for an operator", {
+	timeout: 30_000,
+}, () => {
+	it("restores as a new container and never replaces one", async () => {
+		const { mock, user, dialog } = await open({}, "operator");
+		const view = within(dialog);
+		await view.findByRole("button", { name: "Restore as CT 105" });
+		expect(replaceRadio(dialog)).toBeDisabled();
+		expect(replaceRadio(dialog)).toHaveAccessibleDescription(
+			"Your role can't overwrite live data.",
+		);
+
+		await user.click(view.getByRole("button", { name: "Restore as CT 105" }));
+		await waitFor(() =>
+			expect(mock.posts).toStrictEqual([
+				{
+					snapshot_id: CT_SNAP,
+					target_host_id: "h-pve-01",
+					storage: "local-lvm",
+					vmid: 105,
+					accept_unverified: false,
+				},
+			]),
+		);
 	});
 });

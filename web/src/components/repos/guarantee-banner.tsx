@@ -18,6 +18,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const STRENGTH: Record<string, number> = {
 	[WEAK_LEVEL]: 0,
@@ -87,6 +88,7 @@ export function GuaranteeBanner({
 }) {
 	const queryClient = useQueryClient();
 	const [error, setError] = useState<string>();
+	const canAccept = useCan()("repos:write");
 	const refetch = () =>
 		Promise.all([
 			queryClient.invalidateQueries({
@@ -145,7 +147,7 @@ export function GuaranteeBanner({
 						{copy.guarantee.seeChecks}
 					</Link>
 				)}
-				{kind === "downgrade" && (
+				{kind === "downgrade" && canAccept && (
 					<div>
 						<Button
 							type="button"

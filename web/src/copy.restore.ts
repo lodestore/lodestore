@@ -34,10 +34,10 @@ export const restore = {
 			"Couldn't load hosts. Check that the server is reachable, then retry.",
 	},
 	noAgent: (host: string) =>
-		`No agent is connected for ${isolate(host)}. You can browse its snapshots, download files, or restore them to another host.`,
+		`No agent is connected for ${isolate(host)}. Its snapshots stay in the repository, and nothing can be restored onto this host.`,
 	empty: {
 		heading: "Nothing to restore yet",
-		body: "Snapshots appear here once a backup finishes. Create a policy and run it on a host.",
+		body: "Snapshots appear here once a policy has backed up a host.",
 		createPolicy: "Create policy",
 		addRepository: "Add repository",
 	},
@@ -55,7 +55,7 @@ export const restore = {
 		emptyHeading: (host: string) => `No snapshots for ${isolate(host)} yet`,
 		emptyBody: "Once a backup finishes, its snapshot is listed here.",
 		noSignedBody:
-			"Nothing signed any of this host's snapshots. Pick one from the list to restore it into another folder.",
+			"Nothing signed any of this host's snapshots. Pick one from the list to open it.",
 		loadFailed:
 			"Couldn't load snapshots. Check that the server is reachable, then retry.",
 		changesOnly: "Changes only",
@@ -78,10 +78,10 @@ export const restore = {
 		incompleteBody: "Some files could not be read when this snapshot was made.",
 		suspiciousTitle: "This snapshot looks unusual.",
 		suspiciousBody:
-			"Retention does not count it and does not forget it. Review it, then clear the mark or delete the snapshot.",
+			"It is marked suspicious, so retention does not count it and does not forget it.",
 		unverifiedTitle: "Nothing signed this snapshot",
 		unverifiedBody:
-			"It may not come from this host. You can restore it into another folder or download it after confirming.",
+			"It may not come from this host. It cannot overwrite original data, and restoring or downloading it needs a confirmation.",
 		clearMark: "Clear mark…",
 		deleteSnapshot: "Delete snapshot…",
 		mode: { snapshot: "Snapshot", suspend: "Suspend", stop: "Stopped" },
@@ -157,9 +157,9 @@ export const restore = {
 					n === 1
 						? "1 table doesn't support transactions"
 						: `${n} tables don't support transactions`,
-				body: "may be from a slightly different moment than the rest of the dump. To lock them during the dump, set",
+				body: "may be from a slightly different moment than the rest of the dump. The policy setting",
 				field: "nonTransactional: lock",
-				bodyEnd: "in the policy.",
+				bodyEnd: "keeps them locked during the dump.",
 				more: (k: number) => `and ${k} more`,
 			},
 		},
@@ -481,9 +481,11 @@ export const restore = {
 	actions: {
 		download: "Download…",
 		restore: "Restore…",
-		noTarget: "Add a host to restore to.",
+		noTarget: "No host can receive a restore yet.",
 	},
 	viewJob: "View job",
+	roleCannotOverwrite: "Your role can't overwrite live data.",
+	roleCannotReplaceFiles: "Your role can't overwrite existing files.",
 	restoreDialog: {
 		title: (n: number) => `Restore ${itemCount(n)}`,
 		suspiciousWarning:

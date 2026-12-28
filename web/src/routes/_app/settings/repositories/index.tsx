@@ -50,7 +50,7 @@ import {
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { copy } from "@/copy";
-import { repositoriesQuery } from "@/lib/session";
+import { repositoriesQuery, useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_app/settings/repositories/")({
@@ -185,6 +185,7 @@ function Checks({ repository }: { repository: RepositorySummary }) {
 function RowActions({ repository }: { repository: RepositorySummary }) {
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
+	const can = useCan();
 	const recheck = useRecheck({
 		mutation: {
 			onError: (e) =>
@@ -222,13 +223,17 @@ function RowActions({ repository }: { repository: RepositorySummary }) {
 				>
 					{copy.repos.viewRepository}
 				</DropdownMenuItem>
-				<DropdownMenuSeparator />
-				<DropdownMenuItem
-					disabled={recheck.isPending}
-					onSelect={() => recheck.mutate({ id: repository.id })}
-				>
-					{copy.repos.checkAgain}
-				</DropdownMenuItem>
+				{can("repos:write") && (
+					<>
+						<DropdownMenuSeparator />
+						<DropdownMenuItem
+							disabled={recheck.isPending}
+							onSelect={() => recheck.mutate({ id: repository.id })}
+						>
+							{copy.repos.checkAgain}
+						</DropdownMenuItem>
+					</>
+				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	);
@@ -237,6 +242,7 @@ function RowActions({ repository }: { repository: RepositorySummary }) {
 function RepositoriesPage() {
 	const query = useQuery({ ...repositoriesQuery, staleTime: 0 });
 	const rows = query.data;
+	const canAdd = useCan()("repos:write");
 
 	return (
 		<div className="flex flex-col gap-6">
@@ -244,7 +250,7 @@ function RepositoriesPage() {
 				<h1 data-page-title className="text-2xl font-semibold">
 					{copy.repos.title}
 				</h1>
-				<AddRepositoryButton />
+				{canAdd && <AddRepositoryButton />}
 			</header>
 
 			<SettingsNav />
@@ -277,9 +283,11 @@ function RepositoriesPage() {
 						<EmptyTitle>{copy.repos.emptyHeading}</EmptyTitle>
 						<EmptyDescription>{copy.repos.emptyBody}</EmptyDescription>
 					</EmptyHeader>
-					<EmptyContent>
-						<AddRepositoryButton />
-					</EmptyContent>
+					{canAdd && (
+						<EmptyContent>
+							<AddRepositoryButton />
+						</EmptyContent>
+					)}
 				</Empty>
 			) : (
 				(rows !== undefined || !query.isError) && (

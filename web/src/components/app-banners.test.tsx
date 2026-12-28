@@ -47,9 +47,13 @@ describe("banners", () => {
 	});
 
 	it("shows a demo notice on every app page with no way to close it", async () => {
-		useSignedIn({ info: { demo_mode: true } });
+		useSignedIn({
+			role: "demo",
+			info: { demo_mode: true, unlock_key_source: "data_dir" },
+		});
 		const { router } = renderApp("/overview");
 		const notice = await screen.findByText(/This is a public demo/);
+		expect(screen.queryByText(UNLOCK)).toBeNull();
 		expect(notice).toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: /dismiss/i })).toBeNull();
 

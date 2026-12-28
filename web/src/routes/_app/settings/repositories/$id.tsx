@@ -49,6 +49,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
 import { hostCount } from "@/lib/plural";
 import { presetOf } from "@/lib/presets";
+import { useCan, useSession } from "@/lib/session";
 
 export const Route = createFileRoute("/_app/settings/repositories/$id")({
 	component: RepositoryPage,
@@ -77,6 +78,7 @@ function NotFound() {
 function RepositoryPage() {
 	const { id } = Route.useParams();
 	const query = useGetRepository(id);
+	const canWrite = useCan()("repos:write");
 	const repository = query.data;
 	const notFound =
 		query.error instanceof ApiError && query.error.status === 404;
@@ -85,7 +87,9 @@ function RepositoryPage() {
 		!guaranteeBannerKind(repository) &&
 		agentKeyWarning(repository, repository.backend);
 
-	const limitable = !!repository && repository.backend !== "local";
+	// The demo shows write actions without the right to read the storage access.
+	const mayRead = useSession()?.scopes.includes("repos:write") ?? false;
+	const limitable = mayRead && !!repository && repository.backend !== "local";
 	const access = useStorageAccess(id, { query: { enabled: limitable } });
 	const presets = useStoragePresets({ query: { enabled: limitable } });
 	const instructionOnly =
@@ -178,7 +182,7 @@ function RepositoryPage() {
 											: "default",
 										copy.guarantee.limit,
 									)}
-								{repository.backend === "sftp" && (
+								{canWrite && repository.backend === "sftp" && (
 									<HostKeyRecheck repositoryId={repository.id} />
 								)}
 							</>

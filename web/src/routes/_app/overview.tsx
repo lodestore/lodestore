@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 export const Route = createFileRoute("/_app/overview")({
 	validateSearch: z.object({
@@ -48,6 +49,7 @@ function OverviewPage() {
 		},
 	);
 
+	const can = useCan();
 	const { data } = fleet;
 	const alertList = alerts.data?.alerts;
 	const ids = useMemo(() => alertList?.map((a) => a.id), [alertList]);
@@ -107,13 +109,15 @@ function OverviewPage() {
 								<EmptyTitle>{text.empty.heading}</EmptyTitle>
 								<EmptyDescription>{text.empty.body}</EmptyDescription>
 							</EmptyHeader>
-							<EmptyContent>
-								<Button asChild>
-									<Link to="/hosts" search={{ add: true }}>
-										{text.empty.action}
-									</Link>
-								</Button>
-							</EmptyContent>
+							{can("hosts:enroll") && (
+								<EmptyContent>
+									<Button asChild>
+										<Link to="/hosts" search={{ add: true }}>
+											{text.empty.action}
+										</Link>
+									</Button>
+								</EmptyContent>
+							)}
 						</Empty>
 					</>
 				) : (

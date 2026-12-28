@@ -35,6 +35,7 @@ import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
 import { formatBytes, formatCount } from "@/lib/format";
+import { useCan } from "@/lib/session";
 
 const text = copy.checks;
 
@@ -140,6 +141,7 @@ export function CheckLevelItem({
 	onStartError: (message: string | null) => void;
 }) {
 	const client = useQueryClient();
+	const can = useCan();
 	const refresh = () =>
 		Promise.all([
 			client.invalidateQueries({
@@ -202,25 +204,27 @@ export function CheckLevelItem({
 				</StatusBadge>
 				<LevelLine level={level} />
 			</ItemContent>
-			<ItemActions>
-				<Button
-					type="button"
-					variant="outline"
-					className={BUSY}
-					aria-disabled={busy || (!running && blocked) || undefined}
-					aria-describedby={!running && blocked ? hintId : undefined}
-					onClick={click}
-				>
-					{busy ? (
-						<Spinner />
-					) : running ? (
-						<X aria-hidden />
-					) : (
-						<Play aria-hidden />
-					)}
-					{running ? text.cancel : text.run}
-				</Button>
-			</ItemActions>
+			{can("jobs:run") && (
+				<ItemActions>
+					<Button
+						type="button"
+						variant="outline"
+						className={BUSY}
+						aria-disabled={busy || (!running && blocked) || undefined}
+						aria-describedby={!running && blocked ? hintId : undefined}
+						onClick={click}
+					>
+						{busy ? (
+							<Spinner />
+						) : running ? (
+							<X aria-hidden />
+						) : (
+							<Play aria-hidden />
+						)}
+						{running ? text.cancel : text.run}
+					</Button>
+				</ItemActions>
+			)}
 			{running && <RunningStatus run={running} />}
 			{last && (
 				<Collapsible

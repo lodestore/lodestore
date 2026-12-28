@@ -93,6 +93,7 @@ export function SourcePicker({
 	policyName,
 	notice,
 	error,
+	readOnly,
 }: {
 	value: SourceDraft;
 	onChange: (value: SourceDraft) => void;
@@ -103,6 +104,8 @@ export function SourcePicker({
 	policyName: string;
 	notice?: string;
 	error?: string;
+	/** Paging buttons are disabled with the rest of the form, so list every row. */
+	readOnly?: boolean;
 }) {
 	const errorId = useId();
 	const type = value.type;
@@ -132,6 +135,7 @@ export function SourcePicker({
 							data={data}
 							query={query}
 							mixed={mixed}
+							readOnly={readOnly}
 						/>
 					) : (
 						<DatabaseModes
@@ -141,6 +145,7 @@ export function SourcePicker({
 							query={query}
 							mixed={mixed}
 							dbType={dbType}
+							readOnly={readOnly}
 						/>
 					)}
 					{data && isGuest && type === "proxmox-vm" && !mixed && (
@@ -250,12 +255,14 @@ function GuestModes({
 	data,
 	query,
 	mixed,
+	readOnly,
 }: {
 	value: SourceDraft;
 	onChange: (value: SourceDraft) => void;
 	data?: SourceOptions;
 	query: QueryState;
 	mixed: boolean;
+	readOnly?: boolean;
 }) {
 	const { guests } = value;
 	const modes = text.guests.modes;
@@ -295,6 +302,7 @@ function GuestModes({
 					column={text.guests.guestColumn}
 					rows={rows}
 					selected={guests.vmids.map(String)}
+					readOnly={readOnly}
 					missingLabel={(key) => text.guestRow(kind, Number(key))}
 					onSelect={(keys) =>
 						setGuests({
@@ -326,6 +334,7 @@ function DatabaseModes({
 	query,
 	mixed,
 	dbType,
+	readOnly,
 }: {
 	value: SourceDraft;
 	onChange: (value: SourceDraft) => void;
@@ -333,6 +342,7 @@ function DatabaseModes({
 	query: QueryState;
 	mixed: boolean;
 	dbType: "postgres" | "mysql";
+	readOnly?: boolean;
 }) {
 	const { databases } = value;
 	const modes = text.databases.modes;
@@ -373,6 +383,7 @@ function DatabaseModes({
 					column={text.databases.column[dbType]}
 					rows={rows}
 					excluding={databases.mode === "except"}
+					readOnly={readOnly}
 					selected={
 						databases.mode === "pick" ? databases.pick : databases.except
 					}
@@ -397,6 +408,7 @@ function PickTable({
 	excluding = false,
 	missingLabel,
 	onSelect,
+	readOnly,
 }: {
 	noun: Noun;
 	searchNoun?: string;
@@ -406,6 +418,7 @@ function PickTable({
 	excluding?: boolean;
 	missingLabel: (key: string) => string;
 	onSelect: (keys: string[]) => void;
+	readOnly?: boolean;
 }) {
 	const id = useId();
 	const [search, setSearch] = useState("");
@@ -423,7 +436,7 @@ function PickTable({
 	const found = rows.filter(matches);
 	const filtered = [...lost, ...found];
 	// Picked rows that are not found stay on top and outside the found counts.
-	const shownFound = found.slice(0, PAGE * pages);
+	const shownFound = readOnly ? found : found.slice(0, PAGE * pages);
 	const shown = [...lost, ...shownFound];
 	const picked = new Set(selected);
 	const onCount = filtered.filter((r) => picked.has(r.key)).length;

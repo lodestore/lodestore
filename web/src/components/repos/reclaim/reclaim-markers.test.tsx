@@ -57,7 +57,7 @@ describe("writer markers", () => {
 		).toBeInTheDocument();
 		expect(
 			view.getByText(
-				"Cleanup does not delete anything until these backups finish or you unlock them.",
+				"Cleanup does not delete anything until these backups finish or their markers are unlocked.",
 			),
 		).toBeInTheDocument();
 		expect(view.getByText("host-5")).toBeInTheDocument();
@@ -255,7 +255,7 @@ describe("failed cycles", () => {
 			"Nothing was deleted. The snapshot snapshots/ab12 can't be read.",
 		);
 		expect(
-			view.getByText("Fix the cause, then run a dry run to check."),
+			view.getByText("After the cause is fixed, a dry run checks it."),
 		).toBeInTheDocument();
 		expect(view.getByText("Idle")).toBeInTheDocument();
 		expect(view.getByRole("button", { name: "Dry run" })).toBeEnabled();

@@ -3,6 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import { apiError, renderApp, repository, useSignedIn } from "@/test/app";
+import {
+	checkRun,
+	checkStatus,
+	failedPacksRun,
+	levelStatus,
+} from "@/test/checks";
+import { gcCycle, gcReport, gcStatus } from "@/test/gc";
+import { recordRequests } from "@/test/requests";
 import { server } from "@/test/server";
 
 const DAY = 86_400_000;
@@ -520,4 +528,238 @@ describe("repository page", () => {
 			card.getByText("The agent key's rights decide what a host can do."),
 		).toBeInTheDocument();
 	});
+});
+
+const READERS = ["operator", "viewer"] as const;
+
+/** A repository page on which every card has something to act on. */
+function busyRepository(role: "admin" | "operator" | "viewer" | "demo") {
+	useSignedIn({ role, repositories: [s3Repository] });
+	server.use(
+		http.get("/api/v1/repositories/repo-1", () =>
+			HttpResponse.json({
+				...detail,
+				backend: "sftp",
+				location: { backend: "sftp", options: { path: "/backups" } },
+				guarantee_level: "host_can_overwrite_or_delete",
+			}),
+		),
+		http.get("/api/v1/repositories/repo-1/checks", () =>
+			HttpResponse.json(
+				checkStatus({
+					levels: [
+						levelStatus("structure", { last: checkRun() }),
+						levelStatus("packs", { last: failedPacksRun() }),
+						levelStatus("restore"),
+					],
+				}),
+			),
+		),
+		http.get("/api/v1/repositories/repo-1/gc", () =>
+			HttpResponse.json(
+				gcStatus({
+					enabled: true,
+					cycle: gcCycle({
+						state: "waiting",
+						blocked_by_writers: [
+							{ key: "locks/a", host: "web-1", started_at: null },
+						],
+					}),
+					quarantine: [
+						{
+							snapshot_id: "aa",
+							key: "snapshots/aa",
+							reason: "the root tree is missing",
+							confirmable: true,
+							detected_at: Date.now(),
+							confirmed_at: null,
+							confirmed_by: null,
+						},
+					],
+					last_cleanup: gcReport({ dry_run: false }),
+					events: [
+						{
+							seq: 1,
+							at: Date.now(),
+							kind: "info",
+							level: "info",
+							message: "ran",
+						},
+					],
+					events_total: 1,
+				}),
+			),
+		),
+	);
+	renderApp("/settings/repositories/repo-1");
+}
+
+async function pageControls() {
+	await screen.findByText("Pack reading");
+	await screen.findByText("Cycle log");
+	// The cards, without the shell's header buttons.
+	const main = within(
+		screen.getByRole("main").querySelector(":scope > div") as HTMLElement,
+	);
+	const name = (element: HTMLElement) =>
+		element.getAttribute("aria-label") ?? element.textContent?.trim();
+	return {
+		buttons: () => main.getAllByRole("button").map(name),
+		switches: () => main.queryAllByRole("switch"),
+		main,
+	};
+}
+
+// Buttons that only open or download what the role may read.
+const READ_ONLY_BUTTONS = [
+	"Why this matters",
+	"Show report",
+	"Hide report",
+	"Download full report",
+	"Snapshots",
+	"Download full report",
+	"Cycle log",
+];
+
+describe("repository screens by role", () => {
+	it("leaves a viewer only the buttons that open and download reports", async () => {
+		busyRepository("viewer");
+		const page = await pageControls();
+
+		expect(page.buttons()).toEqual(READ_ONLY_BUTTONS);
+		expect(page.switches()).toHaveLength(0);
+		expect(page.main.queryByRole("textbox")).toBeNull();
+		expect(
+			page.main.getByText(
+				"This storage protects backups less than you accepted",
+			),
+		).toBeInTheDocument();
+		expect(
+			page.main.getByText("Cleanup is stopped: 1 snapshot cannot be read"),
+		).toBeInTheDocument();
+		expect(
+			page.main.getByText(
+				"Deletion is waiting for a backup that did not finish",
+			),
+		).toBeInTheDocument();
+	});
+
+	it("shows a demo visitor the write actions and asks nothing the demo closes", async () => {
+		const sent = recordRequests();
+		busyRepository("demo");
+		const page = await pageControls();
+
+		expect(
+			page.buttons().filter((b) => !READ_ONLY_BUTTONS.includes(b ?? "")),
+		).not.toEqual([]);
+		expect(sent.filter((path) => path.includes("/storage-access"))).toEqual([]);
+	});
+
+	it("gives an operator the checks, the dry run and the abort, nothing else", async () => {
+		busyRepository("operator");
+		const page = await pageControls();
+		await page.main.findByRole("button", { name: /^Settings/ });
+
+		expect(
+			page.buttons().filter((b) => !READ_ONLY_BUTTONS.includes(b ?? "")),
+		).toEqual([
+			"Run now",
+			"Run now",
+			"Run now",
+			expect.stringMatching(/^Settings/),
+			"Dry run",
+			"Abort cycle",
+		]);
+		expect(page.switches()).toHaveLength(0);
+	});
+
+	it("keeps every action for an admin", async () => {
+		busyRepository("admin");
+		const page = await pageControls();
+		await page.main.findByRole("button", { name: "Replace agent key" });
+
+		expect(
+			page.buttons().filter((b) => !READ_ONLY_BUTTONS.includes(b ?? "")),
+		).toEqual([
+			"Limit agent rights",
+			"Check host key again",
+			"Check now",
+			"Accept the new level",
+			"Check storage again",
+			"Rebuild catalog",
+			"Run now",
+			"Run now",
+			"Run now",
+			expect.stringMatching(/^Settings/),
+			"Unlock marker…",
+			"Exclude from cleanup…",
+			"Run cleanup",
+			"Dry run",
+			"Abort cycle",
+			expect.stringMatching(/^Settings/),
+			"Replace agent key",
+		]);
+		expect(page.switches()).toHaveLength(1);
+	});
+
+	it.each(READERS)(
+		"lets a %s read the list without adding or checking",
+		async (role) => {
+			useSignedIn({ role, repositories: [s3Repository] });
+			renderApp("/settings/repositories");
+
+			await userEvent.click(
+				await screen.findByRole("button", { name: "Actions for main" }),
+			);
+			expect(
+				screen.getAllByRole("menuitem").map((item) => item.textContent),
+			).toEqual(["View repository"]);
+			expect(screen.queryByRole("link", { name: "Add repository" })).toBeNull();
+		},
+	);
+
+	it("shows a viewer an empty list without a way to add", async () => {
+		useSignedIn({ role: "viewer", repositories: [] });
+		renderApp("/settings/repositories");
+
+		expect(await screen.findByText("No repositories yet")).toBeInTheDocument();
+		expect(screen.queryByRole("link", { name: "Add repository" })).toBeNull();
+	});
+
+	it.each([
+		["operator", "/welcome", []],
+		["viewer", "/welcome", [s3Repository]],
+		["operator", "/welcome?step=host", [s3Repository]],
+		["viewer", "/settings/repositories/new", []],
+		["operator", "/settings/repositories/new", [s3Repository]],
+	] as const)(
+		"refuses a %s the wizard at %s",
+		async (role, path, repositories) => {
+			useSignedIn({ role, repositories: [...repositories] });
+			let presetCalls = 0;
+			server.use(
+				http.get("/api/v1/storage-presets", () => {
+					presetCalls += 1;
+					return HttpResponse.json([]);
+				}),
+			);
+			const { router, queryClient } = renderApp(path);
+
+			expect(
+				await screen.findByText(
+					"Your role does not include the repos:write scope.",
+				),
+			).toBeInTheDocument();
+			expect(
+				screen.getByRole("link", { name: "Go to Overview" }),
+			).toHaveAttribute("href", "/overview");
+			expect(router.state.location.href).toBe(path);
+			expect(screen.getByRole("heading", { level: 1 })).toBeInTheDocument();
+			expect(screen.queryByRole("button")).toBeNull();
+			expect(screen.queryByRole("progressbar")).toBeNull();
+			expect(screen.queryByText(/Step 1 of/)).toBeNull();
+			await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+			expect(presetCalls).toBe(0);
+		},
+	);
 });

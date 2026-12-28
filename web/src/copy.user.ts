@@ -1,6 +1,6 @@
 export const user = {
-	title: "User",
-	lead: "Your administrator account.",
+	title: "Account",
+	lead: "Your username, email and password.",
 	roles: {
 		admin: "Admin",
 		operator: "Operator",
@@ -8,7 +8,7 @@ export const user = {
 		demo: "Demo",
 	},
 	account: {
-		title: "Account",
+		title: "Profile",
 		username: "Username",
 		email: "Email",
 		emailHelper: "Default recipient for email channels. Optional.",
@@ -30,6 +30,6 @@ export const user = {
 		mismatch: "The passwords don't match.",
 		wrongCurrent: "Current password is wrong.",
 		action: "change the password",
-		revokeTokens: (n: number) => `Revoke all API tokens (${n})`,
+		revokeTokens: (n: number) => `Revoke my API tokens (${n})`,
 	},
 } as const;

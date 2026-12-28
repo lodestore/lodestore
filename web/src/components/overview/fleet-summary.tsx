@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/tooltip";
 import { copy } from "@/copy";
 import { formatBytes, formatRatio } from "@/lib/format";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 const text = copy.overview;
@@ -64,7 +65,10 @@ function StorageItem({ storage }: { storage: FleetStorage }) {
 }
 
 function NotifyHint() {
-	const channels = useListChannels();
+	const can = useCan();
+	const channels = useListChannels({
+		query: { enabled: can("settings:read") },
+	});
 	const hint = copy.notifications.overviewHint;
 	if (channels.data?.length !== 0) return null;
 	return (

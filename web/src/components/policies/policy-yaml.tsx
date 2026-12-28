@@ -48,6 +48,7 @@ export function PolicyYamlEditor({
 	sync,
 	textareaRef,
 	className,
+	readOnly,
 }: {
 	value: string;
 	onChange: (yaml: string) => void;
@@ -57,6 +58,7 @@ export function PolicyYamlEditor({
 	sync: SyncState;
 	textareaRef: Ref<HTMLTextAreaElement>;
 	className?: string;
+	readOnly?: boolean;
 }) {
 	const text = copy.policies.editor;
 	return (
@@ -74,7 +76,9 @@ export function PolicyYamlEditor({
 				<SyncStatus state={sync} />
 			</div>
 			<div className="flex min-h-0 flex-1 flex-col gap-2 p-4">
-				<p className="text-sm text-muted-foreground">{text.yamlNote}</p>
+				{!readOnly && (
+					<p className="text-sm text-muted-foreground">{text.yamlNote}</p>
+				)}
 				<Textarea
 					ref={textareaRef}
 					aria-label={text.yamlLabel}
@@ -84,6 +88,7 @@ export function PolicyYamlEditor({
 					spellCheck={false}
 					autoCapitalize="off"
 					autoComplete="off"
+					readOnly={readOnly}
 					value={value}
 					onChange={(e) => onChange(e.target.value)}
 				/>

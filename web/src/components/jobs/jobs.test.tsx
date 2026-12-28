@@ -14,7 +14,7 @@ import type {
 	JobPage,
 	JobSummary,
 } from "@/api/gen/model";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import { apiError, renderApp, type roleScopes, useSignedIn } from "@/test/app";
 import { containerFacts } from "@/test/container";
 import { server } from "@/test/server";
 import { vmFacts } from "@/test/vm";
@@ -84,8 +84,8 @@ function mockJobs(respond: (url: URL) => JobPage, seen: URL[] = []): URL[] {
 	return seen;
 }
 
-async function openJobs(path = "/jobs") {
-	useSignedIn();
+async function openJobs(path = "/jobs", role?: keyof typeof roleScopes) {
+	useSignedIn({ role });
 	const app = renderApp(path);
 	await screen.findByRole("heading", { name: "Jobs" }, { timeout: 5000 });
 	return app;
@@ -370,8 +370,8 @@ function mockJob(
 	);
 }
 
-async function openJob(id = "job-1") {
-	useSignedIn();
+async function openJob(id = "job-1", role?: keyof typeof roleScopes) {
+	useSignedIn({ role });
 	const app = renderApp(`/jobs/${id}`);
 	await screen.findByRole("heading", { level: 1 }, { timeout: 5000 });
 	return app;
@@ -1281,6 +1281,27 @@ describe("Container restore job page", () => {
 				HttpResponse.json(containerFacts()),
 			),
 		);
+
+	it.each([
+		["viewer", 0],
+		["operator", 1],
+	] as const)(
+		"asks for the source container as %s %i times",
+		async (role, times) => {
+			let asked = 0;
+			server.use(
+				http.get("/api/v1/restore/snapshots/:id/container", () => {
+					asked += 1;
+					return HttpResponse.json(containerFacts());
+				}),
+			);
+			mockJob(makeContainerRestore());
+			const { queryClient } = await openJob("job-1", role);
+			expect(await screen.findByText("Started by")).toBeVisible();
+			await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+			expect(asked).toBe(times);
+		},
+	);
 
 	it("confirms what happened, the kept interfaces and the dropped keys", async () => {
 		mockSource();
@@ -3089,4 +3110,60 @@ describe("PostgreSQL cluster restore job page", () => {
 		expect(screen.queryByRole("button", { name: /command$/ })).toBeNull();
 		expect(screen.queryByRole("alert")).toBeNull();
 	});
+});
+
+describe.each([
+	["viewer", false],
+	["operator", true],
+] as const)("Jobs as %s", (role, runs) => {
+	const offered = runs ? 1 : 0;
+
+	it.each([
+		["running", "Cancel job"],
+		["succeeded", "Run again"],
+	] as const)("lists a %s job with its menu", async (state, action) => {
+		mockJobs(() => page([makeJob("job-1", { state })]));
+		await openJobs("/jobs", role);
+		await userEvent.click(
+			await screen.findByRole("button", { name: "Actions for web-1" }),
+		);
+		expect(
+			screen.getAllByRole("menuitem").map((item) => item.textContent),
+		).toEqual(runs ? ["View job", action] : ["View job"]);
+	});
+
+	it.each([
+		["running", "Cancel job"],
+		["succeeded", "Run again"],
+	] as const)("opens a %s job", async (state, name) => {
+		mockJob(makeDetail({ state }));
+		await openJob("job-1", role);
+		await screen.findByRole("heading", { level: 1, name: "web-1" });
+		expect(screen.queryAllByRole("button", { name })).toHaveLength(offered);
+	});
+
+	it("shows an empty list", async () => {
+		mockJobs(() => page([]));
+		await openJobs("/jobs", role);
+		await screen.findByText("No jobs yet");
+		expect(
+			screen.queryAllByRole("link", { name: "Create policy" }),
+		).toHaveLength(offered);
+	});
+});
+
+it("says why a cluster restore was cancelled when its author lost the right to it", async () => {
+	mockJob(
+		makePitr(
+			{ state: "cancelled", error_code: "author_lost_access" },
+			{},
+			null,
+		),
+	);
+	await openJob();
+	expect(
+		await screen.findByText(
+			"Not started: the user who asked for this restore no longer has the right to it.",
+		),
+	).toBeVisible();
 });

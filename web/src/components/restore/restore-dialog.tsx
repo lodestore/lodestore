@@ -50,6 +50,7 @@ import { Switch } from "@/components/ui/switch";
 import { copy } from "@/copy";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import { displayName } from "@/lib/names";
+import { useCan } from "@/lib/session";
 import { shortId } from "@/lib/snapshot";
 
 const TOAST_MS = 8000;
@@ -120,8 +121,11 @@ function RestoreForm({
 	const unverified = snapshot.verified_by == null;
 	const [acceptUnverified, setAcceptUnverified] = useState(false);
 	const [wantInPlace, setInPlace] = useState(false);
+	// Also needed to replace files of a new folder and to restore owners.
+	const canOverwrite = useCan()("restore:in-place");
 	const inPlaceOff = target?.allow_in_place === false;
-	const inPlace = wantInPlace && !inPlaceOff;
+	const inPlace = canOverwrite && wantInPlace && !inPlaceOff;
+	const originalOff = !canOverwrite || unverified || inPlaceOff;
 	const [confirmedFor, setConfirmedFor] = useState<string>();
 	const confirmed =
 		inPlace && targetKey !== undefined && confirmedFor === targetKey;
@@ -133,8 +137,9 @@ function RestoreForm({
 		(rootsOff
 			? ""
 			: `${roots?.[0] ?? DEFAULT_ROOT}/${localDate(snapshot.time)}-${shortId(snapshot.id)}`);
-	const [conflict, setConflict] =
-		useState<ConflictPolicyDto>("overwrite_changed");
+	const [pickedConflict, setConflict] = useState<ConflictPolicyDto>();
+	const conflict =
+		pickedConflict ?? (canOverwrite ? "overwrite_changed" : "skip_existing");
 	const policy: ConflictPolicyDto =
 		inPlace && conflict === "stop_if_not_empty"
 			? "overwrite_changed"
@@ -142,7 +147,8 @@ function RestoreForm({
 	const policies = inPlace
 		? CONFLICTS.filter((option) => option !== "stop_if_not_empty")
 		: CONFLICTS;
-	const [owners, setOwners] = useState(true);
+	const [wantOwners, setOwners] = useState(true);
+	const owners = canOverwrite && wantOwners;
 	const container = useContainerPreview(snapshot.id, undefined, {
 		query: { enabled: snapshot.source_type === "proxmox-ct" },
 	}).data;
@@ -365,21 +371,21 @@ function RestoreForm({
 									<RadioGroupItem
 										value="original"
 										id={`${id}-original`}
-										disabled={unverified || inPlaceOff}
+										disabled={originalOff}
 										aria-describedby={
-											unverified || inPlaceOff
-												? `${id}-original-help`
-												: undefined
+											originalOff ? `${id}-original-help` : undefined
 										}
 									/>
 									<div className="flex min-w-0 flex-col gap-1">
 										<Label htmlFor={`${id}-original`}>{text.original}</Label>
-										{(unverified || inPlaceOff) && (
+										{originalOff && (
 											<p
 												id={`${id}-original-help`}
 												className="text-sm text-muted-foreground"
 											>
-												{unverified ? (
+												{!canOverwrite ? (
+													copy.restore.roleCannotOverwrite
+												) : unverified ? (
 													text.unverifiedInPlaceDisabled
 												) : (
 													<TextWithPaths text={text.inPlaceOff} />
@@ -449,25 +455,59 @@ function RestoreForm({
 										setConflict(value as ConflictPolicyDto)
 									}
 								>
-									<SelectTrigger id={`${id}-conflict`} className="h-10 w-full">
+									<SelectTrigger
+										id={`${id}-conflict`}
+										className="h-10 w-full"
+										aria-describedby={
+											canOverwrite ? undefined : `${id}-conflict-help`
+										}
+									>
 										<SelectValue />
 									</SelectTrigger>
 									<SelectContent>
 										{policies.map((option) => (
-											<SelectItem key={option} value={option}>
+											<SelectItem
+												key={option}
+												value={option}
+												disabled={
+													!canOverwrite && option === "overwrite_changed"
+												}
+											>
 												{text.conflictOptions[option]}
 											</SelectItem>
 										))}
 									</SelectContent>
 								</Select>
+								{!canOverwrite && (
+									<p
+										id={`${id}-conflict-help`}
+										className="text-sm text-muted-foreground"
+									>
+										{copy.restore.roleCannotReplaceFiles}
+									</p>
+								)}
 							</div>
-							<div className="flex items-center gap-2">
-								<Switch
-									id={`${id}-owners`}
-									checked={owners}
-									onCheckedChange={setOwners}
-								/>
-								<Label htmlFor={`${id}-owners`}>{text.owners}</Label>
+							<div className="flex flex-col gap-1">
+								<div className="flex items-center gap-2">
+									<Switch
+										id={`${id}-owners`}
+										checked={owners}
+										disabled={!canOverwrite}
+										aria-describedby={
+											canOverwrite ? undefined : `${id}-owners-help`
+										}
+										onCheckedChange={setOwners}
+									/>
+									<Label htmlFor={`${id}-owners`}>{text.owners}</Label>
+								</div>
+								{!canOverwrite && (
+									<p
+										id={`${id}-owners-help`}
+										className="text-sm text-muted-foreground"
+									>
+										{copy.restore.roleCannotOverwrite}
+									</p>
+								)}
 							</div>
 						</CollapsibleContent>
 					</Collapsible>

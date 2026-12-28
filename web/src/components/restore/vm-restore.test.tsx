@@ -54,6 +54,7 @@ async function open(
 		dropped?: DroppedKey[];
 		post?: (body: GuestRestoreBody) => Response | undefined;
 		stepUp?: boolean;
+		role?: "admin" | "operator";
 	} = {},
 ) {
 	mockVm([options.snapshot ?? vmSnapshot(VM_SNAP, 27)], {
@@ -87,7 +88,7 @@ async function open(
 			apiError(404, "not_found", "no such job"),
 		),
 	);
-	useSignedIn();
+	useSignedIn({ role: options.role });
 	const app = renderApp(PAGE);
 	const user = userEvent.setup();
 	const button = await screen.findByRole("button", { name: "Restore VM" });
@@ -632,5 +633,33 @@ describe("VM restore dialog", { timeout: 30_000 }, () => {
 				view.getByRole("button", { name: "Replace VM 303" }),
 			).toBeDisabled();
 		});
+	});
+});
+
+describe("VM restore dialog for an operator", { timeout: 30_000 }, () => {
+	it("restores as a new VM and never replaces one", async () => {
+		const { posts, user, dialog } = await open({ role: "operator" });
+		const view = within(dialog);
+		const replace = await view.findByRole("radio", {
+			name: "Replace an existing VM",
+		});
+		expect(replace).toBeDisabled();
+		expect(replace).toHaveAccessibleDescription(
+			"Your role can't overwrite live data.",
+		);
+
+		await view.findByText("scsi0 64 GiB");
+		await user.click(view.getByRole("button", { name: START }));
+		await waitFor(() =>
+			expect(posts).toStrictEqual([
+				{
+					snapshot_id: VM_SNAP,
+					target_host_id: NODE_1,
+					vmid: 112,
+					fallback_storage: "local-lvm",
+					accept_unverified: false,
+				},
+			]),
+		);
 	});
 });

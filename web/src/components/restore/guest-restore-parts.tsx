@@ -40,6 +40,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
 import type { Seg } from "@/copy.restore";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 /** Strings that do not depend on the kind of guest live under `container`. */
@@ -244,6 +245,13 @@ export function RestoreAsChoice({
 			</RadioGroup>
 		</div>
 	);
+}
+
+/** Set when the role may not replace a guest; it comes before any other reason. */
+export function useRoleReplaceHelp() {
+	return useCan()("restore:guest-in-place")
+		? undefined
+		: copy.restore.roleCannotOverwrite;
 }
 
 /** Why replacing is off: the agent does not allow it, or the snapshot is unsigned. */

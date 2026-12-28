@@ -8,8 +8,13 @@ import { SettingsNav } from "@/components/settings/settings-nav";
 import { TokensTable } from "@/components/settings/tokens-table";
 import { Button } from "@/components/ui/button";
 import { copy } from "@/copy";
+import { useCan, useSession } from "@/lib/session";
 
-type TokensSearch = { create?: true; state?: "active" | "revoked" };
+type TokensSearch = {
+	create?: true;
+	state?: "active" | "revoked";
+	owner?: "all";
+};
 
 export const Route = createFileRoute("/_app/settings/tokens/")({
 	validateSearch: (search: Record<string, unknown>): TokensSearch => ({
@@ -17,6 +22,7 @@ export const Route = createFileRoute("/_app/settings/tokens/")({
 			? true
 			: undefined,
 		state: search.state === "revoked" ? "revoked" : undefined,
+		owner: search.owner === "all" ? "all" : undefined,
 	}),
 	component: TokensPage,
 });
@@ -40,14 +46,20 @@ function restoreFocus(event: Event, id: string | undefined) {
 }
 
 function TokensPage() {
-	const { create, state } = Route.useSearch();
+	const { create, state, owner } = Route.useSearch();
 	const navigate = Route.useNavigate();
 	const [creating, setCreating] = useState(create === true);
 	const [revoking, setRevoking] = useState<ApiTokenItem>();
 	const origin = useRef<string>(undefined);
 	const createButton = useRef<HTMLButtonElement>(null);
 	const filter = state ?? "active";
-	const tokens = useListTokens({ state: filter });
+	const session = useSession();
+	const seesAll = useCan()("users:read");
+	const all = seesAll && owner === "all";
+	const tokens = useListTokens({
+		state: filter,
+		owner: all ? "all" : undefined,
+	});
 
 	useEffect(() => {
 		if (!create) return;
@@ -69,7 +81,9 @@ function TokensPage() {
 						{copy.tokens.create}
 					</Button>
 				</div>
-				<p className="text-sm text-muted-foreground">{copy.tokens.lead}</p>
+				<p className="text-sm text-muted-foreground">
+					{copy.tokens.lead} {session && copy.tokens.roleLead[session.role]}
+				</p>
 			</header>
 
 			<SettingsNav />
@@ -77,6 +91,19 @@ function TokensPage() {
 			<TokensTable
 				tokens={tokens.data}
 				filter={filter}
+				all={all}
+				onAllChange={
+					seesAll
+						? (next) =>
+								void navigate({
+									search: (prev) => ({
+										...prev,
+										owner: next ? "all" : undefined,
+									}),
+									replace: true,
+								})
+						: undefined
+				}
 				isError={tokens.isError}
 				onFilterChange={(next) =>
 					void navigate({

@@ -7,7 +7,6 @@ export const limitKeywords = [
 	/Proxmox/,
 	/Kubernetes/,
 	/database/i,
-	/RBAC|roles/i,
 	/single sign-on|SSO/i,
 	/SFTP|WebDAV/,
 ];

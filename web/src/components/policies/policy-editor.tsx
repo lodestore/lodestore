@@ -61,6 +61,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 const DEBOUNCE_MS = 400;
@@ -121,6 +122,7 @@ export function PolicyEditor({
 	children?: ReactNode;
 }) {
 	const isNew = detail === undefined;
+	const canWrite = useCan()("policies:write");
 	const navigate = useNavigate();
 	const queryClient = useQueryClient();
 	const [initial, setInitial] = useState(() => initialState(detail, starter));
@@ -502,6 +504,8 @@ export function PolicyEditor({
 										onChange={editForm}
 										problems={problemsByPath(failure?.errors ?? [])}
 										repositories={repositories}
+										readOnly={!canWrite}
+										retained={hasRetention(initial.draft.retention)}
 										nameLocked={!isNew}
 										nameTaken={nameTaken}
 										availability={availability}
@@ -539,6 +543,7 @@ export function PolicyEditor({
 							stale={source === "form" && failure !== undefined}
 							sync={sync}
 							textareaRef={yamlField}
+							readOnly={!canWrite}
 						/>
 					</div>
 				</Tabs>
@@ -562,14 +567,16 @@ export function PolicyEditor({
 				)}
 			</div>
 			{children}
-			<EditorFooter
-				dirty={isNew || changed}
-				canSave={canSave}
-				canDiscard={changed}
-				saving={saving}
-				onSave={requestSave}
-				onDiscard={discard}
-			/>
+			{canWrite && (
+				<EditorFooter
+					dirty={isNew || changed}
+					canSave={canSave}
+					canDiscard={changed}
+					saving={saving}
+					onSave={requestSave}
+					onDiscard={discard}
+				/>
+			)}
 
 			<SaveRetentionDialog
 				preview={confirming}

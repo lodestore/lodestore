@@ -3,17 +3,19 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import type { CheckRunDto } from "@/api/gen/model";
-import { apiError } from "@/test/app";
+import { apiError, renderApp, useSignedIn } from "@/test/app";
 import {
 	checkRun,
 	checkStatus,
 	checksCard,
+	failedPacksRun,
 	levelStatus,
 	openChecks,
 	packsRun,
 	restoreRun,
 	scheduleInfo,
 } from "@/test/checks";
+import { useRepository } from "@/test/gc";
 import { server } from "@/test/server";
 
 const GIB = 1024 ** 3;
@@ -484,5 +486,51 @@ describe("integrity checks card", () => {
 			await view.findByText("Calculated after the first structure check."),
 		).toBeInTheDocument();
 		expect(view.queryByText("Storage used")).toBeNull();
+	});
+});
+
+describe("integrity checks by role", () => {
+	function openAs(role: "operator" | "viewer") {
+		useRepository();
+		useSignedIn({ role });
+		server.use(
+			http.get("/api/v1/repositories/repo-1/checks", () =>
+				HttpResponse.json(
+					checkStatus({
+						levels: [
+							levelStatus("structure"),
+							levelStatus("packs", { last: failedPacksRun() }),
+							levelStatus("restore", {
+								running: restoreRun({ state: "running", outcome: null }),
+							}),
+						],
+					}),
+				),
+			),
+		);
+		renderApp("/settings/repositories/repo-1");
+	}
+
+	it("shows a viewer the results and the report without run, cancel or settings", async () => {
+		openAs("viewer");
+		const view = await checksCard();
+		await view.findByText("Pack reading");
+
+		expect(
+			view.getAllByRole("button").map((button) => button.textContent),
+		).toEqual(["Hide report", "Download full report"]);
+	});
+
+	it("lets an operator run, cancel and change the schedule", async () => {
+		openAs("operator");
+		const view = await checksCard();
+		await view.findByText("Pack reading");
+
+		expect(view.getAllByRole("button", { name: "Run now" })).toHaveLength(2);
+		expect(
+			view.getByRole("button", { name: "Cancel check run" }),
+		).toBeInTheDocument();
+		await openSettings(view);
+		expect(view.getByRole("button", { name: /save/i })).toBeInTheDocument();
 	});
 });

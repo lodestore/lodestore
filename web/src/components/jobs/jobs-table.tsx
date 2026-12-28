@@ -49,6 +49,7 @@ import {
 	percent,
 } from "@/lib/format";
 import { problemCount, warningCount } from "@/lib/plural";
+import { useCan } from "@/lib/session";
 import { shortId } from "@/lib/snapshot";
 import { cn } from "@/lib/utils";
 
@@ -760,9 +761,14 @@ export function JobActions({
 	onCancel?: (job: JobRow) => void;
 	onRerun?: (job: JobRow) => void;
 }) {
+	const canRun = useCan()("jobs:run");
 	const cancellable =
-		isActive(job) && job.kind !== "download" && job.kind !== "agent_update";
+		canRun &&
+		isActive(job) &&
+		job.kind !== "download" &&
+		job.kind !== "agent_update";
 	const rerunnable =
+		canRun &&
 		!isActive(job) &&
 		(job.kind === undefined || job.kind === "backup") &&
 		job.source !== "cli" &&

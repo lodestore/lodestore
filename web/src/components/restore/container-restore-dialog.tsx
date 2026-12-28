@@ -22,6 +22,7 @@ import {
 	submitMessage,
 	targetKey,
 	useGuestRestoreStart,
+	useRoleReplaceHelp,
 	useVmidField,
 } from "@/components/restore/guest-restore-parts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -75,7 +76,8 @@ function Form({
 	const [wantReplace, setWantReplace] = useState(false);
 	const nodes = targets.nodes.filter((node) => node.agent && node.host_id);
 	const replaceOff = !nodes.some((node) => node.in_place_allowed);
-	const replacing = wantReplace && !replaceOff && !unverified;
+	const roleHelp = useRoleReplaceHelp();
+	const replacing = !roleHelp && wantReplace && !replaceOff && !unverified;
 
 	const [pickedNode, setPickedNode] = useState<string>();
 	const node =
@@ -224,9 +226,10 @@ function Form({
 						newLabel={text.asNew}
 						replaceLabel={text.asReplace}
 						help={
-							replaceOff || unverified
+							roleHelp ??
+							(replaceOff || unverified
 								? replaceHelp(replaceOff, nodeName, text.replaceUnsigned)
-								: undefined
+								: undefined)
 						}
 					/>
 

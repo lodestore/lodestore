@@ -34,6 +34,7 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 const STATES = [
 	"queued",
@@ -76,6 +77,7 @@ function JobsPage() {
 	const [cancelling, setCancelling] = useState<JobRow>();
 	const rerun = useRerunAction();
 	const originId = useRef<string>(undefined);
+	const can = useCan();
 
 	const params: ListJobsParams = {
 		status,
@@ -177,11 +179,13 @@ function JobsPage() {
 					<EmptyTitle>{copy.jobs.emptyHeading}</EmptyTitle>
 					<EmptyDescription>{copy.jobs.emptyBody}</EmptyDescription>
 				</EmptyHeader>
-				<EmptyContent>
-					<Button asChild>
-						<Link to="/policies/new">{copy.palette.createPolicy}</Link>
-					</Button>
-				</EmptyContent>
+				{can("policies:write") && (
+					<EmptyContent>
+						<Button asChild>
+							<Link to="/policies/new">{copy.palette.createPolicy}</Link>
+						</Button>
+					</EmptyContent>
+				)}
 			</Empty>
 		);
 	} else if (data.items.length === 0 && !offLast) {

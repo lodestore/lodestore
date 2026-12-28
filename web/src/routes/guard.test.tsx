@@ -7,6 +7,7 @@ import {
 	apiError,
 	renderApp,
 	repository,
+	roleScopes,
 	useSignedIn,
 	useSignedOut,
 } from "@/test/app";
@@ -201,7 +202,12 @@ function useDemo(options: { signedIn: boolean }) {
 		),
 		http.get("/api/v1/auth/session", () =>
 			signedIn
-				? HttpResponse.json({ username: "admin", csrf_token: "csrf-1" })
+				? HttpResponse.json({
+						username: "admin",
+						csrf_token: "csrf-1",
+						role: "demo",
+						scopes: roleScopes.demo,
+					})
 				: apiError(401, "unauthorized", "authentication required"),
 		),
 		http.post("/api/v1/auth/demo", () => {

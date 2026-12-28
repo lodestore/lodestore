@@ -10,9 +10,12 @@ const BLANK: LabelRow = { key: "", value: "" };
 export function LabelsEditor({
 	value,
 	onChange,
+	readOnly,
 }: {
 	value: LabelRow[];
 	onChange: (rows: LabelRow[]) => void;
+	/** Hides adding and removing; the surrounding form disables the fields. */
+	readOnly?: boolean;
 }) {
 	const id = useId();
 	const rows = value.length > 0 ? value : [BLANK];
@@ -52,15 +55,17 @@ export function LabelsEditor({
 								}
 								onChange={(e) => update(i, { value: e.target.value })}
 							/>
-							<Button
-								type="button"
-								variant="ghost"
-								size="icon"
-								aria-label={copy.labels.remove}
-								onClick={() => remove(i)}
-							>
-								<X aria-hidden />
-							</Button>
+							{!readOnly && (
+								<Button
+									type="button"
+									variant="ghost"
+									size="icon"
+									aria-label={copy.labels.remove}
+									onClick={() => remove(i)}
+								>
+									<X aria-hidden />
+								</Button>
+							)}
 						</div>
 						{error && (
 							<p
@@ -83,17 +88,19 @@ export function LabelsEditor({
 					{formError}
 				</p>
 			)}
-			<Button
-				type="button"
-				variant="outline"
-				size="sm"
-				className="self-start"
-				disabled={rows.length >= MAX_LABELS}
-				onClick={() => onChange([...rows, BLANK])}
-			>
-				<Plus aria-hidden />
-				{copy.labels.add}
-			</Button>
+			{!readOnly && (
+				<Button
+					type="button"
+					variant="outline"
+					size="sm"
+					className="self-start"
+					disabled={rows.length >= MAX_LABELS}
+					onClick={() => onChange([...rows, BLANK])}
+				>
+					<Plus aria-hidden />
+					{copy.labels.add}
+				</Button>
+			)}
 		</div>
 	);
 }

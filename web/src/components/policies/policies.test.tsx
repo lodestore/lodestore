@@ -43,6 +43,7 @@ import {
 import { RetentionPanel } from "@/components/policies/retention-panel";
 import { ThemeProvider } from "@/components/theme/theme-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { copy } from "@/copy";
 import { formatDateTime } from "@/lib/format";
 import { apiError, renderApp, useSignedIn } from "@/test/app";
 import { server } from "@/test/server";
@@ -1022,7 +1023,7 @@ describe("Matching hosts", () => {
 
 		expect(
 			await screen.findByText(
-				"No hosts match yet. Check the labels, or add a label to a host.",
+				"No hosts match yet. A host needs all of these labels.",
 			),
 		).toBeInTheDocument();
 	});
@@ -1343,6 +1344,9 @@ describe("Policies list", () => {
 						isError={false}
 						onRetry={() => {}}
 						hasRepositories={false}
+						canRun
+						canWrite
+						canAddRepository
 						onRun={() => {}}
 						onDelete={() => {}}
 					/>
@@ -1361,9 +1365,7 @@ describe("Policies list", () => {
 		render(<RouterProvider router={router} />);
 
 		expect(
-			await screen.findByText(
-				"Policies back up into a repository. Add one first.",
-			),
+			await screen.findByText("Policies back up into a repository."),
 		).toBeInTheDocument();
 		expect(
 			screen.getByRole("link", { name: "Add repository" }),
@@ -3941,4 +3943,410 @@ describe("WAL archive in the retention preview", () => {
 		await waitFor(() => expect(saved).toBe(1));
 		expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
 	}, 30_000);
+});
+
+const RETENTION_REASON = "Only an administrator can change retention.";
+const SCHEDULE_REASON =
+	"Only an administrator can change the schedule of a policy with retention.";
+
+const GUARDED = {
+	oneFileSystem: false,
+	excludeCaches: false,
+	schedule: {
+		cron: "0 3 * * *",
+		timezone: "Europe/Kyiv",
+		jitter: "10m",
+		catchUpWindow: "12h",
+	},
+	alerts: { maxAge: "36h" },
+	retention: {
+		keepLast: 3,
+		keepWithin: "14d",
+		keepDaily: 7,
+		includeStdin: true,
+	},
+	limits: { uploadRate: "10MiB" },
+	hooks: {
+		before: [
+			{ command: "pg_dump app", args: ["--clean", "app"], timeout: "30m" },
+		],
+		after: [{ script: "notify.sh" }],
+	},
+} satisfies Partial<BackupPolicy["spec"]>;
+
+async function openAs(
+	role: "admin" | "operator" | "viewer",
+	spec: Partial<BackupPolicy["spec"]> = GUARDED,
+) {
+	useSignedIn({ role });
+	mockValidate((body) =>
+		validResponse({ policy: body.policy ?? makePolicy("nightly", spec) }),
+	);
+	mockPolicy(makeDetail("nightly", {}, spec));
+	mockPreview("nightly", () => previewOf());
+	const user = userEvent.setup();
+	renderApp("/policies/nightly");
+	await screen.findByRole("heading", { name: "nightly" });
+	return user;
+}
+
+function mockUpdate(answer?: () => Response) {
+	const bodies: unknown[] = [];
+	server.use(
+		http.put("/api/v1/policies/nightly", async ({ request }) => {
+			const body = (await request.json()) as { policy: BackupPolicy };
+			bodies.push(body);
+			return (
+				answer?.() ??
+				HttpResponse.json(
+					makeDetail("nightly", { revision: 2 }, body.policy?.spec),
+				)
+			);
+		}),
+	);
+	return bodies;
+}
+
+async function save(user: ReturnType<typeof userEvent.setup>) {
+	const button = screen.getByRole("button", { name: "Save policy" });
+	await waitFor(() => expect(button).toBeEnabled());
+	await user.click(button);
+}
+
+async function changeUploadRate(user: ReturnType<typeof userEvent.setup>) {
+	const rate = screen.getByRole("textbox", { name: "Upload rate" });
+	await user.clear(rate);
+	await user.type(rate, "20MiB");
+}
+
+const stored = (spec: Partial<BackupPolicy["spec"]>) => ({
+	base_revision: 1,
+	policy: makePolicy("nightly", spec),
+});
+
+const group = (name: string) => screen.getByRole("group", { name });
+const inGroup = (name: string, label: string) =>
+	within(group(name)).getByRole("textbox", { name: label });
+
+describe("Policy editor for an operator", () => {
+	it("keeps retention, schedule and hooks as stored when saving another field", async () => {
+		const user = await openAs("operator");
+		const bodies = mockUpdate();
+
+		expect(group("Retention")).toHaveAccessibleDescription(RETENTION_REASON);
+		for (const label of ["Keep last", "Keep within", "Keep daily"]) {
+			expect(inGroup("Retention", label)).toBeDisabled();
+		}
+		expect(group("Schedule")).toHaveAccessibleDescription(SCHEDULE_REASON);
+		expect(inGroup("Schedule", "Cron")).toBeDisabled();
+		expect(screen.getByRole("combobox", { name: /^Time zone/ })).toBeDisabled();
+		expect(inGroup("Schedule", "Jitter")).toBeDisabled();
+		expect(inGroup("Schedule", "Catch up window")).toBeDisabled();
+		expect(
+			inGroup("Schedule", "Alert if no backup succeeds for"),
+		).toBeEnabled();
+
+		expect(screen.getByText("pg_dump app")).toBeVisible();
+		expect(screen.getByText("notify.sh")).toBeVisible();
+		expect(screen.getByText("30m")).toBeVisible();
+		expect(screen.queryByRole("textbox", { name: "Command" })).toBeNull();
+		expect(screen.queryByRole("textbox", { name: "Script" })).toBeNull();
+		expect(
+			screen.queryByRole("button", { name: /Add .*-backup hook/ }),
+		).toBeNull();
+
+		await changeUploadRate(user);
+		await save(user);
+		await waitFor(() => expect(bodies).toHaveLength(1));
+		expect(bodies[0]).toStrictEqual(
+			stored({ ...GUARDED, limits: { uploadRate: "20MiB" } }),
+		);
+		expect(
+			await screen.findByText('Policy "nightly" saved.'),
+		).toBeInTheDocument();
+	});
+
+	it("removes the schedule of a policy with retention, and only that", async () => {
+		const user = await openAs("operator");
+		const bodies = mockUpdate();
+		const remove = () =>
+			screen.getByRole("button", { name: "Remove schedule" });
+
+		await user.click(remove());
+		expect(inGroup("Schedule", "Cron")).toHaveValue("");
+		expect(inGroup("Schedule", "Cron")).toBeDisabled();
+		expect(
+			screen.queryByRole("button", { name: "Remove schedule" }),
+		).toBeNull();
+		expect(screen.getByText(SCHEDULE_REASON)).toHaveFocus();
+
+		await user.click(screen.getByRole("button", { name: "Discard changes" }));
+		expect(inGroup("Schedule", "Cron")).toHaveValue("0 3 * * *");
+
+		await user.click(remove());
+		await save(user);
+		await waitFor(() => expect(bodies).toHaveLength(1));
+		const { schedule: _, ...kept } = GUARDED;
+		expect(bodies[0]).toStrictEqual(stored(kept));
+		expect(
+			(bodies[0] as { policy: BackupPolicy }).policy.spec,
+		).not.toHaveProperty("schedule");
+		expect(
+			await screen.findByText('Policy "nightly" saved.'),
+		).toBeInTheDocument();
+		expect(screen.queryByText(/Couldn't save the policy/)).toBeNull();
+	});
+
+	it("leaves the schedule open without retention", async () => {
+		const { retention: _, ...spec } = GUARDED;
+		await openAs("operator", spec);
+
+		expect(inGroup("Schedule", "Cron")).toBeEnabled();
+		expect(inGroup("Schedule", "Jitter")).toBeEnabled();
+		expect(screen.queryByText(SCHEDULE_REASON)).toBeNull();
+		expect(
+			screen.queryByRole("button", { name: "Remove schedule" }),
+		).toBeNull();
+		// Adding retention is still an administrator's.
+		expect(inGroup("Retention", "Keep last")).toBeDisabled();
+		expect(group("Retention")).toHaveAccessibleDescription(RETENTION_REASON);
+	});
+
+	it("keeps a missing schedule closed under retention, with nothing to remove", async () => {
+		await openAs("operator", { retention: { keepLast: 3 } });
+
+		expect(inGroup("Schedule", "Cron")).toBeDisabled();
+		expect(group("Schedule")).toHaveAccessibleDescription(SCHEDULE_REASON);
+		expect(
+			screen.queryByRole("button", { name: "Remove schedule" }),
+		).toBeNull();
+	});
+
+	it("shows the server refusal of a path change and keeps what was typed", async () => {
+		const user = await openAs("operator");
+		mockUpdate(() =>
+			apiError(403, "forbidden", "Changing paths needs snapshots:delete"),
+		);
+		const path = screen.getAllByRole("textbox", { name: "Paths" })[0];
+		await user.clear(path);
+		await user.type(path, "/srv");
+		await save(user);
+
+		expect(
+			await screen.findByText(/Changing paths needs snapshots:delete/),
+		).toBeInTheDocument();
+		expect(path).toHaveValue("/srv");
+	});
+
+	it("may edit the YAML and reads the refusal in the same place", async () => {
+		const user = await openAs("operator");
+		const bodies = mockUpdate(() =>
+			apiError(403, "forbidden", "Retention needs snapshots:delete"),
+		);
+		const field = await typeYaml(user, "kind: BackupPolicy\n");
+		expect(field).not.toHaveAttribute("readonly");
+		await save(user);
+
+		expect(
+			await screen.findByText(/Retention needs snapshots:delete/),
+		).toBeInTheDocument();
+		expect(bodies).toStrictEqual([
+			{ base_revision: 1, yaml: "kind: BackupPolicy\n" },
+		]);
+	});
+
+	it("hides the hooks section of a policy without hooks", async () => {
+		await openAs("operator", {});
+		expect(screen.queryByRole("button", { name: /^Hooks/ })).toBeNull();
+	});
+
+	it("offers to run, and to delete only without retention", async () => {
+		await openAs("operator");
+		expect(screen.getByRole("button", { name: "Run now" })).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+	});
+
+	it("offers to delete a policy without retention", async () => {
+		await openAs("operator", {});
+		expect(
+			screen.getByRole("button", { name: "More actions" }),
+		).toBeInTheDocument();
+	});
+
+	it("shows a refused delete in the dialog of the list", async () => {
+		useSignedIn({ role: "operator" });
+		mockPolicies([summary("nightly")]);
+		server.use(
+			http.delete("/api/v1/policies/nightly", () =>
+				apiError(403, "forbidden", "Deleting needs snapshots:delete"),
+			),
+		);
+		const user = userEvent.setup();
+		renderApp("/policies");
+
+		expect(
+			await screen.findByRole("link", { name: "Create policy" }),
+		).toBeInTheDocument();
+		await user.click(
+			await screen.findByRole("button", { name: "Actions for nightly" }),
+		);
+		await user.click(
+			await screen.findByRole("menuitem", { name: "Delete policy" }),
+		);
+		const dialog = await screen.findByRole("alertdialog");
+		await user.click(
+			within(dialog).getByRole("button", { name: "Delete policy" }),
+		);
+		expect(
+			await within(dialog).findByText("Deleting needs snapshots:delete"),
+		).toBeInTheDocument();
+	});
+});
+
+describe("Policy editor for a viewer", () => {
+	it("shows every field and lets none change", async () => {
+		await openAs("viewer");
+
+		const pane = group("Policy form");
+		const fields = [
+			"textbox",
+			"combobox",
+			"switch",
+			"checkbox",
+			"radio",
+		].flatMap((role) => within(pane).queryAllByRole(role));
+		expect(fields.length).toBeGreaterThan(10);
+		for (const field of fields) expect(field).toBeDisabled();
+		expect(inGroup("Schedule", "Cron")).toHaveValue("0 3 * * *");
+		expect(
+			screen.getByRole("textbox", { name: "Policy YAML" }),
+		).toHaveAttribute("readonly");
+		expect(screen.getByText("pg_dump app")).toBeVisible();
+
+		for (const name of [
+			"Save policy",
+			"Discard changes",
+			"Run now",
+			"More actions",
+			"Remove schedule",
+			/Add .*-backup hook/,
+			"Add label",
+			"Remove label",
+			"Add path",
+			"Remove path",
+		]) {
+			expect(screen.queryByRole("button", { name })).toBeNull();
+		}
+		expect(screen.queryByText(RETENTION_REASON)).toBeNull();
+		expect(screen.queryByText(SCHEDULE_REASON)).toBeNull();
+	});
+
+	it("can still open the retention preview", async () => {
+		const user = await openAs("viewer");
+		const show = await within(group("Retention")).findByRole("button", {
+			name: copy.policies.retention.preview.show,
+		});
+		expect(show).toBeEnabled();
+		await user.click(show);
+		expect(
+			await within(group("Retention")).findByRole("link", { name: "web-1" }),
+		).toBeVisible();
+	});
+
+	it("lists every picked host and database, past the first page", async () => {
+		const hosts = Array.from({ length: 12 }, (_, i) => `host-${i + 1}`);
+		server.use(
+			http.get("/api/v1/hosts", () =>
+				HttpResponse.json(
+					hosts.map((name) => ({
+						id: name,
+						hostname: name,
+						status: "online",
+						repository_id: "repo-1",
+						labels: [],
+					})),
+				),
+			),
+			http.post("/api/v1/policies/source-options", () =>
+				HttpResponse.json({
+					guests: [],
+					pools: [],
+					tags: [],
+					databases: Array.from({ length: 30 }, (_, i) => ({
+						name: `db-${i + 1}`,
+						hosts: ["host-1"],
+					})),
+					truncated_hosts: [],
+					unreachable_hosts: [],
+				}),
+			),
+		);
+		await openAs("viewer", {
+			selector: { matchLabels: {}, hosts },
+			source: { type: "postgres", databases: ["db-30"] },
+			paths: [],
+			exclude: [],
+		});
+
+		expect(
+			await screen.findByRole("checkbox", { name: "host-12" }),
+		).toBeChecked();
+		expect(
+			await screen.findByRole("checkbox", { name: "db-30" }),
+		).toBeChecked();
+	});
+
+	it("is offered no action in the list", async () => {
+		useSignedIn({ role: "viewer" });
+		mockPolicies([summary("nightly")]);
+		renderApp("/policies");
+
+		expect(
+			await screen.findByRole("link", { name: "Open nightly" }),
+		).toBeInTheDocument();
+		expect(screen.queryByRole("link", { name: "Create policy" })).toBeNull();
+		expect(
+			screen.queryByRole("button", { name: "Actions for nightly" }),
+		).toBeNull();
+	});
+
+	it("is not invited to create the first policy", async () => {
+		useSignedIn({ role: "viewer" });
+		mockPolicies([]);
+		renderApp("/policies");
+
+		expect(await screen.findByText("No policies yet")).toBeInTheDocument();
+		expect(screen.queryByRole("link", { name: "Create policy" })).toBeNull();
+	});
+
+	it("is refused the new policy page", async () => {
+		useSignedIn({ role: "viewer" });
+		const requests = mockValidate();
+		renderApp("/policies/new");
+
+		expect(
+			await screen.findByText(
+				"Your role does not include the policies:write scope.",
+			),
+		).toBeInTheDocument();
+		expect(screen.queryByRole("textbox")).toBeNull();
+		expect(requests).toHaveLength(0);
+	});
+});
+
+describe("Policy list without a repository", () => {
+	// An admin is sent to the first repository instead of this page.
+	it.each(["operator", "viewer"] as const)(
+		"offers a %s no way to the closed repository page",
+		async (role) => {
+			useSignedIn({ role, repositories: [] });
+			mockPolicies([]);
+			renderApp("/policies");
+
+			expect(
+				await screen.findByText("Policies back up into a repository."),
+			).toBeInTheDocument();
+			expect(screen.queryByRole("link", { name: "Add repository" })).toBeNull();
+		},
+	);
 });

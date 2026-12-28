@@ -17,7 +17,7 @@ import {
 	rollout,
 	wave,
 } from "@/test/agent-update";
-import { renderApp, useSignedIn } from "@/test/app";
+import { renderApp, type roleScopes, useSignedIn } from "@/test/app";
 import { server } from "@/test/server";
 
 const DAY = 86_400_000;
@@ -49,10 +49,11 @@ const outdated = (name: string, over: Partial<HostUpdate> = {}) =>
 async function openHosts(
 	hosts: Host[],
 	status: AgentUpdateStatus | (() => AgentUpdateStatus),
+	role?: keyof typeof roleScopes,
 ) {
 	server.use(http.get("/api/v1/hosts", () => HttpResponse.json(hosts)));
 	mockAgentUpdates(status);
-	useSignedIn({ info: { version: "0.2.0" } });
+	useSignedIn({ info: { version: "0.2.0" }, role });
 	const app = renderApp("/hosts");
 	await screen.findByRole("heading", { name: "Hosts" });
 	await screen.findByText(hosts[0].hostname);
@@ -231,6 +232,45 @@ describe("the target of a running update", () => {
 		);
 		expect(await screen.findByText("Updating to 0.2.0")).toBeInTheDocument();
 	});
+});
+
+describe.each(["viewer", "operator"] as const)("agent update as %s", (role) => {
+	it("tells about outdated agents without a button to update them", async () => {
+		await openHosts(fleet(), fleetStatus(), role);
+		expect(
+			await screen.findByText("2 agents run an older version."),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByRole("button", { name: "Update outdated agents" }),
+		).toBeNull();
+	});
+
+	it.each([
+		["running", ["Pause", "Cancel update"]],
+		["paused", ["Resume", "Cancel update"]],
+		["done", ["Dismiss"]],
+	] as const)(
+		"shows a %s update without its controls",
+		async (state, names) => {
+			await openHosts(
+				fleet(),
+				agentUpdateStatus([outdated("web-1")], {
+					rollout: rollout({ state }),
+				}),
+				role,
+			);
+			const card = await screen.findByRole("region", {
+				name: /Agent update to/,
+			});
+			for (const name of names) {
+				expect(within(card).queryByRole("button", { name })).toBeNull();
+			}
+			expect(within(card).queryAllByRole("button")).toEqual([]);
+			expect(
+				within(card).getByRole("link", { name: "Open update jobs" }),
+			).toBeInTheDocument();
+		},
+	);
 });
 
 describe("starting an agent update", () => {
@@ -761,6 +801,7 @@ describe("agent update on the host page", () => {
 		host: HostDetail,
 		update: Partial<HostUpdate>,
 		status: Partial<AgentUpdateStatus> = {},
+		role?: keyof typeof roleScopes,
 	) {
 		server.use(
 			http.get(`/api/v1/hosts/${host.id}`, () => HttpResponse.json(host)),
@@ -774,10 +815,19 @@ describe("agent update on the host page", () => {
 				status,
 			),
 		);
-		useSignedIn({ info: { version: "0.2.0" } });
+		useSignedIn({ info: { version: "0.2.0" }, role });
 		renderApp(`/hosts/${host.id}`);
 		await screen.findByText("Version");
 	}
+
+	it.each(["viewer", "operator"] as const)(
+		"does not offer %s the update",
+		async (role) => {
+			await openHost(detail(), { outdated: true, updatable: true }, {}, role);
+			expect(await screen.findByText("Outdated")).toBeInTheDocument();
+			expect(screen.queryByRole("button", { name: "Update agent" })).toBeNull();
+		},
+	);
 
 	it("updates one agent after confirming", async () => {
 		const bodies: unknown[] = [];
