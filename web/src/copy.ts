@@ -64,7 +64,11 @@ export const copy = {
 		repositories: "Repositories",
 		notifications: "Notifications",
 		tokens: "API tokens",
-		user: "User",
+		account: "Account",
+	},
+	noAccess: {
+		body: (scope: string) => `Your role does not include the ${scope} scope.`,
+		overview: "Go to Overview",
 	},
 	soon: "Soon",
 	brand: "Lodestore",

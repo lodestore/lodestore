@@ -137,7 +137,7 @@ export const notifications = {
 		chatId: "Enter a chat ID.",
 		slackUrl: "Enter a webhook URL starting with https://.",
 		webhookUrl: "Enter a URL starting with http:// or https://.",
-		recipients: "Enter a recipient or set an admin email in Settings, User.",
+		recipients: "Enter a recipient or set an admin email in Settings, Account.",
 		smtpHost: "Enter the SMTP host.",
 		port: "Enter a port from 1 to 65535.",
 		alertTypes: "Choose at least one alert type.",

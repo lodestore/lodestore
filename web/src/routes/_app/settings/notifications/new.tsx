@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { ScopeGate } from "@/components/no-access";
 import {
 	ChannelForm,
 	ChannelPageShell,
@@ -15,7 +16,9 @@ function NewChannelPage() {
 			crumb={copy.notifications.newBreadcrumb}
 			title={copy.notifications.newTitle}
 		>
-			<ChannelForm />
+			<ScopeGate scope="settings:read">
+				<ChannelForm />
+			</ScopeGate>
 		</ChannelPageShell>
 	);
 }

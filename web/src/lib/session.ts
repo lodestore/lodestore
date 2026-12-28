@@ -43,8 +43,12 @@ export function holds(session: SessionInfo | undefined, scope: AnyScope) {
 	return session?.scopes.includes(scope) ?? false;
 }
 
+export function useSession() {
+	return useQuery(sessionQuery).data;
+}
+
 export function useCan() {
-	const session = useQuery(sessionQuery).data;
+	const session = useSession();
 	return (scope: AnyScope) => holds(session, scope);
 }
 

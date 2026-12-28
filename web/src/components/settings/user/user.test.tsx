@@ -8,7 +8,11 @@ import { server } from "@/test/server";
 async function openUser() {
 	useSignedIn();
 	const app = renderApp("/settings/user");
-	await screen.findByRole("heading", { name: "User", level: 1, hidden: true });
+	await screen.findByRole("heading", {
+		name: "Account",
+		level: 1,
+		hidden: true,
+	});
 	return app;
 }
 
@@ -33,7 +37,7 @@ const emailInput = () => screen.findByLabelText("Email");
 const saveButton = () => screen.getByRole("button", { name: "Save email" });
 
 describe("user: account", () => {
-	it("shows the user tab", async () => {
+	it("shows the account tab", async () => {
 		mockAccount();
 		await openUser();
 		const tabs = screen.getByRole("tablist", { name: "Settings sections" });
@@ -44,11 +48,12 @@ describe("user: account", () => {
 			"Repositories",
 			"Notifications",
 			"API tokens",
-			"User",
+			"Account",
 		]);
 		expect(
-			screen.getByRole("tab", { name: "User", selected: true }),
+			screen.getByRole("tab", { name: "Account", selected: true }),
 		).toBeTruthy();
+		expect(screen.getByRole("heading", { name: "Profile" })).toBeTruthy();
 		expect(await screen.findByText("admin")).toBeTruthy();
 	});
 
@@ -261,11 +266,15 @@ describe("user: password", () => {
 	});
 });
 
+/** `owner=all` also lists a token of someone else, which must not be counted. */
 function mockTokens(expiries: (number | null)[]) {
 	server.use(
-		http.get("/api/v1/tokens", () =>
+		http.get("/api/v1/tokens", ({ request }) =>
 			HttpResponse.json(
-				expiries.map((expires_at, i) => ({
+				[
+					...expiries,
+					...(new URL(request.url).searchParams.has("owner") ? [null] : []),
+				].map((expires_at, i) => ({
 					id: `t${i}`,
 					name: `token-${i}`,
 					prefix: "lsk_a1b2c3",
@@ -367,7 +376,7 @@ describe("user: password revokes tokens", () => {
 		const user = userEvent.setup();
 		await openUser();
 		const box = await screen.findByRole("checkbox", {
-			name: "Revoke all API tokens (2)",
+			name: "Revoke my API tokens (2)",
 		});
 		expect(box).toBeChecked();
 		await fill(user, passwords);

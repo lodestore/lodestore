@@ -34,14 +34,17 @@ import {
 import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
-import { repositoriesQuery } from "@/lib/session";
+import { type AnyScope, repositoriesQuery, useCan } from "@/lib/session";
 import { useSignOut } from "@/lib/sign-out";
 
-const EXTRA_PAGES: typeof NAV_ITEMS = [
+type Page = (typeof NAV_ITEMS)[number] & { scope?: AnyScope };
+
+const EXTRA_PAGES: Page[] = [
 	{
 		label: copy.notifications.title,
 		to: "/settings/notifications",
 		icon: Bell,
+		scope: "settings:read",
 		group: copy.shell.groups.system,
 	},
 	{
@@ -186,6 +189,8 @@ function PaletteBody({
 }) {
 	const navigate = useNavigate();
 	const { setTheme } = useTheme();
+	const can = useCan();
+	const allowed = ({ scope }: { scope?: AnyScope }) => !scope || can(scope);
 	const [search, setSearch] = useState("");
 	const query = normalize(search);
 	const hostsResult = useQuery(getListHostsQueryOptions());
@@ -201,9 +206,12 @@ function PaletteBody({
 			void navigate(options);
 		});
 
-	const pages = [...NAV_ITEMS, ...EXTRA_PAGES].filter(({ label, pageLabel }) =>
-		[label, pageLabel].some((name) => normalize(name ?? "").includes(query)),
-	);
+	const allPages: Page[] = [...NAV_ITEMS, ...EXTRA_PAGES];
+	const pages = allPages
+		.filter(allowed)
+		.filter(({ label, pageLabel }) =>
+			[label, pageLabel].some((name) => normalize(name ?? "").includes(query)),
+		);
 	const hosts = matchHosts(hostsResult.data ?? [], query);
 	const repositories = (reposResult.data ?? [])
 		.filter(
@@ -222,6 +230,7 @@ function PaletteBody({
 				: copy.palette.freeUpSpaceIn(repo.name),
 		icon: Eraser,
 		keywords: copy.palette.cleanupKeywords,
+		scope: "snapshots:delete" as const,
 		run: go({
 			to: "/settings/repositories/$id",
 			params: { id: repo.id },
@@ -233,6 +242,7 @@ function PaletteBody({
 		icon: typeof Eraser;
 		keywords?: string;
 		always?: boolean;
+		scope?: AnyScope;
 		run: () => void;
 	}[] = [
 		{
@@ -250,6 +260,7 @@ function PaletteBody({
 		{
 			label: copy.palette.addHost,
 			icon: Server,
+			scope: "hosts:enroll",
 			run: noRepositories
 				? go({ to: "/welcome" })
 				: go({ to: "/hosts", search: { add: true } }),
@@ -257,21 +268,25 @@ function PaletteBody({
 		{
 			label: copy.palette.addRepository,
 			icon: Plus,
+			scope: "repos:write",
 			run: go({ to: "/settings/repositories/new" }),
 		},
 		{
 			label: copy.palette.createPolicy,
 			icon: ShieldCheck,
+			scope: "policies:write",
 			run: go({ to: "/policies/new" }),
 		},
 		{
 			label: copy.palette.createApiToken,
 			icon: KeyRound,
+			scope: "tokens:write",
 			run: go({ to: "/settings/tokens", search: { create: true } }),
 		},
 		{
 			label: copy.notifications.paletteAdd,
 			icon: BellPlus,
+			scope: "settings:write",
 			run: go({ to: "/settings/notifications/new" }),
 		},
 		{
@@ -292,13 +307,15 @@ function PaletteBody({
 		...cleanup,
 		{ label: copy.signOut, icon: LogOut, run: run(signOut) },
 	];
-	const actions = allActions.filter(
-		({ label, keywords, always }) =>
-			always ||
-			normalize(label).includes(query) ||
-			(query !== "" &&
-				(keywords ?? "").split(" ").some((word) => word.startsWith(query))),
-	);
+	const actions = allActions
+		.filter(allowed)
+		.filter(
+			({ label, keywords, always }) =>
+				always ||
+				normalize(label).includes(query) ||
+				(query !== "" &&
+					(keywords ?? "").split(" ").some((word) => word.startsWith(query))),
+		);
 
 	const pending = hostsResult.isPending || reposResult.isPending;
 

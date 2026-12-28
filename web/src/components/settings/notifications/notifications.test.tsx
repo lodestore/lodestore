@@ -22,7 +22,7 @@ describe("notifications: tabs and list", () => {
 		const tabs = screen.getByRole("tablist", { name: "Settings sections" });
 		expect(
 			Array.from(tabs.querySelectorAll("a")).map((a) => a.textContent),
-		).toEqual(["Repositories", "Notifications", "API tokens", "User"]);
+		).toEqual(["Repositories", "Notifications", "API tokens", "Account"]);
 		expect(
 			within(tabs).getByRole("tab", { name: "Notifications" }),
 		).toHaveAttribute("aria-selected", "true");
@@ -194,7 +194,7 @@ describe("notifications: channel types", () => {
 		await user.click(screen.getByRole("button", { name: "Save channel" }));
 		expect(
 			screen.getByText(
-				"Enter a recipient or set an admin email in Settings, User.",
+				"Enter a recipient or set an admin email in Settings, Account.",
 			),
 		).toBeInTheDocument();
 		expect(screen.getByText("Enter the SMTP host.")).toBeInTheDocument();

@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useGetChannel } from "@/api/gen/endpoints";
+import { ScopeGate } from "@/components/no-access";
 import {
 	BackToNotifications,
 	ChannelForm,
@@ -16,6 +17,7 @@ import {
 } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 export const Route = createFileRoute("/_app/settings/notifications/$id")({
 	component: ChannelPage,
@@ -23,7 +25,10 @@ export const Route = createFileRoute("/_app/settings/notifications/$id")({
 
 function ChannelPage() {
 	const { id } = Route.useParams();
-	const query = useGetChannel(id);
+	const can = useCan();
+	const query = useGetChannel(id, {
+		query: { enabled: can("settings:read") },
+	});
 	const channel = query.data;
 	const title = channel?.name ?? copy.notifications.title;
 
@@ -47,26 +52,32 @@ function ChannelPage() {
 
 	return (
 		<ChannelPageShell crumb={title} title={title}>
-			{query.isError ? (
-				<Alert variant="destructive" role="alert">
-					<AlertDescription className="flex items-center justify-between gap-4">
-						{copy.notifications.form.loadFailed}
-						<Button variant="outline" size="sm" onClick={() => query.refetch()}>
-							{copy.errors.retry}
-						</Button>
-					</AlertDescription>
-				</Alert>
-			) : channel?.source === "config" ? (
-				<ConfigChannelView channel={channel} />
-			) : channel ? (
-				<ChannelForm key={channel.id} channel={channel} />
-			) : (
-				<div className="flex flex-col gap-6" data-testid="form-skeleton">
-					<Skeleton className="h-10 w-full" />
-					<Skeleton className="h-10 w-full" />
-					<Skeleton className="h-10 w-full" />
-				</div>
-			)}
+			<ScopeGate scope="settings:read">
+				{query.isError ? (
+					<Alert variant="destructive" role="alert">
+						<AlertDescription className="flex items-center justify-between gap-4">
+							{copy.notifications.form.loadFailed}
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => query.refetch()}
+							>
+								{copy.errors.retry}
+							</Button>
+						</AlertDescription>
+					</Alert>
+				) : channel?.source === "config" ? (
+					<ConfigChannelView channel={channel} />
+				) : channel ? (
+					<ChannelForm key={channel.id} channel={channel} />
+				) : (
+					<div className="flex flex-col gap-6" data-testid="form-skeleton">
+						<Skeleton className="h-10 w-full" />
+						<Skeleton className="h-10 w-full" />
+						<Skeleton className="h-10 w-full" />
+					</div>
+				)}
+			</ScopeGate>
 		</ChannelPageShell>
 	);
 }

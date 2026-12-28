@@ -2,6 +2,7 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 
 function activeTab(pathname: string) {
 	if (pathname.startsWith("/settings/user")) return "user";
@@ -13,6 +14,7 @@ function activeTab(pathname: string) {
 export function SettingsNav() {
 	const pathname = useRouterState({ select: (s) => s.location.pathname });
 	const current = activeTab(pathname);
+	const can = useCan();
 	const list = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
@@ -38,20 +40,22 @@ export function SettingsNav() {
 						{copy.settingsNav.repositories}
 					</Link>
 				</TabsTrigger>
-				<TabsTrigger
-					value="notifications"
-					asChild
-					className="after:bg-primary-strong"
-				>
-					<Link to="/settings/notifications">
-						{copy.settingsNav.notifications}
-					</Link>
-				</TabsTrigger>
+				{can("settings:read") && (
+					<TabsTrigger
+						value="notifications"
+						asChild
+						className="after:bg-primary-strong"
+					>
+						<Link to="/settings/notifications">
+							{copy.settingsNav.notifications}
+						</Link>
+					</TabsTrigger>
+				)}
 				<TabsTrigger value="tokens" asChild className="after:bg-primary-strong">
 					<Link to="/settings/tokens">{copy.settingsNav.tokens}</Link>
 				</TabsTrigger>
 				<TabsTrigger value="user" asChild className="after:bg-primary-strong">
-					<Link to="/settings/user">{copy.settingsNav.user}</Link>
+					<Link to="/settings/user">{copy.settingsNav.account}</Link>
 				</TabsTrigger>
 			</TabsList>
 		</Tabs>
