@@ -26,7 +26,7 @@ export const overview = {
 	retry: "Retry loading",
 	empty: {
 		heading: "No hosts yet",
-		body: "Add a host to start backing it up. The fleet overview appears here once a host reports in.",
+		body: "The fleet overview appears here once a host reports in.",
 		action: "Add host",
 	},
 	status: {

@@ -401,7 +401,7 @@ describe("Hosts table", () => {
 		await openHosts();
 		expect(await screen.findByText("No hosts yet")).toBeInTheDocument();
 		expect(
-			screen.getByText(/Add a host to start protecting it/),
+			screen.getByText(/Hosts appear here once their agent enrolls/),
 		).toBeInTheDocument();
 		expect(screen.getAllByRole("button", { name: "Add host" })).toHaveLength(2);
 	});

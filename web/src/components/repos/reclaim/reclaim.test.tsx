@@ -39,7 +39,7 @@ describe("free up space card", () => {
 		).toBeInTheDocument();
 		expect(
 			view.getByText(
-				"No report yet. Run a dry run to see how much space cleanup would free.",
+				"No report yet. A dry run shows how much space cleanup would free.",
 			),
 		).toBeInTheDocument();
 	});

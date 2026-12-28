@@ -28,7 +28,7 @@ export const gc = {
 		offLine: "Nothing is deleted from this repository.",
 		idle: "Idle",
 		nextRun: ["Next run ", "."],
-		noSchedule: "No schedule. Run it by hand.",
+		noSchedule: "No schedule. Cleanup runs only when started by hand.",
 		aborted: ["The last cycle was aborted ", ". Nothing was deleted."],
 		dryRunTitle: "Dry run in progress",
 		alsoDryRun: "A dry run is also in progress.",
@@ -59,14 +59,14 @@ export const gc = {
 		title: "Cleanup stopped",
 		body: (reason: string) =>
 			`Nothing was deleted. ${sentence(reason)}`.trimEnd(),
-		hint: "Fix the cause, then run a dry run to check.",
+		hint: "After the cause is fixed, a dry run checks it.",
 		titleAfterDelete: "Cleanup stopped while deleting",
 		bodyAfterDelete: (reason: string) =>
 			`${sentence(reason)}It continues where it stopped, on the next run or when the server retries it. Nothing a snapshot needs was removed.`,
 	},
 	markers: {
 		title: "Deletion is waiting for a backup that did not finish",
-		body: "Cleanup does not delete anything until these backups finish or you unlock them.",
+		body: "Cleanup does not delete anything until these backups finish or their markers are unlocked.",
 		source: " · lode backup",
 		started: " · started ",
 		unknownHost: "Unknown host",
@@ -88,7 +88,7 @@ export const gc = {
 				? "Cleanup is stopped: 1 snapshot cannot be read"
 				: `Cleanup is stopped: ${n} snapshots cannot be read`,
 		description:
-			"Each one was found in storage but does not open or points to data that is missing. Nothing is deleted until you review them.",
+			"Each one was found in storage but does not open or points to data that is missing. Nothing is deleted until they are reviewed.",
 		more: (n: number) => `and ${n} more`,
 		list: "Snapshots",
 		bound:
@@ -147,8 +147,7 @@ export const gc = {
 	report: {
 		lastCleanup: "Last cleanup",
 		lastDryRun: "Last dry run",
-		empty:
-			"No report yet. Run a dry run to see how much space cleanup would free.",
+		empty: "No report yet. A dry run shows how much space cleanup would free.",
 		freed: (size: string) => `Freed ${size}.`,
 		nothingFreed: "Nothing was freed.",
 		wouldFree: (size: string) => `Would free ${size}.`,

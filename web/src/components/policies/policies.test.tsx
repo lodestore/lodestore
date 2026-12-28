@@ -1023,7 +1023,7 @@ describe("Matching hosts", () => {
 
 		expect(
 			await screen.findByText(
-				"No hosts match yet. Check the labels, or add a label to a host.",
+				"No hosts match yet. A host needs all of these labels.",
 			),
 		).toBeInTheDocument();
 	});
@@ -1365,9 +1365,7 @@ describe("Policies list", () => {
 		render(<RouterProvider router={router} />);
 
 		expect(
-			await screen.findByText(
-				"Policies back up into a repository. Add one first.",
-			),
+			await screen.findByText("Policies back up into a repository."),
 		).toBeInTheDocument();
 		expect(
 			screen.getByRole("link", { name: "Add repository" }),
@@ -4232,6 +4230,10 @@ describe("Policy editor for a viewer", () => {
 			"More actions",
 			"Remove schedule",
 			/Add .*-backup hook/,
+			"Add label",
+			"Remove label",
+			"Add path",
+			"Remove path",
 		]) {
 			expect(screen.queryByRole("button", { name })).toBeNull();
 		}
@@ -4342,9 +4344,7 @@ describe("Policy list without a repository", () => {
 			renderApp("/policies");
 
 			expect(
-				await screen.findByText(
-					"Policies back up into a repository. Add one first.",
-				),
+				await screen.findByText("Policies back up into a repository."),
 			).toBeInTheDocument();
 			expect(screen.queryByRole("link", { name: "Add repository" })).toBeNull();
 		},

@@ -22,14 +22,7 @@ function NewRepository() {
 		return <RepositoryWizard mode="settings" step={step} />;
 	}
 	return (
-		<WizardLayout
-			mode="settings"
-			steps={copy.wizard.steps.slice(0, 4).map((title, i) => ({
-				title,
-				description: copy.wizard.stepDescriptions[i],
-			}))}
-			current={0}
-		>
+		<WizardLayout mode="settings">
 			<div className="flex flex-col gap-8">
 				<h1 data-page-title className="text-2xl font-semibold outline-none">
 					{copy.wizard.newTitle}

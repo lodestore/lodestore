@@ -856,6 +856,10 @@ describe("File browser by role", { timeout: 30_000 }, () => {
 		expect(within(browser).queryAllByRole("checkbox")).toHaveLength(0);
 		expect(within(browser).queryByText(/Select files or folders/)).toBeNull();
 		expect(screen.queryByText("1 item selected")).toBeNull();
+		// The file the link pointed at is marked without being selected.
+		expect(
+			within(browser).getByRole("row", { name: /readme\.txt/ }),
+		).toHaveAttribute("aria-current", "true");
 
 		await user.type(within(browser).getByRole("searchbox"), "found");
 		expect(await within(browser).findByText("found.txt")).toBeVisible();

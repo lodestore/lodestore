@@ -930,7 +930,8 @@ function PathRow({
 	error?: string;
 	errorId: string;
 	onChange: (path: string) => void;
-	onRemove: () => void;
+	/** Absent in a read-only form. */
+	onRemove?: () => void;
 }) {
 	const shown = path !== "" ? error : undefined;
 	return (
@@ -947,15 +948,17 @@ function PathRow({
 					value={path}
 					onChange={(e) => onChange(e.target.value)}
 				/>
-				<Button
-					type="button"
-					variant="outline"
-					size="icon"
-					aria-label={removeLabel}
-					onClick={onRemove}
-				>
-					<X aria-hidden />
-				</Button>
+				{onRemove && (
+					<Button
+						type="button"
+						variant="outline"
+						size="icon"
+						aria-label={removeLabel}
+						onClick={onRemove}
+					>
+						<X aria-hidden />
+					</Button>
+				)}
 			</div>
 			<ErrorText id={errorId} message={shown} />
 		</div>
@@ -1150,6 +1153,7 @@ export function PolicyForm({
 								<FieldDescription>{form.hostsHelper}</FieldDescription>
 								<LabelsEditor
 									value={draft.labels}
+									readOnly={readOnly}
 									onChange={(labels) =>
 										set({ labels: labels.length > 0 ? labels : [BLANK_LABEL] })
 									}
@@ -1254,8 +1258,13 @@ export function PolicyForm({
 												paths: draft.paths.map((p, j) => (j === i ? next : p)),
 											})
 										}
-										onRemove={() =>
-											set({ paths: draft.paths.filter((_, j) => j !== i) })
+										onRemove={
+											readOnly
+												? undefined
+												: () =>
+														set({
+															paths: draft.paths.filter((_, j) => j !== i),
+														})
 										}
 									/>
 								))}
@@ -1263,16 +1272,18 @@ export function PolicyForm({
 									id={`${repoId}-paths-error`}
 									message={problems.get("spec.paths")}
 								/>
-								<Button
-									type="button"
-									variant="outline"
-									size="sm"
-									className="self-start"
-									onClick={() => set({ paths: [...draft.paths, ""] })}
-								>
-									<Plus aria-hidden />
-									{form.addPath}
-								</Button>
+								{!readOnly && (
+									<Button
+										type="button"
+										variant="outline"
+										size="sm"
+										className="self-start"
+										onClick={() => set({ paths: [...draft.paths, ""] })}
+									>
+										<Plus aria-hidden />
+										{form.addPath}
+									</Button>
+								)}
 							</FieldSet>
 
 							<RowField

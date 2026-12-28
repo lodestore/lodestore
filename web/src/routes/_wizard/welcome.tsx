@@ -29,14 +29,7 @@ function Welcome() {
 		return <RepositoryWizard mode="welcome" step={step} />;
 	}
 	return (
-		<WizardLayout
-			mode="welcome"
-			steps={copy.wizard.steps.map((title, i) => ({
-				title,
-				description: copy.wizard.stepDescriptions[i],
-			}))}
-			current={0}
-		>
+		<WizardLayout mode="welcome">
 			<div className="flex flex-col gap-8">
 				<h1 data-page-title className="text-2xl font-semibold outline-none">
 					{copy.wizard.title}

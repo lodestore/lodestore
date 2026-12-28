@@ -227,6 +227,7 @@ export function FileBrowser({
 						selection={selection}
 						complete={rows !== undefined && rows.length === total}
 						volumes={volumes}
+						shown={preselect && absolutePath(pathParts(preselect))}
 						onOpen={open}
 					/>
 					{rows?.length === 0 && (

@@ -1,6 +1,6 @@
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
 import { File, FileQuestion, Folder, Link as LinkIcon } from "lucide-react";
-import { memo, useCallback, useRef } from "react";
+import { memo, useCallback, useEffect, useRef } from "react";
 import {
 	getListSnapshotEntriesQueryKey,
 	listSnapshotEntries,
@@ -220,6 +220,7 @@ const EntryRowView = memo(function EntryRowView({
 	selectable,
 	selected,
 	includedWith,
+	shown,
 	onToggle,
 	onOpen,
 }: {
@@ -227,15 +228,22 @@ const EntryRowView = memo(function EntryRowView({
 	volume?: string;
 	selectable: boolean;
 	selected: boolean;
+	shown: boolean;
 	includedWith?: string;
 	onToggle: (row: EntryRow, range: boolean) => void;
 	onOpen: (pathB64: string) => void;
 }) {
 	const { entry } = row;
+	const element = useRef<HTMLTableRowElement>(null);
+	useEffect(() => {
+		if (shown) element.current?.scrollIntoView?.({ block: "center" });
+	}, [shown]);
 	return (
 		<TableRow
+			ref={element}
 			className="h-12 data-[state=selected]:bg-primary-subtle"
-			data-state={selected ? "selected" : undefined}
+			data-state={selected || shown ? "selected" : undefined}
+			aria-current={shown || undefined}
 		>
 			{selectable && (
 				<TableCell className="w-10 pl-4">
@@ -313,9 +321,12 @@ export function EntriesTable({
 	selection,
 	complete,
 	volumes,
+	shown,
 	onOpen,
 }: {
 	complete?: boolean;
+	/** Path of the file a link pointed at, marked for a role that cannot select it. */
+	shown?: string;
 	/** Mount point of a container volume by the key it has in the config, such as `mp0`. */
 	volumes?: Map<string, string>;
 	rows: EntryRow[] | undefined;
@@ -425,6 +436,8 @@ export function EntriesTable({
 									cover !== undefined || selection.items.has(row.pathB64)
 								}
 								includedWith={cover?.display}
+								// shortcut: a file past the loaded pages is not marked; page to it when folders that large matter.
+								shown={!selectable && row.pathB64 === shown}
 								onToggle={onToggle}
 								onOpen={onOpen}
 							/>

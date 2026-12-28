@@ -4,8 +4,7 @@ export const jobs = {
 	title: "Jobs",
 	breadcrumbRoot: "Jobs",
 	emptyHeading: "No jobs yet",
-	emptyBody:
-		"Jobs appear here when a policy runs on a host. Create a policy and choose Run now.",
+	emptyBody: "Jobs appear here when a policy runs on a host.",
 	filteredEmptyHeading: "No jobs match these filters",
 	clearFilters: "Clear filters",
 	searchPlaceholder: "Search by host",

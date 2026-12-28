@@ -756,6 +756,8 @@ describe("repository screens by role", () => {
 			expect(router.state.location.href).toBe(path);
 			expect(screen.getByRole("heading", { level: 1 })).toBeInTheDocument();
 			expect(screen.queryByRole("button")).toBeNull();
+			expect(screen.queryByRole("progressbar")).toBeNull();
+			expect(screen.queryByText(/Step 1 of/)).toBeNull();
 			await waitFor(() => expect(queryClient.isFetching()).toBe(0));
 			expect(presetCalls).toBe(0);
 		},

@@ -3,11 +3,11 @@ import type { UserRole } from "@/api/gen/model";
 const roles: Record<UserRole, [name: string, gives: string]> = {
 	admin: [
 		"an administrator",
-		"Everything, including users, repositories and deleting snapshots.",
+		"You can do everything, including managing users and repositories and deleting snapshots.",
 	],
 	operator: [
 		"an operator",
-		"Runs backups, changes policies that keep all snapshots, and restores next to live data.",
+		"You can run backups, change policies that keep all snapshots, and restore next to live data.",
 	],
 	viewer: [
 		"a viewer",
