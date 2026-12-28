@@ -487,7 +487,7 @@ async fn channels_api_field_errors() {
         assert!(has(
             &e,
             "settings.recipients",
-            "Enter a recipient or set an admin email in Settings, User."
+            "Enter a recipient or set an admin email in Settings, Account."
         ));
         assert!(e.iter().any(|(p, _)| p == "settings.from"));
         let email = json!({ "type": "email", "name": "mail",
@@ -693,7 +693,7 @@ async fn channels_api_email_default_recipient() {
     use lodestore_server::notify::email::build_for;
     use lodestore_server::notify::message::test_message;
 
-    const NO_RECIPIENT: &str = "Enter a recipient or set an admin email in Settings, User.";
+    const NO_RECIPIENT: &str = "Enter a recipient or set an admin email in Settings, Account.";
     for backend in backends() {
         let ts = TestServer::start(&backend).await;
         let rest = Rest::new(&ts).await;

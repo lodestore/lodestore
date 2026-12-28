@@ -44,7 +44,7 @@ fn mailbox(address: &str) -> Result<Mailbox, DeliveryError> {
         .map_err(|_| DeliveryError::new(format!("The address {address} is not valid.")))
 }
 
-pub const NO_RECIPIENT: &str = "Enter a recipient or set an admin email in Settings, User.";
+pub const NO_RECIPIENT: &str = "Enter a recipient or set an admin email in Settings, Account.";
 
 fn subject(message: &Message) -> String {
     match message.kind {
@@ -328,7 +328,7 @@ mod tests {
         };
         assert_eq!(
             build(&none, &firing).unwrap_err().to_string(),
-            "Enter a recipient or set an admin email in Settings, User."
+            "Enter a recipient or set an admin email in Settings, Account."
         );
     }
 
