@@ -76,6 +76,8 @@ export const roleScopes = {
 		"tokens:write",
 		"hosts:enroll",
 		"restore:preview",
+		"users:read",
+		"users:write",
 	],
 	operator: [
 		...viewerScopes,

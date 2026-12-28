@@ -36,6 +36,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
 import { copyText } from "@/lib/clipboard";
+import { useCan } from "@/lib/session";
 
 const text = copy.tokens;
 const SCOPES = Object.values(Scope);
@@ -115,6 +116,17 @@ function CreateTokenBody({
 }) {
 	const id = useId();
 	const queryClient = useQueryClient();
+	const can = useCan();
+	const offered = SCOPES.filter(can);
+	const hint = [
+		can("policies:write") && text.dialog.policiesHint,
+		can("snapshots:delete") &&
+			can("hooks:write") &&
+			text.dialog.retentionHooksHint,
+		can("metrics:read") && text.dialog.prometheusHint,
+	]
+		.filter(Boolean)
+		.join(" ");
 	const create = useCreateToken({ mutation: { gcTime: 0 } });
 	const [name, setName] = useState("");
 	const [picked, setPicked] = useState<ReadonlySet<Scope>>(new Set());
@@ -194,7 +206,7 @@ function CreateTokenBody({
 			>
 				<Label id={`${id}-scopes`}>{text.dialog.permissions}</Label>
 				<div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-					{SCOPES.map((scope) => (
+					{offered.map((scope) => (
 						<div
 							key={scope}
 							className="flex min-h-10 min-w-0 flex-wrap items-center gap-x-2"
@@ -257,9 +269,7 @@ function CreateTokenBody({
 				{scopesError && (
 					<FieldMessage id={`${id}-scopes-error`}>{scopesError}</FieldMessage>
 				)}
-				<p className="text-sm text-muted-foreground">
-					{text.dialog.scopesHint}
-				</p>
+				{hint && <p className="text-sm text-muted-foreground">{hint}</p>}
 			</div>
 
 			<Collapsible className="flex flex-col gap-4">

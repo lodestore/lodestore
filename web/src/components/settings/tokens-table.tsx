@@ -1,4 +1,4 @@
-import { Clock, MoreHorizontal, TriangleAlert } from "lucide-react";
+import { Ban, Clock, MoreHorizontal, TriangleAlert } from "lucide-react";
 import type { ApiTokenItem } from "@/api/gen/model";
 import { Illustration } from "@/components/brand/illustration";
 import { formatRelative, RelativeTime } from "@/components/relative-time";
@@ -70,15 +70,36 @@ function Truncated({
 	);
 }
 
-function ScopeChips({ token }: { token: ApiTokenItem }) {
-	const rest = token.scopes.slice(MAX_CHIPS);
+/** What the owner can no longer do with a token that is not revoked. */
+function lostBy(token: ApiTokenItem) {
+	const live = token.revoked_at == null;
+	const disabled = live && token.owner?.disabled === true;
+	const dead =
+		live && token.owner && !disabled
+			? token.scopes.filter((s) => !token.effective_scopes.includes(s))
+			: [];
+	return { disabled, dead };
+}
+
+function Mark({ children }: { children: string }) {
+	return (
+		<span className="flex max-w-72 items-start gap-1 text-sm whitespace-normal text-muted-foreground">
+			<Ban aria-hidden className="mt-1 size-4 shrink-0" />
+			{children}
+		</span>
+	);
+}
+
+function ScopeChips({ scopes }: { scopes: string[] }) {
+	if (scopes.length === 0) return null;
+	const rest = scopes.slice(MAX_CHIPS);
 	return (
 		<div
 			role="group"
-			aria-label={text.scopesAria(token.scopes.join(", "))}
-			className="flex items-center gap-1"
+			aria-label={text.scopesAria(scopes.join(", "))}
+			className="flex flex-wrap items-center gap-1"
 		>
-			{token.scopes.slice(0, MAX_CHIPS).map((scope) => (
+			{scopes.slice(0, MAX_CHIPS).map((scope) => (
 				<Badge
 					key={scope}
 					variant="outline"
@@ -162,13 +183,18 @@ function expiryOf(token: ApiTokenItem, now: Date) {
 	};
 }
 
-function SkeletonRows() {
+function SkeletonRows({ all }: { all: boolean }) {
 	return Array.from({ length: 5 }, (_, i) => (
 		<TableRow key={i} aria-hidden data-testid="skeleton-row" className="h-16">
 			<TableCell className="px-4">
 				<Skeleton className="h-5 w-40" />
 				<Skeleton className="mt-2 h-4 w-24" />
 			</TableCell>
+			{all && (
+				<TableCell className={cn("px-4", SHOW_DETAIL)}>
+					<Skeleton className="h-5 w-24" />
+				</TableCell>
+			)}
 			<TableCell className={cn("px-4", SHOW_DETAIL)}>
 				<Skeleton className="h-6 w-48" />
 			</TableCell>
@@ -218,6 +244,42 @@ function RowActions({
 	);
 }
 
+function Segmented({
+	label,
+	value,
+	options,
+	onChange,
+}: {
+	label: string;
+	value: string;
+	options: [value: string, label: string][];
+	onChange: (value: string) => void;
+}) {
+	return (
+		<ToggleGroup
+			type="single"
+			variant="outline"
+			size="lg"
+			spacing={0}
+			aria-label={label}
+			value={value}
+			onValueChange={(next) => {
+				if (next) onChange(next);
+			}}
+		>
+			{options.map(([option, name]) => (
+				<ToggleGroupItem
+					key={option}
+					value={option}
+					className="px-4 data-[state=on]:bg-primary-subtle data-[state=on]:text-primary-strong"
+				>
+					{name}
+				</ToggleGroupItem>
+			))}
+		</ToggleGroup>
+	);
+}
+
 function EmptyTokens({
 	filter,
 	onCreate,
@@ -256,6 +318,8 @@ function EmptyTokens({
 export function TokensTable({
 	tokens,
 	filter,
+	all,
+	onAllChange,
 	isError,
 	onFilterChange,
 	onRetry,
@@ -264,6 +328,9 @@ export function TokensTable({
 }: {
 	tokens?: ApiTokenItem[];
 	filter: TokenFilter;
+	/** Every user's tokens, with their owners. */
+	all: boolean;
+	onAllChange?: (all: boolean) => void;
 	isError: boolean;
 	onFilterChange: (filter: TokenFilter) => void;
 	onRetry: () => void;
@@ -273,32 +340,32 @@ export function TokensTable({
 	const now = new Date();
 	return (
 		<div className="flex flex-col gap-4">
-			<div className="flex justify-end">
-				<ToggleGroup
-					type="single"
-					variant="outline"
-					size="lg"
-					spacing={0}
-					aria-label={text.filterLabel}
+			<div
+				className={cn(
+					"flex flex-wrap gap-4",
+					onAllChange ? "justify-between" : "justify-end",
+				)}
+			>
+				{onAllChange && (
+					<Segmented
+						label={text.ownerFilterLabel}
+						value={all ? "all" : "mine"}
+						options={[
+							["mine", text.ownerMine],
+							["all", text.ownerAll],
+						]}
+						onChange={(value) => onAllChange(value === "all")}
+					/>
+				)}
+				<Segmented
+					label={text.filterLabel}
 					value={filter}
-					onValueChange={(value) => {
-						if (value === "active" || value === "revoked")
-							onFilterChange(value);
-					}}
-				>
-					<ToggleGroupItem
-						value="active"
-						className="px-4 data-[state=on]:bg-primary-subtle data-[state=on]:text-primary-strong"
-					>
-						{text.filterActive}
-					</ToggleGroupItem>
-					<ToggleGroupItem
-						value="revoked"
-						className="px-4 data-[state=on]:bg-primary-subtle data-[state=on]:text-primary-strong"
-					>
-						{text.filterRevoked}
-					</ToggleGroupItem>
-				</ToggleGroup>
+					options={[
+						["active", text.filterActive],
+						["revoked", text.filterRevoked],
+					]}
+					onChange={(value) => onFilterChange(value as TokenFilter)}
+				/>
 			</div>
 			{isError && (
 				<Alert variant="destructive" role="alert">
@@ -324,6 +391,11 @@ export function TokensTable({
 						<TableHeader className="bg-muted">
 							<TableRow>
 								<TableHead className="px-4">{text.columns.name}</TableHead>
+								{all && (
+									<TableHead className={cn("px-4", SHOW_DETAIL)}>
+										{text.columns.owner}
+									</TableHead>
+								)}
 								<TableHead className={cn("px-4", SHOW_DETAIL)}>
 									{text.columns.scopes}
 								</TableHead>
@@ -340,7 +412,7 @@ export function TokensTable({
 						</TableHeader>
 						<TableBody>
 							{tokens === undefined ? (
-								<SkeletonRows />
+								<SkeletonRows all={all} />
 							) : (
 								tokens.map((token) => {
 									const expiry = expiryOf(token, now);
@@ -348,6 +420,15 @@ export function TokensTable({
 										token.revoked_at != null ||
 										(token.expires_at != null &&
 											token.expires_at <= now.getTime());
+									const { disabled, dead } = lostBy(token);
+									const ownerName = token.owner?.username ?? text.deletedUser;
+									const role = token.owner?.role;
+									const deadMark = dead.length > 0 && (
+										<Mark>{text.notInRole(dead.join(", "))}</Mark>
+									);
+									const disabledMark = disabled && (
+										<Mark>{text.ownerDisabled}</Mark>
+									);
 									return (
 										<TableRow
 											key={token.id}
@@ -366,15 +447,39 @@ export function TokensTable({
 												<div className="hidden font-mono text-sm text-muted-foreground @min-[640px]:block">
 													{token.prefix}…
 												</div>
-												<div className="text-sm text-muted-foreground @min-[640px]:hidden">
+												<div className="text-sm whitespace-normal text-muted-foreground @min-[640px]:hidden">
+													{all && `${ownerName} · `}
 													{text.compactSummary(
 														token.scopes.length,
 														expiry.compact,
 													)}
 												</div>
+												<div className="@min-[640px]:hidden">
+													{disabledMark}
+													{deadMark}
+												</div>
 											</TableCell>
+											{all && (
+												<TableCell className={cn("px-4", SHOW_DETAIL)}>
+													<Truncated value={ownerName} className="max-w-40" />
+													{disabledMark ||
+														(role && (
+															<div className="text-muted-foreground">
+																{copy.user.roles[role]}
+															</div>
+														))}
+												</TableCell>
+											)}
 											<TableCell className={cn("px-4", SHOW_DETAIL)}>
-												<ScopeChips token={token} />
+												<div className="flex flex-col items-start gap-1">
+													<ScopeChips
+														scopes={token.scopes.filter(
+															(s) => !dead.includes(s),
+														)}
+													/>
+													{deadMark}
+													{!all && disabledMark}
+												</div>
 											</TableCell>
 											<TableCell className={cn("px-4", SHOW_DETAIL)}>
 												{expiry.cell}

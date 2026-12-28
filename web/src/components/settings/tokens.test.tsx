@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import type { ApiTokenItem } from "@/api/gen/model";
-import { renderApp, useSignedIn } from "@/test/app";
+import { renderApp, roleScopes, useSignedIn } from "@/test/app";
 import { server } from "@/test/server";
 
 const DAY = 86_400_000;
@@ -18,7 +18,7 @@ function makeToken(
 		name,
 		prefix: "lsk_a1b2c3",
 		scopes: ["policies:read"],
-		effective_scopes: ["policies:read"],
+		effective_scopes: over.scopes ?? ["policies:read"],
 		created_at: Date.now() - DAY,
 		created_by: "admin",
 		expires_at: Date.now() + 60 * DAY,
@@ -28,14 +28,23 @@ function makeToken(
 	};
 }
 
-function mockTokens(initial: ApiTokenItem[]) {
+/** `others` are listed only with `owner=all`. */
+function mockTokens(initial: ApiTokenItem[], others: ApiTokenItem[] = []) {
 	let items = initial;
-	const calls = { revoked: [] as string[], created: [] as unknown[] };
+	let foreign = others;
+	const calls = {
+		revoked: [] as string[],
+		created: [] as unknown[],
+		owners: [] as (string | null)[],
+	};
 	server.use(
 		http.get("/api/v1/tokens", ({ request }) => {
-			const state = new URL(request.url).searchParams.get("state");
+			const query = new URL(request.url).searchParams;
+			const state = query.get("state");
+			calls.owners.push(query.get("owner"));
+			const listed = query.has("owner") ? [...items, ...foreign] : items;
 			return HttpResponse.json(
-				items.filter((t) =>
+				listed.filter((t) =>
 					state === "revoked" ? t.revoked_at != null : t.revoked_at == null,
 				),
 			);
@@ -52,17 +61,21 @@ function mockTokens(initial: ApiTokenItem[]) {
 		}),
 		http.post("/api/v1/tokens/:id/revoke", ({ params }) => {
 			calls.revoked.push(String(params.id));
-			items = items.map((t) =>
-				t.id === params.id ? { ...t, revoked_at: Date.now() } : t,
-			);
+			const revoke = (t: ApiTokenItem) =>
+				t.id === params.id ? { ...t, revoked_at: Date.now() } : t;
+			items = items.map(revoke);
+			foreign = foreign.map(revoke);
 			return new HttpResponse(null, { status: 204 });
 		}),
 	);
 	return calls;
 }
 
-async function openTokens(path = "/settings/tokens") {
-	useSignedIn();
+async function openTokens(
+	path = "/settings/tokens",
+	role?: keyof typeof roleScopes,
+) {
+	useSignedIn({ role });
 	const app = renderApp(path);
 	await screen.findByRole("heading", {
 		name: "API tokens",
@@ -187,7 +200,7 @@ describe("API tokens: create", () => {
 		await openTokens();
 		expect(
 			screen.getByText(
-				/A token cannot manage tokens, repositories, notification channels or the admin password\./,
+				/A token cannot manage tokens, repositories, notification channels or passwords\./,
 			),
 		).toBeInTheDocument();
 		await user.click(createButton());
@@ -558,5 +571,235 @@ describe("Settings navigation", () => {
 		expect(
 			await screen.findByRole("tab", { name: "Repositories" }),
 		).toHaveAttribute("aria-selected", "true");
+	});
+});
+
+const owner = (
+	username: string,
+	over: Partial<NonNullable<ApiTokenItem["owner"]>> = {},
+): ApiTokenItem["owner"] => ({
+	id: `user-${username}`,
+	username,
+	role: "viewer",
+	disabled: false,
+	...over,
+});
+
+function rowOf(name: string) {
+	const row = screen.getByText(name).closest("tr");
+	if (!row) throw new Error(`row ${name} missing`);
+	return row;
+}
+
+describe("API tokens: owners", () => {
+	const mine = makeToken("mine", { owner: owner("admin", { role: "admin" }) });
+	const theirs = makeToken("theirs", { owner: owner("dmytro") });
+
+	it("lists everyone's tokens with their owners on demand", async () => {
+		const calls = mockTokens([mine], [theirs]);
+		const user = userEvent.setup();
+		const { router } = await openTokens();
+		await screen.findByText("mine");
+		expect(screen.getByRole("radio", { name: "Mine" })).toBeChecked();
+		expect(screen.queryByText("theirs")).toBeNull();
+		expect(screen.queryByRole("columnheader", { name: "Owner" })).toBeNull();
+		expect(calls.owners).toEqual([null]);
+
+		await user.click(screen.getByRole("radio", { name: "All users" }));
+		await screen.findByText("theirs");
+		expect(calls.owners.at(-1)).toBe("all");
+		expect(router.state.location.search).toMatchObject({ owner: "all" });
+		expect(
+			screen.getByRole("columnheader", { name: "Owner" }),
+		).toBeInTheDocument();
+		const cells = within(rowOf("theirs")).getAllByRole("cell");
+		expect(cells[1]).toHaveTextContent("dmytro");
+		expect(cells[1]).toHaveTextContent("Viewer");
+
+		await user.click(screen.getByRole("radio", { name: "Mine" }));
+		await waitFor(() => expect(screen.queryByText("theirs")).toBeNull());
+		expect(router.state.location.search).not.toHaveProperty("owner");
+	});
+
+	for (const role of ["operator", "viewer"] as const) {
+		it(`never asks for other users' tokens as ${role}`, async () => {
+			const calls = mockTokens([mine], [theirs]);
+			await openTokens("/settings/tokens?owner=all", role);
+			await screen.findByText("mine");
+			expect(screen.queryByRole("radio", { name: "All users" })).toBeNull();
+			expect(screen.queryByRole("columnheader", { name: "Owner" })).toBeNull();
+			expect(calls.owners).toEqual([null]);
+		});
+	}
+
+	it("revokes someone else's token and refreshes both lists", async () => {
+		const calls = mockTokens([mine], [theirs]);
+		const user = userEvent.setup();
+		await openTokens();
+		await screen.findByText("mine");
+		await user.click(screen.getByRole("radio", { name: "All users" }));
+		await user.click(
+			await screen.findByRole("button", { name: "Actions for theirs" }),
+		);
+		await user.click(
+			await screen.findByRole("menuitem", { name: "Revoke token" }),
+		);
+		const dialog = await screen.findByRole("alertdialog", {
+			name: 'Revoke token "theirs"?',
+		});
+		await user.click(
+			within(dialog).getByRole("button", { name: "Revoke token" }),
+		);
+		await waitFor(() => expect(screen.queryByText("theirs")).toBeNull());
+		expect(calls.revoked).toEqual(["id-theirs"]);
+
+		const before = calls.owners.length;
+		await user.click(screen.getByRole("radio", { name: "Mine" }));
+		await waitFor(() => expect(calls.owners.slice(before)).toContain(null));
+	});
+
+	for (const [role, sentence] of [
+		["admin", "A token never does more than its owner's role allows."],
+		[
+			"operator",
+			"A token never does more than your role allows. You are an operator.",
+		],
+		[
+			"viewer",
+			"A token never does more than your role allows. You are a viewer.",
+		],
+	] as const) {
+		it(`tells ${role} what limits a token`, async () => {
+			mockTokens([]);
+			await openTokens("/settings/tokens", role);
+			expect(screen.getByText(sentence, { exact: false })).toBeInTheDocument();
+		});
+	}
+
+	it("names the scopes the owner's role no longer has", async () => {
+		mockTokens([
+			makeToken("cut", {
+				owner: owner("dmytro"),
+				scopes: ["hosts:read", "jobs:read", "restore:download", "jobs:run"],
+				effective_scopes: ["hosts:read", "jobs:read"],
+			}),
+		]);
+		await openTokens();
+		await screen.findByText("cut");
+		const row = rowOf("cut");
+		const marks = within(row).getAllByText(
+			"restore:download, jobs:run not in role",
+		);
+		// One under the name for narrow screens, one beside the scopes.
+		expect(marks).toHaveLength(2);
+		expect(marks[0].querySelector("svg")).not.toBeNull();
+		expect(
+			within(row).getByRole("group", { name: "Scopes: hosts:read, jobs:read" }),
+		).toBeInTheDocument();
+	});
+
+	it("says that a disabled owner stops the token", async () => {
+		mockTokens(
+			[],
+			[
+				makeToken("stopped", {
+					owner: owner("acme", { disabled: true }),
+					scopes: ["jobs:run"],
+					effective_scopes: [],
+				}),
+			],
+		);
+		await openTokens("/settings/tokens?owner=all");
+		await screen.findByText("stopped");
+		const row = rowOf("stopped");
+		expect(within(row).getAllByText("Disabled, token stopped")).toHaveLength(2);
+		expect(within(row).queryByText(/not in role/)).toBeNull();
+		expect(
+			within(row).getByRole("group", { name: "Scopes: jobs:run" }),
+		).toBeInTheDocument();
+	});
+
+	it("names a deleted owner and marks nothing on a revoked token", async () => {
+		mockTokens(
+			[],
+			[
+				makeToken("gone", {
+					owner: null,
+					effective_scopes: [],
+					revoked_at: Date.now(),
+				}),
+				makeToken("off", {
+					owner: owner("acme", { disabled: true }),
+					effective_scopes: [],
+					revoked_at: Date.now(),
+				}),
+			],
+		);
+		await openTokens("/settings/tokens?owner=all&state=revoked");
+		await screen.findByText("gone");
+		expect(within(rowOf("gone")).getByText("Deleted user")).toBeInTheDocument();
+		for (const name of ["gone", "off"]) {
+			expect(
+				within(rowOf(name)).queryByText(/not in role|token stopped/),
+			).toBeNull();
+		}
+	});
+
+	it("shows a token whose stored scopes cannot be read", async () => {
+		mockTokens([makeToken("broken", { scopes: [], effective_scopes: [] })]);
+		await openTokens();
+		await screen.findByText("broken");
+		const row = rowOf("broken");
+		expect(within(row).queryByRole("group")).toBeNull();
+		expect(
+			within(row).getByRole("button", { name: "Actions for broken" }),
+		).toBeInTheDocument();
+	});
+});
+
+describe("API tokens: create within the role", () => {
+	async function offered(role: "admin" | "operator" | "viewer") {
+		mockTokens([]);
+		const user = userEvent.setup();
+		await openTokens("/settings/tokens", role);
+		await user.click(createButton());
+		const dialog = await screen.findByRole("dialog", {
+			name: "Create API token",
+		});
+		return {
+			dialog,
+			scopes: within(dialog)
+				.getAllByRole("checkbox")
+				.map((box) => box.getAttribute("id")?.split("-").pop()),
+		};
+	}
+
+	it("offers a viewer only the viewer's scopes", async () => {
+		const { dialog, scopes } = await offered("viewer");
+		expect(scopes).toEqual([
+			"hosts:read",
+			"policies:read",
+			"jobs:read",
+			"metrics:read",
+			"snapshots:read",
+		]);
+		expect(
+			within(dialog).getByText("For Prometheus, choose metrics:read."),
+		).toBeInTheDocument();
+	});
+
+	it("does not name a scope the operator cannot give", async () => {
+		const { dialog, scopes } = await offered("operator");
+		expect(scopes).not.toContain("snapshots:delete");
+		expect(
+			within(dialog).getByText(
+				"For CI that applies policies, choose policies:read and policies:write. For Prometheus, choose metrics:read.",
+			),
+		).toBeInTheDocument();
+	});
+
+	it("offers an administrator all 19 scopes", async () => {
+		const { scopes } = await offered("admin");
+		expect(scopes).toHaveLength(19);
 	});
 });
