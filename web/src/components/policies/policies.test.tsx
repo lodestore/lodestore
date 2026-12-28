@@ -4331,3 +4331,22 @@ describe("Policy editor for a viewer", () => {
 		expect(requests).toHaveLength(0);
 	});
 });
+
+describe("Policy list without a repository", () => {
+	// An admin is sent to the first repository instead of this page.
+	it.each(["operator", "viewer"] as const)(
+		"offers a %s no way to the closed repository page",
+		async (role) => {
+			useSignedIn({ role, repositories: [] });
+			mockPolicies([]);
+			renderApp("/policies");
+
+			expect(
+				await screen.findByText(
+					"Policies back up into a repository. Add one first.",
+				),
+			).toBeInTheDocument();
+			expect(screen.queryByRole("link", { name: "Add repository" })).toBeNull();
+		},
+	);
+});
