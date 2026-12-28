@@ -39,7 +39,9 @@ export type AnyScope =
 	| "users:read"
 	| "users:write";
 
+/** The demo shows every action except managing users; the server refuses them. */
 export function holds(session: SessionInfo | undefined, scope: AnyScope) {
+	if (session?.role === "demo" && !scope.startsWith("users:")) return true;
 	return session?.scopes.includes(scope) ?? false;
 }
 

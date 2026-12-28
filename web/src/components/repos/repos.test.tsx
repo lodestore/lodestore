@@ -10,6 +10,7 @@ import {
 	levelStatus,
 } from "@/test/checks";
 import { gcCycle, gcReport, gcStatus } from "@/test/gc";
+import { recordRequests } from "@/test/requests";
 import { server } from "@/test/server";
 
 const DAY = 86_400_000;
@@ -532,7 +533,7 @@ describe("repository page", () => {
 const READERS = ["operator", "viewer"] as const;
 
 /** A repository page on which every card has something to act on. */
-function busyRepository(role: "admin" | "operator" | "viewer") {
+function busyRepository(role: "admin" | "operator" | "viewer" | "demo") {
 	useSignedIn({ role, repositories: [s3Repository] });
 	server.use(
 		http.get("/api/v1/repositories/repo-1", () =>
@@ -641,6 +642,17 @@ describe("repository screens by role", () => {
 				"Deletion is waiting for a backup that did not finish",
 			),
 		).toBeInTheDocument();
+	});
+
+	it("shows a demo visitor the write actions and asks nothing the demo closes", async () => {
+		const sent = recordRequests();
+		busyRepository("demo");
+		const page = await pageControls();
+
+		expect(
+			page.buttons().filter((b) => !READ_ONLY_BUTTONS.includes(b ?? "")),
+		).not.toEqual([]);
+		expect(sent.filter((path) => path.includes("/storage-access"))).toEqual([]);
 	});
 
 	it("gives an operator the checks, the dry run and the abort, nothing else", async () => {

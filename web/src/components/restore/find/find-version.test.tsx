@@ -126,7 +126,7 @@ describe("Find file version actions", { timeout: 30_000 }, () => {
 
 	it.each([
 		["viewer", []],
-		["demo", ["Download"]],
+		["demo", ["Restore", "Download"]],
 		["operator", ["Restore", "Download"]],
 	] as const)(
 		"shows the %s the versions and the actions of the role",

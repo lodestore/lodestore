@@ -870,7 +870,7 @@ describe("File browser by role", { timeout: 30_000 }, () => {
 
 	it.each([
 		["operator", ["Download…", "Restore…"]],
-		["demo", ["Download…"]],
+		["demo", ["Download…", "Restore…"]],
 	] as const)(
 		"offers the %s the actions of the role",
 		async (role, actions) => {

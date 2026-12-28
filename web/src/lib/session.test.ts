@@ -13,6 +13,19 @@ describe("holds", () => {
 		expect(holds(session, "repos:write")).toBe(false);
 		expect(holds(undefined, "hosts:read")).toBe(false);
 	});
+
+	it("shows a demo visitor every action but the users", () => {
+		const session = {
+			username: "admin",
+			csrf_token: "c",
+			role: "demo" as const,
+			scopes: ["hosts:read"],
+		};
+		expect(holds(session, "repos:write")).toBe(true);
+		expect(holds(session, "restore:in-place")).toBe(true);
+		expect(holds(session, "users:read")).toBe(false);
+		expect(holds(session, "users:write")).toBe(false);
+	});
 });
 
 describe("safeNext", () => {

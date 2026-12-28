@@ -49,7 +49,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
 import { hostCount } from "@/lib/plural";
 import { presetOf } from "@/lib/presets";
-import { useCan } from "@/lib/session";
+import { useCan, useSession } from "@/lib/session";
 
 export const Route = createFileRoute("/_app/settings/repositories/$id")({
 	component: RepositoryPage,
@@ -87,7 +87,9 @@ function RepositoryPage() {
 		!guaranteeBannerKind(repository) &&
 		agentKeyWarning(repository, repository.backend);
 
-	const limitable = canWrite && !!repository && repository.backend !== "local";
+	// The demo shows write actions without the right to read the storage access.
+	const mayRead = useSession()?.scopes.includes("repos:write") ?? false;
+	const limitable = mayRead && !!repository && repository.backend !== "local";
 	const access = useStorageAccess(id, { query: { enabled: limitable } });
 	const presets = useStoragePresets({ query: { enabled: limitable } });
 	const instructionOnly =
