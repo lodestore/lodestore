@@ -1282,6 +1282,27 @@ describe("Container restore job page", () => {
 			),
 		);
 
+	it.each([
+		["viewer", 0],
+		["operator", 1],
+	] as const)(
+		"asks for the source container as %s %i times",
+		async (role, times) => {
+			let asked = 0;
+			server.use(
+				http.get("/api/v1/restore/snapshots/:id/container", () => {
+					asked += 1;
+					return HttpResponse.json(containerFacts());
+				}),
+			);
+			mockJob(makeContainerRestore());
+			const { queryClient } = await openJob("job-1", role);
+			expect(await screen.findByText("Started by")).toBeVisible();
+			await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+			expect(asked).toBe(times);
+		},
+	);
+
 	it("confirms what happened, the kept interfaces and the dropped keys", async () => {
 		mockSource();
 		mockJob(
