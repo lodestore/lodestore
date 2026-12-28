@@ -13,9 +13,12 @@ import {
 import type { UserItem } from "@/api/gen/model";
 import { ScopeGate } from "@/components/no-access";
 import { SettingsNav } from "@/components/settings/settings-nav";
+import { ChangeRoleDialog } from "@/components/settings/users/change-role-dialog";
 import { InviteUserDialog } from "@/components/settings/users/invite-user-dialog";
 import {
+	type ConfirmKind,
 	forbidden,
+	UserActionDialog,
 	useRefreshUsers,
 } from "@/components/settings/users/user-action-dialogs";
 import {
@@ -48,6 +51,14 @@ function focusOn(selector: string) {
 	target?.focus();
 }
 
+type Opened = {
+	kind: ConfirmKind | "role";
+	user: UserItem;
+	open: boolean;
+	/** A new number for each opening, so a dialog starts with no earlier answer. */
+	n: number;
+};
+
 function Users({
 	inviting,
 	onInvitingChange,
@@ -62,6 +73,7 @@ function Users({
 	const me = useSession()?.username;
 	const can = useCan();
 	const refresh = useRefreshUsers();
+	const [opened, setOpened] = useState<Opened>();
 	const [shown, setShown] = useState<ShownLink>();
 	const origin = useRef<string>(undefined);
 
@@ -111,11 +123,36 @@ function Users({
 						toast.error(copy.errors.submit(text.enableAction, error.message)),
 				},
 			);
+		} else {
+			setOpened((last) => ({
+				kind: action,
+				user,
+				open: true,
+				n: (last?.n ?? 0) + 1,
+			}));
 		}
 	}
 
+	const admins = (users.data ?? []).filter(
+		(user) => user.role === "admin" && user.state === "active",
+	);
+	const soleAdmin =
+		opened !== undefined &&
+		admins.length === 1 &&
+		admins[0].id === opened.user.id;
+
+	function close(removed?: boolean) {
+		// A row that is going away cannot take the focus back: the title does.
+		if (removed) origin.current = undefined;
+		setOpened((last) => last && { ...last, open: false });
+	}
 	const focusActions = () =>
 		focusOn(`[data-user-actions="${CSS.escape(origin.current ?? "")}"]`);
+	function restoreFocus(event: Event) {
+		event.preventDefault();
+		// The link dialog that follows holds the focus itself.
+		if (!shown) focusActions();
+	}
 
 	return (
 		<>
@@ -132,6 +169,28 @@ function Users({
 					onOpenChange={onInvitingChange}
 					onFocusRow={(id) => focusOn(`[data-user-row="${CSS.escape(id)}"]`)}
 					onFocusTrigger={onFocusInvite}
+				/>
+			)}
+			{opened?.kind === "role" && (
+				<ChangeRoleDialog
+					key={opened.n}
+					open={opened.open}
+					user={opened.user}
+					soleAdmin={soleAdmin}
+					onClose={() => close()}
+					onCloseAutoFocus={restoreFocus}
+				/>
+			)}
+			{opened && opened.kind !== "role" && (
+				<UserActionDialog
+					key={opened.n}
+					open={opened.open}
+					kind={opened.kind}
+					user={opened.user}
+					soleAdmin={soleAdmin}
+					onClose={close}
+					onLink={setShown}
+					onCloseAutoFocus={restoreFocus}
 				/>
 			)}
 			<UserLinkDialog

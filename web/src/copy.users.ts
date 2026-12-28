@@ -72,4 +72,65 @@ export const users = {
 		copy: "Copy link",
 		done: "I've copied the link",
 	},
+	roleDialog: {
+		title: (name: string) => `Change role for ${name}`,
+		body: "Takes effect on their next request.",
+		role: "Role",
+		submit: (role?: string) =>
+			role ? `Change to ${role.toLowerCase()}` : "Change role",
+		action: "change the role",
+		a: { admin: "an admin", operator: "an operator", viewer: "a viewer" },
+		tokens: (n: number, aRole: string) =>
+			`${n} API ${n === 1 ? "token loses" : "tokens lose"} the permissions ${aRole} doesn't have`,
+		running: "Jobs already running continue",
+		restores: (aRole: string) =>
+			`Restores that haven't started are cancelled if ${aRole} can't start them`,
+		link: "The current link stops working. Create a new one after this.",
+	},
+	lastAdmin: {
+		title: "You are the only administrator",
+		body: "Make someone else an administrator first. Otherwise nobody could manage this server.",
+		close: "Close",
+	},
+	cancel: "Cancel",
+	restoresCancelled: "Restores that haven't started are cancelled",
+	resetDialog: {
+		title: (name: string) => `Reset the password of ${name}?`,
+		signedOut: "Signed out everywhere, and the old password stops working now",
+		link: "You get a one-time link that works for 24 hours",
+		tokens: (n: number) =>
+			`${n} API ${n === 1 ? "token keeps" : "tokens keep"} working`,
+		confirm: "Create reset link",
+		action: "create the reset link",
+	},
+	disableDialog: {
+		title: (name: string) => `Disable ${name}?`,
+		body: "You can enable them again at any time.",
+		signedOut: "Signed out everywhere, can't sign in",
+		tokens: (n: number) =>
+			`${n} API ${n === 1 ? "token stops" : "tokens stop"} working until you enable them`,
+		confirm: "Disable user",
+		action: "disable the user",
+	},
+	deleteDialog: {
+		title: (name: string) => `Delete ${name}?`,
+		body: "This can't be undone.",
+		tokens: (n: number) =>
+			`${n} API ${n === 1 ? "token is" : "tokens are"} revoked`,
+		lastUsed: (when: string) => `last used ${when}`,
+		neverUsed: "never used",
+		more: (n: number) => `and ${n} more`,
+		stays: "Policies, jobs and snapshots stay",
+		confirm: "Delete user",
+		action: "delete the user",
+	},
+	cancelDialog: {
+		title: (name: string) => `Cancel the invite for ${name}?`,
+		body: "This can't be undone.",
+		link: "The invite link stops working",
+		name: "You can invite this name again",
+		keep: "Keep invite",
+		confirm: "Cancel invite",
+		action: "cancel the invite",
+	},
 } as const;

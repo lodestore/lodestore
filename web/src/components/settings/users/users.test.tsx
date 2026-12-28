@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, describe, expect, it } from "vitest";
-import type { UserItem } from "@/api/gen/model";
+import type { ApiTokenItem, UserItem } from "@/api/gen/model";
 import { apiError, renderApp, roleScopes, useSignedIn } from "@/test/app";
 import { server } from "@/test/server";
 import { DAY, HOUR, LINK, makeUser, me, mockUsers } from "@/test/users";
@@ -60,6 +60,12 @@ async function choose(user: User, name: string, item: string) {
 }
 
 const dialog = (name: string) => screen.findByRole("dialog", { name });
+const confirmation = (name: string) =>
+	screen.findByRole("alertdialog", { name });
+const lines = (within_: HTMLElement) =>
+	within(within_)
+		.queryAllByRole("listitem")
+		.map((li) => li.textContent);
 const radio = (box: HTMLElement, role: string) =>
 	within(box).getByRole("radio", { name: new RegExp(`^${role}`) });
 const closed = () =>
@@ -462,6 +468,429 @@ describe("users: invite", () => {
 					}),
 				).toHaveFocus(),
 			);
+		});
+	}
+});
+
+async function openRole(target: UserItem, users = everyone) {
+	const calls = mockUsers(users);
+	const app = await openUsers();
+	await choose(app.user, target.username, "Change role");
+	const box = await dialog(`Change role for ${target.username}`);
+	return { ...app, box, calls };
+}
+
+const LINK_STOPS =
+	"The current link stops working. Create a new one after this.";
+
+describe("users: change role", () => {
+	it("names what a demotion takes away", async () => {
+		const { user, box } = await openRole(dmytro);
+		expect(
+			within(box).getByText("Takes effect on their next request."),
+		).toBeInTheDocument();
+		expect(radio(box, "Operator")).toBeChecked();
+		expect(
+			within(box).getByRole("button", { name: "Change to operator" }),
+		).toBeDisabled();
+		expect(lines(box)).toEqual([]);
+
+		await user.click(radio(box, "Viewer"));
+		expect(lines(box)).toEqual([
+			"1 API token loses the permissions a viewer doesn't have",
+			"Jobs already running continue",
+			"Restores that haven't started are cancelled if a viewer can't start them",
+		]);
+		expect(
+			within(box).getByRole("button", { name: "Change to viewer" }),
+		).toBeEnabled();
+
+		await user.click(radio(box, "Admin"));
+		expect(lines(box)).toEqual([]);
+	});
+
+	it("says nothing about tokens when there are none", async () => {
+		const target = makeUser("solo", { role: "admin" });
+		const { user, box } = await openRole(target, [me, target]);
+		await user.click(radio(box, "Operator"));
+		expect(lines(box)).toEqual([
+			"Jobs already running continue",
+			"Restores that haven't started are cancelled if an operator can't start them",
+		]);
+	});
+
+	for (const target of [iryna, oncall]) {
+		it(`warns that the link of a ${target.state} user stops working`, async () => {
+			const { user, box } = await openRole(target);
+			expect(lines(box)).not.toContain(LINK_STOPS);
+			await user.click(radio(box, "Admin"));
+			expect(lines(box)).toEqual([LINK_STOPS]);
+		});
+	}
+
+	it("says nothing about a link that already expired", async () => {
+		const { user, box } = await openRole(petro);
+		await user.click(radio(box, "Operator"));
+		expect(lines(box)).toEqual([]);
+	});
+
+	it("works from the keyboard and returns focus to the row menu", async () => {
+		const calls = mockUsers(everyone);
+		const { user } = await openUsers();
+		const trigger = await screen.findByRole("button", {
+			name: "Actions for dmytro",
+		});
+		trigger.focus();
+		await user.keyboard("{Enter}");
+		await screen.findByRole("menu");
+		await user.keyboard("{Enter}");
+		const box = await dialog("Change role for dmytro");
+		const tabTo = async (element: HTMLElement) => {
+			for (let i = 0; i < 10 && document.activeElement !== element; i++) {
+				await user.tab();
+			}
+			expect(element).toHaveFocus();
+		};
+		await tabTo(radio(box, "Operator"));
+		await user.keyboard("{ArrowDown>}{/ArrowDown}");
+		expect(radio(box, "Viewer")).toBeChecked();
+		await tabTo(within(box).getByRole("button", { name: "Change to viewer" }));
+		await user.keyboard("{Enter}");
+
+		await closed();
+		expect(calls).toEqual([
+			{ method: "PUT", path: "/id-dmytro/role", body: { role: "viewer" } },
+		]);
+		await waitFor(() =>
+			expect(
+				screen.getByRole("button", { name: "Actions for dmytro" }),
+			).toHaveFocus(),
+		);
+		// The list is read again: the change has no answer body.
+		await waitFor(async () =>
+			expect(await rowOf("dmytro")).toHaveTextContent("Viewer"),
+		);
+	});
+
+	it("keeps the dialog open with the server's refusal", async () => {
+		const { user, box } = await openRole(dmytro);
+		server.use(
+			http.put("/api/v1/users/:id/role", () =>
+				apiError(500, "internal", "database is down"),
+			),
+		);
+		await user.click(radio(box, "Viewer"));
+		await user.click(
+			within(box).getByRole("button", { name: "Change to viewer" }),
+		);
+		expect(await within(box).findByRole("alert")).toHaveTextContent(
+			"Couldn't change the role. Database is down. Try again.",
+		);
+	});
+
+	const onlyAdmin = (box: HTMLElement) => {
+		expect(
+			within(box).getByText("You are the only administrator"),
+		).toBeInTheDocument();
+		expect(
+			within(box).getByText(
+				"Make someone else an administrator first. Otherwise nobody could manage this server.",
+			),
+		).toBeInTheDocument();
+		expect(within(box).queryByRole("radio")).toBeNull();
+		expect(
+			within(box).getAllByRole("button", { name: "Close" }).length,
+		).toBeGreaterThan(0);
+	};
+
+	it("stops the only administrator before any request", async () => {
+		const invited = makeUser("new-admin", { role: "admin", state: "invited" });
+		const { box, calls } = await openRole(me, [me, invited, dmytro]);
+		onlyAdmin(box);
+		expect(calls).toEqual([]);
+	});
+
+	it("shows the same when the server says so", async () => {
+		const other = makeUser("other", { role: "admin" });
+		const { user, box } = await openRole(other, [me, other]);
+		server.use(
+			http.put("/api/v1/users/:id/role", () =>
+				apiError(409, "last_admin", "You are the only administrator."),
+			),
+		);
+		await user.click(radio(box, "Viewer"));
+		await user.click(
+			within(box).getByRole("button", { name: "Change to viewer" }),
+		);
+		await waitFor(() => onlyAdmin(box));
+	});
+
+	it("rebuilds the screen after an administrator demotes themselves", async () => {
+		const other = makeUser("other", { role: "admin" });
+		const calls = mockUsers([me, other]);
+		let lists = 0;
+		server.events.on("request:start", ({ request }) => {
+			if (
+				request.method === "GET" &&
+				new URL(request.url).pathname === "/api/v1/users"
+			) {
+				lists += 1;
+			}
+		});
+		const { user } = await openUsers();
+		server.use(
+			http.get("/api/v1/auth/session", () => {
+				const role = calls.length > 0 ? "viewer" : "admin";
+				return HttpResponse.json({
+					username: "admin",
+					csrf_token: "csrf-1",
+					role,
+					scopes: roleScopes[role],
+				});
+			}),
+		);
+		await choose(user, "admin", "Change role");
+		const box = await dialog("Change role for admin");
+		await user.click(radio(box, "Viewer"));
+		await user.click(
+			within(box).getByRole("button", { name: "Change to viewer" }),
+		);
+
+		expect(
+			await screen.findByText(
+				"Your role does not include the users:read scope.",
+			),
+		).toBeInTheDocument();
+		expect(screen.queryByRole("tab", { name: "Users" })).toBeNull();
+		await closed();
+		expect(lists).toBe(1);
+	});
+});
+
+const token = (name: string, over: Partial<ApiTokenItem> = {}) => ({
+	id: `id-${name}`,
+	name,
+	prefix: "lsk_a1b2c3",
+	scopes: [],
+	effective_scopes: [],
+	created_at: Date.now() - DAY,
+	created_by: "dmytro",
+	expires_at: null,
+	last_used_at: null,
+	revoked_at: null,
+	owner: { id: "id-dmytro", username: "dmytro", disabled: false },
+	...over,
+});
+
+async function openAction(
+	target: UserItem,
+	item: string,
+	title: string,
+	tokens: ApiTokenItem[] = [],
+) {
+	const calls = mockUsers(everyone, tokens);
+	const app = await openUsers();
+	await choose(app.user, target.username, item);
+	const box = await confirmation(title);
+	return { ...app, box, calls };
+}
+
+describe("users: reset, disable, delete, cancel, enable", () => {
+	it("resets a password and shows the link", async () => {
+		const { user, box, calls, queryClient } = await openAction(
+			dmytro,
+			"Reset password",
+			"Reset the password of dmytro?",
+		);
+		expect(lines(box)).toEqual([
+			"Signed out everywhere, and the old password stops working now",
+			"You get a one-time link that works for 24 hours",
+			"1 API token keeps working",
+		]);
+		const confirm = within(box).getByRole("button", {
+			name: "Create reset link",
+		});
+		expect(confirm).toHaveAttribute("data-variant", "default");
+		await user.click(confirm);
+
+		const shown = await dialog("Send this link to dmytro");
+		expect(calls).toEqual([
+			{ method: "POST", path: "/id-dmytro/password-reset", body: undefined },
+		]);
+		await user.keyboard("{Escape}");
+		await user.click(
+			within(shown).getByRole("button", { name: "I've copied the link" }),
+		);
+		await closed();
+		await waitFor(() =>
+			expect(
+				JSON.stringify(
+					queryClient
+						.getMutationCache()
+						.getAll()
+						.map((m) => m.state),
+				),
+			).not.toContain(LINK),
+		);
+		await waitFor(() =>
+			expect(
+				screen.getByRole("button", { name: "Actions for dmytro" }),
+			).toHaveFocus(),
+		);
+	});
+
+	it("disables a user", async () => {
+		const { user, box, calls } = await openAction(
+			dmytro,
+			"Disable user",
+			"Disable dmytro?",
+		);
+		expect(box).toHaveAccessibleDescription(
+			"You can enable them again at any time.",
+		);
+		expect(lines(box)).toEqual([
+			"Signed out everywhere, can't sign in",
+			"1 API token stops working until you enable them",
+			"Restores that haven't started are cancelled",
+		]);
+		const confirm = within(box).getByRole("button", { name: "Disable user" });
+		expect(confirm).toHaveAttribute("data-variant", "default");
+		await user.click(confirm);
+		await closed();
+		expect(calls).toEqual([
+			{ method: "POST", path: "/id-dmytro/disable", body: undefined },
+		]);
+		await waitFor(async () =>
+			expect(await rowOf("dmytro")).toHaveTextContent("Disabled"),
+		);
+	});
+
+	it("deletes a user and names the token that goes with them", async () => {
+		const { user, box, calls } = await openAction(
+			dmytro,
+			"Delete user",
+			"Delete dmytro?",
+			[
+				token("ci-gitops", { last_used_at: Date.now() - 2 * HOUR }),
+				token("old", { expires_at: Date.now() - HOUR }),
+				token("theirs", {
+					owner: { id: "id-other", username: "other", disabled: false },
+				}),
+			],
+		);
+		expect(box).toHaveAccessibleDescription("This can't be undone.");
+		await waitFor(() =>
+			expect(lines(box)).toEqual([
+				"1 API token is revoked: ci-gitops, last used 2 hours ago",
+				"Policies, jobs and snapshots stay",
+				"Restores that haven't started are cancelled",
+			]),
+		);
+		const confirm = within(box).getByRole("button", { name: "Delete user" });
+		expect(confirm).toHaveAttribute("data-variant", "destructive");
+		await user.click(confirm);
+		await closed();
+		expect(calls).toEqual([
+			{ method: "DELETE", path: "/id-dmytro", body: undefined },
+		]);
+		await waitFor(() =>
+			expect(
+				screen.queryByRole("button", { name: "Actions for dmytro" }),
+			).toBeNull(),
+		);
+		expect(
+			screen.getByRole("heading", { level: 1, name: "Users" }),
+		).toHaveFocus();
+	});
+
+	it("names three tokens and counts the rest", async () => {
+		const many = { ...dmytro, api_tokens: 5 };
+		mockUsers(
+			[me, many],
+			["a", "b", "c", "d", "e"].map((name) => token(name)),
+		);
+		const { user } = await openUsers();
+		await choose(user, "dmytro", "Delete user");
+		const box = await confirmation("Delete dmytro?");
+		await waitFor(() =>
+			expect(lines(box)[0]).toBe(
+				"5 API tokens are revoked: a, b, c and 2 more",
+			),
+		);
+	});
+
+	it("cancels an invitation", async () => {
+		const { user, box, calls } = await openAction(
+			iryna,
+			"Cancel invite",
+			"Cancel the invite for iryna?",
+		);
+		expect(lines(box)).toEqual([
+			"The invite link stops working",
+			"You can invite this name again",
+		]);
+		expect(
+			within(box).getByRole("button", { name: "Keep invite" }),
+		).toBeInTheDocument();
+		const confirm = within(box).getByRole("button", { name: "Cancel invite" });
+		expect(confirm).toHaveAttribute("data-variant", "destructive");
+		await user.click(confirm);
+		await closed();
+		expect(calls).toEqual([
+			{ method: "DELETE", path: "/id-iryna", body: undefined },
+		]);
+	});
+
+	it("enables a user at once and says so", async () => {
+		const calls = mockUsers(everyone);
+		const { user } = await openUsers();
+		await choose(user, "acme", "Enable user");
+		expect(await screen.findByText("acme enabled.")).toBeInTheDocument();
+		expect(screen.queryByRole("alertdialog")).toBeNull();
+		expect(calls).toEqual([
+			{ method: "POST", path: "/id-acme/enable", body: undefined },
+		]);
+		await waitFor(async () =>
+			expect(await rowOf("acme")).toHaveTextContent("Active"),
+		);
+	});
+
+	for (const [item, title, button] of [
+		["Disable user", "Disable dmytro?", "Disable user"],
+		["Delete user", "Delete dmytro?", "Delete user"],
+		["Reset password", "Reset the password of dmytro?", "Create reset link"],
+	] as const) {
+		it(`shows the last administrator answer of ${item}`, async () => {
+			const { user, box } = await openAction(dmytro, item, title);
+			const refuse = () =>
+				apiError(409, "last_admin", "You are the only administrator.");
+			server.use(
+				http.post("/api/v1/users/:id/disable", refuse),
+				http.post("/api/v1/users/:id/password-reset", refuse),
+				http.delete("/api/v1/users/:id", refuse),
+			);
+			await user.click(within(box).getByRole("button", { name: button }));
+			expect(
+				await within(box).findByText("You are the only administrator"),
+			).toBeInTheDocument();
+			expect(within(box).queryByRole("button", { name: button })).toBeNull();
+			await user.click(within(box).getByRole("button", { name: "Close" }));
+			await closed();
+		});
+
+		it(`keeps the dialog of ${item} open with the server's refusal`, async () => {
+			const { user, box } = await openAction(dmytro, item, title);
+			const fail = () => apiError(500, "internal", "database is down");
+			server.use(
+				http.post("/api/v1/users/:id/disable", fail),
+				http.post("/api/v1/users/:id/password-reset", fail),
+				http.delete("/api/v1/users/:id", fail),
+			);
+			await user.click(within(box).getByRole("button", { name: button }));
+			expect(await within(box).findByRole("alert")).toHaveTextContent(
+				"Database is down.",
+			);
+			expect(within(box).getByRole("button", { name: button })).toBeEnabled();
 		});
 	}
 });
