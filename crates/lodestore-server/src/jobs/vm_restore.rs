@@ -158,6 +158,7 @@ pub(crate) fn refuse_vm_target(host: &AgentHost, guest: &Guest) -> Result<(), Ap
 pub(crate) async fn create_vm_restore(
     state: &AppState,
     started_by: String,
+    started_by_id: String,
     body: GuestRestoreBody,
     (vmid, replace): (u32, bool),
     row: GuestRow,
@@ -246,7 +247,7 @@ pub(crate) async fn create_vm_restore(
         expected,
         confirm,
     };
-    queue_guest_restore(state, &target.id, started_by, queued).await
+    queue_guest_restore(state, &target.id, started_by, started_by_id, queued).await
 }
 
 impl OpenedVm {

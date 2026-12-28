@@ -742,6 +742,139 @@
         ]
       }
     },
+    "/api/v1/auth/link/accept": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Set a password with a link and sign in",
+        "description": "The link works once.",
+        "operationId": "accept_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkPassword"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The password is set; the session cookie is set"
+          },
+          "401": {
+            "description": "The password was set, but the account was disabled or reset at the same moment, so no session was opened",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The link was used, has expired, was withdrawn or never existed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The password is too short or too long; the link still works",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many links that do not work",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/auth/link/verify": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Check an invitation or password reset link",
+        "description": "Does not use the link up.",
+        "operationId": "verify_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The link works",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The link was used, has expired, was withdrawn or never existed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many links that do not work",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/api/v1/auth/login": {
       "post": {
         "tags": [
@@ -876,7 +1009,7 @@
           "Auth"
         ],
         "summary": "Enter the password again",
-        "description": "A signed-in session must have entered its password within the last 15 minutes to create an API token or a join token; to start a restore that writes in place, restores owners or targets an agent without `restore_roots_v1`; to create, update or apply policies so that hooks or retention change, or the schedule (cron, time zone, jitter or catch-up window), or what or where a policy with retention backs up, changes; to delete a policy with retention, directly or by an apply prune; to change host labels so that a policy with hooks reaches the host; to delete a snapshot, mark it suspicious or clear the mark; to start a cleanup, close its backup markers, exclude a quarantined snapshot or save the cleanup settings; to start or resume an agent update; and to create or connect a repository, check or replace the agent key, replace the SFTP host key or the agents' options and accept the measured guarantee level. Otherwise those requests answer `403` `step_up_required`. A cleanup dry run or abort, and pausing, cancelling or dismissing an agent update, do not need it. This opens that window. Five wrong passwords in a row end the session.",
+        "description": "A signed-in session must have entered its password within the last 15 minutes to create an API token or a join token; to invite a user, create a new invitation link, reset a password, change a role, or disable, enable or delete a user; to start a restore that writes in place, restores owners or targets an agent without `restore_roots_v1`; to create, update or apply policies so that hooks or retention change, or the schedule (cron, time zone, jitter or catch-up window), or what or where a policy with retention backs up, changes; to delete a policy with retention, directly or by an apply prune; to change host labels so that a policy with hooks reaches the host; to delete a snapshot, mark it suspicious or clear the mark; to start a cleanup, close its backup markers, exclude a quarantined snapshot or save the cleanup settings; to start or resume an agent update; and to create or connect a repository, check or replace the agent key, replace the SFTP host key or the agents' options and accept the measured guarantee level. Otherwise those requests answer `403` `step_up_required`. A cleanup dry run or abort, and pausing, cancelling or dismissing an agent update, do not need it. This opens that window. Five wrong passwords in a row end the session.",
         "operationId": "step_up",
         "requestBody": {
           "content": {
@@ -8126,6 +8259,604 @@
           }
         ]
       }
+    },
+    "/api/v1/users": {
+      "get": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "List users",
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "description": "Every user, by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/UserItem"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The role does not include `users:read`; an API token cannot hold it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:read"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Invite a user",
+        "description": "Answers with a link that works once, for 72 hours. The server sends no email: pass the link to the person privately.",
+        "operationId": "create_user",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewUser"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The user is created; the link is shown only in this response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserCreated"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`username_taken`: a user has this name, or one that differs only in case",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid name or role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}": {
+      "delete": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Delete a user",
+        "description": "Revokes the user's API tokens, expires their unused join tokens, ends their sessions, withdraws the links they created and cancels their restores that have not started. Deleting a user who has not joined withdraws the invitation. Policies, jobs and snapshots stay, and the name can be used again.",
+        "operationId": "delete_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The user is deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}/disable": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Disable a user",
+        "description": "The user's sessions end and their API and join tokens stop working until the user is enabled again. Their unused link and the links they created are withdrawn, and their restores that have not started are cancelled.",
+        "operationId": "disable_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The user is disabled; disabling them again changes nothing"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_joined` or `last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}/enable": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Enable a user",
+        "description": "The user can sign in again and their API and join tokens work again. Ended sessions, withdrawn links and cancelled restores do not come back; a user disabled during a password reset needs a new reset link.",
+        "operationId": "enable_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The user is enabled; enabling an enabled user changes nothing"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}/invite": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Create a new invitation link",
+        "description": "For a user who has not joined yet. The earlier link stops working.",
+        "operationId": "renew_invite",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The new link, shown only in this response; it works once, for 72 hours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserLink"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`already_joined` or `user_disabled`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}/password-reset": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Reset a user's password",
+        "description": "The password stops working at once, the user's sessions end, and the links the user created are withdrawn. Their API tokens keep working. With the new link the user sets a new password; an earlier link stops working. Change your own password in Account.",
+        "operationId": "reset_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The reset link, shown only in this response; it works once, for 24 hours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserLink"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`own_account`, `not_joined`, `user_disabled` or `last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/users/{id}/role": {
+      "put": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Change a user's role",
+        "description": "Takes effect on the next request of the user's sessions and API tokens. An unused invitation or password reset link of the user is withdrawn, and so are the links a user created who is no longer an administrator. Restores of the user that have not started and that the new role does not allow are cancelled.",
+        "operationId": "change_role",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoleChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The user has the role; the role they already had changes nothing"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `users:write`. `step_up_required`: the password was not entered in the last 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "users:write"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -14833,6 +15564,70 @@
           }
         }
       },
+      "LinkInfo": {
+        "type": "object",
+        "required": [
+          "kind",
+          "username",
+          "role",
+          "invited_by",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "invited_by": {
+            "type": "string",
+            "description": "Who created the link."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LinkKind"
+          },
+          "role": {
+            "$ref": "#/components/schemas/UserRole"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "LinkKind": {
+        "type": "string",
+        "enum": [
+          "invite",
+          "password_reset"
+        ]
+      },
+      "LinkPassword": {
+        "type": "object",
+        "required": [
+          "token",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string",
+            "description": "The part of the link after `#`."
+          }
+        }
+      },
+      "LinkToken": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The part of the link after `#`."
+          }
+        }
+      },
       "LocationDto": {
         "type": "object",
         "required": [
@@ -14989,6 +15784,22 @@
             "items": {
               "$ref": "#/components/schemas/Scope"
             }
+          }
+        }
+      },
+      "NewUser": {
+        "type": "object",
+        "required": [
+          "username",
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/UserRole"
+          },
+          "username": {
+            "type": "string",
+            "description": "The name they sign in with. It cannot be changed later."
           }
         }
       },
@@ -17002,6 +17813,17 @@
           "demo"
         ]
       },
+      "RoleChange": {
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/UserRole"
+          }
+        }
+      },
       "Rollout": {
         "type": "object",
         "required": [
@@ -18864,6 +19686,89 @@
           }
         }
       },
+      "UserCreated": {
+        "type": "object",
+        "required": [
+          "user",
+          "link"
+        ],
+        "properties": {
+          "link": {
+            "$ref": "#/components/schemas/UserLink"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserItem"
+          }
+        }
+      },
+      "UserItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "state",
+          "api_tokens"
+        ],
+        "properties": {
+          "api_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many of the user's API tokens are neither revoked nor expired."
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_sign_in_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "link_expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the unused link stops working; `null` when no link of this user works."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserRole",
+                "description": "`null` when the stored role is not one this version knows."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/UserState"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "UserLink": {
+        "type": "object",
+        "required": [
+          "url",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "url": {
+            "type": "string",
+            "description": "Shown only in this response. Anyone who has it can take the account."
+          }
+        }
+      },
       "UserRole": {
         "type": "string",
         "description": "The roles a user can be given. `demo` is not one of them, so no row in the\ndatabase and no request can assign it.",
@@ -18871,6 +19776,15 @@
           "admin",
           "operator",
           "viewer"
+        ]
+      },
+      "UserState": {
+        "type": "string",
+        "enum": [
+          "active",
+          "invited",
+          "reset_pending",
+          "disabled"
         ]
       },
       "ValidateRequest": {
@@ -19578,7 +20492,11 @@
     },
     {
       "name": "Account",
-      "description": "The administrator: email and password."
+      "description": "Your own email and password."
+    },
+    {
+      "name": "Users",
+      "description": "Who can sign in: invitations, roles and password resets."
     },
     {
       "name": "Hosts",

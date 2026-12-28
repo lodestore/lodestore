@@ -606,6 +606,8 @@ export const jobs = {
 		ctModeMismatch:
 			"The container was backed up in a mode Lodestore did not expect, so no snapshot was written. Check the log, then run again.",
 		coalesced: "Every selected source already has a job in progress.",
+		authorLostAccess:
+			"Not started: the user who asked for this restore no longer has the right to it.",
 		db_access_denied: (host: string) =>
 			`The agent on ${host} could not sign in to the database server. Nothing was restored. Check the credentials the agent uses for this server, then restore again.`,
 		db_exists: (name: string, host: string) =>

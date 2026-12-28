@@ -760,6 +760,7 @@ pub async fn create_db_restore(
         conflict: conflict_name(ConflictPolicy::Unspecified).to_string(),
         restore_owners: false,
         started_by: auth.actor(),
+        started_by_id: Some(auth.user_id().to_owned()),
         image: None,
         guest: None,
         database: Some(DbRestoreRecord {

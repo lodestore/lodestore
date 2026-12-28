@@ -1,8 +1,10 @@
 pub mod access;
 pub mod account;
 pub mod limits;
+pub mod links;
 pub mod setup;
 pub mod tokens;
+pub mod users;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
@@ -258,7 +260,7 @@ pub async fn bootstrap_admin(state: &AppState) -> anyhow::Result<()> {
         setup::announce(state);
         return Ok(());
     };
-    check_username(&state.config.admin_username).map_err(anyhow::Error::msg)?;
+    users::check_new_username(&state.config.admin_username).map_err(anyhow::Error::msg)?;
     check_password(password.expose()).map_err(anyhow::Error::msg)?;
     let pw = password.expose().to_owned();
     let hash = state
@@ -267,19 +269,45 @@ pub async fn bootstrap_admin(state: &AppState) -> anyhow::Result<()> {
         .run(move || hash_password(&pw))
         .await
         .map_err(|e| anyhow::anyhow!("hashing the admin password: {e:?}"))??;
+    let created = insert_first_admin(state, &state.config.admin_username, &hash)
+        .await
+        .map_err(|e| anyhow::anyhow!("creating the administrator: {e:?}"))?;
+    if created.is_some() {
+        tracing::info!(username = %state.config.admin_username, "admin account created");
+    }
+    Ok(())
+}
+
+/// Creates the administrator of a server without users and returns their id, or `None` when
+/// a user exists. The lock keeps two processes with one database from both creating one.
+async fn insert_first_admin(
+    state: &AppState,
+    username: &str,
+    password_hash: &str,
+) -> Result<Option<String>, ApiError> {
+    let mut tx = state.db.begin_write().await?;
+    lock_users(&mut tx).await?;
+    let users: i64 = sqlx::query("SELECT COUNT(*) AS n FROM admin_users")
+        .fetch_one(&mut *tx)
+        .await?
+        .try_get("n")?;
+    if users > 0 {
+        return Ok(None);
+    }
+    let id = uuid::Uuid::now_v7().to_string();
     sqlx::query(
         "INSERT INTO admin_users (id, username, password_hash, role, created_at, joined_at) \
          VALUES ($1, $2, $3, $4, $5, $5)",
     )
-    .bind(uuid::Uuid::now_v7().to_string())
-    .bind(&state.config.admin_username)
-    .bind(hash)
+    .bind(&id)
+    .bind(username)
+    .bind(password_hash)
     .bind(UserRole::Admin.as_str())
     .bind(now_ms())
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?;
-    tracing::info!(username = %state.config.admin_username, "admin account created");
-    Ok(())
+    tx.commit().await?;
+    Ok(Some(id))
 }
 
 pub(crate) fn bearer_secret(headers: &HeaderMap) -> Option<&str> {
@@ -666,19 +694,14 @@ async fn login(
         ),
         None => (None, None),
     };
-    let session = match &user_id {
-        Some(id) => live_session(&state, &jar, id).await?,
-        None => None,
-    };
-    // A name nobody can sign in with has the same limit, or the 429 would tell it apart.
-    let name_key = match &user_id {
-        Some(id) => id.clone(),
-        None => limits::unknown_name(&req.username),
-    };
-    let name_counted = state
-        .auth
-        .limits
-        .check_login_name(client, &name_key, session.is_some())?;
+    // Asked for an unknown name too, so that the time of the answer tells nothing.
+    let session = live_session(&state, &jar, user_id.as_deref().unwrap_or_default()).await?;
+    let name_counted = state.auth.limits.check_login_name(
+        client,
+        &req.username,
+        user_id.as_deref(),
+        session.is_some(),
+    )?;
     let password = req.password;
     let verified = stored.clone();
     let judged = state
@@ -693,7 +716,7 @@ async fn login(
         Ok(ok) => ok,
         Err(busy) => {
             state.auth.limits.login_released(client, &req.username);
-            state.auth.limits.name_released(&name_key, name_counted);
+            state.auth.limits.name_released(&req.username, name_counted);
             return Err(busy);
         }
     };
@@ -710,10 +733,8 @@ async fn login(
         state.auth.limits.step_up_succeeded(session);
     }
     state.auth.limits.login_succeeded(client, &req.username);
-    state
-        .auth
-        .limits
-        .name_succeeded(client, &user_id, name_counted);
+    state.auth.limits.name_released(&req.username, name_counted);
+    state.auth.limits.remember(client, &user_id);
     let jar = start_session(&state, jar, &user_id, &hash).await?;
     Ok((jar, StatusCode::NO_CONTENT))
 }
@@ -775,6 +796,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .merge(setup::routes())
         .merge(account::routes())
         .merge(tokens::routes())
+        .merge(users::routes())
+        .merge(links::routes())
 }
 
 #[cfg(test)]

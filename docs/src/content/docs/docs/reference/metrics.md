@@ -8,7 +8,7 @@ The server exposes the state of the fleet in the Prometheus text format. The rep
 
 There are two ways, and you can use both.
 
-**On the main port, with a token.** `GET /metrics` on the address of the web interface answers to an API token that has the `metrics:read` scope, or to a signed-in administrator session. Create the token under Settings, API tokens, pick only `metrics:read` and an expiry you can live with, and renew the token before it ends. The token is shown once. Without a token the answer is `401`, with a token that lacks the scope `403`.
+**On the main port, with a token.** `GET /metrics` on the address of the web interface answers to an API token that has the `metrics:read` scope, or to a signed-in session of an `admin`, `operator` or `viewer`. Create the token under Settings, API tokens, pick only `metrics:read` and an expiry you can live with, and renew the token before it ends. The token is shown once. Without a token the answer is `401`, with a token that lacks the scope `403`.
 
 **On a separate address, without a token.** Set `metrics_listen` in `server.yaml`, the environment variable `LODESTORE_METRICS_LISTEN` or the flag `--metrics-listen`, for example `127.0.0.1:9464`. The server then serves only `/metrics` there and asks for no credentials. It is off by default.
 

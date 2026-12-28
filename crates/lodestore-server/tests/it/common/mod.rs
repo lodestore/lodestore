@@ -233,9 +233,20 @@ impl TestServer {
 
     /// Runs `request` while another transaction holds `users_lock`, applies `change_sql` in
     /// that transaction and returns the answer the request gets after the commit.
-    // On SQLite this proves only the answer after the change, not that the handler waits.
     pub async fn while_users_are_locked(
         &self,
+        request: impl Future<Output = reqwest::Response>,
+        change_sql: &str,
+    ) -> reqwest::Response {
+        let lock = "UPDATE settings SET value = value WHERE key = 'users_lock'";
+        self.while_row_is_locked(lock, request, change_sql).await
+    }
+
+    /// The same with the one row that `lock_sql` updates.
+    // On SQLite this proves only the answer after the change, not that the handler waits.
+    pub async fn while_row_is_locked(
+        &self,
+        lock_sql: &str,
         request: impl Future<Output = reqwest::Response>,
         change_sql: &str,
     ) -> reqwest::Response {
@@ -251,12 +262,12 @@ impl TestServer {
                     .expect("the holder's backend pid"),
             ),
         };
-        let locked = sqlx::query("UPDATE settings SET value = value WHERE key = 'users_lock'")
+        let locked = sqlx::query(sqlx::AssertSqlSafe(lock_sql.to_string()))
             .execute(&mut *holder)
             .await
-            .expect("taking users_lock")
+            .expect("taking the lock")
             .rows_affected();
-        assert_eq!(locked, 1, "the users_lock row is missing");
+        assert_eq!(locked, 1, "no row to lock: {lock_sql}");
 
         let waiting = async {
             let Some(pid) = pid else {
@@ -277,7 +288,10 @@ impl TestServer {
                 if blocked > 0 {
                     return;
                 }
-                assert!(Instant::now() < deadline, "no backend waits for users_lock");
+                assert!(
+                    Instant::now() < deadline,
+                    "no backend waits for: {lock_sql}"
+                );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
@@ -288,7 +302,7 @@ impl TestServer {
         };
         if let (Some(_), Some(response)) = (pid, &early) {
             panic!(
-                "the request finished without waiting for users_lock: {}",
+                "the request finished without waiting for {lock_sql}: {}",
                 response.status()
             );
         }
@@ -296,7 +310,7 @@ impl TestServer {
             .execute(&mut *holder)
             .await
             .expect("the change made under the lock");
-        holder.commit().await.expect("releasing users_lock");
+        holder.commit().await.expect("releasing the lock");
         match early {
             Some(response) => response,
             None => request.await,
@@ -515,6 +529,16 @@ impl Api {
             .send()
             .await
             .expect("PUT request")
+    }
+
+    pub async fn delete(&self, path: &str) -> reqwest::Response {
+        self.client
+            .delete(format!("{}{path}", self.base))
+            .header("cookie", &self.cookie)
+            .header("x-csrf-token", &self.csrf)
+            .send()
+            .await
+            .expect("DELETE request")
     }
 
     pub async fn join_token(&self, repository_id: &str, labels: Value) -> String {

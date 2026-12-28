@@ -950,6 +950,7 @@ function outcomeText(job: JobDetail) {
 					: e.notStarted(job.hostname);
 		case "cancelled":
 			if (job.error_code === "coalesced") return e.coalesced;
+			if (job.error_code === "author_lost_access") return e.authorLostAccess;
 			return kind === "restore"
 				? copy.jobs.otherStatusHint.cancelled
 				: copy.jobs.statusHint.cancelled;

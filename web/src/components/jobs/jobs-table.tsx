@@ -255,7 +255,9 @@ function OtherJobResult({ job }: { job: JobRow }) {
 		case "cancelled":
 			return (
 				<span className="text-sm text-muted-foreground">
-					{copy.jobs.otherStatusHint.cancelled}
+					{job.error_code === "author_lost_access"
+						? copy.jobs.errors.authorLostAccess
+						: copy.jobs.otherStatusHint.cancelled}
 				</span>
 			);
 		default:

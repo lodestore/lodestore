@@ -32,7 +32,7 @@ Every level has its own schedule. All three are on by default for every reposito
 | `packs` | `0 4 * * 3`, Wednesday at 04:00 | `5GiB` read per run |
 | `restore` | `0 5 2 * *`, the 2nd of the month at 05:00 | `20` files, `1GiB` written per run |
 
-Change the cron expression, the time zone and the limits in the repository settings or with `PUT /api/v1/repositories/{id}/checks/settings`. A level can be turned off. A repository whose checks are all off shows **Off**.
+Change the cron expression, the time zone and the limits in the repository settings or with `PUT /api/v1/repositories/{id}/checks/settings`. A level can be turned off. An `operator` can change these settings too, and is not asked for the password. A repository whose checks are all off shows **Off**.
 
 Details of the schedule:
 

@@ -530,6 +530,7 @@ pub(crate) async fn queue_guest_restore(
     state: &AppState,
     host_id: &str,
     started_by: String,
+    started_by_id: String,
     queued: Queued,
 ) -> Result<(StatusCode, Json<RestoreCreated>), ApiError> {
     let Queued {
@@ -589,6 +590,7 @@ pub(crate) async fn queue_guest_restore(
         conflict: conflict_name(ConflictPolicy::Unspecified).to_string(),
         restore_owners: false,
         started_by,
+        started_by_id: Some(started_by_id),
         image: None,
         guest: Some(guest),
         database: None,
@@ -694,6 +696,7 @@ pub async fn create_guest_restore(
         return super::vm_restore::create_vm_restore(
             &state,
             auth.actor(),
+            auth.user_id().to_owned(),
             body,
             (vmid, replace),
             row,
@@ -767,7 +770,8 @@ pub async fn create_guest_restore(
         expected,
         confirm,
     };
-    queue_guest_restore(&state, &target.id, auth.actor(), queued).await
+    let author = auth.user_id().to_owned();
+    queue_guest_restore(&state, &target.id, auth.actor(), author, queued).await
 }
 
 #[derive(Deserialize, IntoParams)]

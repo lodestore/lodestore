@@ -109,7 +109,7 @@ jobs:
         env:
           LODESTORE_TEST_POSTGRES_URL: postgres://postgres:lodestore@127.0.0.1:5432/postgres
           LODESTORE_TEST_REQUIRE_POSTGRES: "1"
-        run: cargo nextest run --workspace --profile ci --no-fail-fast -E 'package(lodestore-server) & test(/^(access|account|auth|demo_mode|enroll|token_upgrade|tokens)::/)'
+        run: cargo nextest run --workspace --profile ci --no-fail-fast -E 'package(lodestore-server) & test(/^(access|account|auth|demo_mode|enroll|token_upgrade|tokens|users)::/)'
       - name: Run the compromised-agent suite
         shell: bash
         run: cargo nextest run --workspace --profile adversarial --no-fail-fast

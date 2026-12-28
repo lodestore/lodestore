@@ -705,6 +705,7 @@ static RESTORES: AtomicU64 = AtomicU64::new(0);
 async fn restore_job(env: &VmEnv, host: &Host, snapshot: &str, guest: bool) -> String {
     let id = format!("restore-{}", RESTORES.fetch_add(1, Ordering::Relaxed));
     let record = RestoreRecord {
+        started_by_id: None,
         snapshot_id: snapshot.to_string(),
         source_repository_id: env.repo.clone(),
         source_host_id: Some(host.id.clone()),

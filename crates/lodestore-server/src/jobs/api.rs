@@ -959,6 +959,7 @@ pub async fn create_restore(
             accept_unverified: body.accept_unverified,
         },
         &auth.actor(),
+        Some(auth.user_id()),
         || auth.require_also_or_step_up(Scope::RestoreInPlace, RESTORE_IMAGE_OVERWRITE_PURPOSE),
     )
     .await?;

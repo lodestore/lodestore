@@ -15,6 +15,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::limits::{GuardError, client_ip};
+use super::users::{drop_links_created_by, revoke_own_tokens};
 use super::{
     AnySession, AuthUser, MAX_SUBMITTED_PASSWORD_BYTES, SESSION_COOKIE, SESSION_LIFETIME,
     check_password, hash_password, insert_session_row, lock_users, session_cookie, session_hash,
@@ -282,35 +283,15 @@ async fn change_password(
         .map_err(ApiError::from)?;
     let now = now_ms();
     if input.revoke_tokens {
-        sqlx::query(
-            "UPDATE api_tokens SET revoked_at = $1 \
-             WHERE revoked_at IS NULL AND owner_user_id = $2",
-        )
-        .bind(now)
-        .bind(&user.user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(ApiError::from)?;
-        sqlx::query(
-            "UPDATE join_tokens SET expires_at = $1 \
-             WHERE used_at IS NULL AND expires_at > $1 AND owner_user_id = $2",
-        )
-        .bind(now)
-        .bind(&user.user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(ApiError::from)?;
+        revoke_own_tokens(&mut tx, &user.user_id, now)
+            .await
+            .map_err(ApiError::from)?;
     }
     // Whoever changes a password after a break-in must also close the invitations
     // the intruder could have created, with or without a token to revoke.
-    sqlx::query(
-        "UPDATE admin_users SET link_hash = NULL, link_expires_at = NULL, link_created_by = NULL \
-         WHERE link_created_by = $1",
-    )
-    .bind(&user.user_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(ApiError::from)?;
+    drop_links_created_by(&mut tx, &user.user_id)
+        .await
+        .map_err(ApiError::from)?;
     let cookie =
         insert_session_row(&mut tx, &user.user_id, SESSION_LIFETIME, Some(now), false).await?;
     tx.commit().await.map_err(ApiError::from)?;
@@ -324,7 +305,9 @@ async fn change_password(
     operation_id = "step_up",
     summary = "Enter the password again",
     description = "A signed-in session must have entered its password within the last 15 \
-        minutes to create an API token or a join token; to start a restore that writes in \
+        minutes to create an API token or a join token; to invite a user, create a new \
+        invitation link, reset a password, change a role, or disable, enable or delete a user; \
+        to start a restore that writes in \
         place, restores owners or targets an agent without `restore_roots_v1`; to create, \
         update or apply policies so that hooks or retention change, or the schedule \
         (cron, time zone, jitter or catch-up window), or what or where a policy with \

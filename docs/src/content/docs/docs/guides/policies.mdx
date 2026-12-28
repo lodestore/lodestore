@@ -256,7 +256,7 @@ A policy with no schedule and no `maxAge` has no limit: it runs only by hand, so
 
 ## What an API token may change
 
-An administrator's session may change everything on this page, after the password was entered again for the changes below. An API token, for example in a CI job that runs `lode apply`, needs `policies:write` to change a policy and more when the change reaches further than the policy itself:
+A session of an `admin` may change everything on this page, after the password was entered again for the changes below. An API token, for example in a CI job that runs `lode apply`, needs `policies:write` to change a policy and more when the change reaches further than the policy itself:
 
 | Change | Extra scope |
 | --- | --- |
@@ -267,5 +267,7 @@ An administrator's session may change everything on this page, after the passwor
 | Delete a policy with retention, also with `lode apply --prune` | `snapshots:delete`, because a new policy with the same name and repository takes over its snapshots |
 
 The server answers 403 and names the scope; for hooks it also lists the policies. `lode apply` refuses the whole run in these cases, and `--dry-run` shows the refusal beforehand.
+
+An `operator`, in a session or with a token, has `policies:write` but neither `snapshots:delete` nor `hooks:write`, so only an `admin` makes the changes that need one of those (see [Users and roles](/docs/security/threat-model/#users-and-roles)).
 
 Apart from an administrator's session, every caller, API tokens included, can start the same policy on the same host at most 6 times per hour. The seventh request gets a 429 with `Retry-After`. An administrator's session is not limited, and scheduled runs do not count.
