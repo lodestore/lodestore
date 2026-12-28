@@ -23,7 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
 import { isInsecureOrigin } from "@/lib/insecure";
-import { infoQuery } from "@/lib/session";
+import { infoQuery, useCan } from "@/lib/session";
 
 const UNLOCK_KEY = "banner-dismissed:unlock-key";
 const UNENCRYPTED = "banner-dismissed:unencrypted";
@@ -188,10 +188,13 @@ function DemoBanner() {
 
 export function AppBanners() {
 	const info = useQuery(infoQuery);
+	const can = useCan();
 	const { dismissed, dismiss } = useDismiss([UNLOCK_KEY, UNENCRYPTED]);
 
 	const showUnlock =
-		info.data?.unlock_key_source === "data_dir" && !dismissed.has(UNLOCK_KEY);
+		can("settings:write") &&
+		info.data?.unlock_key_source === "data_dir" &&
+		!dismissed.has(UNLOCK_KEY);
 	const showUnencrypted =
 		isInsecureOrigin(location.protocol, location.hostname) &&
 		!dismissed.has(UNENCRYPTED);

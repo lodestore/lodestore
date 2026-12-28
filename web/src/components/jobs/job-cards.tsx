@@ -1369,7 +1369,14 @@ function pitrOutcome(job: JobDetail, info: PgPitrInfo): Outcome {
 				: undefined;
 	switch (job.state) {
 		case "cancelled":
-			return { title: c.cancelled, after };
+			return {
+				title: c.cancelled,
+				text:
+					job.error_code === "author_lost_access"
+						? copy.jobs.errors.authorLostAccess
+						: undefined,
+				after,
+			};
 		case "interrupted":
 			return {
 				title: c.interrupted,

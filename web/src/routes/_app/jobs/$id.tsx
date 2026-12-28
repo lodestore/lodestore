@@ -40,6 +40,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { useCan } from "@/lib/session";
 import { shortId } from "@/lib/snapshot";
 
 export const Route = createFileRoute("/_app/jobs/$id")({
@@ -195,6 +196,7 @@ function JobPage() {
 		},
 	});
 	const job = query.data;
+	const canRun = useCan()("jobs:run");
 	const notFound =
 		query.error instanceof ApiError && query.error.status === 404;
 	const [cancelling, setCancelling] = useState(false);
@@ -277,8 +279,9 @@ function JobPage() {
 								<JobSubline job={job} />
 							</p>
 						</div>
-						<div className="flex gap-2">
-							{isActive(job.state) &&
+						<div className="flex gap-2 empty:hidden">
+							{canRun &&
+								isActive(job.state) &&
 								job.kind !== "download" &&
 								job.kind !== "agent_update" && (
 									<Button
@@ -289,7 +292,8 @@ function JobPage() {
 										{copy.jobs.cancelJob}
 									</Button>
 								)}
-							{!isActive(job.state) &&
+							{canRun &&
+								!isActive(job.state) &&
 								job.kind === "backup" &&
 								job.source !== "cli" &&
 								job.source !== "wal" &&
