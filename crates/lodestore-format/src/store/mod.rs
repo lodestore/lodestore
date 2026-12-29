@@ -13,11 +13,13 @@ mod url;
 
 use std::fmt;
 use std::future::Future;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::audit::anchor::{ANCHOR_PREFIX, ANCHOR_V1};
 use crate::error::{Error, Result};
 
 pub use local::LocalFsStore;
@@ -311,6 +313,92 @@ impl<T: BlobDelete> BlobDelete for &T {
     }
 }
 
+/// Which names [`Store::scan_audit_names`] passes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameView {
+    /// The objects that are there now.
+    Current,
+    /// Every version and delete marker the store kept.
+    Versions,
+}
+
+/// One name of a scan. `current` is false for a version that was deleted or
+/// replaced by a delete marker.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditName<'a> {
+    pub key: &'a str,
+    pub current: bool,
+}
+
+/// Whether a scan of [`NameView::Versions`] saw what was deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Versions {
+    Read,
+    /// The store keeps no versions or cannot list them.
+    #[default]
+    Unsupported,
+    /// The key may not list versions.
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Scan {
+    /// More anchor names than the limit: the rest was not looked at.
+    pub truncated: bool,
+    /// Only of a scan of [`NameView::Versions`].
+    pub versions: Versions,
+    /// There are anchor names of a later version.
+    pub newer: bool,
+}
+
+/// How far the scans got, kept by the caller so that it can say so when it
+/// gives up on one.
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub scanned: AtomicU64,
+    /// Of `scanned`, the names that are not anchors of this version.
+    pub other: AtomicU64,
+}
+
+/// What the backends feed their listing to: it counts, applies the limit and
+/// passes the anchor names on.
+struct NameScan<'a, F> {
+    limit: usize,
+    counted: usize,
+    progress: &'a Progress,
+    visit: F,
+    scan: Scan,
+}
+
+impl<F: FnMut(AuditName<'_>) -> ControlFlow<()>> NameScan<'_, F> {
+    /// A delete marker does not count towards the limit, so that a name costs
+    /// the same before and after it is deleted.
+    fn offer(&mut self, key: &str, current: bool, marker: bool) -> ControlFlow<()> {
+        self.progress.scanned.fetch_add(1, Ordering::Relaxed);
+        if !key.starts_with(ANCHOR_V1) {
+            self.progress.other.fetch_add(1, Ordering::Relaxed);
+            self.scan.newer |= is_newer_anchor(key);
+            return ControlFlow::Continue(());
+        }
+        if !marker {
+            if self.counted >= self.limit {
+                self.scan.truncated = true;
+                return ControlFlow::Break(());
+            }
+            self.counted += 1;
+        }
+        (self.visit)(AuditName { key, current })
+    }
+}
+
+/// `locks/audit-v2-…` to `locks/audit-v9-…`.
+fn is_newer_anchor(key: &str) -> bool {
+    matches!(
+        key.strip_prefix(ANCHOR_PREFIX).map(str::as_bytes),
+        Some([b'v', b'2'..=b'9', b'-', ..])
+    )
+}
+
 pub enum Store {
     Local(LocalFsStore),
     S3(S3Store),
@@ -372,6 +460,37 @@ impl Store {
             Store::Opendal(s) => s.modified_ms(key).await,
             Store::Sftp(s) => s.modified_ms(key).await,
         }
+    }
+
+    /// The names of the audit anchors, one at a time: nothing but the names is
+    /// read and none is kept here. `visit` may stop the scan.
+    pub async fn scan_audit_names<F>(
+        &self,
+        view: NameView,
+        limit: usize,
+        progress: &Progress,
+        visit: F,
+    ) -> std::result::Result<Scan, BlobError>
+    where
+        F: FnMut(AuditName<'_>) -> ControlFlow<()> + Send,
+    {
+        let mut names = NameScan {
+            limit,
+            counted: 0,
+            progress,
+            visit,
+            scan: Scan::default(),
+        };
+        match (self, view) {
+            (Store::Local(s), NameView::Current) => s.scan_locks(&mut names).await?,
+            (Store::Sftp(s), NameView::Current) => s.scan_locks(&mut names).await?,
+            (Store::Local(_) | Store::Sftp(_), NameView::Versions) => {}
+            (Store::S3(s), NameView::Current) => s3::scan_current(&s.op, &mut names).await?,
+            (Store::S3(s), NameView::Versions) => s3::scan_versions(&s.op, &mut names).await?,
+            (Store::Opendal(s), NameView::Current) => s3::scan_current(&s.op, &mut names).await?,
+            (Store::Opendal(s), NameView::Versions) => s3::scan_versions(&s.op, &mut names).await?,
+        }
+        Ok(names.scan)
     }
 
     fn probe_op(&self, key: &str) -> std::result::Result<Option<&::opendal::Operator>, BlobError> {

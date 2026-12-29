@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io::SeekFrom;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::purge::{BlobPurge, PurgeOutcome};
 use super::s3::check_key;
-use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta};
+use super::{AuditName, BlobDelete, BlobError, BlobStore, ListEntry, NameScan, ObjectMeta};
 use crate::error::{Error, Result};
 
 const DEFAULT_PORT: u16 = 22;
@@ -239,7 +239,7 @@ fn fingerprint(key: &PublicKey) -> String {
 
 struct Conn {
     sftp: SftpSession,
-    _handle: Handle<Pinned>,
+    handle: Handle<Pinned>,
     hardlink: bool,
     fsync: bool,
 }
@@ -736,7 +736,7 @@ impl SftpStore {
         .map_err(|e| temporary(format!("SFTP handshake failed: {e}")))?;
         Ok(Conn {
             sftp,
-            _handle: handle,
+            handle,
             hardlink,
             fsync,
         })
@@ -1209,6 +1209,83 @@ impl SftpStore {
             Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(Vec::new()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// A session of its own on the connection, with `dir` open: `SftpSession`
+    /// collects a whole directory before it returns any of it. `None` when
+    /// there is no such directory.
+    async fn open_dir(
+        conn: &Conn,
+        dir: &str,
+    ) -> std::result::Result<Option<(RawSftpSession, String)>, SftpFail> {
+        let broken = |error: russh::Error| SftpFail {
+            status: None,
+            message: format!("cannot open an SFTP channel: {error}"),
+            transport: true,
+        };
+        let channel = conn.handle.channel_open_session().await.map_err(broken)?;
+        channel
+            .request_subsystem(true, SFTP_SUBSYSTEM)
+            .await
+            .map_err(broken)?;
+        let raw = RawSftpSession::new(channel.into_stream());
+        raw.set_timeout(REQUEST_TIMEOUT_SECS);
+        raw.init().await?;
+        match raw.opendir(dir).await {
+            Ok(opened) => Ok(Some((raw, opened.handle))),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The files of `locks/`, a reply at a time.
+    pub(super) async fn scan_locks<F>(
+        &self,
+        names: &mut NameScan<'_, F>,
+    ) -> std::result::Result<(), BlobError>
+    where
+        F: FnMut(AuditName<'_>) -> ControlFlow<()> + Send,
+    {
+        let path = self.path("locks");
+        let opened = self
+            .run(|conn| {
+                let path = path.clone();
+                async move {
+                    let opened = Self::open_dir(&conn, &path).await?;
+                    Ok(opened.map(|(raw, handle)| (conn, raw, handle)))
+                }
+            })
+            .await?;
+        let Some((conn, raw, handle)) = opened else {
+            return Ok(());
+        };
+        let result = 'read: loop {
+            let reply = match raw.readdir(handle.as_str()).await {
+                Ok(reply) => reply,
+                Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break Ok(()),
+                Err(e) => break Err(SftpFail::from(e)),
+            };
+            for file in reply.files {
+                let entry = raw_entry(file.filename, &file.attrs);
+                if entry.kind == RawKind::File
+                    && let Some(key) = entry_key("locks/", &entry.name)
+                    && names.offer(&key, true, false).is_break()
+                {
+                    break 'read Ok(());
+                }
+            }
+        };
+        // The scan is over either way; a session that cannot be closed goes
+        // with the connection.
+        let _ = raw.close(handle).await;
+        let _ = raw.close_session();
+        if let Err(fail) = result {
+            if fail.transport {
+                self.reset(&conn).await;
+            }
+            return Err(fail.into_blob());
+        }
+        Ok(())
     }
 
     /// The keys under `tmp/` whose modification time is `older_than_ms` or

@@ -19,6 +19,7 @@ use lodestore_format::attest::{
     ATTEST_FRAME_V1, MAX_ATTEST_SIZE, attest_key, open_attestation, open_provenance,
     peek_attestation,
 };
+use lodestore_format::audit::anchor::Anchor;
 use lodestore_format::audit::{Envelope, ExportHeader, Record};
 use lodestore_format::crypto::{
     self, Entropy, NONCE_LEN, RepoId, attest_mac, open_gc_manifest_body, open_index_shard,
@@ -98,6 +99,18 @@ pub fn tree_cursor(data: &[u8]) {
         let len = nodes.len();
         let paths = hooks::cursor_paths(nodes, data.len() as u64, b"/base".to_vec());
         assert_eq!(paths.len(), len, "the cursor must hand out every node once");
+    }
+}
+
+pub fn audit_anchor_key(data: &[u8]) {
+    // The key and repository of the golden vectors, so that their names open.
+    let (k_srv, repo_id) = ([7; 32], [9; 16]);
+    let Ok(key) = std::str::from_utf8(data) else {
+        return;
+    };
+    if let Some(anchor) = Anchor::open(&k_srv, &repo_id, key) {
+        assert_eq!(anchor.key(&k_srv, &repo_id).ok().as_deref(), Some(key));
+        let _ = anchor.point_id();
     }
 }
 
@@ -1083,6 +1096,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("tree_cursor", tree_cursor),
     ("attest_peek", attest_peek),
     ("audit_record", audit_record),
+    ("audit_anchor_key", audit_anchor_key),
     ("index_shard", index_shard),
     ("gc_manifest", gc_manifest),
     ("writer_marker", writer_marker),

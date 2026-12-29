@@ -7,6 +7,8 @@
 //! or of the hash changes; a new field or value leaves it alone, so an older
 //! reader can still check the chain (`Envelope`).
 
+pub mod anchor;
+
 use std::collections::{BTreeMap, HashMap};
 
 use data_encoding::HEXLOWER;
