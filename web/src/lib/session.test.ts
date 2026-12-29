@@ -14,7 +14,7 @@ describe("holds", () => {
 		expect(holds(undefined, "hosts:read")).toBe(false);
 	});
 
-	it("shows a demo visitor every action but the users", () => {
+	it("shows a demo visitor every action but the users and the audit log", () => {
 		const session = {
 			username: "admin",
 			csrf_token: "c",
@@ -25,6 +25,7 @@ describe("holds", () => {
 		expect(holds(session, "restore:in-place")).toBe(true);
 		expect(holds(session, "users:read")).toBe(false);
 		expect(holds(session, "users:write")).toBe(false);
+		expect(holds(session, "audit:read")).toBe(false);
 	});
 });
 

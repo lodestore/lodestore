@@ -39,9 +39,17 @@ export type AnyScope =
 	| "users:read"
 	| "users:write";
 
-/** The demo shows every action except managing users; the server refuses them. */
+/**
+ * The demo shows every action except managing users and reading the audit log,
+ * which holds other visitors' addresses; the server refuses them.
+ */
 export function holds(session: SessionInfo | undefined, scope: AnyScope) {
-	if (session?.role === "demo" && !scope.startsWith("users:")) return true;
+	if (
+		session?.role === "demo" &&
+		!scope.startsWith("users:") &&
+		scope !== "audit:read"
+	)
+		return true;
 	return session?.scopes.includes(scope) ?? false;
 }
 

@@ -78,6 +78,7 @@ export const roleScopes = {
 		"restore:preview",
 		"users:read",
 		"users:write",
+		"audit:read",
 	],
 	operator: [
 		...viewerScopes,

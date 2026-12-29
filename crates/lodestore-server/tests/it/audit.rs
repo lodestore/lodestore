@@ -3,11 +3,12 @@
 use data_encoding::HEXLOWER;
 use lodestore_format::audit::{Envelope, GENESIS, record_hash};
 use lodestore_server::audit::{Entry, log};
+use lodestore_server::auth::tokens::Scope;
 use lodestore_server::db::Db;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use crate::common::{Api, TestServer, backends, bearer_client};
+use crate::common::{Api, TestServer, Visitor, backends, bearer_client};
 
 const RECORDS: &str = "/api/v1/audit/records";
 
@@ -100,6 +101,12 @@ async fn a_role_change_is_recorded() {
     }
 }
 
+async fn read_with(ts: &TestServer, token: &str) -> u16 {
+    let url = format!("{}{RECORDS}", ts.rest_url());
+    let response = bearer_client(token).get(url).send().await.unwrap();
+    response.status().as_u16()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn records_need_audit_read() {
     for backend in backends() {
@@ -111,12 +118,54 @@ async fn records_need_audit_read() {
             assert_eq!(user.get(RECORDS).await.status(), 403, "[{name}] {role}");
         }
         let token = ts.issue_token(&["hosts:read"]).await;
-        let response = bearer_client(&token)
-            .get(format!("{}{RECORDS}", ts.rest_url()))
-            .send()
+        assert_eq!(read_with(&ts, &token).await, 403, "[{name}]");
+        let anonymous = reqwest::get(format!("{}{RECORDS}", ts.rest_url()))
             .await
             .unwrap();
-        assert_eq!(response.status(), 403, "[{name}]");
+        assert_eq!(anonymous.status(), 401, "[{name}]");
+        ts.stop().await;
+
+        let demo = TestServer::start_with(&backend, |config| config.demo_mode = true).await;
+        let visitor = Visitor::demo(&demo).await;
+        assert_eq!(visitor.get(RECORDS).await.status, 403, "[{name}]");
+        demo.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_with_audit_read_reads_records() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let request = json!({ "name": "siem", "scopes": ["audit:read"], "expires_in_days": null });
+        let carol = ts.user("carol", "admin").await;
+        let issued = carol.post("/api/v1/tokens", &request).await;
+        assert_eq!(issued.status(), 201, "[{name}]");
+        let issued: Value = issued.json().await.unwrap();
+        let token = issued["token"].as_str().unwrap();
+        assert_eq!(read_with(&ts, token).await, 200, "[{name}]");
+
+        let operator = ts.user("oscar", "operator").await;
+        let refused = operator.post("/api/v1/tokens", &request).await;
+        assert_eq!(refused.status(), 403, "[{name}]");
+
+        // The role of the owner is read at every request.
+        ts.set_role("carol", "operator").await;
+        assert_eq!(read_with(&ts, token).await, 403, "[{name}]");
+
+        // A token issued before the scope existed holds every other one.
+        let old = ts.issue_token(&["hosts:read"]).await;
+        let others: Vec<&str> = Scope::ALL
+            .iter()
+            .filter(|&&scope| scope != Scope::AuditRead)
+            .map(|scope| scope.as_str())
+            .collect();
+        sqlx::query("UPDATE api_tokens SET scopes_json = $1 WHERE name = 'test'")
+            .bind(serde_json::to_string(&others).unwrap())
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(read_with(&ts, &old).await, 403, "[{name}]");
         ts.stop().await;
     }
 }
