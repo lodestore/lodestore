@@ -33,7 +33,13 @@ The **outcome** is a second record that names the event. A handler that changes 
 
 Two outcomes are `done` although not everything was done: a restore that ended with warnings has the code `warnings`, and a cleanup that Object Lock kept from erasing some versions is `done` with their number. A cleanup whose deletion was run again, after the server stopped or a delete failed, is `unknown` without numbers, with `gc_incomplete` or the code of the earlier stop: a run counts only what it removes itself.
 
-A sign-in, the setup of the server, a password change, an accepted link, a change of the retention period, a host enrollment, a refusal and `audit.expired` are one record each instead of this pair. Repeats of the same refusal within an hour are folded: the first is written at once, and a later record says how often it came (`count`, from `first_at`).
+One `failed` changed something: the fifth wrong password in a row typed under a session ends that session, and its record, written on its own rather than folded with the guesses before it, says so with `details.session_ended`.
+
+A sign-in, the setup of the server, a password change, an accepted link, a change of the retention period, a host enrollment, a refusal made before the action starts and `audit.expired` are one record each instead of this pair.
+
+Repeats of such a refusal, and of a wrong password at sign-in or password change, are folded within an hour: the first is written at once, and a later record says how often it came (`count`, from `first_at`, the last time in `details.last_at`). For a signed-in caller and for wrong passwords of one account, that record also has `details.addresses`: the first 10 addresses they came from, with a `total` counted up to 256. A kind is who was refused what: for a signed-in caller the user or token, the action, the code and the object; for anyone else the address, the action and the code. Only 64 kinds an hour are written apart for one user with their tokens, and 16 per action for all callers who are not signed in (the refusals of the demo, and those of the growth limit, are one group each in place of an action). What goes past that is counted in one shared record, marked `details.others` for a user and `details.other_addresses` for the rest: it has no object, the latter also no address, and its action and code are those of the first that went past.
+
+A refusal that a recorded action meets after it started, such as `step_up_required`, and a wrong password at step-up are not folded: each writes an event and an outcome.
 
 ### The record
 
