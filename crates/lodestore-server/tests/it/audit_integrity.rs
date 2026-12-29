@@ -3990,3 +3990,42 @@ async fn a_swapped_endpoint_is_shown_and_decided_on() {
     assert_eq!(refused(response).await, (409, "integrity_changed".into()));
     ts.stop().await;
 }
+
+/// Only the rows the administrator was shown are rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn columns_changed_since_the_check_are_not_repaired() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, _) = anchored(&backend).await;
+        let end = head(&ts).await;
+        let edit = |seq: i64| format!("UPDATE audit_events SET address = 'x' WHERE seq = {seq}");
+        let edited = "address = 'x'";
+        sql(&ts, edit(end)).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(kinds(&got), ["columns"], "[{name}] {got}");
+
+        // One more before the decision.
+        sql(&ts, edit(end - 1)).await;
+        let response = acknowledge(&api, &ids(&got), "r").await;
+        assert_eq!(
+            refused(response).await,
+            (409, "integrity_changed".into()),
+            "[{name}]"
+        );
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(count(&ts, edited).await, 2, "[{name}]");
+        assert_eq!(got["problems"][0]["count"], 2, "[{name}] {got}");
+
+        // And one between the decision and the repair.
+        accept_gap(&api, &got).await;
+        sql(&ts, edit(end - 2)).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(count(&ts, edited).await, 3, "[{name}]");
+        assert_eq!(got["problems"][0]["count"], 3, "[{name}] {got}");
+        accept_gap(&api, &got).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(count(&ts, edited).await, 0, "[{name}]");
+        assert_eq!(got["outcome"], "acknowledged", "[{name}] {got}");
+        ts.stop().await;
+    }
+}

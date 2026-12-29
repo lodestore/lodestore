@@ -68,8 +68,8 @@ struct Schedule {
     decisions: u64,
     /// A decision was taken and no check has ended since.
     stale: bool,
-    /// Up to which record the columns may be rewritten from the bodies.
-    repair: Option<i64>,
+    /// Which columns may be rewritten from the bodies.
+    repair: Option<Repair>,
     /// The repositories that answer and that the checks do not confirm.
     ill: BTreeMap<String, Ill>,
     /// How many checks in a row could not be done.
@@ -191,7 +191,13 @@ pub(super) struct Tail {
     pub(super) end: Option<(i64, [u8; 32])>,
     /// How many rows there were beyond the head, and a digest of them.
     pub(super) beyond: (u64, blake3::Hash),
+    /// The same of the rows whose columns say something else than their bodies.
+    pub(super) columns: (u64, blake3::Hash),
 }
+
+/// The rows whose columns an administrator let the next check rewrite: those up
+/// to a number, as long as these are the ones that differ.
+type Repair = (i64, (u64, blake3::Hash));
 
 /// Why the last check does not allow a deletion.
 pub(super) enum Uncovered {
@@ -324,7 +330,7 @@ pub(super) fn decided(
     store: Option<&str>,
     closed: &HashSet<Id>,
     taken: Vec<Acknowledgement>,
-    repair: Option<i64>,
+    repair: Option<Repair>,
 ) {
     {
         let mut schedule = state.audit.integrity.schedule();
@@ -448,8 +454,8 @@ pub async fn check(state: &AppState, now: i64) {
         schedule.busy = true;
         (schedule.decisions, schedule.repair.take())
     };
-    if let Some(upto) = repair
-        && let Err(error) = repair_columns(state, upto).await
+    if let Some(repair) = repair
+        && let Err(error) = repair_columns(state, repair).await
     {
         // What is left is named again, and acknowledged again.
         tracing::warn!("repairing the columns of the audit log failed: {error:#}");
@@ -949,6 +955,7 @@ async fn records(
 
     let mut read = 0;
     let (mut row_at_end, mut beyond) = (None, (0, blake3::Hasher::new()));
+    let mut columns = (0, blake3::Hasher::new());
     let to = last.map_or(head, |last| last.max(head));
     let mut from = first.unwrap_or(1);
     loop {
@@ -964,7 +971,12 @@ async fn records(
                 add_row(&mut beyond, seq, &digest);
             }
             let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
-            if inspect(&mut *conn, &mut verifier, keys, row, seq, rows).await? {
+            let found = inspect(&mut *conn, &mut verifier, keys, row, seq, rows).await?;
+            if found.differs {
+                verifier.mark_columns(seq, &digest);
+                add_row(&mut columns, seq, &digest);
+            }
+            if found.unsigned {
                 unsigned.push(seq);
             }
         }
@@ -985,6 +997,7 @@ async fn records(
         hash: head_hash,
         end: row_at_end,
         beyond: (beyond.0, beyond.1.finalize()),
+        columns: (columns.0, columns.1.finalize()),
     };
     Ok((report, tail))
 }
@@ -1001,23 +1014,56 @@ pub(super) fn add_row(rows: &mut (u64, blake3::Hasher), seq: i64, digest: &[u8; 
     rows.1.update(&seq.to_be_bytes()).update(digest);
 }
 
-/// Rewrites from their bodies the columns of the rows up to `upto` that say
-/// something else. Of a body that gives no record only the time is written, as
-/// only that one is checked.
-async fn repair_columns(state: &AppState, upto: i64) -> anyhow::Result<()> {
-    let differing = |row: &AnyRow, outcomes: &HashMap<i64, Vec<AnyRow>>| {
-        let seq: i64 = row.try_get("seq").ok()?;
-        let body = row.try_get::<String, _>("body").ok()?;
-        let Ok(record) = Record::parse(&body) else {
-            let at = Envelope::parse(&body).ok()?.at;
-            return (row.try_get::<i64, _>("at").ok() != Some(at)).then_some((seq, Err(at)));
-        };
-        let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
-        let expected = log::Expected::of(&record, seq, rows);
-        let hash = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
-        let held = row.try_get::<String, _>("hash").is_ok_and(|h| h == hash);
-        (!held || !expected.held_by(row)).then_some((seq, Ok((expected, hash))))
+/// What the columns of a row should say, with the hash of its body. Of a body
+/// that gives no record that is only the time, as only that one is checked.
+type Fix = Result<(log::Expected, String), i64>;
+
+/// The number of a row whose columns say something else than its body.
+fn differing(row: &AnyRow, outcomes: &HashMap<i64, Vec<AnyRow>>) -> Option<(i64, Fix)> {
+    let seq: i64 = row.try_get("seq").ok()?;
+    let body = row.try_get::<String, _>("body").ok()?;
+    let Ok(record) = Record::parse(&body) else {
+        let at = Envelope::parse(&body).ok()?.at;
+        return (row.try_get::<i64, _>("at").ok() != Some(at)).then_some((seq, Err(at)));
     };
+    let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
+    let expected = log::Expected::of(&record, seq, rows);
+    let hash = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
+    let held = row.try_get::<String, _>("hash").is_ok_and(|h| h == hash);
+    (!held || !expected.held_by(row)).then_some((seq, Ok((expected, hash))))
+}
+
+/// [`Tail::columns`] as it is now.
+pub(super) async fn columns(state: &AppState) -> anyhow::Result<(u64, blake3::Hash)> {
+    let mut columns = (0, blake3::Hasher::new());
+    let mut from = i64::MIN;
+    loop {
+        let mut conn = state.db.pool.acquire().await?;
+        let (page, outcomes) = log::page(&mut conn, from, i64::MAX, PAGE).await?;
+        drop(conn);
+        for row in &page {
+            if let Some((seq, _)) = differing(row, &outcomes) {
+                add_row(&mut columns, seq, &digest_of(row));
+            }
+        }
+        let next = match page.last() {
+            Some(end) => end.try_get::<i64, _>("seq")?.checked_add(1),
+            None => None,
+        };
+        let Some(next) = next else {
+            return Ok((columns.0, columns.1.finalize()));
+        };
+        from = next;
+    }
+}
+
+/// Rewrites from their bodies the columns that say something else, unless those
+/// are no longer the rows that were acknowledged.
+async fn repair_columns(state: &AppState, (upto, shown): Repair) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        columns(state).await? == shown,
+        "other rows differ than were acknowledged"
+    );
     let mut from = i64::MIN;
     loop {
         let mut conn = state.db.pool.acquire().await?;
@@ -1055,7 +1101,15 @@ async fn repair_columns(state: &AppState, upto: i64) -> anyhow::Result<()> {
     }
 }
 
-/// Returns whether the row is a record in force that lacks a seal.
+/// What the check found of one row.
+#[derive(Default)]
+struct Found {
+    /// Its columns say something else than its body, see [`differing`].
+    differs: bool,
+    /// It is a record in force that lacks a seal.
+    unsigned: bool,
+}
+
 async fn inspect(
     conn: &mut AnyConnection,
     verifier: &mut Verifier,
@@ -1063,7 +1117,7 @@ async fn inspect(
     row: &AnyRow,
     seq: i64,
     outcomes: &[AnyRow],
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Found> {
     // A value of the wrong type is an edit, not a failure.
     let text = |column: &str| row.try_get::<String, _>(column).unwrap_or_default();
     let (body, hash, seals) = (text("body"), text("hash"), seal_keys::parse(&text("seals")));
@@ -1074,18 +1128,21 @@ async fn inspect(
         // Of such a body only the time may still be read, and only that column
         // is held against it: the others could never be repaired. A wrong hash
         // already breaks the link to the next record.
+        let mut found = Found::default();
         if let Ok(envelope) = Envelope::parse(&body) {
-            if row.try_get::<i64, _>("at").ok() != Some(envelope.at) {
-                verifier.mark_columns(seq, &digest);
-            }
+            found.differs = row.try_get::<i64, _>("at").ok() != Some(envelope.at);
             verifier.mark_unsealed(seq, &digest);
         }
-        return Ok(false);
+        return Ok(found);
     };
     let expected = log::Expected::of(&record, seq, outcomes);
-    if !hashed || !expected.held_by(row) {
-        verifier.mark_columns(seq, &digest);
-    } else if row.try_get::<String, _>("search").ok().as_ref() != Some(&expected.columns.search) {
+    let mut found = Found {
+        differs: !hashed || !expected.held_by(row),
+        unsigned: false,
+    };
+    if !found.differs
+        && row.try_get::<String, _>("search").ok().as_ref() != Some(&expected.columns.search)
+    {
         // How a text is searched depends on the version of the server.
         sqlx::query("UPDATE audit_events SET search = $1 WHERE seq = $2")
             .bind(&expected.columns.search)
@@ -1095,13 +1152,14 @@ async fn inspect(
     }
     // Without any key no seal can be said to be lost.
     if keys.is_empty() || !is_service(&record) {
-        return Ok(false);
+        return Ok(found);
     }
     if !is_sealed(keys, seq, &digest, &seals) {
         verifier.mark_unsealed(seq, &digest);
-        return Ok(false);
+        return Ok(found);
     }
-    Ok(!seal_keys::missing(keys, &digest, &seals).is_empty())
+    found.unsigned = !seal_keys::missing(keys, &digest, &seals).is_empty();
+    Ok(found)
 }
 
 /// Remembers what the check saw of each repository, and seals what a repository
