@@ -1,6 +1,8 @@
 //! What the audit log says about a change, and what it never says.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::Ordering::SeqCst;
 
 use data_encoding::BASE64URL_NOPAD;
@@ -15,13 +17,18 @@ use lodestore_policy::source::{
 use lodestore_policy::{
     Alerts, Hook, Hooks, IoniceClass, Limits, PolicySpec, Retention, Schedule, Selector,
 };
-use lodestore_server::audit;
+use lodestore_server::audit::{self, Class};
 use lodestore_server::catalog::ingest_snapshot;
 use lodestore_server::db::Dialect;
 use lodestore_testkit::minio::MinioServer;
+use reqwest::Method;
 use serde_json::{Value, json};
+use sqlx::{Column, Row};
 
-use crate::common::{Api, TestServer, backends, seed_agent};
+use crate::common::{
+    ADMIN_PASSWORD, Api, TestServer, backends, concrete, operations, seed_agent, setup_lines,
+    setup_token,
+};
 use crate::db_facts::db_snapshot;
 use crate::db_jobs;
 use crate::guest_restore::{
@@ -846,6 +853,617 @@ async fn a_download_is_described() {
         let again = newest(&api, "download.archive").await;
         assert_ne!(again["seq"], item["seq"], "[{name}]");
         assert_eq!(again["outcome"], "failed", "[{name}] {again}");
+        ts.stop().await;
+    }
+}
+
+/// The prefix of every value the sweep sends.
+const MARK: &str = "cnry-";
+
+/// The markers a request may carry that the log shows, and why.
+const SHOWN: &[(&str, &str)] = &[
+    (
+        "cnry-post-api-v1-auth-login-username",
+        "who tried to sign in",
+    ),
+    ("cnry-user", "the name of an account"),
+    (
+        "cnry-post-api-v1-users-username",
+        "the name of an account the sweep made",
+    ),
+    (
+        "cnry-post-api-v1-notifications-channels-name",
+        "the name of a channel the sweep made",
+    ),
+    (
+        "cnry-post-api-v1-notifications-channels-settings-chat_id",
+        "the chat a channel writes to",
+    ),
+    ("cnry-manager", "who applied the policies"),
+    ("cnry-token", "the name of a token"),
+    ("cnry-label", "host labels"),
+    ("cnry-path", "what a policy backs up"),
+    ("cnry-exclude", "what a policy leaves out"),
+    ("cnry-destination", "where a restore writes"),
+    ("cnry-channel", "the name of a channel"),
+    (
+        "cnry-smtp",
+        "the mail server, its sender, user and recipient",
+    ),
+    ("cnry-repo", "the name and folder of a repository"),
+];
+
+/// Actions with a request body that the sweep cannot make succeed, and why.
+const NO_SUCCESS: &[(&str, &str)] = &[
+    (
+        "agent_update.start",
+        "takes host ids and a flag, and needs a signed agent release",
+    ),
+    (
+        "repository.replace_agent_options",
+        "needs a storage emulator: agent_options_replacement_is_never_echoed",
+    ),
+    ("repository.replace_host_key", "needs an SFTP server"),
+];
+
+/// Every marker `text` carries.
+fn markers(text: &str, into: &mut BTreeSet<String>) {
+    for (start, _) in text.match_indices(MARK) {
+        let end = text[start..]
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .map_or(text.len(), |length| start + length);
+        into.insert(text[start..end].to_string());
+    }
+}
+
+/// Values that fit `schema`, one for each variant it allows, every free string a
+/// marker named after its field.
+fn fitting(spec: &Value, schema: &Value, name: &str, depth: u8) -> Vec<Value> {
+    if depth > 8 {
+        return vec![Value::Null];
+    }
+    let of = |schema: &Value, name: &str| fitting(spec, schema, name, depth + 1);
+    if let Some(reference) = schema["$ref"].as_str() {
+        let target = reference.trim_start_matches('#');
+        return of(spec.pointer(target).expect(reference), name);
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(variants) = schema[key].as_array() {
+            let mut out = Vec::new();
+            for variant in variants.iter().filter(|v| v["type"] != "null") {
+                out.extend(of(variant, name));
+            }
+            return out;
+        }
+    }
+    if let Some(parts) = schema["allOf"].as_array() {
+        let mut merged = serde_json::Map::new();
+        for part in parts {
+            if let Some(Value::Object(fields)) = of(part, name).into_iter().next() {
+                merged.extend(fields);
+            }
+        }
+        return vec![Value::Object(merged)];
+    }
+    if let Some(values) = schema["enum"].as_array() {
+        return vec![values[0].clone()];
+    }
+    let kind = match &schema["type"] {
+        Value::Array(kinds) => kinds.iter().find(|k| *k != "null").cloned(),
+        kind => Some(kind.clone()),
+    };
+    match kind.as_ref().and_then(Value::as_str) {
+        Some("string") => vec![Value::from(format!("{MARK}{name}"))],
+        Some("integer" | "number") => vec![Value::from(1)],
+        Some("boolean") => vec![Value::from(true)],
+        Some("array") => of(&schema["items"], name)
+            .into_iter()
+            .map(|item| json!([item]))
+            .collect(),
+        _ => {
+            let mut base = serde_json::Map::new();
+            let mut others = Vec::new();
+            for (field, schema) in schema["properties"].as_object().into_iter().flatten() {
+                let mut values = of(schema, &format!("{name}-{field}")).into_iter();
+                if let Some(first) = values.next() {
+                    base.insert(field.clone(), first);
+                }
+                others.extend(values.map(|value| (field.clone(), value)));
+            }
+            if schema["additionalProperties"].is_object() {
+                for value in of(&schema["additionalProperties"], &format!("{name}-value")) {
+                    base.insert(format!("{MARK}{name}-key"), value);
+                }
+            }
+            let mut out = vec![Value::Object(base.clone())];
+            for (field, value) in others {
+                let mut body = base.clone();
+                body.insert(field, value);
+                out.push(Value::Object(body));
+            }
+            out
+        }
+    }
+}
+
+/// What the sweep sent and was told.
+#[derive(Default)]
+struct Sweep {
+    sent: BTreeSet<String>,
+    /// How many answers were 2xx, 4xx and 5xx.
+    answers: [usize; 3],
+}
+
+impl Sweep {
+    async fn call(
+        &mut self,
+        api: &Api,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> (u16, Value) {
+        if let Some(body) = body {
+            markers(&body.to_string(), &mut self.sent);
+        }
+        let response = api.request(method.clone(), path, body).await;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        match status / 100 {
+            4 => self.answers[1] += 1,
+            // Storage that is not there.
+            5 => {
+                assert_eq!(status, 502, "{method} {path} {body:?}: {text}");
+                self.answers[2] += 1;
+            }
+            _ => self.answers[0] += 1,
+        }
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// A request that has to succeed.
+    async fn does(&mut self, api: &Api, method: Method, path: &str, body: Value) -> Value {
+        let (status, got) = self.call(api, method.clone(), path, Some(&body)).await;
+        assert!(status < 300, "{method} {path}: {status} {got}");
+        got
+    }
+}
+
+/// Every column of every record.
+async fn whole_log(ts: &TestServer) -> String {
+    let rows = sqlx::query("SELECT * FROM audit_events")
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap();
+    let mut out = String::new();
+    for row in &rows {
+        for i in 0..row.len() {
+            let value = row
+                .try_get::<String, _>(i)
+                .or_else(|_| row.try_get::<i64, _>(i).map(|n| n.to_string()))
+                .unwrap_or_else(|e| panic!("{}: {e}", row.column(i).name()));
+            out.push_str(&value);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Starts a repository in a folder of its own and returns its recovery key; the
+/// folder keeps it for another server to connect.
+async fn elsewhere(ts: &TestServer, dir: &Path, password: &str) -> String {
+    let api = ts.api().await;
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let draft = json!({
+        "name": name,
+        "location": { "backend": "local", "options": { "path": dir.display().to_string() } },
+        "accept_weaker_guarantee": true,
+    });
+    let started = ok(api.post("/api/v1/repositories/wizard", &draft).await, 201).await;
+    let recovery = started["recovery_key"].as_str().unwrap().to_string();
+    let body = json!({
+        "password": password,
+        "recovery_key_last_group": recovery.rsplit('-').next().unwrap(),
+    });
+    let path = format!(
+        "/api/v1/repositories/wizard/{}/commit",
+        started["wizard_id"].as_str().unwrap()
+    );
+    ok(api.post(&path, &body).await, 201).await;
+    recovery
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_secret_reaches_the_log() {
+    const BUCKET: &str = "sweep";
+    let logs = crate::common::capture_logs();
+    let spec = serde_json::to_value(lodestore_server::api::openapi()).unwrap();
+    for backend in backends() {
+        let name = backend.name();
+        let minio = MinioServer::start().await;
+        minio.create_bucket(BUCKET).await;
+        let policy = lodestore_format::store::policy::agent_minio_policy_json(BUCKET, "");
+        let first = minio.create_user_with_policy(BUCKET, &policy).await;
+        let second = minio.create_user_with_policy(BUCKET, &policy).await;
+        let root = minio.root_credentials();
+
+        // Repositories of another server, to connect.
+        let other = TestServer::start(&backend).await;
+        let folders = tempfile::tempdir().unwrap();
+        let by_password = folders.path().join("cnry-repo-password");
+        let by_key = folders.path().join("cnry-repo-key");
+        elsewhere(&other, &by_password, "cnry-connect-password").await;
+        let recovery = elsewhere(&other, &by_key, "cnry-unused-password").await;
+        other.stop().await;
+
+        let mut secrets = vec![
+            ADMIN_PASSWORD.to_string(),
+            root.1.clone(),
+            first.0.clone(),
+            first.1.clone(),
+            second.0.clone(),
+            second.1.clone(),
+            recovery.clone(),
+        ];
+        let mut sweep = Sweep::default();
+
+        logs.take();
+        let ts = TestServer::start_with(&backend, |c| c.admin_password = None).await;
+        let token = setup_token(setup_lines(&logs.take())[0]);
+        let body = json!({ "token": token, "username": "admin", "password": ADMIN_PASSWORD });
+        let response = reqwest::Client::new()
+            .post(format!("{}/api/v1/setup", ts.rest_url()))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "[{name}] setup");
+        secrets.push(token);
+        let api = ts.api().await;
+        secrets.push(api.csrf().to_string());
+        secrets.push(api.cookie().split('=').nth(1).unwrap().to_string());
+
+        // Every route that changes something, with a marker in every string.
+        let leaving = ts.api().await;
+        for (method, path) in operations() {
+            if method == "GET" {
+                continue;
+            }
+            let operation = &spec["paths"][&path][method.to_ascii_lowercase()];
+            let schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+            let route = format!("{method}{path}")
+                .to_ascii_lowercase()
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+            let bodies = match schema {
+                Value::Null => vec![None],
+                schema => fitting(&spec, schema, &route, 0)
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+            };
+            let by = if path.ends_with("/logout") {
+                &leaving
+            } else {
+                &api
+            };
+            for body in bodies {
+                let method = Method::from_bytes(method.as_bytes()).unwrap();
+                sweep
+                    .call(by, method, &concrete(&path), body.as_ref())
+                    .await;
+            }
+        }
+        let swept: i64 = sqlx::query_scalar("SELECT MAX(seq) FROM audit_events")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+
+        // Each action with a body, succeeding.
+        let repo = ts.create_local_repository("main").await;
+        sweep
+            .does(
+                &api,
+                Method::POST,
+                "/api/v1/auth/step-up",
+                json!({ "password": ADMIN_PASSWORD }),
+            )
+            .await;
+        sweep
+            .does(
+                &api,
+                Method::PUT,
+                "/api/v1/account",
+                json!({ "email": "cnry-mail@example.com" }),
+            )
+            .await;
+
+        let body = json!({ "username": "cnry-user", "role": "operator" });
+        let made = sweep.does(&api, Method::POST, "/api/v1/users", body).await;
+        let user = made["user"]["id"].as_str().expect("a user id").to_string();
+        let link = made["link"]["url"].as_str().expect("a link");
+        let link = link.split('#').nth(1).unwrap().to_string();
+        let body = json!({ "token": link, "password": "cnry-first-password" });
+        sweep
+            .does(&api, Method::POST, "/api/v1/auth/link/accept", body)
+            .await;
+        secrets.push(link);
+        let invited = Api::login(&ts.rest_url(), "cnry-user", "cnry-first-password").await;
+        sweep
+            .does(
+                &invited,
+                Method::POST,
+                "/api/v1/account/password",
+                json!({
+                    "current_password": "cnry-first-password",
+                    "new_password": "cnry-next-password",
+                }),
+            )
+            .await;
+        secrets.push(invited.csrf().to_string());
+        secrets.push(invited.cookie().split('=').nth(1).unwrap().to_string());
+        let path = format!("/api/v1/users/{user}/role");
+        sweep
+            .does(&api, Method::PUT, &path, json!({ "role": "viewer" }))
+            .await;
+
+        let body = json!({
+            "name": "cnry-token", "scopes": ["snapshots:read"], "expires_in_days": 30,
+        });
+        let made = sweep.does(&api, Method::POST, "/api/v1/tokens", body).await;
+        secrets.push(made["token"].as_str().unwrap().to_string());
+        let body = json!({
+            "repository_id": repo,
+            "labels": [{ "key": "cnry-label", "value": "cnry-label-value" }],
+        });
+        let made = sweep
+            .does(&api, Method::POST, "/api/v1/join-tokens", body)
+            .await;
+        secrets.push(made["token"].as_str().unwrap().to_string());
+
+        let host = enroll(&ts, &api, &repo, "web").await;
+        set_capabilities(
+            &ts,
+            &host,
+            r#"["restore_v1","restore_roots_v1","hooks_v1"]"#,
+        )
+        .await;
+        let path = format!("/api/v1/hosts/{}/labels", host.id);
+        let body = json!({ "labels": [{ "key": "cnry-label", "value": "cnry-label-host" }] });
+        sweep.does(&api, Method::PUT, &path, body).await;
+
+        let hooked = |argument: &str| {
+            yaml(
+                "swept",
+                &format!(
+                    "  selector:\n    hosts: [{}]\n  paths: [/cnry-path]\n  \
+                     exclude: [cnry-exclude]\n  schedule:\n    cron: \"0 2 * * *\"\n  \
+                     retention:\n    keepLast: 2\n  hooks:\n    before:\n      \
+                     - command: /cnry-hook-command\n        args: [{argument}]\n    \
+                     after:\n      - command: /cnry-hook-after\n",
+                    host.id
+                ),
+            )
+        };
+        let body = json!({ "yaml": hooked("cnry-hook-argument") });
+        sweep
+            .does(&api, Method::POST, "/api/v1/policies", body)
+            .await;
+        let body = json!({ "base_revision": 1, "yaml": hooked("cnry-hook-changed") });
+        sweep
+            .does(&api, Method::PUT, "/api/v1/policies/swept", body)
+            .await;
+        let applied = hooked("cnry-hook-applied").replace("name: swept", "name: applied");
+        let body = json!({
+            "documents": [{ "source": "cnry-source.yaml", "yaml": applied }],
+            "manager": "cnry-manager",
+        });
+        sweep
+            .does(&api, Method::POST, "/api/v1/policies/apply", body)
+            .await;
+        let path = format!("/api/v1/hosts/{}/run", host.id);
+        sweep
+            .does(&api, Method::POST, &path, json!({ "policies": ["swept"] }))
+            .await;
+        let path = format!("/api/v1/hosts/{}/silence", host.id);
+        sweep
+            .does(&api, Method::PUT, &path, json!({ "duration": "hour" }))
+            .await;
+        sweep
+            .does(
+                &api,
+                Method::PUT,
+                "/api/v1/notifications/thresholds",
+                json!({ "offline_after": "30m", "cert_days": 10 }),
+            )
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let receiver = format!("http://{}", listener.local_addr().unwrap());
+        let answers = axum::Router::new().fallback(|| async { "ok" });
+        tokio::spawn(async move { axum::serve(listener, answers).await });
+        let channels = "/api/v1/notifications/channels";
+        let slack = json!({
+            "type": "slack", "name": "cnry-channel-slack",
+            "secret": "https://hooks.slack.com/services/T0/B0/cnry-slack-url",
+        });
+        let email = json!({
+            "type": "email", "name": "cnry-channel-mail", "secret": "cnry-mail-password",
+            "settings": {
+                "smtp_host": "cnry-smtp-host.example", "port": 587, "security": "starttls",
+                "username": "cnry-smtp-user", "from": "cnry-smtp-from@example.com",
+                "recipients": ["cnry-smtp-to@example.com"],
+            },
+        });
+        let webhook = |secret: &str| {
+            json!({
+                "type": "webhook", "name": "cnry-channel-hook", "secret": secret,
+                "settings": { "url": format!("{receiver}/cnry-webhook-path") },
+            })
+        };
+        for body in [slack, email] {
+            sweep.does(&api, Method::POST, channels, body).await;
+        }
+        let made = sweep
+            .does(&api, Method::POST, channels, webhook("cnry-bearer"))
+            .await;
+        let path = format!("{channels}/{}", made["id"].as_str().unwrap());
+        sweep
+            .does(&api, Method::PUT, &path, webhook("cnry-bearer-next"))
+            .await;
+        let body = json!({ "channel": webhook("cnry-bearer-tested") });
+        sweep
+            .does(&api, Method::POST, &format!("{channels}/test"), body)
+            .await;
+
+        let connect = "/api/v1/repositories/connect";
+        for (folder, password, key) in [
+            (&by_password, Some("cnry-connect-password"), None),
+            (&by_key, None, Some(recovery.as_str())),
+        ] {
+            let body = json!({
+                "draft": {
+                    "name": folder.file_name().unwrap().to_str().unwrap(),
+                    "location": {
+                        "backend": "local",
+                        "options": { "path": folder.display().to_string() },
+                    },
+                    "accept_weaker_guarantee": true,
+                },
+                "password": password, "recovery_key": key,
+            });
+            sweep.does(&api, Method::POST, connect, body).await;
+        }
+        let key = |(id, secret): &(String, String)| json!({ "access_key_id": id, "secret_access_key": secret });
+        let draft = json!({
+            "name": "cnry-repo-cloud",
+            "location": { "backend": "s3", "options": {
+                "bucket": BUCKET, "endpoint": minio.endpoint(), "path_style": "true",
+            } },
+            "server_credentials": key(&root),
+            "agent_credentials": key(&first),
+            "accept_weaker_guarantee": true,
+        });
+        let started = sweep
+            .does(&api, Method::POST, "/api/v1/repositories/wizard", draft)
+            .await;
+        let recovery = started["recovery_key"].as_str().unwrap().to_string();
+        let body = json!({
+            "password": "cnry-cloud-password",
+            "recovery_key_last_group": recovery.rsplit('-').next().unwrap(),
+        });
+        secrets.push(recovery);
+        let path = format!(
+            "/api/v1/repositories/wizard/{}/commit",
+            started["wizard_id"].as_str().unwrap()
+        );
+        let made = sweep.does(&api, Method::POST, &path, body).await;
+        let cloud = format!("/api/v1/repositories/{}", made["id"].as_str().unwrap());
+        sweep
+            .does(
+                &api,
+                Method::PUT,
+                &format!("{cloud}/agent-key"),
+                key(&second),
+            )
+            .await;
+        let response = api.get(&cloud).await;
+        let level = ok(response, 200).await["guarantee_level"].clone();
+        sweep
+            .does(
+                &api,
+                Method::POST,
+                &format!("{cloud}/guarantee/accept"),
+                json!({ "expected_level": level }),
+            )
+            .await;
+
+        let settings = format!("/api/v1/repositories/{repo}");
+        sweep
+            .does(
+                &api,
+                Method::PUT,
+                &format!("{settings}/gc/settings"),
+                json!({
+                    "enabled": false, "cron": "0 3 * * 0", "timezone": "UTC", "pause": "96h",
+                    "repack_below_pct": 60, "max_repack": "5GiB",
+                }),
+            )
+            .await;
+        let level = json!({ "enabled": true, "cron": "0 1 * * *", "timezone": "UTC" });
+        sweep
+            .does(
+                &api,
+                Method::PUT,
+                &format!("{settings}/checks/settings"),
+                json!({ "structure": level, "packs": level, "restore": level }),
+            )
+            .await;
+
+        let (snapshot, _) = tree_snapshot(&ts, &repo, 1).await;
+        let body = json!({
+            "snapshot_id": snapshot, "items": [BASE64URL_NOPAD.encode(b"/")],
+            "target_host_id": host.id, "destination": "/srv/cnry-destination",
+            "in_place": false, "conflict": "skip_existing", "restore_owners": false,
+            "accept_unverified": true,
+        });
+        sweep
+            .does(&api, Method::POST, "/api/v1/restores", body)
+            .await;
+        let path = format!("/api/v1/snapshots/{snapshot}/suspicious");
+        sweep
+            .does(
+                &api,
+                Method::PUT,
+                &path,
+                json!({ "suspicious": true, "reason": "cnry-reason" }),
+            )
+            .await;
+
+        let succeeded: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT e.action FROM audit_events e \
+             LEFT JOIN audit_events o ON o.seq = e.outcome_seq \
+             WHERE (e.seq > $1 OR e.action = 'auth.setup') \
+             AND (e.outcome IN ('done', 'running') OR o.outcome IN ('done', 'running'))",
+        )
+        .bind(swept)
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap();
+        for (method, path, class) in audit::classes() {
+            let (Class::Recorded { action, .. } | Class::ByHandler { action }) = class else {
+                continue;
+            };
+            let operation = &spec["paths"][path][method.to_ascii_lowercase()];
+            if operation["requestBody"].is_null() {
+                continue;
+            }
+            assert!(
+                succeeded.iter().any(|done| done == action)
+                    || NO_SUCCESS.iter().any(|(excepted, _)| excepted == action),
+                "[{name}] no successful case for {action}"
+            );
+        }
+
+        let log = whole_log(&ts).await;
+        let mut leaked = Vec::new();
+        for marker in &sweep.sent {
+            let shown = SHOWN.iter().any(|(prefix, _)| marker.starts_with(prefix));
+            if !shown && log.contains(marker.as_str()) {
+                leaked.push(marker.as_str());
+            }
+        }
+        assert!(leaked.is_empty(), "[{name}] in the log: {leaked:?}");
+        // The search would miss a leak if it could not find what is shown.
+        assert!(log.contains("cnry-destination"), "[{name}]");
+        // Secrets the server was given or issued, whole or by their start.
+        for secret in &secrets {
+            let start = secret.get(..12).unwrap_or(secret);
+            assert!(!log.contains(start), "[{name}] {start}... is in the log");
+        }
+        let [done, refused, failed] = sweep.answers;
+        println!(
+            "[{name}] answers: {done} 2xx, {refused} 4xx, {failed} 502; {} markers",
+            sweep.sent.len()
+        );
         ts.stop().await;
     }
 }
