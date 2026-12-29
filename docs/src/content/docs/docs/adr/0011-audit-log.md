@@ -156,7 +156,7 @@ A line is the start of the log if it is record 1 with a `prev` of 64 zeros. A la
 So a period export holds the neighbours of the period, and an empty period is a header with no `first` and `last` and the two records around it. Limits of these rules:
 
 - They find the edge of a period by the time of a record. A file cut right after a record whose clock had jumped past the end of the period, or right before one that had jumped before its start, is accepted.
-- The hash does not cover the seals, so seals removed from a file go unnoticed, except where the start of the log needs one.
+- The hash does not cover the seals, so seals removed from a file go unnoticed, except where the start of the log needs one or the record is an acknowledgement: one without a valid seal forgives nothing, and a file that holds it is `acknowledged` at best, never `ok`.
 - A file fetched by number proves nothing past its last line: with lines removed from the end and `through` rewritten it still passes. The next fetch shows the gap.
 - They show that nothing is missing between the lines of the file, not that the records are the ones the server first wrote. Somebody can make up a chain of their own.
 
@@ -269,7 +269,7 @@ There is one answer for the server, its alerts, the web interface and `lode`. A 
 |---|---|---|
 | `mismatch` | a problem is not acknowledged, or there are more breaks than the check remembers | 3 |
 | `unconfirmed` | no problem, but no completely read repository confirms every record older than 2 hours, or a file [is not confirmed to its end](#the-end-of-a-file) although the log went on, or a repository the server trusted has changed | 5; 8 if the only anchors are of a newer version |
-| `acknowledged` | confirmed, but something was forgiven by an acknowledgement, or one is part of the log | 6 |
+| `acknowledged` | confirmed, but something was forgiven by an acknowledgement, or one is part of the log; in a file also one whose seal does not verify, because it was removed or because a repository connected later has not sealed it yet | 6 |
 | `ok` | confirmed, with nothing to forgive | 0 |
 
 `lode` has further codes for a file that gives no answer; all of them are in the [CLI reference](/docs/reference/cli/#checking-an-export-of-the-audit-log).

@@ -480,7 +480,7 @@ On S3 the key `lode` reads with needs `s3:ListBucketVersions`, or the answer is 
 | 2 | Wrong flags, or `--writer-keys` |
 | 3 | The file does not match the anchors, is incomplete or damaged, or could not be read to the end |
 | 5 | Not confirmed: the output says why, for example that no anchor reaches the last records |
-| 6 | Confirmed, except acknowledged gaps |
+| 6 | Confirmed, except acknowledged gaps, or the file holds an acknowledgement without a valid seal of this repository (`unsealed_acknowledgements` in `--json`) |
 | 7 | Not an export of every record: a filtered export cannot be checked |
 | 8 | The file or all the anchors were made by a newer version: update `lode` |
 | 12 | Wrong password |

@@ -2083,3 +2083,62 @@ fn an_anchor_of_another_repository_beyond_the_file_counts() {
         assert_eq!(got, expected, "{} repositories", views.len());
     }
 }
+
+#[test]
+fn an_acknowledgement_without_its_seal_is_not_forgotten() {
+    // A gap, its acknowledgement as record 9, and a file that begins after the
+    // gap and holds the record.
+    let mut world = World::with(6);
+    world.anchor();
+    world.rows.drain(2..4);
+    let problems = world.report().problems;
+    world.append_many(2);
+    world.acknowledge(&problems);
+    world.anchor();
+    world.append(event("audit.export"));
+    let (mut header, mut lines) = export(&world, None, None, Some(7));
+    let said = |header: &ExportHeader, lines: &[Row], keys: &[SealKey]| {
+        let file = text(header, lines);
+        let checked = verify_export(file.as_bytes(), world.anchors.clone(), keys.to_vec()).unwrap();
+        let (got, _) = outcome(&checked.report, &[world.view()], checked.now(i64::MAX));
+        (
+            got,
+            checked.report.problems.len(),
+            checked.report.unsealed_acknowledgements,
+        )
+    };
+    let sealed = (Outcome::Acknowledged, 0, vec![]);
+    let unsealed = (Outcome::Acknowledged, 0, vec![9]);
+    assert_eq!(said(&header, &lines, &world.keys), sealed);
+    // A repository connected later that has not sealed it yet.
+    assert_eq!(said(&header, &lines, &[key(2, 0)]), unsealed);
+    lines[2].seals.clear();
+    assert_eq!(said(&header, &lines, &world.keys), unsealed);
+    header.service.clear();
+    assert_eq!(said(&header, &lines, &world.keys), unsealed);
+
+    // An attempt that acknowledged nothing is an ordinary record.
+    let mut world = World::with(3);
+    for (kind, outcome) in [
+        (RecordKind::Event, Done::Refused),
+        (RecordKind::Event, Done::Started),
+        (RecordKind::Outcome, Done::Failed),
+        (RecordKind::Outcome, Done::Unknown),
+    ] {
+        let record = event(ACKNOWLEDGE_GAP);
+        world.write(
+            Record {
+                kind,
+                outcome,
+                ..record
+            },
+            |_| Vec::new(),
+        );
+    }
+    world.anchor();
+    world.append(event("audit.export"));
+    let (header, lines) = export(&world, None, None, None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!(got, Outcome::Ok);
+    assert!(report.unsealed_acknowledgements.is_empty());
+}

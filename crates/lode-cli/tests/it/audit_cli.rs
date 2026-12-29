@@ -569,6 +569,32 @@ async fn a_forged_end_is_not_confirmed() {
 }
 
 #[tokio::test]
+async fn an_acknowledgement_without_a_seal_is_named() {
+    let mut world = World::with(40).await;
+    let ack = world.lose(10..=12, "olena.k", "Restored.").await;
+    let at = ack.at;
+    world.rows.push(ack);
+    world.append(2, at + 1000);
+    let (header, lines) = world.period(Some(world.row(20).at), 43);
+    let file = world.file("sealed.jsonl", &header, &lines);
+    let got = answered_json(world.verify(&file), 6);
+    assert_eq!(got["unsealed_acknowledgements"], json!([]));
+
+    world.rows.iter_mut().for_each(|row| row.seals.clear());
+    let (header, lines) = world.period(Some(world.row(20).at), 43);
+    let file = world.file("bare.jsonl", &header, &lines);
+    let got = answered_json(world.verify(&file), 6);
+    assert_eq!(got["unsealed_acknowledgements"], json!([41]));
+    says(
+        &answered(world.verify(&file), 6),
+        &[
+            "Record 41 acknowledges a problem without a valid seal of this storage.",
+            "Confirmed, except 1 acknowledgement without a valid seal.",
+        ],
+    );
+}
+
+#[tokio::test]
 async fn an_acknowledged_gap_has_its_own_code() {
     let mut world = World::with(40).await;
     let ack = world

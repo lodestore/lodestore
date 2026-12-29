@@ -354,6 +354,13 @@ impl Answer {
                 "Whoever holds the storage password can record an acknowledgement.".to_string(),
             );
         }
+        let unsealed = &report.unsealed_acknowledgements;
+        for seq in unsealed.iter().take(MAX_LISTED) {
+            lines.push(format!(
+                "Record {} acknowledges a problem without a valid seal of this storage.",
+                number(*seq)
+            ));
+        }
         for ack in earlier {
             lines.push(format!("Earlier gap, before this file: {}.", said(ack)));
         }
@@ -422,6 +429,13 @@ impl Answer {
         }
         lines.push(match self.found {
             Outcome::Ok => "Confirmed.".into(),
+            Outcome::Acknowledged if own.is_empty() && !unsealed.is_empty() => {
+                let s = if unsealed.len() == 1 { "" } else { "s" };
+                format!(
+                    "Confirmed, except {} acknowledgement{s} without a valid seal.",
+                    unsealed.len()
+                )
+            }
             Outcome::Acknowledged if own.len() == 1 => {
                 "Confirmed, except 1 acknowledged gap.".into()
             }
@@ -482,6 +496,7 @@ impl Answer {
             "more": report.more,
             "overflow": report.overflow,
             "acknowledged": own.iter().map(gap).collect::<Vec<_>>(),
+            "unsealed_acknowledgements": report.unsealed_acknowledgements,
             "earlier_gaps": earlier.iter().map(gap).collect::<Vec<_>>(),
             "earlier_logs": report
                 .earlier_logs
