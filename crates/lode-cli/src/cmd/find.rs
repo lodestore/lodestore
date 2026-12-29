@@ -66,8 +66,7 @@ struct Progress {
     groups: Vec<Value>,
 }
 
-/// Text that came from a bucket or a host, with control characters replaced so
-/// that a file name cannot steer the terminal.
+/// `text` as one word of a shell command, quoted where it has to be.
 fn shell_word(text: &str) -> String {
     let plain = !text.is_empty()
         && text
