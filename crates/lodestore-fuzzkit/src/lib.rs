@@ -19,6 +19,7 @@ use lodestore_format::attest::{
     ATTEST_FRAME_V1, MAX_ATTEST_SIZE, attest_key, open_attestation, open_provenance,
     peek_attestation,
 };
+use lodestore_format::audit::{Envelope, Record};
 use lodestore_format::crypto::{
     self, Entropy, NONCE_LEN, RepoId, attest_mac, open_gc_manifest_body, open_index_shard,
     open_provenance_body, open_writer_marker_body, seal_gc_manifest_body, seal_index_shard,
@@ -97,6 +98,17 @@ pub fn tree_cursor(data: &[u8]) {
         let len = nodes.len();
         let paths = hooks::cursor_paths(nodes, data.len() as u64, b"/base".to_vec());
         assert_eq!(paths.len(), len, "the cursor must hand out every node once");
+    }
+}
+
+pub fn audit_record(data: &[u8]) {
+    let Ok(body) = std::str::from_utf8(data) else {
+        return;
+    };
+    let envelope = Envelope::parse(body);
+    if let Ok(record) = Record::parse(body) {
+        let envelope = envelope.expect("a record that parses has an envelope");
+        assert_eq!((envelope.seq, envelope.prev), (record.seq, record.prev));
     }
 }
 
@@ -1068,6 +1080,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("tree_count", tree_count),
     ("tree_cursor", tree_cursor),
     ("attest_peek", attest_peek),
+    ("audit_record", audit_record),
     ("index_shard", index_shard),
     ("gc_manifest", gc_manifest),
     ("writer_marker", writer_marker),

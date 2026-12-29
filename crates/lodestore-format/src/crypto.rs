@@ -45,6 +45,7 @@ const AAD_SNAPSHOT: &[u8] = b"snapshot";
 const AAD_GC_MANIFEST: &[u8] = b"gc-manifest";
 const AAD_WRITER_MARKER: &[u8] = b"writer-marker";
 const ATTEST_MAC_DOMAIN: &[u8] = b"lodestore v1 attestation";
+const AUDIT_SEAL_DOMAIN: &[u8] = b"lodestore v1 audit seal";
 const AAD_PROVENANCE: &[u8] = b"lodestore v1 provenance";
 
 /// The only source of randomness in the format: master key, pack keys,
@@ -379,6 +380,15 @@ pub fn attest_mac(k_srv: &[u8; 32], repo_id: &RepoId, frame: u8, body: &[u8]) ->
     hasher.update(&[frame]);
     hasher.update(&(body.len() as u64).to_le_bytes());
     hasher.update(body);
+    *hasher.finalize().as_bytes()
+}
+
+/// Keyed BLAKE3 over domain, repository and the hash of an audit record.
+pub fn audit_seal_mac(k_srv: &[u8; 32], repo_id: &RepoId, hash: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(k_srv);
+    hasher.update(AUDIT_SEAL_DOMAIN);
+    hasher.update(repo_id);
+    hasher.update(hash);
     *hasher.finalize().as_bytes()
 }
 

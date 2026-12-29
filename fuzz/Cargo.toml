@@ -61,6 +61,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "audit_record"
+path = "fuzz_targets/audit_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "attest_peek"
 path = "fuzz_targets/attest_peek.rs"
 test = false

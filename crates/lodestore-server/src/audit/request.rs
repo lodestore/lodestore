@@ -79,13 +79,14 @@ impl Gathered {
     }
 
     fn record(&self, (outcome, code): (Outcome, Option<String>)) -> Entry {
+        // What an unchecked request body said is not written down.
+        let changed = !matches!(outcome, Outcome::Failed | Outcome::Refused);
         let mut entry = Entry {
             outcome,
             code,
             ..Entry::default()
         };
-        // What an unchecked request body said is not written down.
-        if !matches!(outcome, Outcome::Failed | Outcome::Refused) {
+        if changed {
             entry.changes = self.changes.clone();
             entry.details = self.details.clone();
             entry.follow = self.follow.clone();

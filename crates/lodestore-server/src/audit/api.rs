@@ -201,7 +201,7 @@ async fn outcomes(
 
 /// Adds what a later outcome says to its event.
 fn merge(event: &mut Record, outcome: &Record) {
-    event.outcome = outcome.outcome;
+    event.outcome.clone_from(&outcome.outcome);
     event.code.clone_from(&outcome.code);
     event.changes.extend(outcome.changes.iter().cloned());
     event.details.extend(outcome.details.clone());

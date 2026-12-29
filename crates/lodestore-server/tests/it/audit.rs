@@ -1,5 +1,9 @@
 //! The audit log over real HTTP.
 
+use data_encoding::HEXLOWER;
+use lodestore_format::audit::{Envelope, GENESIS, record_hash};
+use lodestore_server::audit::{Entry, log};
+use lodestore_server::db::Db;
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -57,6 +61,7 @@ async fn a_role_change_is_recorded() {
         );
         assert_eq!(item["outcome"], "done", "[{name}]");
         assert_eq!(item["address"], "127.0.0.1", "[{name}]");
+        assert_chain(&ts, 2).await;
 
         let rows = sqlx::query(
             "SELECT seq, kind, of_seq, outcome, outcome_seq FROM audit_events ORDER BY seq",
@@ -112,6 +117,72 @@ async fn records_need_audit_read() {
             .await
             .unwrap();
         assert_eq!(response.status(), 403, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// Every record names the hash of the one before it, with no gap, up to the head.
+async fn assert_chain(ts: &TestServer, records: usize) {
+    let pool = &ts.state().db.pool;
+    let rows = sqlx::query("SELECT seq, hash, body FROM audit_events ORDER BY seq")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), records);
+    let mut prev = GENESIS.to_string();
+    for (seq, row) in (1..).zip(&rows) {
+        let body: String = row.get("body");
+        let envelope = Envelope::parse(&body).unwrap();
+        assert_eq!((row.get::<i64, _>("seq"), envelope.seq), (seq as i64, seq));
+        assert_eq!(envelope.prev, prev, "record {seq}");
+        prev = HEXLOWER.encode(&record_hash(body.as_bytes()));
+        assert_eq!(row.get::<String, _>("hash"), prev, "record {seq}");
+    }
+    let head = sqlx::query("SELECT seq, hash FROM audit_head")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(head.get::<i64, _>("seq"), records as i64);
+    assert_eq!(head.get::<String, _>("hash"), prev);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_writes_keep_the_chain() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        // Two pools on one database, as two server processes have.
+        let mut other = ts.state().clone();
+        other.db = Db::connect(ts.config.database_url.expose()).await.unwrap();
+        let writes: Vec<_> = (0..64)
+            .map(|n| {
+                let state = if n % 2 == 0 {
+                    ts.state().clone()
+                } else {
+                    other.clone()
+                };
+                tokio::spawn(async move {
+                    let entry = Entry {
+                        action: "test.write".into(),
+                        ..Entry::default()
+                    };
+                    log::write(&state, entry).await
+                })
+            })
+            .collect();
+        let mut numbers = Vec::new();
+        for write in writes {
+            numbers.push(
+                write
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("[{name}] {e}")),
+            );
+        }
+        numbers.sort_unstable();
+        assert_eq!(numbers, (1..=64).collect::<Vec<i64>>(), "[{name}]");
+        assert_chain(&ts, 64).await;
+        other.db.pool.close().await;
         ts.stop().await;
     }
 }
