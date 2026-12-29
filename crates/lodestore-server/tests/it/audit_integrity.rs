@@ -322,7 +322,7 @@ async fn a_moved_or_missing_store_is_named() {
                   (SELECT other.master_secret_id FROM repositories other WHERE other.name = 'b') \
                   WHERE name = 'a'";
     let slot = "UPDATE repositories SET master_secret_id = server_slot_secret_id WHERE name = 'a'";
-    let cases: [(&str, &[&str], Option<Differs>); 9] = [
+    let cases: [(&str, &[&str], Option<Differs>); 11] = [
         (
             "location",
             &[
@@ -341,6 +341,23 @@ async fn a_moved_or_missing_store_is_named() {
             &["UPDATE repositories SET config_hash = zeroblob(32), \
                format_repo_id = zeroblob(16) WHERE name = 'a'"],
             Some(Differs::Contents),
+        ),
+        (
+            "location and contents",
+            &[
+                "UPDATE repositories SET location_json = '{\"path\":\"/elsewhere\"}', \
+               config_hash = format_repo_id WHERE name = 'a'",
+            ],
+            Some(Differs::Contents),
+        ),
+        (
+            "location and master",
+            &[
+                "UPDATE repositories SET location_json = '{\"path\":\"/elsewhere\"}' \
+               WHERE name = 'a'",
+                master,
+            ],
+            Some(Differs::Key),
         ),
         ("master of another", &[master], Some(Differs::Key)),
         ("server slot", &[slot], Some(Differs::Key)),
@@ -4063,5 +4080,29 @@ async fn the_time_the_server_was_off_is_not_silence() {
         &["has not taken or shown an anchor"],
     );
     drop(release);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_mismatch_closes_without_a_store() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let end = head(&ts).await;
+    sql(
+        &ts,
+        format!("DELETE FROM audit_events WHERE seq = {}", end - 1),
+    )
+    .await;
+    let got = check(&ts, &api, now_ms()).await;
+    raise(&ts, now_ms()).await;
+    assert_eq!(the_alert(&api).await["type"], "audit_log_mismatch");
+    decided(&api, &got, &a, false).await;
+    let got = check(&ts, &api, now_ms()).await;
+    raise(&ts, now_ms()).await;
+    assert_eq!(the_alert(&api).await["type"], "audit_log_mismatch");
+    accept_gap(&api, &got).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["reasons"], json!(["no_repository"]), "{got}");
+    raise(&ts, now_ms()).await;
+    assert!(told(&api, "active").await.is_empty());
     ts.stop().await;
 }

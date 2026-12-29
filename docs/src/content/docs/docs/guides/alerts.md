@@ -134,7 +134,7 @@ Silences of the host apply as for every other alert.
 
 The server writes [anchors](/docs/security/threat-model/#audit-log) of its audit log to the repositories and checks the log against them. Both alerts belong to the server, not to a host, so no silence of a host applies to them.
 
-**Audit log does not match** (`audit_log_mismatch`, critical) says what was found: records that are missing or changed, a list that shows something else than the records, an anchor that is gone, another copy of the server writing to the bucket, anchors of an earlier log, or more than 100,000 breaks, which cannot be acknowledged. It stays open until the log is `ok` or `acknowledged`; a check that can only say `unconfirmed` does not close it. After an acknowledgement the resolved alert names who acknowledged and why.
+**Audit log does not match** (`audit_log_mismatch`, critical) says what was found: records that are missing or changed, a list that shows something else than the records, an anchor that is gone, another copy of the server writing to the bucket, anchors of an earlier log, or more than 100,000 breaks, which cannot be acknowledged. It stays open until the log is `ok` or `acknowledged`; a check that can only say `unconfirmed` does not close it, unless no repository is used for the log any more and nothing is left to acknowledge. After an acknowledgement the resolved alert names who acknowledged and why.
 
 Some of these are expected. After you restore the server database from a backup, records are missing: acknowledge the gap. After you install the server again over the same bucket, or where two servers share a bucket, the anchors of the other log are found: each server asks to acknowledge them once.
 
@@ -154,7 +154,7 @@ This version has no Audit log page in the web interface yet. Where an alert name
 |---|---|
 | A repository moved. | If you changed its address yourself, compare the old and the new address in the alert with what you set, then accept it. If you did not, find out who edited the database. |
 | You no longer use a repository for the log, or it is disconnected. | Stop using it. Backups to a repository that is only removed from the log go on. To use it again, accept it: the password and a reason, and the decision is recorded. |
-| A repository holds another key or other contents. | It cannot be accepted under the old name. Find out who edited the database or the bucket, then stop using it. |
+| A repository holds another key or other contents. | If you put another repository in its place yourself, accept it: that works when the server opens it with its own key. If you did not, find out who edited the database or the bucket, then stop using it. The alert also gives both addresses if the repository moved as well. |
 | The server lost its list of repositories. | Accept or stop using every repository. Until the last decision, no gap can be acknowledged and no retention period set. |
 | It cannot be reached or listed. | Check the network and the credentials of the server. For `s3:ListBucketVersions`, allow the server to list versions. |
 | No recent anchor was taken or shown. | Check that the server can reach the repository and write to it, under `locks/` included. |

@@ -485,15 +485,16 @@ pub fn audit_store(store: &IntegrityStore, silent: bool, blocked: bool) -> Strin
     });
     let mut said = match (store.change.as_deref(), store.state.as_deref()) {
         (Some(change), _) => {
+            let places = match (&store.old_address, &store.address) {
+                (Some(old), Some(new)) => {
+                    format!(" The log knows it at {old}, and the database now says {new}.")
+                }
+                _ => String::new(),
+            };
             let what = match change {
-                "moved" => format!(
-                    "{name} moved to another address: the log knows it at {}, and the database now \
-                     says {}.",
-                    store.old_address.as_deref().unwrap_or("its old one"),
-                    store.address.as_deref().unwrap_or("another one"),
-                ),
+                "moved" => format!("{name} moved to another address.{places}"),
                 "contents" | "key" => {
-                    format!("{name} holds another key or other contents than before.")
+                    format!("{name} holds another key or other contents than before.{places}")
                 }
                 "missing" => format!("{name} is no longer connected."),
                 "unknown" => format!("{name} was added outside Lodestore."),
@@ -1046,8 +1047,8 @@ mod audit_tests {
             rejected: 0,
             newer: false,
             strangers: 0,
-            old_address: None,
-            address: None,
+            old_address: Some("s3://old".into()),
+            address: Some("s3://new".into()),
             place: None,
             decision: None,
         }
@@ -1112,9 +1113,19 @@ mod audit_tests {
         let cases = [
             (
                 "contents",
-                "holds another key or other contents than before.",
+                "holds another key or other contents than before. The log knows it at s3://old, \
+                 and the database now says s3://new.",
             ),
-            ("key", "holds another key or other contents than before."),
+            (
+                "key",
+                "holds another key or other contents than before. The log knows it at s3://old, \
+                 and the database now says s3://new.",
+            ),
+            (
+                "moved",
+                "moved to another address. The log knows it at s3://old, and the database now \
+                 says s3://new.",
+            ),
             ("missing", "is no longer connected."),
             ("unknown", "was added outside Lodestore."),
         ];

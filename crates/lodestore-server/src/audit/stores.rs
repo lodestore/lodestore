@@ -198,10 +198,6 @@ fn differs(memory: &Memory, id: &str, found: Option<&Found>) -> Option<Differs> 
     let Some(found) = found else {
         return Some(Differs::Missing);
     };
-    if (&known.place.backend, &known.place.address) != (&found.place.backend, &found.place.address)
-    {
-        return Some(Differs::Moved);
-    }
     if (known.place.format_repo_id, known.place.config_hash)
         != (found.place.format_repo_id, found.place.config_hash)
     {
@@ -212,7 +208,12 @@ fn differs(memory: &Memory, id: &str, found: Option<&Found>) -> Option<Differs> 
     let same = witness.zip(found.k_srv.as_ref()).is_some_and(|(w, k_srv)| {
         blake3::Hash::from_bytes(w.k_srv) == blake3::Hash::from_bytes(**k_srv)
     });
-    (!same).then_some(Differs::Key)
+    if !same {
+        return Some(Differs::Key);
+    }
+    // Last, so that another address does not hide the rest.
+    let here = (&found.place.backend, &found.place.address);
+    ((&known.place.backend, &known.place.address) != here).then_some(Differs::Moved)
 }
 
 /// A repository the log knows of or finds in the database.
