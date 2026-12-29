@@ -2664,6 +2664,13 @@ async fn every_problem_can_be_closed() {
         ("a row below", vec![insert_below.as_str()]),
         ("a row beyond", vec![insert_beyond.as_str()]),
         (
+            "the time of a record nobody reads",
+            vec![
+                "UPDATE audit_events SET body = REPLACE(body, '\"kind\":', '\"kinx\":'), \
+                 at = at + 1 WHERE seq = {N}",
+            ],
+        ),
+        (
             "a field name",
             vec![
                 "UPDATE audit_events SET body = REPLACE(body, '\"kind\":', '\"kinx\":') \

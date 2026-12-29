@@ -885,17 +885,21 @@ pub(super) fn add_row(rows: &mut (u64, blake3::Hasher), seq: i64, digest: &[u8; 
 }
 
 /// Rewrites from their bodies the columns of the rows up to `upto` that say
-/// something else. A row whose body gives no record is left as it is.
+/// something else. Of a body that gives no record only the time is written, as
+/// only that one is checked.
 async fn repair_columns(state: &AppState, upto: i64) -> anyhow::Result<()> {
     let differing = |row: &AnyRow, outcomes: &HashMap<i64, Vec<AnyRow>>| {
         let seq: i64 = row.try_get("seq").ok()?;
         let body = row.try_get::<String, _>("body").ok()?;
-        let record = Record::parse(&body).ok()?;
+        let Ok(record) = Record::parse(&body) else {
+            let at = Envelope::parse(&body).ok()?.at;
+            return (row.try_get::<i64, _>("at").ok() != Some(at)).then_some((seq, Err(at)));
+        };
         let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
         let expected = log::Expected::of(&record, seq, rows);
         let hash = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
         let held = row.try_get::<String, _>("hash").is_ok_and(|h| h == hash);
-        (!held || !expected.held_by(row)).then_some((seq, expected, hash))
+        (!held || !expected.held_by(row)).then_some((seq, Ok((expected, hash))))
     };
     let mut from = i64::MIN;
     loop {
@@ -913,8 +917,17 @@ async fn repair_columns(state: &AppState, upto: i64) -> anyhow::Result<()> {
                 .execute(&mut *tx)
                 .await?;
             let (page, outcomes) = log::page(&mut tx, from, end, PAGE).await?;
-            for (seq, expected, hash) in page.iter().filter_map(|row| differing(row, &outcomes)) {
-                expected.write(&mut tx, seq, &hash).await?;
+            for (seq, fix) in page.iter().filter_map(|row| differing(row, &outcomes)) {
+                match fix {
+                    Ok((expected, hash)) => expected.write(&mut tx, seq, &hash).await?,
+                    Err(at) => {
+                        sqlx::query("UPDATE audit_events SET at = $1 WHERE seq = $2")
+                            .bind(at)
+                            .bind(seq)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
             }
             tx.commit().await?;
         }
