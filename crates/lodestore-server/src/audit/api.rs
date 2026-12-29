@@ -18,7 +18,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::export::{Export, Filter, Format, Scope, Span, Wanted};
-use super::{log, retention, seal};
+use super::{log, retention, seal, stores};
 use crate::audit;
 use crate::auth::tokens::{AuditRead, Scoped, SettingsWrite};
 use crate::db::now_ms;
@@ -592,7 +592,7 @@ async fn get_retention(
     State(state): State<AppState>,
     _auth: Scoped<AuditRead>,
 ) -> Result<Json<AuditRetention>, ApiError> {
-    let keys = seal::keys(&state).await?;
+    let keys = seal::keys(&state);
     let mut conn = state.db.pool.acquire().await?;
     let days = retention::period(&mut conn, &keys).await?.days();
     let row = sqlx::query(
@@ -669,7 +669,16 @@ async fn set_retention(
 ) -> Result<StatusCode, ApiError> {
     check_days(input.days)?;
     let user = auth.session()?;
-    let keys = seal::keys(&state).await?;
+    // Held to the end: the record is sealed with the keys that are there when it is written.
+    let memory = stores::change(&state).await;
+    if memory.lost {
+        return Err(ApiError::ConflictCode(
+            "repository_required",
+            "The server lost its list of repositories. Accept or stop using every repository first."
+                .into(),
+        ));
+    }
+    let keys = memory.keys();
     if keys.is_empty() {
         return Err(ApiError::ConflictCode(
             "repository_required",
@@ -677,7 +686,7 @@ async fn set_retention(
         ));
     }
     let failed = |error: sqlx::Error| audit::unavailable(retention::CHANGE, &error);
-    let mut tx = state.db.begin_write().await.map_err(failed)?;
+    let mut tx = log::begin(&state).await.map_err(failed)?;
     // The head first, so that the period it is compared with cannot change
     // before the new one is written.
     sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")

@@ -2,12 +2,12 @@
 //! `audit_head` row, and a transaction that holds it takes no lock outside the
 //! log's own tables.
 
-use lodestore_format::audit::{MAX_SEALS, RECORD_VERSION, Record, RecordKind, seal};
+use lodestore_format::audit::{RECORD_VERSION, Record, RecordKind};
 use serde_json::Value;
 use sqlx::{Any, AnyConnection, Row, Transaction};
 
 use super::Entry;
-use super::seal::Keys;
+use super::seal::{self, Keys};
 use crate::db::{Dialect, now_ms};
 use crate::state::AppState;
 
@@ -55,11 +55,7 @@ async fn insert(
     let hash = data_encoding::HEXLOWER.encode(&encoded.hash);
     let seals = match keys {
         Some(keys) => {
-            let seals: Vec<_> = keys
-                .iter()
-                .take(MAX_SEALS)
-                .map(|(repo, k_srv)| seal(k_srv, repo, &encoded.hash))
-                .collect();
+            let seals = seal::seals(keys, seq, &encoded.hash);
             serde_json::to_string(&seals).map_err(|error| sqlx::Error::Encode(error.into()))?
         }
         None => String::new(),
@@ -157,39 +153,36 @@ pub async fn outcome(
     entry.kind = RecordKind::Outcome;
     entry.of = u64::try_from(event).ok();
     entry.action = of.try_get("action")?;
-    let new = Projection::of(&entry);
     let seq = append(conn, entry).await?;
-    // The body may hold less of the name than `entry` did.
-    let object_name: String =
-        sqlx::query_scalar("SELECT object_name FROM audit_events WHERE seq = $1")
-            .bind(seq)
-            .fetch_one(&mut *conn)
-            .await?;
-    // What the outcome does not say stays as the event had it.
-    let keep = |new: String, column: &str| -> sqlx::Result<String> {
-        Ok(if new.is_empty() {
-            of.try_get(column)?
-        } else {
-            new
-        })
+    // Read back: the body may hold less than `entry` did.
+    let body: String = sqlx::query_scalar("SELECT body FROM audit_events WHERE seq = $1")
+        .bind(seq)
+        .fetch_one(&mut *conn)
+        .await?;
+    let new = Record::parse(&body).map_err(|error| sqlx::Error::Decode(error.into()))?;
+    let mut columns = Projection {
+        follow_kind: of.try_get("follow_kind")?,
+        follow_id: of.try_get("follow_id")?,
+        count: of.try_get("count")?,
+        object_kind: of.try_get("object_kind")?,
+        object_id: of.try_get("object_id")?,
+        object_name: of.try_get("object_name")?,
+        ..Projection::default()
     };
-    let count = match new.count {
-        0 => of.try_get("count")?,
-        count => count,
-    };
+    columns.overlay(Projection::of(&new));
     sqlx::query(
         "UPDATE audit_events SET outcome = $1, outcome_seq = $2, follow_kind = $3, \
          follow_id = $4, count = $5, object_kind = $6, object_id = $7, object_name = $8 \
          WHERE seq = $9",
     )
-    .bind(new.outcome)
+    .bind(columns.outcome)
     .bind(seq)
-    .bind(keep(new.follow_kind, "follow_kind")?)
-    .bind(keep(new.follow_id, "follow_id")?)
-    .bind(count)
-    .bind(keep(new.object_kind, "object_kind")?)
-    .bind(keep(new.object_id, "object_id")?)
-    .bind(keep(object_name, "object_name")?)
+    .bind(columns.follow_kind)
+    .bind(columns.follow_id)
+    .bind(columns.count)
+    .bind(columns.object_kind)
+    .bind(columns.object_id)
+    .bind(columns.object_name)
     .bind(event)
     .execute(&mut *conn)
     .await?;
@@ -197,6 +190,7 @@ pub async fn outcome(
 }
 
 /// The columns of a record. Every one of them can be read back from its body.
+#[derive(Debug, Default)]
 pub struct Projection {
     pub at: i64,
     pub kind: String,
@@ -219,6 +213,27 @@ pub struct Projection {
 }
 
 impl Projection {
+    /// Lays the columns of an outcome over those of its event: what the outcome
+    /// does not say stays as the event had it. This is the one rule, for writing
+    /// an outcome, for checking the columns and for repairing them.
+    pub fn overlay(&mut self, outcome: Projection) {
+        self.outcome = outcome.outcome;
+        for (mine, theirs) in [
+            (&mut self.follow_kind, outcome.follow_kind),
+            (&mut self.follow_id, outcome.follow_id),
+            (&mut self.object_kind, outcome.object_kind),
+            (&mut self.object_id, outcome.object_id),
+            (&mut self.object_name, outcome.object_name),
+        ] {
+            if !theirs.is_empty() {
+                *mine = theirs;
+            }
+        }
+        if outcome.count != 0 {
+            self.count = outcome.count;
+        }
+    }
+
     pub fn of(record: &Record) -> Projection {
         // PostgreSQL refuses a NUL in a TEXT value.
         let clean = |text: Option<&str>| text.unwrap_or_default().replace('\0', "");

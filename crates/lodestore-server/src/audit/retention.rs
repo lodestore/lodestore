@@ -7,11 +7,10 @@
 //! each batch.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lodestore_format::audit::{
-    Detail, Envelope, GENESIS, Outcome, Record, RecordKind, record_hash,
+    Detail, Envelope, GENESIS, Outcome, Record, RecordKind, is_sealed, record_hash,
 };
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row};
@@ -117,7 +116,7 @@ pub async fn period(conn: &mut AnyConnection, keys: &Keys) -> sqlx::Result<Perio
         Some(Detail::Int(days)) if (MIN_DAYS..=MAX_DAYS).contains(days) => *days,
         _ => return Ok(Period::Unverified),
     };
-    if !seal::is_sealed(keys, &hash, &seals) {
+    if !is_sealed(keys, seq, &hash, &seal::parse(&seals)) {
         return Ok(Period::Unverified);
     }
     let set_by = if record.action == CHANGE {
@@ -148,9 +147,6 @@ pub struct Retention {
     /// The monotonic and the wall clock at the latest note, or at the first pass
     /// of this process.
     anchor: Arc<Mutex<Option<(i64, i64)>>>,
-    /// Added to the monotonic clock, for tests that move the time.
-    #[cfg(feature = "test-hooks")]
-    pub slept_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Retention {
@@ -174,30 +170,19 @@ impl Retention {
         })
     }
 
-    /// Milliseconds on a clock that nobody sets. It may stand still while the
-    /// machine sleeps, which only puts a deletion off: for good on a machine that
-    /// sleeps more than an hour every day.
-    fn monotonic_ms(&self) -> i64 {
-        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-        let passed = i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX);
-        #[cfg(feature = "test-hooks")]
-        let passed = passed.saturating_add(self.slept_ms.load(Ordering::SeqCst));
-        passed
+    fn anchor(&self, monotonic: i64, now: i64) {
+        *self.anchor.lock().unwrap_or_else(PoisonError::into_inner) = Some((monotonic, now));
     }
 
-    fn anchor(&self, now: i64) {
-        *self.anchor.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((self.monotonic_ms(), now));
-    }
-
-    /// Whether the wall clock was set forward since the anchor.
-    fn stepped(&self, now: i64) -> bool {
+    /// Whether the wall clock was set forward since the anchor, `monotonic`
+    /// being the clock nobody sets.
+    fn stepped(&self, monotonic: i64, now: i64) -> bool {
         let anchor = *self.anchor.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((monotonic, wall)) = anchor else {
-            self.anchor(now);
+        let Some((then, wall)) = anchor else {
+            self.anchor(monotonic, now);
             return false;
         };
-        let passed = self.monotonic_ms().saturating_sub(monotonic);
+        let passed = monotonic.saturating_sub(then);
         now.saturating_sub(wall) > passed.saturating_add(STEP_MS)
     }
 
@@ -280,7 +265,12 @@ impl Walk {
         {
             self.period = seq;
             if record.action == EXPIRED
-                && seal::is_sealed(keys, &digest, &row.try_get::<String, _>("seals")?)
+                && is_sealed(
+                    keys,
+                    seq,
+                    &digest,
+                    &seal::parse(&row.try_get::<String, _>("seals")?),
+                )
                 && let (Some(Detail::Int(through)), Some(Detail::Text(last))) = (
                     record.details.get("through_seq"),
                     record.details.get("through_hash"),
@@ -426,14 +416,14 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
     let mark: Option<i64> = head.try_get("expire_seq")?;
     let noted: Option<i64> = head.try_get("expire_noted_at")?;
     // A day on the wall clock is no day if somebody set the clock forward.
-    let stepped = retention.stepped(now);
+    let stepped = retention.stepped(state.audit.monotonic_ms(), now);
     let Some(expired) = expirable(&mut conn, cutoff, now).await? else {
         // What a wrong clock noted does not count once it is right again.
         if mark.is_some() {
             note(&mut conn, None).await?;
         }
         if stepped {
-            retention.anchor(now);
+            retention.anchor(state.audit.monotonic_ms(), now);
         }
         return Ok(None);
     };
@@ -446,7 +436,7 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
         }
         _ => {
             note(&mut conn, Some((expired, now))).await?;
-            retention.anchor(now);
+            retention.anchor(state.audit.monotonic_ms(), now);
             return Ok(None);
         }
     };
@@ -461,7 +451,7 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
         .await?;
     if first.is_none_or(|first| target < first) {
         note(&mut conn, Some((expired, now))).await?;
-        retention.anchor(now);
+        retention.anchor(state.audit.monotonic_ms(), now);
         return Ok(None);
     }
     let mut walk = Walk {
@@ -650,7 +640,7 @@ async fn batch(
     let mut conn = state.db.pool.acquire().await?;
     let next = expirable(&mut conn, sweep.cutoff, now).await?;
     note(&mut conn, next.map(|seq| (seq, now))).await?;
-    retention.anchor(now);
+    retention.anchor(state.audit.monotonic_ms(), now);
     Ok(None)
 }
 
@@ -665,7 +655,7 @@ pub async fn expire(state: &AppState, now: i64) -> anyhow::Result<bool> {
 
 async fn step(state: &AppState, now: i64) -> anyhow::Result<bool> {
     let mut running = state.audit.retention.sweep.lock().await;
-    let keys = seal::keys(state).await?;
+    let keys = seal::keys(state);
     // Without a repository there is no key to seal the deletion with.
     if keys.is_empty() {
         *running = None;

@@ -393,6 +393,11 @@ pub struct Report {
 }
 
 impl Report {
+    /// Whether `anchor` matches the log.
+    pub fn confirms(&self, anchor: &Anchor) -> bool {
+        self.confirmed.contains(anchor)
+    }
+
     /// Applies an acknowledgement written after [`Verifier::finish`]: what it
     /// names leaves the problems.
     pub fn acknowledge(&mut self, ack: Acknowledgement) {

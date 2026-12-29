@@ -1,0 +1,537 @@
+//! What the server remembers about the repositories of the audit log: which it
+//! trusted, where they were, the key each had then and the anchors it put
+//! there. The row is sealed with the unlock key, so writing the database does
+//! not change what the log trusts.
+
+use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use anyhow::Context;
+use lodestore_format::audit::SealKey;
+use lodestore_format::audit::anchor::Anchor;
+use lodestore_format::crypto::Key32;
+use lodestore_format::keys::{MasterKey, ReadKeys};
+use serde::{Deserialize, Serialize};
+use sqlx::{Any, Row, Transaction};
+use tokio::sync::OwnedMutexGuard;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::catalog::{self, OpenRepository, RepositoryUnavailable};
+use crate::db::now_ms;
+use crate::repos::db::{ServerAccess, server_access};
+use crate::state::AppState;
+
+const VERSION: u32 = 1;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Memory {
+    version: u32,
+    /// The list was lost, and not every repository has been decided on since.
+    pub lost: bool,
+    /// By the id of the repository.
+    pub stores: BTreeMap<String, Known>,
+    /// In the order their repositories were connected.
+    pub witnesses: Vec<Witness>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Known {
+    pub name: String,
+    pub place: Place,
+    /// Whether the log still writes anchors there and waits for them.
+    pub used: bool,
+    /// The anchor the server put there last.
+    pub placed: Option<Anchor>,
+    /// The latest anchor a check found there and matched with the log.
+    pub matched: Option<Anchor>,
+    /// When the repository last answered for an anchor.
+    pub alive_at: i64,
+    /// Its place in `witnesses`; none while its key never opened.
+    pub witness: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub backend: String,
+    /// The options of the location without the pinned host key, as JSON.
+    pub address: String,
+    pub format_repo_id: [u8; 16],
+    pub config_hash: [u8; 32],
+}
+
+/// A key that seals service records: of every repository the log ever trusted.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Witness {
+    pub store: String,
+    format_repo_id: [u8; 16],
+    k_srv: [u8; 32],
+    /// The last record there was when the repository was connected.
+    since: i64,
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        self.k_srv.zeroize();
+    }
+}
+
+/// A repository as the database names it now.
+pub struct Found {
+    pub name: String,
+    pub place: Place,
+    /// Of the master key in the same row; none if it does not open.
+    k_srv: Option<Key32>,
+}
+
+impl Found {
+    pub(crate) fn new(
+        name: String,
+        backend: String,
+        location_json: &str,
+        format_repo_id: [u8; 16],
+        config_hash: [u8; 32],
+        master: Option<MasterKey>,
+    ) -> Found {
+        let address = serde_json::from_str::<BTreeMap<String, String>>(location_json)
+            .ok()
+            .and_then(|mut options| {
+                options.remove("host_key");
+                serde_json::to_string(&options).ok()
+            })
+            .unwrap_or_else(|| location_json.to_string());
+        Found {
+            name,
+            place: Place {
+                backend,
+                address,
+                format_repo_id,
+                config_hash,
+            },
+            k_srv: master
+                .map(|master| Zeroizing::new(*ReadKeys::derive(master, format_repo_id).k_srv())),
+        }
+    }
+
+    fn from_access(name: String, access: &ServerAccess) -> Found {
+        let master = <[u8; 32]>::try_from(access.master.as_slice()).ok();
+        Found::new(
+            name,
+            access.location.backend.clone(),
+            &access.location_json,
+            access.format_repo_id,
+            access.config_hash,
+            master.map(MasterKey::from_bytes),
+        )
+    }
+}
+
+/// How a repository differs from what the log remembers of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Differs {
+    Moved,
+    Contents,
+    Key,
+    Missing,
+    Unknown,
+    Lost,
+}
+
+impl Differs {
+    pub fn code(self) -> &'static str {
+        match self {
+            Differs::Moved => "moved",
+            Differs::Contents => "contents",
+            Differs::Key => "key",
+            Differs::Missing => "missing",
+            Differs::Unknown => "unknown",
+            Differs::Lost => "lost",
+        }
+    }
+}
+
+fn differs(memory: &Memory, id: &str, found: Option<&Found>) -> Option<Differs> {
+    let Some(known) = memory.stores.get(id) else {
+        return Some(if memory.lost {
+            Differs::Lost
+        } else {
+            Differs::Unknown
+        });
+    };
+    let Some(found) = found else {
+        return Some(Differs::Missing);
+    };
+    if (&known.place.backend, &known.place.address) != (&found.place.backend, &found.place.address)
+    {
+        return Some(Differs::Moved);
+    }
+    if (known.place.format_repo_id, known.place.config_hash)
+        != (found.place.format_repo_id, found.place.config_hash)
+    {
+        return Some(Differs::Contents);
+    }
+    let witness = known.witness.and_then(|index| memory.witnesses.get(index));
+    // `blake3::Hash` compares in constant time.
+    let same = witness.zip(found.k_srv.as_ref()).is_some_and(|(w, k_srv)| {
+        blake3::Hash::from_bytes(w.k_srv) == blake3::Hash::from_bytes(**k_srv)
+    });
+    (!same).then_some(Differs::Key)
+}
+
+/// A repository the log knows of or finds in the database.
+pub struct Listed {
+    pub id: String,
+    pub name: String,
+    pub differs: Option<Differs>,
+}
+
+/// Every repository the log remembers or the database has, and how each
+/// differs. The only list of repositories the log works from.
+pub fn compare(memory: &Memory, found: &BTreeMap<String, Found>) -> Vec<Listed> {
+    let mut ids: Vec<&String> = memory.stores.keys().chain(found.keys()).collect();
+    ids.sort();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| {
+            let now = found.get(id);
+            let known = memory.stores.get(id);
+            Listed {
+                id: id.clone(),
+                name: now
+                    .map(|f| f.name.clone())
+                    .or_else(|| known.map(|k| k.name.clone()))
+                    .unwrap_or_default(),
+                differs: differs(memory, id, now),
+            }
+        })
+        .collect()
+}
+
+/// The row of a repository without its secrets; none if there is no row.
+async fn row_facts(state: &AppState, id: &str) -> anyhow::Result<Option<Found>> {
+    let row = sqlx::query(
+        "SELECT name, backend, location_json, format_repo_id, config_hash \
+         FROM repositories WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db.pool)
+    .await?;
+    Ok(row.map(|row| {
+        let bytes = |column: &str| row.try_get::<Vec<u8>, _>(column).unwrap_or_default();
+        Found::new(
+            row.try_get("name").unwrap_or_default(),
+            row.try_get("backend").unwrap_or_default(),
+            &row.try_get::<String, _>("location_json")
+                .unwrap_or_default(),
+            bytes("format_repo_id").try_into().unwrap_or_default(),
+            bytes("config_hash").try_into().unwrap_or_default(),
+            None,
+        )
+    }))
+}
+
+/// One repository and, if its secrets open, the access they give.
+async fn find(state: &AppState, id: &str) -> anyhow::Result<Option<(Found, Option<ServerAccess>)>> {
+    let access = server_access(state, id).await;
+    let row = row_facts(state, id).await?;
+    Ok(match (row, access) {
+        (Some(row), Ok(access)) => Some((Found::from_access(row.name, &access), Some(access))),
+        (Some(row), Err(error)) => {
+            // A failing database is not a changed repository.
+            if error.downcast_ref::<sqlx::Error>().is_some() {
+                return Err(error);
+            }
+            tracing::warn!(repository = id, %error, "the access to a repository does not open");
+            Some((row, None))
+        }
+        (None, _) => None,
+    })
+}
+
+async fn found(state: &AppState) -> anyhow::Result<BTreeMap<String, Found>> {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM repositories ORDER BY id")
+        .fetch_all(&state.db.pool)
+        .await?;
+    let mut found = BTreeMap::new();
+    for id in ids {
+        if let Some((facts, _)) = find(state, &id).await? {
+            found.insert(id, facts);
+        }
+    }
+    Ok(found)
+}
+
+/// [`compare`] against the database as it is now.
+pub async fn list(state: &AppState) -> anyhow::Result<Vec<Listed>> {
+    let found = found(state).await?;
+    Ok(compare(&current(state), &found))
+}
+
+pub enum OpenError {
+    Differs(Differs),
+    Failed(anyhow::Error),
+}
+
+/// Opens a repository for the log, only if it is the one the log remembers:
+/// what is compared is what is opened.
+pub async fn open(state: &AppState, id: &str) -> Result<OpenRepository, OpenError> {
+    let memory = current(state);
+    if !memory.stores.contains_key(id) {
+        return Err(OpenError::Differs(if memory.lost {
+            Differs::Lost
+        } else {
+            Differs::Unknown
+        }));
+    }
+    let found = find(state, id).await.map_err(OpenError::Failed)?;
+    if let Some(change) = differs(&memory, id, found.as_ref().map(|(f, _)| f)) {
+        return Err(OpenError::Differs(change));
+    }
+    let Some(access) = found.and_then(|(_, access)| access) else {
+        return Err(OpenError::Differs(Differs::Key));
+    };
+    let opened = catalog::open_with_access(state, id, access)
+        .await
+        .map_err(|error| match error.downcast::<RepositoryUnavailable>() {
+            Ok(_) => OpenError::Differs(Differs::Contents),
+            Err(error) => OpenError::Failed(error),
+        })?;
+    let public_key = opened.config.hpke.as_ref().map(|h| &h.public_key);
+    if public_key != Some(&opened.keys.public_key_bytes()) {
+        return Err(OpenError::Differs(Differs::Key));
+    }
+    Ok(opened)
+}
+
+impl Memory {
+    /// Takes in a repository connected when record `since` was the last one.
+    pub(crate) fn enter(&mut self, id: &str, found: Found, since: i64, now: i64) {
+        let witness = found.k_srv.map(|k_srv| {
+            self.witnesses.push(Witness {
+                store: id.to_string(),
+                format_repo_id: found.place.format_repo_id,
+                k_srv: *k_srv,
+                since,
+            });
+            self.witnesses.len() - 1
+        });
+        let known = Known {
+            name: found.name,
+            place: found.place,
+            used: true,
+            placed: None,
+            matched: None,
+            alive_at: now,
+            witness,
+        };
+        self.stores.insert(id.to_string(), known);
+    }
+
+    /// The keys that seal service records; none while the list is lost.
+    pub fn keys(&self) -> Vec<SealKey> {
+        if self.lost {
+            return Vec::new();
+        }
+        self.witnesses
+            .iter()
+            .map(|w| SealKey {
+                repo_id: w.format_repo_id,
+                k_srv: Zeroizing::new(w.k_srv),
+                since: w.since,
+            })
+            .collect()
+    }
+}
+
+type Sealed = (Vec<u8>, Vec<u8>);
+
+/// The memory of this process.
+#[derive(Clone, Default)]
+pub struct Stores {
+    /// Held by whoever changes the memory: the row this process wrote last, and
+    /// whether the memory has moved on since.
+    writer: Arc<tokio::sync::Mutex<(Option<Sealed>, bool)>>,
+    current: Arc<RwLock<Arc<Memory>>>,
+}
+
+impl Stores {
+    fn publish(&self, memory: Memory) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(memory);
+    }
+}
+
+pub fn current(state: &AppState) -> Arc<Memory> {
+    let current = state.audit.stores.current.read();
+    current.unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The memory, being changed. Dropped without [`Change::commit`], nothing changed.
+pub struct Change {
+    memory: Memory,
+    writer: OwnedMutexGuard<(Option<Sealed>, bool)>,
+}
+
+impl Deref for Change {
+    type Target = Memory;
+
+    fn deref(&self) -> &Memory {
+        &self.memory
+    }
+}
+
+impl DerefMut for Change {
+    fn deref_mut(&mut self) -> &mut Memory {
+        &mut self.memory
+    }
+}
+
+/// The only way to change the memory. Taken before any transaction.
+pub async fn change(state: &AppState) -> Change {
+    let writer = state.audit.stores.writer.clone().lock_owned().await;
+    let memory = (*current(state)).clone();
+    Change { memory, writer }
+}
+
+impl Change {
+    /// Saves the memory as the last statement of `tx`, commits and publishes.
+    pub async fn commit(
+        mut self,
+        state: &AppState,
+        mut tx: Transaction<'_, Any>,
+    ) -> anyhow::Result<()> {
+        let sealed = seal(state, &self.memory)?;
+        upsert(&mut *tx, &sealed).await?;
+        if let Err(error) = tx.commit().await
+            // The commit may have happened all the same.
+            && read_row(state).await? != Some(sealed.clone())
+        {
+            return Err(error.into());
+        }
+        state.audit.stores.publish(self.memory);
+        *self.writer = (Some(sealed), false);
+        Ok(())
+    }
+}
+
+/// A change that no record of the log depends on: the process works by it at
+/// once, and [`sync`] saves it.
+pub(crate) async fn update(state: &AppState, apply: impl FnOnce(&mut Memory)) {
+    let mut change = change(state).await;
+    apply(&mut change.memory);
+    state.audit.stores.publish(change.memory);
+    change.writer.1 = true;
+}
+
+/// Writes the row if the memory has changed, or the row is not the one this
+/// process wrote.
+pub(crate) async fn sync(state: &AppState) -> anyhow::Result<()> {
+    let mut writer = state.audit.stores.writer.clone().lock_owned().await;
+    let (written, changed) = &*writer;
+    let stored = read_row(state).await?;
+    if !changed && stored == *written {
+        return Ok(());
+    }
+    if stored != *written {
+        tracing::warn!("the memory of the audit log was changed in the database; restoring it");
+    }
+    let sealed = seal(state, &current(state))?;
+    upsert(&state.db.pool, &sealed).await?;
+    *writer = (Some(sealed), false);
+    Ok(())
+}
+
+fn seal(state: &AppState, memory: &Memory) -> anyhow::Result<Sealed> {
+    let json = Zeroizing::new(serde_json::to_vec(memory)?);
+    state.sealer.seal_audit_memory(&json)
+}
+
+fn unseal(state: &AppState, (nonce, ciphertext): &Sealed) -> anyhow::Result<Memory> {
+    let json = state.sealer.open_audit_memory(nonce, ciphertext)?;
+    let memory: Memory = serde_json::from_slice(&json).context("the memory of the audit log")?;
+    anyhow::ensure!(memory.version == VERSION, "a memory of an unknown version");
+    Ok(memory)
+}
+
+/// A row whose values are not bytes reads as empty ones, which do not open.
+async fn read_row(state: &AppState) -> sqlx::Result<Option<Sealed>> {
+    let row = sqlx::query("SELECT nonce, ciphertext FROM audit_memory WHERE id = 1")
+        .fetch_optional(&state.db.pool)
+        .await?;
+    Ok(row.map(|row| {
+        let bytes = |column: &str| row.try_get::<Vec<u8>, _>(column).unwrap_or_default();
+        (bytes("nonce"), bytes("ciphertext"))
+    }))
+}
+
+async fn upsert<'c>(
+    conn: impl sqlx::Executor<'c, Database = Any>,
+    (nonce, ciphertext): &Sealed,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_memory (id, nonce, ciphertext) VALUES (1, $1, $2) \
+         ON CONFLICT (id) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext",
+    )
+    .bind(nonce.clone())
+    .bind(ciphertext.clone())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads the memory, or makes one, at start and before anything is recorded.
+pub async fn init(state: &AppState) -> anyhow::Result<()> {
+    let mut writer = state.audit.stores.writer.clone().lock_owned().await;
+    let now = now_ms();
+    let row = read_row(state).await?;
+    let opened = row.as_ref().and_then(|row| {
+        unseal(state, row)
+            .inspect_err(|error| tracing::error!(%error, "the memory of the audit log is lost"))
+            .ok()
+    });
+    let (memory, changed) = match opened {
+        Some(mut memory) => {
+            let mut changed = false;
+            for known in memory.stores.values_mut() {
+                // A wrong clock must not make a repository look alive for years.
+                if known.alive_at > now {
+                    (known.alive_at, changed) = (now, true);
+                }
+            }
+            (memory, changed)
+        }
+        None => (fresh(state, now).await?, true),
+    };
+    let row = if changed {
+        let sealed = seal(state, &memory)?;
+        upsert(&state.db.pool, &sealed).await?;
+        Some(sealed)
+    } else {
+        row
+    };
+    state.audit.stores.publish(memory);
+    *writer = (row, false);
+    Ok(())
+}
+
+/// The memory of a server that has none. With an empty log it takes in the
+/// repositories there are; with records it cannot know which to trust.
+async fn fresh(state: &AppState, now: i64) -> anyhow::Result<Memory> {
+    let row = sqlx::query(
+        "SELECT seq, (SELECT COUNT(*) FROM audit_events) AS records FROM audit_head WHERE id = 1",
+    )
+    .fetch_one(&state.db.pool)
+    .await?;
+    let empty = row.try_get::<i64, _>("seq")? == 0 && row.try_get::<i64, _>("records")? == 0;
+    let found = found(state).await?;
+    let mut memory = Memory {
+        version: VERSION,
+        lost: !empty && !found.is_empty(),
+        ..Memory::default()
+    };
+    if empty {
+        for (id, facts) in found {
+            memory.enter(&id, facts, 0, now);
+        }
+    }
+    Ok(memory)
+}

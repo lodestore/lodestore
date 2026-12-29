@@ -6,7 +6,7 @@ use std::time::Duration;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use lodestore_format::audit::{
     Actor, ActorKind, Change, Detail, Envelope, ExportHeader, GENESIS, Object, Outcome, Owner,
-    Record, export_line, record_hash, seal,
+    Record, export_line, is_sealed, record_hash, seal,
 };
 use lodestore_server::audit::export::{Export, Wanted};
 use lodestore_server::audit::{Entry, log, outcomes, retention, seal as seal_keys};
@@ -16,43 +16,14 @@ use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
 use sqlx::Row;
 
+use crate::common::audit::{
+    DAY, aged, days_of_passes, drain, event, expired, int, numbers, pass, period_entry, reset_log,
+    sealed, sql, text, write,
+};
 use crate::common::{AgentEnv, Api, Backend, TestServer, backends, bearer_client, wait_until};
 
 const RECORDS: &str = "/api/v1/audit/records";
 const EXPORT: &str = "/api/v1/audit/export";
-
-/// An empty log, as on a server nothing has happened on. Sessions stay.
-async fn reset_log(ts: &TestServer) {
-    for statement in [
-        "DELETE FROM audit_events".to_string(),
-        format!(
-            "UPDATE audit_head SET seq = 0, hash = '{GENESIS}', expire_seq = NULL, \
-             expire_noted_at = NULL"
-        ),
-    ] {
-        sql(ts, statement).await;
-    }
-}
-
-async fn sql(ts: &TestServer, statement: impl Into<String>) {
-    sqlx::query(sqlx::AssertSqlSafe(statement.into()))
-        .execute(&ts.state().db.pool)
-        .await
-        .unwrap();
-}
-
-fn event(at: i64, action: &str) -> Entry {
-    Entry {
-        at,
-        action: action.into(),
-        outcome: Outcome::Done,
-        ..Entry::default()
-    }
-}
-
-async fn write(ts: &TestServer, entry: Entry) -> i64 {
-    log::write(ts.state(), entry).await.unwrap()
-}
 
 fn user(id: &str, name: &str) -> Option<Actor> {
     Some(Actor {
@@ -165,7 +136,7 @@ fn starts_the_log(
             .unwrap()
             .try_into()
             .unwrap();
-        if seal_keys::is_sealed(keys, &hash, &line.seals) {
+        if is_sealed(keys, line.seq as i64, &hash, &seal_keys::parse(&line.seals)) {
             return Ok(());
         }
         unproven = "start not proven";
@@ -696,7 +667,7 @@ fn a_cut_file_is_seen() {
         five().await;
         expire_by_hand(&ts, 2).await;
         let file = export(&api, &[]).await;
-        let keys = seal_keys::keys(ts.state()).await.unwrap();
+        let keys = seal_keys::keys(ts.state());
         let (header, lines) = read_with(&file, &keys).unwrap_or_else(|why| panic!("{why}\n{file}"));
         assert_eq!(header.first, Some(3));
         assert_eq!(header.service.len(), 1);
@@ -792,7 +763,7 @@ async fn a_fetch_by_number_misses_nothing() {
         expire_by_hand(&ts, 5).await;
         for after in ["0", "2", "5"] {
             let file = export(&api, &[("after", after)]).await;
-            let keys = seal_keys::keys(ts.state()).await.unwrap();
+            let keys = seal_keys::keys(ts.state());
             let (header, lines) =
                 read_with(&file, &keys).unwrap_or_else(|why| panic!("[{name}] {why}"));
             assert_eq!(header.first, Some(6), "[{name}] after {after}");
@@ -1044,7 +1015,6 @@ async fn a_finished_job_reaches_the_record() {
 
 const RETENTION: &str = "/api/v1/audit/retention";
 const PREVIEW: &str = "/api/v1/audit/retention/preview";
-const DAY: i64 = 86_400_000;
 
 /// A server with a repository, whose key seals, and an empty log.
 async fn sealing_server(backend: &Backend) -> (TestServer, Api) {
@@ -1055,89 +1025,9 @@ async fn sealing_server(backend: &Backend) -> (TestServer, Api) {
     (ts, api)
 }
 
-/// Writes `count` records that are `days` old.
-async fn aged(ts: &TestServer, days: i64, count: usize) {
-    let mut tx = ts.state().db.begin_write().await.unwrap();
-    for _ in 0..count {
-        let entry = event(now_ms() - days * DAY, "user.create");
-        log::append(&mut tx, entry).await.unwrap();
-    }
-    tx.commit().await.unwrap();
-}
-
-/// A record of the service, sealed as the server seals it.
-async fn sealed(ts: &TestServer, entry: Entry) -> i64 {
-    let keys = seal_keys::keys(ts.state()).await.unwrap();
-    let mut tx = ts.state().db.begin_write().await.unwrap();
-    let seq = log::append_sealed(&mut tx, entry, &keys).await.unwrap();
-    tx.commit().await.unwrap();
-    seq
-}
-
-fn period_entry(days: i64) -> Entry {
-    let mut entry = event(now_ms(), "audit.change_retention");
-    entry.details.insert("days".into(), days.into());
-    entry
-}
-
-async fn numbers(ts: &TestServer) -> Vec<i64> {
-    sqlx::query_scalar("SELECT seq FROM audit_events ORDER BY seq")
-        .fetch_all(&ts.state().db.pool)
-        .await
-        .unwrap()
-}
-
-async fn text(ts: &TestServer, column: &str, seq: i64) -> String {
-    let query = format!("SELECT {column} FROM audit_events WHERE seq = {seq}");
-    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
-        .fetch_one(&ts.state().db.pool)
-        .await
-        .unwrap()
-}
-
-/// The records that tell of a deletion, oldest first.
-async fn expired(ts: &TestServer) -> Vec<Record> {
-    let bodies: Vec<String> = sqlx::query_scalar(
-        "SELECT body FROM audit_events WHERE action = 'audit.expired' ORDER BY seq",
-    )
-    .fetch_all(&ts.state().db.pool)
-    .await
-    .unwrap();
-    bodies
-        .iter()
-        .map(|body| Record::parse(body).unwrap())
-        .collect()
-}
-
-fn int(record: &Record, name: &str) -> i64 {
-    match record.details.get(name) {
-        Some(Detail::Int(value)) => *value,
-        other => panic!("{name}: {other:?}"),
-    }
-}
-
-/// A pass at `now`, the monotonic clock having gone on as far.
-async fn pass(ts: &TestServer, now: i64) -> bool {
-    let slept = &ts.state().audit.retention.slept_ms;
-    slept.store(now - now_ms(), SeqCst);
-    retention::expire(ts.state(), now).await.unwrap()
-}
-
 /// Every batch of a pass while the wall clock alone says `now`.
 async fn wrong_clock(ts: &TestServer, now: i64) {
     while retention::expire(ts.state(), now).await.unwrap() {}
-}
-
-/// Every batch that is ready at `now`.
-async fn drain(ts: &TestServer, now: i64) {
-    while pass(ts, now).await {}
-}
-
-/// Three days of passes from `now`.
-async fn days_of_passes(ts: &TestServer, now: i64) {
-    for day in 0..4 {
-        drain(ts, now + day * (DAY + 1_000)).await;
-    }
 }
 
 async fn kept(api: &Api) -> Value {
@@ -1293,7 +1183,7 @@ async fn forge(ts: &TestServer, forgery: Forgery) -> Vec<i64> {
             let seq = write(ts, period_entry(90)).await;
             let hash = HEXLOWER.decode(text(ts, "hash", seq).await.as_bytes());
             let hash: [u8; 32] = hash.unwrap().try_into().unwrap();
-            let repo = seal_keys::keys(ts.state()).await.unwrap()[0].0;
+            let repo = seal_keys::keys(ts.state())[0].repo_id;
             let seals = serde_json::to_string(&[seal(&[9; 32], &repo, &hash)]).unwrap();
             let update = format!("UPDATE audit_events SET seals = '{seals}' WHERE seq = {seq}");
             sql(ts, update).await;
@@ -1496,7 +1386,7 @@ async fn expiry_keeps_the_chain() {
         assert_eq!(Record::parse(&body).unwrap().prev, third, "[{name}]");
         assert!(text(&ts, "seals", 6).await.contains("mac"), "[{name}]");
         let file = export(&api, &[]).await;
-        let keys = seal_keys::keys(ts.state()).await.unwrap();
+        let keys = seal_keys::keys(ts.state());
         read_with(&file, &keys).unwrap_or_else(|why| panic!("[{name}] {why}\n{file}"));
 
         // Later, everything is older than the period, the change that set it too.
@@ -1529,7 +1419,7 @@ async fn batches(ts: &TestServer, api: &Api) -> Vec<i64> {
     let counts = expired(ts).await;
     let counts = counts.iter().map(|record| int(record, "count")).collect();
     let file = export(api, &[]).await;
-    let keys = seal_keys::keys(ts.state()).await.unwrap();
+    let keys = seal_keys::keys(ts.state());
     read_with(&file, &keys).unwrap_or_else(|why| panic!("{why}\n{file}"));
     counts
 }

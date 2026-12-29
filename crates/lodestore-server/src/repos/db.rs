@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use zeroize::Zeroizing;
 
+use crate::audit;
 use crate::catalog::RepositoryUnavailable;
 use crate::db::now_ms;
 use crate::repos::agent_key::CAP_SAS_REFRESH;
@@ -148,6 +149,8 @@ pub async fn create_repository_ext(
     extras: RepoExtras,
 ) -> anyhow::Result<String> {
     let id = uuid::Uuid::now_v7().to_string();
+    // The only place a repository enters the list of those the audit log trusts.
+    let mut memory = audit::stores::change(state).await;
     let mut tx = state.db.pool.begin().await?;
     let sealer = &state.sealer;
     let master = sealer
@@ -182,6 +185,7 @@ pub async fn create_repository_ext(
     } else {
         None
     };
+    let location_json = serde_json::to_string(&new.location.options)?;
     let now = now_ms();
     let guarantee_level = extras
         .guarantee_level
@@ -201,7 +205,7 @@ pub async fn create_repository_ext(
     .bind(&id)
     .bind(&new.name)
     .bind(&new.location.backend)
-    .bind(serde_json::to_string(&new.location.options)?)
+    .bind(&location_json)
     .bind(new.format_repo_id.to_vec())
     .bind(new.config_hash.to_vec())
     .bind(master)
@@ -224,7 +228,19 @@ pub async fn create_repository_ext(
     .bind(i64::from(extras.agent_sas_vending))
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
+    let since: i64 = sqlx::query_scalar("SELECT seq FROM audit_head WHERE id = 1")
+        .fetch_one(&mut *tx)
+        .await?;
+    let found = audit::stores::Found::new(
+        new.name,
+        new.location.backend,
+        &location_json,
+        new.format_repo_id,
+        new.config_hash,
+        Some(new.master),
+    );
+    memory.enter(&id, found, since, now);
+    memory.commit(state, tx).await?;
     Ok(id)
 }
 
@@ -696,6 +712,8 @@ pub async fn accept_measured_guarantee(
 /// the repository with its own key slot.
 pub struct ServerAccess {
     pub location: lodestore_format::store::RepoLocation,
+    /// The stored column: the location without the sealed options.
+    pub location_json: String,
     pub server_creds: Option<AccessKey>,
     pub agent_creds: Option<AccessKey>,
     pub agent_options: AgentOptions,
@@ -764,6 +782,7 @@ pub async fn server_access(state: &AppState, id: &str) -> anyhow::Result<ServerA
     };
     Ok(ServerAccess {
         location: lodestore_format::store::RepoLocation { backend, options },
+        location_json: row.try_get("location_json")?,
         server_creds,
         agent_creds,
         agent_options,

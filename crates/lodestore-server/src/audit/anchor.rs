@@ -1,0 +1,305 @@
+//! Anchors: once an hour the end of the log is signed, by the name of an empty
+//! object, into every repository the log uses.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use anyhow::Context;
+use lodestore_format::audit::anchor::{Anchor, put_anchor};
+use lodestore_format::audit::verify::GRACE;
+use lodestore_format::store::BlobStore;
+use sqlx::Row;
+use tokio::sync::OwnedMutexGuard;
+use tokio_util::sync::CancellationToken;
+
+use super::stores::{self, OpenError};
+use crate::db::now_ms;
+use crate::state::AppState;
+
+/// How often an anchor is put while the log grows, and how often the last one is
+/// looked for.
+pub const EVERY_MS: i64 = 60 * 60 * 1000;
+pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const AT_ONCE: usize = 4;
+const TICK: std::time::Duration = std::time::Duration::from_secs(60);
+const MINUTE_MS: i64 = 60 * 1000;
+
+/// What this process knows of each repository's anchors. The times are of the
+/// monotonic clock.
+#[derive(Clone, Default)]
+pub struct Anchors {
+    slots: Arc<Mutex<HashMap<String, Slot>>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    /// Held by the attempt under way, for as long as it takes.
+    busy: Arc<tokio::sync::Mutex<()>>,
+    alive: Option<i64>,
+    placed: Option<i64>,
+    looked: Option<i64>,
+    failures: u32,
+    retry: i64,
+    error: Option<String>,
+    /// The head no name could be made for: a new one ends the pause.
+    unnamed: Option<Head>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Head {
+    log: String,
+    seq: i64,
+    hash: String,
+}
+
+/// The end of the log as one pass signs it.
+#[derive(Clone)]
+struct End {
+    head: Head,
+    /// None if the end of the log is not one that can be signed.
+    anchor: Option<Anchor>,
+}
+
+/// What the anchors of one repository look like from this process.
+pub struct Status {
+    pub error: Option<String>,
+    /// The repository has not answered for longer than a record may wait.
+    pub behind: bool,
+}
+
+impl Anchors {
+    fn slots(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub fn status(state: &AppState, id: &str) -> Status {
+    let mono = state.audit.monotonic_ms();
+    let grace = i64::try_from(GRACE.as_millis()).unwrap_or(i64::MAX);
+    let slots = state.audit.anchors.slots();
+    let slot = slots.get(id);
+    Status {
+        error: slot.and_then(|s| s.error.clone()),
+        behind: slot
+            .and_then(|s| s.alive)
+            .is_some_and(|alive| mono.saturating_sub(alive) > grace),
+    }
+}
+
+async fn end(state: &AppState, now: i64) -> anyhow::Result<End> {
+    let row = sqlx::query(
+        "SELECT h.seq, h.hash, h.log_id, e.at FROM audit_head h \
+         LEFT JOIN audit_events e ON e.seq = h.seq WHERE h.id = 1",
+    )
+    .fetch_one(&state.db.pool)
+    .await
+    .context("reading the head of the audit log")?;
+    let head = Head {
+        log: row.try_get("log_id")?,
+        seq: row.try_get("seq")?,
+        hash: row.try_get("hash")?,
+    };
+    // Never before the record it signs, whatever the clock says now.
+    let at = row.try_get::<Option<i64>, _>("at").ok().flatten();
+    let anchor = bytes(&head.log)
+        .zip(bytes(&head.hash))
+        .map(|(log, hash)| Anchor {
+            log,
+            seq: head.seq,
+            created: now.max(at.unwrap_or(now)),
+            hash,
+        });
+    Ok(End { head, anchor })
+}
+
+fn bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    data_encoding::HEXLOWER
+        .decode(hex.as_bytes())
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+/// One pass at `now`: puts an anchor where one is due, and looks for the last
+/// one where it is not. Each repository is its own task, so that one that does
+/// not answer holds back only itself.
+pub async fn tick(state: &AppState, now: i64) -> anyhow::Result<()> {
+    let listed = stores::list(state).await?;
+    let end = end(state, now).await?;
+    let memory = stores::current(state);
+    let due: Vec<String> = listed
+        .into_iter()
+        .filter(|s| s.differs.is_none())
+        .filter(|s| memory.stores.get(&s.id).is_some_and(|k| k.used))
+        .map(|s| s.id)
+        .collect();
+    for chunk in due.chunks(AT_ONCE) {
+        let tasks: Vec<_> = chunk
+            .iter()
+            .filter_map(|id| {
+                let busy = state
+                    .audit
+                    .anchors
+                    .slots()
+                    .entry(id.clone())
+                    .or_default()
+                    .busy
+                    .clone();
+                let busy = busy.try_lock_owned().ok()?;
+                Some(tokio::spawn(one(
+                    state.clone(),
+                    id.clone(),
+                    end.clone(),
+                    now,
+                    busy,
+                )))
+            })
+            .collect();
+        let deadline = tokio::time::Instant::now() + state.audit.store_wait();
+        for task in tasks {
+            let _ = tokio::time::timeout_at(deadline, task).await;
+        }
+    }
+    stores::sync(state).await
+}
+
+/// What one pass does with one repository.
+struct Plan {
+    /// Look for this anchor, the last one put.
+    look: Option<Anchor>,
+    put: bool,
+}
+
+enum Done {
+    /// The repository answered; the anchor was put if it was due.
+    Answered,
+    /// The last anchor is not there: a check must see that before another is put.
+    Gone,
+}
+
+enum Failed {
+    /// No name can be made of the end of the log.
+    Unnamed(String),
+    Store(String),
+}
+
+fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
+    let memory = stores::current(state);
+    let known = memory.stores.get(id)?;
+    let mono = state.audit.monotonic_ms();
+    let past = |time: i64| mono.saturating_sub(now.saturating_sub(time).max(0));
+    let mut slots = state.audit.anchors.slots();
+    let slot = slots.entry(id.to_string()).or_default();
+    // The memory's times serve once, to carry the ages over a restart.
+    slot.alive.get_or_insert(past(known.alive_at));
+    if slot.placed.is_none() {
+        slot.placed = known.placed.map(|p| past(p.created));
+        slot.looked = slot.looked.or(slot.placed);
+    }
+    let renamed = slot.unnamed.as_ref().is_some_and(|head| *head != end.head);
+    if mono < slot.retry && !renamed {
+        return None;
+    }
+    let changed = known.placed.is_none_or(|p| {
+        end.anchor
+            .is_none_or(|a| (p.log, p.seq, p.hash) != (a.log, a.seq, a.hash))
+    });
+    let older = |time: Option<i64>| time.is_none_or(|t| mono.saturating_sub(t) >= EVERY_MS);
+    let put = changed && (known.placed.is_none() || older(slot.placed));
+    let look = known.placed.filter(|_| put || older(slot.looked));
+    (put || look.is_some()).then_some(Plan { look, put })
+}
+
+async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexGuard<()>) {
+    let Some(plan) = plan(&state, &id, &end, now) else {
+        return;
+    };
+    let put = plan.put;
+    let result = attempt(&state, &id, &end, plan).await;
+    let mono = state.audit.monotonic_ms();
+    let placed = end.anchor.filter(|_| put);
+    {
+        let mut slots = state.audit.anchors.slots();
+        let slot = slots.entry(id.clone()).or_default();
+        match &result {
+            Ok(Done::Answered) => {
+                if slot.failures > 0 {
+                    state.audit.want_check();
+                }
+                (slot.alive, slot.looked) = (Some(mono), Some(mono));
+                if put {
+                    slot.placed = Some(mono);
+                }
+                (slot.failures, slot.retry, slot.error, slot.unnamed) = (0, 0, None, None);
+            }
+            Ok(Done::Gone) => state.audit.want_check(),
+            Err(failed) => {
+                slot.failures = slot.failures.saturating_add(1);
+                let minutes = 5i64 << slot.failures.saturating_sub(1).min(4);
+                slot.retry = mono.saturating_add(minutes.min(60) * MINUTE_MS);
+                let (error, unnamed) = match failed {
+                    Failed::Unnamed(error) => (error, Some(end.head.clone())),
+                    Failed::Store(error) => (error, None),
+                };
+                tracing::warn!(repository = id, %error, "putting an anchor of the audit log");
+                (slot.error, slot.unnamed) = (Some(error.clone()), unnamed);
+            }
+        }
+    }
+    if matches!(result, Ok(Done::Answered)) {
+        stores::update(&state, |memory| {
+            if let Some(known) = memory.stores.get_mut(&id) {
+                known.alive_at = now;
+                known.placed = placed.or(known.placed);
+            }
+        })
+        .await;
+    }
+}
+
+async fn attempt(state: &AppState, id: &str, end: &End, plan: Plan) -> Result<Done, Failed> {
+    let store = |error: &dyn std::fmt::Display| Failed::Store(error.to_string());
+    let opened = stores::open(state, id).await.map_err(|error| match error {
+        OpenError::Differs(change) => Failed::Store(format!("changed: {}", change.code())),
+        OpenError::Failed(error) => Failed::Store(format!("{error:#}")),
+    })?;
+    let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+    if let Some(last) = plan.look {
+        let key = last.key(k_srv, repo_id).map_err(|e| store(&e))?;
+        if opened
+            .store
+            .stat(&key)
+            .await
+            .map_err(|e| store(&e))?
+            .is_none()
+        {
+            return Ok(Done::Gone);
+        }
+    }
+    if plan.put {
+        let unnamed = || Failed::Unnamed("the end of the audit log cannot be signed".into());
+        let anchor = end.anchor.ok_or_else(unnamed)?;
+        if anchor.key(k_srv, repo_id).is_err() {
+            return Err(unnamed());
+        }
+        put_anchor(&opened.store, k_srv, repo_id, &anchor)
+            .await
+            .map_err(|e| store(&e))?;
+    }
+    Ok(Done::Answered)
+}
+
+/// Puts anchors, at start and then every minute, until `stop`.
+pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()> {
+    let mut every = tokio::time::interval(TICK);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            _ = every.tick() => {}
+        }
+        if let Err(error) = tick(&state, now_ms()).await {
+            tracing::warn!(%error, "putting the anchors of the audit log failed");
+        }
+    }
+}

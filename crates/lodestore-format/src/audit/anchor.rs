@@ -36,7 +36,9 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// The largest time the six bytes of a name hold.
 const MAX_CREATED: i64 = (1 << 48) - 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Anchor {
     pub log: [u8; 16],
     /// The number of the record the log ended at.
