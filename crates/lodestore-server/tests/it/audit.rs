@@ -1534,12 +1534,14 @@ async fn changing_the_password_is_recorded() {
         }
         let session = guesser.get("/api/v1/auth/session").await;
         assert_eq!(session.status(), 401, "[{name}] the session lives on");
-        wait_events(&ts, "account.change_password", 2).await;
+        // The success above, the first wrong guess, and the one that ended the session.
+        wait_events(&ts, "account.change_password", 3).await;
         let item = latest(&auditor).await;
         assert_eq!(item["code"], "wrong_password", "[{name}] {item}");
         assert_eq!(item["object"]["name"], "gil", "[{name}]");
         assert_eq!(item["actor"]["name"], "gil", "[{name}]");
-        assert_eq!(counted(&ts, "account.change_password").await.len(), 2);
+        assert_eq!(item["details"]["session_ended"], true, "[{name}] {item}");
+        assert_eq!(counted(&ts, "account.change_password").await.len(), 3);
 
         let weak = ts.user("wen", "viewer").await;
         let before = count_records(&ts).await;
@@ -2140,6 +2142,86 @@ async fn concurrent_edits_record_what_each_replaced() {
             if changes == 2 {
                 assert_ne!(was[0], was[1], "[{name}] {path}");
             }
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_does_not_wait_for_itself_behind_a_wrong_password() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let state = ts.state().clone();
+        // With no connection free, the look-up of who the password was for waits.
+        let mut held = Vec::new();
+        while let Ok(Ok(connection)) =
+            tokio::time::timeout(Duration::from_millis(500), state.db.pool.acquire()).await
+        {
+            held.push(connection);
+        }
+        refusals::wrong_password(&state, Entry::default(), "admin".into()).await;
+        let stopping = tokio::spawn({
+            let state = state.clone();
+            async move { refusals::flush_all(&state).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), stopping).await;
+        assert!(stopped.is_ok(), "[{name}] the two wait for each other");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folded_refusal_names_every_address() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        for address in ["203.0.113.1", "203.0.113.1", "198.51.100.7"] {
+            let mut entry = refused_entry(0, "a");
+            entry.address = Some(address.into());
+            refusals::refused(ts.state(), entry).await;
+        }
+        refusals::flush_due(ts.state(), now_ms() + refusals::WINDOW_MS).await;
+        let item = newest(&api, "snapshot.delete").await;
+        assert_eq!(item["count"], 3, "[{name}] {item}");
+        let addresses = &item["details"]["addresses"];
+        assert_eq!(addresses["total"], 2, "[{name}] {item}");
+        assert_eq!(addresses["items"][1], "198.51.100.7", "[{name}] {item}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_ended_by_wrong_passwords_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, trusting_proxy).await;
+        let api = ts.api().await;
+        let cases = [
+            ("vic", "/api/v1/auth/step-up", "auth.step_up", 422),
+            ("val", "/api/v1/auth/login", "auth.sign_in", 401),
+        ];
+        for (who, path, action, status) in cases {
+            let user = ts.user(who, "viewer").await;
+            let body = json!({ "username": who, "password": "not it at all!" });
+            for n in 0..5 {
+                let answer = user.post(path, &body).await.status();
+                assert_eq!(answer, status, "[{name}] {who} {n}");
+            }
+            assert_eq!(user.get("/api/v1/hosts").await.status(), 401, "[{name}]");
+            let seen = wait_until(Duration::from_secs(5), || async {
+                let ended = "SELECT COUNT(*) FROM audit_events WHERE \
+                             body LIKE '%session_ended%' AND action = ";
+                number(&ts, &format!("{ended}'{action}'")).await > 0
+            })
+            .await;
+            assert!(seen, "[{name}] {action}: no record of the ended session");
+            let item = newest(&api, action).await;
+            assert_eq!(item["details"]["session_ended"], true, "[{name}] {item}");
+            assert_eq!(item["outcome"], "failed", "[{name}] {item}");
         }
         ts.stop().await;
     }

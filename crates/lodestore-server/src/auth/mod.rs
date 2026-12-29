@@ -712,14 +712,15 @@ async fn live_session(
 
 /// Counts a wrong password typed under a live session and ends that session
 /// on the fifth in a row, so a stolen cookie cannot keep guessing.
-async fn session_password_failed(state: &AppState, session: &[u8]) -> Result<(), sqlx::Error> {
-    if state.auth.limits.step_up_failed(session) {
+async fn session_password_failed(state: &AppState, session: &[u8]) -> Result<bool, sqlx::Error> {
+    let ended = state.auth.limits.step_up_failed(session);
+    if ended {
         sqlx::query("DELETE FROM sessions WHERE id_hash = $1")
             .bind(session)
             .execute(&state.db.pool)
             .await?;
     }
-    Ok(())
+    Ok(ended)
 }
 
 #[utoipa::path(
@@ -797,10 +798,16 @@ async fn login(
     let (user_id, hash) = match (ok, user_id, stored) {
         (true, Some(id), Some(hash)) => (id, hash),
         _ => {
-            if let Some(session) = &session {
-                session_password_failed(&state, session).await?;
+            let ended = match &session {
+                Some(session) => session_password_failed(&state, session).await?,
+                None => false,
+            };
+            let mut entry = audit::handled(SIGN_IN, audit::nobody());
+            if ended {
+                entry
+                    .details
+                    .insert(audit::SESSION_ENDED.into(), true.into());
             }
-            let entry = audit::handled(SIGN_IN, audit::nobody());
             audit::refusals::wrong_password(&state, entry, req.username).await;
             return Err(ApiError::Unauthorized.into());
         }

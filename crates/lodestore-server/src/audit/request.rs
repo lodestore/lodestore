@@ -39,6 +39,9 @@ use crate::state::AppState;
 #[derive(Clone)]
 pub struct ClientGone(pub CancellationToken);
 
+/// The detail of a record whose wrong password ended the session.
+pub(crate) const SESSION_ENDED: &str = "session_ended";
+
 /// What is being gathered about one recorded request.
 #[derive(Clone)]
 pub struct Draft(Arc<Mutex<Gathered>>);
@@ -72,6 +75,8 @@ struct Gathered {
     also: Vec<Entry>,
     /// What those came to, for the limit of the log.
     also_bytes: i64,
+    /// A wrong password ended the session: said even of a `failed` action.
+    session_ended: bool,
 }
 
 impl Draft {
@@ -121,6 +126,9 @@ impl Gathered {
             entry.changes = self.changes.clone();
             entry.details = self.details.clone();
             entry.follow = self.follow.clone();
+        }
+        if self.session_ended {
+            entry.details.insert(SESSION_ENDED.into(), true.into());
         }
         entry
     }
@@ -276,6 +284,11 @@ pub fn fact(name: &str, value: impl Into<Detail>) {
     gather(|draft| {
         draft.details.insert(name.into(), value);
     });
+}
+
+/// Says that a wrong password ended the session, whatever the outcome.
+pub(crate) fn session_ended() {
+    gather(|draft| draft.session_ended = true);
 }
 
 /// Notes a right that a refusal of this request asked for.

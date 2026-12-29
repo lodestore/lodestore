@@ -271,10 +271,15 @@ async fn change_password(
         .map(|cookie| session_hash(cookie.value()))
         .unwrap_or_default();
     if !correct {
-        session_password_failed(&state, &session)
+        let ended = session_password_failed(&state, &session)
             .await
             .map_err(ApiError::from)?;
-        let entry = audit::handled(CHANGE_PASSWORD, actor_of(&user));
+        let mut entry = audit::handled(CHANGE_PASSWORD, actor_of(&user));
+        if ended {
+            entry
+                .details
+                .insert(audit::SESSION_ENDED.into(), true.into());
+        }
         audit::refusals::wrong_password(&state, entry, user.username).await;
         return Err(AccountFailure::Rejected("wrong_password", WRONG_PASSWORD));
     }
@@ -407,9 +412,12 @@ async fn step_up(
         }
     };
     if !correct {
-        session_password_failed(&state, &session)
+        if session_password_failed(&state, &session)
             .await
-            .map_err(ApiError::from)?;
+            .map_err(ApiError::from)?
+        {
+            audit::session_ended();
+        }
         return Err(AccountFailure::Rejected("wrong_password", WRONG_PASSWORD));
     }
     state.auth.limits.login_succeeded(client, &user.username);

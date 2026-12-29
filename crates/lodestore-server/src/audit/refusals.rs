@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lodestore_format::audit::{Actor, ActorKind, Detail, Outcome};
 use sqlx::Row;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tracing::Instrument;
 
 use super::budget::{LOG_BUDGET, disk_is_low};
-use super::{Entry, INTENT_LIMIT, Pending, log, user_object};
+use super::{Entry, INTENT_LIMIT, Pending, SESSION_ENDED, log, user_object};
 use crate::auth::limits::bucket;
 use crate::db::now_ms;
 use crate::state::AppState;
@@ -29,7 +29,7 @@ pub const ANONYMOUS_KEYS: usize = 16;
 
 /// A wrong password of a user that exists.
 const WRONG_PASSWORD: &str = "wrong_password";
-/// The addresses counted for one user's wrong passwords, and how many are named.
+/// The addresses counted in one window, and how many are named.
 const ADDRESSES_COUNTED: usize = 256;
 const ADDRESSES_NAMED: usize = 10;
 
@@ -40,7 +40,12 @@ const DEMO: &str = "demo_mode";
 enum Key {
     /// Wrong passwords of one user. Counted apart from every limit, so that no
     /// flood of other refusals hides a guess.
-    Password { user: String, action: String },
+    Password {
+        user: String,
+        action: String,
+        /// The guess that ends a session is a kind of its own, so it is written.
+        ended: bool,
+    },
     Signed {
         /// The user, or the owner of the token.
         user: String,
@@ -74,7 +79,12 @@ impl Key {
             && let Some(object) = &entry.object
             && let Some(user) = object.id.clone()
         {
-            return Key::Password { user, action };
+            let ended = entry.details.contains_key(SESSION_ENDED);
+            return Key::Password {
+                user,
+                action,
+                ended,
+            };
         }
         let actor = entry.actor.as_ref();
         let signed = actor.filter(|a| matches!(a.kind, ActorKind::User | ActorKind::Token));
@@ -120,6 +130,15 @@ impl Key {
         }
     }
 
+    /// Whether the window lists where its repeats came from. An anonymous kind
+    /// has its address in the key.
+    fn names_addresses(&self) -> bool {
+        matches!(
+            self,
+            Key::Password { .. } | Key::Signed { .. } | Key::SignedRest { .. }
+        )
+    }
+
     /// The limit of the key's group, and the key for what is past it.
     fn limit(&self) -> Option<(usize, Key)> {
         match self {
@@ -154,7 +173,7 @@ struct Window {
     count: u64,
     /// The number of the first refusal's event, once it is in the log.
     seq: Option<i64>,
-    /// Where wrong passwords came from, in the order seen.
+    /// Where wrong passwords, or a signed-in caller, came from, in the order seen.
     addresses: Vec<String>,
     /// Nothing of it is in the log yet: the database was short of room.
     held: bool,
@@ -210,7 +229,7 @@ impl Folds {
         {
             window.count += 1;
             window.last = window.last.max(now);
-            if matches!(key, Key::Password { .. }) {
+            if key.names_addresses() {
                 window.saw(entry.address);
             }
             return (None, None);
@@ -224,7 +243,7 @@ impl Folds {
             addresses: Vec::new(),
             held: low,
         };
-        if matches!(key, Key::Password { .. }) {
+        if key.names_addresses() {
             window.saw(entry.address.clone());
         }
         let ended = open.insert(key.clone(), window);
@@ -253,7 +272,17 @@ impl Folds {
 
 /// Records the refusal `entry`, or counts it if one of its kind was written in
 /// the past hour. An `at` of 0 means now.
-pub async fn refused(state: &AppState, mut entry: Entry) {
+pub async fn refused(state: &AppState, entry: Entry) {
+    refused_holding(state, entry, None).await;
+}
+
+/// `refused` for a caller that already holds `writing`: to take it twice
+/// deadlocks with a `flush_all` that waits in between.
+async fn refused_holding(
+    state: &AppState,
+    mut entry: Entry,
+    held: Option<OwnedRwLockReadGuard<()>>,
+) {
     if entry.at == 0 {
         entry.at = now_ms();
     }
@@ -264,7 +293,10 @@ pub async fn refused(state: &AppState, mut entry: Entry) {
         close(state, ended).await;
     }
     let Some((key, entry)) = first else { return };
-    let writing = state.audit.folds.writing.clone().read_owned().await;
+    let writing = match held {
+        Some(held) => held,
+        None => state.audit.folds.writing.clone().read_owned().await,
+    };
     let task_state = state.clone();
     // In a task of its own: a client that leaves does not take the record along.
     let write = tokio::spawn(
@@ -300,7 +332,6 @@ pub async fn wrong_password(state: &AppState, mut entry: Entry, username: String
     let state = state.clone();
     tokio::spawn(
         async move {
-            let _writing = writing;
             let user = sqlx::query("SELECT id, username FROM admin_users WHERE username = $1")
                 .bind(username)
                 .fetch_optional(&state.db.pool)
@@ -317,7 +348,7 @@ pub async fn wrong_password(state: &AppState, mut entry: Entry, username: String
                 Ok(user) => entry.object = user,
                 Err(error) => tracing::warn!(%error, "looking up who a password was for failed"),
             }
-            refused(&state, entry).await;
+            refused_holding(&state, entry, Some(writing)).await;
         }
         .in_current_span(),
     );
@@ -391,7 +422,8 @@ pub async fn flush_due(state: &AppState, now: i64) {
 
 /// Writes every window, for a server that stops.
 pub async fn flush_all(state: &AppState) {
-    let _written = state.audit.folds.writing.write().await;
+    // A server that stops does not wait for ever for a record stuck on the database.
+    let _written = tokio::time::timeout(INTENT_LIMIT, state.audit.folds.writing.write()).await;
     for window in state.audit.folds.take(|_| true) {
         close(state, window).await;
     }
