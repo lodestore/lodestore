@@ -2142,3 +2142,31 @@ fn an_acknowledgement_without_its_seal_is_not_forgotten() {
     assert_eq!(got, Outcome::Ok);
     assert!(report.unsealed_acknowledgements.is_empty());
 }
+
+#[test]
+fn an_acknowledged_log_that_ended_before_a_file_does_not_concern_it() {
+    let mut world = World::with(2);
+    let old = Anchor {
+        log: [0xcd; 16],
+        seq: 40,
+        created: world.now,
+        hash: [3; 32],
+    };
+    world.anchor();
+    world.anchors.push(old);
+    let problems = world.report().problems;
+    world.acknowledge(&problems);
+    world.now += 24 * HOUR;
+    world.append_many(6);
+    world.anchor();
+    world.append(event("audit.export"));
+
+    let (header, lines) = export(&world, None, None, None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!((got, report.earlier_logs.len()), (Outcome::Acknowledged, 0));
+
+    let from = world.rows[4].record().at;
+    let (header, lines) = export(&world, Some(from), None, None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!((got, report.earlier_logs.len()), (Outcome::Ok, 1));
+}

@@ -261,7 +261,7 @@ The server and `lode` run the same check. A check without problems means:
 2. Every anchor of this log with a number between the first and the last row matches the hash of that record, and an anchor at `through_seq` of the accepted `audit.expired` matches its `through_hash`.
 3. No anchor of this log is beyond the last row. For a file, none that was made before the `to` of the file; later ones are only reported.
 4. The log starts at record 1 with a `prev` of zeros, or a sealed `audit.expired` accounts for the first row. A file may also start at a neighbour of its period, by the rules under [Export](#export).
-5. Anchors of another `log` are problems. A file is concerned with another log if it starts at record 1, or the last anchor of that log is not older than the first line; other logs are only listed.
+5. Anchors of another `log` are problems. A file is concerned with another log if it starts at record 1, or the last anchor of that log is not older than the first line; other logs are only listed, acknowledged or not.
 
 There is one answer for the server, its alerts, the web interface and `lode`. A higher line wins over a lower one.
 

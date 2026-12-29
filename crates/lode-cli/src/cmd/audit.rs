@@ -268,9 +268,17 @@ impl Answer {
             }
             seen.push(ack.gap.problem);
             // A gap that ends right before the first line is what lets the file
-            // start there.
-            let before = !in_file(ack)
-                && (self.found == Outcome::Ok || ack.gap.to < first.saturating_sub(1));
+            // start there. The numbers of another log say nothing about this one.
+            let ended = match ack.gap.logs.as_slice() {
+                [] => ack.gap.to < first.saturating_sub(1),
+                logs => logs.iter().all(|log| {
+                    report
+                        .earlier_logs
+                        .iter()
+                        .any(|earlier| earlier.log == *log)
+                }),
+            };
+            let before = !in_file(ack) && (self.found == Outcome::Ok || ended);
             if before { &mut earlier } else { &mut own }.push(ack);
         }
         (own, earlier)

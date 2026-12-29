@@ -991,10 +991,6 @@ impl Verifier {
         // The other logs.
         let mut earlier_logs = Vec::new();
         for (log, other) in &self.others {
-            if forgiven_logs.contains(log) {
-                closed = true;
-                continue;
-            }
             let of_file = self.file.is_none()
                 || self
                     .first
@@ -1005,6 +1001,10 @@ impl Verifier {
                     last: other.last,
                     at: other.last_at,
                 });
+                continue;
+            }
+            if forgiven_logs.contains(log) {
+                closed = true;
                 continue;
             }
             let mut problem = Problem::new(ProblemKind::OtherLog, 1, other.last);

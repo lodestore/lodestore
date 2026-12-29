@@ -595,6 +595,49 @@ async fn an_acknowledgement_without_a_seal_is_named() {
 }
 
 #[tokio::test]
+async fn an_acknowledged_other_log_counts_where_it_concerns_the_file() {
+    let mut world = anchored().await;
+    let gap = Gap {
+        kind: "other_log".into(),
+        problem: [5; 16],
+        reason: "Moved.".into(),
+        from: 1,
+        to: 7,
+        logs: vec![[9; 16]],
+        ..Gap::default()
+    };
+    let record = Record {
+        kind: RecordKind::Event,
+        action: ACKNOWLEDGE_GAP.into(),
+        outcome: Outcome::Done,
+        details: gap.details(),
+        ..Record::default()
+    };
+    world.write(now(), record);
+    let ack = world.rows.pop().unwrap();
+    let (mut header, lines) = world.period(Some(world.row(10).at), 35);
+    header.service = vec![ack.line()];
+    let file = world.file("period.jsonl", &header, &lines);
+
+    world.put([9; 16], 6, world.row(1).at - DAY, [1; 32]).await;
+    says(
+        &answered(world.verify(&file), 0),
+        &[
+            "Another log was in this storage before: its last anchor is record 6 of ",
+            "Earlier gap, before this file: another log in this storage",
+        ],
+    );
+    world.put([9; 16], 7, world.row(12).at, [1; 32]).await;
+    says(
+        &answered(world.verify(&file), 6),
+        &[
+            "1 acknowledged gap: another log in this storage",
+            "Confirmed, except 1 acknowledged gap.",
+        ],
+    );
+}
+
+#[tokio::test]
 async fn an_acknowledged_gap_has_its_own_code() {
     let mut world = World::with(40).await;
     let ack = world
