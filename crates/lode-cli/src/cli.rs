@@ -161,6 +161,11 @@ pub enum Command {
     },
     /// Check the integrity of a repository without a server; exits 3 when it finds problems
     Check(CheckArgs),
+    /// Work with an export of the server's audit log, without a server
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
     /// Manage a Lodestore server with an API token (LODESTORE_SERVER, LODESTORE_TOKEN)
     Server {
         #[command(flatten)]
@@ -190,6 +195,22 @@ pub enum CheckLevel {
     Structure,
     Packs,
     Restore,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    /// Check an export of the audit log against the anchors in the repository;
+    /// exits 0 only when they confirm it
+    #[command(
+        after_help = "Exit codes: 0 confirmed; 3 the file does not match the anchors, or is \
+incomplete or damaged; 5 not confirmed; 6 confirmed except acknowledged gaps; 7 not an export of \
+every record; 8 made by a newer version of Lodestore."
+    )]
+    Verify {
+        /// The export, or `-` to read it from stdin
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
