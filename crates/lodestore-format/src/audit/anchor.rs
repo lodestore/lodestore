@@ -183,9 +183,10 @@ pub async fn read_anchors(
             ControlFlow::Continue(())
         })
         .await?;
-    let mut hidden = HashSet::new();
+    let (mut hidden, mut listed) = (HashSet::new(), false);
     let earlier = store
         .scan_audit_names(NameView::Versions, limit, progress, |name| {
+            listed = true;
             if let Some(anchor) = Anchor::open(k_srv, repo_id, name.key) {
                 // An anchor written between the two listings is current, not hidden.
                 match name.current {
@@ -202,15 +203,21 @@ pub async fn read_anchors(
     set.hidden = hidden.into_iter().collect();
     set.hidden.sort_unstable();
     set.newer = scan.newer;
-    set.versions = earlier.versions;
+    // A listing of versions without even the anchors that are there tells nothing
+    // of the deleted ones.
+    set.versions = match earlier.versions {
+        Versions::Read if !listed && !set.live.is_empty() => Versions::Unsupported,
+        versions => versions,
+    };
     set.truncated = scan.truncated || earlier.truncated;
     Ok(set)
 }
 
 /// Whether thinning keeps `anchor`: it is younger than [`KEEP_ALL`], or no
-/// other anchor of its log, live or hidden in `set`, is later on the same UTC
-/// day. The server deletes only what this refuses, so a hidden anchor this
-/// keeps was deleted by somebody else.
+/// other anchor of its log in `set` is later on the same UTC day. A live one
+/// yields only to a live one, since a hidden one may soon be gone for good. The
+/// server deletes only what this refuses, so a hidden anchor this keeps was
+/// deleted by somebody else.
 pub fn stays(anchor: &Anchor, set: &AnchorSet, now: i64) -> bool {
     let keep_all = i64::try_from(KEEP_ALL.as_millis()).unwrap_or(i64::MAX);
     if now.saturating_sub(anchor.created) < keep_all {
@@ -219,7 +226,11 @@ pub fn stays(anchor: &Anchor, set: &AnchorSet, now: i64) -> bool {
     let day = |at: i64| at.div_euclid(DAY_MS);
     // shortcut: a pass over the whole set for each anchor; index the days if
     // thinning tens of thousands of anchors gets slow.
-    !set.live.iter().chain(&set.hidden).any(|other| {
+    let hidden: &[Anchor] = match set.live.contains(anchor) {
+        true => &[],
+        false => set.hidden.as_slice(),
+    };
+    !set.live.iter().chain(hidden).any(|other| {
         other.log == anchor.log
             && day(other.created) == day(anchor.created)
             && (other.created, other.seq) > (anchor.created, anchor.seq)

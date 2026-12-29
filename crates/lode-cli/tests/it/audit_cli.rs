@@ -384,19 +384,48 @@ async fn nothing_confirmed_is_not_success() {
 
     let world = World::with(10).await;
     let (text, reasons) = unconfirmed(&world, 5);
-    says(&text, &["Not confirmed: this storage holds no anchor"]);
+    says(
+        &text,
+        &[
+            "No record is confirmed.",
+            "Records 1 to 9 have no anchor yet.",
+            "Not confirmed: this storage holds no anchor",
+        ],
+    );
     assert_eq!(reasons, json!(["no_anchors"]));
 
     // Anchors only of a format this `lode` does not read.
     std::fs::write(world.repo.join("locks/audit-v2-later"), b"").unwrap();
     let (text, reasons) = unconfirmed(&world, 8);
-    says(&text, &["made by a newer version"]);
+    says(
+        &text,
+        &[
+            "No record is confirmed.",
+            "Records 1 to 9 are not confirmed.",
+            "made by a newer version",
+        ],
+    );
     assert_eq!(reasons, json!(["newer_version"]));
 
     // Beside anchors that confirm, they change nothing.
     world.anchor(9).await;
     let (header, lines) = world.whole();
     answered(world.verify(&world.file("log.jsonl", &header, &lines)), 0);
+
+    // The only anchor is of a record after the file.
+    let (header, lines) = world.period(None, 5);
+    let file = world.file("early.jsonl", &header, &lines);
+    let text = answered(world.verify(&file), 5);
+    says(
+        &text,
+        &[
+            "No record is confirmed.",
+            "Records 1 to 4 are not confirmed.",
+            "Export the log again up to a later record",
+        ],
+    );
+    assert!(!text.contains("no anchor yet"), "{text}");
+    assert_eq!(answered_json(world.verify(&file), 5)["confirmed_to"], 0);
 
     // The anchors stopped a day before the file ends.
     let mut world = World::new().await;
@@ -488,14 +517,122 @@ async fn earlier_and_later_anchors_are_named() {
     world.put([9; 16], 7, first - DAY, [1; 32]).await;
     let (header, lines) = world.period(Some(world.row(10).at), 30);
     let file = world.file("period.jsonl", &header, &lines);
-    let text = answered(world.verify(&file), 0);
+    let named = [
+        "Another log was in this storage before: its last anchor is record 7 of ",
+        "The storage has anchors up to record 35 of ",
+        "this log goes on after the file ends.",
+    ];
+    // The log went on and nothing confirms the end of the file.
+    let text = answered(world.verify(&file), 5);
+    says(&text, &named);
     says(
         &text,
         &[
-            "Another log was in this storage before: its last anchor is record 7 of ",
-            "The storage has anchors up to record 35 of ",
-            "this log goes on after the file ends.",
-            "Confirmed.",
+            "Confirmed up to record 20 ",
+            "Records 21 to 29 are not confirmed.",
+            "Export the log again up to a later record",
+            "Not confirmed: no anchor reaches the last records of the file.",
+        ],
+    );
+    assert!(!text.contains("no anchor yet"), "{text}");
+    // An anchor of its last record does.
+    world.anchor(30).await;
+    let text = answered(world.verify(&file), 0);
+    says(&text, &named);
+    says(&text, &["Confirmed."]);
+    assert!(!text.contains("Export the log again"), "{text}");
+}
+
+#[tokio::test]
+async fn a_forged_end_is_not_confirmed() {
+    let world = anchored().await;
+    let mut liar = World::new().await;
+    liar.rows = world.rows[..24].to_vec();
+    for seq in 25..=30 {
+        let record = Record {
+            kind: RecordKind::Event,
+            action: "user.delete".into(),
+            outcome: Outcome::Done,
+            ..Record::default()
+        };
+        liar.write(world.row(seq).at, record);
+    }
+    let (header, lines) = liar.period(None, 30);
+    let file = world.file("forged.jsonl", &header, &lines);
+    let got = answered_json(world.verify(&file), 5);
+    assert_eq!(got["outcome"], "unconfirmed");
+    assert_eq!(got["reasons"], json!(["behind"]));
+    assert_eq!(
+        (&got["confirmed_to"], &got["later"]["seq"]),
+        (&json!(20), &json!(35))
+    );
+}
+
+#[tokio::test]
+async fn an_acknowledgement_without_a_seal_is_named() {
+    let mut world = World::with(40).await;
+    let ack = world.lose(10..=12, "olena.k", "Restored.").await;
+    let at = ack.at;
+    world.rows.push(ack);
+    world.append(2, at + 1000);
+    let (header, lines) = world.period(Some(world.row(20).at), 43);
+    let file = world.file("sealed.jsonl", &header, &lines);
+    let got = answered_json(world.verify(&file), 6);
+    assert_eq!(got["unsealed_acknowledgements"], json!([]));
+
+    world.rows.iter_mut().for_each(|row| row.seals.clear());
+    let (header, lines) = world.period(Some(world.row(20).at), 43);
+    let file = world.file("bare.jsonl", &header, &lines);
+    let got = answered_json(world.verify(&file), 6);
+    assert_eq!(got["unsealed_acknowledgements"], json!([41]));
+    says(
+        &answered(world.verify(&file), 6),
+        &[
+            "Record 41 acknowledges a problem without a valid seal of this storage.",
+            "Confirmed, except 1 acknowledgement without a valid seal.",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn an_acknowledged_other_log_counts_where_it_concerns_the_file() {
+    let mut world = anchored().await;
+    let gap = Gap {
+        kind: "other_log".into(),
+        problem: [5; 16],
+        reason: "Moved.".into(),
+        from: 1,
+        to: 7,
+        logs: vec![[9; 16]],
+        ..Gap::default()
+    };
+    let record = Record {
+        kind: RecordKind::Event,
+        action: ACKNOWLEDGE_GAP.into(),
+        outcome: Outcome::Done,
+        details: gap.details(),
+        ..Record::default()
+    };
+    world.write(now(), record);
+    let ack = world.rows.pop().unwrap();
+    let (mut header, lines) = world.period(Some(world.row(10).at), 35);
+    header.service = vec![ack.line()];
+    let file = world.file("period.jsonl", &header, &lines);
+
+    world.put([9; 16], 6, world.row(1).at - DAY, [1; 32]).await;
+    says(
+        &answered(world.verify(&file), 0),
+        &[
+            "Another log was in this storage before: its last anchor is record 6 of ",
+            "Earlier gap, before this file: another log in this storage",
+        ],
+    );
+    world.put([9; 16], 7, world.row(12).at, [1; 32]).await;
+    says(
+        &answered(world.verify(&file), 6),
+        &[
+            "1 acknowledged gap: another log in this storage",
+            "Confirmed, except 1 acknowledged gap.",
         ],
     );
 }
@@ -532,6 +669,7 @@ async fn an_acknowledged_gap_has_its_own_code() {
     assert_eq!(got["acknowledged"][0]["by"], "olena.k");
 
     // Written after the end of the file, and so only in its header.
+    world.anchor(30).await;
     let (mut header, lines) = world.period(None, 30);
     let file = world.file("unforgiven.jsonl", &header, &lines);
     answered(world.verify(&file), 3);

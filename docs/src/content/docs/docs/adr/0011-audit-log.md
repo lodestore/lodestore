@@ -156,7 +156,7 @@ A line is the start of the log if it is record 1 with a `prev` of 64 zeros. A la
 So a period export holds the neighbours of the period, and an empty period is a header with no `first` and `last` and the two records around it. Limits of these rules:
 
 - They find the edge of a period by the time of a record. A file cut right after a record whose clock had jumped past the end of the period, or right before one that had jumped before its start, is accepted.
-- The hash does not cover the seals, so seals removed from a file go unnoticed, except where the start of the log needs one.
+- The hash does not cover the seals, so seals removed from a file go unnoticed, except where the start of the log needs one or the record is an acknowledgement: one without a valid seal forgives nothing, and a file that holds it is `acknowledged` at best, never `ok`.
 - A file fetched by number proves nothing past its last line: with lines removed from the end and `through` rewritten it still passes. The next fetch shows the gap.
 - They show that nothing is missing between the lines of the file, not that the records are the ones the server first wrote. Somebody can make up a chain of their own.
 
@@ -167,7 +167,7 @@ The end of a period file is moved forward to a record that an anchor signs, at m
 - the repository holds an anchor the server does not know;
 - the longer file runs into a gap nobody acknowledged: the export breaks off.
 
-A period that ends shortly before the latest records can be reported as not confirmed until the next anchor is written.
+A period that ends shortly before the latest records can be reported as not confirmed until the next anchor is written, and any file whose last line no anchor signs [once a later anchor is there](#the-end-of-a-file).
 
 A file holds the stored bytes of its records. If an acknowledged record was damaged so that its body is not JSON, or no longer says its own number, the file is reported as damaged and cannot be checked until retention deletes that record. It is never reported as confirmed.
 
@@ -249,9 +249,9 @@ A **break** is a boundary between two rows where the chain does not hold: the nu
 
 ### Reading anchors
 
-The reader lists the names under `locks/audit-v1-` and nothing else, at most 1,000,000 per repository; with more, the set is not complete. A name whose MAC does not verify is counted and otherwise ignored. In a bucket with versions it then lists every version and delete marker: an anchor seen only there is **hidden**, and counts as an anchor. Thinning deletes only what does not have to stay: an anchor younger than 30 days, and the last of its UTC day, stay. A hidden anchor that had to stay was deleted by somebody else.
+The reader lists the names under `locks/audit-v1-` and nothing else, at most 1,000,000 per repository; with more, the set is not complete. A name whose MAC does not verify is counted and otherwise ignored. In a bucket with versions it then lists every version and delete marker: an anchor seen only there is **hidden**, and counts as an anchor. Thinning deletes only what does not have to stay: an anchor younger than 30 days, and the last of its UTC day, stay. An anchor that is there yields only to a later one that is there too, not to a hidden one. A hidden anchor that had to stay was deleted by somebody else.
 
-The listing of versions has three answers: read; not supported (a folder, SFTP, a store without versions or without the call); refused (the key may not list versions). With the last two, an anchor deleted by somebody else is not seen in the listing; only a server that remembers what it wrote can miss it. Refused also means that the read was not complete.
+The listing of versions has three answers: read; not supported (a folder, SFTP, a store without versions or without the call, or one whose listing is empty although anchors are there); refused (the key may not list versions). With the last two, an anchor deleted by somebody else is not seen in the listing; only a server that remembers what it wrote can miss it. Refused also means that the read was not complete.
 
 ### What a check establishes
 
@@ -261,20 +261,28 @@ The server and `lode` run the same check. A check without problems means:
 2. Every anchor of this log with a number between the first and the last row matches the hash of that record, and an anchor at `through_seq` of the accepted `audit.expired` matches its `through_hash`.
 3. No anchor of this log is beyond the last row. For a file, none that was made before the `to` of the file; later ones are only reported.
 4. The log starts at record 1 with a `prev` of zeros, or a sealed `audit.expired` accounts for the first row. A file may also start at a neighbour of its period, by the rules under [Export](#export).
-5. Anchors of another `log` are problems. A file is concerned with another log if it starts at record 1, or the last anchor of that log is not older than the first line; other logs are only listed.
+5. Anchors of another `log` are problems. A file is concerned with another log if it starts at record 1, or the last anchor of that log is not older than the first line; other logs are only listed, acknowledged or not.
 
 There is one answer for the server, its alerts, the web interface and `lode`. A higher line wins over a lower one.
 
 | Answer | When | Exit code of `lode` |
 |---|---|---|
 | `mismatch` | a problem is not acknowledged, or there are more breaks than the check remembers | 3 |
-| `unconfirmed` | no problem, but no completely read repository confirms every record older than 2 hours, or a repository the server trusted has changed | 5; 8 if the only anchors are of a newer version |
-| `acknowledged` | confirmed, but something was forgiven by an acknowledgement, or one is part of the log | 6 |
+| `unconfirmed` | no problem, but no completely read repository confirms every record older than 2 hours, or a file [is not confirmed to its end](#the-end-of-a-file) although the log went on, or a repository the server trusted has changed | 5; 8 if the only anchors are of a newer version |
+| `acknowledged` | confirmed, but something was forgiven by an acknowledgement, or one is part of the log; in a file also one whose seal does not verify, because it was removed or because a repository connected later has not sealed it yet | 6 |
 | `ok` | confirmed, with nothing to forgive | 0 |
 
 `lode` has further codes for a file that gives no answer; all of them are in the [CLI reference](/docs/reference/cli/#checking-an-export-of-the-audit-log).
 
 **An incomplete read may accuse but never confirm**: a mismatch with any anchor that was read is a mismatch, and only a completely read repository can say that the log is confirmed. A record dated more than 2 hours ahead of the clock does not count as young. The reasons of `unconfirmed`, also the state of each repository: `no_repository`, `no_anchors`, `unreachable`, `partial`, `crowded` (more names than the limit), `behind`, `newer_version`, `store_changed`, `check_stalled`, `check_failed`.
+
+#### The end of a file
+
+For a file the 2 hours count back from its end, the `to` of a period or else the time of the last line (or from the clock of the reader, if that is earlier), not from the moment of the check: a file that is years old has young records too. That a record of a file is young is therefore only what the file says of itself. So where the repository holds an anchor of the log beyond the last line, the last line itself has to be confirmed: if it is not, the answer is `unconfirmed` with `behind`, whatever the age of the records. Otherwise somebody could cut a file before an anchor and make up the records at its new end.
+
+This also meets honest files. A whole export or one by number ends at the record of the export, which an anchor signs only by chance: checked at once it is `ok`, checked after the next anchor it is `unconfirmed`. The remedy is a new export that reaches further. A period file is moved forward to an anchor and stays `ok`, unless no anchor was near enough, or the anchor that signs its end was thinned since or is in another repository only.
+
+A file that ends after the last anchor of the repository it is checked against is `ok` with up to 2 hours of records that nothing confirms. An anchor beyond it that only another repository holds is not seen: `lode` reads one repository.
 
 ### Problems
 

@@ -268,9 +268,17 @@ impl Answer {
             }
             seen.push(ack.gap.problem);
             // A gap that ends right before the first line is what lets the file
-            // start there.
-            let before = !in_file(ack)
-                && (self.found == Outcome::Ok || ack.gap.to < first.saturating_sub(1));
+            // start there. The numbers of another log say nothing about this one.
+            let ended = match ack.gap.logs.as_slice() {
+                [] => ack.gap.to < first.saturating_sub(1),
+                logs => logs.iter().all(|log| {
+                    report
+                        .earlier_logs
+                        .iter()
+                        .any(|earlier| earlier.log == *log)
+                }),
+            };
+            let before = !in_file(ack) && (self.found == Outcome::Ok || ended);
             if before { &mut earlier } else { &mut own }.push(ack);
         }
         (own, earlier)
@@ -311,15 +319,27 @@ impl Answer {
                 self.storage
             ));
         }
+        if confirmed == 0 {
+            lines.push("No record is confirmed.".into());
+        }
         if let Some((first, last)) = range
-            && confirmed > 0
             && u64::try_from(confirmed).is_ok_and(|confirmed| confirmed < last)
         {
             let from = first.max(u64::try_from(confirmed).map_or(first, |n| n + 1));
+            // Only a storage read to the end shows that there is none.
+            let unread = self.view.state.is_some() || self.view.newer;
+            let reached = self.view.anchors.iter().any(|a| {
+                HEXLOWER.encode(&a.log) == header.log
+                    && u64::try_from(a.seq).is_ok_and(|seq| seq >= from)
+            });
             lines.push(format!(
-                "Records {} to {} have no anchor yet.",
+                "Records {} to {} {}.",
                 count(from),
-                count(last)
+                count(last),
+                match unread || reached {
+                    true => "are not confirmed",
+                    false => "have no anchor yet",
+                }
             ));
         }
         let (own, earlier) = self.gaps();
@@ -342,6 +362,13 @@ impl Answer {
                 "Whoever holds the storage password can record an acknowledgement.".to_string(),
             );
         }
+        let unsealed = &report.unsealed_acknowledgements;
+        for seq in unsealed.iter().take(MAX_LISTED) {
+            lines.push(format!(
+                "Record {} acknowledges a problem without a valid seal of this storage.",
+                number(*seq)
+            ));
+        }
         for ack in earlier {
             lines.push(format!("Earlier gap, before this file: {}.", said(ack)));
         }
@@ -359,6 +386,13 @@ impl Answer {
                 number(later.seq),
                 time(later.created)
             ));
+            if self.reasons.contains(&Reason::Behind) {
+                lines.push(
+                    "Nothing confirms the end of the file. Export the log again up to a later \
+                     record and check that file."
+                        .into(),
+                );
+            }
         }
         match self.versions {
             Versions::Unsupported => lines.push(
@@ -403,6 +437,13 @@ impl Answer {
         }
         lines.push(match self.found {
             Outcome::Ok => "Confirmed.".into(),
+            Outcome::Acknowledged if own.is_empty() && !unsealed.is_empty() => {
+                let s = if unsealed.len() == 1 { "" } else { "s" };
+                format!(
+                    "Confirmed, except {} acknowledgement{s} without a valid seal.",
+                    unsealed.len()
+                )
+            }
             Outcome::Acknowledged if own.len() == 1 => {
                 "Confirmed, except 1 acknowledged gap.".into()
             }
@@ -463,6 +504,7 @@ impl Answer {
             "more": report.more,
             "overflow": report.overflow,
             "acknowledged": own.iter().map(gap).collect::<Vec<_>>(),
+            "unsealed_acknowledgements": report.unsealed_acknowledgements,
             "earlier_gaps": earlier.iter().map(gap).collect::<Vec<_>>(),
             "earlier_logs": report
                 .earlier_logs

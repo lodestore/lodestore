@@ -382,6 +382,9 @@ pub struct Report {
     pub earlier_logs: Vec<EarlierLog>,
     /// Of a file: the newest anchor of the log beyond its end.
     pub later: Option<Anchor>,
+    /// Of a file: the first records that acknowledge a problem and whose seals do
+    /// not verify. They forgive nothing and keep the answer from being `Ok`.
+    pub unsealed_acknowledgements: Vec<i64>,
     log: Id,
     /// Something was acknowledged, or an acknowledgement is part of the log.
     closed: bool,
@@ -510,6 +513,7 @@ pub struct Verifier {
     overflow: bool,
     columns: Columns,
     acks: Vec<Acknowledgement>,
+    unsealed_acks: Vec<i64>,
     closed: bool,
     spans: Vec<(i64, Option<(i64, i64)>)>,
     open: Option<(i64, i64)>,
@@ -585,6 +589,7 @@ impl Verifier {
                 to: None,
             },
             acks: Vec::new(),
+            unsealed_acks: Vec::new(),
             closed: false,
             spans: Vec::new(),
             open: None,
@@ -677,9 +682,18 @@ impl Verifier {
             column: parse_hash(hash),
             at,
         });
-        if own && let Some(record) = self.in_force(seq, &digest, body, seals) {
-            self.closed |= record.action == ACKNOWLEDGE_GAP;
-            self.apply(&record);
+        if own && let Some((record, sealed)) = self.service_record(seq, &digest, body, seals) {
+            let acknowledges = record.action == ACKNOWLEDGE_GAP;
+            if sealed {
+                self.closed |= acknowledges;
+                self.apply(&record);
+            } else if acknowledges && self.file.is_some() {
+                // The hash does not cover the seals: they may have been taken off.
+                self.closed = true;
+                if self.unsealed_acks.len() < SHOWN {
+                    self.unsealed_acks.push(seq);
+                }
+            }
         }
     }
 
@@ -767,14 +781,20 @@ impl Verifier {
         };
         let digest = record_hash(body.as_bytes());
         if envelope.log == self.log_hex
-            && let Some(record) = self.in_force(seq, &digest, body, seals)
+            && let Some((record, true)) = self.service_record(seq, &digest, body, seals)
         {
             self.apply(&record);
         }
     }
 
-    /// The service record in `body`, if its seals give it force.
-    fn in_force(&self, seq: i64, digest: &[u8; 32], body: &str, seals: &[Seal]) -> Option<Record> {
+    /// The service record in `body`, and whether its seals give it force.
+    fn service_record(
+        &self,
+        seq: i64,
+        digest: &[u8; 32],
+        body: &str,
+        seals: &[Seal],
+    ) -> Option<(Record, bool)> {
         #[derive(Deserialize)]
         struct Action {
             action: String,
@@ -782,7 +802,8 @@ impl Verifier {
         let action = serde_json::from_str::<Action>(body).ok()?.action;
         SERVICE_ACTIONS.contains(&action.as_str()).then_some(())?;
         let record = Record::parse(body).ok()?;
-        (is_service(&record) && is_sealed(&self.keys, seq, digest, seals)).then_some(record)
+        let sealed = is_sealed(&self.keys, seq, digest, seals);
+        is_service(&record).then_some((record, sealed))
     }
 
     fn apply(&mut self, record: &Record) {
@@ -970,10 +991,6 @@ impl Verifier {
         // The other logs.
         let mut earlier_logs = Vec::new();
         for (log, other) in &self.others {
-            if forgiven_logs.contains(log) {
-                closed = true;
-                continue;
-            }
             let of_file = self.file.is_none()
                 || self
                     .first
@@ -984,6 +1001,10 @@ impl Verifier {
                     last: other.last,
                     at: other.last_at,
                 });
+                continue;
+            }
+            if forgiven_logs.contains(log) {
+                closed = true;
                 continue;
             }
             let mut problem = Problem::new(ProblemKind::OtherLog, 1, other.last);
@@ -1019,6 +1040,7 @@ impl Verifier {
             overflow,
             earlier_logs,
             later,
+            unsealed_acknowledgements: self.unsealed_acks.clone(),
             log: self.log,
             closed,
             confirmed,
@@ -1377,7 +1399,9 @@ impl From<&AnchorSet> for StoreView {
 }
 
 /// Why `store` does not confirm the log; `None` if it does: its anchors reach
-/// every record but those written within [`GRACE`] of `now`.
+/// every record but those written within [`GRACE`] of `now`. A file that the log
+/// is known to go on after has to be confirmed to its end: its young records are
+/// young only by its own account.
 pub fn store_state(report: &Report, store: &StoreView, now: i64) -> Option<Reason> {
     if store.state.is_some() {
         return store.state;
@@ -1397,6 +1421,9 @@ pub fn store_state(report: &Report, store: &StoreView, now: i64) -> Option<Reaso
             Reason::NoAnchors
         });
     };
+    if report.later.is_some() && report.last.is_some_and(|last| reached < last) {
+        return Some(Reason::Behind);
+    }
     let mut after = report.open;
     for &(seq, range) in &report.spans {
         if seq > reached

@@ -1995,3 +1995,178 @@ fn a_file_tells_of_other_logs_and_of_what_came_after() {
     let (got, _) = answer(&world, &text(&header, &lines)).unwrap();
     assert_eq!(got, Outcome::Unconfirmed);
 }
+
+/// The last `forged` of the first `kept` rows of `world` made up and chained on
+/// again, everything after them dropped.
+fn forged(world: &World, kept: usize, forged: usize) -> Vec<Row> {
+    let mut liar = world.clone();
+    liar.rows.truncate(kept);
+    let from = kept - forged;
+    let mut record = liar.rows[from].record();
+    record.address = Some("made up".into());
+    liar.rows[from].body = record.encode_whole().unwrap().body;
+    liar.rechain(from);
+    liar.rows
+}
+
+#[test]
+fn a_forged_tail_before_the_next_anchor_is_not_confirmed() {
+    for acknowledged in [false, true] {
+        let mut world = World::new();
+        if acknowledged {
+            world.acknowledge(&[Problem::new(ProblemKind::Changed, 1, 1)]);
+        }
+        for upto in [10, 20, 25] {
+            world.append_many(upto - world.rows.len());
+            world.anchor();
+        }
+        world.append(event("audit.export"));
+        let good = match acknowledged {
+            true => Outcome::Acknowledged,
+            false => Outcome::Ok,
+        };
+        let behind = (Outcome::Unconfirmed, vec![Reason::Behind]);
+        let said = |world: &World, header: &ExportHeader, lines: &[Row]| {
+            let file = text(&with_bounds(header.clone(), lines), lines);
+            let checked = read(world, &file).unwrap();
+            assert_eq!(checked.report.problems, []);
+            outcome(&checked.report, &[world.view()], checked.now(i64::MAX))
+        };
+
+        // By number, from the record after an anchor on.
+        let (mut number, lines) = export(&world, None, None, Some(11));
+        number.service = export(&world, None, None, None).0.service;
+        let kept = forged(&world, 15, 5);
+        assert_eq!(said(&world, &number, &kept[10..]), behind);
+        if !acknowledged {
+            assert_eq!(said(&world, &number, &lines), (good, vec![]));
+        }
+        // A period with no start.
+        let (whole, lines) = export(&world, None, None, None);
+        let mut period = whole.clone();
+        period.to = Some(world.rows[14].record().at);
+        assert_eq!(said(&world, &period, &kept), behind);
+
+        // Honest files: a whole one, and a period taken on to an anchor.
+        assert_eq!(said(&world, &whole, &lines), (good, vec![]));
+        assert_eq!(said(&world, &period, &world.rows[..20]), (good, vec![]));
+        // The same whole file once the log has gone on past it.
+        world.append_many(3);
+        world.anchor();
+        assert_eq!(said(&world, &whole, &lines), behind);
+    }
+}
+
+#[test]
+fn an_anchor_of_another_repository_beyond_the_file_counts() {
+    let mut world = World::with(20);
+    world.anchor();
+    world.append_many(5);
+    let lines = world.rows[..22].to_vec();
+    world.anchor();
+    let mut header = export(&world, None, None, None).0;
+    header.to = Some(lines[21].record().at);
+    let file = text(&with_bounds(header, &lines), &lines);
+    let [first, second] = [0, 1].map(|n| StoreView {
+        anchors: vec![world.anchors[n]],
+        ..StoreView::default()
+    });
+    for (views, expected) in [
+        // Nothing in the first one tells that the log went on.
+        (vec![first.clone()], Outcome::Ok),
+        (vec![second.clone()], Outcome::Unconfirmed),
+        (vec![first, second], Outcome::Unconfirmed),
+    ] {
+        let anchors = views.iter().flat_map(|v| v.anchors.clone()).collect();
+        let checked = verify_export(file.as_bytes(), anchors, world.keys.clone()).unwrap();
+        let (got, _) = outcome(&checked.report, &views, checked.now(i64::MAX));
+        assert_eq!(got, expected, "{} repositories", views.len());
+    }
+}
+
+#[test]
+fn an_acknowledgement_without_its_seal_is_not_forgotten() {
+    // A gap, its acknowledgement as record 9, and a file that begins after the
+    // gap and holds the record.
+    let mut world = World::with(6);
+    world.anchor();
+    world.rows.drain(2..4);
+    let problems = world.report().problems;
+    world.append_many(2);
+    world.acknowledge(&problems);
+    world.anchor();
+    world.append(event("audit.export"));
+    let (mut header, mut lines) = export(&world, None, None, Some(7));
+    let said = |header: &ExportHeader, lines: &[Row], keys: &[SealKey]| {
+        let file = text(header, lines);
+        let checked = verify_export(file.as_bytes(), world.anchors.clone(), keys.to_vec()).unwrap();
+        let (got, _) = outcome(&checked.report, &[world.view()], checked.now(i64::MAX));
+        (
+            got,
+            checked.report.problems.len(),
+            checked.report.unsealed_acknowledgements,
+        )
+    };
+    let sealed = (Outcome::Acknowledged, 0, vec![]);
+    let unsealed = (Outcome::Acknowledged, 0, vec![9]);
+    assert_eq!(said(&header, &lines, &world.keys), sealed);
+    // A repository connected later that has not sealed it yet.
+    assert_eq!(said(&header, &lines, &[key(2, 0)]), unsealed);
+    lines[2].seals.clear();
+    assert_eq!(said(&header, &lines, &world.keys), unsealed);
+    header.service.clear();
+    assert_eq!(said(&header, &lines, &world.keys), unsealed);
+
+    // An attempt that acknowledged nothing is an ordinary record.
+    let mut world = World::with(3);
+    for (kind, outcome) in [
+        (RecordKind::Event, Done::Refused),
+        (RecordKind::Event, Done::Started),
+        (RecordKind::Outcome, Done::Failed),
+        (RecordKind::Outcome, Done::Unknown),
+    ] {
+        let record = event(ACKNOWLEDGE_GAP);
+        world.write(
+            Record {
+                kind,
+                outcome,
+                ..record
+            },
+            |_| Vec::new(),
+        );
+    }
+    world.anchor();
+    world.append(event("audit.export"));
+    let (header, lines) = export(&world, None, None, None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!(got, Outcome::Ok);
+    assert!(report.unsealed_acknowledgements.is_empty());
+}
+
+#[test]
+fn an_acknowledged_log_that_ended_before_a_file_does_not_concern_it() {
+    let mut world = World::with(2);
+    let old = Anchor {
+        log: [0xcd; 16],
+        seq: 40,
+        created: world.now,
+        hash: [3; 32],
+    };
+    world.anchor();
+    world.anchors.push(old);
+    let problems = world.report().problems;
+    world.acknowledge(&problems);
+    world.now += 24 * HOUR;
+    world.append_many(6);
+    world.anchor();
+    world.append(event("audit.export"));
+
+    let (header, lines) = export(&world, None, None, None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!((got, report.earlier_logs.len()), (Outcome::Acknowledged, 0));
+
+    let from = world.rows[4].record().at;
+    let (header, lines) = export(&world, Some(from), None, None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!((got, report.earlier_logs.len()), (Outcome::Ok, 1));
+}

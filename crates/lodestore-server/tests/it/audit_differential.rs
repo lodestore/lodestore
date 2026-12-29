@@ -23,7 +23,7 @@ use lodestore_format::audit::anchor::{Anchor, put_anchor, read_anchors};
 use lodestore_format::audit::verify::{
     Gap, Outcome as Verdict, Reason, StoreView, outcome, verify_export,
 };
-use lodestore_format::audit::{MAX_HEADER, Seal, SealKey};
+use lodestore_format::audit::{MAX_HEADER, Seal, SealKey, export_line, record_hash};
 use lodestore_format::crypto::Key32;
 use lodestore_server::audit::{integrity, stores};
 use lodestore_server::db::now_ms;
@@ -1088,5 +1088,161 @@ fn a_period_file_agrees() {
         .unwrap();
     let seen = seen.into_inner();
     assert!(seen.left >= 5 && seen.right >= 5 && seen.edits >= 5);
+    runtime.block_on(ts.stop());
+}
+
+#[derive(Debug, Clone)]
+struct Forgery {
+    records: usize,
+    /// Which records have an anchor, by bit; the last one always has.
+    anchors: u16,
+    acknowledged: bool,
+    after: Option<Index>,
+    end: Index,
+    from: Index,
+}
+
+fn forgery() -> impl Strategy<Value = Forgery> {
+    (
+        3..9_usize,
+        any::<u16>(),
+        any::<bool>(),
+        proptest::option::of(any::<Index>()),
+        any::<Index>(),
+        any::<Index>(),
+    )
+        .prop_map(
+            |(records, anchors, acknowledged, after, end, from)| Forgery {
+                records,
+                anchors,
+                acknowledged,
+                after,
+                end,
+                from,
+            },
+        )
+}
+
+/// `lines` with the one at `from` changed and all after it made to follow.
+fn forged(lines: &[Line], from: usize) -> Vec<Line> {
+    let mut before: Option<(&str, String)> = None;
+    let mut out = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        if n < from {
+            out.push(read_line(&line.text).unwrap());
+            continue;
+        }
+        let body = match &before {
+            Some((was, is)) => line.body.replace(was, is),
+            None => line.body.replace("\"user.create\"", "\"user.delete\""),
+        };
+        let hash = HEXLOWER.encode(&record_hash(body.as_bytes()));
+        out.push(read_line(&export_line(&hash, &[], &body)).unwrap());
+        before = Some((&line.hash, hash));
+    }
+    out
+}
+
+async fn one_forgery(
+    ts: &TestServer,
+    api: &Api,
+    case: Forgery,
+    seen: &RefCell<BTreeMap<String, u32>>,
+) -> Result<(), TestCaseError> {
+    fresh_log(ts).await;
+    integrity::check(ts.state(), now_ms()).await;
+    let t = now_ms() - 10_000_000;
+    if case.acknowledged {
+        let gap = Gap {
+            kind: "changed".into(),
+            reason: "an earlier one".into(),
+            breaks: vec![[1; 16]],
+            ..Gap::default()
+        };
+        let mut entry = event(t - 1_000, "audit.acknowledge_gap");
+        entry.details = gap.details();
+        sealed(ts, entry).await;
+    }
+    for n in 0..case.records as i64 {
+        write(ts, event(t + n * 1_000, "user.create")).await;
+    }
+    let store = stores_of(ts).await.remove(0);
+    let last = head(ts).await;
+    for seq in 1..=last {
+        if seq == last || case.anchors & (1 << seq) != 0 {
+            put(ts, &store, &anchor_of(ts, seq, now_ms()).await).await;
+        }
+    }
+
+    let first_plain = 1 + usize::from(case.acknowledged);
+    let query = case.after.map_or(String::new(), |after| {
+        format!("?after={}", first_plain + after.index(case.records))
+    });
+    let file = export(ts, api, &query).await.unwrap();
+    let shown = format!("{case:?}\n{file}");
+    let listing = only_store(ts).await;
+    let honest = file_said(&file, &listing, &[]).map_err(TestCaseError::fail)?;
+    prop_assert!(
+        ["ok", "acknowledged"].contains(&honest.outcome.as_str()),
+        "{:?} {}",
+        honest,
+        shown
+    );
+
+    // Up to any record of the history, the end made up from any one on.
+    let lines: Vec<Line> = file
+        .lines()
+        .skip(1)
+        .map(|l| read_line(l).unwrap())
+        .filter(|l| l.seq <= last as u64)
+        .collect();
+    let plain: Vec<usize> = (0..lines.len())
+        .filter(|&n| lines[n].body.contains("\"user.create\""))
+        .collect();
+    let end = case.end.index(plain.len());
+    let from = plain[case.from.index(end + 1)];
+    let kept = forged(&lines[..=plain[end]], from);
+    let mut header = header_of(&file);
+    let through = kept.last().unwrap();
+    let file = match header.after {
+        None => {
+            header.to = Some(through.at);
+            rewritten(&header, &kept)
+        }
+        Some(after) => {
+            header.through = through.seq;
+            let some = after + 1 < through.seq;
+            header.first = some.then_some(after + 1);
+            header.last = some.then_some(through.seq - 1);
+            let lines: Vec<&str> = kept.iter().map(|l| l.text.as_str()).collect();
+            format!("{}\n{}\n", header.line().unwrap(), lines.join("\n"))
+        }
+    };
+    let read = file_said(&file, &listing, &[]).map_err(TestCaseError::fail)?;
+    prop_assert!(
+        ["unconfirmed", "mismatch"].contains(&read.outcome.as_str()),
+        "{:?} {}\n{}",
+        read,
+        shown,
+        file
+    );
+    *seen.borrow_mut().entry(read.outcome).or_default() += 1;
+    Ok(())
+}
+
+#[test]
+fn a_file_with_a_forged_end_is_never_confirmed() {
+    let runtime = runtime();
+    let (ts, api) = runtime.block_on(sealing_server(&Backend::Sqlite));
+    let seen = RefCell::new(BTreeMap::new());
+    runner(96)
+        .run(&forgery(), |case| {
+            runtime.block_on(one_forgery(&ts, &api, case, &seen))
+        })
+        .unwrap();
+    let seen = seen.into_inner();
+    for said in ["unconfirmed", "mismatch"] {
+        assert!(seen.get(said) >= Some(&5), "{said}: {seen:?}");
+    }
     runtime.block_on(ts.stop());
 }
