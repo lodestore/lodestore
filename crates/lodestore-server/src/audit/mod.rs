@@ -17,6 +17,7 @@ use std::time::Duration;
 pub use classify::{ACTIONS, Class, ObjectRef, classes, classify};
 pub use fields::*;
 pub use request::*;
+pub(crate) use request::{handled, nobody, person, record, user_object};
 
 use crate::state::AppState;
 

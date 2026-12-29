@@ -898,16 +898,6 @@
           "204": {
             "description": "The password is set; the session cookie is set"
           },
-          "401": {
-            "description": "The password was set, but the account was disabled or reset at the same moment, so no session was opened",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "404": {
             "description": "The link was used, has expired, was withdrawn or never existed",
             "content": {

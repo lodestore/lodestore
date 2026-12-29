@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use lodestore_format::audit::{
     Actor, ActorKind, Change, Detail, Follow, Object, Outcome, Owner, Scalar,
 };
-use sqlx::{Any, Transaction};
+use sqlx::{Any, AnyConnection, Transaction};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -45,6 +45,8 @@ struct Gathered {
     event: i64,
     action: &'static str,
     actor_name: String,
+    /// Where a request without an intent came from, for what its handler records.
+    address: Option<String>,
     /// The rights a refusal asked for.
     needs: Vec<String>,
     /// The number of the event's latest outcome record, 0 while it has none.
@@ -232,6 +234,58 @@ pub async fn before(state: &AppState) -> Result<(), ApiError> {
             })
         }
     }
+}
+
+/// The address of the request being handled; `None` outside one.
+fn address() -> Option<String> {
+    DRAFT
+        .try_with(|draft| draft.lock().address.clone())
+        .ok()
+        .flatten()
+}
+
+/// A record a handler writes itself, of `actor` at the address of its request.
+pub(crate) fn handled(action: &str, actor: Actor) -> Entry {
+    Entry {
+        action: action.into(),
+        actor: Some(actor),
+        address: address(),
+        ..Entry::default()
+    }
+}
+
+/// A user as the actor of a record.
+pub(crate) fn person(id: &str, name: &str, role: &str) -> Actor {
+    Actor {
+        kind: ActorKind::User,
+        id: Some(id.into()),
+        name: Some(name.into()),
+        role: Some(role.into()),
+        owner: None,
+    }
+}
+
+/// A user as the object of a record.
+pub(crate) fn user_object(id: &str, name: &str) -> Object {
+    Object {
+        kind: "user".into(),
+        id: Some(id.into()),
+        name: Some(name.into()),
+    }
+}
+
+/// Appends `entry` of `action` to a handler's own transaction, as its last
+/// statement: what it tells of and the record appear together or not at all.
+pub(crate) async fn record(
+    conn: &mut AnyConnection,
+    action: &'static str,
+    mut entry: Entry,
+) -> Result<(), ApiError> {
+    entry.action = action.into();
+    log::append(conn, entry)
+        .await
+        .map_err(|error| unavailable(action, &error))?;
+    Ok(())
 }
 
 /// Commits `tx` with the outcome as its last statement, so the change and the
@@ -535,6 +589,7 @@ pub(crate) async fn unrecorded(
     let (parts, body) = request.into_parts();
     let mut entry = described(&state, &parts, class);
     let draft = Draft(Arc::default());
+    draft.lock().address.clone_from(&entry.address);
     let request = Request::from_parts(parts, body);
     let response = within(draft.clone(), next.run(request)).await;
     if response.status() == StatusCode::FORBIDDEN {
@@ -548,7 +603,7 @@ pub(crate) async fn unrecorded(
 }
 
 /// The actor of somebody who is not signed in.
-fn nobody() -> Actor {
+pub(crate) fn nobody() -> Actor {
     Actor {
         kind: ActorKind::Unknown,
         ..Actor::default()

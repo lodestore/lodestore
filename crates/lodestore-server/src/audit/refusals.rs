@@ -9,10 +9,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lodestore_format::audit::ActorKind;
+use lodestore_format::audit::{ActorKind, Detail, Outcome};
+use sqlx::Row;
+use tokio::sync::RwLock;
 use tracing::Instrument;
 
-use super::{Entry, INTENT_LIMIT, Pending, log};
+use super::{Entry, INTENT_LIMIT, Pending, log, user_object};
 use crate::auth::limits::bucket;
 use crate::db::now_ms;
 use crate::state::AppState;
@@ -23,11 +25,20 @@ pub const ACTOR_KEYS: usize = 64;
 /// The same for one action of all who are not signed in.
 pub const ANONYMOUS_KEYS: usize = 16;
 
+/// A wrong password of a user that exists.
+const WRONG_PASSWORD: &str = "wrong_password";
+/// The addresses counted for one user's wrong passwords, and how many are named.
+const ADDRESSES_COUNTED: usize = 256;
+const ADDRESSES_NAMED: usize = 10;
+
 /// The refusals of the demo are one group, whatever was asked.
 const DEMO: &str = "demo_mode";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    /// Wrong passwords of one user. Counted apart from every limit, so that no
+    /// flood of other refusals hides a guess.
+    Password { user: String, action: String },
     Signed {
         /// The user, or the owner of the token.
         user: String,
@@ -52,6 +63,12 @@ impl Key {
     fn of(entry: &Entry) -> Key {
         let action = entry.action.clone();
         let code = entry.code.clone().unwrap_or_default();
+        if code == WRONG_PASSWORD
+            && let Some(object) = &entry.object
+            && let Some(user) = object.id.clone()
+        {
+            return Key::Password { user, action };
+        }
         let actor = entry.actor.as_ref();
         let signed = actor.filter(|a| matches!(a.kind, ActorKind::User | ActorKind::Token));
         if let Some(actor) = signed
@@ -100,7 +117,7 @@ impl Key {
                 let group = group.clone();
                 Some((ANONYMOUS_KEYS, Key::AnonymousRest { group }))
             }
-            Key::SignedRest { .. } | Key::AnonymousRest { .. } => None,
+            Key::Password { .. } | Key::SignedRest { .. } | Key::AnonymousRest { .. } => None,
         }
     }
 
@@ -112,7 +129,7 @@ impl Key {
                 entry.address = None;
                 "other_addresses"
             }
-            Key::Signed { .. } | Key::Anonymous { .. } => return,
+            Key::Password { .. } | Key::Signed { .. } | Key::Anonymous { .. } => return,
         };
         entry.object = None;
         entry.details.insert(mark.into(), true.into());
@@ -126,20 +143,35 @@ struct Window {
     count: u64,
     /// The number of the first refusal's event, once it is in the log.
     seq: Option<i64>,
+    /// Where wrong passwords came from, in the order seen.
+    addresses: Vec<String>,
 }
 
 impl Window {
     fn holds(&self, now: i64) -> bool {
         now < self.entry.at + WINDOW_MS
     }
+
+    fn saw(&mut self, address: Option<String>) {
+        if let Some(address) = address
+            && self.addresses.len() < ADDRESSES_COUNTED
+            && !self.addresses.contains(&address)
+        {
+            self.addresses.push(address);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
-pub struct Folds(Arc<Mutex<HashMap<Key, Window>>>);
+pub struct Folds {
+    open: Arc<Mutex<HashMap<Key, Window>>>,
+    /// Read by each record still being written; a server that stops takes it.
+    writing: Arc<RwLock<()>>,
+}
 
 impl Folds {
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Window>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Counts `entry` in its window. `Some` if it opens one, and then it is to
@@ -163,15 +195,22 @@ impl Folds {
         {
             window.count += 1;
             window.last = window.last.max(now);
+            if matches!(key, Key::Password { .. }) {
+                window.saw(entry.address);
+            }
             return (None, None);
         }
         key.blur(&mut entry);
-        let window = Window {
+        let mut window = Window {
             entry: entry.clone(),
             last: now,
             count: 1,
             seq: None,
+            addresses: Vec::new(),
         };
+        if matches!(key, Key::Password { .. }) {
+            window.saw(entry.address.clone());
+        }
         let ended = open.insert(key.clone(), window);
         (Some((key, entry)), ended)
     }
@@ -207,10 +246,12 @@ pub async fn refused(state: &AppState, mut entry: Entry) {
         close(state, ended).await;
     }
     let Some((key, entry)) = first else { return };
+    let writing = state.audit.folds.writing.clone().read_owned().await;
     let task_state = state.clone();
     // In a task of its own: a client that leaves does not take the record along.
     let write = tokio::spawn(
         async move {
+            let _writing = writing;
             match log::write(&task_state, entry.clone()).await {
                 Ok(seq) => task_state.audit.folds.written(&key, entry.at, seq),
                 Err(error) => {
@@ -230,6 +271,40 @@ pub async fn refused(state: &AppState, mut entry: Entry) {
     }
 }
 
+/// Records a wrong password typed for `username`. Who has that name is looked
+/// up, and the record written, after the caller has answered, so a name that
+/// exists takes no longer than one that does not. An unknown name is not kept.
+pub async fn wrong_password(state: &AppState, mut entry: Entry, username: String) {
+    entry.at = now_ms();
+    entry.outcome = Outcome::Failed;
+    entry.code = Some(WRONG_PASSWORD.into());
+    let writing = state.audit.folds.writing.clone().read_owned().await;
+    let state = state.clone();
+    tokio::spawn(
+        async move {
+            let _writing = writing;
+            let user = sqlx::query("SELECT id, username FROM admin_users WHERE username = $1")
+                .bind(username)
+                .fetch_optional(&state.db.pool)
+                .await
+                .and_then(|row| {
+                    let user = row.map(|row| {
+                        let id: String = row.try_get("id")?;
+                        let name: String = row.try_get("username")?;
+                        Ok::<_, sqlx::Error>(user_object(&id, &name))
+                    });
+                    user.transpose()
+                });
+            match user {
+                Ok(user) => entry.object = user,
+                Err(error) => tracing::warn!(%error, "looking up who a password was for failed"),
+            }
+            refused(&state, entry).await;
+        }
+        .in_current_span(),
+    );
+}
+
 /// Writes how often the refusal of an ended window came.
 async fn close(state: &AppState, window: Window) {
     let Window {
@@ -237,6 +312,7 @@ async fn close(state: &AppState, window: Window) {
         last,
         count,
         seq,
+        addresses,
     } = window;
     if count < 2 {
         return;
@@ -245,6 +321,15 @@ async fn close(state: &AppState, window: Window) {
     first.at = last;
     first.first_at = Some(start);
     first.details.insert("last_at".into(), last.into());
+    if !addresses.is_empty() {
+        let named = addresses.iter().take(ADDRESSES_NAMED);
+        let list = Detail::List {
+            items: named.map(|address| address.clone().into()).collect(),
+            total: addresses.len() as u64,
+            codes: false,
+        };
+        first.details.insert("addresses".into(), list);
+    }
     let (event, entry) = match seq {
         Some(event) => {
             let outcome = Entry {
@@ -282,6 +367,7 @@ pub async fn flush_due(state: &AppState, now: i64) {
 
 /// Writes every window, for a server that stops.
 pub async fn flush_all(state: &AppState) {
+    let _written = state.audit.folds.writing.write().await;
     for window in state.audit.folds.take(|_| true) {
         close(state, window).await;
     }

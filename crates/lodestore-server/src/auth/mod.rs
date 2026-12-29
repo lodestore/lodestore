@@ -21,6 +21,7 @@ use axum::http::uri::Authority;
 use axum::http::{HeaderMap, Method, Uri};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use data_encoding::BASE64URL_NOPAD;
+use lodestore_format::audit::{Actor, ActorKind, Outcome};
 use lodestore_format::crypto::Entropy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,7 @@ use utoipa_axum::routes;
 use self::access::{Access, Right, Role, TOKEN_REFUSED, UNDECLARED, UserRole, every_right};
 use self::limits::GuardError;
 use self::tokens::{Denied, Principal};
+use crate::audit;
 use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -269,26 +271,36 @@ pub async fn bootstrap_admin(state: &AppState) -> anyhow::Result<()> {
         .run(move || hash_password(&pw))
         .await
         .map_err(|e| anyhow::anyhow!("hashing the admin password: {e:?}"))??;
-    let created = insert_first_admin(state, &state.config.admin_username, &hash)
+    let username = &state.config.admin_username;
+    let mut tx = state.db.begin_write().await?;
+    let created = add_first_admin(&mut tx, username, &hash)
         .await
         .map_err(|e| anyhow::anyhow!("creating the administrator: {e:?}"))?;
-    if created.is_some() {
-        tracing::info!(username = %state.config.admin_username, "admin account created");
-    }
+    let Some(id) = created else {
+        return Ok(());
+    };
+    let system = Actor {
+        kind: ActorKind::System,
+        ..Actor::default()
+    };
+    audit::record(&mut tx, "auth.setup", setup_record(system, &id, username))
+        .await
+        .map_err(|e| anyhow::anyhow!("recording the administrator: {e}"))?;
+    tx.commit().await?;
+    tracing::info!(%username, "admin account created");
     Ok(())
 }
 
 /// Creates the administrator of a server without users and returns their id, or `None` when
 /// a user exists. The lock keeps two processes with one database from both creating one.
-async fn insert_first_admin(
-    state: &AppState,
+async fn add_first_admin(
+    conn: &mut AnyConnection,
     username: &str,
     password_hash: &str,
 ) -> Result<Option<String>, ApiError> {
-    let mut tx = state.db.begin_write().await?;
-    lock_users(&mut tx).await?;
+    lock_users(conn).await?;
     let users: i64 = sqlx::query("SELECT COUNT(*) AS n FROM admin_users")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?
         .try_get("n")?;
     if users > 0 {
@@ -304,10 +316,18 @@ async fn insert_first_admin(
     .bind(password_hash)
     .bind(UserRole::Admin.as_str())
     .bind(now_ms())
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
     Ok(Some(id))
+}
+
+/// The record that the first administrator `id` was made by `actor`.
+fn setup_record(actor: Actor, id: &str, username: &str) -> audit::Entry {
+    audit::Entry {
+        object: Some(audit::user_object(id, username)),
+        outcome: Outcome::Done,
+        ..audit::handled("auth.setup", actor)
+    }
 }
 
 pub(crate) fn bearer_secret(headers: &HeaderMap) -> Option<&str> {
@@ -516,26 +536,69 @@ pub(crate) async fn insert_session_for(
     authenticated_at: Option<i64>,
     demo: bool,
 ) -> Result<Option<String>, ApiError> {
-    let now = now_ms();
     let mut tx = state.db.begin_write().await?;
+    let opened = open_session(
+        &mut tx,
+        user_id,
+        password_hash,
+        lifetime,
+        authenticated_at,
+        demo,
+    )
+    .await?;
+    let Some((cookie_value, signed_in)) = opened else {
+        return Ok(None);
+    };
+    audit::record(&mut tx, SIGN_IN, signed_in).await?;
+    tx.commit().await?;
+    Ok(Some(cookie_value))
+}
+
+pub(crate) const SIGN_IN: &str = "auth.sign_in";
+
+/// Writes a session on `conn`: its cookie value, and the record of the sign-in,
+/// which the caller appends after its other writes.
+pub(crate) async fn open_session(
+    conn: &mut AnyConnection,
+    user_id: &str,
+    password_hash: &str,
+    lifetime: Duration,
+    authenticated_at: Option<i64>,
+    demo: bool,
+) -> Result<Option<(String, audit::Entry)>, ApiError> {
+    let now = now_ms();
     // The first statement, so that it holds the user's row: a disable or a reset running
     // now is either seen here, or its `DELETE FROM sessions` sees the new session.
     let current = sqlx::query(
         "UPDATE admin_users SET last_sign_in_at = COALESCE($1, last_sign_in_at) \
-         WHERE id = $2 AND password_hash = $3 AND disabled_at IS NULL",
+         WHERE id = $2 AND password_hash = $3 AND disabled_at IS NULL \
+         RETURNING username, role",
     )
     .bind((!demo).then_some(now))
     .bind(user_id)
     .bind(password_hash)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
-    if current.rows_affected() == 0 {
+    let Some(current) = current else {
         return Ok(None);
-    }
-    let cookie_value =
-        insert_session_row(&mut tx, user_id, lifetime, authenticated_at, demo).await?;
-    tx.commit().await?;
-    Ok(Some(cookie_value))
+    };
+    let cookie_value = insert_session_row(conn, user_id, lifetime, authenticated_at, demo).await?;
+    // A visitor is nobody: the session is opened under an administrator.
+    let actor = if demo {
+        Actor {
+            role: Some(Role::Demo.as_str().into()),
+            ..audit::nobody()
+        }
+    } else {
+        let name: String = current.try_get("username")?;
+        let role: String = current.try_get("role")?;
+        audit::person(user_id, &name, &role)
+    };
+    let signed_in = audit::Entry {
+        outcome: Outcome::Done,
+        ..audit::handled(SIGN_IN, actor)
+    };
+    Ok(Some((cookie_value, signed_in)))
 }
 
 /// Writes a session row on the caller's transaction and returns its cookie value.
@@ -731,6 +794,8 @@ async fn login(
             if let Some(session) = &session {
                 session_password_failed(&state, session).await?;
             }
+            let entry = audit::handled(SIGN_IN, audit::nobody());
+            audit::refusals::wrong_password(&state, entry, req.username).await;
             return Err(ApiError::Unauthorized.into());
         }
     };

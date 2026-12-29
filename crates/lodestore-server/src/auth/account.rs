@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use axum_extra::extract::cookie::CookieJar;
+use lodestore_format::audit::{Actor, Outcome};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use utoipa::ToSchema;
@@ -21,6 +22,7 @@ use super::{
     check_password, hash_password, insert_session_row, lock_users, session_cookie, session_hash,
     session_password_failed, verify_password,
 };
+use crate::audit;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::maintenance::gc::api::FieldError;
@@ -187,6 +189,12 @@ async fn update_account(
     Ok(Json(account_of(&state, &user).await?))
 }
 
+const CHANGE_PASSWORD: &str = "account.change_password";
+
+fn actor_of(user: &AuthUser) -> Actor {
+    audit::person(&user.user_id, &user.username, user.role.as_str())
+}
+
 #[utoipa::path(
     post,
     tag = "Account",
@@ -253,6 +261,8 @@ async fn change_password(
         session_password_failed(&state, &session)
             .await
             .map_err(ApiError::from)?;
+        let entry = audit::handled(CHANGE_PASSWORD, actor_of(&user));
+        audit::refusals::wrong_password(&state, entry, user.username).await;
         return Err(AccountFailure::Rejected("wrong_password", WRONG_PASSWORD));
     }
     state.auth.limits.login_succeeded(client, &user.username);
@@ -297,6 +307,11 @@ async fn change_password(
         .map_err(ApiError::from)?;
     let cookie =
         insert_session_row(&mut tx, &user.user_id, SESSION_LIFETIME, Some(now), false).await?;
+    let mut entry = audit::handled(CHANGE_PASSWORD, actor_of(&user));
+    entry.outcome = Outcome::Done;
+    let revoked = input.revoke_tokens.into();
+    entry.details.insert("revoke_tokens".into(), revoked);
+    audit::record(&mut tx, CHANGE_PASSWORD, entry).await?;
     tx.commit().await.map_err(ApiError::from)?;
     let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
     Ok((jar, StatusCode::NO_CONTENT))

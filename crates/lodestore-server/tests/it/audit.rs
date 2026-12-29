@@ -19,7 +19,8 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::{
-    Api, TestServer, Visitor, backends, bearer_client, seed_agent, seed_backup_job, wait_until,
+    ADMIN_PASSWORD, Api, TestServer, Visitor, backends, bearer_client, capture_logs, seed_agent,
+    seed_backup_job, setup_lines, setup_token, wait_until,
 };
 
 const RECORDS: &str = "/api/v1/audit/records";
@@ -37,6 +38,14 @@ async fn admin_id(ts: &TestServer) -> String {
         .expect("the administrator")
 }
 
+/// The newest record of `action`.
+async fn newest(api: &Api, action: &str) -> Value {
+    let page = records(api).await;
+    let items = page["items"].as_array().unwrap().iter();
+    let found = items.into_iter().find(|item| item["action"] == action);
+    found.cloned().unwrap_or(Value::Null)
+}
+
 /// `bob`, an operator, and the request that makes him a viewer.
 async fn change_bob(api: &Api) -> reqwest::Response {
     api.put("/api/v1/users/user-bob/role", &json!({ "role": "viewer" }))
@@ -50,10 +59,12 @@ async fn a_role_change_is_recorded() {
         let ts = TestServer::start(&backend).await;
         let api = ts.api().await;
         ts.user("bob", "operator").await;
+        // The sign-ins and the first administrator are recorded already.
+        let base = count_records(&ts).await;
         assert_eq!(change_bob(&api).await.status(), 204, "[{name}]");
 
         let page = records(&api).await;
-        assert_eq!(page["total"], 1, "[{name}] {page}");
+        assert_eq!(page["total"], base + 1, "[{name}] {page}");
         assert!(page["started_at"].as_i64().unwrap() > 0, "[{name}]");
         let item = &page["items"][0];
         assert_eq!(item["action"], "user.change_role", "[{name}]");
@@ -74,11 +85,13 @@ async fn a_role_change_is_recorded() {
         );
         assert_eq!(item["outcome"], "done", "[{name}]");
         assert_eq!(item["address"], "127.0.0.1", "[{name}]");
-        assert_chain(&ts, 2).await;
+        assert_chain(&ts, base as usize + 2).await;
 
         let rows = sqlx::query(
-            "SELECT seq, kind, of_seq, outcome, outcome_seq FROM audit_events ORDER BY seq",
+            "SELECT seq, kind, of_seq, outcome, outcome_seq FROM audit_events WHERE seq > $1 \
+             ORDER BY seq",
         )
+        .bind(base)
         .fetch_all(&ts.state().db.pool)
         .await
         .unwrap();
@@ -97,8 +110,8 @@ async fn a_role_change_is_recorded() {
         assert_eq!(
             rows,
             [
-                (1, "event".into(), 0, "done".into(), 2),
-                (2, "outcome".into(), 1, "done".into(), 0),
+                (base + 1, "event".into(), 0, "done".into(), base + 2),
+                (base + 2, "outcome".into(), base + 1, "done".into(), 0),
             ],
             "[{name}]"
         );
@@ -106,7 +119,7 @@ async fn a_role_change_is_recorded() {
         // The record keeps the name of a user who is gone.
         let deleted = api.delete("/api/v1/users/user-bob").await;
         assert_eq!(deleted.status(), 204, "[{name}]");
-        let item = &records(&api).await["items"][0];
+        let item = newest(&api, "user.change_role").await;
         assert_eq!(item["object"]["name"], "bob", "[{name}]");
         assert_eq!(item["object"]["exists"], false, "[{name}]");
         ts.stop().await;
@@ -215,6 +228,7 @@ async fn parallel_writes_keep_the_chain() {
         // Two pools on one database, as two server processes have.
         let mut other = ts.state().clone();
         other.db = Db::connect(ts.config.database_url.expose()).await.unwrap();
+        let base = count_records(&ts).await;
         let writes: Vec<_> = (0..64)
             .map(|n| {
                 let state = if n % 2 == 0 {
@@ -241,8 +255,9 @@ async fn parallel_writes_keep_the_chain() {
             );
         }
         numbers.sort_unstable();
-        assert_eq!(numbers, (1..=64).collect::<Vec<i64>>(), "[{name}]");
-        assert_chain(&ts, 64).await;
+        let expected: Vec<i64> = (base + 1..=base + 64).collect();
+        assert_eq!(numbers, expected, "[{name}]");
+        assert_chain(&ts, base as usize + 64).await;
         other.db.pool.close().await;
         ts.stop().await;
     }
@@ -358,12 +373,12 @@ async fn a_client_that_leaves_changes_nothing() {
         holder.commit().await.unwrap();
 
         let done = wait_until(Duration::from_secs(20), || async {
-            records(&api).await["items"][0]["outcome"] == "done"
+            newest(&api, "user.change_role").await["outcome"] == "done"
         })
         .await;
         assert!(done, "[{name}] {}", records(&api).await);
         assert_eq!(bob(&ts).await.1, "viewer", "[{name}]");
-        let item = &records(&api).await["items"][0];
+        let item = newest(&api, "user.change_role").await;
         assert_eq!(item["changes"], role_changed(), "[{name}]");
         // An answered client has not left, whatever its response still streams.
         assert_eq!(change_bob(&api).await.status(), 204, "[{name}]");
@@ -408,18 +423,19 @@ async fn a_lost_outcome_is_written_once() {
             assert_eq!(response.status(), 404, "[{name}]");
         };
 
+        let base = count_records(&ts).await;
         ts.refuse_audit_records("NEW.kind = 'outcome'", "P0001")
             .await;
         change_nobody().await;
         assert_eq!(ts.state().audit.waiting(), 1, "[{name}]");
-        assert_eq!(count_records(&ts).await, 1, "[{name}]");
+        assert_eq!(count_records(&ts).await, base + 1, "[{name}]");
         worker::flush(ts.state()).await;
         assert_eq!(ts.state().audit.waiting(), 1, "[{name}]");
         ts.accept_audit_records().await;
         worker::flush(ts.state()).await;
         worker::flush(ts.state()).await;
         assert_eq!(ts.state().audit.waiting(), 0, "[{name}]");
-        assert_eq!(count_records(&ts).await, 2, "[{name}]");
+        assert_eq!(count_records(&ts).await, base + 2, "[{name}]");
         let item = &records(&api).await["items"][0];
         assert_eq!(item["outcome"], "failed", "[{name}]");
         assert_eq!(item["code"], "not_found", "[{name}]");
@@ -432,8 +448,8 @@ async fn a_lost_outcome_is_written_once() {
         lost.store(false, SeqCst);
         worker::flush(ts.state()).await;
         assert_eq!(ts.state().audit.waiting(), 0, "[{name}]");
-        assert_eq!(count_records(&ts).await, 4, "[{name}]");
-        assert_chain(&ts, 4).await;
+        assert_eq!(count_records(&ts).await, base + 4, "[{name}]");
+        assert_chain(&ts, base as usize + 4).await;
         ts.stop().await;
     }
 }
@@ -448,6 +464,7 @@ async fn a_late_intent_is_closed() {
         let hooks = &ts.state().audit.hooks;
         hooks.intent_limit_ms.store(300, SeqCst);
 
+        let base = count_records(&ts).await;
         // The log does not take the intent in time: nothing is left of it.
         let mut holder = ts.state().db.begin_write().await.unwrap();
         sqlx::query("UPDATE audit_head SET seq = seq")
@@ -458,7 +475,7 @@ async fn a_late_intent_is_closed() {
         assert_eq!(answer, unavailable(CHECK_THE_LOG), "[{name}]");
         holder.commit().await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(count_records(&ts).await, 0, "[{name}]");
+        assert_eq!(count_records(&ts).await, base, "[{name}]");
         assert_eq!(bob(&ts).await.1, "operator", "[{name}]");
 
         // The intent is committed, but its number comes too late.
@@ -505,10 +522,13 @@ async fn an_unfinished_event_becomes_unknown() {
         })
         .await;
         begin().await.unwrap();
-        sqlx::query("UPDATE audit_events SET at = at - 3601000 WHERE seq = 1")
-            .execute(&state.db.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE audit_events SET at = at - 3601000 WHERE seq = (SELECT MIN(seq) \
+             FROM audit_events WHERE action = 'user.change_role')",
+        )
+        .execute(&state.db.pool)
+        .await
+        .unwrap();
 
         assert_eq!(worker::close_lost(state, now_ms()).await.unwrap(), 1);
         assert_eq!(worker::close_lost(state, now_ms()).await.unwrap(), 0);
@@ -1081,10 +1101,11 @@ async fn repeated_refusals_fold() {
         let mut ts = TestServer::start(&backend).await;
         let api = ts.api().await;
         let viewer = ts.user("vic", "viewer").await;
+        let base = count_records(&ts).await;
         for _ in 0..14 {
             assert_eq!(viewer.get("/api/v1/users").await.status(), 403, "[{name}]");
         }
-        assert_eq!(records(&api).await["total"], 1, "[{name}]");
+        assert_eq!(count_records(&ts).await, base + 1, "[{name}]");
         refusals::flush_due(ts.state(), now_ms()).await;
         assert_eq!(
             latest(&api).await["count"],
@@ -1098,7 +1119,8 @@ async fn repeated_refusals_fold() {
         let first = item["first_at"].as_i64().unwrap();
         assert_eq!(first, item["at"].as_i64().unwrap(), "[{name}]");
         assert!(item["details"]["last_at"].as_i64().unwrap() >= first);
-        assert_eq!(records(&api).await["total"], 1, "[{name}]");
+        // The first refusal and the count of the others.
+        assert_eq!(count_records(&ts).await, base + 2, "[{name}]");
 
         // The hour is counted from the first; another object is another kind.
         let start = now_ms();
@@ -1174,5 +1196,418 @@ async fn a_flood_without_sign_in_stays_small() {
         .await
         .unwrap();
         assert!(rest.contains("other_addresses"), "[{name}] {rest}");
+    }
+}
+
+const PASSWORD: &str = "another long passphrase";
+
+fn trusting_proxy(config: &mut Config) {
+    config.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+}
+
+/// The status of a request without a session, as if from `address`.
+async fn anonymous(ts: &TestServer, path: &str, body: Value, address: &str) -> u16 {
+    let request = reqwest::Client::new()
+        .post(format!("{}{path}", ts.rest_url()))
+        .header("x-forwarded-for", address)
+        .json(&body);
+    request.send().await.unwrap().status().as_u16()
+}
+
+async fn try_password(ts: &TestServer, username: &str, password: &str, address: &str) -> u16 {
+    let body = json!({ "username": username, "password": password });
+    anonymous(ts, "/api/v1/auth/login", body, address).await
+}
+
+async fn number(ts: &TestServer, query: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_string()))
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+}
+
+/// Waits for the records written after their answer.
+async fn wait_events(ts: &TestServer, action: &str, events: usize) {
+    let reached = wait_until(Duration::from_secs(10), || async {
+        counted(ts, action).await.len() >= events
+    })
+    .await;
+    assert!(reached, "{action}: {:?}", counted(ts, action).await);
+}
+
+/// The path and body that accept the invitation or reset link `path` makes.
+async fn link_from(api: &Api, path: &str, body: Value) -> Value {
+    let response = api.post(path, &body).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let made: Value = response.json().await.unwrap();
+    let url = made["link"]["url"]
+        .as_str()
+        .or_else(|| made["url"].as_str());
+    let token = url.expect("a link").split_once('#').unwrap().1;
+    json!({ "token": token, "password": PASSWORD })
+}
+
+const ACCEPT: &str = "/api/v1/auth/link/accept";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signing_in_and_out_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let auditor = ts.api().await;
+        let admin = admin_id(&ts).await;
+        let system = "SELECT COUNT(*) FROM audit_events \
+                      WHERE action = 'auth.setup' AND actor_kind = 'system'";
+        assert_eq!(number(&ts, system).await, 1, "[{name}]");
+
+        let item = latest(&auditor).await;
+        assert_eq!(item["action"], "auth.sign_in", "[{name}] {item}");
+        assert_eq!(item["outcome"], "done", "[{name}]");
+        assert_eq!(item["actor"]["name"], "admin", "[{name}]");
+        assert_eq!(item["actor"]["id"], admin.as_str(), "[{name}]");
+        assert_eq!(item["actor"]["role"], "admin", "[{name}]");
+        assert_eq!(item["address"], "127.0.0.1", "[{name}]");
+
+        let status = try_password(&ts, "admin", "wrong password here", "127.0.0.1").await;
+        assert_eq!(status, 401, "[{name}]");
+        wait_events(&ts, "auth.sign_in", 2).await;
+        let item = latest(&auditor).await;
+        assert_eq!(item["outcome"], "failed", "[{name}] {item}");
+        assert_eq!(item["code"], "wrong_password", "[{name}]");
+        assert_eq!(item["object"]["id"], admin.as_str(), "[{name}]");
+        assert_eq!(item["object"]["name"], "admin", "[{name}]");
+        assert_eq!(item["actor"]["kind"], "unknown", "[{name}]");
+
+        let user = ts.api().await;
+        let step_up = "/api/v1/auth/step-up";
+        let response = user
+            .post(step_up, &json!({ "password": ADMIN_PASSWORD }))
+            .await;
+        assert_eq!(response.status(), 204, "[{name}]");
+        let item = latest(&auditor).await;
+        assert_eq!(item["action"], "auth.step_up", "[{name}] {item}");
+        assert_eq!(item["outcome"], "done", "[{name}]");
+        let response = user
+            .post(step_up, &json!({ "password": "wrong one" }))
+            .await;
+        assert_eq!(response.status(), 422, "[{name}]");
+        let item = latest(&auditor).await;
+        assert_eq!(item["outcome"], "failed", "[{name}] {item}");
+        assert_eq!(item["code"], "wrong_password", "[{name}]");
+
+        let response = user.post("/api/v1/auth/logout", &json!({})).await;
+        assert_eq!(response.status(), 204, "[{name}]");
+        let item = latest(&auditor).await;
+        assert_eq!(item["action"], "auth.sign_out", "[{name}] {item}");
+        assert_eq!(item["outcome"], "done", "[{name}]");
+        assert_eq!(item["actor"]["name"], "admin", "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_name_is_not_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let status = try_password(&ts, "hunter2-canary", "hunter2-canary", "127.0.0.1").await;
+        assert_eq!(status, 401, "[{name}]");
+        wait_events(&ts, "auth.sign_in", 2).await;
+        let item = latest(&api).await;
+        assert_eq!(item["outcome"], "failed", "[{name}] {item}");
+        assert_eq!(item["object"], Value::Null, "[{name}]");
+        assert_eq!(item["actor"]["name"], Value::Null, "[{name}]");
+        assert_no_record_holds(&ts, "hunter2-canary").await;
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guessing_a_password_stays_visible() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut ts = TestServer::start_with(&backend, trusting_proxy).await;
+        ts.user("dora", "operator").await;
+        sql(
+            &ts,
+            "UPDATE admin_users SET disabled_at = 1 WHERE id = 'user-dora'".into(),
+        )
+        .await;
+        let admin = admin_id(&ts).await;
+        let guess = async |who: &str| {
+            for n in 0..40 {
+                let address = format!("203.0.113.{}", n % 20 + 1);
+                let status = try_password(&ts, who, "not the password!", &address).await;
+                assert_eq!(status, 401, "[{name}] {who} {n}");
+            }
+        };
+        guess("admin").await;
+        for n in 0..300 {
+            let address = format!("198.51.100.{}", n % 100 + 1);
+            let status = try_password(&ts, &format!("nobody-{n}"), "x", &address).await;
+            assert_eq!(status, 401, "[{name}] {n}");
+        }
+        // Whoever comes after the flood is seen too, a disabled user included.
+        guess("dora").await;
+
+        ts.halt().await;
+        for user in [admin.as_str(), "user-dora"] {
+            let row = sqlx::query(
+                "SELECT seq, count, outcome_seq FROM audit_events \
+                 WHERE kind = 'event' AND action = 'auth.sign_in' AND object_id = $1",
+            )
+            .bind(user)
+            .fetch_all(&ts.state().db.pool)
+            .await
+            .unwrap();
+            assert_eq!(row.len(), 1, "[{name}] {user}");
+            assert_eq!(row[0].get::<i64, _>("count"), 40, "[{name}] {user}");
+            let outcome: String =
+                sqlx::query_scalar("SELECT body FROM audit_events WHERE seq = $1")
+                    .bind(row[0].get::<i64, _>("outcome_seq"))
+                    .fetch_one(&ts.state().db.pool)
+                    .await
+                    .unwrap();
+            let outcome: Value = serde_json::from_str(&outcome).unwrap();
+            let addresses = &outcome["details"]["addresses"];
+            assert_eq!(addresses["total"], 20, "[{name}] {outcome}");
+            assert_eq!(addresses["items"][0], "203.0.113.1", "[{name}]");
+            assert_eq!(addresses["items"].as_array().unwrap().len(), 10);
+            assert!(outcome["first_at"].as_i64() < outcome["at"].as_i64());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_session_without_a_record() {
+    let logs = capture_logs();
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let body = json!({ "username": "ivy", "role": "viewer" });
+        let link = link_from(&api, "/api/v1/users", body).await;
+        ts.issue_token(&["hosts:read"]).await;
+        let sessions = number(&ts, "SELECT COUNT(*) FROM sessions").await;
+        let hash = "SELECT COUNT(*) FROM admin_users WHERE username = 'admin' AND password_hash \
+                    IN (SELECT password_hash FROM sessions_hash)";
+        sql(
+            &ts,
+            "CREATE TABLE sessions_hash AS SELECT password_hash FROM admin_users \
+             WHERE username = 'admin'"
+                .into(),
+        )
+        .await;
+
+        ts.break_audit_log().await;
+        let status = try_password(&ts, "admin", ADMIN_PASSWORD, "127.0.0.1").await;
+        assert_eq!(status, 503, "[{name}]");
+        assert_eq!(anonymous(&ts, ACCEPT, link.clone(), "127.0.0.1").await, 503);
+        let change = json!({
+            "current_password": ADMIN_PASSWORD, "new_password": PASSWORD, "revoke_tokens": true,
+        });
+        let response = api.post("/api/v1/account/password", &change).await;
+        let (status, error) = refusal(response).await;
+        assert_eq!((status, &error["code"]), (503, &json!("audit_unavailable")));
+        ts.mend_audit_log().await;
+
+        let count = number(&ts, "SELECT COUNT(*) FROM sessions").await;
+        assert_eq!(count, sessions, "[{name}] a session without a record");
+        assert_eq!(number(&ts, hash).await, 1, "[{name}] the password changed");
+        let waiting = "SELECT COUNT(*) FROM admin_users \
+                       WHERE username = 'ivy' AND link_hash IS NOT NULL AND password_hash = ''";
+        assert_eq!(
+            number(&ts, waiting).await,
+            1,
+            "[{name}] the link is used up"
+        );
+        let live = "SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL";
+        assert_eq!(number(&ts, live).await, 1, "[{name}]");
+        assert_eq!(anonymous(&ts, ACCEPT, link, "127.0.0.1").await, 204);
+        ts.stop().await;
+
+        // The first administrator, over the setup link.
+        logs.take();
+        let ts = TestServer::start_with(&backend, |c| c.admin_password = None).await;
+        let token = setup_token(setup_lines(&logs.take())[0]);
+        let setup = json!({ "token": token, "username": "root", "password": PASSWORD });
+        ts.break_audit_log().await;
+        let status = anonymous(&ts, "/api/v1/setup", setup.clone(), "127.0.0.1").await;
+        assert_eq!(status, 503, "[{name}]");
+        ts.mend_audit_log().await;
+        assert_eq!(number(&ts, "SELECT COUNT(*) FROM admin_users").await, 0);
+        let status = anonymous(&ts, "/api/v1/setup", setup, "127.0.0.1").await;
+        assert_eq!(status, 204, "[{name}]");
+        let made = "SELECT COUNT(*) FROM audit_events WHERE action = 'auth.setup' \
+                    AND actor_kind = 'unknown' AND address = '127.0.0.1' AND object_name = 'root'";
+        assert_eq!(number(&ts, made).await, 1, "[{name}]");
+        let signed = "SELECT COUNT(*) FROM audit_events WHERE action = 'auth.sign_in' \
+                      AND actor_name = 'root' AND outcome = 'done'";
+        assert_eq!(number(&ts, signed).await, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepting_a_link_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let body = json!({ "username": "ivy", "role": "viewer" });
+        let invite = link_from(&api, "/api/v1/users", body).await;
+
+        let (first, second) = tokio::join!(
+            anonymous(&ts, ACCEPT, invite.clone(), "127.0.0.1"),
+            anonymous(&ts, ACCEPT, invite, "127.0.0.1"),
+        );
+        let mut statuses = [first, second];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [204, 404], "[{name}]");
+        let accepted = "SELECT COUNT(*) FROM audit_events \
+                        WHERE action = 'auth.accept_link' AND outcome = 'done'";
+        assert_eq!(number(&ts, accepted).await, 1, "[{name}]");
+
+        let ivy: String = sqlx::query_scalar("SELECT id FROM admin_users WHERE username = 'ivy'")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let path = format!("/api/v1/users/{ivy}/password-reset");
+        let reset = link_from(&api, &path, json!({})).await;
+        assert_eq!(anonymous(&ts, ACCEPT, reset, "127.0.0.1").await, 204);
+
+        let items = records(&api).await["items"].clone();
+        let of = |action: &str| -> Vec<&Value> {
+            let items = items.as_array().unwrap().iter();
+            items
+                .filter(|item| item["action"] == action && item["outcome"] == "done")
+                .collect()
+        };
+        let links = of("auth.accept_link");
+        assert_eq!(links[0]["details"]["link"], "password_reset", "[{name}]");
+        assert_eq!(links[1]["details"]["link"], "invite", "[{name}]");
+        assert_eq!(links[1]["actor"]["name"], "ivy", "[{name}]");
+        // The sign-in of the same transaction follows each.
+        for link in links {
+            let next = link["seq"].as_i64().unwrap() + 1;
+            let signed = of("auth.sign_in");
+            let signed = signed.iter().find(|item| item["seq"] == next);
+            assert_eq!(signed.expect("a sign-in")["actor"]["name"], "ivy");
+        }
+
+        // A link that is not ours.
+        let wrong = json!({ "token": "lsi_marker-of-a-link", "password": PASSWORD });
+        assert_eq!(anonymous(&ts, ACCEPT, wrong, "127.0.0.1").await, 404);
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "auth.accept_link", "[{name}] {item}");
+        assert_eq!(item["code"], "link_invalid", "[{name}]");
+        assert_eq!(item["actor"]["kind"], "unknown", "[{name}]");
+        assert_no_record_holds(&ts, "marker-of-a-link").await;
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_the_password_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let auditor = ts.api().await;
+        let path = "/api/v1/account/password";
+        let change = |current: &str, new: &str| json!({ "current_password": current, "new_password": new, "revoke_tokens": true });
+
+        let user = ts.user("uma", "viewer").await;
+        let response = user.post(path, &change(ADMIN_PASSWORD, PASSWORD)).await;
+        assert_eq!(response.status(), 204, "[{name}]");
+        let item = latest(&auditor).await;
+        assert_eq!(item["action"], "account.change_password", "[{name}] {item}");
+        assert_eq!(item["outcome"], "done", "[{name}]");
+        assert_eq!(item["actor"]["name"], "uma", "[{name}]");
+        assert_eq!(item["details"]["revoke_tokens"], true, "[{name}]");
+        assert_eq!(counted(&ts, "account.change_password").await.len(), 1);
+
+        let guesser = ts.user("gil", "viewer").await;
+        for n in 0..5 {
+            let response = guesser.post(path, &change("not it at all", PASSWORD)).await;
+            assert_eq!(response.status(), 422, "[{name}] {n}");
+        }
+        let session = guesser.get("/api/v1/auth/session").await;
+        assert_eq!(session.status(), 401, "[{name}] the session lives on");
+        wait_events(&ts, "account.change_password", 2).await;
+        let item = latest(&auditor).await;
+        assert_eq!(item["code"], "wrong_password", "[{name}] {item}");
+        assert_eq!(item["object"]["name"], "gil", "[{name}]");
+        assert_eq!(item["actor"]["name"], "gil", "[{name}]");
+        assert_eq!(counted(&ts, "account.change_password").await.len(), 2);
+
+        let weak = ts.user("wen", "viewer").await;
+        let before = count_records(&ts).await;
+        for n in 0..200 {
+            let response = weak.post(path, &change(ADMIN_PASSWORD, "short")).await;
+            assert_eq!(response.status(), 422, "[{name}] {n}");
+        }
+        // Signing `wen` in was not recorded: the helper writes the session itself.
+        assert_eq!(count_records(&ts).await, before, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_demo_is_recorded_and_bounded() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        seed_objects(&ts).await;
+        ts.config.demo_mode = true;
+        ts.restart().await;
+        let before = number(&ts, "SELECT MAX(seq) FROM audit_events").await;
+
+        let visitor = Visitor::demo(&ts).await;
+        let archive = "/api/v1/downloads/d-1/archive";
+        assert_ne!(visitor.get(archive).await.status, 403, "[{name}]");
+        let reply = visitor
+            .call(Method::POST, "/api/v1/auth/logout", None)
+            .await;
+        assert_eq!(reply.status, 204, "[{name}]");
+        let rows = sqlx::query(
+            "SELECT action, actor_kind, actor_id, actor_name, address, body FROM audit_events \
+             WHERE seq > $1 AND kind = 'event' ORDER BY seq",
+        )
+        .bind(before)
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap();
+        let actions: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(
+            actions,
+            ["auth.sign_in", "download.archive", "auth.sign_out"],
+            "[{name}]"
+        );
+        let admin = admin_id(&ts).await;
+        for row in &rows {
+            assert_eq!(row.get::<String, _>(1), "unknown", "[{name}]");
+            assert_eq!(row.get::<String, _>(2), "", "[{name}]");
+            assert_eq!(row.get::<String, _>(3), "", "[{name}]");
+            assert_eq!(row.get::<String, _>(4), "127.0.0.1", "[{name}]");
+            let body: Value = serde_json::from_str(&row.get::<String, _>(5)).unwrap();
+            assert_eq!(body["actor"], json!({ "kind": "unknown", "role": "demo" }));
+            assert!(!body.to_string().contains(&admin), "[{name}] {body}");
+        }
+
+        let visitor = Visitor::demo(&ts).await;
+        let before = number(&ts, "SELECT COUNT(*) FROM audit_events").await;
+        for n in 0..300 {
+            let path = ["/api/v1/users", "/api/v1/tokens", "/api/v1/policies"][n % 3];
+            let reply = visitor.call(Method::DELETE, path, None).await;
+            assert_eq!(reply.status, 403, "[{name}] {n}");
+        }
+        let written = number(&ts, "SELECT COUNT(*) FROM audit_events").await - before;
+        assert!(
+            written <= refusals::ANONYMOUS_KEYS as i64 + 1,
+            "[{name}] {written}"
+        );
+        assert_eq!(visitor.get(RECORDS).await.status, 403, "[{name}]");
+        ts.stop().await;
     }
 }
