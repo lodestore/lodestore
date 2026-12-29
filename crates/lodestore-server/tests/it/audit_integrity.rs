@@ -4541,3 +4541,22 @@ async fn a_late_anchor_is_not_one_of_the_new_place() {
     }
     ts.stop().await;
 }
+
+/// The pinned host key is not a move, but it is part of where a moved one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swapped_host_key_is_another_place() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    redirect(&ts, "a", "x").await;
+    let shown = store(&view(&api).await, &a).clone();
+    assert_eq!(shown["change"], "moved");
+    let pin = "UPDATE repositories SET location_json = \
+               json_set(location_json, '$.host_key', 'ssh-ed25519 AAAA')";
+    sql(&ts, pin).await;
+    let now = store(&view(&api).await, &a).clone();
+    assert_eq!(now["address"], shown["address"]);
+    assert_ne!(now["place"], shown["place"]);
+    let response = decide(&api, &a, false, &shown).await;
+    assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+    decided(&api, &view(&api).await, &a, false).await;
+    ts.stop().await;
+}

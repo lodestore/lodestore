@@ -137,6 +137,8 @@ impl Drop for Witness {
 pub struct Found {
     pub name: String,
     pub place: Place,
+    /// The pinned key of an SFTP host.
+    host_key: Option<String>,
     /// Of the master key in the same row; none if it does not open.
     k_srv: Option<Key32>,
 }
@@ -150,10 +152,11 @@ impl Found {
         config_hash: [u8; 32],
         master: Option<MasterKey>,
     ) -> Found {
+        let mut host_key = None;
         let address = serde_json::from_str::<BTreeMap<String, String>>(location_json)
             .ok()
             .and_then(|mut options| {
-                options.remove("host_key");
+                host_key = options.remove("host_key");
                 serde_json::to_string(&options).ok()
             })
             .unwrap_or_else(|| location_json.to_string());
@@ -165,6 +168,7 @@ impl Found {
                 format_repo_id,
                 config_hash,
             },
+            host_key,
             k_srv: master
                 .map(|master| Zeroizing::new(*ReadKeys::derive(master, format_repo_id).k_srv())),
         }
@@ -244,6 +248,7 @@ pub struct Listed {
     /// Where the database says it is now; none if it has no row, or one that
     /// does not say.
     pub place: Option<Place>,
+    pub(super) host_key: Option<String>,
 }
 
 /// Every repository the log remembers or the database has, and how each
@@ -266,6 +271,7 @@ pub fn compare(memory: &Memory, found: &BTreeMap<String, Found>) -> Vec<Listed> 
                 place: now
                     .map(|f| f.place.clone())
                     .filter(|p| !p.backend.is_empty()),
+                host_key: now.and_then(|f| f.host_key.clone()),
             }
         })
         .collect()

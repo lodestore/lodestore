@@ -1441,7 +1441,7 @@ pub(super) fn shown(place: &Place) -> String {
 pub(super) fn place_id(store: &Listed) -> Option<String> {
     static SALT: LazyLock<String> = LazyLock::new(random_token);
     let place = store.differs.and(store.place.as_ref())?;
-    let json = serde_json::to_vec(place).ok()?;
+    let json = serde_json::to_vec(&(place, &store.host_key)).ok()?;
     let key = blake3::hash(SALT.as_bytes());
     Some(
         blake3::keyed_hash(key.as_bytes(), &json)
