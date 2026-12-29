@@ -20,8 +20,9 @@ use super::channels::{
 use super::send_test;
 use crate::alerts::model::{
     AlertType, CERT_DAYS_KEY, CERT_DAYS_MAX, OFFLINE_AFTER_CEILING, OFFLINE_AFTER_FLOOR,
-    OFFLINE_AFTER_KEY, load_thresholds,
+    OFFLINE_AFTER_KEY, load_thresholds, read_thresholds,
 };
+use crate::audit;
 use crate::auth::account::admin_email;
 use crate::auth::tokens::{Scoped, SettingsRead, SettingsWrite};
 use crate::db::now_ms;
@@ -916,7 +917,9 @@ async fn put_alert_thresholds(
     if !errors.is_empty() {
         return Err(ChannelFailure::Fields(errors));
     }
-    let mut tx = state.db.pool.begin().await?;
+    // Read under the write lock, so the record names what this request replaced.
+    let mut tx = state.db.begin_write().await?;
+    let was = read_thresholds(&mut tx).await?;
     for (key, value) in [
         (
             OFFLINE_AFTER_KEY,
@@ -935,9 +938,30 @@ async fn put_alert_thresholds(
             .await?;
         }
     }
-    tx.commit().await?;
-    let t = load_thresholds(&state).await?;
-    Ok(Json(thresholds_dto(t.offline_after, t.cert_days)))
+    let now = read_thresholds(&mut tx).await?;
+    let now = thresholds_dto(now.offline_after, now.cert_days);
+    audit::diff(
+        &json(thresholds_dto(was.offline_after, was.cert_days))?,
+        &json(&now)?,
+        THRESHOLD_FIELDS,
+    );
+    audit::commit(tx).await?;
+    Ok(Json(now))
+}
+
+const THRESHOLD_FIELDS: &[audit::Field] = &[
+    audit::Field {
+        path: "offline_after",
+        secret: false,
+    },
+    audit::Field {
+        path: "cert_days",
+        secret: false,
+    },
+];
+
+fn json(value: impl Serialize) -> Result<serde_json::Value, ApiError> {
+    serde_json::to_value(value).map_err(|error| ApiError::Internal(error.into()))
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {

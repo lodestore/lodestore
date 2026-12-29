@@ -92,6 +92,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -155,7 +165,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -333,6 +343,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -383,6 +403,16 @@
           },
           "409": {
             "description": "The update is already over",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -447,6 +477,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -497,6 +537,16 @@
           },
           "409": {
             "description": "The update is not running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -564,6 +614,16 @@
           },
           "409": {
             "description": "The update is not paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -799,6 +859,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -869,7 +939,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -991,7 +1061,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -1019,6 +1089,16 @@
           },
           "401": {
             "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -1130,7 +1210,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -1356,7 +1436,7 @@
             }
           },
           "503": {
-            "description": "The repository does not match what this server recorded (repository_unavailable)",
+            "description": "The repository does not match what this server recorded (repository_unavailable). `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -1938,6 +2018,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2111,6 +2201,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2211,6 +2311,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2285,6 +2395,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2322,6 +2442,16 @@
           },
           "404": {
             "description": "Unknown host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -2734,6 +2864,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2888,6 +3028,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2953,6 +3103,16 @@
           },
           "422": {
             "description": "Invalid labels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -3108,6 +3268,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3181,6 +3351,16 @@
           },
           "429": {
             "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -3336,6 +3516,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3391,6 +3581,16 @@
           },
           "409": {
             "description": "The channel is defined in the server configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -3491,6 +3691,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/FieldErrors"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -3595,6 +3805,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3664,6 +3884,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApplyErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -3905,6 +4135,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3962,6 +4202,16 @@
           },
           "409": {
             "description": "The policy has jobs in progress, or the policy changed since it was read (code policy_conflict)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4098,6 +4348,16 @@
           },
           "429": {
             "description": "The policy was started on one of its hosts 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4277,6 +4537,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4349,6 +4619,16 @@
           },
           "429": {
             "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4429,6 +4709,16 @@
           },
           "422": {
             "description": "Weak password or wrong last group",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4569,6 +4859,16 @@
           },
           "422": {
             "description": "The new key could not be verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4757,6 +5057,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4800,6 +5110,16 @@
           },
           "404": {
             "description": "Unknown repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4869,7 +5189,7 @@
             }
           },
           "503": {
-            "description": "The repository does not match what this server recorded (repository_unavailable)",
+            "description": "The repository does not match what this server recorded (repository_unavailable). `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4931,6 +5251,16 @@
           },
           "409": {
             "description": "The storage access changed, or a newer check was stored, while this one ran",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -5122,6 +5452,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5255,6 +5595,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CheckSettingsErrors"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -5404,6 +5754,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5513,6 +5873,16 @@
           },
           "409": {
             "description": "Nothing is running, or deleting has started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -5646,6 +6016,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5729,6 +6109,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5800,6 +6190,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GcPreflightError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -5894,6 +6294,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GcSettingsErrors"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -6034,6 +6444,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -6111,6 +6531,16 @@
           },
           "409": {
             "description": "No level was measured, or the measured level is no longer `expected_level`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -6202,6 +6632,16 @@
           },
           "422": {
             "description": "The key is malformed or the server does not present it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -6979,6 +7419,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -7068,6 +7518,16 @@
           },
           "502": {
             "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -7183,6 +7643,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -7290,6 +7760,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -7375,6 +7855,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PgPitrErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -7510,7 +8000,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -7683,6 +8173,16 @@
           },
           "502": {
             "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8099,6 +8599,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8269,6 +8779,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8305,6 +8825,16 @@
           },
           "404": {
             "description": "Unknown token, or one of another user without `users:write`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8442,6 +8972,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8509,6 +9049,16 @@
           },
           "409": {
             "description": "`last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8590,6 +9140,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8647,6 +9207,16 @@
           },
           "404": {
             "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8735,6 +9305,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8809,6 +9389,16 @@
           },
           "409": {
             "description": "`own_account`, `not_joined`, `user_disabled` or `last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {

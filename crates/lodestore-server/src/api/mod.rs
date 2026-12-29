@@ -139,7 +139,10 @@ fn add_audit_unavailable(spec: &mut utoipa::openapi::OpenApi) {
             (Method::PATCH, &mut item.patch),
         ] {
             let Some(operation) = operation else { continue };
-            if audit::recorded(&method, path).is_none() {
+            if matches!(
+                audit::classify(&method, path),
+                audit::Class::NotRecorded { .. }
+            ) {
                 continue;
             }
             let responses = &mut operation.responses.responses;

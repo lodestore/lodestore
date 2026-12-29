@@ -1,18 +1,24 @@
 //! The audit log over real HTTP.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use data_encoding::HEXLOWER;
 use lodestore_format::audit::{Envelope, GENESIS, record_hash};
-use lodestore_server::audit::{self, Entry, log, worker};
+use lodestore_server::audit::{self, Class, Entry, log, worker};
+use lodestore_server::auth::access::Table;
 use lodestore_server::auth::tokens::Scope;
 use lodestore_server::db::{Db, Dialect, now_ms};
+use reqwest::Method;
 use serde_json::{Value, json};
 use sqlx::Row;
 use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 
-use crate::common::{Api, TestServer, Visitor, backends, bearer_client, wait_until};
+use crate::common::{
+    Api, TestServer, Visitor, backends, bearer_client, seed_agent, seed_backup_job, wait_until,
+};
 
 const RECORDS: &str = "/api/v1/audit/records";
 
@@ -341,8 +347,11 @@ async fn a_client_that_leaves_changes_nothing() {
             .unwrap();
         client.write_all(request.as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
+        let gone = client_gone(&ts);
+        assert!(!gone.is_cancelled(), "[{name}]");
         drop(client);
         tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(gone.is_cancelled(), "[{name}] the handler is not told");
         assert_eq!(bob(&ts).await.1, "operator", "[{name}]");
         holder.commit().await.unwrap();
 
@@ -354,8 +363,17 @@ async fn a_client_that_leaves_changes_nothing() {
         assert_eq!(bob(&ts).await.1, "viewer", "[{name}]");
         let item = &records(&api).await["items"][0];
         assert_eq!(item["changes"], role_changed(), "[{name}]");
+        // An answered client has not left, whatever its response still streams.
+        assert_eq!(change_bob(&api).await.status(), 204, "[{name}]");
+        assert!(!client_gone(&ts).is_cancelled(), "[{name}]");
         ts.stop().await;
     }
+}
+
+/// The `ClientGone` of the latest recorded request.
+fn client_gone(ts: &TestServer) -> CancellationToken {
+    let last = ts.state().audit.hooks.last_gone.lock().unwrap();
+    last.clone().expect("a recorded request")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -542,6 +560,281 @@ async fn every_connection_syncs_its_commits() {
                 assert_eq!(answers, vec![seen; 10], "{set}");
             }
         }
+        ts.stop().await;
+    }
+}
+
+#[test]
+fn every_route_is_classified() {
+    let table = Table::from_spec(&lodestore_server::api::openapi());
+    let routes: BTreeSet<(String, String)> = table
+        .entries()
+        .map(|(method, path, _)| (method.to_string(), path.to_string()))
+        .collect();
+    let classed: BTreeSet<(String, String)> = audit::classes()
+        .iter()
+        .map(|(method, path, _)| (method.to_string(), path.to_string()))
+        .collect();
+    assert_eq!(
+        classed.len(),
+        audit::classes().len(),
+        "a route listed twice"
+    );
+    let missing: Vec<_> = routes.difference(&classed).collect();
+    assert!(missing.is_empty(), "routes without a class: {missing:?}");
+    let stale: Vec<_> = classed.difference(&routes).collect();
+    assert!(stale.is_empty(), "classes without a route: {stale:?}");
+
+    let word =
+        |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    for (method, path, class) in audit::classes() {
+        match class {
+            Class::NotRecorded { why } => {
+                assert!(*method == "GET" || !why.is_empty(), "{method} {path}");
+            }
+            Class::Recorded { action, .. } | Class::ByHandler { action } => {
+                let (area, verb) = action.split_once('.').expect(action);
+                assert!(word(area) && word(verb), "{action}");
+                let listed = audit::ACTIONS.iter().find(|(code, _)| code == action);
+                let (_, group) = listed.unwrap_or_else(|| panic!("{action} is not in ACTIONS"));
+                assert!(!group.is_empty(), "{action}");
+            }
+        }
+    }
+    let codes: BTreeSet<_> = audit::ACTIONS.iter().map(|(code, _)| code).collect();
+    assert_eq!(codes.len(), audit::ACTIONS.len(), "an action listed twice");
+}
+
+#[test]
+fn an_unclassified_change_is_still_recorded() {
+    let unknown = "/api/v1/not-listed-yet/{id}";
+    for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+        let expected = Class::Recorded {
+            action: "unclassified",
+            object: None,
+        };
+        assert_eq!(audit::classify(&method, unknown), expected, "{method}");
+    }
+    for method in [Method::GET, Method::HEAD] {
+        let class = audit::classify(&method, unknown);
+        assert!(matches!(class, Class::NotRecorded { .. }), "{method}");
+    }
+    let archive = "/api/v1/downloads/{id}/archive";
+    let class = audit::classify(&Method::HEAD, archive);
+    assert_eq!(class, audit::classify(&Method::GET, archive));
+    assert!(matches!(class, Class::Recorded { .. }));
+}
+
+async fn sql(ts: &TestServer, sql: String) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+const SNAPSHOT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+/// A host `web-01` with a snapshot, a prepared download of it, and one of every
+/// other thing a path can name.
+async fn seed_objects(ts: &TestServer) -> String {
+    let repo = ts.create_local_repository("main").await;
+    seed_agent(ts, &repo, "web-01", "[]").await;
+    seed_backup_job(ts, "web-01", now_ms(), 60).await;
+    sql(
+        ts,
+        format!(
+            "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
+             tags_json, policy_name, incomplete, errors_total, warnings_total, stats_json, \
+             discovered_at) VALUES ('{SNAPSHOT}', '{repo}', 'web-01', 'web-01', 7000, '[]', '[]', \
+             'nightly', 0, 0, 0, '{{}}', 0)"
+        ),
+    )
+    .await;
+    // `/etc/hosts`.
+    sql(
+        ts,
+        format!(
+            "INSERT INTO downloads (id, repository_id, host_id, hostname, snapshot_id, items_json, \
+             format, started_by, state, created_at) VALUES ('d-1', '{repo}', 'web-01', 'web-01', \
+             '{SNAPSHOT}', '[\"L2V0Yy9ob3N0cw\"]', 'tar_gz', 'olena', 'pending', 0)"
+        ),
+    )
+    .await;
+    sql(
+        ts,
+        format!(
+            "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, \
+             created_at, updated_at) VALUES ('p-1', 'nightly', '{repo}', '', '{{}}', 1, 0, 0)"
+        ),
+    )
+    .await;
+    sql(
+        ts,
+        "INSERT INTO notification_channels (id, name, kind, source, enabled, types_json, \
+         config_json, created_at, updated_at) VALUES ('c-1', 'ops', 'slack', 'ui', 1, '[]', '{}', \
+         0, 0)"
+            .into(),
+    )
+    .await;
+    sql(
+        ts,
+        "INSERT INTO agent_rollouts (id, target_version, state, canary, wave_size, pause_after, \
+         created_by, created_at) VALUES ('r-1', '9.9.9', 'done', 1, 1, 1, 'admin', 0)"
+            .into(),
+    )
+    .await;
+    repo
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_object_in_a_path_is_named() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let api = ts.api().await;
+        let repo = seed_objects(&ts).await;
+        ts.issue_token(&["hosts:read"]).await;
+        let token: String = sqlx::query_scalar("SELECT id FROM api_tokens")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let admin = admin_id(&ts).await;
+
+        for (kind, id, named, recorded_as, recorded_id) in [
+            ("user", admin.as_str(), "admin", "user", admin.as_str()),
+            ("token", &token, "test", "token", &token),
+            ("host", "web-01", "web-01", "host", "web-01"),
+            ("repository", &repo, "main", "repository", &repo),
+            ("channel", "c-1", "ops", "channel", "c-1"),
+            ("job", "web-01", "web-01", "job", "web-01"),
+            ("policy", "nightly", "nightly", "policy", "p-1"),
+            ("rollout", "r-1", "9.9.9", "rollout", "r-1"),
+            ("snapshot", SNAPSHOT, "web-01", "host", "web-01"),
+            ("download", "d-1", "web-01", "host", "web-01"),
+        ] {
+            let found = audit::object::find(ts.state(), kind, id).await;
+            let found = found.unwrap_or_else(|| panic!("[{name}] no {kind}"));
+            assert_eq!(found.name, named, "[{name}] {kind}");
+            assert_eq!(found.kind, recorded_as, "[{name}] {kind}");
+            assert_eq!(found.id.as_deref(), Some(recorded_id), "[{name}] {kind}");
+            let none = audit::object::find(ts.state(), kind, "nothing").await;
+            assert!(none.is_none(), "[{name}] {kind}");
+        }
+
+        let snapshot = audit::object::find(ts.state(), "snapshot", SNAPSHOT)
+            .await
+            .unwrap();
+        let facts = serde_json::to_value(&snapshot.facts).unwrap();
+        let expected = json!({ "snapshot": SNAPSHOT, "snapshot_at": 7000, "policy": "nightly" });
+        assert_eq!(facts, expected, "[{name}]");
+        let download = audit::object::find(ts.state(), "download", "d-1")
+            .await
+            .unwrap();
+        let facts = serde_json::to_value(&download.facts).unwrap();
+        let expected = json!({
+            "snapshot": SNAPSHOT, "snapshot_at": 7000, "policy": "nightly", "format": "tar_gz",
+            "paths": { "items": ["/etc/hosts"], "total": 1 }, "started_by": "olena",
+        });
+        assert_eq!(facts, expected, "[{name}]");
+
+        // Over HTTP the name is in the intent, even when the handler then fails.
+        api.delete(&format!("/api/v1/snapshots/{SNAPSHOT}")).await;
+        let item = &records(&api).await["items"][0];
+        assert_eq!(item["action"], "snapshot.delete", "[{name}]");
+        let host = json!({ "kind": "host", "id": "web-01", "name": "web-01", "exists": true });
+        assert_eq!(item["object"], host, "[{name}] {item}");
+        assert_eq!(item["details"]["snapshot"], SNAPSHOT, "[{name}] {item}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_in_the_path_is_not_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let join = api.join_token(&repo, json!([])).await;
+        let token = format!("lsk_{}", "Qz7xV".repeat(9));
+        let mut sent = 0;
+        for secret in [&token, &join] {
+            for &(method, template, class) in audit::classes() {
+                let Class::Recorded { action, object } = class else {
+                    continue;
+                };
+                if !template.contains('{') {
+                    continue;
+                }
+                let path: Vec<&str> = template
+                    .split('/')
+                    .map(|part| if part.starts_with('{') { secret } else { part })
+                    .collect();
+                let method = Method::from_bytes(method.as_bytes()).unwrap();
+                let response = api.request(method, &path.join("/"), Some(&json!({}))).await;
+                let status = response.status().as_u16();
+                assert!(
+                    status != 401 && status != 403,
+                    "[{name}] {template} {status}"
+                );
+                sent += 1;
+
+                let row = sqlx::query(
+                    "SELECT action, object_kind, object_id, object_name FROM audit_events \
+                     WHERE kind = 'event' ORDER BY seq DESC LIMIT 1",
+                )
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap();
+                let kind = object.expect("a path parameter has an object").kind;
+                assert_eq!(row.get::<String, _>(0), action, "[{name}] {template}");
+                assert_eq!(row.get::<String, _>(1), kind, "[{name}] {template}");
+                assert_eq!(row.get::<String, _>(2), "", "[{name}] {template}");
+                assert_eq!(row.get::<String, _>(3), "", "[{name}] {template}");
+            }
+        }
+        assert!(sent > 60, "[{name}] only {sent} routes were tried");
+
+        let rows = sqlx::query("SELECT body, search FROM audit_events")
+            .fetch_all(&ts.state().db.pool)
+            .await
+            .unwrap();
+        for row in &rows {
+            let written = format!("{}{}", row.get::<String, _>(0), row.get::<String, _>(1));
+            for secret in [&token, &join] {
+                for part in [secret.as_str(), &secret[..12]] {
+                    assert!(!written.contains(part), "[{name}] {written}");
+                    assert!(
+                        !written.contains(&part.to_lowercase()),
+                        "[{name}] {written}"
+                    );
+                }
+            }
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thresholds_show_was_and_now() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let path = "/api/v1/notifications/thresholds";
+        let was: Value = api.get(path).await.json().await.unwrap();
+        let days = json!({ "cert_days": was["cert_days"], "offline_after": "2h" });
+        assert_eq!(api.put(path, &days).await.status(), 200, "[{name}]");
+        let item = &records(&api).await["items"][0];
+        assert_eq!(item["action"], "alert.change_thresholds", "[{name}]");
+        assert_eq!(item["outcome"], "done", "[{name}]");
+        assert_eq!(
+            item["changes"],
+            json!([{ "field": "offline_after", "was": was["offline_after"], "now": "2h" }]),
+            "[{name}]"
+        );
+        assert_eq!(api.put(path, &days).await.status(), 200, "[{name}]");
+        assert_eq!(records(&api).await["items"][0]["changes"], json!([]));
         ts.stop().await;
     }
 }

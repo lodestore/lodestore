@@ -4,7 +4,7 @@ use anyhow::Context;
 use lodestore_policy::jiff::Timestamp;
 use lodestore_policy::{PolicySpec, parse_duration};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{AnyConnection, Row};
 use utoipa::ToSchema;
 
 use crate::hosts::labels::Label;
@@ -408,13 +408,18 @@ impl Thresholds {
 }
 
 pub async fn load_thresholds(state: &AppState) -> anyhow::Result<Thresholds> {
+    read_thresholds(&mut *state.db.pool.acquire().await?).await
+}
+
+/// The thresholds as `conn` sees them.
+pub(crate) async fn read_thresholds(conn: &mut AnyConnection) -> anyhow::Result<Thresholds> {
     let rows = sqlx::query("SELECT key, value FROM settings WHERE key IN ($1, $2, $3, $4, $5)")
         .bind(OFFLINE_AFTER_KEY)
         .bind(CERT_DAYS_KEY)
         .bind(WAL_ARCHIVE_FAILING_KEY)
         .bind(PG_WAL_FREE_PCT_KEY)
         .bind(WAL_CHAIN_GAP_GRACE_KEY)
-        .fetch_all(&state.db.pool)
+        .fetch_all(conn)
         .await
         .context("reading alert thresholds")?;
     let mut out = Thresholds::DEFAULT;

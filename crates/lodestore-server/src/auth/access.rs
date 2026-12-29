@@ -545,10 +545,11 @@ pub async fn guard(State(ctx): State<Ctx>, request: Request, next: Next) -> Resp
 /// Runs the handler of an admitted request, around it the record if its route is recorded.
 async fn run(ctx: &Ctx, request: Request, next: Next) -> Response {
     let path = request.extensions().get::<MatchedPath>();
-    let action = path.and_then(|path| audit::recorded(request.method(), path.as_str()));
-    match action {
-        Some(action) => audit::around(ctx.state.clone(), action, request, next).await,
-        None => next.run(request).await,
+    match path.map(|path| audit::classify(request.method(), path.as_str())) {
+        Some(audit::Class::Recorded { action, object }) => {
+            audit::around(ctx.state.clone(), action, object, request, next).await
+        }
+        _ => next.run(request).await,
     }
 }
 

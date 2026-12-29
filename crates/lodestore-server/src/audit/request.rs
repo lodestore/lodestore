@@ -6,11 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use axum::extract::MatchedPath;
 use axum::extract::{ConnectInfo, FromRequestParts, RawPathParams, Request};
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use lodestore_format::audit::{
@@ -21,16 +23,12 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::{Entry, INTENT_LIMIT, Pending, log, write_outcome};
+use super::classify::UNCLASSIFIED;
+use super::{Entry, INTENT_LIMIT, ObjectRef, Pending, log, object, write_outcome};
 use crate::auth::limits::client_ip;
 use crate::auth::tokens::Principal;
 use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
-
-/// The action a route is recorded as; `None` for a route that is not recorded.
-pub(crate) fn recorded(method: &Method, template: &str) -> Option<&'static str> {
-    (method == Method::PUT && template == "/api/v1/users/{id}/role").then_some("user.change_role")
-}
 
 /// In the extensions of a recorded request, which runs on when the client
 /// leaves: cancelled when the client has left, for a handler that wants to stop.
@@ -126,6 +124,11 @@ pub async fn within<T>(draft: Draft, handler: impl Future<Output = T>) -> T {
 fn gather(add: impl FnOnce(&mut Gathered)) {
     // Outside a recorded request there is nothing to add to.
     let _ = DRAFT.try_with(|draft| add(&mut draft.lock()));
+}
+
+/// Adds a change `diff` found.
+pub(super) fn push(change: Change) {
+    gather(|draft| draft.changes.push(change));
 }
 
 /// Notes that `field` was `was` and is `now`; nothing if the two are equal.
@@ -360,46 +363,79 @@ pub async fn finish(
     pending.write_or_keep(state).await;
 }
 
-/// The request with the intent it is to be recorded with: who, what and from where.
-async fn intent(state: &AppState, request: Request) -> (Request, Entry) {
-    // The body is not `Sync`: no `&Request` may live across an await.
-    let (mut parts, body) = request.into_parts();
-    let id = RawPathParams::from_request_parts(&mut parts, state)
+/// The object the path of a request names, with what the database knows about
+/// it. An id that names nothing may be anything the client typed, so only the
+/// kind is kept.
+async fn named(
+    state: &AppState,
+    parts: &mut Parts,
+    object: ObjectRef,
+) -> (Object, BTreeMap<String, Detail>) {
+    let id = RawPathParams::from_request_parts(parts, state)
         .await
         .ok()
         .and_then(|params| {
             params
                 .iter()
-                .find_map(|(name, value)| (name == "id").then(|| value.to_string()))
+                .find_map(|(name, value)| (name == object.param).then(|| value.to_string()))
         });
-    let name: Option<String> = match &id {
-        Some(id) => {
-            let name = sqlx::query_scalar("SELECT username FROM admin_users WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&state.db.pool);
-            // Without a name the record still says what was done.
-            tokio::time::timeout(INTENT_LIMIT, name)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-        }
+    let found = match &id {
+        // Without a name the record still says what was done.
+        Some(id) => tokio::time::timeout(INTENT_LIMIT, object::find(state, object.kind, id))
+            .await
+            .ok()
+            .flatten(),
         None => None,
     };
-    let entry = Entry {
+    match found {
+        Some(found) => {
+            let named = Object {
+                kind: found.kind.into(),
+                id: found.id,
+                name: Some(found.name.into()),
+            };
+            (named, found.facts)
+        }
+        None => {
+            let unnamed = Object {
+                kind: object.kind.into(),
+                ..Object::default()
+            };
+            (unnamed, BTreeMap::new())
+        }
+    }
+}
+
+fn address_of(state: &AppState, parts: &Parts) -> Option<IpAddr> {
+    let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>()?;
+    Some(client_ip(&state.config, peer.0, &parts.headers))
+}
+
+/// The request with the intent it is to be recorded with: who, what and from where.
+async fn intent(
+    state: &AppState,
+    action: &'static str,
+    object: Option<ObjectRef>,
+    request: Request,
+) -> (Request, Entry) {
+    // The body is not `Sync`: no `&Request` may live across an await.
+    let (mut parts, body) = request.into_parts();
+    let mut entry = Entry {
         actor: parts.extensions.get::<Principal>().map(actor),
-        address: parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|peer| client_ip(&state.config, peer.0, &parts.headers).to_string()),
-        // An id that names nothing may be anything the client typed, so it is not kept.
-        object: Some(Object {
-            kind: "user".into(),
-            id: id.filter(|_| name.is_some()),
-            name: name.map(Into::into),
-        }),
+        address: address_of(state, &parts).map(|address| address.to_string()),
         ..Entry::default()
     };
+    if let Some(object) = object {
+        let (object, facts) = named(state, &mut parts, object).await;
+        entry.object = Some(object);
+        // In the intent, so that they survive a crash.
+        entry.details = facts;
+    }
+    if action == UNCLASSIFIED
+        && let Some(path) = parts.extensions.get::<MatchedPath>()
+    {
+        entry.details.insert("route".into(), path.as_str().into());
+    }
     (Request::from_parts(parts, body), entry)
 }
 
@@ -437,21 +473,29 @@ fn actor(principal: &Principal) -> Actor {
 pub(crate) async fn around(
     state: AppState,
     action: &'static str,
+    object: Option<ObjectRef>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let gone = CancellationToken::new();
+    state.audit.saw_gone(&gone);
     request.extensions_mut().insert(ClientGone(gone.clone()));
     let gone = gone.drop_guard();
-    let task = tokio::spawn(run(state, action, request, next).in_current_span());
+    let task = tokio::spawn(run(state, action, object, request, next).in_current_span());
     let response = task.await.unwrap_or_else(raise);
     // The client is still there.
     gone.disarm();
     response
 }
 
-async fn run(state: AppState, action: &'static str, request: Request, next: Next) -> Response {
-    let (request, entry) = intent(&state, request).await;
+async fn run(
+    state: AppState,
+    action: &'static str,
+    object: Option<ObjectRef>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (request, entry) = intent(&state, action, object, request).await;
     let draft = match begin(&state, action, entry).await {
         Ok(draft) => draft,
         Err(error) => return error.into_response(),

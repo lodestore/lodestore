@@ -2,7 +2,10 @@
 //! in a chain where each record holds the hash of the one before it.
 
 pub mod api;
+pub mod classify;
+pub mod fields;
 pub mod log;
+pub mod object;
 pub mod request;
 pub mod worker;
 
@@ -10,6 +13,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+pub use classify::{ACTIONS, Class, ObjectRef, classes, classify};
+pub use fields::*;
 pub use request::*;
 
 use crate::state::AppState;
@@ -45,6 +50,8 @@ pub struct Hooks {
     pub skip_finish: std::sync::atomic::AtomicBool,
     /// An outcome is written and the answer to its COMMIT is lost.
     pub lose_outcome_answer: std::sync::atomic::AtomicBool,
+    /// The `ClientGone` of the latest recorded request.
+    pub last_gone: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -79,6 +86,11 @@ impl AuditState {
             .lose_outcome_answer
             .load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn saw_gone(&self, gone: &tokio_util::sync::CancellationToken) {
+        let last = self.hooks.last_gone.lock();
+        *last.unwrap_or_else(PoisonError::into_inner) = Some(gone.clone());
+    }
 }
 
 #[cfg(feature = "test-hooks")]
@@ -104,6 +116,8 @@ impl AuditState {
     fn loses_the_answer(&self) -> bool {
         false
     }
+
+    fn saw_gone(&self, _: &tokio_util::sync::CancellationToken) {}
 }
 
 impl AuditState {

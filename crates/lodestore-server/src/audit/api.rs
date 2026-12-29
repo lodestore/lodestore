@@ -223,6 +223,12 @@ fn table(kind: &str) -> Option<&'static str> {
     match kind {
         "user" => Some("admin_users"),
         "token" => Some("api_tokens"),
+        "host" => Some("agents"),
+        "repository" => Some("repositories"),
+        "channel" => Some("notification_channels"),
+        "job" => Some("jobs"),
+        "policy" => Some("policies"),
+        "rollout" => Some("agent_rollouts"),
         _ => None,
     }
 }

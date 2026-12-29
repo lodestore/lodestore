@@ -2,7 +2,6 @@ use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::header::{
@@ -10,6 +9,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
+use axum::{Extension, Json};
 use lodestore_format::index::{hex32, parse_hex32};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -24,6 +24,7 @@ use utoipa_axum::routes;
 
 use super::archive::{ArchiveFormat, write_archive};
 use crate::api::CSP_SAME_ORIGIN_FRAME;
+use crate::audit::ClientGone;
 use crate::auth::tokens::{RestoreDownload, Scoped};
 use crate::browse::tree::{
     decode_items, decode_paths, read_error, reader, require_items_exist, snapshot_repository,
@@ -338,6 +339,7 @@ async fn finish(state: &AppState, id: &str, sent: u64, error_code: Option<&str>)
 async fn download_archive(
     State(state): State<AppState>,
     _auth: Scoped<RestoreDownload>,
+    Extension(ClientGone(gone)): Extension<ClientGone>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let repository_id: Option<String> =
@@ -356,10 +358,11 @@ async fn download_archive(
                 .into(),
         ));
     }
-    // The server drops this future when the client leaves or `TimeoutLayer`
-    // fires. In its own task the claim always ends in `finish` or the streaming
-    // thread, and the signal still stops a start that waits on slow storage.
-    let cancelled = CancellationToken::new();
+    // The route is recorded, so a client that leaves does not drop this future,
+    // while `TimeoutLayer` still does. In its own task the claim always ends in
+    // `finish` or the streaming thread, and either signal stops a start that
+    // waits on slow storage.
+    let cancelled = gone.child_token();
     let _cancel_on_drop = cancelled.clone().drop_guard();
     tokio::spawn(claim_and_start(state, id, cancelled))
         .await
@@ -443,6 +446,20 @@ async fn start(state: &AppState, id: &str) -> Result<Response, ApiError> {
 
     let mut source = reader(state, &repository_id).await.map_err(read_error)?;
     source.list_dir(&snapshot, &[]).await.map_err(read_error)?;
+
+    // Before the first byte can leave, and never cleared: it says the client may
+    // have got something. The last step that can fail.
+    let marked =
+        sqlx::query("UPDATE downloads SET sent_at = $1 WHERE id = $2 AND state = 'running'")
+            .bind(now_ms())
+            .bind(id)
+            .execute(&state.db.pool)
+            .await?;
+    if marked.rows_affected() != 1 {
+        return Err(ApiError::Conflict(
+            "The download was stopped before it began.".into(),
+        ));
+    }
 
     let (tx, rx) = mpsc::channel(BACKLOG);
     let handle = Handle::current();

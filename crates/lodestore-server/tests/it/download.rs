@@ -14,7 +14,7 @@ use lodestore_format::store::LocalFsStore;
 use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_server::auth::session_janitor;
 use lodestore_server::catalog::ingest_snapshot;
-use lodestore_server::db::now_ms;
+use lodestore_server::db::{Dialect, now_ms};
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation, create_repository};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -641,6 +641,75 @@ async fn download_validation() {
             .try_get("n")
             .unwrap();
         assert_eq!(rows, 0);
+        ts.stop().await;
+    }
+}
+
+async fn sent_at(ts: &TestServer, id: &str) -> Option<i64> {
+    sqlx::query_scalar("SELECT sent_at FROM downloads WHERE id = $1")
+        .bind(id)
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_started_stream_is_marked() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let api = ts.api().await;
+        let seeded = seed(&ts, 8 * MIB).await;
+
+        // Served in full: an answered client has not left.
+        let created = create(&api, &seeded, &["big.bin"], "tar_gz").await;
+        let id = created["id"].as_str().unwrap();
+        assert_eq!(sent_at(&ts, id).await, None, "[{name}]");
+        let response = api.get(created["url"].as_str().unwrap()).await;
+        assert_eq!(response.status(), 200, "[{name}]");
+        assert!(sent_at(&ts, id).await.is_some(), "[{name}]");
+        response.bytes().await.unwrap();
+        wait_state(&ts, id, "succeeded").await;
+
+        // The storage does not open the snapshot.
+        let missing = "0".repeat(64);
+        insert_download(
+            &ts,
+            "d-gone",
+            &seeded.repo,
+            &missing,
+            "pending",
+            (now_ms(), None),
+        )
+        .await;
+        let response = api.get("/api/v1/downloads/d-gone/archive").await;
+        assert!(!response.status().is_success(), "[{name}]");
+        assert_eq!(sent_at(&ts, "d-gone").await, None, "[{name}]");
+
+        // `reap_stale` closes the row before the stream begins.
+        let reap = match ts.state().db.dialect {
+            Dialect::Sqlite => {
+                "CREATE TRIGGER reap AFTER UPDATE OF state ON downloads \
+                 WHEN NEW.state = 'running' BEGIN \
+                 UPDATE downloads SET state = 'interrupted' WHERE id = NEW.id; END"
+            }
+            Dialect::Postgres => {
+                "CREATE FUNCTION reap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 IF NEW.state = 'running' THEN NEW.state := 'interrupted'; END IF; \
+                 RETURN NEW; END $$; \
+                 CREATE TRIGGER reap BEFORE UPDATE ON downloads FOR EACH ROW \
+                 EXECUTE FUNCTION reap()"
+            }
+        };
+        sqlx::raw_sql(reap)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let created = create(&api, &seeded, &["b.txt"], "tar_gz").await;
+        let id = created["id"].as_str().unwrap();
+        let response = api.get(created["url"].as_str().unwrap()).await;
+        assert_eq!(response.status(), 409, "[{name}]");
+        assert_eq!(sent_at(&ts, id).await, None, "[{name}]");
         ts.stop().await;
     }
 }
