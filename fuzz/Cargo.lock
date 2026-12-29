@@ -1951,6 +1951,7 @@ dependencies = [
  "chacha20poly1305",
  "data-encoding",
  "fastcdc",
+ "futures-util",
  "getrandom 0.4.3",
  "hpke",
  "http",

@@ -10,19 +10,22 @@
 //! happens later.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, Read};
 use std::time::Duration;
 
 use data_encoding::HEXLOWER;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use super::anchor::{Anchor, AnchorSet, Versions};
 use super::{
-    ACKNOWLEDGE_GAP, Actor, Detail, EXPIRED, Envelope, ExportHeader, Record, SERVICE_ACTIONS, Seal,
-    SealKey, Text, is_sealed, is_service, record_hash,
+    ACKNOWLEDGE_GAP, Actor, Detail, EXPIRED, Envelope, ExportHeader, MAX_HEADER, MAX_LINE, Record,
+    SERVICE_ACTIONS, Seal, SealKey, Text, export_line, is_sealed, is_service, record_hash,
 };
 use crate::crypto::{
     CTX_AUDIT_BREAK, CTX_AUDIT_PROBLEM, CTX_AUDIT_UNSEALED, audit_digest, finish_audit_digest,
 };
+use crate::error::Error;
 
 /// The most breaks and records without a seal that are remembered together.
 /// With more, the answer is always a mismatch: what was not remembered was not
@@ -1176,10 +1179,8 @@ impl Verifier {
                 }
             }
         }
-        let mut problems: Vec<Problem> = runs
-            .iter()
-            .map(|run| self.of_run(run, head_seq))
-            .collect();
+        let mut problems: Vec<Problem> =
+            runs.iter().map(|run| self.of_run(run, head_seq)).collect();
         problems.extend(self.of_outside(&below, |seq| seq < 1));
         problems.extend(self.of_outside(&past, |seq| seq > head_seq));
         problems
@@ -1433,4 +1434,210 @@ pub fn outcome(report: &Report, stores: &[StoreView], now: i64) -> (Outcome, Vec
         (true, true) => (Outcome::Acknowledged, Vec::new()),
         (true, false) => (Outcome::Ok, Vec::new()),
     }
+}
+
+/// Why a file gives no answer about a log. Lines are counted from the header.
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    /// Not an export of all records: a filtered selection has no header and no
+    /// hashes.
+    #[error("not an export of all records, so it cannot be checked")]
+    NotCheckable,
+    #[error("the file is not complete, line {line}: {why}")]
+    Incomplete { line: u64, why: &'static str },
+    #[error("the file is damaged, line {line}: {why}")]
+    Malformed { line: u64, why: &'static str },
+    #[error("the file was made by a newer version")]
+    NewerVersion,
+    #[error("cannot read the file: {0}")]
+    Read(#[from] std::io::Error),
+}
+
+/// What a whole file says.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    pub header: ExportHeader,
+    pub report: Report,
+    /// The end of the period, else the time of the last line.
+    pub at: i64,
+}
+
+impl Checked {
+    /// The time to ask [`outcome`] with, on a machine whose clock says
+    /// `machine`.
+    pub fn now(&self, machine: i64) -> i64 {
+        self.at.min(machine)
+    }
+}
+
+/// The next line without its line feed, never more than `max` bytes of it in
+/// memory; `false` at the end of the file.
+fn next_line(
+    reader: &mut impl BufRead,
+    buffer: &mut Vec<u8>,
+    max: usize,
+    line: u64,
+) -> Result<bool, FileError> {
+    buffer.clear();
+    Read::take(reader, max as u64 + 1).read_until(b'\n', buffer)?;
+    if buffer.is_empty() {
+        return Ok(false);
+    }
+    if buffer.last() == Some(&b'\n') {
+        buffer.pop();
+        return Ok(true);
+    }
+    Err(if buffer.len() > max {
+        FileError::Malformed {
+            line,
+            why: "the line is too long",
+        }
+    } else {
+        FileError::Incomplete {
+            line,
+            why: "the last line is cut",
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct FileLine<'a> {
+    hash: String,
+    #[serde(default)]
+    seals: Vec<Seal>,
+    #[serde(borrow)]
+    record: &'a RawValue,
+}
+
+/// A line of an export, byte for byte as [`export_line`] writes it.
+fn file_line(text: &[u8], line: u64) -> Result<(FileLine<'_>, Envelope), FileError> {
+    let malformed = |why| FileError::Malformed { line, why };
+    let text = std::str::from_utf8(text).map_err(|_| malformed("not text"))?;
+    if text.len() > MAX_LINE {
+        return Err(malformed("the line is too long"));
+    }
+    let parsed: FileLine =
+        serde_json::from_str(text).map_err(|_| malformed("not a line of an export"))?;
+    let body = parsed.record.get();
+    if export_line(&parsed.hash, &parsed.seals, body) != text {
+        return Err(malformed("not written by an export"));
+    }
+    match Envelope::parse(body) {
+        Ok(envelope) => Ok((parsed, envelope)),
+        Err(Error::UnsupportedVersion { .. }) => Err(FileError::NewerVersion),
+        Err(_) => Err(malformed("not a record")),
+    }
+}
+
+/// Reads an export of all records and checks it against `anchors` of any log,
+/// with the keys of the repositories. A start that nothing accounts for and a
+/// broken chain are problems of the report; a file that does not hold what its
+/// header says is an error.
+pub fn verify_export(
+    mut reader: impl BufRead,
+    anchors: Vec<Anchor>,
+    keys: Vec<SealKey>,
+) -> Result<Checked, FileError> {
+    const HEADER: &[u8] = br#"{"lodestore_audit":"#;
+    let mut buffer = Vec::new();
+    let read = next_line(&mut reader, &mut buffer, MAX_HEADER, 1);
+    match read {
+        Ok(true) => {}
+        Err(FileError::Read(error)) => return Err(error.into()),
+        Err(error) if buffer.starts_with(HEADER) => return Err(error),
+        Ok(false) | Err(_) => return Err(FileError::NotCheckable),
+    }
+    let text = std::str::from_utf8(&buffer).map_err(|_| FileError::NotCheckable)?;
+    let header = ExportHeader::parse(text).map_err(|error| match error {
+        Error::UnsupportedVersion { .. } => FileError::NewerVersion,
+        _ => FileError::NotCheckable,
+    })?;
+
+    let malformed = |line, why| FileError::Malformed { line, why };
+    let incomplete = |line, why| FileError::Incomplete { line, why };
+    match header.after {
+        Some(_) if header.from.is_some() || header.to.is_some() => {
+            return Err(malformed(1, "both a period and a number"));
+        }
+        None if header.to.is_none() => return Err(malformed(1, "the period has no end")),
+        _ => {}
+    }
+    let mut verifier =
+        Verifier::for_file(&header, anchors, keys).ok_or(malformed(1, "no log is named"))?;
+
+    let mut line = 1;
+    // The numbers of the first and the last line, the time of the last one and
+    // the numbers inside the period.
+    let mut first = None;
+    let mut last: Option<(u64, i64)> = None;
+    let mut inside: Option<(u64, u64)> = None;
+    while next_line(&mut reader, &mut buffer, MAX_LINE, line + 1)? {
+        line += 1;
+        let (parsed, envelope) = file_line(&buffer, line)?;
+        let (seq, at) = (envelope.seq, envelope.at);
+        if last.is_some_and(|(before, _)| seq <= before) {
+            return Err(malformed(line, "the numbers do not grow"));
+        }
+        if seq > header.through {
+            return Err(malformed(line, "a line after the one the file ends at"));
+        }
+        let number = i64::try_from(seq).map_err(|_| malformed(line, "not a record number"))?;
+        verifier.push(number, &parsed.hash, parsed.record.get(), &parsed.seals);
+        first.get_or_insert(seq);
+        last = Some((seq, at));
+        if header.after.is_none()
+            && header.from.is_none_or(|from| at >= from)
+            && header.to.is_some_and(|to| at < to)
+        {
+            let (low, high) = inside.unwrap_or((seq, seq));
+            inside = Some((low.min(seq), high.max(seq)));
+        }
+    }
+    let (Some(first), Some((last, last_at))) = (first, last) else {
+        return Err(incomplete(line, "no records"));
+    };
+    if last != header.through {
+        return Err(incomplete(line, "the file ends before its header says"));
+    }
+    let expected = match header.after {
+        None => {
+            if header.to.is_some_and(|to| last_at < to) {
+                return Err(incomplete(line, "the end of the period is missing"));
+            }
+            (inside.map(|i| i.0), inside.map(|i| i.1))
+        }
+        Some(after) => {
+            if after > first {
+                return Err(incomplete(2, "the file starts before the number asked for"));
+            }
+            let start = if first == after {
+                after.saturating_add(1)
+            } else {
+                first
+            };
+            match start < header.through {
+                true => (Some(start), Some(header.through - 1)),
+                false => (None, None),
+            }
+        }
+    };
+    if (header.first, header.last) != expected {
+        return Err(incomplete(
+            1,
+            "the lines do not hold the records the header names",
+        ));
+    }
+    for service in &header.service {
+        let (parsed, _) = file_line(service.as_bytes(), 1)?;
+        let body = parsed.record.get();
+        if parse_hash(&parsed.hash) != Some(record_hash(body.as_bytes())) {
+            return Err(malformed(1, "a service line does not have its hash"));
+        }
+        verifier.service(body, &parsed.seals);
+    }
+    Ok(Checked {
+        report: verifier.finish(None),
+        at: header.to.unwrap_or(last_at),
+        header,
+    })
 }

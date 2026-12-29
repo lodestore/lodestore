@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
-use lodestore_format::audit::verify::Verifier;
 use lodestore_format::Error;
+use lodestore_format::audit::verify::Verifier;
 use lodestore_format::audit::{
     Actor, ActorKind, Change, Detail, Envelope, ExportHeader, Follow, GENESIS, MAX_BODY,
     MAX_CHANGES, MAX_DETAILS, MAX_HEADER, Object, Outcome, Owner, Record, RecordKind, Scalar, Seal,

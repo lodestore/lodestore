@@ -7,16 +7,17 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::{BufReader, Cursor, Read};
 
 use data_encoding::HEXLOWER;
-use lodestore_format::audit::anchor::{Anchor, stays, AnchorSet};
+use lodestore_format::audit::anchor::{Anchor, AnchorSet, stays};
 use lodestore_format::audit::verify::{
-    Acknowledgement, Gap, Outcome, Problem, ProblemKind, Reason, Report, StoreView, Verifier,
-    break_id, outcome, problem_id, unsealed_id,
+    Acknowledgement, Checked, FileError, Gap, Outcome, Problem, ProblemKind, Reason, Report,
+    StoreView, Verifier, break_id, outcome, problem_id, unsealed_id, verify_export,
 };
 use lodestore_format::audit::{
-    ACKNOWLEDGE_GAP, CHANGE_RETENTION, Detail, EXPIRED, GENESIS, Outcome as Done, Record,
-    RecordKind, Seal, SealKey, is_sealed, record_hash, seal,
+    ACKNOWLEDGE_GAP, CHANGE_RETENTION, Detail, EXPIRED, ExportHeader, GENESIS, Outcome as Done,
+    Record, RecordKind, Seal, SealKey, export_line, is_sealed, record_hash, seal,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -163,7 +164,10 @@ impl World {
         let mut record = event(EXPIRED);
         record.details = BTreeMap::from([
             ("through_seq".into(), last.seq.into()),
-            ("through_hash".into(), HEXLOWER.encode(&last.digest()).into()),
+            (
+                "through_hash".into(),
+                HEXLOWER.encode(&last.digest()).into(),
+            ),
         ]);
         record
     }
@@ -177,8 +181,7 @@ impl World {
         let record = self.expired(n);
         for row in self.rows.drain(..n) {
             let record = Record::parse(&row.body).unwrap();
-            self.accepted
-                .extend(Acknowledgement::from_record(&record));
+            self.accepted.extend(Acknowledgement::from_record(&record));
         }
         self.append(record);
     }
@@ -236,10 +239,7 @@ impl World {
     fn rechain(&mut self, from: usize) {
         let mut prev = match from.checked_sub(1) {
             Some(before) => (self.rows[before].seq, self.rows[before].hash.clone()),
-            None => (
-                self.rows[0].seq - 1,
-                self.rows[0].record().prev.clone(),
-            ),
+            None => (self.rows[0].seq - 1, self.rows[0].record().prev.clone()),
         };
         for row in &mut self.rows[from..] {
             let mut record = row.record();
@@ -462,30 +462,27 @@ fn tampering_below_an_anchor_is_found() {
         ..Config::default()
     });
     runner
-        .run(
-            &(steps(), any::<prop::sample::Index>()),
-            |(steps, at)| {
-                let mut base = honest(&steps);
-                base.append_many(4);
-                base.anchor();
-                for edit in EDITS {
-                    let mut world = base.clone();
-                    tamper(&mut world, edit, at);
-                    let report = world.report();
-                    let answer = outcome(&report, &[world.view()], world.now).0;
-                    prop_assert_eq!(
-                        answer,
-                        Outcome::Mismatch,
-                        "{:?} at {} of {}",
-                        edit,
-                        at.index(base.rows.len()),
-                        base.rows.len()
-                    );
-                    *seen.borrow_mut().entry(edit).or_insert(0) += 1;
-                }
-                Ok(())
-            },
-        )
+        .run(&(steps(), any::<prop::sample::Index>()), |(steps, at)| {
+            let mut base = honest(&steps);
+            base.append_many(4);
+            base.anchor();
+            for edit in EDITS {
+                let mut world = base.clone();
+                tamper(&mut world, edit, at);
+                let report = world.report();
+                let answer = outcome(&report, &[world.view()], world.now).0;
+                prop_assert_eq!(
+                    answer,
+                    Outcome::Mismatch,
+                    "{:?} at {} of {}",
+                    edit,
+                    at.index(base.rows.len()),
+                    base.rows.len()
+                );
+                *seen.borrow_mut().entry(edit).or_insert(0) += 1;
+            }
+            Ok(())
+        })
         .unwrap();
     let seen = seen.into_inner();
     assert_eq!(seen.len(), EDITS.len());
@@ -678,7 +675,11 @@ fn nothing_confirmed_is_never_ok() {
     }
     // Every reason an outsider can be given; the other two are the server's own.
     assert_eq!(seen.len(), 8, "{seen:?}");
-    assert!(seen.iter().all(|&(r, n)| n >= 10 || r == Reason::NoRepository), "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|&(r, n)| n >= 10 || r == Reason::NoRepository),
+        "{seen:?}"
+    );
 
     // Without versions a repository still confirms.
     let set = AnchorSet {
@@ -695,8 +696,14 @@ fn nothing_confirmed_is_never_ok() {
     assert_eq!(world.outcome(), Outcome::Ok);
     let behind = (Outcome::Unconfirmed, vec![Reason::Behind]);
     let report = world.report();
-    assert_eq!(outcome(&report, &[world.view()], world.now + 3 * HOUR), behind);
-    assert_eq!(outcome(&report, &[world.view()], world.now - 3 * HOUR), behind);
+    assert_eq!(
+        outcome(&report, &[world.view()], world.now + 3 * HOUR),
+        behind
+    );
+    assert_eq!(
+        outcome(&report, &[world.view()], world.now - 3 * HOUR),
+        behind
+    );
     // An empty log is confirmed by nothing.
     let empty = World::new();
     assert_eq!(
@@ -799,21 +806,10 @@ fn damaged_records_are_named() {
         for &i in rows {
             world.rows[i - 1].body.push(' ');
         }
-        world
-            .report()
-            .problems
-            .iter()
-            .map(span)
-            .collect::<Vec<_>>()
+        world.report().problems.iter().map(span).collect::<Vec<_>>()
     };
-    let changed = |from: i64, to: i64| {
-        (
-            ProblemKind::Changed,
-            from,
-            to,
-            Some((to - from + 1) as u64),
-        )
-    };
+    let changed =
+        |from: i64, to: i64| (ProblemKind::Changed, from, to, Some((to - from + 1) as u64));
     assert_eq!(damaged(&[7]), [changed(7, 7)]);
     assert_eq!(damaged(&[7, 8, 9, 10, 11]), [changed(7, 11)]);
     assert_eq!(
@@ -884,7 +880,10 @@ fn too_many_breaks_never_close() {
     let report = limited(&world);
     assert_eq!(report.problems, []);
     assert!(report.more && report.overflow);
-    assert_eq!(outcome(&report, &[world.view()], world.now).0, Outcome::Mismatch);
+    assert_eq!(
+        outcome(&report, &[world.view()], world.now).0,
+        Outcome::Mismatch
+    );
 
     let mut world = damaged(10);
     let report = limited(&world);
@@ -914,7 +913,10 @@ fn too_many_breaks_never_close() {
     world.accepted = acknowledging(&world, &report.problems);
     let report = marked(&world, 15);
     assert_eq!(report.problems, []);
-    assert_eq!(outcome(&report, &[world.view()], world.now).0, Outcome::Mismatch);
+    assert_eq!(
+        outcome(&report, &[world.view()], world.now).0,
+        Outcome::Mismatch
+    );
     let report = marked(&world, 10);
     assert!(!report.overflow);
     assert_eq!(
@@ -1502,4 +1504,494 @@ fn an_acknowledgement_names_its_kind() {
     let report = world.report();
     assert_eq!(report.problems, []);
     assert_eq!(report.acknowledged[0].gap.kind, "eaten");
+}
+
+/// The line of an export that holds `row`.
+fn line(row: &Row) -> String {
+    export_line(&row.hash, &row.seals, &row.body)
+}
+
+/// What the server writes for a period or for the records after a number: the
+/// last row of `world` is the record of the export itself.
+fn export(
+    world: &World,
+    from: Option<i64>,
+    to: Option<i64>,
+    after: Option<u64>,
+) -> (ExportHeader, Vec<Row>) {
+    let rows = &world.rows;
+    let upto = rows.last().unwrap();
+    let log_first = rows[0].seq;
+    let at = |row: &Row| row.record().at;
+    let mut header = ExportHeader {
+        lodestore_audit: 1,
+        log: HEXLOWER.encode(&world.log),
+        ..ExportHeader::default()
+    };
+    let (start, through) = match after {
+        Some(after) => {
+            header.after = Some(after);
+            (i64::try_from(after).unwrap().max(log_first), upto.seq)
+        }
+        None => {
+            let to = to.map_or(at(upto), |to| to.min(at(upto)));
+            (header.from, header.to) = (from, Some(to));
+            let inside: Vec<i64> = rows
+                .iter()
+                .filter(|r| from.is_none_or(|from| at(r) >= from) && at(r) < to)
+                .map(|r| r.seq)
+                .collect();
+            let first_inside = inside.first().copied().unwrap_or(upto.seq + 1);
+            let before = from.and_then(|from| {
+                rows.iter()
+                    .filter(|r| r.seq < first_inside && at(r) < from)
+                    .map(|r| r.seq)
+                    .max()
+            });
+            let start = before.unwrap_or(log_first);
+            let last_inside = inside.last().copied().unwrap_or(0);
+            let end = rows
+                .iter()
+                .find(|r| at(r) >= to && r.seq >= start && r.seq > last_inside);
+            (start, end.map_or(upto.seq, |r| r.seq))
+        }
+    };
+    if log_first > 1 {
+        let expired = rows.iter().rev().find(|r| r.record().action == EXPIRED);
+        header.service.extend(expired.map(line));
+    }
+    let acks = rows.iter().filter(|r| r.record().action == ACKNOWLEDGE_GAP);
+    header.service.extend(acks.map(line));
+    let lines: Vec<Row> = rows
+        .iter()
+        .filter(|r| r.seq >= start && r.seq <= through)
+        .cloned()
+        .collect();
+    (with_bounds(header, &lines), lines)
+}
+
+/// `header` with the fields that say what `lines` hold.
+fn with_bounds(mut header: ExportHeader, lines: &[Row]) -> ExportHeader {
+    let number = |seq: i64| u64::try_from(seq).unwrap();
+    header.through = lines.last().map_or(header.through, |r| number(r.seq));
+    (header.first, header.last) = match header.after {
+        None => {
+            let inside: Vec<u64> = lines
+                .iter()
+                .filter(|r| {
+                    let at = r.record().at;
+                    header.from.is_none_or(|from| at >= from) && header.to.is_none_or(|to| at < to)
+                })
+                .map(|r| number(r.seq))
+                .collect();
+            (inside.iter().min().copied(), inside.iter().max().copied())
+        }
+        Some(after) => {
+            let first = lines.first().map_or(0, |r| number(r.seq));
+            let start = if first == after { after + 1 } else { first };
+            match start < header.through {
+                true => (Some(start), Some(header.through - 1)),
+                false => (None, None),
+            }
+        }
+    };
+    header
+}
+
+fn text(header: &ExportHeader, lines: &[Row]) -> String {
+    let mut file = header.line().unwrap() + "\n";
+    for row in lines {
+        file.push_str(&line(row));
+        file.push('\n');
+    }
+    file
+}
+
+fn read(world: &World, file: &str) -> Result<Checked, FileError> {
+    verify_export(file.as_bytes(), world.anchors.clone(), world.keys.clone())
+}
+
+/// What `lode` answers for `file`, with the anchors of `world` and a clock far
+/// ahead.
+fn answer(world: &World, file: &str) -> Result<(Outcome, Report), FileError> {
+    let checked = read(world, file)?;
+    let now = checked.now(i64::MAX);
+    let (answer, _) = outcome(&checked.report, &[world.view()], now);
+    Ok((answer, checked.report))
+}
+
+/// The answer for `lines` under a header that was rewritten to fit them.
+fn answer_for(world: &World, header: &ExportHeader, lines: &[Row]) -> Option<Outcome> {
+    let file = text(&with_bounds(header.clone(), lines), lines);
+    answer(world, &file).ok().map(|(answer, _)| answer)
+}
+
+#[derive(Debug, Clone)]
+struct Cuts {
+    forward_only: bool,
+    /// The minutes between records, and whether an anchor follows.
+    steps: Vec<(i64, bool)>,
+    from: Option<(prop::sample::Index, i64)>,
+    to: Option<(prop::sample::Index, i64)>,
+    length: prop::sample::Index,
+    start: prop::sample::Index,
+}
+
+fn cuts() -> impl Strategy<Value = Cuts> {
+    let edge = || proptest::option::of((any::<prop::sample::Index>(), -1..2i64));
+    any::<bool>().prop_flat_map(move |forward_only| {
+        let step = if forward_only { 1..10i64 } else { -5..10i64 };
+        (
+            prop::collection::vec((step, any::<bool>()), 1..12),
+            edge(),
+            edge(),
+            any::<prop::sample::Index>(),
+            any::<prop::sample::Index>(),
+        )
+            .prop_map(move |(steps, from, to, length, start)| Cuts {
+                forward_only,
+                steps,
+                from,
+                to,
+                length,
+                start,
+            })
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn a_cut_file_is_not_complete(case in cuts()) {
+        let mut world = World::new();
+        let mut times = Vec::new();
+        for &(step, anchor) in &case.steps {
+            world.now += step * 60_000;
+            world.append_many(1);
+            times.push(world.now);
+            if anchor {
+                world.anchor();
+            }
+        }
+        world.now += 60_000;
+        world.append(event("audit.export"));
+        let edge = |edge: &Option<(prop::sample::Index, i64)>| {
+            edge.as_ref()
+                .map(|(index, offset)| times[index.index(times.len())] + offset)
+        };
+        let (mut from, mut to) = (edge(&case.from), edge(&case.to));
+        if from.zip(to).is_some_and(|(from, to)| from > to) {
+            std::mem::swap(&mut from, &mut to);
+        }
+        let (header, lines) = export(&world, from, to, None);
+        let file = text(&header, &lines);
+        let (whole, report) = answer(&world, &file).unwrap();
+        // A clock that went back can date an anchor of records past the file
+        // before the end of the period: it is then read as naming lost ones.
+        let past = lines.last().unwrap().seq;
+        let dated_back = world
+            .anchors
+            .iter()
+            .any(|a| a.seq > past && header.to.is_some_and(|to| a.created < to));
+        if dated_back {
+            prop_assert!(!case.forward_only, "{file}");
+            prop_assert_eq!(whole, Outcome::Mismatch, "{}", file);
+        } else {
+            prop_assert_eq!(&report.problems, &vec![], "{}", file);
+            prop_assert!(matches!(whole, Outcome::Ok | Outcome::Unconfirmed));
+        }
+
+        let len = lines.len();
+        if len >= 2 {
+            let n = 1 + case.length.index(len - 1);
+            // From the start.
+            let kept = &lines[n..];
+            if matches!(answer_for(&world, &header, kept), Some(Outcome::Ok)) {
+                prop_assert!(!case.forward_only, "a cut start is accepted: {file}");
+                let at = kept[0].record().at;
+                prop_assert!(header.from.is_some_and(|from| at < from), "{file}");
+            }
+            // From the end.
+            let kept = &lines[..len - n];
+            let got = answer_for(&world, &header, kept);
+            let last = kept.last().unwrap();
+            if matches!(got, Some(Outcome::Ok)) {
+                prop_assert!(!case.forward_only, "a cut end is accepted: {file}");
+                prop_assert!(header.to.is_some_and(|to| last.record().at >= to));
+            }
+            // An anchor made before the end of the period names what was cut.
+            let named = world
+                .anchors
+                .iter()
+                .any(|a| a.seq > last.seq && header.to.is_some_and(|to| a.created < to));
+            if named && got.is_some() {
+                prop_assert_eq!(got, Some(Outcome::Mismatch), "{}", file);
+            }
+        }
+        // From the middle: the chain breaks whatever the clock did.
+        if len > 2 {
+            let start = 1 + case.start.index(len - 2);
+            let end = start + 1 + case.length.index(len - 1 - start);
+            let kept: Vec<Row> = lines[..start].iter().chain(&lines[end..]).cloned().collect();
+            prop_assert_eq!(answer_for(&world, &header, &kept), Some(Outcome::Mismatch));
+        }
+
+        // By number, whole and with its start cut.
+        let after = 1 + case.start.index(world.rows.len() - 1) as u64;
+        let (header, lines) = export(&world, None, None, Some(after));
+        let (_, report) = answer(&world, &text(&header, &lines)).unwrap();
+        prop_assert_eq!(&report.problems, &vec![]);
+        if lines.len() >= 2 {
+            let n = 1 + case.length.index(lines.len() - 1);
+            prop_assert_eq!(
+                answer_for(&world, &header, &lines[n..]),
+                Some(Outcome::Mismatch)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_that_does_not_hold_what_it_says_is_refused() {
+    let mut world = World::with(6);
+    world.anchor();
+    world.append(event("audit.export"));
+    let (header, lines) = export(&world, None, None, None);
+    let good = text(&header, &lines);
+    let of = |file: &str| read(&world, file).map(|_| ()).unwrap_err();
+    assert_eq!(answer(&world, &good).unwrap().0, Outcome::Ok);
+
+    let third = line(&lines[2]);
+    for changed in [
+        format!(" {third}"),
+        third.replacen(r#"{"hash""#, r#"{ "hash""#, 1),
+        third.replacen(r#""record":"#, r#""more":1,"record":"#, 1),
+        "not a line".into(),
+    ] {
+        let file = good.replacen(&third, &changed, 1);
+        assert!(
+            matches!(of(&file), FileError::Malformed { line: 4, .. }),
+            "{changed}"
+        );
+    }
+    // A line that does not have the hash of its body is for the check.
+    let mut other = lines.clone();
+    other[2].hash = "0f".repeat(32);
+    assert_eq!(
+        answer(&world, &text(&header, &other)).unwrap().0,
+        Outcome::Mismatch
+    );
+
+    let extra = format!("{good}{}\n", line(&lines[0]));
+    assert!(matches!(of(&extra), FileError::Malformed { .. }), "{extra}");
+    let mut short = header.clone();
+    short.through -= 1;
+    assert!(matches!(
+        of(&text(&short, &lines)),
+        FileError::Malformed { line: 8, .. }
+    ));
+    let cut = text(&header, &lines[..lines.len() - 1]);
+    assert!(matches!(of(&cut), FileError::Incomplete { line: 7, .. }));
+    assert!(matches!(
+        of(&good[..good.len() - 3]),
+        FileError::Incomplete { line: 8, .. }
+    ));
+    assert!(matches!(
+        of(&text(&header, &[])),
+        FileError::Incomplete { line: 1, .. }
+    ));
+    let mut wrong = header.clone();
+    wrong.first = Some(2);
+    assert!(matches!(
+        of(&text(&wrong, &lines)),
+        FileError::Incomplete { line: 1, .. }
+    ));
+    let mut open = header.clone();
+    open.to = None;
+    assert!(matches!(
+        of(&text(&open, &lines)),
+        FileError::Malformed { line: 1, .. }
+    ));
+
+    let body = &lines[0].body;
+    for file in [
+        "".to_string(),
+        "time,actor,action\n".to_string(),
+        "{\"some\":\"json\"}\n".to_string(),
+        // A filtered selection: records and no header.
+        format!("{body}\n{body}\n"),
+    ] {
+        assert!(matches!(of(&file), FileError::NotCheckable), "{file}");
+    }
+    let newer_header = good.replacen(r#""lodestore_audit":1"#, r#""lodestore_audit":2"#, 1);
+    assert!(matches!(of(&newer_header), FileError::NewerVersion));
+    let newer_record = good.replacen(&third, &third.replacen(r#""v":1"#, r#""v":2"#, 1), 1);
+    assert!(matches!(of(&newer_record), FileError::NewerVersion));
+
+    // A line without an end costs no more than its limit.
+    let endless = |start: &str| {
+        let reader = BufReader::new(Cursor::new(start.to_string()).chain(std::io::repeat(b'a')));
+        verify_export(reader, Vec::new(), Vec::new()).map(|_| ())
+    };
+    assert!(matches!(
+        endless(&good[..good.len() - 1]),
+        Err(FileError::Malformed { line: 8, .. })
+    ));
+    assert!(matches!(
+        endless(r#"{"lodestore_audit":1,"log":""#),
+        Err(FileError::Malformed { line: 1, .. })
+    ));
+    assert!(matches!(endless(""), Err(FileError::NotCheckable)));
+
+    // A service line that does not read, or does not have its hash.
+    let mut service = header.clone();
+    service.service = vec!["{}".into()];
+    assert!(matches!(
+        of(&text(&service, &lines)),
+        FileError::Malformed { line: 1, .. }
+    ));
+    let mut row = lines[0].clone();
+    row.hash = "0f".repeat(32);
+    service.service = vec![line(&row)];
+    assert!(matches!(
+        of(&text(&service, &lines)),
+        FileError::Malformed { line: 1, .. }
+    ));
+}
+
+/// A whole export of a log with an acknowledged gap, and what reads it.
+fn acknowledged() -> (World, ExportHeader, Vec<Row>) {
+    let mut world = World::with(8);
+    world.anchor();
+    world.rows.drain(3..5);
+    let problems = world.report().problems;
+    world.acknowledge(&problems);
+    world.anchor();
+    world.append(event("audit.export"));
+    let (header, lines) = export(&world, None, None, None);
+    (world, header, lines)
+}
+
+pub(crate) fn file_vector() -> Value {
+    let (world, header, lines) = acknowledged();
+    let key = &world.keys[0];
+    let anchors: Vec<String> = world
+        .anchors
+        .iter()
+        .map(|a| a.key(&key.k_srv, &key.repo_id).unwrap())
+        .collect();
+    json!({
+        "repo_id": HEXLOWER.encode(&key.repo_id),
+        "k_srv": HEXLOWER.encode(&*key.k_srv),
+        "anchors": anchors,
+        "file": HEXLOWER.encode(text(&header, &lines).as_bytes()),
+        "outcome": "acknowledged",
+    })
+}
+
+#[test]
+fn an_acknowledged_file_is_not_complete() {
+    let vector = committed()["acknowledged_file"].clone();
+    assert_eq!(vector, file_vector());
+    let (world, header, lines) = acknowledged();
+    let file = HEXLOWER
+        .decode(vector["file"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let file = String::from_utf8(file).unwrap();
+    let (got, report) = answer(&world, &file).unwrap();
+    assert_eq!(got, Outcome::Acknowledged);
+    assert_eq!(report.acknowledged.len(), 1);
+    assert_eq!(report.problems, []);
+
+    // The same numbers are missing without the acknowledgement: also from the
+    // lines, where its record is one of them.
+    let without: Vec<Row> = lines
+        .iter()
+        .filter(|r| r.record().action != ACKNOWLEDGE_GAP)
+        .cloned()
+        .collect();
+    let mut bare = header.clone();
+    bare.service = Vec::new();
+    let ack_row = lines
+        .iter()
+        .position(|r| r.record().action == ACKNOWLEDGE_GAP);
+    let mut past = lines.clone();
+    past.remove(ack_row.unwrap());
+    for file in [
+        text(&with_bounds(bare.clone(), &without), &without),
+        text(&with_bounds(bare.clone(), &past), &past),
+    ] {
+        assert_eq!(answer(&world, &file).unwrap().0, Outcome::Mismatch);
+    }
+
+    // A service line of an action this version does not know changes nothing.
+    let mut extended = header.clone();
+    let mut strange = world.clone();
+    strange.append(event("audit.something_new"));
+    extended.service.push(line(strange.rows.last().unwrap()));
+    assert_eq!(
+        answer(&world, &text(&extended, &lines)).unwrap().0,
+        Outcome::Acknowledged
+    );
+
+    // An acknowledgement written into another log forgives nothing here.
+    let mut foreign = World::new();
+    foreign.log = [0xab; 16];
+    let mut record = event(ACKNOWLEDGE_GAP);
+    record.details = report.acknowledged[0].gap.details();
+    foreign.append(record);
+    bare.service = vec![line(&foreign.rows[0])];
+    let (got, report) = answer(&world, &text(&with_bounds(bare, &past), &past)).unwrap();
+    assert_eq!((got, report.acknowledged.len()), (Outcome::Mismatch, 0));
+}
+
+#[test]
+fn a_file_tells_of_other_logs_and_of_what_came_after() {
+    let mut world = World::new();
+    let mut times = Vec::new();
+    for _ in 0..8 {
+        world.now += 24 * HOUR;
+        world.append_many(1);
+        times.push(world.now);
+        world.anchor();
+    }
+    world.now += 24 * HOUR;
+    world.append(event("audit.export"));
+    let old = Anchor {
+        log: [0xcd; 16],
+        seq: 40,
+        created: times[0],
+        hash: [3; 32],
+    };
+    world.anchors.push(old);
+
+    // From record 1: the other log concerns the file.
+    let (header, lines) = export(&world, None, None, None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!(got, Outcome::Mismatch);
+    assert_eq!(one(&report).kind, ProblemKind::OtherLog);
+    // A later period: the other log ended before it.
+    let (header, lines) = export(&world, Some(times[3]), Some(times[5]), None);
+    let (got, report) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!(got, Outcome::Ok);
+    assert_eq!(report.earlier_logs.len(), 1);
+    assert_eq!(report.earlier_logs[0].last, 40);
+    // Anchors beyond the end of the file are only told of.
+    assert_eq!(report.later.map(|a| a.seq), Some(8));
+
+    // A period taken further than its first neighbour, up to an anchor.
+    world.anchors.retain(|a| a.log == LOG && a.seq >= 7);
+    let longer: Vec<Row> = world
+        .rows
+        .iter()
+        .filter(|r| r.seq >= lines[0].seq && r.seq <= 7)
+        .cloned()
+        .collect();
+    let file = text(&with_bounds(header.clone(), &longer), &longer);
+    let (got, report) = answer(&world, &file).unwrap();
+    assert_eq!((got, report.confirmed_to), (Outcome::Ok, 7));
+    // Without it no anchor reaches the records of the period.
+    let (got, _) = answer(&world, &text(&header, &lines)).unwrap();
+    assert_eq!(got, Outcome::Unconfirmed);
 }
