@@ -133,7 +133,7 @@ These routes take a session or a token with `audit:read`, which of the roles onl
 | `GET /api/v1/audit/export` | The log as a file, see below. |
 | `GET /api/v1/audit/retention` | `days` (`null` when the record that sets it can't be verified), `problem` (why nothing is deleted), `oldest_at`, `records`, `started_at`. |
 | `GET /api/v1/audit/retention/preview?days=90` | `records` that this period would delete and the time `before` which they are. |
-| `PUT /api/v1/audit/retention` with `{"days": 400}` | `204`. A session with `settings:write` and the CSRF token, not a token. From 90 to 3650, else `422`; a shorter period, or any while the current one is unknown, needs [the password entered again](#entering-the-password-again). `409` `repository_required` when no repository is connected. |
+| `PUT /api/v1/audit/retention` with `{"days": 400}` | `204`. A session with `settings:write` and the CSRF token, not a token. From 90 to 3650, else `422`; a shorter period, or any while the current one is unknown, needs [the password entered again](#entering-the-password-again). `409` `repository_required` when no repository is connected. Setting the period again resumes the deletion only if the record of the period was all that could not be verified, not if the start of the log can no longer be [accounted for](/docs/adr/0011-audit-log/#retention). |
 
 **Filters.** The list and the filtered export take `q` (a text in the actor, address, action, object, code, changes or details, ignoring case), `actor` (the exact id), `group` (`restores`, `deletions`, `policies`, `users`, `hosts`, `repositories`, `settings`, `jobs`, `sign_ins` or `downloads`), `outcome` (`started`, `running`, `done`, `refused`, `failed` or `unknown`), `object_kind`, `object_id`, and `from` and `to` in milliseconds since the Unix epoch, the period `[from, to)`.
 
@@ -143,7 +143,7 @@ These routes take a session or a token with `audit:read`, which of the roles onl
 - `after=N`, instead of a period: every record after number `N`.
 - `scope=filtered`, `format=jsonl` or `csv`: the events that the filters select. This file has no hashes and cannot be checked.
 
-The form of the first two and the rules that tell a complete file from a cut one are in [ADR 0011](/docs/adr/0011-audit-log/#export). There is no command that checks a file yet. A response that ends early, for example because records expired while it was being read, is an error of the transfer: ask again.
+The form of the first two and the rules that tell a complete file from a cut one are in [ADR 0011](/docs/adr/0011-audit-log/#export). There is no command that checks a file yet. A full export (`scope=all`) that ends early, for example because records expired while it was being read, is an error of the transfer: ask again. A filtered export can miss rows that expire while it runs, without an error.
 
 **Other codes.** An action that changes something, an export included, can answer `503` `audit_unavailable` (the server could not record it, so it did not start; `action` names it) and, for a token or a user who is not an `admin`, `429` `rate_limited` with `Retry-After`, see [the limits](/docs/security/threat-model/#audit-log).
 

@@ -31,7 +31,7 @@ The **outcome** is a second record that names the event. A handler that changes 
 
 `failed` and `refused` mean that nothing changed. `unknown` means that the server cannot promise that: the action may have happened in whole or in part, and the code and details say what is known. `started` and `running` are never final.
 
-Two outcomes are `done` although not everything was done: a restore that ended with warnings has the code `warnings`, and a cleanup that Object Lock kept from erasing some versions is `done` with their number.
+Two outcomes are `done` although not everything was done: a restore that ended with warnings has the code `warnings`, and a cleanup that Object Lock kept from erasing some versions is `done` with their number. A cleanup whose deletion was run again, after the server stopped or a delete failed, is `unknown` without numbers, with `gc_incomplete` or the code of the earlier stop: a run counts only what it removes itself.
 
 A sign-in, the setup of the server, a password change, an accepted link, a change of the retention period, a host enrollment, a refusal and `audit.expired` are one record each instead of this pair. Repeats of the same refusal within an hour are folded: the first is written at once, and a later record says how often it came (`count`, from `first_at`).
 
@@ -63,14 +63,14 @@ A record is one JSON object, serialised once. The fields appear in this order; o
 A change has one of three forms:
 
 - `{"field", "was", "now"}`: a value; `was` and `now` are optional.
-- `{"field", "added", "removed", "added_total", "removed_total", "codes"}`: what a list gained and lost. With both totals 0 only the order changed. `codes` is present, and true, for items from a closed set.
+- `{"field", "added", "removed", "added_total", "removed_total", "codes"}`: what a list gained and lost. With both totals 0 only the order changed. `codes` is present, and true, for items that are never cut: those from a closed set and ids, such as those of snapshots.
 - `{"field", "secret": true}`: a secret changed. Neither side of it is written.
 
 A list in `details` is `{"items", "total", "codes"}`.
 
-A string that was not kept whole is `{"part", "bytes", "digest"}`: its start, its length in bytes and the first 32 hex characters of the BLAKE3 of all of it, so that two different values never look the same. A value that is not UTF-8, such as a path, is written this way too.
+A string that was not kept whole is `{"part", "bytes", "digest"}`: its start, its length in bytes and the first 32 hex characters of the BLAKE3 of all of it, so that two different values are very unlikely to look the same by chance. 128 bits do not stop somebody who chooses both values. A value that is not UTF-8, such as a path, is written this way too.
 
-A body is at most 32 KiB, with at most 48 changes and 24 details. A record that would be larger is cut, the whole record at one level, the first of these that fits:
+A body is at most 32 KiB, with at most 48 changes and 24 details. Whatever the size of the record, its writer keeps at most 10 items of a list and 512 bytes of a string, except as said below; if the record still does not fit, it takes the next level for the whole record, the first of these that fits:
 
 | Items kept of a list | Bytes kept of a string, as JSON writes it |
 |---|---|
@@ -79,7 +79,7 @@ A body is at most 32 KiB, with at most 48 changes and 24 details. A record that 
 | 2 | 128 |
 | 0 | 64 |
 
-Numbers, booleans, ids, codes, the address and lists of codes are never cut. A sealed record is never cut at all; one that does not fit is not written.
+Numbers, booleans, ids, codes, the address and lists of codes are never cut. A sealed record is never cut at all; one that does not fit is not written. Cutting is a rule of the writer: a reader does not depend on it.
 
 `v` grows only when the meaning of `v`, `log`, `seq`, `prev`, `at` or of the hash changes. A new field or a new name in one of the lists above leaves it alone. A reader needs only the first five fields to check the chain; it ignores a field it does not know and keeps a name it does not know as it is written.
 
@@ -110,7 +110,7 @@ There are three kinds of export. Each is itself recorded (`audit.export`).
 
 1. Every record of a period, `[from, to)`, as JSON Lines. `to` is never later than the moment of the export.
 2. Every record after a number, as JSON Lines.
-3. The events that a filter selects, as JSON Lines or CSV. **This one cannot be checked**: it has no header and no hashes. A CSV cell that a spreadsheet could run as a formula starts with an apostrophe.
+3. The events that a filter selects, as JSON Lines or CSV. **This one cannot be checked**: it has no header and no hashes. A CSV cell that starts like a formula gets an apostrophe in front. That guards the start of a cell only: a spreadsheet that separates cells with `;` can still start a new one inside a value.
 
 The first two begin with a header line, at most 1 MiB:
 
@@ -140,11 +140,12 @@ A file is complete when:
 4. For a period: `first` and `last` are the lowest and highest numbers with `from <= at < to`. The first line is older than `from`, or is the start of the log. The last line has `at >= to`.
 5. For a fetch by number: the first line is record `after`, or is the start of the log and has a higher number. `first` is `after + 1` in the first case and the number of the first line in the second; `last` is `through - 1`, the last line being the record of the export itself. Both are `null` when there is no such record.
 
-A line is the start of the log if it is record 1 with a `prev` of 64 zeros, or if a `service` line is an `audit.expired` record whose `through_seq` is its number less one and whose `through_hash` is its `prev`.
+A line is the start of the log if it is record 1 with a `prev` of 64 zeros. A later line is, if a `service` line has the hash of its body, has the `log` of the header, is an `audit.expired` record whose `through_seq` is its number less one and whose `through_hash` is its `prev`, and one of its seals verifies with the key of a repository. A reader without such a key cannot tell: it reports that the start is not proven, not that the file is complete.
 
 So a period export holds the neighbours of the period, and an empty period is a header with no `first` and `last` and the two records around it. Limits of these rules:
 
 - They find the edge of a period by the time of a record. A file cut right after a record whose clock had jumped past the end of the period, or right before one that had jumped before its start, is accepted.
+- The hash does not cover the seals, so seals removed from a file go unnoticed, except where the start of the log needs one.
 - A file fetched by number proves nothing past its last line: with lines removed from the end and `through` rewritten it still passes. The next fetch shows the gap.
 - They show that nothing is missing between the lines of the file, not that the records are the ones the server first wrote. Somebody can make up a chain of their own.
 
@@ -154,12 +155,12 @@ There is no command that checks a file yet.
 
 The log is kept for 365 days unless set otherwise, at least 90 and at most 3650. No route deletes a record. The server deletes only from the start of the log, only what is older than the period, once a repository is connected to seal the deletion with.
 
-The period is not a setting. It is read from the body of the latest `audit.change_retention` or `audit.expired` record whose outcome is `done`, and it counts only if the hash, the log and the number of that body match and one of its seals is of a connected repository. If they do not, **nothing is deleted** until an administrator sets the period again; an earlier record is not used instead. A log without such a record has the period of 365 days.
+The period is not a setting. It is read from the body of the latest `audit.change_retention` or `audit.expired` record whose outcome is `done`, and it counts only if the hash, the log and the number of that body match and one of its seals is of a connected repository. If they do not, **nothing is deleted** until an administrator sets the period again; an earlier record is not used instead. That helps only where the period record is all that is wrong: if the record that does not verify is the only one that accounts for where the log starts, because an `audit.expired` lost its seal or the repositories that sealed it are gone, every later pass still fails. A log without such a record has the period of 365 days.
 
 A record has expired if it is older than the start of the current day (UTC) less the period and comes before the first record dated from that boundary to now. A record dated in the future does not stop the rest.
 
-- The server looks once an hour. What has expired is noted first and deleted no sooner than a day later, and only what has expired both times, so that a clock that is wrong for a short while deletes nothing.
-- Before the first deletion the whole log is read and checked from the bodies: hashes, the chain, the number, time and action columns against the bodies, the end against the head, and the start against a sealed `audit.expired`. If anything does not fit, nothing is deleted and the reason is reported.
+- The server looks once an hour. What has expired is noted first and deleted no sooner than a day later, and only what has expired both times, so that a clock that is wrong for a short while deletes nothing. The day is checked against a clock that nobody sets: if the wall clock has run more than an hour further than that one since the last note, what has expired is noted again instead of deleted. That clock starts with the server process, so a step made while the server was stopped is not seen, and it may stand still while the machine sleeps, which puts a deletion off.
+- Before the first deletion the whole log is read and checked from the bodies: hashes, the chain, the number, time and action columns against the bodies, the end against the head, and the start against a sealed `audit.expired`. If anything does not fit, a value of the wrong type included, nothing is deleted and the reason is reported.
 - Deletion goes in batches of at most 10 000 records and 16 MiB of bodies. Each batch and its `audit.expired` record are one transaction, and the records appended meanwhile are checked before it. A period set between two batches counts from the next one.
 
 ## Consequences

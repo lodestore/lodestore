@@ -676,10 +676,10 @@ The server keeps a log of who did what. It is read through the [REST API](/docs/
 
 - Scheduled backups and the other work of agents, apart from their enrollment.
 - Reading: lists, details, searches, file listings, and reading the log page by page. Of the reading of the log, only an export is recorded.
-- A request without valid credentials, such as one with an unknown or expired token.
+- A request without valid credentials, such as one with an unknown or expired token. A refused join token of an enrollment is the exception: it is recorded.
 - Notification channels that come from the configuration file when the server starts.
 - Whatever `lode` does with the bucket directly, without the server.
-- The server's own service objects in the bucket: `tmp/`, the lock and writer markers and clock probes under `locks/`, the probe of the storage check, and the merging of attestations.
+- The server's own service objects in the bucket: `tmp/`, the lock and writer markers and clock probes under `locks/`, the probe of the storage check, the merging of attestations and the removal of attestation objects that were rejected.
 
 **Before the action.** The server writes a record before it does anything, and flushes it to disk. If it cannot, the action does not start. The outcome `unknown` means that the server cannot say that nothing happened; see [ADR 0011](/docs/adr/0011-audit-log/#order-of-writing). On PostgreSQL the server raises `synchronous_commit` to `on` for its connections; with `fsync` off on the database server, nothing is guaranteed to survive a power cut.
 
@@ -692,9 +692,9 @@ The server keeps a log of who did what. It is read through the [REST API](/docs/
 - The limit does not stop an administrator's session, sign-in, sign-out, revoking a token of your own or changing your own password.
 - On SQLite, with less than 256 MiB of room for the database, actions of tokens and of users who are not `admin` answer `503` `audit_unavailable`. On PostgreSQL the server does not see the free space of the disk.
 
-**Retention.** The log is kept for 365 days unless an administrator sets another period, from 90 to 3650 days; a shorter one needs the password entered in the last 15 minutes. Only the start of the log is deleted, and nothing sooner than a day after the server noted that it had expired, so a clock that is wrong for more than a day can delete records early. Records written while the clock was in the past, such as on a first start without the right time, expire early too. A log that does not fit together, for example after a record was changed in the database, is not cleaned at all until it is repaired by hand; `GET /api/v1/audit/retention` gives the reason. Nothing is deleted while no repository is connected.
+**Retention.** The log is kept for 365 days unless an administrator sets another period, from 90 to 3650 days; a shorter one needs the password entered in the last 15 minutes. Only the start of the log is deleted, and nothing sooner than a day after the server noted that it had expired, so a clock that is wrong for more than a day can delete records early. A clock set forward by more than an hour while the server runs starts that day again; a step made while the server was stopped is not seen. Records written while the clock was in the past, such as on a first start without the right time, expire early too. A log that does not fit together, for example after a record was changed in the database, is not cleaned at all until it is repaired by hand; `GET /api/v1/audit/retention` gives the reason. Nothing is deleted while no repository is connected.
 
-**Seals.** The record that sets the period and the record of each deletion carry a MAC under the server key of every connected repository. Writing to the database does not forge it: if the latest record that sets the period does not check out, nothing is deleted until the period is set again. The limits: whoever holds the password of a repository or its master key can make a seal; and whoever cuts or rewrites the log in the database so that the record of the period is gone brings back the previous period, or the default of 365 days.
+**Seals.** The record that sets the period and the record of each deletion carry a MAC under the server key of every connected repository. Writing to the database does not forge it: if the latest record that sets the period does not check out, nothing is deleted until the period is set again. Setting it does not help when that record was also the only proof of where the log starts, such as the record of a deletion that lost its seal, or whose repositories are gone: the log is then no longer cleaned. The limits: whoever holds the password of a repository or its master key can make a seal; and whoever cuts or rewrites the log in the database so that the record of the period is gone brings back the previous period, or the default of 365 days.
 
 ## Retention and forgetting snapshots
 
