@@ -79,6 +79,14 @@ impl Filter {
             field.take_if(|value| value.is_empty());
         }
         let invalid = |message: &str| Err(ApiError::Validation(message.into()));
+        // PostgreSQL takes no NUL in a value to compare with.
+        if [&self.q, &self.actor, &self.object_kind, &self.object_id]
+            .into_iter()
+            .flatten()
+            .any(|value| value.contains('\0'))
+        {
+            return invalid("A filter can't hold the character U+0000.");
+        }
         if let Some(group) = &self.group
             && !ACTIONS.iter().any(|(_, known)| known == group)
         {

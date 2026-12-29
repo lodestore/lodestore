@@ -6,7 +6,7 @@ use std::time::Duration;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use lodestore_format::audit::{
     Actor, ActorKind, Change, Detail, Envelope, ExportHeader, GENESIS, Object, Outcome, Owner,
-    Record, record_hash, seal,
+    Record, export_line, record_hash, seal,
 };
 use lodestore_server::audit::export::{Export, Wanted};
 use lodestore_server::audit::{Entry, log, outcomes, retention, seal as seal_keys};
@@ -100,6 +100,8 @@ struct Line {
     at: i64,
     hash: String,
     body: String,
+    /// The line's seals, as JSON; empty without any.
+    seals: String,
     text: String,
 }
 
@@ -108,12 +110,12 @@ fn read_line(text: &str) -> Result<Line, String> {
     let rest = text.strip_prefix(r#"{"hash":""#).ok_or_else(shape)?;
     let (hash, rest) = rest.split_at_checked(64).ok_or_else(shape)?;
     let rest = rest.strip_prefix(r#"","#).ok_or_else(shape)?;
-    let rest = match rest.strip_prefix(r#""seals":["#) {
-        Some(seals) => {
-            let end = seals.find(r#"],"record":"#).ok_or_else(shape)?;
-            &seals[end + 2..]
+    let (seals, rest) = match rest.strip_prefix(r#""seals":"#) {
+        Some(found) => {
+            let end = found.find(r#"],"record":"#).ok_or_else(shape)?;
+            (&found[..=end], &found[end + 2..])
         }
-        None => rest,
+        None => ("", rest),
     };
     let body = rest
         .strip_prefix(r#""record":"#)
@@ -129,27 +131,55 @@ fn read_line(text: &str) -> Result<Line, String> {
         at: envelope.at,
         hash: hash.into(),
         body: body.into(),
+        seals: seals.into(),
         text: text.into(),
     })
 }
 
-fn starts_the_log(header: &ExportHeader, first: &Line) -> bool {
+/// Whether `first` starts the log, or why a reader with `keys` can't say so.
+fn starts_the_log(
+    header: &ExportHeader,
+    first: &Line,
+    keys: &seal_keys::Keys,
+) -> Result<(), &'static str> {
     if first.seq == 1 {
-        return first.prev == GENESIS;
-    }
-    header.service.iter().any(|service| {
-        let Ok(line) = read_line(service) else {
-            return false;
+        return match first.prev == GENESIS {
+            true => Ok(()),
+            false => Err("record 1 names one before it"),
         };
-        let record = Record::parse(&line.body).unwrap();
-        record.action == "audit.expired"
+    }
+    // `read_line` has checked the hash of the line.
+    let named = header.service.iter().filter_map(|service| {
+        let line = read_line(service).ok()?;
+        let record = Record::parse(&line.body).ok()?;
+        (record.log == header.log
+            && record.action == "audit.expired"
             && record.details.get("through_seq") == Some(&Detail::Int(first.seq as i64 - 1))
-            && record.details.get("through_hash") == Some(&Detail::from(first.prev.as_str()))
-    })
+            && record.details.get("through_hash") == Some(&Detail::from(first.prev.as_str())))
+        .then_some(line)
+    });
+    let mut unproven = "no service line accounts for the start";
+    for line in named {
+        let hash: [u8; 32] = HEXLOWER
+            .decode(line.hash.as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        if seal_keys::is_sealed(keys, &hash, &line.seals) {
+            return Ok(());
+        }
+        unproven = "start not proven";
+    }
+    Err(unproven)
+}
+
+/// `read_with` of a reader that has no key of a repository.
+fn read(file: &str) -> Result<(ExportHeader, Vec<Line>), String> {
+    read_with(file, &seal_keys::Keys::new())
 }
 
 /// The header and lines of a complete file, or why it is not one.
-fn read(file: &str) -> Result<(ExportHeader, Vec<Line>), String> {
+fn read_with(file: &str, keys: &seal_keys::Keys) -> Result<(ExportHeader, Vec<Line>), String> {
     let text = file.strip_suffix('\n').ok_or("the last line is cut")?;
     let mut lines = text.split('\n');
     let header =
@@ -180,8 +210,9 @@ fn read(file: &str) -> Result<(ExportHeader, Vec<Line>), String> {
                 .filter(|line| from.is_none_or(|from| line.at >= from) && line.at < to)
                 .map(|line| line.seq)
                 .collect();
-            if !(from.is_some_and(|from| first.at < from) || starts_the_log(&header, first)) {
-                return Err("the start of the period is missing".into());
+            if !from.is_some_and(|from| first.at < from) {
+                starts_the_log(&header, first, keys)
+                    .map_err(|why| format!("the start of the period is missing: {why}"))?;
             }
             if last.at < to {
                 return Err("the end of the period is missing".into());
@@ -194,7 +225,8 @@ fn read(file: &str) -> Result<(ExportHeader, Vec<Line>), String> {
             }
             let start = if first.seq == after {
                 after + 1
-            } else if after < first.seq && starts_the_log(&header, first) {
+            } else if after < first.seq {
+                starts_the_log(&header, first, keys)?;
                 first.seq
             } else {
                 return Err(format!("the file does not start after record {after}"));
@@ -252,7 +284,7 @@ async fn expire_by_hand(ts: &TestServer, through: i64) {
     let mut entry = event(now_ms() - 1_000, "audit.expired");
     entry.details.insert("through_seq".into(), through.into());
     entry.details.insert("through_hash".into(), hash.into());
-    write(ts, entry).await;
+    sealed(ts, entry).await;
 }
 
 fn seqs(page: &Value) -> Vec<i64> {
@@ -385,6 +417,21 @@ async fn filters_combine() {
             ]),
             "[{name}]"
         );
+        for query in [
+            ("q", "a\0b"),
+            ("actor", "u\0"),
+            ("object_kind", "\0"),
+            ("object_id", "\0"),
+        ] {
+            for path in [RECORDS, EXPORT] {
+                let mut query = vec![query];
+                if path == EXPORT {
+                    query.push(("scope", "filtered"));
+                }
+                let response = api.get(&with(path, &query)).await;
+                assert_eq!(response.status(), 422, "[{name}] {path} {query:?}");
+            }
+        }
         ts.stop().await;
     }
 }
@@ -613,6 +660,8 @@ fn a_cut_file_is_seen() {
     let (ts, api) = runtime.block_on(async {
         let ts = TestServer::start(&Backend::Sqlite).await;
         let api = ts.api().await;
+        // whose key seals the record of a deletion
+        ts.create_local_repository("main").await;
         (ts, api)
     });
     let mut runner = TestRunner::new(Config {
@@ -647,11 +696,37 @@ fn a_cut_file_is_seen() {
         five().await;
         expire_by_hand(&ts, 2).await;
         let file = export(&api, &[]).await;
-        let (header, _) = read(&file).unwrap_or_else(|why| panic!("{why}\n{file}"));
+        let keys = seal_keys::keys(ts.state()).await.unwrap();
+        let (header, lines) = read_with(&file, &keys).unwrap_or_else(|why| panic!("{why}\n{file}"));
         assert_eq!(header.first, Some(3));
         assert_eq!(header.service.len(), 1);
+        let unsealed = read(&file).unwrap_err();
+        assert!(unsealed.contains("start not proven"), "{unsealed}");
+        let fails = |header: &ExportHeader, lines: &[Line]| {
+            read_with(&rewritten(header, lines), &keys).expect_err("a cut file")
+        };
+        // The service line without its seals.
+        let line = read_line(&header.service[0]).unwrap();
+        let mut stripped = header.clone();
+        stripped.service = vec![export_line(&line.hash, &[], &line.body)];
+        fails(&stripped, &lines);
         let bare = file.replacen(&serde_json::to_string(&header.service).unwrap(), "[]", 1);
-        read(&bare).expect_err("a start nothing accounts for");
+        read_with(&bare, &keys).expect_err("a start nothing accounts for");
+
+        // One more line cut, and a service line made up to name it.
+        let mut made = event(now_ms(), "audit.expired");
+        made.v = 1;
+        made.log = header.log.clone();
+        made.seq = 1;
+        made.prev = GENESIS.into();
+        made.details
+            .insert("through_seq".into(), (lines[1].seq as i64 - 1).into());
+        made.details
+            .insert("through_hash".into(), lines[1].prev.as_str().into());
+        let made = made.encode().unwrap();
+        let mut forged = header.clone();
+        forged.service = vec![export_line(&HEXLOWER.encode(&made.hash), &[], &made.body)];
+        fails(&forged, &lines[1..]);
 
         // Nothing but the record of the export itself.
         reset_log(&ts).await;
@@ -675,9 +750,7 @@ fn a_cut_file_is_seen() {
 async fn a_fetch_by_number_misses_nothing() {
     for backend in backends() {
         let name = backend.name();
-        let ts = TestServer::start(&backend).await;
-        let api = ts.api().await;
-        reset_log(&ts).await;
+        let (ts, api) = sealing_server(&backend).await;
         let mut at = now_ms() - 10_000_000;
         let mut after = 0;
         let mut got = Vec::new();
@@ -719,7 +792,9 @@ async fn a_fetch_by_number_misses_nothing() {
         expire_by_hand(&ts, 5).await;
         for after in ["0", "2", "5"] {
             let file = export(&api, &[("after", after)]).await;
-            let (header, lines) = read(&file).unwrap_or_else(|why| panic!("[{name}] {why}"));
+            let keys = seal_keys::keys(ts.state()).await.unwrap();
+            let (header, lines) =
+                read_with(&file, &keys).unwrap_or_else(|why| panic!("[{name}] {why}"));
             assert_eq!(header.first, Some(6), "[{name}] after {after}");
             assert_eq!(lines[0].seq, 6, "[{name}] after {after}");
             assert_eq!(header.service.len(), 1, "[{name}] after {after}");
@@ -1041,8 +1116,16 @@ fn int(record: &Record, name: &str) -> i64 {
     }
 }
 
+/// A pass at `now`, the monotonic clock having gone on as far.
 async fn pass(ts: &TestServer, now: i64) -> bool {
+    let slept = &ts.state().audit.retention.slept_ms;
+    slept.store(now - now_ms(), SeqCst);
     retention::expire(ts.state(), now).await.unwrap()
+}
+
+/// Every batch of a pass while the wall clock alone says `now`.
+async fn wrong_clock(ts: &TestServer, now: i64) {
+    while retention::expire(ts.state(), now).await.unwrap() {}
 }
 
 /// Every batch that is ready at `now`.
@@ -1086,6 +1169,14 @@ async fn retention_has_a_floor() {
             (status, code.as_str()),
             (409, "repository_required"),
             "[{name}]"
+        );
+        let got = kept(&api).await;
+        assert!(
+            got["problem"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("No repository"),
+            "[{name}] {got}"
         );
         ts.create_local_repository("main").await;
         ts.create_local_repository("second").await;
@@ -1306,6 +1397,11 @@ async fn the_period_comes_from_a_sealed_record() {
     let (ts, api) = sealing_server(&Backend::Sqlite).await;
     aged(&ts, 400, 4).await;
     expire_by_hand(&ts, 2).await;
+    sql(
+        &ts,
+        "UPDATE audit_events SET seals = '' WHERE action = 'audit.expired'",
+    )
+    .await;
     assert_eq!(set_days(&api, 365).await.0, 204);
     let stay = numbers(&ts).await;
     days_of_passes(&ts, now_ms()).await;
@@ -1400,7 +1496,8 @@ async fn expiry_keeps_the_chain() {
         assert_eq!(Record::parse(&body).unwrap().prev, third, "[{name}]");
         assert!(text(&ts, "seals", 6).await.contains("mac"), "[{name}]");
         let file = export(&api, &[]).await;
-        read(&file).unwrap_or_else(|why| panic!("[{name}] {why}\n{file}"));
+        let keys = seal_keys::keys(ts.state()).await.unwrap();
+        read_with(&file, &keys).unwrap_or_else(|why| panic!("[{name}] {why}\n{file}"));
 
         // Later, everything is older than the period, the change that set it too.
         let later = now + 200 * DAY;
@@ -1420,6 +1517,8 @@ async fn expiry_keeps_the_chain() {
         assert_eq!(next, left[0] + 1, "[{name}]");
         let body = text(&ts, "body", next).await;
         assert_eq!(Record::parse(&body).unwrap().prev, last, "[{name}]");
+        let file = export(&api, &[]).await;
+        read_with(&file, &keys).unwrap_or_else(|why| panic!("[{name}] {why}\n{file}"));
         ts.stop().await;
     }
 }
@@ -1430,7 +1529,8 @@ async fn batches(ts: &TestServer, api: &Api) -> Vec<i64> {
     let counts = expired(ts).await;
     let counts = counts.iter().map(|record| int(record, "count")).collect();
     let file = export(api, &[]).await;
-    read(&file).unwrap_or_else(|why| panic!("{why}\n{file}"));
+    let keys = seal_keys::keys(ts.state()).await.unwrap();
+    read_with(&file, &keys).unwrap_or_else(|why| panic!("{why}\n{file}"));
     counts
 }
 
@@ -1532,15 +1632,17 @@ async fn a_wrong_clock_deletes_nothing() {
     // A year forward and back within a day: what a day alone would delete.
     let now = log(&[400, 400, 300, 300, 1]).await;
     assert!(!pass(&ts, now).await);
-    drain(&ts, now + 3_600_000 + YEAR).await;
+    wrong_clock(&ts, now + 3_600_000 + YEAR).await;
     drain(&ts, now + 7_200_000).await;
-    assert_eq!(numbers(&ts).await, [3, 4, 5, 6]);
+    assert_eq!(numbers(&ts).await, [1, 2, 3, 4, 5]);
     drain(&ts, now + DAY - 1_000).await;
+    assert_eq!(numbers(&ts).await, [1, 2, 3, 4, 5]);
+    drain(&ts, now + DAY + 7_201_000).await;
     assert_eq!(numbers(&ts).await, [3, 4, 5, 6]);
 
     // The wrong clock first: coming back forgets what it noted.
     let now = log(&[400, 400, 300, 300, 1]).await;
-    drain(&ts, now + YEAR).await;
+    wrong_clock(&ts, now + YEAR).await;
     drain(&ts, now).await;
     assert_eq!(numbers(&ts).await, [1, 2, 3, 4, 5]);
     drain(&ts, now + DAY + 1_000).await;
@@ -1548,7 +1650,7 @@ async fn a_wrong_clock_deletes_nothing() {
 
     // A first start with a wrong clock deletes nothing.
     let now = log(&[400, 1]).await;
-    drain(&ts, now + 10 * YEAR).await;
+    wrong_clock(&ts, now + 10 * YEAR).await;
     assert_eq!(numbers(&ts).await, [1, 2]);
 
     // A record from 2037 at the start of the log does not stop the clean-up.
@@ -1584,4 +1686,84 @@ async fn an_export_never_has_a_hole() {
     let error = file.next_chunk().await.unwrap_err();
     assert!(error.to_string().contains("left the audit log"), "{error}");
     ts.stop().await;
+}
+
+/// A second step comes before a real day has passed since the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_steps_of_the_clock_delete_nothing() {
+    let (ts, _) = sealing_server(&Backend::Sqlite).await;
+    for days in [200, 100, 1] {
+        aged(&ts, days, 1).await;
+    }
+    let now = now_ms();
+    for step in [0, 300 * DAY, 301 * DAY + 1_000] {
+        retention::expire(ts.state(), now + step).await.unwrap();
+    }
+    assert_eq!(numbers(&ts).await, [1, 2, 3]);
+    ts.stop().await;
+}
+
+/// SQLite takes a value of any type into any column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_of_the_wrong_type_stops_the_deletion() {
+    let (ts, api) = sealing_server(&Backend::Sqlite).await;
+    aged(&ts, 400, 2).await;
+    let seq = sealed(&ts, period_entry(90)).await;
+    for column in ["hash", "body", "seals"] {
+        let was = text(&ts, column, seq).await;
+        sql(
+            &ts,
+            format!("UPDATE audit_events SET {column} = x'00' WHERE seq = {seq}"),
+        )
+        .await;
+        days_of_passes(&ts, now_ms()).await;
+        assert_eq!(numbers(&ts).await, [1, 2, 3], "{column}");
+        let got = kept(&api).await;
+        assert!(got["problem"].is_string(), "{column}: {got}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE audit_events SET {column} = $1 WHERE seq = {seq}"
+        )))
+        .bind(was)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+    }
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_pass_is_reported() {
+    let (ts, api) = sealing_server(&Backend::Sqlite).await;
+    aged(&ts, 400, 2).await;
+    sql(&ts, "UPDATE audit_head SET expire_seq = 'x'").await;
+    retention::expire(ts.state(), now_ms()).await.unwrap_err();
+    let got = kept(&api).await;
+    assert!(got["problem"].is_string(), "{got}");
+    sql(&ts, "UPDATE audit_head SET expire_seq = NULL").await;
+    retention::expire(ts.state(), now_ms()).await.unwrap();
+    assert_eq!(kept(&api).await["problem"], Value::Null);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outcome_column_holds_what_its_body_holds() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        reset_log(&ts).await;
+        let seq = write(&ts, event(now_ms(), "user.create")).await;
+        let long = "n".repeat(2_000);
+        let entry = Entry {
+            object: thing("user", "u1", &long),
+            outcome: Outcome::Done,
+            ..Entry::default()
+        };
+        let mut tx = ts.state().db.begin_write().await.unwrap();
+        let outcome = log::outcome(&mut tx, seq, 0, entry).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let stored = text(&ts, "object_name", outcome).await;
+        assert!(stored.len() < long.len(), "[{name}]");
+        assert_eq!(text(&ts, "object_name", seq).await, stored, "[{name}]");
+        ts.stop().await;
+    }
 }

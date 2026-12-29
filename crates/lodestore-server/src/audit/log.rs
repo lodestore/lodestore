@@ -144,6 +144,12 @@ pub async fn outcome(
     entry.action = of.try_get("action")?;
     let new = Projection::of(&entry);
     let seq = append(conn, entry).await?;
+    // The body may hold less of the name than `entry` did.
+    let object_name: String =
+        sqlx::query_scalar("SELECT object_name FROM audit_events WHERE seq = $1")
+            .bind(seq)
+            .fetch_one(&mut *conn)
+            .await?;
     // What the outcome does not say stays as the event had it.
     let keep = |new: String, column: &str| -> sqlx::Result<String> {
         Ok(if new.is_empty() {
@@ -168,7 +174,7 @@ pub async fn outcome(
     .bind(count)
     .bind(keep(new.object_kind, "object_kind")?)
     .bind(keep(new.object_id, "object_id")?)
-    .bind(keep(new.object_name, "object_name")?)
+    .bind(keep(object_name, "object_name")?)
     .bind(event)
     .execute(&mut *conn)
     .await?;

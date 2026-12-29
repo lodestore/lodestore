@@ -6,7 +6,9 @@
 //! and checked from its bodies, and what is appended meanwhile is checked before
 //! each batch.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Instant;
 
 use lodestore_format::audit::{
     Detail, Envelope, GENESIS, Outcome, Record, RecordKind, record_hash,
@@ -29,6 +31,9 @@ pub const SETTLE_MS: i64 = 86_400_000;
 pub const BATCH_ROWS: i64 = 10_000;
 pub const BATCH_BYTES: i64 = 16 * 1024 * 1024;
 const DAY_MS: i64 = 86_400_000;
+/// The wall clock may run this much ahead of the monotonic one before it counts
+/// as set forward.
+const STEP_MS: i64 = 3_600_000;
 /// Records read at a time, and the most a batch checks in its transaction.
 const PAGE: i64 = 500;
 
@@ -36,7 +41,8 @@ pub(super) const CHANGE: &str = "audit.change_retention";
 const EXPIRED: &str = "audit.expired";
 
 pub const UNVERIFIED: &str = "The record that sets the period can't be verified, so nothing is \
-                              deleted. Set the period again.";
+                              deleted. Set the period again. If the log then does not match itself, its \
+                              start can no longer be accounted for and is not cleaned.";
 
 /// What the log says about how long it is kept.
 pub enum Period {
@@ -87,13 +93,22 @@ pub async fn period(conn: &mut AnyConnection, keys: &Keys) -> sqlx::Result<Perio
         .fetch_one(&mut *conn)
         .await?;
     let seq: i64 = row.try_get("seq")?;
-    let body: String = row.try_get("body")?;
+    // SQLite keeps a value of any type in any column.
+    let (Ok(body), Ok(seals)) = (
+        row.try_get::<String, _>("body"),
+        row.try_get::<String, _>("seals"),
+    ) else {
+        return Ok(Period::Unverified);
+    };
     let hash = record_hash(body.as_bytes());
     let set = Record::parse(&body).ok().filter(|record| {
-        data_encoding::HEXLOWER.encode(&hash) == row.get::<String, _>("hash")
+        row.try_get::<String, _>("hash")
+            .is_ok_and(|stored| stored == data_encoding::HEXLOWER.encode(&hash))
             && record.log == log
             && i64::try_from(record.seq) == Ok(seq)
-            && record.action == row.get::<String, _>("action")
+            && row
+                .try_get::<String, _>("action")
+                .is_ok_and(|action| action == record.action)
     });
     let Some(record) = set else {
         return Ok(Period::Unverified);
@@ -102,7 +117,7 @@ pub async fn period(conn: &mut AnyConnection, keys: &Keys) -> sqlx::Result<Perio
         Some(Detail::Int(days)) if (MIN_DAYS..=MAX_DAYS).contains(days) => *days,
         _ => return Ok(Period::Unverified),
     };
-    if !seal::is_sealed(keys, &hash, &row.try_get::<String, _>("seals")?) {
+    if !seal::is_sealed(keys, &hash, &seals) {
         return Ok(Period::Unverified);
     }
     let set_by = if record.action == CHANGE {
@@ -128,6 +143,14 @@ pub struct Retention {
     /// When a pass found the log wrong, by the clock it was given, and what it
     /// found.
     blocked: Arc<Mutex<Option<(i64, String)>>>,
+    /// Whether the latest pass ended in an error.
+    failed: Arc<AtomicBool>,
+    /// The monotonic and the wall clock at the latest note, or at the first pass
+    /// of this process.
+    anchor: Arc<Mutex<Option<(i64, i64)>>>,
+    /// Added to the monotonic clock, for tests that move the time.
+    #[cfg(feature = "test-hooks")]
+    pub slept_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Retention {
@@ -144,7 +167,38 @@ impl Retention {
 
     /// What the last pass of this process found wrong.
     pub fn problem(&self) -> Option<String> {
-        self.blocked().map(|(_, problem)| problem)
+        self.blocked().map(|(_, problem)| problem).or_else(|| {
+            self.failed.load(Ordering::Relaxed).then(|| {
+                "The last pass failed, so nothing was deleted. The log of the server says why."
+                    .into()
+            })
+        })
+    }
+
+    /// Milliseconds on a clock that nobody sets. It may stand still while the
+    /// machine sleeps, which only puts a deletion off.
+    fn monotonic_ms(&self) -> i64 {
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        let passed = i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX);
+        #[cfg(feature = "test-hooks")]
+        let passed = passed.saturating_add(self.slept_ms.load(Ordering::SeqCst));
+        passed
+    }
+
+    fn anchor(&self, now: i64) {
+        *self.anchor.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((self.monotonic_ms(), now));
+    }
+
+    /// Whether the wall clock was set forward since the anchor.
+    fn stepped(&self, now: i64) -> bool {
+        let anchor = *self.anchor.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((monotonic, wall)) = anchor else {
+            self.anchor(now);
+            return false;
+        };
+        let passed = self.monotonic_ms().saturating_sub(monotonic);
+        now.saturating_sub(wall) > passed.saturating_add(STEP_MS)
     }
 
     /// The next pass starts over: an administrator has set the period.
@@ -257,7 +311,8 @@ impl Walk {
         .fetch_all(&mut *conn)
         .await?;
         for row in &rows {
-            if !self.check(row, keys)? {
+            // A column of the wrong type is as wrong as one that says something else.
+            if !self.check(row, keys).unwrap_or(false) {
                 return Ok(Err(row.try_get("seq")?));
             }
         }
@@ -370,6 +425,11 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
             .await?;
     let mark: Option<i64> = head.try_get("expire_seq")?;
     let noted: Option<i64> = head.try_get("expire_noted_at")?;
+    // A day on the wall clock is no day if somebody set the clock forward.
+    let stepped = retention.stepped(now);
+    if stepped {
+        retention.anchor(now);
+    }
     let Some(expired) = expirable(&mut conn, cutoff, now).await? else {
         // What a wrong clock noted does not count once it is right again.
         if mark.is_some() {
@@ -378,7 +438,7 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
         return Ok(None);
     };
     let target = match mark.zip(noted) {
-        Some((mark, noted)) if now >= noted => {
+        Some((mark, noted)) if now >= noted && !stepped => {
             if now - noted < SETTLE_MS {
                 return Ok(None);
             }
@@ -386,6 +446,7 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
         }
         _ => {
             note(&mut conn, Some((expired, now))).await?;
+            retention.anchor(now);
             return Ok(None);
         }
     };
@@ -400,6 +461,7 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
         .await?;
     if first.is_none_or(|first| target < first) {
         note(&mut conn, Some((expired, now))).await?;
+        retention.anchor(now);
         return Ok(None);
     }
     let mut walk = Walk {
@@ -588,12 +650,20 @@ async fn batch(
     let mut conn = state.db.pool.acquire().await?;
     let next = expirable(&mut conn, sweep.cutoff, now).await?;
     note(&mut conn, next.map(|seq| (seq, now))).await?;
+    retention.anchor(now);
     Ok(None)
 }
 
 /// One step of retention at `now`: notes what has expired, or, a day after that,
 /// deletes one batch of it. Returns whether more batches are waiting.
 pub async fn expire(state: &AppState, now: i64) -> anyhow::Result<bool> {
+    let result = step(state, now).await;
+    let failed = &state.audit.retention.failed;
+    failed.store(result.is_err(), Ordering::Relaxed);
+    result
+}
+
+async fn step(state: &AppState, now: i64) -> anyhow::Result<bool> {
     let mut running = state.audit.retention.sweep.lock().await;
     let keys = seal::keys(state).await?;
     // Without a repository there is no key to seal the deletion with.
