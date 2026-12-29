@@ -304,7 +304,7 @@ Lists print a table with the same columns and status words as the web interface.
 
 ## Backup and restore without the server
 
-`lode backup`, `lode snapshots`, `lode ls`, `lode dump` and `lode restore` work straight against a repository, with its password or recovery key and no server. See [Restoring without the server](/docs/recipes/restore-without-server/). This section covers what changed with snapshot signatures; [Snapshot provenance and `latest`](/docs/security/threat-model/#snapshot-provenance-and-latest) explains what they protect and where they stop.
+`lode backup`, `lode snapshots`, `lode ls`, `lode dump` and `lode restore` work straight against a repository, with its password or recovery key and no server. See [Restoring without the server](/docs/recipes/restore-without-server/). This section covers what changed with snapshot signatures; [Snapshot provenance and `latest`](/docs/security/threat-model/#snapshot-provenance-and-latest) explains what they protect and where they stop. [`lode audit verify`](#checking-an-export-of-the-audit-log) checks a saved export of the server's audit log the same way, without the server.
 
 ### Repository location
 
@@ -460,6 +460,41 @@ The memory of the checks is in `$XDG_CACHE_HOME/lode/<repository id>/` (`$HOME/.
 `lode backup --writer-keys` cannot check the backup, so in such a repository it exits with an error and writes nothing. It also refuses when the key cannot read `locks/`, so it cannot tell, unless `--no-gc-check` says no server cleans up the repository, and on a machine that remembers the repository was upgraded. Back up through the agent (`lode backup --stdin` over its socket), or use the password or recovery key. In a repository no 0.2 server has opened, `--writer-keys` works as before and nothing checks the backup.
 
 `lode backup --stdin` through the agent is signed by the server for the host of the agent; see [Agent local socket](/docs/reference/local-socket/).
+
+### Checking an export of the audit log
+
+`lode audit verify <FILE>` checks an export of the server's [audit log](/docs/security/threat-model/#audit-log) against the anchors in a repository. It needs the repository password or recovery key, not the server; `--writer-keys` cannot do it and exits with 2. `-` reads the file from standard input.
+
+```sh
+curl -fsS -H "Authorization: Bearer $LODESTORE_TOKEN" \
+  -o audit.jsonl "https://lodestore.example.com/api/v1/audit/export?scope=all&format=jsonl"
+lode audit verify audit.jsonl -r s3:https://s3.eu-central-1.amazonaws.com/my-bucket
+```
+
+On S3 the key `lode` reads with needs `s3:ListBucketVersions`, or the answer is not confirmed. Give the address of the repository from your own notes, kept with the recovery key, not one the server shows you: a server whose database was replaced shows its new address. Export regularly and keep the files away from the server. A file with every record, `?after=N` files and period files can all be checked. `lode` says up to which record the anchors confirm the file, names each gap with who acknowledged it and why, and lists the problems. With `--json` it prints one `audit_verify` line.
+
+| Code | Meaning |
+|------|---------|
+| 0 | Confirmed |
+| 1 | The file or the repository could not be opened |
+| 2 | Wrong flags, or `--writer-keys` |
+| 3 | The file does not match the anchors, is incomplete or damaged, or could not be read to the end |
+| 5 | Not confirmed: the output says why, for example that no anchor reaches the last records |
+| 6 | Confirmed, except acknowledged gaps |
+| 7 | Not an export of every record: a filtered export cannot be checked |
+| 8 | The file or all the anchors were made by a newer version: update `lode` |
+| 12 | Wrong password |
+
+Only 0 means confirmed. Check an export within 30 days: the server thins older anchors, and a file is confirmed only up to an anchor that is still there. Where the last records have no anchor yet, export again after an hour, or check a later `?after=` file, which starts with the last record of the earlier one and so confirms its end. An older `lode` cannot read anchors of a newer format and exits with 8.
+
+Where it stops:
+
+- `lode` sees less than the server: not an edit of the list of repositories in the database, not rows added to the database outside the log, and not that the latest anchor was erased from a storage without versions.
+- A file that holds an acknowledged record whose stored body is not JSON, or no longer says its own number, is reported as damaged (3) until retention deletes the record. It is never reported as confirmed.
+- A file whose header had no room for the older acknowledgements is reported as not matching.
+- The server moves the end of a period file forward, at most 10,000 records, to a record an anchor signs. Where none is that near, where the clock of the server was set back after the file was written, or where the repository holds an anchor the server does not know, an honest period file can be reported as not matching. A period that ends shortly before the latest records can be not confirmed until the next anchor.
+
+The whole list of limits is in [the threat model](/docs/security/threat-model/#where-it-stops).
 
 ## Proxmox VE node
 

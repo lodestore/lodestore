@@ -120,7 +120,7 @@ A sealed record counts only if the seals of **every** repository it needs verify
 There are three kinds of export. Each is itself recorded (`audit.export`).
 
 1. Every record of a period, `[from, to)`, as JSON Lines. `to` is never later than the moment of the export.
-2. Every record after a number, as JSON Lines.
+2. Every record after a number, as JSON Lines. Where that record is gone, the file starts at the last record before it, or at the start of the log, and its header says so in `after`.
 3. The events that a filter selects, as JSON Lines or CSV. **This one cannot be checked**: it has no header and no hashes. A CSV cell that starts like a formula gets an apostrophe in front. That guards the start of a cell only: a spreadsheet that separates cells with `;` can still start a new one inside a value.
 
 The first two begin with a header line, at most 1 MiB:
@@ -160,6 +160,17 @@ So a period export holds the neighbours of the period, and an empty period is a 
 - A file fetched by number proves nothing past its last line: with lines removed from the end and `through` rewritten it still passes. The next fetch shows the gap.
 - They show that nothing is missing between the lines of the file, not that the records are the ones the server first wrote. Somebody can make up a chain of their own.
 
+The end of a period file is moved forward to a record that an anchor signs, at most 10,000 records further, so that no anchor the server knows and that was made before `to` is left beyond it. An honest file can still be reported as not matching, or not be had:
+
+- no suitable end lies within 10,000 records: the old end stays;
+- the clock was set back after the file was written, which dates a later anchor before `to`;
+- the repository holds an anchor the server does not know;
+- the longer file runs into a gap nobody acknowledged: the export breaks off.
+
+A period that ends shortly before the latest records can be reported as not confirmed until the next anchor is written.
+
+A file holds the stored bytes of its records. If an acknowledged record was damaged so that its body is not JSON, or no longer says its own number, the file is reported as damaged and cannot be checked until retention deletes that record. It is never reported as confirmed.
+
 A file with numbers missing does not meet these rules. It gets a third answer, **acknowledged**, and not "complete", if every missing stretch is covered by a sealed `audit.acknowledge_gap`. The version of the export is 1; no reader of a file had been released when `service` got its wider meaning.
 
 [`lode audit verify`](/docs/reference/cli/) checks a file by these rules and against the [anchors](#anchors). A line is read within the limits above and must be, byte for byte, what an export writes. Its answer about a file that is not an export of all records, is cut, is damaged or was made by a newer version says which of these it is.
@@ -174,6 +185,7 @@ A record has expired if it is older than the start of the current day (UTC) less
 
 - The server looks once an hour. What has expired is noted first and deleted no sooner than a day later, and only what has expired both times, so that a clock that is wrong for a short while deletes nothing. The day is checked against a clock that nobody sets: if the wall clock has run more than an hour further than that one since the last note, what has expired is noted again instead of deleted. That clock starts with the server process, so a step made while the server was stopped, or in the hour before a restart, may not be seen. It may stand still while the machine sleeps, which puts a deletion off: on a machine that sleeps more than an hour every day, for good.
 - Before the first deletion the whole log is read and checked from the bodies: hashes, the chain, the number, time and action columns against the bodies, the end against the head, and the start against a sealed `audit.expired`. If anything does not fit, a value of the wrong type included, nothing is deleted and the reason is reported.
+- An acknowledgement stays in force after its record expired: the server keeps it, up to 4 MiB of them. Past that, retention stops in front of the next one.
 - Deletion goes in batches of at most 10 000 records and 16 MiB of bodies. Each batch and its `audit.expired` record are one transaction, and the records appended meanwhile are checked before it. A period set between two batches counts from the next one.
 
 ## Anchors
@@ -259,6 +271,8 @@ There is one answer for the server, its alerts, the web interface and `lode`. A 
 | `unconfirmed` | no problem, but no completely read repository confirms every record older than 2 hours, or a repository the server trusted has changed | 5; 8 if the only anchors are of a newer version |
 | `acknowledged` | confirmed, but something was forgiven by an acknowledgement, or one is part of the log | 6 |
 | `ok` | confirmed, with nothing to forgive | 0 |
+
+`lode` has further codes for a file that gives no answer; all of them are in the [CLI reference](/docs/reference/cli/#checking-an-export-of-the-audit-log).
 
 **An incomplete read may accuse but never confirm**: a mismatch with any anchor that was read is a mismatch, and only a completely read repository can say that the log is confirmed. A record dated more than 2 hours ahead of the clock does not count as young. The reasons of `unconfirmed`, also the state of each repository: `no_repository`, `no_anchors`, `unreachable`, `partial`, `crowded` (more names than the limit), `behind`, `newer_version`, `store_changed`, `check_stalled`, `check_failed`.
 
