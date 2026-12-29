@@ -11,6 +11,8 @@ use sqlx::{AnyConnection, Row};
 use super::integrity::{self, Read};
 use super::stores::{self, Decision};
 use super::{anchor, log};
+use crate::alerts;
+use crate::alerts::evaluate::{AUDIT_MISMATCH_KEY, AUDIT_SERVER_KEY, audit_store_key};
 use crate::audit;
 use crate::db::now_ms;
 use crate::error::ApiError;
@@ -21,6 +23,13 @@ const CHANGE_STORE: &str = "audit.change_store";
 const APPENDED: i64 = 500;
 /// A row this far up cannot become the head: nothing could be appended after it.
 const LAST_NUMBER: i64 = 1 << 62;
+
+fn name_of(actor: &Actor) -> String {
+    actor
+        .name
+        .as_ref()
+        .map_or_else(String::new, |name| name.as_str().into())
+}
 
 fn changed(state: &AppState) -> ApiError {
     integrity::ask(state);
@@ -38,6 +47,7 @@ pub async fn gap(
     reason: &str,
 ) -> Result<(), ApiError> {
     let failed = |error: sqlx::Error| audit::unavailable(ACKNOWLEDGE_GAP, &error);
+    let name = name_of(&actor);
     let mut memory = stores::change(state).await;
     if memory.lost || memory.keys().is_empty() {
         return Err(ApiError::ConflictCode(
@@ -124,6 +134,8 @@ pub async fn gap(
     let columns = accepted.iter().any(|p| p.kind == ProblemKind::Columns);
     let upto = columns.then_some(read.tail.head);
     integrity::decided(state, None, &closed, taken, upto);
+    let said = format!("Acknowledged by {name}. Reason: {reason}");
+    alerts::closed_by(state, AUDIT_MISMATCH_KEY, &said).await;
     Ok(())
 }
 
@@ -287,6 +299,8 @@ pub async fn store(
         }
         None => None,
     };
+    let by = name_of(&actor);
+    let was_lost = memory.lost;
     let was = memory
         .stores
         .get(id)
@@ -310,10 +324,7 @@ pub async fn store(
     if let Some(known) = memory.stores.get_mut(id) {
         known.decision = Some(Decision {
             accepted: accept,
-            name: actor
-                .name
-                .as_ref()
-                .map_or_else(String::new, |name| name.as_str().into()),
+            name: by.clone(),
             at: now,
             reason: reason.into(),
         });
@@ -321,6 +332,7 @@ pub async fn store(
     if listed.iter().all(|s| memory.stores.contains_key(&s.id)) {
         memory.lost = false;
     }
+    let found_again = was_lost && !memory.lost;
     let mut entry = audit::handled(CHANGE_STORE, actor);
     entry.outcome = Outcome::Done;
     entry.object = Some(Object {
@@ -351,6 +363,16 @@ pub async fn store(
     state.audit.anchors.reset(id);
     state.audit.retention.clear();
     integrity::decided(state, Some(id), &HashSet::new(), Vec::new(), None);
+    let did = if accept {
+        "accepted the change"
+    } else {
+        "stopped using it for the audit log"
+    };
+    let said = format!("{by} {did}. Reason: {reason}");
+    alerts::closed_by(state, &audit_store_key(id), &said).await;
+    if found_again {
+        alerts::closed_by(state, AUDIT_SERVER_KEY, &said).await;
+    }
     if let Err(error) = anchor::tick(state, now_ms()).await {
         tracing::warn!("anchoring the audit log after a decision failed: {error:#}");
     }

@@ -807,7 +807,7 @@ async fn check_series(x: &mut Exposition, state: &AppState) -> anyhow::Result<()
     Ok(())
 }
 
-const ALERT_TYPES: [AlertType; 20] = [
+const ALERT_TYPES: [AlertType; 22] = [
     AlertType::BackupFailed,
     AlertType::NoRecentBackup,
     AlertType::AgentOffline,
@@ -828,6 +828,8 @@ const ALERT_TYPES: [AlertType; 20] = [
     AlertType::PgWalSize,
     AlertType::WalChainGap,
     AlertType::WalArchiveConflict,
+    AlertType::AuditLogMismatch,
+    AlertType::AuditLogUnconfirmed,
 ];
 
 async fn alert_series(x: &mut Exposition, state: &AppState, now_ms: i64) -> anyhow::Result<()> {

@@ -10,6 +10,7 @@ use lodestore_format::crypto::Entropy;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::store::BlobStore;
 use lodestore_format::store::s3::StaticCredentials;
+use lodestore_server::alerts;
 use lodestore_server::audit::stores::{self, Differs};
 use lodestore_server::audit::{anchor, integrity, log, seal as seal_keys};
 use lodestore_server::db::now_ms;
@@ -3257,4 +3258,409 @@ async fn a_lost_memory_needs_every_decision() {
         assert_eq!(got["problems"], json!([]), "[{case}] {got}");
         ts.stop().await;
     }
+}
+
+/// One pass of everything that runs on its own, at `now`.
+async fn a_pass(ts: &TestServer, now: i64) {
+    tick(ts, now).await;
+    integrity::step(ts.state(), now).await;
+    raise(ts, now).await;
+}
+
+async fn raise(ts: &TestServer, now: i64) {
+    at(ts, now);
+    alerts::tick(ts.state(), now).await.unwrap();
+}
+
+/// The alerts of the audit log in `state`, the newest first.
+async fn told(api: &Api, state: &str) -> Vec<Value> {
+    let response = api.get(&format!("/api/v1/alerts?state={state}")).await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    let mut alerts = body["alerts"].as_array().unwrap().clone();
+    alerts.retain(|a| a["type"].as_str().unwrap().starts_with("audit_log_"));
+    alerts.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    alerts
+}
+
+/// The only alert of the audit log there is.
+async fn the_alert(api: &Api) -> Value {
+    let mut alerts = told(api, "active").await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    alerts.remove(0)
+}
+
+async fn events_of(ts: &TestServer, alert: &Value) -> Vec<String> {
+    let id = alert["id"].as_str().unwrap();
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT kind FROM alert_events WHERE alert_id = '{id}' ORDER BY at, id"
+    )))
+    .fetch_all(&ts.state().db.pool)
+    .await
+    .unwrap()
+}
+
+fn says(alert: &Value, parts: &[&str]) {
+    let detail = alert["detail"].as_str().unwrap();
+    for part in parts {
+        assert!(detail.contains(part), "{part:?} is not in {detail:?}");
+    }
+}
+
+const BLOCKED: &str = "Nothing is deleted from the audit log until this is fixed.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_database_raises_the_alert() {
+    let mut ts = quiet(&Backend::Sqlite).await;
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    let copy = ts.dir.path().join("copy.db");
+    sql(&ts, format!("VACUUM INTO '{}'", copy.display())).await;
+    for _ in 0..5 {
+        one_record(&ts).await;
+    }
+    let ended = head(&ts).await;
+    at(&ts, now_ms() + 2 * HOUR);
+    anchor::tick(ts.state(), now_ms()).await.unwrap();
+
+    let url = format!("sqlite://{}?mode=rw", copy.display());
+    ts.config.database_url = lodestore_server::config::Secret::new(url);
+    ts.restart().await;
+    let api = ts.api().await;
+    raise(&ts, now_ms()).await;
+    assert!(told(&api, "active").await.is_empty());
+
+    a_pass(&ts, now_ms() + 2 * MINUTE).await;
+    let alert = the_alert(&api).await;
+    assert_eq!(alert["type"], "audit_log_mismatch");
+    assert_eq!(alert["severity"], "critical");
+    assert_eq!(alert["title"], "The audit log does not match its anchors");
+    says(
+        &alert,
+        &[
+            "records are missing.",
+            "written to a at",
+            &format!("covers record {ended}."),
+            "restored the server database from a backup",
+            "someone with access to the database removed records",
+        ],
+    );
+    a_pass(&ts, now_ms() + 3 * MINUTE).await;
+    assert_eq!(events_of(&ts, &the_alert(&api).await).await, ["firing"]);
+
+    let got = check(&ts, &api, now_ms()).await;
+    accept_gap(&api, &got).await;
+    a_pass(&ts, now_ms() + 4 * MINUTE).await;
+    assert!(told(&api, "active").await.is_empty());
+    let closed = told(&api, "resolved").await.remove(0);
+    says(
+        &closed,
+        &["Acknowledged by admin. Reason: restored by hand"],
+    );
+    assert_eq!(events_of(&ts, &closed).await, ["firing", "resolved"]);
+
+    // What goes wrong afterwards is told anew.
+    let last = one_record(&ts).await;
+    one_record(&ts).await;
+    sql(&ts, format!("DELETE FROM audit_events WHERE seq = {last}")).await;
+    check(&ts, &api, now_ms()).await;
+    raise(&ts, now_ms()).await;
+    let again = the_alert(&api).await;
+    assert_ne!(again["id"], closed["id"]);
+
+    // Neither a check that fails nor one that never comes closes it.
+    let end = head(&ts).await;
+    sql(
+        &ts,
+        format!("UPDATE audit_events SET seq = 'x' WHERE seq = {end}"),
+    )
+    .await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert!(
+        got["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("check_failed"))
+    );
+    raise(&ts, now_ms()).await;
+    let shown = told(&api, "active").await;
+    assert_eq!(shown.len(), 1, "one failure is not told: {shown:?}");
+    check(&ts, &api, now_ms()).await;
+    raise(&ts, now_ms()).await;
+    let shown = told(&api, "active").await;
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    says(&shown[0], &["could not finish twice in a row", BLOCKED]);
+    assert_eq!(shown[1]["id"], again["id"]);
+
+    ts.restart().await;
+    let api = ts.api().await;
+    raise(&ts, now_ms()).await;
+    raise(&ts, now_ms() + 27 * HOUR).await;
+    let shown = told(&api, "active").await;
+    let mismatch = shown.iter().find(|a| a["id"] == again["id"]);
+    assert!(mismatch.is_some(), "{shown:?}");
+    assert_eq!(events_of(&ts, &again).await, ["firing"]);
+    ts.stop().await;
+}
+
+/// A record every hour and every pass every minute, for two days, with one
+/// repository away for three hours over the daily check and its retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_healthy_server_stays_quiet() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    ts.create_local_repository("a").await;
+    ts.create_local_repository("b").await;
+    let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+    let start = now_ms();
+    let mut checks_without_a = 0;
+    for minute in 0..48 * 60 {
+        let now = start + minute * MINUTE;
+        if minute % 60 == 0 {
+            write(&ts, event(now, "user.create")).await;
+        }
+        if minute == 23 * 60 + 30 {
+            std::fs::rename(&root, &away).unwrap();
+        }
+        if minute == 26 * 60 + 30 {
+            std::fs::rename(&away, &root).unwrap();
+        }
+        let before = integrity::checks(ts.state());
+        a_pass(&ts, now).await;
+        if (23 * 60 + 30..26 * 60 + 30).contains(&minute) {
+            checks_without_a += integrity::checks(ts.state()) - before;
+        }
+    }
+    assert!(checks_without_a >= 2, "{checks_without_a}");
+    assert_eq!(view(&api).await["outcome"], "ok");
+    assert!(told(&api, "active").await.is_empty());
+    assert!(told(&api, "resolved").await.is_empty());
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_store_is_told_after_half_a_day() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    let b = ts.create_local_repository("b").await;
+    one_record(&ts).await;
+    let start = now_ms();
+    a_pass(&ts, start).await;
+    let away = |name: &str| {
+        std::fs::rename(ts.local_repo_root(name), ts.local_repo_root("away-a")).unwrap();
+    };
+    away("a");
+    let ten = 10 * MINUTE;
+    for step in 1..=12 * 6 {
+        a_pass(&ts, start + step * ten).await;
+        assert!(told(&api, "active").await.is_empty(), "at step {step}");
+    }
+    for step in 12 * 6 + 1..=13 * 6 {
+        a_pass(&ts, start + step * ten).await;
+    }
+    let first = the_alert(&api).await;
+    assert_eq!(first["type"], "audit_log_unconfirmed");
+    assert_eq!(first["severity"], "warning");
+    assert_eq!(first["title"], "The audit log is not confirmed: a");
+    assert_eq!(first["repository"]["id"], a.as_str());
+    says(&first, &["a has not taken or shown an anchor"]);
+    // The other repository still confirms the log, so retention goes on.
+    assert!(!first["detail"].as_str().unwrap().contains(BLOCKED));
+
+    // The next one is told on its own.
+    std::fs::rename(ts.local_repo_root("b"), ts.local_repo_root("away-b")).unwrap();
+    let later = start + 30 * HOUR;
+    a_pass(&ts, later).await;
+    let both = told(&api, "active").await;
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert_eq!(both[0]["repository"]["id"], b.as_str());
+    assert_eq!(events_of(&ts, &both[0]).await, ["firing"]);
+    says(&both[0], &[BLOCKED]);
+
+    std::fs::rename(ts.local_repo_root("away-a"), ts.local_repo_root("a")).unwrap();
+    std::fs::rename(ts.local_repo_root("away-b"), ts.local_repo_root("b")).unwrap();
+    // Past the pause after a failure, then the check it asks for.
+    a_pass(&ts, later + 2 * HOUR).await;
+    a_pass(&ts, later + 2 * HOUR + MINUTE).await;
+    assert_eq!(view(&api).await["outcome"], "ok");
+    assert!(told(&api, "active").await.is_empty());
+    assert_eq!(events_of(&ts, &first).await, ["firing", "resolved"]);
+    ts.stop().await;
+}
+
+/// A repository that takes its anchors and does not let them be read back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_only_takes_anchors_is_told_in_a_day() {
+    let cases = [
+        ("list-type", "could not be read"),
+        ("versions", "did not return every anchor"),
+    ];
+    for (query, said) in cases {
+        let (_minio, ts, api, cloud, proxy) = in_the_cloud().await;
+        let start = now_ms();
+        a_pass(&ts, start + 2 * MINUTE).await;
+        assert!(told(&api, "active").await.is_empty());
+        proxy.answer_query("GET", query, 403, DENIED);
+        // The daily check is the first to see it, and the next is an hour on.
+        a_pass(&ts, start + DAY + 3 * MINUTE).await;
+        assert!(told(&api, "active").await.is_empty());
+        a_pass(&ts, start + DAY + HOUR + 4 * MINUTE).await;
+        let alert = the_alert(&api).await;
+        assert_eq!(alert["repository"]["id"], cloud.as_str(), "{query}");
+        says(&alert, &[said, BLOCKED]);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crowded_store_is_told_after_an_hour() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    ts.state().audit.hooks.name_limit.store(10, SeqCst);
+    let now = now_ms();
+    for (n, later) in [(0, 0), (1, HOUR + MINUTE)] {
+        plant(&ts, "a", n * 100, 30);
+        assert!(told(&api, "active").await.is_empty());
+        check(&ts, &api, now + later).await;
+        raise(&ts, now + later).await;
+    }
+    says(
+        &the_alert(&api).await,
+        &["locks/audit-v1-", "another repository"],
+    );
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_store_is_told_at_once() {
+    let cases = [
+        (
+            "UPDATE repositories SET location_json = '{\"path\":\"/elsewhere\"}' WHERE name = 'a'",
+            "a moved to another address",
+            true,
+        ),
+        (
+            "DELETE FROM repositories WHERE name = 'a'",
+            "a is no longer connected.",
+            false,
+        ),
+    ];
+    for (edit, said, accept) in cases {
+        let (ts, api, a) = anchored(&Backend::Sqlite).await;
+        check(&ts, &api, now_ms()).await;
+        sql(&ts, edit).await;
+        raise(&ts, now_ms() + MINUTE).await;
+        let alert = the_alert(&api).await;
+        says(
+            &alert,
+            &[said, "Find out who did this", "Stop using it", BLOCKED],
+        );
+        assert_eq!(
+            alert["repository"].is_null(),
+            !accept,
+            "a repository without a row cannot be linked"
+        );
+        if accept {
+            says(&alert, &["/elsewhere", "Accept this address"]);
+        }
+
+        let got = view(&api).await;
+        decided(&api, &got, &a, false).await;
+        raise(&ts, now_ms() + 2 * MINUTE).await;
+        assert!(told(&api, "active").await.is_empty());
+        let closed = told(&api, "resolved").await.remove(0);
+        says(
+            &closed,
+            &["admin stopped using it for the audit log. Reason: moved it"],
+        );
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_list_of_stores_is_told() {
+    let mut ts = quiet(&Backend::Sqlite).await;
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    sql(&ts, "UPDATE audit_memory SET ciphertext = nonce").await;
+    ts.restart().await;
+    let api = ts.api().await;
+    raise(&ts, now_ms()).await;
+    let shown = told(&api, "active").await;
+    let server = shown.iter().find(|a| a["repository"].is_null()).unwrap();
+    says(server, &["The server lost its list of repositories."]);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_never_ends_raises_the_alert() {
+    // With no repository there is nothing to say.
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    one_record(&ts).await;
+    raise(&ts, now_ms() + 27 * HOUR).await;
+    assert!(told(&api, "active").await.is_empty());
+
+    let a = ts.create_local_repository("a").await;
+    raise(&ts, now_ms() + 25 * HOUR).await;
+    assert!(told(&api, "active").await.is_empty());
+    raise(&ts, now_ms() + 27 * HOUR).await;
+    let alert = the_alert(&api).await;
+    assert_eq!(alert["title"], "The audit log is not confirmed");
+    says(
+        &alert,
+        &[
+            "No check of the audit log has finished since the server started.",
+            BLOCKED,
+        ],
+    );
+
+    // Nor once the only repository was given up.
+    sql(&ts, "DELETE FROM repositories").await;
+    at(&ts, now_ms());
+    let got = view(&api).await;
+    decided(&api, &got, &a, false).await;
+    raise(&ts, now_ms() + 28 * HOUR).await;
+    assert!(told(&api, "active").await.is_empty());
+    ts.stop().await;
+}
+
+/// Restarts keep the age of a repository that does not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarts_do_not_hide_a_silent_store() {
+    let (mut ts, _, _) = anchored(&Backend::Sqlite).await;
+    // A clock that ran ahead must not keep the repository young for years.
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 100 * HOUR).await;
+    std::fs::rename(ts.local_repo_root("a"), ts.local_repo_root("away")).unwrap();
+
+    ts.restart().await;
+    let mut alert = None;
+    for restart in 1..=4 {
+        let api = ts.api().await;
+        let now = now_ms() + restart * 6 * HOUR + 5 * MINUTE;
+        a_pass(&ts, now).await;
+        let shown = told(&api, "active").await;
+        assert_eq!(shown.is_empty(), restart < 2, "[{restart}] {shown:?}");
+        if restart == 2 {
+            alert = Some(shown[0]["id"].clone());
+        }
+        ts.restart().await;
+        // Before the first pass nothing is closed or told again.
+        let api = ts.api().await;
+        raise(&ts, now_ms()).await;
+        let shown = told(&api, "active").await;
+        assert_eq!(shown.len(), usize::from(restart >= 2), "{shown:?}");
+    }
+    let api = ts.api().await;
+    let last = the_alert(&api).await;
+    assert_eq!(Some(last["id"].clone()), alert);
+    assert_eq!(events_of(&ts, &last).await, ["firing"]);
+    ts.stop().await;
 }

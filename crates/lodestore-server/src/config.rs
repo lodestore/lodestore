@@ -209,7 +209,7 @@ fn smtp_port() -> u16 {
     587
 }
 
-const ALL_ALERT_TYPES: [AlertType; 20] = [
+const ALL_ALERT_TYPES: [AlertType; 22] = [
     AlertType::BackupFailed,
     AlertType::NoRecentBackup,
     AlertType::AgentOffline,
@@ -230,6 +230,8 @@ const ALL_ALERT_TYPES: [AlertType; 20] = [
     AlertType::PgWalSize,
     AlertType::WalChainGap,
     AlertType::WalArchiveConflict,
+    AlertType::AuditLogMismatch,
+    AlertType::AuditLogUnconfirmed,
 ];
 
 fn nodename() -> String {

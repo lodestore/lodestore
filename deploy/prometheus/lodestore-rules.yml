@@ -71,6 +71,20 @@ groups:
         annotations:
           summary: "Conflicting WAL files of a PostgreSQL cluster"
           description: "A WAL file exists twice with different contents, so a restore cannot use it. Look for a second cluster, such as a restored copy, archiving into the same repository. The cluster and host are named in the alert in Lodestore."
+      - alert: LodestoreAuditLogMismatch
+        expr: lodestore_alerts_active{type="audit_log_mismatch"} > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The audit log does not match its anchors"
+          description: "Records of the audit log were changed or removed, or the database was restored from a copy. The alert stays until an administrator acknowledges the gap. What is wrong is named in the alert in Lodestore."
+      - alert: LodestoreAuditLogUnconfirmed
+        expr: lodestore_alerts_active{type="audit_log_unconfirmed"} > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The audit log is not confirmed"
+          description: "A repository does not take or show the anchors of the audit log, changed, or the check of the log does not finish. The repository and the reason are named in the alert in Lodestore."
   - name: lodestore-agents
     rules:
       - alert: LodestoreAgentOffline

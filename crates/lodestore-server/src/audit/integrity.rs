@@ -22,6 +22,7 @@ use utoipa::ToSchema;
 
 use super::stores::{self, Known, Listed, Memory, OpenError, Place};
 use super::{anchor, log, retention, seal as seal_keys};
+use crate::alerts::model::UNCONFIRMED_AFTER;
 use crate::db::now_ms;
 use crate::repos::checks::redact_signatures;
 use crate::repos::db::list_repositories;
@@ -68,6 +69,21 @@ struct Schedule {
     stale: bool,
     /// Up to which record the columns may be rewritten from the bodies.
     repair: Option<i64>,
+    /// The repositories that answer and that the checks do not confirm.
+    ill: BTreeMap<String, Ill>,
+    /// How many checks in a row could not be done.
+    failures: u32,
+}
+
+/// Since when the checks have not confirmed a repository that answers for its
+/// anchors: an outage of the repository itself is not counted.
+#[derive(Clone, Copy)]
+struct Ill {
+    since: i64,
+    /// [`anchor::Status::reached`] then.
+    reached: u64,
+    /// A check an hour or more later found the same.
+    long: bool,
 }
 
 impl Default for Schedule {
@@ -84,6 +100,8 @@ impl Default for Schedule {
             decisions: 0,
             stale: false,
             repair: None,
+            ill: BTreeMap::new(),
+            failures: 0,
         }
     }
 }
@@ -322,6 +340,9 @@ pub(super) fn decided(
             schedule.last = Some(Arc::new(checked));
         }
         schedule.repair = repair.or(schedule.repair);
+        if let Some(id) = store {
+            schedule.ill.remove(id);
+        }
     }
     ask(state);
 }
@@ -428,6 +449,13 @@ pub async fn check(state: &AppState, now: i64) {
         tracing::error!("the check of the audit log failed: {error:#}");
     }
     let mono = state.audit.monotonic_ms();
+    // Before the schedule is locked: an anchor's pass takes the two in the
+    // other order.
+    let reached: BTreeMap<String, u64> = result
+        .iter()
+        .flat_map(|read| read.stores.keys())
+        .filter_map(|id| Some((id.clone(), anchor::status(state, id).reached?)))
+        .collect();
     let mut schedule = state.audit.integrity.schedule();
     if schedule.decisions != decisions {
         (schedule.busy, schedule.asked) = (false, true);
@@ -469,7 +497,38 @@ pub async fn check(state: &AppState, now: i64) {
         .difference(&schedule.unconfirmed)
         .next()
         .is_some();
-    let wait = if !confirmed || anew {
+    // A check that could not be done says nothing about any repository.
+    schedule.failures = if failed {
+        schedule.failures.saturating_add(1)
+    } else {
+        0
+    };
+    if let Some(read) = read.as_ref().filter(|_| !failed) {
+        let before = std::mem::take(&mut schedule.ill);
+        for (id, store) in &read.stores {
+            let Some(&reached) = reached.get(id) else {
+                continue;
+            };
+            match store_state(&read.report, &store.view, now) {
+                None | Some(Reason::StoreChanged) => continue,
+                // An anchor may match nothing because of what is wrong.
+                Some(Reason::Behind | Reason::NoAnchors) if mismatched(&read.report) => continue,
+                Some(_) => {}
+            }
+            let mut ill = before
+                .get(id)
+                .copied()
+                .filter(|ill| ill.reached == reached)
+                .unwrap_or(Ill {
+                    since: mono,
+                    reached,
+                    long: false,
+                });
+            ill.long |= mono.saturating_sub(ill.since) >= RETRY_EVERY_MS;
+            schedule.ill.insert(id.clone(), ill);
+        }
+    }
+    let wait = if !confirmed || anew || schedule.ill.values().any(|ill| !ill.long) {
         RETRY_EVERY_MS
     } else {
         CHECK_EVERY_MS
@@ -1177,8 +1236,59 @@ pub(super) fn seen_address(store: &Listed) -> Option<String> {
     store.differs.and(store.place.as_ref()).map(shown)
 }
 
+/// What the alerts of the log are raised from.
+#[derive(Debug)]
+pub struct Watch {
+    /// The latest result; its repositories have the names the log remembers.
+    pub log: AuditIntegrity,
+    /// Repositories that have not answered for an anchor for
+    /// [`UNCONFIRMED_AFTER`].
+    pub silent: BTreeSet<String>,
+    /// Repositories that answer, and that checks an hour apart did not confirm.
+    pub unconfirmed: BTreeSet<String>,
+    /// Checks in a row that could not be done.
+    pub failures: u32,
+    /// The list of repositories was lost.
+    pub lost: bool,
+    /// Retention deletes no record of the log now.
+    pub blocked: bool,
+}
+
+pub async fn watch(state: &AppState) -> anyhow::Result<Watch> {
+    let mut log = current(state).await?;
+    let memory = stores::current(state);
+    let (ill, failures) = {
+        let schedule = state.audit.integrity.schedule();
+        (schedule.ill.clone(), schedule.failures)
+    };
+    let after = i64::try_from(UNCONFIRMED_AFTER.as_millis()).unwrap_or(i64::MAX);
+    let (mut silent, mut unconfirmed) = (BTreeSet::new(), BTreeSet::new());
+    for store in &mut log.stores {
+        if let Some(known) = memory.stores.get(&store.id) {
+            store.name.clone_from(&known.name);
+        }
+        let status = anchor::status(state, &store.id);
+        if status.quiet_ms.is_some_and(|quiet| quiet > after) {
+            silent.insert(store.id.clone());
+        }
+        let long = ill.get(&store.id).filter(|ill| ill.long);
+        if long.is_some_and(|ill| status.reached == Some(ill.reached)) {
+            unconfirmed.insert(store.id.clone());
+        }
+    }
+    let blocked = covers(state, 0).await?.is_err();
+    Ok(Watch {
+        blocked,
+        log,
+        silent,
+        unconfirmed,
+        failures,
+        lost: memory.lost,
+    })
+}
+
 /// The latest result, with what has changed since laid over it.
-pub(super) async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
+pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
     let (checked, born, next, busy) = {
         let schedule = state.audit.integrity.schedule();
         (
@@ -1348,6 +1458,14 @@ fn fill(answer: &mut AuditIntegrity, read: &Read) {
     answer.unanchored_since = read.unanchored_since;
     answer.more = report.more;
     answer.overflow = report.overflow;
+    // Another log has no point: the repository that holds its anchors.
+    let holds = |logs: &[Id]| {
+        let held = read.stores.iter().find(|(_, store)| {
+            let mut anchors = store.view.anchors.iter();
+            anchors.any(|anchor| logs.contains(&anchor.log))
+        });
+        held.map(|(id, _)| id.clone())
+    };
     answer.problems = report
         .problems
         .iter()
@@ -1363,7 +1481,9 @@ fn fill(answer: &mut AuditIntegrity, read: &Read) {
                 to_at: problem.to_at,
                 count: problem.count,
                 records: problem.records.clone(),
-                store: shown.map(|(store, _)| store.clone()),
+                store: shown
+                    .map(|(store, _)| store.clone())
+                    .or_else(|| holds(&problem.logs)),
                 anchor: shown.map(|(_, record)| *record),
                 other_server: problem.points.iter().any(|p| read.others.contains(p)),
             }
