@@ -36,7 +36,7 @@ use utoipa_axum::routes;
 use self::access::{Access, Right, Role, TOKEN_REFUSED, UNDECLARED, UserRole, every_right};
 use self::limits::GuardError;
 use self::tokens::{Denied, Principal};
-use crate::audit;
+use crate::audit::{self, budget};
 use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -525,7 +525,9 @@ pub async fn insert_session(
     user_id: &str,
     password_hash: &str,
 ) -> Result<Option<String>, ApiError> {
-    insert_session_for(state, user_id, password_hash, SESSION_LIFETIME, None, false).await
+    let opened =
+        insert_session_for(state, user_id, password_hash, SESSION_LIFETIME, None, false).await?;
+    Ok(opened.map(|(cookie_value, _)| cookie_value))
 }
 
 pub(crate) async fn insert_session_for(
@@ -535,7 +537,7 @@ pub(crate) async fn insert_session_for(
     lifetime: Duration,
     authenticated_at: Option<i64>,
     demo: bool,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Option<(String, i64)>, ApiError> {
     let mut tx = state.db.begin_write().await?;
     let opened = open_session(
         &mut tx,
@@ -549,9 +551,9 @@ pub(crate) async fn insert_session_for(
     let Some((cookie_value, signed_in)) = opened else {
         return Ok(None);
     };
-    audit::record(&mut tx, SIGN_IN, signed_in).await?;
+    let record = audit::record(&mut tx, SIGN_IN, signed_in).await?;
     tx.commit().await?;
-    Ok(Some(cookie_value))
+    Ok(Some((cookie_value, record)))
 }
 
 pub(crate) const SIGN_IN: &str = "auth.sign_in";
@@ -632,7 +634,7 @@ pub(crate) async fn start_session(
     jar: CookieJar,
     user_id: &str,
     password_hash: &str,
-) -> Result<CookieJar, ApiError> {
+) -> Result<(CookieJar, i64), ApiError> {
     start_session_for(
         state,
         jar,
@@ -653,8 +655,8 @@ pub(crate) async fn start_session_for(
     lifetime: Duration,
     authenticated_at: Option<i64>,
     demo: bool,
-) -> Result<CookieJar, ApiError> {
-    let cookie_value = insert_session_for(
+) -> Result<(CookieJar, i64), ApiError> {
+    let (cookie_value, record) = insert_session_for(
         state,
         user_id,
         password_hash,
@@ -664,7 +666,10 @@ pub(crate) async fn start_session_for(
     )
     .await?
     .ok_or(ApiError::Unauthorized)?;
-    Ok(jar.add(session_cookie(state, cookie_value, lifetime)))
+    Ok((
+        jar.add(session_cookie(state, cookie_value, lifetime)),
+        record,
+    ))
 }
 
 pub(crate) fn session_cookie(
@@ -749,18 +754,19 @@ async fn login(
     }
     // A disabled account and one without a password are answered like an unknown name.
     let user = sqlx::query(
-        "SELECT id, password_hash FROM admin_users \
+        "SELECT id, password_hash, role FROM admin_users \
          WHERE username = $1 AND disabled_at IS NULL AND password_hash <> ''",
     )
     .bind(&req.username)
     .fetch_optional(&state.db.pool)
     .await?;
-    let (user_id, stored) = match user {
+    let (user_id, stored, role) = match user {
         Some(row) => (
             Some(row.try_get::<String, _>("id")?),
             Some(row.try_get::<String, _>("password_hash")?),
+            row.try_get::<String, _>("role")?,
         ),
-        None => (None, None),
+        None => (None, None, String::new()),
     };
     // Asked for an unknown name too, so that the time of the answer tells nothing.
     let session = live_session(&state, &jar, user_id.as_deref().unwrap_or_default()).await?;
@@ -805,7 +811,11 @@ async fn login(
     state.auth.limits.login_succeeded(client, &req.username);
     state.auth.limits.name_released(&req.username, name_counted);
     state.auth.limits.remember(client, &user_id);
-    let jar = start_session(&state, jar, &user_id, &hash).await?;
+    if role != UserRole::Admin.as_str() {
+        state.auth.limits.check_password_use(&user_id)?;
+    }
+    let (jar, record) = start_session(&state, jar, &user_id, &hash).await?;
+    budget::charge(&state, &user_id, budget::bytes_of(&state, record).await);
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

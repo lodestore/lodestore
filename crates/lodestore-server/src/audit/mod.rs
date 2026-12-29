@@ -2,6 +2,7 @@
 //! in a chain where each record holds the hash of the one before it.
 
 pub mod api;
+pub mod budget;
 pub mod classify;
 pub mod fields;
 pub mod log;
@@ -36,6 +37,7 @@ pub struct AuditState {
     /// Outcomes that could not be written, oldest first.
     pending: Arc<Mutex<VecDeque<Pending>>>,
     folds: refusals::Folds,
+    budget: budget::Budget,
     #[cfg(feature = "test-hooks")]
     pub hooks: Arc<Hooks>,
 }
@@ -53,6 +55,10 @@ pub struct Hooks {
     pub skip_finish: std::sync::atomic::AtomicBool,
     /// An outcome is written and the answer to its COMMIT is lost.
     pub lose_outcome_answer: std::sync::atomic::AtomicBool,
+    /// The size of an account.
+    pub account_bytes: std::sync::atomic::AtomicI64,
+    /// Stands for the free space of the database's disk.
+    pub free_disk_bytes: std::sync::atomic::AtomicU64,
     /// The `ClientGone` of the latest recorded request.
     pub last_gone: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
@@ -90,6 +96,25 @@ impl AuditState {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn account_bytes(&self) -> i64 {
+        match self
+            .hooks
+            .account_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => budget::ACCOUNT_BYTES,
+            bytes => bytes,
+        }
+    }
+
+    fn free_disk_bytes(&self) -> Option<u64> {
+        let free = self
+            .hooks
+            .free_disk_bytes
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (free != 0).then_some(free)
+    }
+
     fn saw_gone(&self, gone: &tokio_util::sync::CancellationToken) {
         let last = self.hooks.last_gone.lock();
         *last.unwrap_or_else(PoisonError::into_inner) = Some(gone.clone());
@@ -118,6 +143,14 @@ impl AuditState {
 
     fn loses_the_answer(&self) -> bool {
         false
+    }
+
+    fn account_bytes(&self) -> i64 {
+        budget::ACCOUNT_BYTES
+    }
+
+    fn free_disk_bytes(&self) -> Option<u64> {
+        None
     }
 
     fn saw_gone(&self, _: &tokio_util::sync::CancellationToken) {}

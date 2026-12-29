@@ -8,13 +8,15 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
+use lodestore_format::audit::Actor;
 use sqlx::Row;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::audit::{self, classify};
+use crate::audit::{self, budget, classify};
+use crate::auth::access::Role;
 use crate::auth::limits::{self, GuardError};
-use crate::auth::{bearer_secret, start_session_for};
+use crate::auth::{SIGN_IN, bearer_secret, start_session_for};
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 
@@ -192,6 +194,13 @@ async fn auth_demo(
     }
     let client = limits::client_ip(&state.config, peer, &headers);
     state.auth.limits.check_demo(client)?;
+    // The limit per address does not bound all addresses together.
+    let visitor = Actor {
+        role: Some(Role::Demo.as_str().into()),
+        ..audit::nobody()
+    };
+    let asked = audit::handled(SIGN_IN, visitor);
+    let permit = budget::admit(&state, SIGN_IN, None, None, asked).await?;
     let admin = sqlx::query(
         "SELECT id, password_hash FROM admin_users \
          WHERE role = 'admin' AND disabled_at IS NULL AND password_hash <> '' \
@@ -200,7 +209,7 @@ async fn auth_demo(
     .fetch_optional(&state.db.pool)
     .await?
     .ok_or(ApiError::SetupRequired)?;
-    let jar = start_session_for(
+    let (jar, record) = start_session_for(
         &state,
         jar,
         &admin.try_get::<String, _>("id")?,
@@ -210,6 +219,7 @@ async fn auth_demo(
         true,
     )
     .await?;
+    permit.settle(&state, record).await;
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

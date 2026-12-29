@@ -24,7 +24,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::classify::UNCLASSIFIED;
-use super::{Class, Entry, INTENT_LIMIT, ObjectRef, Pending, log, object, refusals, write_outcome};
+use super::{
+    Class, Entry, INTENT_LIMIT, ObjectRef, Pending, budget, log, object, refusals, write_outcome,
+};
 use crate::auth::access::{Right, Role};
 use crate::auth::limits::client_ip;
 use crate::auth::tokens::Principal;
@@ -276,16 +278,16 @@ pub(crate) fn user_object(id: &str, name: &str) -> Object {
 
 /// Appends `entry` of `action` to a handler's own transaction, as its last
 /// statement: what it tells of and the record appear together or not at all.
+/// Returns its number.
 pub(crate) async fn record(
     conn: &mut AnyConnection,
     action: &'static str,
     mut entry: Entry,
-) -> Result<(), ApiError> {
+) -> Result<i64, ApiError> {
     entry.action = action.into();
     log::append(conn, entry)
         .await
-        .map_err(|error| unavailable(action, &error))?;
-    Ok(())
+        .map_err(|error| unavailable(action, &error))
 }
 
 /// Commits `tx` with the outcome as its last statement, so the change and the
@@ -670,7 +672,23 @@ async fn run(state: AppState, class: Class, request: Request, next: Next) -> Res
     // The body is not `Sync`: no `&Request` may live across an await.
     let (mut parts, body) = request.into_parts();
     let mut entry = described(&state, &parts, Some(class));
+    // What a refusal for the room says: not the object, so that its repeats fold.
+    let asked = Entry {
+        action: entry.action.clone(),
+        actor: entry.actor.clone(),
+        address: entry.address.clone(),
+        ..Entry::default()
+    };
     name(&state, &mut parts, Some(class), &mut entry).await;
+    let object = entry
+        .object
+        .as_ref()
+        .and_then(|object| object.id.as_deref());
+    let principal = parts.extensions.get::<Principal>();
+    let permit = match budget::admit(&state, action, principal, object, asked).await {
+        Ok(permit) => permit,
+        Err(error) => return error.into_response(),
+    };
     let request = Request::from_parts(parts, body);
     let draft = match begin(&state, action, entry).await {
         Ok(draft) => draft,
@@ -678,17 +696,17 @@ async fn run(state: AppState, class: Class, request: Request, next: Next) -> Res
     };
     // A task inside the task, so that a panic comes back here to be recorded.
     let handler = tokio::spawn(within(draft.clone(), next.run(request)).in_current_span());
-    match handler.await {
+    let answer = handler.await;
+    match &answer {
         Ok(response) => {
             let code = response.extensions().get::<ErrorCode>().map(|code| code.0);
             finish(&state, &draft, Some(response.status()), code).await;
-            response
         }
-        Err(error) => {
-            finish(&state, &draft, None, None).await;
-            raise(error)
-        }
+        Err(_) => finish(&state, &draft, None, None).await,
     }
+    let event = draft.lock().event;
+    permit.settle(&state, event).await;
+    answer.unwrap_or_else(raise)
 }
 
 /// Passes a panic on, for `CatchPanicLayer` to answer.

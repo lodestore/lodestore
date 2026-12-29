@@ -4,16 +4,18 @@
 //! A kind is who was refused what. Each user, with their tokens, has at most
 //! `ACTOR_KEYS` of them an hour and everybody who is not signed in shares
 //! `ANONYMOUS_KEYS` per action, so the log grows by a bounded amount however
-//! often and however variously somebody is refused.
+//! often and however variously somebody is refused. While the database is
+//! short of room, those of nobody signed in are only counted.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lodestore_format::audit::{ActorKind, Detail, Outcome};
+use lodestore_format::audit::{Actor, ActorKind, Detail, Outcome};
 use sqlx::Row;
 use tokio::sync::RwLock;
 use tracing::Instrument;
 
+use super::budget::{LOG_BUDGET, disk_is_low};
 use super::{Entry, INTENT_LIMIT, Pending, log, user_object};
 use crate::auth::limits::bucket;
 use crate::db::now_ms;
@@ -61,8 +63,13 @@ enum Key {
 
 impl Key {
     fn of(entry: &Entry) -> Key {
-        let action = entry.action.clone();
         let code = entry.code.clone().unwrap_or_default();
+        // An empty account refuses every action alike.
+        let action = if code == LOG_BUDGET {
+            String::new()
+        } else {
+            entry.action.clone()
+        };
         if code == WRONG_PASSWORD
             && let Some(object) = &entry.object
             && let Some(user) = object.id.clone()
@@ -91,7 +98,11 @@ impl Key {
                 .parse()
                 .map_or_else(|_| address.to_string(), |ip| bucket(ip).to_string())
         });
-        let group = if code == DEMO { DEMO } else { &action };
+        let group = if code == DEMO || code == LOG_BUDGET {
+            &code
+        } else {
+            &action
+        };
         Key::Anonymous {
             group: group.to_string(),
             address,
@@ -145,11 +156,15 @@ struct Window {
     seq: Option<i64>,
     /// Where wrong passwords came from, in the order seen.
     addresses: Vec<String>,
+    /// Nothing of it is in the log yet: the database was short of room.
+    held: bool,
 }
 
 impl Window {
-    fn holds(&self, now: i64) -> bool {
-        now < self.entry.at + WINDOW_MS
+    /// Whether a repeat at `now` is counted here. A held window stays open
+    /// while room is `low`.
+    fn holds(&self, now: i64, low: bool) -> bool {
+        now < self.entry.at + WINDOW_MS || (low && self.held)
     }
 
     fn saw(&mut self, address: Option<String>) {
@@ -174,24 +189,24 @@ impl Folds {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts `entry` in its window. `Some` if it opens one, and then it is to
-    /// be written; with it the ended window it replaces.
-    fn count(&self, mut entry: Entry) -> (Option<(Key, Entry)>, Option<Window>) {
+    /// Counts `entry` in its window. `Some` if it opens one that is to be
+    /// written now; with it the ended window it replaces. `low` holds it back.
+    fn count(&self, mut entry: Entry, low: bool) -> (Option<(Key, Entry)>, Option<Window>) {
         let now = entry.at;
         let mut open = self.lock();
         let mut key = Key::of(&entry);
-        if !open.get(&key).is_some_and(|window| window.holds(now))
+        if !open.get(&key).is_some_and(|window| window.holds(now, low))
             && let Some((limit, rest)) = key.limit()
             && open
                 .iter()
-                .filter(|(k, window)| k.same_group(&key) && window.holds(now))
+                .filter(|(k, window)| k.same_group(&key) && window.holds(now, low))
                 .count()
                 >= limit
         {
             key = rest;
         }
         if let Some(window) = open.get_mut(&key)
-            && window.holds(now)
+            && window.holds(now, low)
         {
             window.count += 1;
             window.last = window.last.max(now);
@@ -207,12 +222,13 @@ impl Folds {
             count: 1,
             seq: None,
             addresses: Vec::new(),
+            held: low,
         };
         if matches!(key, Key::Password { .. }) {
             window.saw(entry.address.clone());
         }
         let ended = open.insert(key.clone(), window);
-        (Some((key, entry)), ended)
+        ((!low).then_some((key, entry)), ended)
     }
 
     fn written(&self, key: &Key, at: i64, seq: i64) {
@@ -241,7 +257,9 @@ pub async fn refused(state: &AppState, mut entry: Entry) {
     if entry.at == 0 {
         entry.at = now_ms();
     }
-    let (first, ended) = state.audit.folds.count(entry);
+    let signed = |a: &Actor| matches!(a.kind, ActorKind::User | ActorKind::Token);
+    let low = !entry.actor.as_ref().is_some_and(signed) && disk_is_low(state).await;
+    let (first, ended) = state.audit.folds.count(entry, low);
     if let Some(ended) = ended {
         close(state, ended).await;
     }
@@ -313,14 +331,17 @@ async fn close(state: &AppState, window: Window) {
         count,
         seq,
         addresses,
+        held,
     } = window;
-    if count < 2 {
+    if count < 2 && !held {
         return;
     }
     let start = first.at;
-    first.at = last;
-    first.first_at = Some(start);
-    first.details.insert("last_at".into(), last.into());
+    if count > 1 {
+        first.at = last;
+        first.first_at = Some(start);
+        first.details.insert("last_at".into(), last.into());
+    }
     if !addresses.is_empty() {
         let named = addresses.iter().take(ADDRESSES_NAMED);
         let list = Detail::List {
@@ -345,8 +366,10 @@ async fn close(state: &AppState, window: Window) {
             (event, outcome)
         }
         // The first one waits to be written on its own; these are the others.
+        // Or it was held back, and this is the only record of them all.
         None => {
-            first.count = Some(count - 1);
+            let others = if held { count } else { count - 1 };
+            first.count = (others > 1 || !held).then_some(others);
             (0, first)
         }
     };
@@ -360,7 +383,8 @@ async fn close(state: &AppState, window: Window) {
 
 /// Writes the windows that have ended by `now`.
 pub async fn flush_due(state: &AppState, now: i64) {
-    for window in state.audit.folds.take(|window| !window.holds(now)) {
+    let low = disk_is_low(state).await;
+    for window in state.audit.folds.take(|window| !window.holds(now, low)) {
         close(state, window).await;
     }
 }

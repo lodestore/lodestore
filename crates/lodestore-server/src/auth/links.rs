@@ -19,7 +19,7 @@ use super::limits::{GuardError, client_ip};
 use super::{
     SESSION_LIFETIME, SIGN_IN, check_password, hash_password, open_session, session_cookie,
 };
-use crate::audit;
+use crate::audit::{self, budget};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -206,9 +206,12 @@ async fn accept(
         LinkKind::PasswordReset => "password_reset",
     };
     accepted.details.insert("link".into(), kind.into());
-    audit::record(&mut tx, ACCEPT_LINK, accepted).await?;
-    audit::record(&mut tx, SIGN_IN, signed_in).await?;
+    let accepted = audit::record(&mut tx, ACCEPT_LINK, accepted).await?;
+    let signed_in = audit::record(&mut tx, SIGN_IN, signed_in).await?;
     tx.commit().await?;
+    for record in [accepted, signed_in] {
+        budget::charge(&state, &user_id, budget::bytes_of(&state, record).await);
+    }
     state.auth.limits.remember(client, &user_id);
     let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
     Ok((jar, StatusCode::NO_CONTENT))

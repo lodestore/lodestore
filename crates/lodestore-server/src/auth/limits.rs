@@ -26,6 +26,9 @@ const LOGIN_PER_NAME_PER_HOUR: u32 = 60;
 const NAME_WINDOW: Duration = Duration::from_secs(3600);
 const KNOWN_BUCKETS_PER_NAME: usize = 16;
 const STEP_UP_FAILURES_PER_SESSION: u32 = 5;
+/// The sign-ins and password changes of one user who is not an administrator,
+/// which the limit on the audit log does not stop.
+pub const PASSWORD_PER_USER_PER_HOUR: u32 = 60;
 pub const PROBES_PER_SESSION: u32 = 2;
 pub const PROBES_PER_MINUTE: u32 = 30;
 const PROBE_BUSY_RETRY_AFTER_S: u64 = 5;
@@ -83,6 +86,7 @@ pub struct Limits {
     login_name: Arc<Attempts<[u8; 2]>>,
     known: Arc<Mutex<HashMap<String, VecDeque<IpAddr>>>>,
     step_up_failures: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
+    password_use: Arc<Attempts<String>>,
     probes_running: Arc<Mutex<HashMap<Vec<u8>, u32>>>,
     probes: Arc<Attempts<Vec<u8>>>,
     setup: Arc<Attempts<IpAddr>>,
@@ -99,6 +103,7 @@ impl Default for Limits {
             login_name: Arc::new(Attempts::new(LOGIN_PER_NAME_PER_HOUR, NAME_WINDOW)),
             known: Arc::default(),
             step_up_failures: Arc::default(),
+            password_use: Arc::new(Attempts::new(PASSWORD_PER_USER_PER_HOUR, NAME_WINDOW)),
             probes_running: Arc::default(),
             probes: Arc::new(Attempts::new(PROBES_PER_MINUTE, WINDOW)),
             setup: Arc::new(Attempts::new(SETUP_PER_MINUTE, WINDOW)),
@@ -237,6 +242,14 @@ impl Limits {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         failures.remove(session);
+    }
+
+    /// Counts a correct password of `user_id` that is about to open a session.
+    /// Wrong ones have limits of their own.
+    pub fn check_password_use(&self, user_id: &str) -> Result<(), GuardError> {
+        self.password_use
+            .hit(&user_id.to_string())
+            .map_err(GuardError::RateLimited)
     }
 
     /// Takes a place for a connection to an address the request names, so the

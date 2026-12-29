@@ -121,15 +121,25 @@ fn api_router() -> OpenApiRouter<AppState> {
 
 pub fn openapi() -> utoipa::openapi::OpenApi {
     let mut spec = api_router().split_for_parts().1;
-    add_audit_unavailable(&mut spec);
+    add_record_answers(&mut spec);
     spec
 }
 
-/// Every recorded route can also answer that its action could not be written down.
-fn add_audit_unavailable(spec: &mut utoipa::openapi::OpenApi) {
+/// Every recorded route can also answer that its action could not be written
+/// down, or that too much was.
+fn add_record_answers(spec: &mut utoipa::openapi::OpenApi) {
     use utoipa::openapi::{Content, Ref, RefOr, ResponseBuilder};
-    const TEXT: &str = "`audit_unavailable`: the action could not be written to the audit log, \
-        so it did not start";
+    const ANSWERS: [(&str, &str); 2] = [
+        (
+            "429",
+            "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+        ),
+        (
+            "503",
+            "`audit_unavailable`: the action could not be written to the audit log, \
+             so it did not start",
+        ),
+    ];
     for (path, item) in &mut spec.paths.paths {
         for (method, operation) in [
             (Method::GET, &mut item.get),
@@ -146,17 +156,19 @@ fn add_audit_unavailable(spec: &mut utoipa::openapi::OpenApi) {
                 continue;
             }
             let responses = &mut operation.responses.responses;
-            match responses.get_mut("503") {
-                Some(RefOr::T(response)) => {
-                    response.description = format!("{}. {TEXT}", response.description);
-                }
-                Some(RefOr::Ref(_)) => {}
-                None => {
-                    let body = Content::new(Some(Ref::from_schema_name("ErrorBody")));
-                    let response = ResponseBuilder::new()
-                        .description(TEXT)
-                        .content("application/json", body);
-                    responses.insert("503".into(), response.build().into());
+            for (status, text) in ANSWERS {
+                match responses.get_mut(status) {
+                    Some(RefOr::T(response)) => {
+                        response.description = format!("{}. {text}", response.description);
+                    }
+                    Some(RefOr::Ref(_)) => {}
+                    None => {
+                        let body = Content::new(Some(Ref::from_schema_name("ErrorBody")));
+                        let response = ResponseBuilder::new()
+                            .description(text)
+                            .content("application/json", body);
+                        responses.insert(status.into(), response.build().into());
+                    }
                 }
             }
         }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
 use lodestore_format::audit::{Actor, ActorKind, Envelope, GENESIS, Object, Outcome, record_hash};
-use lodestore_server::audit::{self, Class, Entry, log, refusals, worker};
+use lodestore_server::audit::{self, Class, Entry, budget, log, refusals, worker};
 use lodestore_server::auth::access::{Right, Table};
 use lodestore_server::auth::tokens::Scope;
 use lodestore_server::config::Config;
@@ -1610,4 +1610,447 @@ async fn the_demo_is_recorded_and_bounded() {
         assert_eq!(visitor.get(RECORDS).await.status, 403, "[{name}]");
         ts.stop().await;
     }
+}
+
+const KIB: i64 = 1024;
+const CANCEL: &str = "/api/v1/jobs/nope/cancel";
+
+fn small_accounts(ts: &TestServer, bytes: i64) {
+    ts.state().audit.hooks.account_bytes.store(bytes, SeqCst);
+}
+
+fn new_token() -> Value {
+    json!({ "name": "ci", "scopes": ["hosts:read"], "expires_in_days": null })
+}
+
+/// The id and secret of a token `api` makes.
+async fn make_token(api: &Api, scopes: &[&str]) -> (String, String) {
+    let body = json!({ "name": "ci", "scopes": scopes, "expires_in_days": null });
+    let response = api.post("/api/v1/tokens", &body).await;
+    let status = response.status();
+    let made: Value = response.json().await.unwrap();
+    assert_eq!(status, 201, "{made}");
+    let text = |value: &Value| value.as_str().unwrap().to_string();
+    (text(&made["item"]["id"]), text(&made["token"]))
+}
+
+async fn revoke(api: &Api, id: &str) -> u16 {
+    let path = format!("/api/v1/tokens/{id}/revoke");
+    api.post(&path, &json!({})).await.status().as_u16()
+}
+
+/// Posts until the account is empty; what was answered before that.
+async fn flood(api: &Api, path: &str, body: &Value) -> Vec<u16> {
+    let mut before = Vec::new();
+    for _ in 0..500 {
+        let response = api.post(path, body).await;
+        if response.status() != 429 {
+            before.push(response.status().as_u16());
+            continue;
+        }
+        assert!(response.headers().contains_key("retry-after"));
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["code"], "rate_limited", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.starts_with("Too many actions"), "{message}");
+        return before;
+    }
+    panic!("no limit at {path}: {before:?}");
+}
+
+async fn token_flood(client: &reqwest::Client, ts: &TestServer, token: &str) -> (usize, u16) {
+    for sent in 0..500 {
+        let response = client
+            .post(format!("{}{CANCEL}", ts.rest_url()))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        if status == 429 {
+            return (sent, status);
+        }
+        assert_eq!(status, 404);
+    }
+    panic!("no limit");
+}
+
+/// The bytes of the records, outcomes included, of the events `of` picks.
+async fn bytes_where(ts: &TestServer, of: &str) -> i64 {
+    let query = format!(
+        "SELECT CAST(COALESCE(SUM(octet_length(body)), 0) AS BIGINT) FROM audit_events \
+         WHERE ({of}) OR of_seq IN (SELECT seq FROM audit_events WHERE {of})"
+    );
+    number(ts, &query).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_in_flood_is_bounded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let operator = ts.user("ola", "operator").await;
+        for n in 0..200 {
+            let response = operator.post("/api/v1/tokens", &new_token()).await;
+            assert_eq!(response.status(), 201, "[{name}] ordinary work, {n}");
+        }
+
+        small_accounts(&ts, 32 * KIB);
+        let stale = async |who: &str| {
+            let user = ts.user(who, "viewer").await;
+            let update = "UPDATE sessions SET authenticated_at = 0 WHERE user_id";
+            sql(&ts, format!("{update} = 'user-{who}'")).await;
+            user
+        };
+        let floods = [
+            (
+                stale("vic").await,
+                "vic",
+                "/api/v1/tokens",
+                new_token(),
+                403,
+            ),
+            (
+                ts.user("val", "viewer").await,
+                "val",
+                "/api/v1/tokens/nope/revoke",
+                json!({}),
+                404,
+            ),
+            (
+                ts.user("vet", "viewer").await,
+                "vet",
+                "/api/v1/tokens",
+                json!({ "name": "ci", "scopes": ["root"], "expires_in_days": null }),
+                422,
+            ),
+        ];
+        for (user, who, path, body, status) in floods {
+            let before = flood(&user, path, &body).await;
+            assert!(!before.is_empty(), "[{name}] {who}");
+            assert!(before.iter().all(|s| *s == status), "[{name}] {who}");
+            let rows = count_records(&ts).await;
+            for _ in 0..100 {
+                assert_eq!(user.post(path, &body).await.status(), 429, "[{name}]");
+            }
+            assert_eq!(count_records(&ts).await, rows, "[{name}] {who}");
+            let of = format!("actor_id = 'user-{who}'");
+            let written = bytes_where(&ts, &of).await;
+            assert!(
+                written <= 32 * KIB + budget::HOLD_BYTES,
+                "[{name}] {written}"
+            );
+
+            let path = format!("/api/v1/users/user-{who}/disable");
+            let response = api.post(&path, &json!({})).await;
+            assert!(response.status().is_success(), "[{name}]");
+            assert_eq!(latest(&api).await["action"], "user.disable", "[{name}]");
+        }
+        refusals::flush_due(ts.state(), now_ms() + refusals::WINDOW_MS).await;
+        let limited = "SELECT CAST(SUM(count) AS BIGINT) FROM audit_events \
+                       WHERE kind = 'event' AND actor_id = 'user-vic' AND search LIKE '%log_budget%'";
+        let limited = sqlx::query_scalar::<_, Option<i64>>(limited)
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(limited, Some(101), "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_token_does_not_stop_the_others() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let owner = ts.user("ola", "operator").await;
+        let (first_id, first) = make_token(&owner, &["jobs:run"]).await;
+        let mut tokens = Vec::new();
+        for _ in 0..11 {
+            tokens.push(make_token(&owner, &["jobs:run"]).await.1);
+        }
+        small_accounts(&ts, 64 * KIB);
+        let client = reqwest::Client::new();
+
+        let (sent, _) = token_flood(&client, &ts, &first).await;
+        assert!(sent > 3, "[{name}] {sent}");
+        // Half of the owner's account is left for the others.
+        let (second, _) = token_flood(&client, &ts, &tokens[0]).await;
+        assert!(second > 3, "[{name}] {second}");
+        // Two halves reserve all but the last share; a third takes what is left.
+        token_flood(&client, &ts, &tokens[1]).await;
+        for token in &tokens[2..] {
+            let (sent, _) = token_flood(&client, &ts, token).await;
+            assert!(sent <= 1, "[{name}] a new token adds nothing: {sent}");
+        }
+        let written = bytes_where(&ts, "actor_kind = 'token'").await;
+        assert!(
+            written <= 64 * KIB + budget::HOLD_BYTES,
+            "[{name}] {written}"
+        );
+
+        let response = owner.post("/api/v1/auth/logout", &json!({})).await;
+        assert_eq!(response.status(), 204, "[{name}]");
+        let owner = Api::login(&ts.rest_url(), "ola", ADMIN_PASSWORD).await;
+        assert_eq!(revoke(&owner, &first_id).await, 204, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demo_address_takes_half_at_most() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut ts = TestServer::start_with(&backend, |c| {
+            trusting_proxy(c);
+            c.schedule_tick_secs = 0;
+        })
+        .await;
+        seed_objects(&ts).await;
+        ts.config.demo_mode = true;
+        ts.restart().await;
+        small_accounts(&ts, 24 * KIB);
+        let client = reqwest::Client::new();
+        let base = ts.rest_url();
+        let sign_in = async |address: &str| {
+            let request = client.post(format!("{base}/api/v1/auth/demo"));
+            let response = request.header("x-forwarded-for", address).send();
+            let response = response.await.unwrap();
+            let status = response.status().as_u16();
+            let cookie = response.headers().get("set-cookie").cloned();
+            let retry = response.headers().contains_key("retry-after");
+            (status, cookie, retry)
+        };
+        let download = async |cookie: &str, address: &str| {
+            let request = client.get(format!("{base}/api/v1/downloads/d-1/archive"));
+            let request = request.header("x-forwarded-for", address);
+            let response = request.header("cookie", cookie).send().await.unwrap();
+            response.status().as_u16()
+        };
+
+        let mut cookie = None;
+        let mut signed = 0;
+        let refused = loop {
+            let (status, set, retry) = sign_in("203.0.113.1").await;
+            if status != 204 {
+                break (status, retry);
+            }
+            cookie = set;
+            signed += 1;
+            assert!(signed < 29, "[{name}] the address has no share of its own");
+        };
+        assert_eq!(refused, (429, true), "[{name}] after {signed}");
+        let sessions = number(&ts, "SELECT COUNT(*) FROM sessions").await;
+        assert_eq!(sign_in("203.0.113.1").await.0, 429, "[{name}]");
+        let now = number(&ts, "SELECT COUNT(*) FROM sessions").await;
+        assert_eq!(now, sessions, "[{name}] a session past the limit");
+
+        let cookie = cookie.expect("a cookie").to_str().unwrap().to_string();
+        let cookie = cookie.split(';').next().unwrap();
+        // The visitor of that address is stopped, one from elsewhere is not.
+        assert_eq!(download(cookie, "203.0.113.1").await, 429, "[{name}]");
+        let (status, other, _) = sign_in("198.51.100.7").await;
+        assert_eq!(status, 204, "[{name}]");
+        let other = other.expect("a cookie").to_str().unwrap().to_string();
+        let other = other.split(';').next().unwrap();
+        let status = download(other, "198.51.100.7").await;
+        assert!(status != 429 && status != 403, "[{name}] {status}");
+
+        // The demo's whole account empties, and no new address gets past it.
+        let mut n = 0;
+        while sign_in(&format!("192.0.2.{n}")).await.0 == 204 {
+            n += 1;
+            assert!(n < 200, "[{name}] the demo has no account");
+        }
+        assert_eq!(download(other, "198.51.100.7").await, 429, "[{name}]");
+        refusals::flush_due(ts.state(), now_ms() + refusals::WINDOW_MS).await;
+        let folded = "SELECT COUNT(*) FROM audit_events WHERE kind = 'event' \
+                      AND search LIKE '%log_budget%'";
+        let folded = number(&ts, folded).await;
+        assert!((1..=17).contains(&folded), "[{name}] {folded}");
+
+        if ts.state().db.dialect == Dialect::Sqlite {
+            low_disk(&ts);
+            assert_eq!(download(other, "198.51.100.7").await, 503, "[{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+fn low_disk(ts: &TestServer) {
+    let free = budget::RESERVE_BYTES - 1024 * 1024;
+    ts.state().audit.hooks.free_disk_bytes.store(free, SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stolen_session_does_not_lock_the_owner_out() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, trusting_proxy).await;
+        let admin = ts.api().await;
+        // Sign-ins of vic that count against the hour: this one.
+        let stolen = ts.user("vic", "viewer").await;
+        let mut used = 1;
+        let (mine, _) = make_token(&stolen, &["hosts:read"]).await;
+        let (spare, _) = make_token(&stolen, &["hosts:read"]).await;
+        let (theirs, _) = make_token(&admin, &["hosts:read"]).await;
+        small_accounts(&ts, 32 * KIB);
+        flood(&stolen, "/api/v1/tokens/nope/revoke", &json!({})).await;
+
+        let owner = Api::login(&ts.rest_url(), "vic", ADMIN_PASSWORD).await;
+        used += 1;
+        assert_eq!(revoke(&owner, &mine).await, 204, "[{name}]");
+        assert_eq!(latest(&admin).await["action"], "token.revoke", "[{name}]");
+        // Once per token, and only one's own.
+        assert_eq!(revoke(&owner, &mine).await, 429, "[{name}]");
+        assert_eq!(revoke(&owner, &theirs).await, 429, "[{name}]");
+
+        let url = format!("{}/api/v1/tokens/{spare}/revoke", ts.rest_url());
+        let client = reqwest::Client::new();
+        let parallel: Vec<_> = (0..20)
+            .map(|_| {
+                let request = client.post(&url).header("cookie", owner.cookie());
+                tokio::spawn(request.header("x-csrf-token", owner.csrf()).send())
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for request in parallel {
+            statuses.push(request.await.unwrap().unwrap().status().as_u16());
+        }
+        statuses.sort_unstable();
+        assert_eq!(statuses[0], 204, "[{name}] {statuses:?}");
+        assert!(
+            statuses[1..].iter().all(|s| *s == 429),
+            "[{name}] {statuses:?}"
+        );
+
+        let change = json!({
+            "current_password": ADMIN_PASSWORD, "new_password": PASSWORD, "revoke_tokens": true,
+        });
+        let response = owner.post("/api/v1/account/password", &change).await;
+        assert_eq!(response.status(), 204, "[{name}]");
+        used += 1;
+        assert_eq!(
+            latest(&admin).await["action"],
+            "account.change_password",
+            "[{name}]"
+        );
+        let owner = Api::login(&ts.rest_url(), "vic", PASSWORD).await;
+        used += 1;
+        let response = owner.post("/api/v1/auth/logout", &json!({})).await;
+        assert_eq!(response.status(), 204, "[{name}]");
+        assert_eq!(latest(&admin).await["action"], "auth.sign_out", "[{name}]");
+
+        // Wrong passwords have limits of their own.
+        for _ in 0..3 {
+            let status = try_password(&ts, "vic", "not it at all!", "203.0.113.9").await;
+            assert_eq!(status, 401, "[{name}]");
+        }
+        let owner = Api::login(&ts.rest_url(), "vic", PASSWORD).await;
+        used += 1;
+        while try_password(&ts, "vic", PASSWORD, "127.0.0.1").await == 204 {
+            used += 1;
+            assert!(used <= 60, "[{name}] no limit on correct passwords");
+        }
+        assert_eq!(used, 60, "[{name}]");
+        wait_events(&ts, "auth.sign_in", 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let rows = count_records(&ts).await;
+        let status = try_password(&ts, "vic", PASSWORD, "127.0.0.1").await;
+        assert_eq!(status, 429, "[{name}]");
+        let change = json!({
+            "current_password": PASSWORD, "new_password": ADMIN_PASSWORD, "revoke_tokens": false,
+        });
+        let response = owner.post("/api/v1/account/password", &change).await;
+        assert_eq!(response.status(), 429, "[{name}]");
+        assert_eq!(count_records(&ts).await, rows, "[{name}]");
+
+        for n in 0..61 {
+            let status = try_password(&ts, "admin", ADMIN_PASSWORD, "127.0.0.1").await;
+            assert_eq!(status, 204, "[{name}] the administrator, {n}");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_disk_stops_users_before_admins() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        // The server does not see the disk of PostgreSQL.
+        if ts.state().db.dialect != Dialect::Sqlite {
+            ts.stop().await;
+            continue;
+        }
+        let operator = ts.user("ola", "operator").await;
+        ts.user("bob", "operator").await;
+        low_disk(&ts);
+
+        let rows = count_records(&ts).await;
+        let response = operator.post("/api/v1/tokens", &new_token()).await;
+        let (status, error) = refusal(response).await;
+        assert_eq!(status, 503, "[{name}] {error}");
+        assert_eq!(error["code"], "audit_unavailable", "[{name}]");
+        assert!(
+            error["message"].as_str().unwrap().contains("disk is full"),
+            "[{name}] {error}"
+        );
+        assert_eq!(count_records(&ts).await, rows, "[{name}]");
+        // Refusals of nobody signed in are counted, not written.
+        for _ in 0..3 {
+            let status = try_password(&ts, "ola", "not it at all!", "127.0.0.1").await;
+            assert_eq!(status, 401, "[{name}]");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        refusals::flush_due(ts.state(), now_ms() + refusals::WINDOW_MS).await;
+        assert_eq!(count_records(&ts).await, rows, "[{name}]");
+
+        let admin = ts.api().await;
+        assert_eq!(change_bob(&admin).await.status(), 204, "[{name}]");
+        assert_eq!(count_records(&ts).await, rows + 3, "[{name}]");
+        let signed = Api::login(&ts.rest_url(), "ola", ADMIN_PASSWORD).await;
+        let response = signed.post("/api/v1/tokens", &new_token()).await;
+        assert_eq!(response.status(), 503, "[{name}]");
+
+        // Pages freed inside the database are room too.
+        let fill = "CREATE TABLE filler AS SELECT zeroblob(4194304) AS b";
+        sql(&ts, fill.into()).await;
+        sql(&ts, "DROP TABLE filler".into()).await;
+        let response = signed.post("/api/v1/tokens", &new_token()).await;
+        assert_eq!(response.status(), 201, "[{name}]");
+
+        refusals::flush_due(ts.state(), now_ms() + refusals::WINDOW_MS).await;
+        let held = "SELECT COUNT(*) FROM audit_events WHERE kind = 'event' \
+                    AND action = 'auth.sign_in' AND object_name = 'ola' AND count = 3";
+        assert_eq!(number(&ts, held).await, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[test]
+fn every_recorded_route_names_its_refusals() {
+    let spec = serde_json::to_value(lodestore_server::api::openapi()).unwrap();
+    let mut recorded = 0;
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            let Ok(method) = method.to_uppercase().parse::<Method>() else {
+                continue;
+            };
+            if matches!(audit::classify(&method, path), Class::NotRecorded { .. }) {
+                continue;
+            }
+            recorded += 1;
+            for status in ["429", "503"] {
+                let answer = &operation["responses"][status];
+                assert_eq!(
+                    answer["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ErrorBody",
+                    "{method} {path} {status}"
+                );
+            }
+        }
+    }
+    assert!(recorded > 50, "{recorded}");
 }

@@ -15,6 +15,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use super::access::Role;
 use super::limits::{GuardError, client_ip};
 use super::users::{drop_links_created_by, revoke_own_tokens};
 use super::{
@@ -22,7 +23,7 @@ use super::{
     check_password, hash_password, insert_session_row, lock_users, session_cookie, session_hash,
     session_password_failed, verify_password,
 };
-use crate::audit;
+use crate::audit::{self, budget};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::maintenance::gc::api::FieldError;
@@ -267,6 +268,9 @@ async fn change_password(
     }
     state.auth.limits.login_succeeded(client, &user.username);
     state.auth.limits.step_up_succeeded(&session);
+    if user.role != Role::Admin {
+        state.auth.limits.check_password_use(&user.user_id)?;
+    }
 
     let new = input.new_password;
     let new_hash = state.auth.argon.run(move || hash_password(&new)).await??;
@@ -311,8 +315,10 @@ async fn change_password(
     entry.outcome = Outcome::Done;
     let revoked = input.revoke_tokens.into();
     entry.details.insert("revoke_tokens".into(), revoked);
-    audit::record(&mut tx, CHANGE_PASSWORD, entry).await?;
+    let record = audit::record(&mut tx, CHANGE_PASSWORD, entry).await?;
     tx.commit().await.map_err(ApiError::from)?;
+    let written = budget::bytes_of(&state, record).await;
+    budget::charge(&state, &user.user_id, written);
     let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
     Ok((jar, StatusCode::NO_CONTENT))
 }
