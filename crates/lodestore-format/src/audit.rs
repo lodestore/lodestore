@@ -1,5 +1,6 @@
 //! Audit log records, shared by the server and `lode`: the bytes the hash chain
-//! covers, how they are kept small, and the seal of a service record.
+//! covers, how they are kept small, the seal of a service record, and the header
+//! and lines of an export.
 //!
 //! A body is serialised once. Its hash and every later check are of those exact
 //! bytes. `v` grows only when the meaning of `v`, `log`, `seq`, `prev`, `at`
@@ -25,6 +26,11 @@ pub const MAX_LINE: usize = 64 * 1024;
 pub const MAX_CHANGES: usize = 48;
 pub const MAX_DETAILS: usize = 24;
 pub const MAX_SEALS: usize = 128;
+/// Grows when the form of a line or of a seal, the rules that say a file is
+/// complete, or the meaning of a header field changes.
+pub const EXPORT_VERSION: u32 = 1;
+/// The largest first line of an export.
+pub const MAX_HEADER: usize = 1024 * 1024;
 
 const HASH_CONTEXT: &str = "lodestore v1 audit record";
 /// How many items of a list and how many bytes of a string, as JSON writes it,
@@ -32,6 +38,7 @@ const HASH_CONTEXT: &str = "lodestore v1 audit record";
 /// whole record.
 const LEVELS: [(usize, usize); 4] = [(10, 512), (5, 256), (2, 128), (0, 64)];
 const OBJECT: &str = "audit record";
+const EXPORT: &str = "audit export";
 
 /// One record. The field order is the order of the bytes, so it never changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -548,4 +555,75 @@ pub fn seal_is_valid(k_srv: &[u8; 32], repo_id: &RepoId, hash: &[u8; 32], seal: 
         && HEXLOWER
             .decode(seal.mac.as_bytes())
             .is_ok_and(|mac| bool::from(expected.ct_eq(mac.as_slice())))
+}
+
+/// The first line of an export of all records. A reader skips a field it does
+/// not know.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportHeader {
+    /// `EXPORT_VERSION`; the name also says what kind of file this is.
+    pub lodestore_audit: u32,
+    pub log: String,
+    /// The period asked for, `[from, to)` in milliseconds since the Unix epoch.
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    /// The number the export continues after, when it was asked for by number.
+    pub after: Option<u64>,
+    /// The first and the last record that belong to what was asked for.
+    pub first: Option<u64>,
+    pub last: Option<u64>,
+    /// The number of the last line of the file.
+    pub through: u64,
+    /// Lines of the export that a reader needs and the file may not hold.
+    pub service: Vec<String>,
+}
+
+impl ExportHeader {
+    pub fn line(&self) -> Result<String> {
+        let line = serde_json::to_string(self)
+            .map_err(|error| Error::InvalidInput(format!("{EXPORT}: {error}")))?;
+        if line.len() > MAX_HEADER {
+            return Err(Error::InvalidInput(format!(
+                "{EXPORT}: the header is longer than {MAX_HEADER} bytes"
+            )));
+        }
+        Ok(line)
+    }
+
+    /// The version first: a newer header may hold other things under the same names.
+    pub fn parse(line: &str) -> Result<ExportHeader> {
+        #[derive(Deserialize)]
+        struct Version {
+            lodestore_audit: u32,
+        }
+        let corrupt = |reason: String| Error::corrupt(EXPORT, reason);
+        if line.len() > MAX_HEADER {
+            return Err(corrupt(format!(
+                "the header is longer than {MAX_HEADER} bytes"
+            )));
+        }
+        let version: Version =
+            serde_json::from_str(line).map_err(|error| corrupt(error.to_string()))?;
+        match version.lodestore_audit {
+            EXPORT_VERSION => {
+                serde_json::from_str(line).map_err(|error| corrupt(error.to_string()))
+            }
+            0 => Err(corrupt("version 0".into())),
+            newer => Err(Error::UnsupportedVersion {
+                what: EXPORT,
+                required: newer,
+                supported: EXPORT_VERSION,
+            }),
+        }
+    }
+}
+
+/// One record of an export: its hash, the seals if it has any, and the exact
+/// text of its body, which is not parsed.
+pub fn export_line(hash: &str, seals: &[Seal], body: &str) -> String {
+    let seals = match serde_json::to_string(seals) {
+        Ok(json) if !seals.is_empty() => format!(r#""seals":{json},"#),
+        _ => String::new(),
+    };
+    format!(r#"{{"hash":"{hash}",{seals}"record":{body}}}"#)
 }

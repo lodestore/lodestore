@@ -745,6 +745,9 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
     for body in hex_fields(&vectors(fixtures, "audit-vectors.json")?, "body")? {
         out.push(("audit_record", body));
     }
+    for header in hex_fields(&vectors(fixtures, "audit-export-vectors.json")?, "header")? {
+        out.push(("audit_record", header));
+    }
 
     let source = vectors(fixtures, "source-vectors.json")?;
     let encoded = source

@@ -19,7 +19,7 @@ use lodestore_format::attest::{
     ATTEST_FRAME_V1, MAX_ATTEST_SIZE, attest_key, open_attestation, open_provenance,
     peek_attestation,
 };
-use lodestore_format::audit::{Envelope, Record};
+use lodestore_format::audit::{Envelope, ExportHeader, Record};
 use lodestore_format::crypto::{
     self, Entropy, NONCE_LEN, RepoId, attest_mac, open_gc_manifest_body, open_index_shard,
     open_provenance_body, open_writer_marker_body, seal_gc_manifest_body, seal_index_shard,
@@ -110,6 +110,8 @@ pub fn audit_record(data: &[u8]) {
         let envelope = envelope.expect("a record that parses has an envelope");
         assert_eq!((envelope.seq, envelope.prev), (record.seq, record.prev));
     }
+    // The first line of an export of the log.
+    let _ = ExportHeader::parse(body);
 }
 
 pub fn attest_peek(data: &[u8]) {

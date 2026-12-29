@@ -35,6 +35,7 @@ mod attest_upgrade;
 mod attest_verify;
 mod audit;
 mod audit_details;
+mod audit_export;
 mod auth;
 mod bootstrap;
 mod browse;

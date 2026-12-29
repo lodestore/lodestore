@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use data_encoding::HEXLOWER;
 use lodestore_format::Error;
 use lodestore_format::audit::{
-    Actor, ActorKind, Change, Detail, Envelope, Follow, GENESIS, MAX_BODY, MAX_CHANGES,
-    MAX_DETAILS, Object, Outcome, Owner, Record, RecordKind, Scalar, Seal, Text, record_hash, seal,
-    seal_is_valid,
+    Actor, ActorKind, Change, Detail, Envelope, ExportHeader, Follow, GENESIS, MAX_BODY,
+    MAX_CHANGES, MAX_DETAILS, MAX_HEADER, Object, Outcome, Owner, Record, RecordKind, Scalar, Seal,
+    Text, export_line, record_hash, seal, seal_is_valid,
 };
 use lodestore_format::crypto::attest_mac;
 use proptest::prelude::*;
@@ -759,4 +759,182 @@ fn a_seal_binds_one_record() {
     ]);
     let whole = record.encode_whole().unwrap();
     assert_eq!(Record::parse(&whole.body).unwrap(), record);
+}
+
+/// An export of a period from the start of the log, and one that continues
+/// after record 3 of a log whose start was deleted.
+fn headers() -> [ExportHeader; 2] {
+    let chain = chain();
+    let line = |index: usize| {
+        let (body, seals) = &chain[index];
+        export_line(&HEXLOWER.encode(&record_hash(body.as_bytes())), seals, body)
+    };
+    let by_period = ExportHeader {
+        lodestore_audit: 1,
+        log: LOG.into(),
+        from: Some(AT),
+        to: Some(AT + 86_400_000),
+        first: Some(1),
+        last: Some(6),
+        through: 7,
+        ..ExportHeader::default()
+    };
+    let by_number = ExportHeader {
+        lodestore_audit: 1,
+        log: LOG.into(),
+        after: Some(3),
+        first: Some(4),
+        last: Some(6),
+        through: 7,
+        service: vec![line(6)],
+        ..ExportHeader::default()
+    };
+    [by_period, by_number]
+}
+
+fn export_vectors() -> Value {
+    let headers: Vec<Value> = headers()
+        .iter()
+        .map(|header| json!({ "header": HEXLOWER.encode(header.line().unwrap().as_bytes()) }))
+        .collect();
+    let lines: Vec<Value> = chain()
+        .into_iter()
+        .map(|(body, seals)| {
+            let hash = HEXLOWER.encode(&record_hash(body.as_bytes()));
+            let line = export_line(&hash, &seals, &body);
+            json!({ "line": HEXLOWER.encode(line.as_bytes()) })
+        })
+        .collect();
+    json!({ "lodestore_audit": 1, "headers": headers, "lines": lines })
+}
+
+fn export_vector_path() -> PathBuf {
+    vector_path().with_file_name("audit-export-vectors.json")
+}
+
+#[test]
+fn export_vectors_match() {
+    let committed: Value =
+        serde_json::from_str(&fs::read_to_string(export_vector_path()).unwrap()).unwrap();
+    assert_eq!(export_vectors(), committed);
+
+    let text = |value: &Value| {
+        let bytes = HEXLOWER.decode(value.as_str().unwrap().as_bytes()).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let [by_period, by_number] = headers();
+    let first = text(&committed["headers"][0]["header"]);
+    // The empty fields are written, so a reader sees what was not asked for.
+    assert!(first.contains(r#""after":null"#), "{first}");
+    assert!(first.ends_with(r#""through":7,"service":[]}"#), "{first}");
+    assert_eq!(ExportHeader::parse(&first).unwrap(), by_period);
+    let second = text(&committed["headers"][1]["header"]);
+    assert_eq!(ExportHeader::parse(&second).unwrap(), by_number);
+
+    // A sealed line and one without seals, spelled out.
+    let chain = chain();
+    let (body, _) = &chain[0];
+    let hash = HEXLOWER.encode(&record_hash(body.as_bytes()));
+    assert_eq!(
+        text(&committed["lines"][0]["line"]),
+        format!(r#"{{"hash":"{hash}","record":{body}}}"#)
+    );
+    let (body, seals) = &chain[6];
+    let hash = HEXLOWER.encode(&record_hash(body.as_bytes()));
+    let seals = serde_json::to_string(seals).unwrap();
+    assert_eq!(
+        text(&committed["lines"][6]["line"]),
+        format!(r#"{{"hash":"{hash}","seals":{seals},"record":{body}}}"#)
+    );
+
+    // A field of a later version is skipped.
+    let more = first.replacen('{', r#"{"anchor":{"seq":7},"#, 1);
+    assert_eq!(ExportHeader::parse(&more).unwrap(), by_period);
+    // A newer version is told apart from damage, whatever its fields became.
+    let newer = r#"{"lodestore_audit":2,"log":7,"through":"end"}"#;
+    assert!(matches!(
+        ExportHeader::parse(newer),
+        Err(Error::UnsupportedVersion {
+            required: 2,
+            supported: 1,
+            ..
+        })
+    ));
+    for damaged in [
+        "",
+        "{}",
+        r#"{"lodestore_audit":0}"#,
+        r#"{"lodestore_audit":1,"log":7}"#,
+        &first[..first.len() - 1],
+    ] {
+        assert!(
+            matches!(ExportHeader::parse(damaged), Err(Error::Corrupt { .. })),
+            "{damaged}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "generates frozen fixtures; run once via LODE_GENERATE_FIXTURES=1 cargo nextest run -p lodestore-format --run-ignored only audit::export_vectors_generate_v1"]
+fn export_vectors_generate_v1() {
+    if std::env::var_os("LODE_GENERATE_FIXTURES").is_none() {
+        eprintln!("skipped: set LODE_GENERATE_FIXTURES=1 to generate fixtures");
+        return;
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(export_vector_path())
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; the v1 vectors are frozen",
+                export_vector_path().display()
+            )
+        });
+    let text = serde_json::to_string_pretty(&export_vectors()).unwrap();
+    std::io::Write::write_all(&mut out, format!("{text}\n").as_bytes()).unwrap();
+}
+
+fn header() -> impl Strategy<Value = ExportHeader> {
+    let number = proptest::option::of(any::<u64>());
+    let time = proptest::option::of(any::<i64>());
+    (
+        short_string(),
+        (time.clone(), time),
+        (number.clone(), number.clone(), number),
+        any::<u64>(),
+        prop::collection::vec(short_string(), 0..3),
+    )
+        .prop_map(
+            |(log, (from, to), (after, first, last), through, service)| ExportHeader {
+                lodestore_audit: 1,
+                log,
+                from,
+                to,
+                after,
+                first,
+                last,
+                through,
+                service,
+            },
+        )
+}
+
+proptest! {
+    // Each case writes a header longer than the limit, which takes a while.
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn any_header_round_trips(header in header(), over in 0..64usize) {
+        let line = header.line().unwrap();
+        prop_assert_eq!(&ExportHeader::parse(&line).unwrap(), &header);
+
+        let long = ExportHeader {
+            log: "a".repeat(MAX_HEADER + over),
+            ..header
+        };
+        prop_assert!(long.line().is_err());
+        let written = serde_json::to_string(&long).unwrap();
+        prop_assert!(ExportHeader::parse(&written).is_err());
+    }
 }

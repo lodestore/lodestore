@@ -41,6 +41,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("alert.resume", "settings"),
     ("alert.silence", "settings"),
     ("audit.expired", "deletions"),
+    ("audit.export", "downloads"),
     ("auth.accept_link", "sign_ins"),
     ("auth.setup", "sign_ins"),
     ("auth.sign_in", "sign_ins"),
@@ -141,6 +142,7 @@ const READS: &str = "reads only";
 #[rustfmt::skip]
 const CHANGES: &[(&str, &str, Class)] = &[
     does("PUT", "/api/v1/account", "account.update"),
+    does("GET", "/api/v1/audit/export", "audit.export"),
     handled("/api/v1/account/password", "account.change_password"),
     does("POST", "/api/v1/agent-updates", "agent_update.start"),
     on("POST", "/api/v1/agent-updates/{id}/cancel", "agent_update.cancel", "rollout", "id"),
@@ -234,6 +236,7 @@ const READ_ONLY: &[&str] = &[
     "/api/v1/agent-updates",
     "/api/v1/alerts",
     "/api/v1/alerts/count",
+    "/api/v1/audit/actors",
     "/api/v1/audit/records",
     "/api/v1/auth/session",
     "/api/v1/catalog",

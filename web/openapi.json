@@ -814,18 +814,341 @@
         ]
       }
     },
+    "/api/v1/audit/actors": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "List who the audit log names",
+        "description": "The users, tokens and hosts of the log, each under their latest name, at most 500, by name.",
+        "operationId": "list_audit_actors",
+        "responses": {
+          "200": {
+            "description": "Who has acted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditActors"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/export": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Export audit records",
+        "description": "Streams the log as a file. With `scope=all` it holds every record of the period, or after the number `after`, as JSON Lines: a header, then each record's exact bytes with its hash and seals, so that a missing edge shows. With `scope=filtered` it holds the events the filter selects, as JSON Lines or CSV, and cannot be checked. The export is itself recorded.",
+        "operationId": "export_audit_records",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "`all` (the default) takes every record of the period and can be checked\nfor completeness; `filtered` takes what the filter selects and cannot.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "filtered"
+              ]
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`jsonl` (the default) or `csv`, which only a filtered export can be.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "jsonl",
+                "csv"
+              ]
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Every record after this number, instead of a period: the `last` of the\nprevious export.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Text in the names, addresses, ids, paths and other values of a record.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "The id of a user, a token or a host that acted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "A group of actions: `deletions`, `downloads`, `hosts`, `jobs`, `policies`,\n`repositories`, `restores`, `settings`, `sign_ins` or `users`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "`started`, `running`, `done`, `refused`, `failed` or `unknown`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "From this moment on, in milliseconds since the Unix epoch.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Before this moment.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Options that do not go together, or `after` past the end of the log",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/audit/records": {
       "get": {
         "tags": [
           "Audit"
         ],
         "summary": "List audit records",
-        "description": "Who did what, newest first, 50 to a page.",
+        "description": "Who did what, newest first, 50 to a page. A later record moves what a page holds, never the order.",
         "operationId": "list_audit_records",
         "parameters": [
           {
+            "name": "q",
+            "in": "query",
+            "description": "Text in the names, addresses, ids, paths and other values of a record.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "The id of a user, a token or a host that acted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "A group of actions: `deletions`, `downloads`, `hosts`, `jobs`, `policies`,\n`repositories`, `restores`, `settings`, `sign_ins` or `users`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "`started`, `running`, `done`, `refused`, `failed` or `unknown`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "From this moment on, in milliseconds since the Unix epoch.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Before this moment.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
             "name": "page",
             "in": "query",
+            "description": "One-based page number.",
             "required": false,
             "schema": {
               "type": "integer",
@@ -857,6 +1180,16 @@
           },
           "403": {
             "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No such group or outcome, or a period that ends before it starts",
             "content": {
               "application/json": {
                 "schema": {
@@ -11252,6 +11585,40 @@
           }
         }
       },
+      "AuditActorName": {
+        "type": "object",
+        "description": "Somebody the log names, as the latest of their records does.",
+        "required": [
+          "kind",
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "AuditActors": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditActorName"
+            }
+          }
+        }
+      },
       "AuditFollow": {
         "type": "object",
         "required": [
@@ -11418,6 +11785,7 @@
         "required": [
           "items",
           "total",
+          "period_records",
           "started_at"
         ],
         "properties": {
@@ -11426,6 +11794,12 @@
             "items": {
               "$ref": "#/components/schemas/AuditItem"
             }
+          },
+          "period_records": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Every record from the start of the period, or of the log, to its end:\nwhat an export of all records of the period holds.",
+            "minimum": 0
           },
           "started_at": {
             "type": "integer",
