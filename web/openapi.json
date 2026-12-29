@@ -92,6 +92,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -145,7 +165,7 @@
             }
           },
           "429": {
-            "description": "Too many attempts",
+            "description": "Too many attempts. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
             "content": {
               "application/json": {
                 "schema": {
@@ -155,7 +175,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -333,6 +353,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -383,6 +423,26 @@
           },
           "409": {
             "description": "The update is already over",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -447,6 +507,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -497,6 +577,26 @@
           },
           "409": {
             "description": "The update is not running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -564,6 +664,26 @@
           },
           "409": {
             "description": "The update is not paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -694,6 +814,617 @@
         ]
       }
     },
+    "/api/v1/audit/actors": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "List who the audit log names",
+        "description": "The users, tokens and hosts of the log, each under their latest name, at most 500, by name.",
+        "operationId": "list_audit_actors",
+        "responses": {
+          "200": {
+            "description": "Who has acted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditActors"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/export": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Export audit records",
+        "description": "Streams the log as a file. With `scope=all` it holds every record of the period, or after the number `after`, as JSON Lines: a header, then each record's exact bytes with its hash and seals, so that a missing edge shows. With `scope=filtered` it holds the events the filter selects, as JSON Lines or CSV, and cannot be checked. The export is itself recorded.",
+        "operationId": "export_audit_records",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "`all` (the default) takes every record of the period and can be checked\nfor completeness; `filtered` takes what the filter selects and cannot.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "filtered"
+              ]
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`jsonl` (the default) or `csv`, which only a filtered export can be.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "jsonl",
+                "csv"
+              ]
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Every record after this number, instead of a period: the `last` of the\nprevious export.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Text in the names, addresses, ids, paths and other values of a record.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "The id of a user, a token or a host that acted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "A group of actions: `deletions`, `downloads`, `hosts`, `jobs`, `policies`,\n`repositories`, `restores`, `settings`, `sign_ins` or `users`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "`started`, `running`, `done`, `refused`, `failed` or `unknown`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "From this moment on, in milliseconds since the Unix epoch.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Before this moment.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Options that do not go together, or `after` past the end of the log",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/records": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "List audit records",
+        "description": "Who did what, newest first, 50 to a page. A later record moves what a page holds, never the order.",
+        "operationId": "list_audit_records",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Text in the names, addresses, ids, paths and other values of a record.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "The id of a user, a token or a host that acted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "A group of actions: `deletions`, `downloads`, `hosts`, `jobs`, `policies`,\n`repositories`, `restores`, `settings`, `sign_ins` or `users`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "`started`, `running`, `done`, `refused`, `failed` or `unknown`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "object_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "From this moment on, in milliseconds since the Unix epoch.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Before this moment.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "One-based page number.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the log",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No such group or outcome, or a period that ends before it starts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/retention": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "How long the audit log is kept",
+        "operationId": "get_audit_retention",
+        "responses": {
+          "200": {
+            "description": "The period and what the log holds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditRetention"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Set how long the audit log is kept",
+        "description": "Records older than the period are deleted, from the start of the log, no sooner than a day later. A shorter period, or any period while the current one can't be verified, needs the password entered in the last 15 minutes. The change is recorded and sealed with the key of every connected repository.",
+        "operationId": "set_audit_retention",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAuditRetention"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `csrf` or `step_up_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`repository_required`: no repository is connected, so there is no key to seal the change with",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A period out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "settings:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/retention/preview": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Count what a period would delete",
+        "operationId": "preview_audit_retention",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What would be deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditRetentionPreview"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A period out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/auth/demo": {
       "post": {
         "tags": [
@@ -727,7 +1458,17 @@
             }
           },
           "429": {
-            "description": "Too many sign-ins",
+            "description": "Too many sign-ins. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -764,16 +1505,6 @@
           "204": {
             "description": "The password is set; the session cookie is set"
           },
-          "401": {
-            "description": "The password was set, but the account was disabled or reset at the same moment, so no session was opened",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "404": {
             "description": "The link was used, has expired, was withdrawn or never existed",
             "content": {
@@ -795,7 +1526,7 @@
             }
           },
           "429": {
-            "description": "Too many links that do not work",
+            "description": "Too many links that do not work. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
             "content": {
               "application/json": {
                 "schema": {
@@ -805,7 +1536,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -917,7 +1648,7 @@
             }
           },
           "429": {
-            "description": "Too many attempts",
+            "description": "Too many attempts. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
             "content": {
               "application/json": {
                 "schema": {
@@ -927,7 +1658,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -955,6 +1686,26 @@
           },
           "401": {
             "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -1056,7 +1807,7 @@
             }
           },
           "429": {
-            "description": "Too many attempts",
+            "description": "Too many attempts. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
             "content": {
               "application/json": {
                 "schema": {
@@ -1066,7 +1817,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -1281,6 +2032,16 @@
               }
             }
           },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
             "content": {
@@ -1292,7 +2053,7 @@
             }
           },
           "503": {
-            "description": "The repository does not match what this server recorded (repository_unavailable)",
+            "description": "The repository does not match what this server recorded (repository_unavailable). `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -1874,6 +2635,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2047,6 +2828,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2139,7 +2940,17 @@
             }
           },
           "429": {
-            "description": "A policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`",
+            "description": "A policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -2221,6 +3032,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2258,6 +3089,26 @@
           },
           "404": {
             "description": "Unknown host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -2670,6 +3521,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2816,7 +3687,17 @@
             }
           },
           "429": {
-            "description": "This policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`",
+            "description": "This policy was started on this host 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -2889,6 +3770,26 @@
           },
           "422": {
             "description": "Invalid labels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -3044,6 +3945,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3116,7 +4037,17 @@
             }
           },
           "429": {
-            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -3272,6 +4203,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3327,6 +4278,26 @@
           },
           "409": {
             "description": "The channel is defined in the server configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -3427,6 +4398,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/FieldErrors"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -3531,6 +4522,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3600,6 +4611,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApplyErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -3841,6 +4872,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3898,6 +4949,26 @@
           },
           "409": {
             "description": "The policy has jobs in progress, or the policy changed since it was read (code policy_conflict)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4033,7 +5104,17 @@
             }
           },
           "429": {
-            "description": "The policy was started on one of its hosts 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`",
+            "description": "The policy was started on one of its hosts 6 times in the last hour (code rate_limited, Retry-After in seconds). Limits every caller but a session that holds `snapshots:delete`. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4205,7 +5286,17 @@
             }
           },
           "429": {
-            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4284,7 +5375,17 @@
             }
           },
           "429": {
-            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4365,6 +5466,26 @@
           },
           "422": {
             "description": "Weak password or wrong last group",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4505,6 +5626,26 @@
           },
           "422": {
             "description": "The new key could not be verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4685,7 +5826,17 @@
             }
           },
           "429": {
-            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds",
+            "description": "`rate_limited`: two connection checks of this session are running, or thirty started within a minute; retry after the `Retry-After` seconds. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4736,6 +5887,26 @@
           },
           "404": {
             "description": "Unknown repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4794,6 +5965,16 @@
               }
             }
           },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
             "content": {
@@ -4805,7 +5986,7 @@
             }
           },
           "503": {
-            "description": "The repository does not match what this server recorded (repository_unavailable)",
+            "description": "The repository does not match what this server recorded (repository_unavailable). `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -4867,6 +6048,26 @@
           },
           "409": {
             "description": "The storage access changed, or a newer check was stored, while this one ran",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -5058,6 +6259,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5191,6 +6412,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CheckSettingsErrors"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -5340,6 +6581,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5449,6 +6710,26 @@
           },
           "409": {
             "description": "Nothing is running, or deleting has started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -5582,6 +6863,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5665,6 +6966,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -5736,6 +7057,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GcPreflightError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -5830,6 +7171,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GcSettingsErrors"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -5970,6 +7331,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -6047,6 +7428,26 @@
           },
           "409": {
             "description": "No level was measured, or the measured level is no longer `expected_level`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -6138,6 +7539,26 @@
           },
           "422": {
             "description": "The key is malformed or the server does not present it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -6906,8 +8327,28 @@
               }
             }
           },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -7002,8 +8443,28 @@
               }
             }
           },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -7110,8 +8571,28 @@
               }
             }
           },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -7217,8 +8698,28 @@
               }
             }
           },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -7311,6 +8812,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PgPitrErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -7436,7 +8957,7 @@
             }
           },
           "429": {
-            "description": "Too many attempts",
+            "description": "Too many attempts. `rate_limited`, with `Retry-After`: too many recorded actions in a short time",
             "content": {
               "application/json": {
                 "schema": {
@@ -7446,7 +8967,7 @@
             }
           },
           "503": {
-            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds",
+            "description": "`busy`: too many password checks at once; retry after the `Retry-After` seconds. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -7617,8 +9138,28 @@
               }
             }
           },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The repository storage is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8035,6 +9576,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8205,6 +9766,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8241,6 +9822,26 @@
           },
           "404": {
             "description": "Unknown token, or one of another user without `users:write`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8378,6 +9979,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8445,6 +10066,26 @@
           },
           "409": {
             "description": "`last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8526,6 +10167,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8583,6 +10244,26 @@
           },
           "404": {
             "description": "Unknown user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8671,6 +10352,26 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8745,6 +10446,26 @@
           },
           "409": {
             "description": "`own_account`, `not_joined`, `user_disabled` or `last_admin`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -8839,6 +10560,26 @@
           },
           "422": {
             "description": "Invalid role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -10012,6 +11753,342 @@
           "tar_zst",
           "zip"
         ]
+      },
+      "AuditActor": {
+        "type": "object",
+        "description": "As it was when the record was written.",
+        "required": [
+          "kind",
+          "exists"
+        ],
+        "properties": {
+          "exists": {
+            "type": "boolean",
+            "description": "Whether it is still there."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditOwner"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuditActorName": {
+        "type": "object",
+        "description": "Somebody the log names, as the latest of their records does.",
+        "required": [
+          "kind",
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "AuditActors": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditActorName"
+            }
+          }
+        }
+      },
+      "AuditFollow": {
+        "type": "object",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      },
+      "AuditItem": {
+        "type": "object",
+        "required": [
+          "seq",
+          "at",
+          "action",
+          "outcome",
+          "needs",
+          "changes",
+          "details"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "details": {
+            "type": "object"
+          },
+          "first_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "follow": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditFollow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "object": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditObject"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`started`, `running`, `done`, `refused`, `failed` or `unknown`. `refused` and `failed`\nmean that nothing changed; `unknown` that the server cannot promise either way."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AuditObject": {
+        "type": "object",
+        "description": "As it was when the record was written.",
+        "required": [
+          "kind",
+          "exists"
+        ],
+        "properties": {
+          "exists": {
+            "type": "boolean",
+            "description": "Whether it is still there."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuditOwner": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "total",
+          "period_records",
+          "started_at"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditItem"
+            }
+          },
+          "period_records": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Every record from the start of the period, or of the log, to its end:\nwhat an export of all records of the period holds.",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the log began, in milliseconds since the Unix epoch."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AuditRetention": {
+        "type": "object",
+        "required": [
+          "records",
+          "started_at"
+        ],
+        "properties": {
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long records are kept; `null` when the record that sets it can't be\nverified."
+          },
+          "oldest_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time of the oldest record, in milliseconds since the Unix epoch."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why nothing is deleted, if something is wrong."
+          },
+          "records": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many records the log holds.",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the log began."
+          }
+        }
+      },
+      "AuditRetentionPreview": {
+        "type": "object",
+        "required": [
+          "records",
+          "before"
+        ],
+        "properties": {
+          "before": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The time before which they are, in milliseconds since the Unix epoch."
+          },
+          "records": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Records that the period would delete.",
+            "minimum": 0
+          }
+        }
       },
       "BackupPolicy": {
         "type": "object",
@@ -12199,6 +14276,13 @@
           "message"
         ],
         "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The action that did not start; only with `audit_unavailable`."
+          },
           "code": {
             "type": "string"
           },
@@ -18197,7 +20281,8 @@
           "restore:guest",
           "restore:guest-in-place",
           "restore:db",
-          "restore:db-in-place"
+          "restore:db-in-place",
+          "audit:read"
         ]
       },
       "ScopeKindDto": {
@@ -18428,6 +20513,19 @@
           },
           "username": {
             "type": "string"
+          }
+        }
+      },
+      "SetAuditRetention": {
+        "type": "object",
+        "required": [
+          "days"
+        ],
+        "properties": {
+          "days": {
+            "type": "integer",
+            "format": "int64",
+            "description": "From 90 to 3650."
           }
         }
       },
@@ -20553,6 +22651,10 @@
     {
       "name": "Setup",
       "description": "First start: create the administrator from the setup link."
+    },
+    {
+      "name": "Audit",
+      "description": "The audit log: who did what, to what, from where and how it ended."
     }
   ]
 }

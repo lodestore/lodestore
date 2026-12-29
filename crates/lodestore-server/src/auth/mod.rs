@@ -21,6 +21,7 @@ use axum::http::uri::Authority;
 use axum::http::{HeaderMap, Method, Uri};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use data_encoding::BASE64URL_NOPAD;
+use lodestore_format::audit::{Actor, ActorKind, Outcome};
 use lodestore_format::crypto::Entropy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,7 +35,8 @@ use utoipa_axum::routes;
 
 use self::access::{Access, Right, Role, TOKEN_REFUSED, UNDECLARED, UserRole, every_right};
 use self::limits::GuardError;
-use self::tokens::Principal;
+use self::tokens::{Denied, Principal};
+use crate::audit::{self, budget};
 use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -269,26 +271,36 @@ pub async fn bootstrap_admin(state: &AppState) -> anyhow::Result<()> {
         .run(move || hash_password(&pw))
         .await
         .map_err(|e| anyhow::anyhow!("hashing the admin password: {e:?}"))??;
-    let created = insert_first_admin(state, &state.config.admin_username, &hash)
+    let username = &state.config.admin_username;
+    let mut tx = state.db.begin_write().await?;
+    let created = add_first_admin(&mut tx, username, &hash)
         .await
         .map_err(|e| anyhow::anyhow!("creating the administrator: {e:?}"))?;
-    if created.is_some() {
-        tracing::info!(username = %state.config.admin_username, "admin account created");
-    }
+    let Some(id) = created else {
+        return Ok(());
+    };
+    let system = Actor {
+        kind: ActorKind::System,
+        ..Actor::default()
+    };
+    audit::record(&mut tx, "auth.setup", setup_record(system, &id, username))
+        .await
+        .map_err(|e| anyhow::anyhow!("recording the administrator: {e}"))?;
+    tx.commit().await?;
+    tracing::info!(%username, "admin account created");
     Ok(())
 }
 
 /// Creates the administrator of a server without users and returns their id, or `None` when
 /// a user exists. The lock keeps two processes with one database from both creating one.
-async fn insert_first_admin(
-    state: &AppState,
+async fn add_first_admin(
+    conn: &mut AnyConnection,
     username: &str,
     password_hash: &str,
 ) -> Result<Option<String>, ApiError> {
-    let mut tx = state.db.begin_write().await?;
-    lock_users(&mut tx).await?;
+    lock_users(conn).await?;
     let users: i64 = sqlx::query("SELECT COUNT(*) AS n FROM admin_users")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?
         .try_get("n")?;
     if users > 0 {
@@ -304,10 +316,18 @@ async fn insert_first_admin(
     .bind(password_hash)
     .bind(UserRole::Admin.as_str())
     .bind(now_ms())
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
     Ok(Some(id))
+}
+
+/// The record that the first administrator `id` was made by `actor`.
+fn setup_record(actor: Actor, id: &str, username: &str) -> audit::Entry {
+    audit::Entry {
+        object: Some(audit::user_object(id, username)),
+        outcome: Outcome::Done,
+        ..audit::handled("auth.setup", actor)
+    }
 }
 
 pub(crate) fn bearer_secret(headers: &HeaderMap) -> Option<&str> {
@@ -325,13 +345,13 @@ async fn unauthenticated(state: &AppState) -> ApiError {
 
 /// The session behind the request's cookie, past the CSRF check. A request
 /// with a bearer secret has none.
-pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> {
+pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUser, Denied> {
     if bearer_secret(&parts.headers).is_some() {
-        return Err(unauthenticated(state).await);
+        return Err(unauthenticated(state).await.into());
     }
     let jar = CookieJar::from_headers(&parts.headers);
     let Some(cookie) = jar.get(SESSION_COOKIE) else {
-        return Err(unauthenticated(state).await);
+        return Err(unauthenticated(state).await.into());
     };
     let id_hash = session_hash(cookie.value());
     let row = sqlx::query(
@@ -343,15 +363,15 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
     .fetch_optional(&state.db.pool)
     .await?;
     let Some(row) = row else {
-        return Err(unauthenticated(state).await);
+        return Err(unauthenticated(state).await.into());
     };
     let now = now_ms();
     let expires_at: i64 = row.try_get("expires_at")?;
     if expires_at <= now {
-        return Err(ApiError::Unauthorized);
+        return Err(ApiError::Unauthorized.into());
     }
     let Some(role) = session_role(&state.config, &row)? else {
-        return Err(ApiError::Unauthorized);
+        return Err(ApiError::Unauthorized.into());
     };
     let user = AuthUser {
         id_hash: id_hash.clone(),
@@ -361,8 +381,13 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
         role,
         authenticated_at: row.try_get("authenticated_at")?,
     };
-    if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        check_csrf(parts, &user, &state.config.public_url)?;
+    if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && let Err(error) = check_csrf(parts, &user, &state.config.public_url)
+    {
+        return Err(Denied {
+            error,
+            principal: Some(Box::new(Principal::Session(user))),
+        });
     }
     let last_seen_at: i64 = row.try_get("last_seen_at")?;
     if now - last_seen_at >= SESSION_TOUCH_MS {
@@ -500,7 +525,9 @@ pub async fn insert_session(
     user_id: &str,
     password_hash: &str,
 ) -> Result<Option<String>, ApiError> {
-    insert_session_for(state, user_id, password_hash, SESSION_LIFETIME, None, false).await
+    let opened =
+        insert_session_for(state, user_id, password_hash, SESSION_LIFETIME, None, false).await?;
+    Ok(opened.map(|(cookie_value, _)| cookie_value))
 }
 
 pub(crate) async fn insert_session_for(
@@ -510,27 +537,70 @@ pub(crate) async fn insert_session_for(
     lifetime: Duration,
     authenticated_at: Option<i64>,
     demo: bool,
-) -> Result<Option<String>, ApiError> {
-    let now = now_ms();
+) -> Result<Option<(String, i64)>, ApiError> {
     let mut tx = state.db.begin_write().await?;
+    let opened = open_session(
+        &mut tx,
+        user_id,
+        password_hash,
+        lifetime,
+        authenticated_at,
+        demo,
+    )
+    .await?;
+    let Some((cookie_value, signed_in)) = opened else {
+        return Ok(None);
+    };
+    let record = audit::record(&mut tx, SIGN_IN, signed_in).await?;
+    tx.commit().await?;
+    Ok(Some((cookie_value, record)))
+}
+
+pub(crate) const SIGN_IN: &str = "auth.sign_in";
+
+/// Writes a session on `conn`: its cookie value, and the record of the sign-in,
+/// which the caller appends after its other writes.
+pub(crate) async fn open_session(
+    conn: &mut AnyConnection,
+    user_id: &str,
+    password_hash: &str,
+    lifetime: Duration,
+    authenticated_at: Option<i64>,
+    demo: bool,
+) -> Result<Option<(String, audit::Entry)>, ApiError> {
+    let now = now_ms();
     // The first statement, so that it holds the user's row: a disable or a reset running
     // now is either seen here, or its `DELETE FROM sessions` sees the new session.
     let current = sqlx::query(
         "UPDATE admin_users SET last_sign_in_at = COALESCE($1, last_sign_in_at) \
-         WHERE id = $2 AND password_hash = $3 AND disabled_at IS NULL",
+         WHERE id = $2 AND password_hash = $3 AND disabled_at IS NULL \
+         RETURNING username, role",
     )
     .bind((!demo).then_some(now))
     .bind(user_id)
     .bind(password_hash)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
-    if current.rows_affected() == 0 {
+    let Some(current) = current else {
         return Ok(None);
-    }
-    let cookie_value =
-        insert_session_row(&mut tx, user_id, lifetime, authenticated_at, demo).await?;
-    tx.commit().await?;
-    Ok(Some(cookie_value))
+    };
+    let cookie_value = insert_session_row(conn, user_id, lifetime, authenticated_at, demo).await?;
+    // A visitor is nobody: the session is opened under an administrator.
+    let actor = if demo {
+        Actor {
+            role: Some(Role::Demo.as_str().into()),
+            ..audit::nobody()
+        }
+    } else {
+        let name: String = current.try_get("username")?;
+        let role: String = current.try_get("role")?;
+        audit::person(user_id, &name, &role)
+    };
+    let signed_in = audit::Entry {
+        outcome: Outcome::Done,
+        ..audit::handled(SIGN_IN, actor)
+    };
+    Ok(Some((cookie_value, signed_in)))
 }
 
 /// Writes a session row on the caller's transaction and returns its cookie value.
@@ -564,7 +634,7 @@ pub(crate) async fn start_session(
     jar: CookieJar,
     user_id: &str,
     password_hash: &str,
-) -> Result<CookieJar, ApiError> {
+) -> Result<(CookieJar, i64), ApiError> {
     start_session_for(
         state,
         jar,
@@ -585,8 +655,8 @@ pub(crate) async fn start_session_for(
     lifetime: Duration,
     authenticated_at: Option<i64>,
     demo: bool,
-) -> Result<CookieJar, ApiError> {
-    let cookie_value = insert_session_for(
+) -> Result<(CookieJar, i64), ApiError> {
+    let (cookie_value, record) = insert_session_for(
         state,
         user_id,
         password_hash,
@@ -596,7 +666,10 @@ pub(crate) async fn start_session_for(
     )
     .await?
     .ok_or(ApiError::Unauthorized)?;
-    Ok(jar.add(session_cookie(state, cookie_value, lifetime)))
+    Ok((
+        jar.add(session_cookie(state, cookie_value, lifetime)),
+        record,
+    ))
 }
 
 pub(crate) fn session_cookie(
@@ -638,15 +711,17 @@ async fn live_session(
 }
 
 /// Counts a wrong password typed under a live session and ends that session
-/// on the fifth in a row, so a stolen cookie cannot keep guessing.
-async fn session_password_failed(state: &AppState, session: &[u8]) -> Result<(), sqlx::Error> {
-    if state.auth.limits.step_up_failed(session) {
-        sqlx::query("DELETE FROM sessions WHERE id_hash = $1")
-            .bind(session)
-            .execute(&state.db.pool)
-            .await?;
+/// on the fifth in a row, so a stolen cookie cannot keep guessing. Returns
+/// whether this one ended it.
+async fn session_password_failed(state: &AppState, session: &[u8]) -> Result<bool, sqlx::Error> {
+    if !state.auth.limits.step_up_failed(session) {
+        return Ok(false);
     }
-    Ok(())
+    let gone = sqlx::query("DELETE FROM sessions WHERE id_hash = $1")
+        .bind(session)
+        .execute(&state.db.pool)
+        .await?;
+    Ok(gone.rows_affected() > 0)
 }
 
 #[utoipa::path(
@@ -681,18 +756,19 @@ async fn login(
     }
     // A disabled account and one without a password are answered like an unknown name.
     let user = sqlx::query(
-        "SELECT id, password_hash FROM admin_users \
+        "SELECT id, password_hash, role FROM admin_users \
          WHERE username = $1 AND disabled_at IS NULL AND password_hash <> ''",
     )
     .bind(&req.username)
     .fetch_optional(&state.db.pool)
     .await?;
-    let (user_id, stored) = match user {
+    let (user_id, stored, role) = match user {
         Some(row) => (
             Some(row.try_get::<String, _>("id")?),
             Some(row.try_get::<String, _>("password_hash")?),
+            row.try_get::<String, _>("role")?,
         ),
-        None => (None, None),
+        None => (None, None, String::new()),
     };
     // Asked for an unknown name too, so that the time of the answer tells nothing.
     let session = live_session(&state, &jar, user_id.as_deref().unwrap_or_default()).await?;
@@ -723,9 +799,17 @@ async fn login(
     let (user_id, hash) = match (ok, user_id, stored) {
         (true, Some(id), Some(hash)) => (id, hash),
         _ => {
-            if let Some(session) = &session {
-                session_password_failed(&state, session).await?;
+            let ended = match &session {
+                Some(session) => session_password_failed(&state, session).await?,
+                None => false,
+            };
+            let mut entry = audit::handled(SIGN_IN, audit::nobody());
+            if ended {
+                entry
+                    .details
+                    .insert(audit::SESSION_ENDED.into(), true.into());
             }
+            audit::refusals::wrong_password(&state, entry, req.username).await;
             return Err(ApiError::Unauthorized.into());
         }
     };
@@ -735,7 +819,13 @@ async fn login(
     state.auth.limits.login_succeeded(client, &req.username);
     state.auth.limits.name_released(&req.username, name_counted);
     state.auth.limits.remember(client, &user_id);
-    let jar = start_session(&state, jar, &user_id, &hash).await?;
+    if role != UserRole::Admin.as_str() {
+        state.auth.limits.check_password_use(&user_id)?;
+    }
+    let (jar, record) = start_session(&state, jar, &user_id, &hash).await?;
+    if role != UserRole::Admin.as_str() {
+        budget::charge(&state, &user_id, record).await;
+    }
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

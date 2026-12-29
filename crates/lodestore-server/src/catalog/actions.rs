@@ -16,6 +16,7 @@ use lodestore_policy::{BackupPolicy, Retention, Schedule, validate};
 use super::retention::{PlanItem, plan_policy};
 use super::wal_retention::WalUnknown;
 use super::{SNAPSHOT_COLUMNS, SnapshotItem, item_from_row};
+use crate::audit;
 use crate::auth::tokens::{PoliciesRead, Scoped, SnapshotsDelete};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -117,13 +118,25 @@ pub async fn set_suspicious(
          suspicious_cleared_reason = $2, suspicious_cleared_at = $3 \
          WHERE id = $4 AND suspicious = 1"
     };
+    let mut tx = state.db.begin_write().await?;
+    let was: i64 = sqlx::query_scalar("SELECT suspicious FROM snapshots WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(unknown)?;
     sqlx::query(sql)
         .bind(auth.actor())
         .bind(reason)
         .bind(now_ms())
         .bind(&id)
-        .execute(&state.db.pool)
+        .execute(&mut *tx)
         .await?;
+    audit::change(
+        "suspicious",
+        Some((was != 0).into()),
+        Some(req.suspicious.into()),
+    );
+    audit::commit(tx).await?;
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE id = $1"
     )))

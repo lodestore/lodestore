@@ -1,0 +1,281 @@
+//! The only writer of the log. A record is appended under the lock of the
+//! `audit_head` row, and a transaction that holds it takes no lock outside the
+//! log's own tables.
+
+use lodestore_format::audit::{MAX_SEALS, RECORD_VERSION, Record, RecordKind, seal};
+use serde_json::Value;
+use sqlx::{Any, AnyConnection, Row, Transaction};
+
+use super::Entry;
+use super::seal::Keys;
+use crate::db::{Dialect, now_ms};
+use crate::state::AppState;
+
+/// Appends `entry` to the chain and returns its number.
+pub async fn append(conn: &mut AnyConnection, entry: Entry) -> sqlx::Result<i64> {
+    insert(conn, entry, None).await
+}
+
+/// `append` of a service record: nothing of it is cut, and every repository of
+/// `keys` seals it.
+pub async fn append_sealed(
+    conn: &mut AnyConnection,
+    entry: Entry,
+    keys: &Keys,
+) -> sqlx::Result<i64> {
+    if keys.is_empty() {
+        return Err(sqlx::Error::Encode("no key to seal the record with".into()));
+    }
+    insert(conn, entry, Some(keys)).await
+}
+
+async fn insert(
+    conn: &mut AnyConnection,
+    mut entry: Entry,
+    keys: Option<&Keys>,
+) -> sqlx::Result<i64> {
+    let head =
+        sqlx::query("UPDATE audit_head SET seq = seq + 1 WHERE id = 1 RETURNING seq, hash, log_id")
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+    let seq: i64 = head.try_get("seq")?;
+    entry.v = RECORD_VERSION;
+    entry.log = head.try_get("log_id")?;
+    entry.seq = u64::try_from(seq).map_err(|error| sqlx::Error::Encode(error.into()))?;
+    entry.prev = head.try_get("hash")?;
+    if entry.at == 0 {
+        entry.at = now_ms();
+    }
+    let encoded = match keys {
+        Some(_) => entry.encode_whole(),
+        None => entry.encode(),
+    }
+    .map_err(|error| sqlx::Error::Encode(error.into()))?;
+    let hash = data_encoding::HEXLOWER.encode(&encoded.hash);
+    let seals = match keys {
+        Some(keys) => {
+            let seals: Vec<_> = keys
+                .iter()
+                .take(MAX_SEALS)
+                .map(|(repo, k_srv)| seal(k_srv, repo, &encoded.hash))
+                .collect();
+            serde_json::to_string(&seals).map_err(|error| sqlx::Error::Encode(error.into()))?
+        }
+        None => String::new(),
+    };
+    // Read back from the body, which may hold less than the entry: nothing is
+    // stored that the body does not say.
+    let stored = Record::parse(&encoded.body).map_err(|error| sqlx::Error::Decode(error.into()))?;
+    let row = Projection::of(&stored);
+    sqlx::query(
+        "INSERT INTO audit_events (seq, hash, body, seals, at, kind, of_seq, actor_kind, \
+         actor_id, actor_name, owner_id, address, action, object_kind, object_id, object_name, \
+         outcome, outcome_seq, follow_kind, follow_id, count, search) VALUES ($1, $2, $3, $4, \
+         $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 0, $18, $19, $20, $21)",
+    )
+    .bind(seq)
+    .bind(&hash)
+    .bind(encoded.body)
+    .bind(seals)
+    .bind(row.at)
+    .bind(row.kind)
+    .bind(row.of_seq)
+    .bind(row.actor_kind)
+    .bind(row.actor_id)
+    .bind(row.actor_name)
+    .bind(row.owner_id)
+    .bind(row.address)
+    .bind(row.action)
+    .bind(row.object_kind)
+    .bind(row.object_id)
+    .bind(row.object_name)
+    .bind(row.outcome)
+    .bind(row.follow_kind)
+    .bind(row.follow_id)
+    .bind(row.count)
+    .bind(row.search)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE audit_head SET hash = $1 WHERE id = 1")
+        .bind(hash)
+        .execute(&mut *conn)
+        .await?;
+    Ok(seq)
+}
+
+/// A transaction only for the log. On PostgreSQL it gives up on a lock, so that
+/// a stuck log does not keep a connection for each record that was abandoned.
+/// Later than whoever waits for the record, so that they answer first.
+pub(super) async fn begin(state: &AppState) -> sqlx::Result<Transaction<'static, Any>> {
+    let mut tx = state.db.begin_write().await?;
+    if state.db.dialect == Dialect::Postgres {
+        let limit = 2 * state.audit.intent_limit().as_millis();
+        let set = format!("SET LOCAL lock_timeout = {limit}");
+        sqlx::query(sqlx::AssertSqlSafe(set))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(tx)
+}
+
+/// `append` in a transaction of its own.
+pub async fn write(state: &AppState, entry: Entry) -> sqlx::Result<i64> {
+    let mut tx = begin(state).await?;
+    let seq = append(&mut tx, entry).await?;
+    tx.commit().await?;
+    Ok(seq)
+}
+
+/// Appends an outcome of the event `event`, if the event's latest outcome is
+/// still record `expected` (0 for none), and returns its number. Otherwise
+/// nothing is written, so a second attempt at the same outcome is harmless.
+/// The action is the event's.
+pub async fn outcome(
+    conn: &mut AnyConnection,
+    event: i64,
+    expected: i64,
+    mut entry: Entry,
+) -> sqlx::Result<Option<i64>> {
+    // The head first: whoever else would write an outcome of this event waits here.
+    sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
+        .execute(&mut *conn)
+        .await?;
+    let Some(of) = sqlx::query(
+        "SELECT action, outcome_seq, follow_kind, follow_id, count, object_kind, object_id, \
+         object_name FROM audit_events WHERE seq = $1 AND kind = 'event'",
+    )
+    .bind(event)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if of.try_get::<i64, _>("outcome_seq")? != expected {
+        return Ok(None);
+    }
+    entry.kind = RecordKind::Outcome;
+    entry.of = u64::try_from(event).ok();
+    entry.action = of.try_get("action")?;
+    let new = Projection::of(&entry);
+    let seq = append(conn, entry).await?;
+    // The body may hold less of the name than `entry` did.
+    let object_name: String =
+        sqlx::query_scalar("SELECT object_name FROM audit_events WHERE seq = $1")
+            .bind(seq)
+            .fetch_one(&mut *conn)
+            .await?;
+    // What the outcome does not say stays as the event had it.
+    let keep = |new: String, column: &str| -> sqlx::Result<String> {
+        Ok(if new.is_empty() {
+            of.try_get(column)?
+        } else {
+            new
+        })
+    };
+    let count = match new.count {
+        0 => of.try_get("count")?,
+        count => count,
+    };
+    sqlx::query(
+        "UPDATE audit_events SET outcome = $1, outcome_seq = $2, follow_kind = $3, \
+         follow_id = $4, count = $5, object_kind = $6, object_id = $7, object_name = $8 \
+         WHERE seq = $9",
+    )
+    .bind(new.outcome)
+    .bind(seq)
+    .bind(keep(new.follow_kind, "follow_kind")?)
+    .bind(keep(new.follow_id, "follow_id")?)
+    .bind(count)
+    .bind(keep(new.object_kind, "object_kind")?)
+    .bind(keep(new.object_id, "object_id")?)
+    .bind(keep(object_name, "object_name")?)
+    .bind(event)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Some(seq))
+}
+
+/// The columns of a record. Every one of them can be read back from its body.
+pub struct Projection {
+    pub at: i64,
+    pub kind: String,
+    pub of_seq: i64,
+    pub actor_kind: String,
+    pub actor_id: String,
+    pub actor_name: String,
+    pub owner_id: String,
+    pub address: String,
+    pub action: String,
+    pub object_kind: String,
+    pub object_id: String,
+    pub object_name: String,
+    pub outcome: String,
+    pub follow_kind: String,
+    pub follow_id: String,
+    pub count: i64,
+    /// The record's values, lowercased, for a text search.
+    pub search: String,
+}
+
+impl Projection {
+    pub fn of(record: &Record) -> Projection {
+        // PostgreSQL refuses a NUL in a TEXT value.
+        let clean = |text: Option<&str>| text.unwrap_or_default().replace('\0', "");
+        let actor = record.actor.as_ref();
+        let object = record.object.as_ref();
+        let follow = record.follow.as_ref();
+        let values = serde_json::to_value((
+            &record.actor,
+            &record.address,
+            &record.action,
+            &record.object,
+            &record.code,
+            &record.needs,
+            &record.changes,
+            &record.details,
+        ));
+        let mut search = String::new();
+        if let Ok(values) = values {
+            words(&values, &mut search);
+        }
+        Projection {
+            at: record.at,
+            kind: record.kind.as_str().into(),
+            of_seq: record.of.and_then(|of| i64::try_from(of).ok()).unwrap_or(0),
+            actor_kind: clean(actor.map(|actor| actor.kind.as_str())),
+            actor_id: clean(actor.and_then(|actor| actor.id.as_deref())),
+            actor_name: clean(actor.and_then(|actor| Some(actor.name.as_ref()?.as_str()))),
+            owner_id: clean(actor.and_then(|actor| Some(actor.owner.as_ref()?.id.as_str()))),
+            address: clean(record.address.as_deref()),
+            action: clean(Some(&record.action)),
+            object_kind: clean(object.map(|object| object.kind.as_str())),
+            object_id: clean(object.and_then(|object| object.id.as_deref())),
+            object_name: clean(object.and_then(|object| Some(object.name.as_ref()?.as_str()))),
+            outcome: clean(Some(record.outcome.as_str())),
+            follow_kind: clean(follow.map(|follow| follow.kind.as_str())),
+            follow_id: clean(follow.map(|follow| follow.id.as_str())),
+            count: record
+                .count
+                .and_then(|count| i64::try_from(count).ok())
+                .unwrap_or(0),
+            search: search.to_lowercase().replace('\0', ""),
+        }
+    }
+}
+
+fn words(value: &Value, into: &mut String) {
+    let mut push = |word: &str| {
+        if !into.is_empty() {
+            into.push(' ');
+        }
+        into.push_str(word);
+    };
+    match value {
+        Value::String(text) => push(text),
+        Value::Number(number) => push(&number.to_string()),
+        Value::Array(items) => items.iter().for_each(|item| words(item, into)),
+        Value::Object(fields) => fields.values().for_each(|field| words(field, into)),
+        Value::Null | Value::Bool(_) => {}
+    }
+}

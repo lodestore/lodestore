@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use lodestore_format::store::SftpStore;
@@ -10,6 +12,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::audit;
 use crate::auth::tokens::{ReposRead, ReposWrite, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -370,7 +373,9 @@ async fn recheck(
     _auth: Scoped<ReposWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<CheckResult>, ApiError> {
-    recheck_repository(&state, &id).await.map(Json)
+    let result = recheck_repository(&state, &id).await?;
+    audit::fact("guarantee_level", result.guarantee_level.clone());
+    Ok(Json(result))
 }
 
 pub(crate) async fn recheck_repository(
@@ -530,6 +535,8 @@ async fn replace_key(
     }
     let unavailable = unavailable(crate::catalog::open_repository(&state, &id).await);
 
+    audit::secret_changed("agentCredentials");
+    audit::before(&state).await?;
     let access_lock = state.repos.access_lock(&id);
     let held = access_lock.lock().await;
     let state_name = agent_key_state_name(&report);
@@ -705,6 +712,17 @@ async fn replace_host_key(
     let checks_json =
         serde_json::to_string(&result.checks).map_err(|e| ApiError::Internal(e.into()))?;
     let generation = access.generation;
+    let pinned = access
+        .location
+        .options
+        .get("host_key")
+        .and_then(|key| SftpStore::host_key_fingerprint(key).ok());
+    audit::change(
+        "hostKeyFingerprint",
+        pinned.map(Into::into),
+        Some(fingerprint.clone().into()),
+    );
+    audit::before(&state).await?;
     let unavailable = unavailable(
         crate::catalog::open_with_access(
             &state,
@@ -837,6 +855,12 @@ async fn replace_agent_options(
         ));
     }
     check_agent_options(&backend, &update.agent_options)?;
+    let names: BTreeSet<String> = access
+        .agent_options
+        .keys()
+        .chain(update.agent_options.keys())
+        .cloned()
+        .collect();
     let new: AgentOptions = update
         .agent_options
         .into_iter()
@@ -865,6 +889,10 @@ async fn replace_agent_options(
         )));
     }
 
+    for name in names {
+        audit::secret_changed(&format!("agentOptions.{name}"));
+    }
+    audit::before(&state).await?;
     cap_exposed_neighbours(&state, &access.location, &new, false, Some(&id)).await?;
 
     let result = to_result(&report);
@@ -971,8 +999,17 @@ async fn accept_guarantee(
     Json(body): Json<AcceptGuarantee>,
 ) -> Result<Json<GuaranteeState>, ApiError> {
     auth.require_step_up()?;
-    if db::find_repository(&state, &id).await?.is_none() {
-        return Err(ApiError::NotFound("repository not found".into()));
+    let row = db::find_repository(&state, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("repository not found".into()))?;
+    // Only what will be accepted: a refusal below must stay one.
+    if row.guarantee_level == body.expected_level && row.guarantee_level != "unchecked" {
+        audit::change(
+            "guaranteeAccepted",
+            Some(row.guarantee_accepted.into()),
+            Some(row.guarantee_level.into()),
+        );
+        audit::before(&state).await?;
     }
     let accepted = db::accept_measured_guarantee(&state, &id, &body.expected_level).await?;
     let row = db::find_repository(&state, &id)

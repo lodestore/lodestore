@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::audit;
 use crate::auth::tokens::{HostsEnroll, HostsRead, HostsWrite, Scope, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -91,7 +92,13 @@ async fn create_join_token(
     get_repository(&state, &req.repository_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("repository not found".into()))?;
+    audit::fact("repository_id", req.repository_id.clone());
+    audit::fact("labels", audit::list(label_lines(&req.labels)));
+    // The token is committed by `issue`.
+    audit::before(&state).await?;
     let issued = tokens::issue(&state, auth.session()?, &req.repository_id, &req.labels).await?;
+    audit::fact("join_token_id", issued.id.clone());
+    audit::fact("expires_at", issued.expires_at);
     let command = crate::install::install_command(&state.config.public_url, &issued.token);
     Ok((
         StatusCode::CREATED,
@@ -298,12 +305,18 @@ async fn set_labels(
     if !names.is_empty() {
         auth.require_also_or_step_up(Scope::HooksWrite, hooks_purpose(&names))?;
     }
+    audit::names("labels", label_lines(&before), label_lines(&req.labels));
     if !replace_labels(&state, &id, &stored, &req.labels).await? {
         return Err(ApiError::Conflict(
             "The labels changed while this request ran. Reload the host and try again.".into(),
         ));
     }
     Ok(Json(load_detail(&state, &id).await?))
+}
+
+fn label_lines(labels: &[Label]) -> Vec<String> {
+    let line = |label: &Label| format!("{}={}", label.key, label.value);
+    labels.iter().map(line).collect()
 }
 
 /// Writes `labels` only if the host still has the stored value the caller
@@ -314,6 +327,7 @@ pub async fn replace_labels(
     expected_json: &str,
     labels: &[Label],
 ) -> Result<bool, ApiError> {
+    let mut tx = state.db.begin_write().await?;
     let done = sqlx::query(
         "UPDATE agents SET labels_json = $1 WHERE id = $2 AND labels_json = $3 \
          AND status <> 'revoked'",
@@ -321,9 +335,13 @@ pub async fn replace_labels(
     .bind(serde_json::to_string(labels).map_err(|e| ApiError::Internal(e.into()))?)
     .bind(host_id)
     .bind(expected_json)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(done.rows_affected() == 1)
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    audit::commit(tx).await?;
+    Ok(true)
 }
 
 #[utoipa::path(
@@ -344,20 +362,31 @@ async fn revoke_host(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let now = now_ms();
-    let Some(repository_id) = sqlx::query("SELECT repository_id FROM agents WHERE id = $1")
+    let Some(row) = sqlx::query("SELECT repository_id FROM agents WHERE id = $1")
         .bind(&id)
         .fetch_optional(&state.db.pool)
         .await?
-        .map(|row| row.try_get::<String, _>("repository_id"))
-        .transpose()?
     else {
         return Err(ApiError::NotFound("host not found".into()));
     };
+    let repository_id: String = row.try_get("repository_id")?;
     // Under the access lock, so that no SAS is issued between the status change
     // and the session being cut, even when a later step fails.
     let access = state.repos.access_lock(&repository_id);
     let held = access.lock().await;
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
+    // Read under the write lock, so the record names what this request replaced;
+    // the update that changes nothing locks the row on PostgreSQL.
+    sqlx::query("UPDATE agents SET status = status WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    let status: String = sqlx::query("SELECT status FROM agents WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?
+        .try_get("status")?;
+    audit::change("status", Some(status.into()), Some("revoked".into()));
     sqlx::query("UPDATE agents SET status = 'revoked', revoked_at = $1 WHERE id = $2 AND status <> 'revoked'")
         .bind(now)
         .bind(&id)
@@ -371,7 +400,7 @@ async fn revoke_host(
     .bind(&id)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
+    audit::commit(tx).await?;
     state.registry.revoke(&id);
     drop(held);
     let active = sqlx::query(

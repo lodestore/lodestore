@@ -7,7 +7,7 @@ use axum::http::header::{
     CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -23,7 +23,7 @@ use crate::auth::access;
 use crate::error::ErrorBody;
 use crate::state::AppState;
 use crate::{
-    agent_update, alerts, assets, auth, browse, catalog, demo, download, find, fleet, hosts,
+    agent_update, alerts, assets, audit, auth, browse, catalog, demo, download, find, fleet, hosts,
     install, jobs, maintenance, metrics, notify, policies, repos, sources, system,
 };
 
@@ -54,6 +54,7 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
         (name = "Overview", description = "Fleet health at a glance: host states, last backups and storage use."),
         (name = "Server", description = "Server version and health."),
         (name = "Setup", description = "First start: create the administrator from the setup link."),
+        (name = "Audit", description = "The audit log: who did what, to what, from where and how it ended."),
     )
 )]
 struct ApiDoc;
@@ -115,10 +116,63 @@ fn api_router() -> OpenApiRouter<AppState> {
         .merge(fleet::routes())
         .merge(alerts::api::routes())
         .merge(notify::api::routes())
+        .merge(audit::api::routes())
 }
 
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    api_router().split_for_parts().1
+    let mut spec = api_router().split_for_parts().1;
+    add_record_answers(&mut spec);
+    spec
+}
+
+/// Every recorded route can also answer that its action could not be written
+/// down, or that too much was.
+fn add_record_answers(spec: &mut utoipa::openapi::OpenApi) {
+    use utoipa::openapi::{Content, Ref, RefOr, ResponseBuilder};
+    const ANSWERS: [(&str, &str); 2] = [
+        (
+            "429",
+            "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+        ),
+        (
+            "503",
+            "`audit_unavailable`: the action could not be written to the audit log, \
+             so it did not start",
+        ),
+    ];
+    for (path, item) in &mut spec.paths.paths {
+        for (method, operation) in [
+            (Method::GET, &mut item.get),
+            (Method::POST, &mut item.post),
+            (Method::PUT, &mut item.put),
+            (Method::DELETE, &mut item.delete),
+            (Method::PATCH, &mut item.patch),
+        ] {
+            let Some(operation) = operation else { continue };
+            if matches!(
+                audit::classify(&method, path),
+                audit::Class::NotRecorded { .. }
+            ) {
+                continue;
+            }
+            let responses = &mut operation.responses.responses;
+            for (status, text) in ANSWERS {
+                match responses.get_mut(status) {
+                    Some(RefOr::T(response)) => {
+                        response.description = format!("{}. {text}", response.description);
+                    }
+                    Some(RefOr::Ref(_)) => {}
+                    None => {
+                        let body = Content::new(Some(Ref::from_schema_name("ErrorBody")));
+                        let response = ResponseBuilder::new()
+                            .description(text)
+                            .content("application/json", body);
+                        responses.insert(status.into(), response.build().into());
+                    }
+                }
+            }
+        }
+    }
 }
 
 macro_rules! csp {
@@ -181,6 +235,7 @@ async fn json_errors(request: Request, next: Next) -> Response {
     let body = ErrorBody {
         code: code.into(),
         message,
+        action: None,
     };
     (parts, Json(body)).into_response()
 }
@@ -220,7 +275,10 @@ fn build(state: AppState, demo_guard: bool) -> Router {
         access::guard,
     ));
     let router = if demo_guard {
-        router.route_layer(axum::middleware::from_fn(demo::guard))
+        router.route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            demo::guard,
+        ))
     } else {
         router
     };

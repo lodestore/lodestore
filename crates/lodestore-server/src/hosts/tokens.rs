@@ -31,6 +31,9 @@ pub struct IssuedToken {
 pub struct Consumed {
     pub repository_id: String,
     pub labels_json: String,
+    /// The user who created the token.
+    pub created_by_id: Option<String>,
+    pub created_by: Option<String>,
 }
 
 pub fn hash_secret(secret: &[u8]) -> Vec<u8> {
@@ -136,16 +139,24 @@ pub async fn consume(
     let Some(row) = row else {
         return Ok(None);
     };
-    let owner = sqlx::query("SELECT role FROM admin_users WHERE id = $1 AND disabled_at IS NULL")
-        .bind(row.try_get::<Option<String>, _>("owner_user_id")?)
-        .fetch_optional(conn)
-        .await?;
+    let created_by_id: Option<String> = row.try_get("owner_user_id")?;
+    let owner =
+        sqlx::query("SELECT role, username FROM admin_users WHERE id = $1 AND disabled_at IS NULL")
+            .bind(&created_by_id)
+            .fetch_optional(conn)
+            .await?;
+    let created_by = owner
+        .as_ref()
+        .map(|owner| owner.try_get("username"))
+        .transpose()?;
     if !may_enroll(owner)? {
         return Ok(None);
     }
     Ok(Some(Consumed {
         repository_id: row.try_get("repository_id")?,
         labels_json: row.try_get("labels_json")?,
+        created_by_id,
+        created_by,
     }))
 }
 

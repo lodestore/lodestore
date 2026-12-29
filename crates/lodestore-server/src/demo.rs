@@ -8,12 +8,15 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
+use lodestore_format::audit::Actor;
 use sqlx::Row;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::audit::{self, budget, classify};
+use crate::auth::access::Role;
 use crate::auth::limits::{self, GuardError};
-use crate::auth::{bearer_secret, start_session_for};
+use crate::auth::{SIGN_IN, bearer_secret, start_session_for};
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 
@@ -98,10 +101,10 @@ fn answer(response: impl IntoResponse) -> Response {
 
 /// Default-deny by (method, route template): anything in neither [`ALLOWED`]
 /// nor [`OUTSIDE_API`] is refused, including HEAD, OPTIONS and wrong methods.
-pub async fn guard(request: Request, next: Next) -> Response {
-    let template = request.extensions().get::<MatchedPath>();
-    let Some(template) = template.map(MatchedPath::as_str) else {
-        return answer(ApiError::DemoMode);
+pub async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let template = request.extensions().get::<MatchedPath>().cloned();
+    let Some(template) = template.as_ref().map(MatchedPath::as_str) else {
+        return refuse(state, request).await;
     };
     if OUTSIDE_API.contains(&template) {
         return next.run(request).await;
@@ -112,12 +115,21 @@ pub async fn guard(request: Request, next: Next) -> Response {
             .iter()
             .any(|(m, path)| *m == method.as_str() && *path == template)
     {
-        return answer(ApiError::DemoMode);
+        return refuse(state, request).await;
     }
     if method == Method::GET && template == CHANNELS {
         return answer(Json(Vec::<()>::new()));
     }
     next.run(request).await
+}
+
+/// Refuses, and records it: who it was is not looked up.
+async fn refuse(state: AppState, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    let path = parts.extensions.get::<MatchedPath>();
+    let class = path.and_then(|path| classify::listed(&parts.method, path.as_str()));
+    audit::refuse(state, parts, class, false, "demo_mode", Vec::new()).await;
+    answer(ApiError::DemoMode)
 }
 
 /// Sessions of one mode must not outlive a restart in the other. `session_of`
@@ -182,6 +194,13 @@ async fn auth_demo(
     }
     let client = limits::client_ip(&state.config, peer, &headers);
     state.auth.limits.check_demo(client)?;
+    // The limit per address does not bound all addresses together.
+    let visitor = Actor {
+        role: Some(Role::Demo.as_str().into()),
+        ..audit::nobody()
+    };
+    let asked = audit::handled(SIGN_IN, visitor);
+    let mut permit = budget::admit(&state, SIGN_IN, None, None, asked).await?;
     let admin = sqlx::query(
         "SELECT id, password_hash FROM admin_users \
          WHERE role = 'admin' AND disabled_at IS NULL AND password_hash <> '' \
@@ -190,7 +209,8 @@ async fn auth_demo(
     .fetch_optional(&state.db.pool)
     .await?
     .ok_or(ApiError::SetupRequired)?;
-    let jar = start_session_for(
+    permit.started();
+    let (jar, record) = start_session_for(
         &state,
         jar,
         &admin.try_get::<String, _>("id")?,
@@ -200,6 +220,7 @@ async fn auth_demo(
         true,
     )
     .await?;
+    permit.settle(&state, record).await;
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

@@ -43,6 +43,10 @@ The link works once, for 72 hours, and is shown only once. The server sends no e
 
 The web interface asks for your own password again before a change to users when you have not entered it in the last 15 minutes.
 
+## Who did what
+
+The server records sign-ins, changes, restores, downloads and refused requests in its audit log. An `admin` reads and exports it through the [REST API](/docs/reference/api/#audit-log); a token with `audit:read` can fetch it into another system. What is recorded, and what the log does not protect against, is in the [threat model](/docs/security/threat-model/#audit-log).
+
 ## Keep a second administrator
 
 Invite a second administrator before you need one. The server sends no password reset email: only another administrator can reset a lost password. If no administrator can sign in, the way back goes through the database, and every user has to be invited again. The steps are in [When nobody can sign in](/docs/security/threat-model/#users-and-roles).

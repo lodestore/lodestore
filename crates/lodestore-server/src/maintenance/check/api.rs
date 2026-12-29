@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lodestore_policy::{Schedule, parse_size};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -13,6 +16,7 @@ use super::{
     CheckBlocked, CheckLevel, CheckLevelSettings, CheckOrigin, CheckOutcome, CheckState,
     MAX_FILES_PER_RUN, blocked, start_check,
 };
+use crate::audit;
 use crate::auth::tokens::{JobsRead, JobsRun, PoliciesWrite, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -310,6 +314,8 @@ pub async fn start_run(
     let level = CheckLevel::parse(&level)
         .ok_or_else(|| ApiError::Validation(format!("Unknown check level \"{level}\".")))?;
     let run_id = start_check(&state, &id, level, CheckOrigin::Manual, &auth.actor()).await?;
+    audit::fact("level", level.as_str());
+    audit::fact("run", run_id.clone());
     Ok((StatusCode::ACCEPTED, Json(CheckStarted { run_id })))
 }
 
@@ -345,6 +351,7 @@ pub async fn cancel_run(
     if !stopped {
         return Err(ApiError::Conflict("This check has ended already.".into()));
     }
+    audit::fact("run", run_id.clone());
     Ok((StatusCode::ACCEPTED, Json(CheckStarted { run_id })))
 }
 
@@ -572,6 +579,8 @@ fn validate_settings(
     }
 }
 
+static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[utoipa::path(
     put,
     tag = "Checks",
@@ -598,6 +607,15 @@ pub async fn put_settings(
     repository(&state, &id).await?;
     let saved = db::load_settings(&state, &id).await?;
     let settings = validate_settings(&input, &saved).map_err(SettingsFailure::Fields)?;
+    let told = |levels: &[(CheckLevel, CheckLevelSettings)]| {
+        let levels = levels.iter().map(|(level, s)| (level.as_str(), json!(s)));
+        json!(levels.collect::<BTreeMap<_, _>>())
+    };
+    // One save at a time, read again, so the record names what this one replaced.
+    let _saving = SAVING.lock().await;
+    let saved = db::load_settings(&state, &id).await?;
+    audit::diff(&told(&saved), &told(&settings), audit::CHECK_SETTINGS);
+    audit::before(&state).await?;
     db::save_settings(&state, &id, &settings).await?;
     Ok(Json(build_status(&state, &id).await?))
 }

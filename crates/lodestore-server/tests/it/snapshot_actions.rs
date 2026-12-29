@@ -1,12 +1,13 @@
 use crate::common;
 use crate::guest_restore::enroll;
 use crate::pg_window::{Pg, SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
+use crate::retention::{audited, keep_rows, lose_the_answer, outcome_of};
 use crate::wal_retention::put_manifest;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
-use common::{AgentEnv, Api, TestServer, backends, bearer_client};
+use common::{AgentEnv, Api, TestServer, backends, bearer_client, seed_agent};
 use lodestore_format::attest::{put_attestation, seal_provenance};
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::parse_hex32;
@@ -29,7 +30,7 @@ fn snapshot_id(n: u64) -> String {
     format!("{n:064x}")
 }
 
-async fn insert_snapshot(
+pub(crate) async fn insert_snapshot(
     ts: &TestServer,
     n: u64,
     host: Option<&str>,
@@ -466,7 +467,7 @@ fn no_delete_policy() -> Value {
 }
 
 /// A server with the repository `main` in MinIO, whose server key has `policy`.
-async fn s3_repository(minio: &MinioServer, policy: &Value) -> (TestServer, Store) {
+pub(crate) async fn s3_repository(minio: &MinioServer, policy: &Value) -> (TestServer, Store) {
     minio.create_bucket(BUCKET).await;
     let key = minio
         .create_user_with_policy(BUCKET, &policy.to_string())
@@ -1283,4 +1284,97 @@ async fn retention_preview_lists_each_cluster_of_each_host() {
         assert_eq!(pass_of(&pg, 1).await, 0, "[{name}]");
         pg.ts.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_may_have_happened_is_not_failed() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let repo = ts.create_local_repository("main").await;
+        seed_agent(&ts, &repo, "h1", "[]").await;
+        let api = ts.api().await;
+        let manifests = ts.local_repo_root("main").join("snapshots");
+        std::fs::create_dir_all(&manifests).unwrap();
+        let mut ids = Vec::new();
+        for n in 1..=3 {
+            let id = insert_snapshot(&ts, n, Some("h1"), "h1", Some("inst"), 1_000).await;
+            std::fs::write(manifests.join(&id), b"manifest").unwrap();
+            ids.push(id);
+        }
+        let delete = async |id: &str| {
+            let path = format!("/api/v1/snapshots/{id}");
+            let response = api.delete(&path).await;
+            let status = response.status().as_u16();
+            let record = audited(&api, "snapshot.delete").await.pop().unwrap();
+            (status, record)
+        };
+
+        keep_rows(&ts).await;
+        let (status, record) = delete(&ids[0]).await;
+        assert_eq!(status, 500, "[{name}]");
+        assert!(!manifests.join(&ids[0]).exists(), "[{name}]");
+        assert_eq!(record["outcome"], "unknown", "[{name}] {record}");
+        assert_eq!(record["object"]["kind"], "host", "[{name}]");
+        assert_eq!(record["object"]["id"], "h1", "[{name}]");
+        assert_eq!(record["details"]["snapshot"], ids[0].as_str(), "[{name}]");
+        assert_eq!(record["details"]["snapshot_at"], 1_000, "[{name}]");
+        assert_eq!(record["details"]["policy"], "inst", "[{name}]");
+
+        lose_the_answer(&manifests.join(&ids[1]));
+        let (status, record) = delete(&ids[1]).await;
+        assert_eq!(status, 502, "[{name}]");
+        assert_eq!(record["outcome"], "unknown", "[{name}] {record}");
+        assert!(record["code"].is_string(), "[{name}] {record}");
+
+        // a WAL batch whose cluster nobody knows is never deleted
+        sqlx::query(
+            "UPDATE snapshots SET source_type = 'postgres-wal', source_ref = 'x' WHERE id = $1",
+        )
+        .bind(&ids[2])
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+        let (status, record) = delete(&ids[2]).await;
+        assert_eq!(status, 409, "[{name}]");
+        assert_eq!(
+            outcome_of(&record),
+            ("failed", Some("wal_state_unknown")),
+            "[{name}]"
+        );
+        assert!(manifests.join(&ids[2]).exists(), "[{name}]");
+        assert_eq!(
+            audited(&api, "retention.deleted").await,
+            Vec::<Value>::new(),
+            "[{name}] the request's record says it all"
+        );
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_snapshot_is_not_done() {
+    let minio = MinioServer::start().await;
+    let (ts, store) = s3_repository(&minio, &no_delete_policy()).await;
+    let api = ts.api().await;
+    let id = insert_snapshot(&ts, 1, None, "h", None, 1_000).await;
+    store
+        .put_if_absent(&format!("snapshots/{id}"), b"manifest".to_vec().into())
+        .await
+        .unwrap();
+
+    let response = api.delete(&format!("/api/v1/snapshots/{id}")).await;
+
+    assert_eq!(response.status(), 200);
+    let record = &audited(&api, "snapshot.delete").await[0];
+    assert_eq!(
+        outcome_of(record),
+        ("unknown", Some("storage_kept")),
+        "{record}"
+    );
+    assert_eq!(record["details"]["storage_kept"], true, "{record}");
+    // a long reason is kept cut, so this looks at the text of whatever holds it
+    let reason = record["details"]["reason"].to_string();
+    assert!(reason.contains("PermissionDenied"), "{record}");
+    ts.stop().await;
 }

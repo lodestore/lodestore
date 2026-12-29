@@ -5,6 +5,7 @@ pub mod agent_update;
 pub mod alerts;
 pub mod api;
 pub mod assets;
+pub mod audit;
 pub mod auth;
 pub mod browse;
 pub mod catalog;
@@ -88,6 +89,8 @@ impl ServerHandle {
                 Err(_) => tracing::warn!("listener did not stop in time"),
             }
         }
+        audit::refusals::flush_all(&self.state).await;
+        audit::worker::flush(&self.state).await;
     }
 }
 
@@ -123,6 +126,7 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
         gc: maintenance::gc::GcRuns::default(),
         checks: maintenance::check::CheckGate::default(),
         find: find::FindSessions::new(),
+        audit: audit::AuditState::default(),
     };
     auth::bootstrap_admin(&state).await?;
     demo::reset_sessions_on_mode_change(&state).await?;
@@ -165,7 +169,8 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
     let catalog = tokio::spawn(catalog::sync_loop(state.clone(), stop.clone()));
     let find = tokio::spawn(find::janitor(state.clone(), stop.clone()));
     let agent_update = tokio::spawn(agent_update::rollout::run(state.clone(), stop.clone()));
-    let mut tasks = vec![rest, grpc, janitor, catalog, find, agent_update];
+    let audit = tokio::spawn(audit::worker::run(state.clone(), stop.clone()));
+    let mut tasks = vec![rest, grpc, janitor, catalog, find, agent_update, audit];
     if state.config.schedule_tick_secs > 0 {
         tasks.push(tokio::spawn(schedule::run(state.clone(), stop.clone())));
         tasks.push(tokio::spawn(maintenance::gc::run(

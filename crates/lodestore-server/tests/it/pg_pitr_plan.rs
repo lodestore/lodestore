@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::common::{Api, Backend, backends};
 use crate::guest_restore::set_capabilities;
-use crate::pg_window::{Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_file};
+use crate::pg_window::{Pg, SEG, SYSID, T0, base_facts, snapshot_row_received, start_in, wal_file};
 
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId};
 use lodestore_format::index::{hex32, parse_hex32};
@@ -174,15 +174,10 @@ pub async fn env(backend: &Backend) -> Env {
 impl Env {
     async fn row(&self, id: &str, kind: &str) {
         let (ts, repo, host) = (&self.pg.ts, &self.pg.repo, &self.pg.host.id);
-        snapshot_row(ts, repo, host, id, &format!("{kind}/{SYSID}"), T0).await;
         // received now: a catalog sync that listed the bucket before the object was written
         // would else take the row for a snapshot that vanished long ago
-        sqlx::query("UPDATE snapshots SET received_at = $1 WHERE id = $2")
-            .bind(now_ms())
-            .bind(id)
-            .execute(&ts.state().db.pool)
-            .await
-            .unwrap();
+        let source = format!("{kind}/{SYSID}");
+        snapshot_row_received(ts, repo, host, id, &source, T0, now_ms()).await;
     }
 
     /// A base backup that starts in segment 3.

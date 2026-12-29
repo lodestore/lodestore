@@ -7,6 +7,7 @@ use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum_extra::extract::cookie::CookieJar;
+use lodestore_format::audit::Outcome;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use utoipa::ToSchema;
@@ -15,7 +16,10 @@ use utoipa_axum::routes;
 
 use super::access::UserRole;
 use super::limits::{GuardError, client_ip};
-use super::{check_password, hash_password, start_session};
+use super::{
+    SESSION_LIFETIME, SIGN_IN, check_password, hash_password, open_session, session_cookie,
+};
+use crate::audit::{self, budget};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -130,6 +134,8 @@ async fn verify(
     Ok(Json(link))
 }
 
+const ACCEPT_LINK: &str = "auth.accept_link";
+
 #[utoipa::path(
     post,
     tag = "Auth",
@@ -141,7 +147,6 @@ async fn verify(
     request_body = LinkPassword,
     responses(
         (status = 204, description = "The password is set; the session cookie is set"),
-        (status = 401, description = "The password was set, but the account was disabled or reset at the same moment, so no session was opened", body = ErrorBody),
         (status = 404, description = "The link was used, has expired, was withdrawn or never existed", body = ErrorBody),
         (status = 422, description = "The password is too short or too long; the link still works", body = ErrorBody),
         (status = 429, description = "Too many links that do not work", body = ErrorBody),
@@ -156,7 +161,18 @@ async fn accept(
     Json(req): Json<LinkPassword>,
 ) -> Result<(CookieJar, StatusCode), GuardError> {
     let client = client_ip(&state.config, peer, &headers);
-    let (_, link_hash) = find(&state, client, &req.token).await?;
+    let (link, link_hash) = match find(&state, client, &req.token).await {
+        Ok(found) => found,
+        Err(error) => {
+            if matches!(error, GuardError::Api(ApiError::NotFound(_))) {
+                let mut entry = audit::handled(ACCEPT_LINK, audit::nobody());
+                entry.outcome = Outcome::Failed;
+                entry.code = Some("link_invalid".into());
+                audit::refusals::refused(&state, entry).await;
+            }
+            return Err(error);
+        }
+    };
     check_password(&req.password).map_err(|m| ApiError::Validation(m.into()))?;
     let password = req.password;
     let hash = state
@@ -164,6 +180,7 @@ async fn accept(
         .argon
         .run(move || hash_password(&password))
         .await??;
+    let mut tx = state.db.begin_write().await?;
     // One statement decides and uses the link: of two requests with it, one finds no row.
     let user = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE admin_users SET password_hash = $2, joined_at = COALESCE(joined_at, $1), \
@@ -173,12 +190,33 @@ async fn accept(
     .bind(now_ms())
     .bind(&hash)
     .bind(link_hash)
-    .fetch_optional(&state.db.pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(unusable)?;
     let user_id: String = user.try_get("id")?;
+    let now = Some(now_ms());
+    let (cookie, signed_in) = open_session(&mut tx, &user_id, &hash, SESSION_LIFETIME, now, false)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    let actor = signed_in.actor.clone().unwrap_or_default();
+    let role = actor.role.clone();
+    let mut accepted = audit::handled(ACCEPT_LINK, actor);
+    accepted.outcome = Outcome::Done;
+    let kind = match link.kind {
+        LinkKind::Invite => "invite",
+        LinkKind::PasswordReset => "password_reset",
+    };
+    accepted.details.insert("link".into(), kind.into());
+    let accepted = audit::record(&mut tx, ACCEPT_LINK, accepted).await?;
+    let signed_in = audit::record(&mut tx, SIGN_IN, signed_in).await?;
+    tx.commit().await?;
+    if role.as_deref() != Some(crate::auth::access::Role::Admin.as_str()) {
+        for record in [accepted, signed_in] {
+            budget::charge(&state, &user_id, record).await;
+        }
+    }
     state.auth.limits.remember(client, &user_id);
-    let jar = start_session(&state, jar, &user_id, &hash).await?;
+    let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

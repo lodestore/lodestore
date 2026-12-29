@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use lodestore_format::audit::Object;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -11,6 +12,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::{manifest, rollout};
+use crate::audit;
 use crate::auth::tokens::{AgentsUpdate, HostsRead, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -523,7 +525,7 @@ pub async fn start_rollout(
     let settings = &state.config.agent_updates;
     let now = now_ms();
     let rollout_id = uuid::Uuid::now_v7().to_string();
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let created = sqlx::query(
         "INSERT INTO agent_rollouts (id, target_version, state, canary, wave_size, pause_after, \
          created_by, created_at) VALUES ($1, $2, 'running', $3, $4, $5, $6, $7) \
@@ -578,7 +580,14 @@ pub async fn start_rollout(
             "No host can be updated: they are already updating.".into(),
         ));
     }
-    tx.commit().await?;
+    audit::set_object(Object {
+        kind: "rollout".into(),
+        id: Some(rollout_id.clone()),
+        name: None,
+    });
+    audit::fact("target_version", target.to_string());
+    audit::fact("hosts", queued as i64);
+    audit::commit(tx).await?;
     rollout::kick(&state);
     Ok((
         StatusCode::ACCEPTED,
@@ -620,15 +629,13 @@ async fn move_rollout(
     if bind_now {
         query = query.bind(now_ms());
     }
-    if query
-        .bind(id)
-        .execute(&state.db.pool)
-        .await?
-        .rows_affected()
-        == 0
-    {
+    let mut tx = state.db.begin_write().await?;
+    if query.bind(id).execute(&mut *tx).await?.rows_affected() == 0 {
+        drop(tx);
         return Err(missing_or_wrong_state(state, id, verb).await?);
     }
+    audit::fact("state", verb);
+    audit::commit(tx).await?;
     Ok(())
 }
 
@@ -686,6 +693,7 @@ pub async fn resume_rollout(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     auth.require_step_up()?;
+    let mut tx = state.db.begin_write().await?;
     let resumed = sqlx::query(
         "UPDATE agent_rollouts SET state = 'running', pause_reason = NULL, \
          canary_waived = CASE WHEN pause_reason = $1 THEN 1 ELSE canary_waived END, \
@@ -697,11 +705,14 @@ pub async fn resume_rollout(
     .bind(&id)
     .bind(now_ms())
     .bind(&id)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?;
     if resumed.rows_affected() == 0 {
+        drop(tx);
         return Err(missing_or_wrong_state(&state, &id, "resumed").await?);
     }
+    audit::fact("state", "resumed");
+    audit::commit(tx).await?;
     rollout::kick(&state);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -727,7 +738,7 @@ pub async fn cancel_rollout(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let now = now_ms();
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let cancelled = sqlx::query(
         "UPDATE agent_rollouts SET state = 'cancelled', finished_at = $1 \
          WHERE id = $2 AND state IN ('running', 'paused')",
@@ -748,7 +759,8 @@ pub async fn cancel_rollout(
     .bind(&id)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
+    audit::fact("state", "cancelled");
+    audit::commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -12,6 +12,7 @@ mod adv_storage_b2;
 mod attest;
 mod attest_lifecycle;
 mod attested_dedup;
+mod audit;
 mod backup_behavior;
 mod bounded_reads;
 mod check;

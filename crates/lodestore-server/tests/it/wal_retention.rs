@@ -1,12 +1,13 @@
 //! Retention of the WAL of a PostgreSQL cluster: what leaves below the oldest base backup, and
 //! what never does.
 
-use crate::common::{self, Backend, TestServer, backends};
+use crate::common::{self, Backend, TestServer, backends, capture_logs, wait_until};
 use crate::gc_support::PASSWORD;
 use crate::gc_support::{after_pause, age_packs, enable, pack_listing, start_cycle, steps};
 use crate::guest_restore::set_capabilities;
 use crate::pg_pitr_plan::{Env, backup_file_of, batch, env, history, segments};
 use crate::pg_window::{Pg, SEG, SYSID, T0, base_facts, snapshot_row, start_in, wal_file};
+use crate::retention::{audited, outcome_of};
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -1970,4 +1971,87 @@ async fn wal_retention_one_continuation_runs_at_a_time() {
     first.await.unwrap();
     assert_eq!(wal_ids(&pg).await.len(), 3);
     pg.ts.stop().await;
+}
+
+/// Two base backups of a cluster and three WAL batches that only the older one needs.
+async fn wal_over_two_bases(backend: &Backend) -> (Pg, String, Vec<String>) {
+    let mut pg = synced(backend).await;
+    let old = pg.base(2, 1, T0 - 60_000).await;
+    let mut wal = Vec::new();
+    for segno in 3..6 {
+        wal.push(pg.wal(1, &[segno], &[]).await);
+    }
+    pg.base(10, 1, T0).await;
+    (pg, old, wal)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_wal_names_who_deleted_the_base() {
+    let logs = capture_logs();
+    for backend in backends() {
+        let name = backend.name();
+        let (pg, old, wal) = wal_over_two_bases(&backend).await;
+        let api = pg.ts.api().await;
+
+        let response = api.delete(&format!("/api/v1/snapshots/{old}")).await;
+        assert_eq!(response.status(), 200, "[{name}]");
+        // the rows go before the pass says how it ended
+        let ended = wait_until(common::WAIT, || async {
+            let lost = audited(&api, "retention.deleted").await;
+            lost.first()
+                .is_some_and(|lost| lost["outcome"] != "started")
+        })
+        .await;
+        assert!(ended, "[{name}]");
+        assert!(wal_ids(&pg).await.is_empty(), "[{name}]");
+
+        let by_hand = &audited(&api, "snapshot.delete").await[0];
+        let lost = audited(&api, "retention.deleted").await;
+        assert_eq!(lost.len(), 1, "[{name}] {lost:?}");
+        let lost = &lost[0];
+        assert_eq!(lost["actor"]["kind"], "system", "[{name}]");
+        assert_eq!(
+            lost["details"]["caused_by"], by_hand["seq"],
+            "[{name}] {lost}"
+        );
+        assert_eq!(lost["details"]["caused_by_name"], "admin", "[{name}]");
+        assert_eq!(lost["details"]["host_id"], pg.host.id.as_str(), "[{name}]");
+        assert_eq!(lost["details"]["policy"], Value::Null, "[{name}]");
+        assert_eq!(lost["details"]["snapshots"]["total"], wal.len(), "[{name}]");
+        assert_eq!(lost["details"]["deleted"], wal.len(), "[{name}]");
+        assert_eq!(outcome_of(lost), ("done", None), "[{name}]");
+        assert!(by_hand["seq"].as_i64() < lost["seq"].as_i64(), "[{name}]");
+        pg.ts.stop().await;
+
+        // the log takes the delete and nothing of what follows from it
+        let (pg, old, wal) = wal_over_two_bases(&backend).await;
+        let api = pg.ts.api().await;
+        pg.ts
+            .refuse_audit_records("NEW.action = 'retention.deleted'", "XX000")
+            .await;
+        logs.take();
+        let response = api.delete(&format!("/api/v1/snapshots/{old}")).await;
+        assert_eq!(response.status(), 200, "[{name}]");
+        // each `take` drains, so the line of the pass is in exactly one of them
+        let passed = wait_until(common::WAIT, || async {
+            logs.take().contains("WAL retention after a base backup")
+        })
+        .await;
+        assert!(passed, "[{name}]");
+        assert_eq!(
+            wal_ids(&pg).await.len(),
+            wal.len(),
+            "[{name}] the WAL stays"
+        );
+
+        pg.ts.accept_audit_records().await;
+        continue_wal(pg.ts.state(), now_ms() + 11 * 60_000).await;
+
+        assert!(wal_ids(&pg).await.is_empty(), "[{name}]");
+        let later = audited(&api, "retention.deleted").await;
+        assert_eq!(later.len(), 1, "[{name}] {later:?}");
+        assert_eq!(later[0]["details"]["caused_by"], Value::Null, "[{name}]");
+        assert_eq!(later[0]["details"]["deleted"], wal.len(), "[{name}]");
+        pg.ts.stop().await;
+    }
 }

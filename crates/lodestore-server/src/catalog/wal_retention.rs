@@ -25,6 +25,7 @@ use super::{
     OpenRepository, READ_CONCURRENCY, StreamKey, bind_host, open_repository, read_snapshot,
     snapshot_time_ms, sync_repository,
 };
+use crate::audit::pass;
 use crate::db::now_ms;
 use crate::jobs::RUNNING_STATES;
 use crate::maintenance::attest::verify::repo_locks;
@@ -625,6 +626,22 @@ pub async fn forget_wal_up_to(
     job_id: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<WalPass> {
+    let scope = pass::Scope {
+        host: Some(host_id.to_owned()),
+        ..pass::Scope::retention(repository_id)
+    };
+    let below = forget_below_bases(state, repository_id, host_id, sysid, job_id, limit);
+    pass::run(state, scope, Box::pin(below)).await
+}
+
+async fn forget_below_bases(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    job_id: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<WalPass> {
     // One pass of a repository at a time: the sync of one would stop the chunks of another. No
     // policy name has a slash, so the key is nobody's pair.
     let lock = state
@@ -653,6 +670,7 @@ pub async fn forget_wal_up_to(
                 Ok(source) => {
                     let source = Arc::new(source);
                     let due = &plan.forget[..plan.forget.len().min(limit)];
+                    pass::plan(due, false);
                     for ids in due.chunks(WAL_CHUNK) {
                         let chunk = forget_chunk(
                             state,
@@ -848,9 +866,22 @@ pub(crate) async fn base_stream(
 }
 
 /// The WAL pass after a person deleted a base backup: what only it held goes. A server that
-/// stops in the middle leaves the rest to the next pass.
-pub async fn after_base_deleted(state: &AppState, repository_id: &str, host_id: &str, sysid: u64) {
-    match forget_wal(state, repository_id, host_id, sysid, None).await {
+/// stops in the middle leaves the rest to the next pass. `cause` is the record of the delete and
+/// who asked for it: the WAL that goes has a record of its own, which names them.
+pub async fn after_base_deleted(
+    state: &AppState,
+    repository_id: &str,
+    host_id: &str,
+    sysid: u64,
+    cause: Option<(i64, String)>,
+) {
+    let scope = pass::Scope {
+        host: Some(host_id.to_owned()),
+        cause,
+        ..pass::Scope::retention(repository_id)
+    };
+    let forget = forget_wal(state, repository_id, host_id, sysid, None);
+    match pass::run(state, scope, Box::pin(forget)).await {
         Ok(pass) => {
             tracing::info!(
                 host_id,

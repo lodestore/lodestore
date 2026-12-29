@@ -38,6 +38,7 @@ A route that takes a token needs one scope. Routes not listed below need a signe
 | `restore:guest-in-place` | `POST /api/v1/restores/guest` with `replace_vmid`: replace an existing container or virtual machine |
 | `restore:db` | `POST /api/v1/restores/database` with `mode: new`: a database snapshot as a new database or schema (see [Database restore](#database-restore)). Also `POST /api/v1/restores/postgres-pitr` (see [Point-in-time restore](#point-in-time-restore)) |
 | `restore:db-in-place` | `POST /api/v1/restores/database` with `mode: replace`: replace the live database the snapshot was taken from |
+| `audit:read` | The reading routes of the [audit log](#audit-log) |
 
 The four guest and database scopes are independent of `restore:host` and `restore:in-place`, which do not include them, and of each other.
 | `metrics:read` | `GET /metrics`, see [Metrics](/docs/reference/metrics/) |
@@ -99,7 +100,7 @@ The person who got a link uses two routes that need no session and no CSRF token
 | Request | Body | Answer |
 | --- | --- | --- |
 | `POST /api/v1/auth/link/verify` | `{"token": "..."}` | `200` with `kind` (`invite` or `password_reset`), `username`, `role`, `invited_by` and `expires_at`. It does not use the link up. |
-| `POST /api/v1/auth/link/accept` | `{"token": "...", "password": "..."}` | `204` and the session cookie. A password shorter than 12 characters or longer than 1024 bytes answers `422`, and the link still works. `401` means that the password is set but the account was disabled or reset at the same moment, so no session was opened. |
+| `POST /api/v1/auth/link/accept` | `{"token": "...", "password": "..."}` | `204` and the session cookie. A password shorter than 12 characters or longer than 1024 bytes answers `422`, and the link still works. |
 
 A link that was used, has expired, was withdrawn or never existed answers `404` `not_found`, the same for all four. After 10 such requests in a minute from one client address the answer is `429` for every link from that address.
 
@@ -120,6 +121,43 @@ A dry run of a cleanup, aborting a cleanup, and pausing, cancelling or dismissin
 `POST /api/v1/auth/step-up` with `{"password": "..."}` (session and CSRF token) opens a new 15-minute window and answers `204`. A wrong password answers `422` `wrong_password`, a password over 4096 bytes answers `422` without being checked, and five wrong passwords in a row on one session end that session. It shares the failed-attempt limits and the cap on concurrent password checks with sign-in. An API token never needs it; what it may do is limited by its scopes, and it cannot create tokens or join tokens: those routes, and this one, answer `403` to a valid token.
 
 Sign-in, creating the first administrator, changing the password, `POST /api/v1/auth/link/accept` and `POST /api/v1/auth/step-up` hash a password. When too many such checks run at once the server answers `503` `busy` with a `Retry-After` header (seconds) and spends none of the attempts allowed; retry after that time.
+
+## Audit log
+
+These routes take a session or a token with `audit:read`, which of the roles only `admin` has. What the log records is in the [threat model](/docs/security/threat-model/#audit-log).
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/v1/audit/records` | The events, newest first, 50 to a `page`, each with the outcome known by now; `total` counts the events that match, `period_records` every record of the period, and `started_at` is when the log began. |
+| `GET /api/v1/audit/actors` | Who the log names, at most 500, by name: `kind`, `id`, `name`. |
+| `GET /api/v1/audit/export` | The log as a file, see below. |
+| `GET /api/v1/audit/retention` | `days` (`null` when the record that sets it can't be verified), `problem` (why nothing is deleted), `oldest_at`, `records`, `started_at`. |
+| `GET /api/v1/audit/retention/preview?days=90` | `records` that this period would delete and the time `before` which they are. |
+| `PUT /api/v1/audit/retention` with `{"days": 400}` | `204`. A session with `settings:write` and the CSRF token, not a token. From 90 to 3650, else `422`; a shorter period, or any while the current one is unknown, needs [the password entered again](#entering-the-password-again). `409` `repository_required` when no repository is connected. Setting the period again resumes the deletion only if the record of the period was all that could not be verified, not if the start of the log can no longer be [accounted for](/docs/adr/0011-audit-log/#retention). |
+
+**Filters.** The list and the filtered export take `q` (a text in the actor, address, action, object, code, changes or details, ignoring case), `actor` (the exact id), `group` (`restores`, `deletions`, `policies`, `users`, `hosts`, `repositories`, `settings`, `jobs`, `sign_ins` or `downloads`), `outcome` (`started`, `running`, `done`, `refused`, `failed` or `unknown`), `object_kind`, `object_id`, and `from` and `to` in milliseconds since the Unix epoch, the period `[from, to)`.
+
+**Export.** `GET /api/v1/audit/export` answers with a file and records who asked, for what and how many records.
+
+- `scope=all` (the default), `format=jsonl`: every record of the period `from`, `to`, with its hash, and the neighbours of the period. The other filters answer `422`.
+- `after=N`, instead of a period: every record after number `N`.
+- `scope=filtered`, `format=jsonl` or `csv`: the events that the filters select. This file has no hashes and cannot be checked.
+
+The form of the first two and the rules that tell a complete file from a cut one are in [ADR 0011](/docs/adr/0011-audit-log/#export). There is no command that checks a file yet. A full export (`scope=all`) that ends early, for example because records expired while it was being read, is an error of the transfer: ask again. A filtered export can miss rows that expire while it runs, without an error.
+
+**Other codes.** An action that changes something, an export included, can answer `503` `audit_unavailable` (the server could not record it, so it did not start; `action` names it) and, for a token or a user who is not an `admin`, `429` `rate_limited` with `Retry-After`, see [the limits](/docs/security/threat-model/#audit-log).
+
+### Fetching the log into another system
+
+Fetch by number, not by date: the clock of the server may be corrected, the numbers have no gaps.
+
+```sh
+# after = the number of "last" in the header of the previous file, 0 the first time
+curl -fsS -H "Authorization: Bearer $LODESTORE_TOKEN" \
+  -o audit.jsonl "https://lodestore.example.com/api/v1/audit/export?after=$AFTER"
+```
+
+The next `after` is `last` of the header; if `last` is `null`, keep the previous one. Keep with that number the `hash` of its line: unless that record has expired since, it is the first line of the next file, so another hash there means that the database of the server was restored from a copy or rewritten. Fetch hourly or less often: every fetch writes two records.
 
 ## Directory tree limit
 

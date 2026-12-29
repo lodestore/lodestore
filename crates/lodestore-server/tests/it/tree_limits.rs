@@ -119,13 +119,31 @@ async fn tree_limits_wide_directory_is_refused_on_every_http_path() {
     let created = api.post("/api/v1/downloads", &download(b"/wide")).await;
     assert_eq!(created.status(), 201);
     let created: Value = created.json().await.unwrap();
-    let archive = api.get(created["url"].as_str().unwrap()).await;
-    assert_eq!(archive.status(), 200);
-    let cut_short = match archive.bytes().await {
-        Err(_) => true,
-        Ok(bytes) => flate2::read::GzDecoder::new(&bytes[..])
-            .read_to_end(&mut Vec::new())
-            .is_err(),
+    // The walk may fail before the headers of the answer leave; the client then
+    // gets a closed connection instead of a short archive.
+    let archive = reqwest::Client::new()
+        .get(format!(
+            "{}{}",
+            ts.rest_url(),
+            created["url"].as_str().unwrap()
+        ))
+        .header("cookie", api.cookie())
+        .send()
+        .await;
+    let cut_short = match archive {
+        Err(error) => {
+            assert!(!error.is_connect(), "{error:?}");
+            true
+        }
+        Ok(archive) => {
+            assert_eq!(archive.status(), 200);
+            match archive.bytes().await {
+                Err(_) => true,
+                Ok(bytes) => flate2::read::GzDecoder::new(&bytes[..])
+                    .read_to_end(&mut Vec::new())
+                    .is_err(),
+            }
+        }
     };
     assert!(
         cut_short,

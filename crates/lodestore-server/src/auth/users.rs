@@ -4,6 +4,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use lodestore_format::audit::Scalar;
 use serde::{Deserialize, Serialize};
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row};
@@ -15,6 +16,7 @@ use super::access::{Right, SessionScope, UserRole};
 use super::links::{LINK_PREFIX, LIVE};
 use super::tokens::{Scoped, UsersRead, UsersWrite};
 use super::{begin_access_change, check_username, random_token};
+use crate::audit;
 use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -294,7 +296,9 @@ async fn create_user(
     .bind(&session.user_id)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
+    audit::set_object(audit::user_object(&id, &input.username));
+    audit::change("role", None, Some(input.role.as_str().into()));
+    audit::commit(tx).await?;
     tracing::info!(user_id = %id, by = %session.username, "user invited");
     let user = UserItem {
         id,
@@ -353,7 +357,8 @@ async fn renew_invite(
             "This user has already joined. Reset their password instead.".into(),
         ));
     }
-    tx.commit().await?;
+    audit::secret_changed("link");
+    audit::commit(tx).await?;
     tracing::info!(user_id = %id, by = %session.username, "invitation renewed");
     Ok(Json(link))
 }
@@ -413,7 +418,8 @@ async fn reset_password(
     end_sessions(&mut tx, &id).await?;
     drop_links_created_by(&mut tx, &id).await?;
     ensure_an_admin_remains(&mut tx).await?;
-    tx.commit().await?;
+    audit::secret_changed("password");
+    audit::commit(tx).await?;
     tracing::info!(user_id = %id, by = %session.username, "password reset");
     Ok(Json(link))
 }
@@ -502,6 +508,11 @@ async fn change_role(
     let session = auth.session()?;
     end_lost_restores(&state, &id).await?;
     let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    // Under `users_lock`, so it is the role the update below replaces.
+    let previous: Option<String> = sqlx::query_scalar("SELECT role FROM admin_users WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
     // The link goes with the role it was to give: whoever sends one now answers for it.
     let changed = sqlx::query(
         "UPDATE admin_users SET role = $1, link_hash = NULL, link_expires_at = NULL, \
@@ -524,7 +535,12 @@ async fn change_role(
         drop_links_created_by(&mut tx, &id).await?;
     }
     ensure_an_admin_remains(&mut tx).await?;
-    tx.commit().await?;
+    audit::change(
+        "role",
+        previous.map(Scalar::from),
+        Some(input.role.as_str().into()),
+    );
+    audit::commit(tx).await?;
     tracing::info!(user_id = %id, %username, role = input.role.as_str(), by = %session.username, "role changed");
     end_restores(&state, &id).await;
     Ok(StatusCode::NO_CONTENT)
@@ -557,6 +573,12 @@ async fn disable_user(
     auth.require_step_up()?;
     let session = auth.session()?;
     let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    // Under `users_lock`, so it is what the update below replaces.
+    let was: Option<i64> = sqlx::query_scalar("SELECT disabled_at FROM admin_users WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
     // Before the sessions, as in a reset.
     let disabled = sqlx::query(
         "UPDATE admin_users SET disabled_at = COALESCE(disabled_at, $1), link_hash = NULL, \
@@ -582,7 +604,8 @@ async fn disable_user(
     drop_links_created_by(&mut tx, &id).await?;
     end_sessions(&mut tx, &id).await?;
     ensure_an_admin_remains(&mut tx).await?;
-    tx.commit().await?;
+    audit::change("disabled", Some(was.is_some().into()), Some(true.into()));
+    audit::commit(tx).await?;
     tracing::info!(user_id = %id, %username, by = %session.username, "user disabled");
     end_restores(&state, &id).await;
     Ok(StatusCode::NO_CONTENT)
@@ -615,6 +638,11 @@ async fn enable_user(
     let session = auth.session()?;
     end_lost_restores(&state, &id).await?;
     let mut tx = begin_access_change(&state, session, &WRITE).await?;
+    let was: Option<i64> = sqlx::query_scalar("SELECT disabled_at FROM admin_users WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
     let enabled =
         sqlx::query("UPDATE admin_users SET disabled_at = NULL WHERE id = $1 RETURNING username")
             .bind(&id)
@@ -622,7 +650,8 @@ async fn enable_user(
             .await?
             .ok_or_else(unknown_user)?;
     let username: String = enabled.try_get("username")?;
-    tx.commit().await?;
+    audit::change("disabled", Some(was.is_some().into()), Some(false.into()));
+    audit::commit(tx).await?;
     tracing::info!(user_id = %id, %username, by = %session.username, "user enabled");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -659,7 +688,7 @@ async fn delete_user(
     // Holds the row first, so a sign-in in progress is seen by the DELETE of the sessions.
     let deleted = sqlx::query(
         "UPDATE admin_users SET disabled_at = COALESCE(disabled_at, $1) WHERE id = $2 \
-         RETURNING username",
+         RETURNING username, role",
     )
     .bind(now)
     .bind(&id)
@@ -667,6 +696,7 @@ async fn delete_user(
     .await?
     .ok_or_else(unknown_user)?;
     let username: String = deleted.try_get("username")?;
+    let role: String = deleted.try_get("role")?;
     revoke_own_tokens(&mut tx, &id, now).await?;
     drop_links_created_by(&mut tx, &id).await?;
     end_sessions(&mut tx, &id).await?;
@@ -675,7 +705,8 @@ async fn delete_user(
         .execute(&mut *tx)
         .await?;
     ensure_an_admin_remains(&mut tx).await?;
-    tx.commit().await?;
+    audit::change("role", Some(role.into()), None);
+    audit::commit(tx).await?;
     tracing::info!(user_id = %id, %username, by = %session.username, "user deleted");
     end_restores(&state, &id).await;
     Ok(StatusCode::NO_CONTENT)

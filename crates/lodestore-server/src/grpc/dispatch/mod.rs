@@ -488,6 +488,24 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
             }
             None => None,
         };
+        // From here on the agent may act on the job, so its failure no longer says that nothing
+        // changed. Never cleared.
+        let marked = sqlx::query(
+            "UPDATE jobs SET sent_at = COALESCE(sent_at, $1) WHERE id = $2 AND state = 'assigned'",
+        )
+        .bind(now_ms())
+        .bind(&job_id)
+        .execute(&state.db.pool)
+        .await;
+        match marked {
+            Ok(done) if done.rows_affected() == 1 => {}
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(%error, job_id = %job_id, "marking a job as sent failed");
+                requeue_assigned(state, &job_id, &host_id).await?;
+                continue;
+            }
+        }
         let sent = state.registry.send(
             &host_id,
             server_message(ServerBody::JobAssign(JobAssign {
@@ -944,7 +962,7 @@ async fn selector_gap(
     (source_type, code, message): (&str, &str, &str),
     planned: &[Planned],
 ) -> sqlx::Result<()> {
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let Some(row) = sqlx::query(
         "SELECT host_id, policy_id, policy_name, spec, queued_at, origin FROM jobs \
          WHERE id = $1 AND state = 'queued' AND source_ref = ''",
@@ -995,7 +1013,7 @@ async fn expand_selector(
     source_type: &str,
     planned: &[Planned],
 ) -> sqlx::Result<Option<SourceInstance>> {
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let Some(row) = sqlx::query(
         "SELECT host_id, policy_id, policy_name, spec, queued_at, origin FROM jobs \
          WHERE id = $1 AND state = 'queued' AND source_ref = ''",

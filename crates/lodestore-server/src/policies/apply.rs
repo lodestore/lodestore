@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use lodestore_format::audit::Change;
 use lodestore_policy::{BackupPolicy, Problem, name_ok, to_yaml, validate, yaml_problem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,12 +13,14 @@ use utoipa::ToSchema;
 
 use super::{
     CONTENT_PURPOSE, Checked, DELETE_PURPOSE, Failure, PolicyRow, RETENTION_PURPOSE,
-    SCHEDULE_PURPOSE, all_policies, changes_retained_content, changes_schedule, gains_hook_hosts,
-    hooks_purpose, resolve, retention_of, shifts_retention_buckets,
+    SCHEDULE_PURPOSE, all_policies, audit_changes, audit_deleted, changes_retained_content,
+    changes_schedule, gains_hook_hosts, hooks_purpose, policy_object, resolve, retention_of,
+    shifts_retention_buckets,
 };
+use crate::audit;
 use crate::auth::tokens::{PoliciesWrite, Scope, Scoped};
 use crate::db::now_ms;
-use crate::error::{ApiError, ErrorBody};
+use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::jobs::ACTIVE_STATES;
 use crate::state::AppState;
 
@@ -130,7 +133,7 @@ impl IntoResponse for ApplyFailure {
                     }) => format!("{source}: {message}"),
                     None => "The input is invalid.".to_string(),
                 };
-                (
+                let mut response = (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(ApplyErrorBody {
                         code: "validation".into(),
@@ -138,7 +141,9 @@ impl IntoResponse for ApplyFailure {
                         errors,
                     }),
                 )
-                    .into_response()
+                    .into_response();
+                response.extensions_mut().insert(ErrorCode("validation"));
+                response
             }
         }
     }
@@ -149,17 +154,23 @@ struct Input {
     checked: Checked,
 }
 
+/// One write of an apply, with what the log says about it.
 enum Step {
-    Create(Checked),
+    Create {
+        checked: Checked,
+        changes: Vec<Change>,
+    },
     Update {
         id: String,
         revision: i64,
         checked: Checked,
+        changes: Vec<Change>,
     },
     Delete {
         id: String,
         revision: i64,
         name: String,
+        changes: Vec<Change>,
     },
 }
 
@@ -349,7 +360,10 @@ fn plan(
             }
             creates.push((
                 change(ChangeAction::Create, false, Vec::new()),
-                Step::Create(input.checked),
+                Step::Create {
+                    changes: audit_changes(None, &input.checked.policy),
+                    checked: input.checked,
+                },
             ));
             continue;
         };
@@ -397,12 +411,21 @@ fn plan(
         ) {
             hooks_policies.push(name.clone());
         }
+        let mut told = audit_changes(Some(&row.policy), &input.checked.policy);
+        if adopted {
+            told.push(Change::Value {
+                field: "managedBy".into(),
+                was: None,
+                now: Some(manager.to_string().into()),
+            });
+        }
         updates.push((
             change(ChangeAction::Update, adopted, fields),
             Step::Update {
                 id: row.id.clone(),
                 revision: row.revision,
                 checked: input.checked,
+                changes: told,
             },
         ));
     }
@@ -430,6 +453,7 @@ fn plan(
                 id: row.id.clone(),
                 revision: row.revision,
                 name,
+                changes: audit_deleted(&row.policy),
             },
         )
     });
@@ -448,16 +472,17 @@ fn plan(
 
 async fn execute(state: &AppState, manager: &str, steps: Vec<Step>) -> Result<(), ApplyFailure> {
     let now = now_ms();
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     for step in steps {
         match step {
-            Step::Create(checked) => {
+            Step::Create { checked, changes } => {
+                let id = uuid::Uuid::now_v7().to_string();
                 let inserted = sqlx::query(
                     "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, \
                      created_at, updated_at, managed_by) VALUES ($1, $2, $3, $4, $5, 1, $6, $6, $7) \
                      ON CONFLICT (name) DO NOTHING",
                 )
-                .bind(uuid::Uuid::now_v7().to_string())
+                .bind(&id)
                 .bind(&checked.policy.metadata.name)
                 .bind(&checked.repository_id)
                 .bind(&checked.yaml)
@@ -470,11 +495,14 @@ async fn execute(state: &AppState, manager: &str, steps: Vec<Step>) -> Result<()
                 if inserted != 1 {
                     return Err(ApiError::Conflict(RACE.into()).into());
                 }
+                let object = policy_object(&id, &checked.policy.metadata.name);
+                audit::also("policy.create", object, changes);
             }
             Step::Update {
                 id,
                 revision,
                 checked,
+                changes,
             } => {
                 let updated = sqlx::query(
                     "UPDATE policies SET repository_id = $1, yaml = $2, spec_json = $3, \
@@ -494,8 +522,15 @@ async fn execute(state: &AppState, manager: &str, steps: Vec<Step>) -> Result<()
                 if updated != 1 {
                     return Err(ApiError::Conflict(RACE.into()).into());
                 }
+                let object = policy_object(&id, &checked.policy.metadata.name);
+                audit::also("policy.update", object, changes);
             }
-            Step::Delete { id, revision, name } => {
+            Step::Delete {
+                id,
+                revision,
+                name,
+                changes,
+            } => {
                 let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM policies WHERE id = $1 AND managed_by = $2 AND revision = $3 \
                      AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.policy_id = policies.id \
@@ -525,10 +560,11 @@ async fn execute(state: &AppState, manager: &str, steps: Vec<Step>) -> Result<()
                     })
                     .into());
                 }
+                audit::also("policy.delete", policy_object(&id, &name), changes);
             }
         }
     }
-    tx.commit().await?;
+    audit::commit(tx).await?;
     Ok(())
 }
 
@@ -599,6 +635,8 @@ pub async fn apply_policies(
     if !hooks_policies.is_empty() {
         auth.require_also_or_step_up(Scope::HooksWrite, hooks_purpose(&hooks_policies))?;
     }
+    audit::fact("manager", manager.clone());
+    audit::fact("dry_run", req.dry_run);
     if !req.dry_run && !steps.is_empty() {
         execute(&state, &manager, steps).await?;
     }

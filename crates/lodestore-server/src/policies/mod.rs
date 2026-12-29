@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use lodestore_format::audit::{Change, Object};
 use lodestore_policy::jiff::Timestamp;
 use lodestore_policy::schedule::DstNote;
 use lodestore_policy::source;
@@ -13,6 +14,7 @@ use lodestore_policy::{
     BackupPolicy, Hooks, Problem, Retention, Schedule, Selector, parse_yaml, to_yaml, validate,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 use utoipa::ToSchema;
@@ -23,6 +25,7 @@ use self::matching::{
     AgentRow, HookWarning, Matching, SourceAvailability, availability, hook_warnings, load_agents,
     matching,
 };
+use crate::audit;
 use crate::auth::tokens::{JobsRun, PoliciesRead, PoliciesWrite, Scope, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -30,6 +33,31 @@ use crate::hosts::labels::Label;
 use crate::jobs::{ACTIVE_STATES, JobBrief, RunResult, enqueue, job_spec, last_job, limit_runs};
 use crate::schedule::fingerprint;
 use crate::state::AppState;
+
+fn policy_object(id: &str, name: &str) -> Object {
+    Object {
+        kind: "policy".into(),
+        id: Some(id.into()),
+        name: Some(name.into()),
+    }
+}
+
+/// What of a policy's spec changed, as the log tells it.
+fn audit_changes(old: Option<&BackupPolicy>, new: &BackupPolicy) -> Vec<Change> {
+    let old = old.map_or(Value::Null, |policy| json!(policy.spec));
+    let new = json!(new.spec);
+    [audit::POLICY, audit::POLICY_HIDDEN]
+        .into_iter()
+        .flat_map(|fields| audit::changes(&old, &new, fields))
+        .collect()
+}
+
+/// What a deleted policy kept and when it ran.
+fn audit_deleted(policy: &BackupPolicy) -> Vec<Change> {
+    let spec = &policy.spec;
+    let old = json!({ "retention": spec.retention, "schedule": spec.schedule });
+    audit::changes(&old, &Value::Null, audit::POLICY)
+}
 
 pub(crate) const RETENTION_PURPOSE: &str = "set or change retention";
 
@@ -706,17 +734,19 @@ pub async fn create_policy(
         )?;
     }
     let now = now_ms();
+    let id = uuid::Uuid::now_v7().to_string();
+    let mut tx = state.db.begin_write().await?;
     let inserted = sqlx::query(
         "INSERT INTO policies (id, name, repository_id, yaml, spec_json, revision, created_at, \
          updated_at) VALUES ($1, $2, $3, $4, $5, 1, $6, $6) ON CONFLICT (name) DO NOTHING",
     )
-    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(&id)
     .bind(&name)
     .bind(&checked.repository_id)
     .bind(&checked.yaml)
     .bind(serde_json::to_string(&checked.policy).map_err(|e| ApiError::Internal(e.into()))?)
     .bind(now)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected()
         == 1;
@@ -725,6 +755,11 @@ pub async fn create_policy(
             "A policy named \"{name}\" already exists. Choose another name."
         )));
     }
+    audit::set_object(policy_object(&id, &name));
+    audit_changes(None, &checked.policy)
+        .into_iter()
+        .for_each(audit::push);
+    audit::commit(tx).await?;
     let row = find_policy(&state, &name).await?;
     Ok((StatusCode::CREATED, Json(detail(&state, row).await?)))
 }
@@ -798,6 +833,7 @@ pub async fn update_policy(
             hooks_purpose(std::slice::from_ref(&name)),
         )?;
     }
+    let mut tx = state.db.begin_write().await?;
     let updated = sqlx::query(
         "UPDATE policies SET repository_id = $1, yaml = $2, spec_json = $3, \
          revision = revision + 1, updated_at = $4 WHERE id = $5 AND revision = $6",
@@ -808,16 +844,21 @@ pub async fn update_policy(
     .bind(now_ms())
     .bind(&current.id)
     .bind(input.base_revision)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if updated == 0 {
+        drop(tx);
         return Err(if policy_exists(&state, &name).await? {
             policy_conflict(&name)
         } else {
             ApiError::NotFound("policy not found".into())
         });
     }
+    audit_changes(Some(&current.policy), &checked.policy)
+        .into_iter()
+        .for_each(audit::push);
+    audit::commit(tx).await?;
     let row = find_policy(&state, &name).await?;
     Ok(Json(detail(&state, row).await?))
 }
@@ -845,18 +886,22 @@ pub async fn delete_policy(
     if retention_of(&row.policy).is_some() {
         auth.require_also_or_step_up(Scope::SnapshotsDelete, DELETE_PURPOSE)?;
     }
+    let mut tx = state.db.begin_write().await?;
     let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM policies WHERE id = $1 AND revision = $2 AND NOT EXISTS \
          (SELECT 1 FROM jobs WHERE jobs.policy_id = policies.id AND jobs.state IN ({ACTIVE_STATES}))"
     )))
     .bind(&row.id)
     .bind(row.revision)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if deleted == 1 {
+        audit_deleted(&row.policy).into_iter().for_each(audit::push);
+        audit::commit(tx).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
+    drop(tx);
     let active: i64 = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) AS n FROM jobs WHERE policy_id = $1 AND state IN ({ACTIVE_STATES})"
     )))
@@ -901,7 +946,14 @@ pub async fn run_policy(
     let row = find_policy(&state, &name).await?;
     let hosts = hosts_of(&load_agents(&state).await?, &row);
     limit_runs(&state, auth.principal(), &row.id, &hosts).await?;
+    audit::fact(
+        "hosts",
+        audit::list(hosts.iter().map(|(_, name)| name.clone())),
+    );
+    // Before the first job: one that is queued runs even if the next is not.
+    audit::before(&state).await?;
     let jobs = enqueue(&state, &row.id, &name, &hosts, &job_spec(&row.policy)).await?;
+    audit::fact("jobs", audit::list(jobs.iter().map(|job| job.id.clone())));
     Ok(Json(RunResult { jobs }))
 }
 
@@ -980,6 +1032,12 @@ pub async fn run_host(
     for row in &chosen {
         limit_runs(&state, auth.principal(), &row.id, &target).await?;
     }
+    audit::fact(
+        "policies",
+        audit::list(chosen.iter().map(|row| row.policy.metadata.name.clone())),
+    );
+    // Before the first job: one that is queued runs even if the next is not.
+    audit::before(&state).await?;
     let mut jobs = Vec::new();
     for row in chosen {
         jobs.extend(
@@ -993,6 +1051,7 @@ pub async fn run_host(
             .await?,
         );
     }
+    audit::fact("jobs", audit::list(jobs.iter().map(|job| job.id.clone())));
     Ok(Json(RunResult { jobs }))
 }
 

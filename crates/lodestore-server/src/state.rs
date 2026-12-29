@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::audit::AuditState;
 use crate::auth::AuthState;
 use crate::browse::tree::RepoReaders;
 use crate::catalog::CatalogJobs;
@@ -27,6 +28,7 @@ pub struct AppState {
     pub gc: GcRuns,
     pub checks: CheckGate,
     pub find: FindSessions,
+    pub audit: AuditState,
     pub verify_memory: Arc<tokio::sync::Semaphore>,
     pub verify_slots: Arc<tokio::sync::Semaphore>,
     pub started_at_ms: i64,

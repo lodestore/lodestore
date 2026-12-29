@@ -121,7 +121,7 @@ pub async fn ingest_vm_snapshot(
             return Err(anyhow::Error::new(error).context("reading the virtual machine snapshot"));
         }
     };
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let own = own_row(&mut tx, &snapshot).await?;
     let mut control: HashMap<String, bool> = HashMap::new();
     for check in vm.disks.iter().filter_map(|d| d.verification.as_ref()) {

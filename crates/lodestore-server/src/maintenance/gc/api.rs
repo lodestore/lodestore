@@ -7,6 +7,7 @@ use std::time::Duration;
 use lodestore_format::index::parse_hex32;
 use lodestore_policy::{Schedule, format_duration, format_size, parse_duration};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::Row;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -19,6 +20,7 @@ use super::{
     GcOrigin, GcSettings, GcState, pause_floor, run_dry_run, start_cycle, start_real_cycle,
     validate_settings,
 };
+use crate::audit;
 use crate::auth::tokens::{JobsRead, JobsRun, Scoped, SnapshotsDelete};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -434,6 +436,7 @@ pub async fn start_dry_run(
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<GcStarted>), ApiError> {
     let cycle_id = start_cycle(&state, &id, true, GcOrigin::Manual, &auth.actor()).await?;
+    audit::fact("cycle", cycle_id.clone());
     tokio::spawn({
         let state = state.clone();
         let cycle_id = cycle_id.clone();
@@ -465,6 +468,7 @@ pub async fn start_run(
 ) -> Result<(StatusCode, Json<GcStarted>), GcFailure> {
     auth.require_step_up()?;
     let cycle_id = start_real_cycle(&state, &id, GcOrigin::Manual, &auth.actor()).await?;
+    audit::fact("cycle", cycle_id.clone());
     Ok((StatusCode::ACCEPTED, Json(GcStarted { cycle_id })))
 }
 
@@ -538,6 +542,7 @@ pub async fn unlock(
     if unlocked == 0 {
         return Err(none());
     }
+    audit::fact("markers", unlocked as i64);
     let message = format!(
         "Unlocked {unlocked} {} by {}.",
         if unlocked == 1 { "marker" } else { "markers" },
@@ -595,6 +600,7 @@ pub async fn exclude(
             ));
         }
     }
+    audit::fact("snapshot", snapshot_id.clone());
     tracing::info!(repository = %id, snapshot = %snapshot_id, %actor, "snapshot excluded from cleanup");
     Ok(Json(build_status(&state, &repo).await?))
 }
@@ -705,6 +711,8 @@ impl IntoResponse for GcFailure {
     }
 }
 
+static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[utoipa::path(
     put,
     tag = "Cleanup",
@@ -745,6 +753,21 @@ pub async fn put_settings(
             return Err(GcFailure::Preflight(preflight.problems));
         }
     }
+    let told = |s: &GcSettings| {
+        json!({
+            "enabled": s.enabled,
+            "cron": s.cron,
+            "timezone": s.timezone,
+            "pause": s.pause.as_secs(),
+            "repack_below_pct": s.repack_below_pct,
+            "max_repack_bytes": s.max_repack_bytes,
+        })
+    };
+    // One save at a time, read again, so the record names what this one replaced.
+    let _saving = SAVING.lock().await;
+    let saved = db::load_settings(&state, &id).await?;
+    audit::diff(&told(&saved), &told(&settings), audit::GC_SETTINGS);
+    audit::before(&state).await?;
     db::save_settings(&state, &id, &settings).await?;
     Ok(Json(build_status(&state, &repo).await?))
 }

@@ -791,6 +791,7 @@ describe("API tokens: create within the role", () => {
 	it("does not name a scope the operator cannot give", async () => {
 		const { dialog, scopes } = await offered("operator");
 		expect(scopes).not.toContain("snapshots:delete");
+		expect(scopes).not.toContain("audit:read");
 		expect(
 			within(dialog).getByText(
 				"For CI that applies policies, choose policies:read and policies:write. For Prometheus, choose metrics:read.",
@@ -798,8 +799,8 @@ describe("API tokens: create within the role", () => {
 		).toBeInTheDocument();
 	});
 
-	it("offers an administrator all 19 scopes", async () => {
+	it("offers an administrator all 20 scopes", async () => {
 		const { scopes } = await offered("admin");
-		expect(scopes).toHaveLength(19);
+		expect(scopes).toHaveLength(20);
 	});
 });

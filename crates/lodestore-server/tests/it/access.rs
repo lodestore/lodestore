@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 /// Routes of a server that is not a demo.
-const ROUTES: usize = 138;
+const ROUTES: usize = 144;
 
 fn table() -> Table {
     Table::from_spec(&lodestore_server::api::openapi())
@@ -731,6 +731,7 @@ fn effective_rights_stay_within_the_role() {
             name: "token".into(),
             scopes: issued.clone(),
             owner_id: "user".into(),
+            owner_name: "user".into(),
             owner_role: role,
         };
         let session = Principal::Session(AuthUser {

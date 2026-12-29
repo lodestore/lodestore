@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
 
-use super::tokens::{self, Principal, Scope};
+use super::tokens::{self, Denied, Principal, Scope};
 use super::{bearer_secret, session_of};
 use crate::api::{REQUEST_TIMEOUT, docs};
-use crate::error::ApiError;
+use crate::audit;
+use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
 
 pub const UNDECLARED: &str = "This request is not available.";
@@ -134,6 +135,17 @@ impl From<UserRole> for Role {
     }
 }
 
+impl Role {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Operator => "operator",
+            Role::Viewer => "viewer",
+            Role::Demo => "demo",
+        }
+    }
+}
+
 /// Every right there is.
 pub fn every_right() -> impl Iterator<Item = Right> {
     let token = Scope::ALL.into_iter().map(Right::Token);
@@ -164,7 +176,8 @@ impl Role {
                     | Scope::SnapshotsDelete
                     | Scope::RestoreInPlace
                     | Scope::RestoreGuestInPlace
-                    | Scope::RestoreDbInPlace => false,
+                    | Scope::RestoreDbInPlace
+                    | Scope::AuditRead => false,
                 },
                 Right::Session(scope) => match scope {
                     SessionScope::ReposRead
@@ -200,7 +213,8 @@ impl Role {
                     | Scope::RestoreGuest
                     | Scope::RestoreGuestInPlace
                     | Scope::RestoreDb
-                    | Scope::RestoreDbInPlace => false,
+                    | Scope::RestoreDbInPlace
+                    | Scope::AuditRead => false,
                 },
                 Right::Session(scope) => match scope {
                     SessionScope::ReposRead
@@ -236,7 +250,8 @@ impl Role {
                     | Scope::RestoreGuest
                     | Scope::RestoreGuestInPlace
                     | Scope::RestoreDb
-                    | Scope::RestoreDbInPlace => false,
+                    | Scope::RestoreDbInPlace
+                    | Scope::AuditRead => false,
                 },
                 Right::Session(scope) => match scope {
                     SessionScope::ReposRead
@@ -516,9 +531,11 @@ impl Ctx {
 }
 
 pub async fn guard(State(ctx): State<Ctx>, request: Request, next: Next) -> Response {
-    let mut refused = match in_time(admit(&ctx, request)).await {
-        Ok(Ok(request)) => return next.run(request).await,
-        Ok(Err(error)) => error.into_response(),
+    // The body is not `Sync`: no `&Request` may live across an await.
+    let (mut parts, body) = request.into_parts();
+    let mut refused = match in_time(admit(&ctx, &mut parts)).await {
+        Ok(Ok(())) => return run(&ctx, Request::from_parts(parts, body), next).await,
+        Ok(Err(denied)) => deny(&ctx, parts, denied).await,
         Err(timed_out) => timed_out.into_response(),
     };
     refused
@@ -527,26 +544,62 @@ pub async fn guard(State(ctx): State<Ctx>, request: Request, next: Next) -> Resp
     refused
 }
 
-/// The request with its `Principal`, if the route's declaration admits it.
-async fn admit(ctx: &Ctx, request: Request) -> Result<Request, ApiError> {
+/// Runs the handler of an admitted request, around it the record if its route is recorded.
+async fn run(ctx: &Ctx, request: Request, next: Next) -> Response {
     let path = request.extensions().get::<MatchedPath>();
-    let Some(access) = ctx.table.lookup(request.method(), path) else {
-        // Anyone can send such a request, so it must not fill the log.
+    match path.map(|path| audit::classify(request.method(), path.as_str())) {
+        Some(class @ audit::Class::Recorded { .. }) => {
+            audit::around(ctx.state.clone(), class, request, next).await
+        }
+        class => audit::unrecorded(ctx.state.clone(), class, request, next).await,
+    }
+}
+
+/// The answer to a request that was not admitted; a 403 is recorded.
+async fn deny(ctx: &Ctx, mut parts: Parts, denied: Denied) -> Response {
+    let response = denied.error.into_response();
+    if response.status() != StatusCode::FORBIDDEN {
+        return response;
+    }
+    let code = response.extensions().get::<ErrorCode>().map(|code| code.0);
+    let code = code.unwrap_or("forbidden");
+    let path = parts.extensions.get::<MatchedPath>();
+    let access = ctx.table.lookup(&parts.method, path);
+    let class = path
+        .filter(|_| access.is_some())
+        .map(|path| audit::classify(&parts.method, path.as_str()));
+    // A CSRF check or a fresh password is missing, not a right.
+    let needs = match access {
+        Some(Access::Needs(rights)) if code == "forbidden" => {
+            rights.iter().map(|right| right.as_str().into()).collect()
+        }
+        _ => Vec::new(),
+    };
+    if let Some(principal) = denied.principal {
+        parts.extensions.insert(*principal);
+    }
+    audit::refuse(ctx.state.clone(), parts, class, true, code, needs).await;
+    response
+}
+
+/// Puts the `Principal` in the request, if the route's declaration admits it.
+async fn admit(ctx: &Ctx, parts: &mut Parts) -> Result<(), Denied> {
+    let path = parts.extensions.get::<MatchedPath>();
+    let Some(access) = ctx.table.lookup(&parts.method, path) else {
+        // Anyone can send such a request, so it must not fill the server log.
         tracing::debug!(
-            method = %request.method(),
+            method = %parts.method,
             path = path.map(MatchedPath::as_str),
             "no access is declared for this request"
         );
-        return Err(ApiError::Forbidden(UNDECLARED.into()));
+        return Err(ApiError::Forbidden(UNDECLARED.into()).into());
     };
     if *access == Access::Public {
-        return Ok(request);
+        return Ok(());
     }
-    // The body is not `Sync`: no `&Request` may live across an await.
-    let (mut parts, body) = request.into_parts();
-    let principal = authenticate(&ctx.state, &parts, access).await?;
+    let principal = authenticate(&ctx.state, parts, access).await?;
     parts.extensions.insert(principal);
-    Ok(Request::from_parts(parts, body))
+    Ok(())
 }
 
 /// The layer sits outside the request timeout, so it bounds its own queries.
@@ -561,13 +614,18 @@ async fn authenticate(
     state: &AppState,
     parts: &Parts,
     access: &Access,
-) -> Result<Principal, ApiError> {
+) -> Result<Principal, Denied> {
     if let Some(secret) = bearer_secret(&parts.headers) {
         return tokens::verify_token(state, secret, access).await;
     }
     let principal = Principal::Session(session_of(parts, state).await?);
-    access.check(&principal)?;
-    Ok(principal)
+    match access.check(&principal) {
+        Ok(()) => Ok(principal),
+        Err(error) => Err(Denied {
+            error,
+            principal: Some(Box::new(principal)),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -710,7 +768,7 @@ mod tests {
                 ("POST", "/api/v1/auth/step-up"),
             ]
         );
-        assert_eq!(table.entries().count(), 138);
+        assert_eq!(table.entries().count(), 144);
     }
 
     #[test]
@@ -813,6 +871,7 @@ mod tests {
             name: "ci".into(),
             scopes: Scope::ALL.to_vec(),
             owner_id: "u".into(),
+            owner_name: "owner".into(),
             owner_role: UserRole::Admin,
         };
         let refusal = |access: Access, principal: &Principal| match access.check(principal) {

@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lodestore_agent::update::UpdateRuntime;
@@ -317,6 +318,55 @@ impl TestServer {
         }
     }
 
+    async fn sql(&self, sql: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&self.state().db.pool)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    /// Makes every write to the audit log fail until `mend_audit_log`.
+    pub async fn break_audit_log(&self) {
+        self.sql("ALTER TABLE audit_events RENAME TO audit_events_broken")
+            .await;
+    }
+
+    pub async fn mend_audit_log(&self) {
+        self.sql("ALTER TABLE audit_events_broken RENAME TO audit_events")
+            .await;
+    }
+
+    /// Makes the database refuse, with `sqlstate` on PostgreSQL, every new audit
+    /// record that `when` is true of.
+    pub async fn refuse_audit_records(&self, when: &str, sqlstate: &str) {
+        match self.state().db.dialect {
+            Dialect::Sqlite => {
+                self.sql(&format!(
+                    "CREATE TRIGGER refuse_audit BEFORE INSERT ON audit_events WHEN {when} \
+                     BEGIN SELECT RAISE(ABORT, 'refused by the test'); END"
+                ))
+                .await
+            }
+            Dialect::Postgres => {
+                self.sql(&format!(
+                    "CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN RAISE EXCEPTION 'refused by the test' \
+                     USING ERRCODE = '{sqlstate}'; END $$; \
+                     CREATE TRIGGER refuse_audit BEFORE INSERT ON audit_events \
+                     FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION refuse_audit()"
+                ))
+                .await
+            }
+        }
+    }
+
+    pub async fn accept_audit_records(&self) {
+        match self.state().db.dialect {
+            Dialect::Sqlite => self.sql("DROP TRIGGER refuse_audit").await,
+            Dialect::Postgres => self.sql("DROP FUNCTION refuse_audit CASCADE").await,
+        }
+    }
+
     pub async fn issue_token(&self, scopes: &[&str]) -> String {
         let response = self
             .api()
@@ -444,6 +494,52 @@ pub fn bearer_client(token: &str) -> reqwest::Client {
         .expect("a client")
 }
 
+#[derive(Clone, Default)]
+pub struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogBuffer {
+    pub fn take(&self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut *self.0.lock().unwrap())).into_owned()
+    }
+}
+
+pub fn capture_logs() -> LogBuffer {
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("one capture per test process");
+    logs
+}
+
+pub fn setup_lines(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|l| l.contains("/setup?token="))
+        .collect()
+}
+
+pub fn setup_token(line: &str) -> String {
+    line.split("token=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("a token in the setup line")
+        .to_string()
+}
+
 pub struct Api {
     client: reqwest::Client,
     base: String,
@@ -498,6 +594,28 @@ impl Api {
 
     pub fn cookie(&self) -> &str {
         &self.cookie
+    }
+
+    /// Any method, signed in and with the CSRF token.
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> reqwest::Response {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .header("cookie", &self.cookie)
+            .header("x-csrf-token", &self.csrf);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        request.send().await.unwrap()
+    }
+
+    pub fn csrf(&self) -> &str {
+        &self.csrf
     }
 
     pub async fn get(&self, path: &str) -> reqwest::Response {

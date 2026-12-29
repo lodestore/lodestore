@@ -5,6 +5,7 @@ use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum_extra::extract::cookie::CookieJar;
+use lodestore_format::audit::Outcome;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
@@ -14,8 +15,11 @@ use utoipa_axum::routes;
 use super::limits::{GuardError, client_ip};
 use super::users::check_new_username;
 use super::{
-    admin_count, check_password, hash_password, insert_first_admin, random_token, start_session,
+    SESSION_LIFETIME, SIGN_IN, add_first_admin, admin_count, check_password, hash_password,
+    open_session, random_token, session_cookie, setup_record,
 };
+use crate::audit;
+use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 
@@ -130,6 +134,10 @@ async fn create_admin(
         return Err(admin_exists().into());
     }
     if !state.auth.setup.matches(&req.token) {
+        let mut entry = audit::handled("auth.setup", audit::nobody());
+        entry.outcome = Outcome::Failed;
+        entry.code = Some("link_invalid".into());
+        audit::refusals::refused(&state, entry).await;
         return Err(ApiError::NotFound("the setup link is invalid or already used".into()).into());
     }
     check_new_username(&req.username).map_err(|m| ApiError::Validation(m.into()))?;
@@ -144,14 +152,23 @@ async fn create_admin(
         }
     };
     // The link stays usable until an administrator exists, also when this request is dropped.
-    let user_id = insert_first_admin(&state, &req.username, &hash)
+    let mut tx = state.db.begin_write().await?;
+    let user_id = add_first_admin(&mut tx, &req.username, &hash)
         .await?
         .ok_or_else(admin_exists)?;
+    let now = Some(now_ms());
+    let (cookie, signed_in) = open_session(&mut tx, &user_id, &hash, SESSION_LIFETIME, now, false)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    let made = setup_record(audit::nobody(), &user_id, &req.username);
+    audit::record(&mut tx, "auth.setup", made).await?;
+    audit::record(&mut tx, SIGN_IN, signed_in).await?;
+    tx.commit().await?;
     state.auth.setup.disarm();
     tracing::info!(username = %req.username, "admin account created");
     state.auth.limits.setup_succeeded(client);
     state.auth.limits.remember(client, &user_id);
-    let jar = start_session(&state, jar, &user_id, &hash).await?;
+    let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

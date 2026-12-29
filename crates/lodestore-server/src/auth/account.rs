@@ -3,17 +3,19 @@
 
 use std::net::SocketAddr;
 
-use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use axum_extra::extract::cookie::CookieJar;
+use lodestore_format::audit::{Actor, Outcome};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use super::access::Role;
 use super::limits::{GuardError, client_ip};
 use super::users::{drop_links_created_by, revoke_own_tokens};
 use super::{
@@ -21,8 +23,9 @@ use super::{
     check_password, hash_password, insert_session_row, lock_users, session_cookie, session_hash,
     session_password_failed, verify_password,
 };
+use crate::audit::{self, budget};
 use crate::db::now_ms;
-use crate::error::{ApiError, ErrorBody};
+use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::maintenance::gc::api::FieldError;
 use crate::state::AppState;
 
@@ -79,6 +82,7 @@ impl IntoResponse for AccountFailure {
             AccountFailure::Guard(error) => error.into_response(),
             AccountFailure::Email => (
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Extension(ErrorCode("validation")),
                 Json(AccountErrors {
                     errors: vec![FieldError {
                         path: "email".into(),
@@ -89,9 +93,11 @@ impl IntoResponse for AccountFailure {
                 .into_response(),
             AccountFailure::Rejected(code, message) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Extension(ErrorCode(code)),
                 Json(ErrorBody {
                     code: code.into(),
                     message: message.into(),
+                    action: None,
                 }),
             )
                 .into_response(),
@@ -175,13 +181,31 @@ async fn update_account(
     {
         return Err(AccountFailure::Email);
     }
+    let mut tx = state.db.begin_write().await.map_err(ApiError::from)?;
+    let was: Option<String> = sqlx::query_scalar("SELECT email FROM admin_users WHERE id = $1")
+        .bind(&user.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ApiError::from)?
+        .flatten();
     sqlx::query("UPDATE admin_users SET email = $1 WHERE id = $2")
         .bind(email)
         .bind(&user.user_id)
-        .execute(&state.db.pool)
+        .execute(&mut *tx)
         .await
         .map_err(ApiError::from)?;
+    // The address is personal data and the log is kept for long: only that it changed.
+    if was.as_deref() != email {
+        audit::secret_changed("email");
+    }
+    audit::commit(tx).await?;
     Ok(Json(account_of(&state, &user).await?))
+}
+
+const CHANGE_PASSWORD: &str = "account.change_password";
+
+fn actor_of(user: &AuthUser) -> Actor {
+    audit::person(&user.user_id, &user.username, user.role.as_str())
 }
 
 #[utoipa::path(
@@ -247,13 +271,23 @@ async fn change_password(
         .map(|cookie| session_hash(cookie.value()))
         .unwrap_or_default();
     if !correct {
-        session_password_failed(&state, &session)
+        let ended = session_password_failed(&state, &session)
             .await
             .map_err(ApiError::from)?;
+        let mut entry = audit::handled(CHANGE_PASSWORD, actor_of(&user));
+        if ended {
+            entry
+                .details
+                .insert(audit::SESSION_ENDED.into(), true.into());
+        }
+        audit::refusals::wrong_password(&state, entry, user.username).await;
         return Err(AccountFailure::Rejected("wrong_password", WRONG_PASSWORD));
     }
     state.auth.limits.login_succeeded(client, &user.username);
     state.auth.limits.step_up_succeeded(&session);
+    if user.role != Role::Admin {
+        state.auth.limits.check_password_use(&user.user_id)?;
+    }
 
     let new = input.new_password;
     let new_hash = state.auth.argon.run(move || hash_password(&new)).await??;
@@ -294,7 +328,15 @@ async fn change_password(
         .map_err(ApiError::from)?;
     let cookie =
         insert_session_row(&mut tx, &user.user_id, SESSION_LIFETIME, Some(now), false).await?;
+    let mut entry = audit::handled(CHANGE_PASSWORD, actor_of(&user));
+    entry.outcome = Outcome::Done;
+    let revoked = input.revoke_tokens.into();
+    entry.details.insert("revoke_tokens".into(), revoked);
+    let record = audit::record(&mut tx, CHANGE_PASSWORD, entry).await?;
     tx.commit().await.map_err(ApiError::from)?;
+    if user.role != Role::Admin {
+        budget::charge(&state, &user.user_id, record).await;
+    }
     let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
     Ok((jar, StatusCode::NO_CONTENT))
 }
@@ -371,9 +413,12 @@ async fn step_up(
         }
     };
     if !correct {
-        session_password_failed(&state, &session)
+        if session_password_failed(&state, &session)
             .await
-            .map_err(ApiError::from)?;
+            .map_err(ApiError::from)?
+        {
+            audit::session_ended();
+        }
         return Err(AccountFailure::Rejected("wrong_password", WRONG_PASSWORD));
     }
     state.auth.limits.login_succeeded(client, &user.username);

@@ -1,4 +1,5 @@
 use crate::common;
+use crate::restore_jobs::{outcome_of, outcomes_of};
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use common::{
 use lodestore_format::attest::{
     MARKER_LEGACY_SHARDS, ensure_upgraded, put_attestation, read_attestations, seal_provenance,
 };
+use lodestore_format::audit::{ActorKind, Outcome, Record};
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId, Entropy, HPKE_ENC_LEN, SEALED_KEY_LEN};
 use lodestore_format::gc::mark::{Quarantined, load_shards};
 use lodestore_format::index::{
@@ -24,6 +26,7 @@ use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::{LocalFsStore, put_named};
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::audit::{outcomes, pass};
 use lodestore_server::catalog::open_repository;
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::record_distrusted;
@@ -2954,6 +2957,432 @@ async fn gc_cycle_sweep_refuses_shard_skipped_after_verify() {
         }
         assert_restores(&ts, "main", &b).await;
         assert_restores(&ts, "main", &c).await;
+        ts.stop().await;
+    }
+}
+
+/// The `gc.deleted` events as they were written, without what outcomes added.
+pub(crate) async fn sweep_records(ts: &TestServer) -> Vec<Record> {
+    sqlx::query(
+        "SELECT body FROM audit_events WHERE kind = 'event' AND action = 'gc.deleted' \
+         ORDER BY seq",
+    )
+    .fetch_all(&ts.state().db.pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| Record::parse(&row.get::<String, _>("body")).unwrap())
+    .collect()
+}
+
+fn index_files(ts: &TestServer) -> Vec<PathBuf> {
+    files_under(&ts.local_repo_root("main").join("index"))
+}
+
+fn pack_files(ts: &TestServer) -> Vec<PathBuf> {
+    files_under(&ts.local_repo_root("main").join("packs"))
+}
+
+/// A cycle with packs to delete whose pause has ended, and the time to step it at.
+async fn ready_to_sweep(backend: &common::Backend) -> (TestServer, Api, String, String, i64) {
+    let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
+    let api = ts.api().await;
+    let repo = ts.create_local_repository("main").await;
+    forgotten_a(&ts, "main").await;
+    enable(&ts, &api, &repo).await;
+    let id = run_cycle(&api, &repo).await;
+    let later = after_pause(&ts, &id).await;
+    (ts, api, repo, id, later)
+}
+
+const DONE: StepOutcome = StepOutcome::Finished(GcState::Done);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_leaves_one_record() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        forgotten_a(&ts, "main").await;
+        enable(&ts, &api, &repo).await;
+        dry_run(&ts, &api, &repo).await;
+        assert!(sweep_records(&ts).await.is_empty(), "[{name}] a dry run");
+
+        let id = run_cycle(&api, &repo).await;
+        let later = after_pause(&ts, &id).await;
+        assert!(
+            sweep_records(&ts).await.is_empty(),
+            "[{name}] nothing erased yet"
+        );
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+
+        let records = sweep_records(&ts).await;
+        assert_eq!(records.len(), 1, "[{name}] {records:?}");
+        let record = &records[0];
+        assert_eq!(record.actor.as_ref().unwrap().kind, ActorKind::System);
+        let object = record.object.as_ref().unwrap();
+        assert_eq!(object.kind, "repository", "[{name}]");
+        assert_eq!(object.id.as_deref(), Some(repo.as_str()), "[{name}]");
+        assert_eq!(record.outcome, Outcome::Running, "[{name}]");
+        let follow = record.follow.as_ref().unwrap();
+        assert_eq!(
+            (follow.kind.as_str(), follow.id.as_str()),
+            ("gc", id.as_str())
+        );
+        let details = serde_json::to_value(&record.details).unwrap();
+        assert_eq!(
+            details,
+            json!({"origin": "manual", "started_by": "admin"}),
+            "[{name}]"
+        );
+
+        outcomes::tick(ts.state()).await.unwrap();
+        assert_eq!(
+            outcome_of(&ts, &id).await,
+            (Outcome::Done, None),
+            "[{name}]"
+        );
+        let done = serde_json::to_value(&outcomes_of(&ts, &id).await[0].details).unwrap();
+        let report = report(&api, &repo, &id).await;
+        assert_eq!(done["packs_deleted"], report["packs_deleted"], "[{name}]");
+        assert!(done["packs_deleted"].as_u64().unwrap() > 0, "[{name}]");
+        assert_eq!(
+            done["bytes_freed"], report["bytes_freed"],
+            "[{name}] {done}"
+        );
+        assert_eq!(done["locked_versions"], 0, "[{name}]");
+        assert_eq!(done["locked_bytes"], 0, "[{name}]");
+
+        // a cleanup that erases nothing has nothing to say
+        age_packs(&ts, "main");
+        let second = run_cycle(&api, &repo).await;
+        wait_state(&ts, &second, "done").await;
+        assert_eq!(sweep_records(&ts).await.len(), 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_swept_without_a_record() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        let (packs, before) = (pack_files(&ts), packs_size(&ts, "main"));
+
+        ts.break_audit_log().await;
+        for _ in 0..2 {
+            assert_eq!(
+                steps(&ts, &id, later).await,
+                StepOutcome::Postponed,
+                "[{name}]"
+            );
+        }
+
+        assert!(!cycle(&ts, &id).await.sweep_started, "[{name}]");
+        assert_eq!(pack_files(&ts), packs, "[{name}]");
+        assert_eq!(
+            events_of(&ts, &id, "audit_unavailable").await,
+            1,
+            "[{name}]"
+        );
+
+        ts.mend_audit_log().await;
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        assert!(packs_size(&ts, "main") < before, "[{name}]");
+        assert_eq!(sweep_records(&ts).await.len(), 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broken_log_does_not_repeat_the_check() {
+    use std::os::unix::fs::PermissionsExt;
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        assert_eq!(
+            step(ts.state(), &id, later).await.unwrap(),
+            StepOutcome::Advanced(GcState::Verifying),
+            "[{name}]"
+        );
+        // a check of the snapshots would fail the cycle now
+        let manifests = files_under(&ts.local_repo_root("main").join("snapshots"));
+        for manifest in &manifests {
+            std::fs::set_permissions(manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let shards = index_files(&ts);
+        ts.break_audit_log().await;
+
+        for _ in 0..3 {
+            assert_eq!(
+                steps(&ts, &id, later).await,
+                StepOutcome::Postponed,
+                "[{name}]"
+            );
+        }
+
+        assert_eq!(cycle(&ts, &id).await.state, "verifying", "[{name}]");
+        assert_eq!(index_files(&ts), shards, "[{name}]");
+        for manifest in &manifests {
+            std::fs::set_permissions(manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        ts.mend_audit_log().await;
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// A cycle that was deleting when the server was updated has no record yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_sweep_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        for _ in 0..2 {
+            step(ts.state(), &id, later).await.unwrap();
+        }
+        assert_eq!(cycle(&ts, &id).await.state, "sweeping", "[{name}]");
+        let forget = async || {
+            sqlx::query("DELETE FROM audit_events WHERE action = 'gc.deleted'")
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+        };
+        let packs = pack_files(&ts);
+
+        // still sweeping
+        forget().await;
+        ts.break_audit_log().await;
+        assert_eq!(
+            steps(&ts, &id, later).await,
+            StepOutcome::Postponed,
+            "[{name}]"
+        );
+        assert_eq!(pack_files(&ts), packs, "[{name}]");
+
+        // stopped while deleting and continued
+        ts.mend_audit_log().await;
+        forget().await;
+        gc::db::fail_cycle(ts.state(), &id, "stopped by the test")
+            .await
+            .unwrap();
+        assert!(gc::db::resume_failed(ts.state(), &id).await.unwrap());
+        ts.break_audit_log().await;
+        assert_eq!(
+            steps(&ts, &id, later).await,
+            StepOutcome::Postponed,
+            "[{name}]"
+        );
+        assert_eq!(pack_files(&ts), packs, "[{name}]");
+
+        ts.mend_audit_log().await;
+        assert!(sweep_records(&ts).await.is_empty(), "[{name}]");
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        assert_eq!(sweep_records(&ts).await.len(), 1, "[{name}]");
+        assert_ne!(pack_files(&ts), packs, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// The latest outcome of the cycle's record and how many it has had.
+async fn latest(ts: &TestServer, id: &str) -> (usize, Option<(Outcome, Option<String>)>) {
+    outcomes::tick(ts.state()).await.unwrap();
+    let records = outcomes_of(ts, id).await;
+    let last = records.last().map(|r| (r.outcome.clone(), r.code.clone()));
+    (records.len(), last)
+}
+
+/// A cycle that only exists in the database, with the record of what it is about to erase.
+async fn recorded_cycle(ts: &TestServer, repo: &str, hidden_only: bool) -> String {
+    let id = gc::start_cycle(ts.state(), repo, false, gc::GcOrigin::Manual, "admin")
+        .await
+        .unwrap();
+    let cycle = gc::db::load_cycle(ts.state(), &id).await.unwrap().unwrap();
+    pass::sweep_intent(ts.state(), &cycle, hidden_only)
+        .await
+        .unwrap();
+    id
+}
+
+async fn set_state(ts: &TestServer, id: &str, state: &str) {
+    sqlx::query("UPDATE gc_cycles SET state = $1 WHERE id = $2")
+        .bind(state)
+        .bind(id)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_gets_its_outcome() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = ts.create_local_repository("main").await;
+        let unknown = |code: &str| Some((Outcome::Unknown, Some(code.to_owned())));
+        for hidden_only in [false, true] {
+            for (end, code) in [("failed", "gc_failed"), ("aborted", "gc_aborted")] {
+                let id = recorded_cycle(&ts, &repo, hidden_only).await;
+                assert_eq!(latest(&ts, &id).await, (0, None), "[{name}] it runs");
+                set_state(&ts, &id, end).await;
+                assert_eq!(latest(&ts, &id).await, (1, unknown(code)), "[{name}]");
+                assert_eq!(latest(&ts, &id).await, (1, unknown(code)), "[{name}]");
+                // the same cycle gets there after all
+                set_state(&ts, &id, "done").await;
+                let done = Some((Outcome::Done, None));
+                assert_eq!(latest(&ts, &id).await, (2, done), "[{name}]");
+            }
+
+            let id = recorded_cycle(&ts, &repo, hidden_only).await;
+            gc::db::append_event(ts.state(), &id, "warning", "forgotten_left", "left")
+                .await
+                .unwrap();
+            set_state(&ts, &id, "done").await;
+            let left = unknown("gc_incomplete");
+            assert_eq!(latest(&ts, &id).await, (1, left.clone()), "[{name}]");
+            assert_eq!(latest(&ts, &id).await, (1, left), "[{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+/// The second run of the deletion counts from nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_run_again_is_unknown() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        for _ in 0..2 {
+            step(ts.state(), &id, later).await.unwrap();
+        }
+        assert_eq!(cycle(&ts, &id).await.state, "sweeping", "[{name}]");
+        // a first run that did not reach its end
+        let packs = ts.local_repo_root("main").join("index");
+        let hidden = ts.local_repo_root("main").join("index-away");
+        std::fs::rename(&packs, &hidden).unwrap();
+        std::fs::write(&packs, b"not a directory").unwrap();
+        assert_eq!(
+            steps(&ts, &id, later).await,
+            StepOutcome::Finished(GcState::Failed),
+            "[{name}]"
+        );
+        std::fs::remove_file(&packs).unwrap();
+        std::fs::rename(&hidden, &packs).unwrap();
+        assert!(gc::db::resume_failed(ts.state(), &id).await.unwrap());
+
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        outcomes::tick(ts.state()).await.unwrap();
+        assert_eq!(
+            outcome_of(&ts, &id).await,
+            (Outcome::Unknown, Some("gc_incomplete".to_owned())),
+            "[{name}]"
+        );
+        let records = outcomes_of(&ts, &id).await;
+        assert!(
+            !records[0].details.contains_key("packs_deleted"),
+            "[{name}]"
+        );
+        outcomes::tick(ts.state()).await.unwrap();
+        assert_eq!(outcomes_of(&ts, &id).await.len(), 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// A record of erasing only what was hidden does not cover a later cycle that
+/// erases packs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hidden_only_record_does_not_cover_packs() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        let row = gc::db::load_cycle(ts.state(), &id).await.unwrap().unwrap();
+        pass::sweep_intent(ts.state(), &row, true).await.unwrap();
+
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        let records = sweep_records(&ts).await;
+        assert_eq!(records.len(), 2, "[{name}] {records:?}");
+        assert!(!records[1].details.contains_key("hidden_only"), "[{name}]");
+        outcomes::tick(ts.state()).await.unwrap();
+        let outcomes: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE kind = 'outcome'")
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap();
+        let running: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'gc.deleted' \
+             AND kind = 'event' AND outcome = 'done'",
+        )
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+        assert_eq!(running, 2, "[{name}] {outcomes}");
+        pass::sweep_intent(ts.state(), &row, false).await.unwrap();
+        pass::sweep_intent(ts.state(), &row, true).await.unwrap();
+        assert_eq!(sweep_records(&ts).await.len(), 2, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_cannot_be_read_is_tried_again() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = ts.create_local_repository("main").await;
+        let broken = recorded_cycle(&ts, &repo, false).await;
+        sqlx::query("UPDATE gc_cycles SET report_json = '{' WHERE id = $1")
+            .bind(&broken)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        set_state(&ts, &broken, "done").await;
+        let other = recorded_cycle(&ts, &repo, false).await;
+        set_state(&ts, &other, "done").await;
+
+        outcomes::tick(ts.state()).await.unwrap_err();
+        assert!(outcomes_of(&ts, &broken).await.is_empty(), "[{name}]");
+        assert_eq!(outcomes_of(&ts, &other).await.len(), 1, "[{name}]");
+
+        sqlx::query("UPDATE gc_cycles SET report_json = NULL WHERE id = $1")
+            .bind(&broken)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(latest(&ts, &broken).await.0, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_does_not_wait_for_a_stuck_log() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        for _ in 0..2 {
+            step(ts.state(), &id, later).await.unwrap();
+        }
+        sqlx::query("DELETE FROM audit_events WHERE action = 'gc.deleted'")
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        ts.state()
+            .audit
+            .hooks
+            .intent_limit_ms
+            .store(300, std::sync::atomic::Ordering::SeqCst);
+        let packs = pack_files(&ts);
+        let mut stuck = ts.state().db.begin_write().await.unwrap();
+        sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
+            .execute(&mut *stuck)
+            .await
+            .unwrap();
+        // The cycle's own log line waits for the database on SQLite, hence the margin.
+        let answer = tokio::time::timeout(Duration::from_secs(20), step(ts.state(), &id, later));
+        let answer = answer.await.expect("the step ends").unwrap();
+        assert_eq!(answer, StepOutcome::Postponed, "[{name}]");
+        assert_eq!(pack_files(&ts), packs, "[{name}]");
+        stuck.rollback().await.unwrap();
         ts.stop().await;
     }
 }

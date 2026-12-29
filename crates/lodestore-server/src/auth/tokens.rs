@@ -6,8 +6,10 @@ use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use data_encoding::BASE64URL_NOPAD;
+use lodestore_format::audit::Object;
 use lodestore_format::crypto::Entropy;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 use utoipa::{IntoParams, ToSchema};
@@ -16,6 +18,7 @@ use utoipa_axum::routes;
 
 use super::access::{Access, Right, Role, SessionScope, TOKEN_REFUSED, UNDECLARED, UserRole};
 use super::{AuthUser, begin_access_change};
+use crate::audit;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -72,10 +75,13 @@ pub enum Scope {
     /// Writes over the live database; a session needs the password entered recently, as for restore:in-place.
     #[serde(rename = "restore:db-in-place")]
     RestoreDbInPlace,
+    /// Reads the audit log: names, addresses and paths of everyone who acted.
+    #[serde(rename = "audit:read")]
+    AuditRead,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 19] = [
+    pub const ALL: [Scope; 20] = [
         Scope::HostsRead,
         Scope::HostsWrite,
         Scope::AlertsWrite,
@@ -95,6 +101,7 @@ impl Scope {
         Scope::RestoreGuestInPlace,
         Scope::RestoreDb,
         Scope::RestoreDbInPlace,
+        Scope::AuditRead,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -118,6 +125,7 @@ impl Scope {
             Scope::RestoreGuestInPlace => "restore:guest-in-place",
             Scope::RestoreDb => "restore:db",
             Scope::RestoreDbInPlace => "restore:db-in-place",
+            Scope::AuditRead => "audit:read",
         }
     }
 }
@@ -151,6 +159,7 @@ scope_markers! {
     SnapshotsRead => [Right::Token(Scope::SnapshotsRead)],
     SnapshotsDelete => [Right::Token(Scope::SnapshotsDelete)],
     RestoreDownload => [Right::Token(Scope::RestoreDownload)],
+    AuditRead => [Right::Token(Scope::AuditRead)],
     ReposRead => [Right::Session(SessionScope::ReposRead)],
     ReposWrite => [Right::Session(SessionScope::ReposWrite)],
     CatalogWrite => [Right::Session(SessionScope::CatalogWrite)],
@@ -190,8 +199,24 @@ pub enum Principal {
         /// What it was issued with; `allows` narrows it to the owner's role.
         scopes: Vec<Scope>,
         owner_id: String,
+        owner_name: String,
         owner_role: UserRole,
     },
+}
+
+/// Why a request was not admitted, and whose it was if that is known.
+pub(crate) struct Denied {
+    pub error: ApiError,
+    pub principal: Option<Box<Principal>>,
+}
+
+impl<E: Into<ApiError>> From<E> for Denied {
+    fn from(error: E) -> Self {
+        Denied {
+            error: error.into(),
+            principal: None,
+        }
+    }
 }
 
 pub struct Scoped<S: ScopeName>(Principal, PhantomData<S>);
@@ -226,6 +251,7 @@ impl<S: ScopeName> Scoped<S> {
         if self.0.allows(Right::Token(scope)) {
             return Ok(());
         }
+        audit::needs(Right::Token(scope));
         let purpose = purpose.into();
         let name = scope.as_str();
         Err(ApiError::Forbidden(match &self.0 {
@@ -247,12 +273,18 @@ impl<S: ScopeName> Scoped<S> {
         purpose: impl Into<Cow<'static, str>>,
     ) -> Result<(), ApiError> {
         self.require_also(scope, purpose)?;
-        self.require_step_up()
+        self.password_is_recent()
+            .inspect_err(|_| audit::needs(Right::Token(scope)))
     }
 
     /// A session needs the password entered in the last 15 minutes; a token
     /// is held to its scope alone.
     pub fn require_step_up(&self) -> Result<(), ApiError> {
+        self.password_is_recent()
+            .inspect_err(|_| S::RIGHTS.iter().copied().for_each(audit::needs))
+    }
+
+    fn password_is_recent(&self) -> Result<(), ApiError> {
         match &self.0 {
             Principal::Session(user) => super::require_recent_password(user),
             Principal::Token { .. } => Ok(()),
@@ -289,14 +321,14 @@ pub(crate) async fn verify_token(
     state: &AppState,
     secret: &str,
     access: &Access,
-) -> Result<Principal, ApiError> {
+) -> Result<Principal, Denied> {
     if !secret.starts_with(TOKEN_PREFIX) {
-        return Err(ApiError::Unauthorized);
+        return Err(ApiError::Unauthorized.into());
     }
     let now = now_ms();
     let row = sqlx::query(
-        "SELECT t.id, t.name, t.scopes_json, t.last_used_at, t.owner_user_id, u.role \
-         FROM api_tokens t JOIN admin_users u ON u.id = t.owner_user_id \
+        "SELECT t.id, t.name, t.scopes_json, t.last_used_at, t.owner_user_id, u.role, \
+         u.username AS owner_name FROM api_tokens t JOIN admin_users u ON u.id = t.owner_user_id \
          WHERE t.token_hash = $1 AND t.revoked_at IS NULL \
          AND (t.expires_at IS NULL OR t.expires_at > $2) AND u.disabled_at IS NULL",
     )
@@ -310,13 +342,19 @@ pub(crate) async fn verify_token(
     let owner_role = UserRole::parse(&row.try_get::<String, _>("role")?);
     let principal = Principal::Token {
         owner_id: row.try_get("owner_user_id")?,
+        owner_name: row.try_get("owner_name")?,
         owner_role: owner_role.ok_or(ApiError::Unauthorized)?,
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)
             .map_err(|_| ApiError::Unauthorized)?,
     };
-    access.check(&principal)?;
+    if let Err(error) = access.check(&principal) {
+        return Err(Denied {
+            error,
+            principal: Some(Box::new(principal)),
+        });
+    }
     let last_used_at: Option<i64> = row.try_get("last_used_at")?;
     if last_used_at.is_none_or(|t| now - t >= LAST_USED_TOUCH_MS)
         && let Err(error) = sqlx::query("UPDATE api_tokens SET last_used_at = $1 WHERE id = $2")
@@ -587,7 +625,18 @@ async fn create_token(
     .fetch_one(&mut *tx)
     .await?;
     let item = item_from_row(&row)?;
-    tx.commit().await?;
+    audit::set_object(Object {
+        kind: "token".into(),
+        id: Some(id.clone()),
+        name: Some(name.into()),
+    });
+    audit::codes("scopes", &[], &scopes);
+    audit::diff(
+        &Value::Null,
+        &json!({ "expires_at": expires_at }),
+        audit::TOKEN,
+    );
+    audit::commit(tx).await?;
     Ok((StatusCode::CREATED, Json(CreatedToken { token, item })))
 }
 
@@ -657,7 +706,7 @@ mod tests {
         assert_eq!(scope, Scope::MetricsRead);
         assert_eq!(scope.as_str(), "metrics:read");
         assert_eq!(serde_json::to_string(&scope).unwrap(), "\"metrics:read\"");
-        assert_eq!(Scope::ALL.len(), 19);
+        assert_eq!(Scope::ALL.len(), 20);
         let names: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
         let at = names.iter().position(|n| *n == "metrics:read").unwrap();
         assert_eq!(names[at - 1], "jobs:run");
@@ -713,6 +762,7 @@ mod tests {
             name: "ci".into(),
             scopes: scopes.to_vec(),
             owner_id: "u".into(),
+            owner_name: "owner".into(),
             owner_role: UserRole::Admin,
         };
         Scoped(principal, PhantomData)

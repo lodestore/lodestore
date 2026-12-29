@@ -1,5 +1,7 @@
 use crate::common;
+use crate::gc_cycle::sweep_records;
 use crate::pg_window::{SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
+use crate::restore_jobs::outcome_of;
 use crate::wal_retention::put_manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use common::{Backend, TestServer, backends, seed_agent, seed_backup_job};
 use lodestore_format::attest::{ATTEST_PREFIX, put_attestation};
+use lodestore_format::audit::Outcome;
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::{KdfCost, MasterKey};
@@ -22,12 +25,13 @@ use lodestore_format::store::{
     BlobDelete, BlobError, BlobPurge, BlobStore, RepoLocation, StaticCredentials, Store,
 };
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::audit::outcomes;
 use lodestore_server::catalog::retention::{ForgetOutcome, bury, forget_snapshot, run_for_pair};
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
     WalHold, WalPlan, WalUnknown, forget_wal, wal_plan,
 };
-use lodestore_server::db::now_ms;
+use lodestore_server::db::{Dialect, now_ms};
 use lodestore_server::maintenance::attest::verify::mark_verified;
 use lodestore_server::maintenance::attest::{consolidate_due, ensure_upgraded};
 use lodestore_server::maintenance::gc::cycle::{StepOutcome, step};
@@ -1743,4 +1747,147 @@ async fn gc_s3_b2_preset_keeps_the_wal_when_the_history_cannot_be_listed() {
         assert_eq!(cluster_plan(&ts, &repo).await.hold, unknown);
         ts.stop().await;
     }
+}
+
+/// A pack that was deleted and is only hidden now: a cleanup has nothing to mark, and still
+/// erases it.
+async fn hidden_pack(cloud: &Cloud, tag: u8) -> String {
+    let key = pack_object_key(&[tag; 32]);
+    let bytes = Bytes::from_static(b"left behind");
+    cloud.server_store.put_if_absent(&key, bytes).await.unwrap();
+    cloud.server_store.delete(&key).await.unwrap();
+    key
+}
+
+async fn versions(cloud: &Cloud, key: &str) -> usize {
+    cloud.minio.object_versions_all(BUCKET, key).await.len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purging_hidden_versions_is_recorded_first() {
+    on_each_backend(Bucket::Versioned, async |cloud, ts, repo| {
+        cloud.backup("a", 11).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        let key = hidden_pack(cloud, 7).await;
+        let hidden = versions(cloud, &key).await;
+        assert_eq!(hidden, 2, "a version and its delete marker");
+
+        ts.break_audit_log().await;
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(finish(ts, &id, three_days_on()).await, GcState::Done);
+        assert_eq!(versions(cloud, &key).await, hidden);
+        let said = db::count_events(ts.state(), &id, "audit_unavailable").await;
+        assert_eq!(said.unwrap(), 1);
+        ts.mend_audit_log().await;
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(finish(ts, &id, three_days_on()).await, GcState::Done);
+        assert_eq!(versions(cloud, &key).await, 0);
+        let records = sweep_records(ts).await;
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].follow.as_ref().unwrap().id, id);
+        let details = serde_json::to_value(&records[0].details).unwrap();
+        assert_eq!(details["hidden_only"], true, "{details}");
+    })
+    .await;
+}
+
+/// Aborts the cycle the moment its erasing is recorded, before the first erase.
+async fn abort_as_it_erases(ts: &TestServer) {
+    let sql = match ts.state().db.dialect {
+        Dialect::Sqlite => {
+            "CREATE TRIGGER abort_now AFTER INSERT ON audit_events \
+             WHEN NEW.action = 'gc.deleted' BEGIN \
+             UPDATE gc_cycles SET state = 'aborted' WHERE id = NEW.follow_id; END"
+        }
+        Dialect::Postgres => {
+            "CREATE FUNCTION abort_now() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.action = 'gc.deleted' THEN \
+             UPDATE gc_cycles SET state = 'aborted' WHERE id = NEW.follow_id; END IF; \
+             RETURN NEW; END $$; \
+             CREATE TRIGGER abort_now AFTER INSERT ON audit_events FOR EACH ROW \
+             EXECUTE FUNCTION abort_now()"
+        }
+    };
+    sqlx::raw_sql(sql)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_that_stops_midway_is_unknown() {
+    on_each_backend(Bucket::Versioned, async |cloud, ts, repo| {
+        cloud.backup("a", 11).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        let first = hidden_pack(cloud, 7).await;
+        let second = hidden_pack(cloud, 9).await;
+        let rule = FaultRule {
+            method: "DELETE",
+            key_prefix: second.clone(),
+            action: FaultAction::NotImplemented,
+            times: u32::MAX,
+        };
+        let _proxy = through_proxy(cloud, ts, repo, FaultPlan::none().with(rule)).await;
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(finish(ts, &id, three_days_on()).await, GcState::Failed);
+        assert_eq!(versions(cloud, &first).await, 0);
+        assert_eq!(versions(cloud, &second).await, 2);
+        outcomes::tick(ts.state()).await.unwrap();
+        let failed = (Outcome::Unknown, Some("gc_failed".to_owned()));
+        assert_eq!(outcome_of(ts, &id).await, failed);
+
+        abort_as_it_erases(ts).await;
+        let _clean = through_proxy(cloud, ts, repo, FaultPlan::none()).await;
+        let third = hidden_pack(cloud, 11).await;
+        let id = real_cycle(ts, repo).await;
+        finish(ts, &id, three_days_on()).await;
+        assert_eq!(versions(cloud, &third).await, 0, "the erase went on");
+        outcomes::tick(ts.state()).await.unwrap();
+        let aborted = (Outcome::Unknown, Some("gc_aborted".to_owned()));
+        assert_eq!(outcome_of(ts, &id).await, aborted);
+    })
+    .await;
+}
+
+/// The record of the purge stops being writable after its first page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_that_loses_the_log_says_so() {
+    on_each_backend(Bucket::VersionedB2, async |_, ts, repo| {
+        for n in 0..300 {
+            sqlx::query(
+                "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) \
+                 VALUES ($1, $2, 0)",
+            )
+            .bind(format!("{n:064x}"))
+            .bind(repo)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        }
+        let gone = "DELETE FROM audit_events WHERE action = 'gc.deleted'; DELETE FROM audit_head";
+        let sql = match ts.state().db.dialect {
+            Dialect::Sqlite => format!(
+                "CREATE TRIGGER lose_log AFTER DELETE ON forgotten_snapshots BEGIN {gone}; END"
+            ),
+            Dialect::Postgres => format!(
+                "CREATE FUNCTION lose_log() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN {gone}; RETURN NULL; END $$; \
+                 CREATE TRIGGER lose_log AFTER DELETE ON forgotten_snapshots \
+                 FOR EACH ROW EXECUTE FUNCTION lose_log()"
+            ),
+        };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+
+        let id = real_cycle(ts, repo).await;
+        finish(ts, &id, three_days_on()).await;
+        assert_eq!(forget_records(ts).await.len(), 44);
+        let said = db::count_events(ts.state(), &id, "forgotten_left").await;
+        assert_eq!(said.unwrap(), 1);
+    })
+    .await;
 }

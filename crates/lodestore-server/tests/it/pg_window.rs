@@ -41,13 +41,26 @@ pub async fn snapshot_row(
     source_ref: &str,
     at_ms: i64,
 ) {
+    snapshot_row_received(ts, repo, host, id, source_ref, at_ms, at_ms).await;
+}
+
+/// `snapshot_row` of a snapshot that the server received at `received_ms`.
+pub async fn snapshot_row_received(
+    ts: &TestServer,
+    repo: &str,
+    host: &str,
+    id: &str,
+    source_ref: &str,
+    at_ms: i64,
+    received_ms: i64,
+) {
     let source_type = source_ref.split('/').next().unwrap_or("files");
     sqlx::query(
         "INSERT INTO snapshots (id, repository_id, host_id, hostname, time_ms, paths_json, \
          tags_json, policy_name, job_id, incomplete, errors_total, warnings_total, stats_json, \
          discovered_at, received_at, received_exact, verified_at, verified_by, origin, \
          source_type, source_ref) \
-         VALUES ($1, $2, $3, 'inserted', $4, '[]', '[]', 'inst', 'seeded', 0, 0, 0, $5, $4, $4, \
+         VALUES ($1, $2, $3, 'inserted', $4, '[]', '[]', 'inst', 'seeded', 0, 0, 0, $5, $4, $8, \
          1, $4, 'server', 'schedule', $6, $7)",
     )
     .bind(id)
@@ -57,6 +70,7 @@ pub async fn snapshot_row(
     .bind(STATS)
     .bind(source_type)
     .bind(source_ref)
+    .bind(received_ms)
     .execute(&ts.state().db.pool)
     .await
     .unwrap();
