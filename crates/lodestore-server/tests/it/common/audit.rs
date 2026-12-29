@@ -2,8 +2,13 @@
 
 use std::sync::atomic::Ordering::SeqCst;
 
-use lodestore_format::audit::{Detail, GENESIS, Outcome, Record};
-use lodestore_server::audit::{Entry, log, retention, seal as seal_keys, stores};
+use lodestore_format::audit::verify::Gap;
+use lodestore_format::audit::{
+    ACKNOWLEDGE_GAP, Actor, ActorKind, Detail, GENESIS, Outcome, Record,
+};
+use lodestore_server::audit::{
+    Entry, anchor, integrity, log, retention, seal as seal_keys, stores,
+};
 use lodestore_server::db::now_ms;
 
 use super::TestServer;
@@ -117,9 +122,16 @@ pub fn at(ts: &TestServer, now: i64) {
         .store(now - now_ms(), SeqCst);
 }
 
-/// A pass of retention at `now`.
+/// Anchors the log and checks it, as the server does before it deletes.
+pub async fn confirm(ts: &TestServer, now: i64) {
+    anchor::tick(ts.state(), now).await.unwrap();
+    integrity::check(ts.state(), now).await;
+}
+
+/// A pass of retention at `now`, after a check.
 pub async fn pass(ts: &TestServer, now: i64) -> bool {
     at(ts, now);
+    confirm(ts, now).await;
     retention::expire(ts.state(), now).await.unwrap()
 }
 
@@ -132,5 +144,21 @@ pub async fn drain(ts: &TestServer, now: i64) {
 pub async fn days_of_passes(ts: &TestServer, now: i64) {
     for day in 0..4 {
         drain(ts, now + day * (DAY + 1_000)).await;
+    }
+}
+
+/// Writes what acknowledging every problem of the last check would, at `at`.
+pub async fn acknowledge_all(ts: &TestServer, at: i64) {
+    for problem in integrity::problems(ts.state()) {
+        for gap in Gap::of(&problem, "restored by hand") {
+            let mut entry = event(at, ACKNOWLEDGE_GAP);
+            entry.actor = Some(Actor {
+                kind: ActorKind::User,
+                name: Some("admin".into()),
+                ..Actor::default()
+            });
+            entry.details = gap.details();
+            sealed(ts, entry).await;
+        }
     }
 }

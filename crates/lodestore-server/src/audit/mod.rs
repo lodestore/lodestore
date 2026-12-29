@@ -86,6 +86,10 @@ pub struct Hooks {
     /// How long a check reads one repository, and how many names it reads.
     pub read_limit_ms: std::sync::atomic::AtomicU64,
     pub name_limit: std::sync::atomic::AtomicU64,
+    /// How many breaks a check remembers, and how many bytes of acknowledged
+    /// records the server keeps.
+    pub break_limit: std::sync::atomic::AtomicU64,
+    pub kept_limit: std::sync::atomic::AtomicU64,
     /// Holds a check once it has listed the anchors, and counts those that have.
     pub check_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub listed: std::sync::atomic::AtomicU64,
@@ -204,6 +208,28 @@ impl AuditState {
         }
     }
 
+    fn break_limit(&self) -> usize {
+        match self
+            .hooks
+            .break_limit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => lodestore_format::audit::verify::MAX_BREAKS,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
+    fn kept_limit(&self) -> usize {
+        match self
+            .hooks
+            .kept_limit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => KEPT_LIMIT,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
     fn saw_gone(&self, gone: &tokio_util::sync::CancellationToken) {
         let last = self.hooks.last_gone.lock();
         *last.unwrap_or_else(PoisonError::into_inner) = Some(gone.clone());
@@ -264,8 +290,19 @@ impl AuditState {
         lodestore_format::audit::anchor::MAX_NAMES
     }
 
+    fn break_limit(&self) -> usize {
+        lodestore_format::audit::verify::MAX_BREAKS
+    }
+
+    fn kept_limit(&self) -> usize {
+        KEPT_LIMIT
+    }
+
     fn saw_gone(&self, _: &tokio_util::sync::CancellationToken) {}
 }
+
+/// The most bytes of deleted acknowledgements the server keeps.
+const KEPT_LIMIT: usize = 4 * 1024 * 1024;
 
 fn clock_ms() -> i64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);

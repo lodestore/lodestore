@@ -8,8 +8,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use anyhow::Context;
+use lodestore_format::audit::Record;
 use lodestore_format::audit::SealKey;
 use lodestore_format::audit::anchor::Anchor;
+use lodestore_format::audit::verify::Acknowledgement;
 use lodestore_format::crypto::Key32;
 use lodestore_format::keys::{MasterKey, ReadKeys};
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,16 @@ pub struct Memory {
     /// administrator has acknowledged them.
     #[serde(default)]
     pub gone: Vec<Gone>,
+    /// The acknowledgements whose records have been deleted as expired.
+    #[serde(default)]
+    pub kept: Vec<Kept>,
+}
+
+/// A record as it was, and its number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub seq: i64,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -338,6 +350,14 @@ pub async fn open(state: &AppState, id: &str) -> Result<OpenRepository, OpenErro
 }
 
 impl Memory {
+    /// What the kept records acknowledge.
+    pub fn acknowledged(&self) -> Vec<Acknowledgement> {
+        self.kept
+            .iter()
+            .filter_map(|kept| Acknowledgement::from_record(&Record::parse(&kept.body).ok()?))
+            .collect()
+    }
+
     /// Takes in a repository connected when record `since` was the last one.
     pub(crate) fn enter(&mut self, id: &str, found: Found, since: i64, now: i64) {
         let witness = found.k_srv.map(|k_srv| {

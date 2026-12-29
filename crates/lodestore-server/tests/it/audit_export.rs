@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use crate::common::audit::{
-    DAY, aged, days_of_passes, drain, event, expired, int, numbers, pass, period_entry, reset_log,
-    sealed, sql, text, write,
+    DAY, aged, confirm, days_of_passes, drain, event, expired, int, numbers, pass, period_entry,
+    reset_log, sealed, sql, text, write,
 };
 use crate::common::{AgentEnv, Api, Backend, TestServer, backends, bearer_client, wait_until};
 
@@ -1018,16 +1018,34 @@ const PREVIEW: &str = "/api/v1/audit/retention/preview";
 
 /// A server with a repository, whose key seals, and an empty log.
 async fn sealing_server(backend: &Backend) -> (TestServer, Api) {
-    let ts = TestServer::start(backend).await;
+    // The tasks that check and delete are left to the test.
+    let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
     let api = ts.api().await;
     ts.create_local_repository("main").await;
     reset_log(&ts).await;
     (ts, api)
 }
 
+/// An empty log, without the anchors of the one thrown away.
+async fn fresh_log(ts: &TestServer) {
+    for entry in std::fs::read_dir(ts.local_repo_root("main").join("locks")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.to_string_lossy().contains("audit-v1-") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    reset_log(ts).await;
+}
+
 /// Every batch of a pass while the wall clock alone says `now`.
 async fn wrong_clock(ts: &TestServer, now: i64) {
+    confirm(ts, now).await;
     while retention::expire(ts.state(), now).await.unwrap() {}
+}
+
+fn mismatched(retention: &Value) -> bool {
+    let problem = retention["problem"].as_str().unwrap_or_default();
+    problem.starts_with("The audit log doesn't match its anchors")
 }
 
 async fn kept(api: &Api) -> Value {
@@ -1070,6 +1088,7 @@ async fn retention_has_a_floor() {
         );
         ts.create_local_repository("main").await;
         ts.create_local_repository("second").await;
+        confirm(&ts, now_ms()).await;
 
         let got = kept(&api).await;
         assert_eq!(got["days"], 365, "[{name}] {got}");
@@ -1267,18 +1286,18 @@ async fn the_period_comes_from_a_sealed_record() {
         let got = kept(&api).await;
         let left = numbers(&ts).await;
         match forgery {
-            // The record that was spoiled is no longer the one that counts.
-            NoSeal | ForeignSeal | OtherSeal | ThirtyDays | ExpiredNoSeal | SealsColumn => {
-                assert_eq!(got["problem"], Value::Null, "{forgery:?}: {got}");
-                assert!(!left.contains(&1), "{forgery:?}: {left:?}");
-                assert!(left.contains(&3), "{forgery:?}: {left:?}");
-            }
-            // The log still contradicts itself.
-            ActionColumn | ForeignRecord => {
-                assert!(got["problem"].is_string(), "{forgery:?}: {got}");
-                assert!(left.contains(&1), "{forgery:?}: {left:?}");
+            // A new period takes the place of the refused one.
+            ThirtyDays => {
+                assert_eq!(got["problem"], Value::Null, "{got}");
+                assert!(!left.contains(&1), "{left:?}");
+                assert!(left.contains(&3), "{left:?}");
             }
             SettingsRow => unreachable!(),
+            // The log does not match itself until somebody acknowledges it.
+            _ => {
+                assert!(mismatched(&got), "{forgery:?}: {got}");
+                assert!(left.contains(&1), "{forgery:?}: {left:?}");
+            }
         }
         ts.stop().await;
     }
@@ -1297,10 +1316,7 @@ async fn the_period_comes_from_a_sealed_record() {
     days_of_passes(&ts, now_ms()).await;
     assert_eq!(numbers(&ts).await, stay);
     let got = kept(&api).await;
-    assert!(
-        got["problem"].as_str().unwrap().contains("record 3"),
-        "{got}"
-    );
+    assert!(mismatched(&got), "{got}");
     ts.stop().await;
 }
 
@@ -1446,18 +1462,20 @@ async fn a_long_backlog_goes_in_batches() {
         // A crash loses what the walk found, and the next run walks again.
         ts.restart().await;
         small(&ts);
-        assert!(!pass(&ts, due).await, "[{name}]");
+        assert!(!pass(&ts, due + 2 * 3_600_000).await, "[{name}]");
         let api = ts.api().await;
         assert_eq!(batches(&ts, &api).await, [10, 10, 5], "[{name}]");
 
         // Records written while the batches run end up in the chain that stays.
-        reset_log(&ts).await;
+        fresh_log(&ts).await;
         aged(&ts, 400, 25).await;
         let now = now_ms();
         assert!(!pass(&ts, now).await);
+        // Stamped by the clock of the passes: an older one would look left
+        // without an anchor for a day.
         let writes = async {
             for _ in 0..20 {
-                write(&ts, event(now_ms(), "user.create")).await;
+                write(&ts, event(now + DAY + 1_000, "user.create")).await;
             }
         };
         tokio::join!(drain(&ts, now + DAY + 1_000), writes);
@@ -1466,7 +1484,7 @@ async fn a_long_backlog_goes_in_batches() {
         // A period set between batches is obeyed from the next one, whatever
         // happens to its column.
         for spoil_column in [false, true] {
-            reset_log(&ts).await;
+            fresh_log(&ts).await;
             aged(&ts, 400, 25).await;
             let now = now_ms();
             assert!(!pass(&ts, now).await);
@@ -1488,7 +1506,7 @@ async fn a_long_backlog_goes_in_batches() {
         }
 
         // Large bodies bound a batch by their bytes.
-        reset_log(&ts).await;
+        fresh_log(&ts).await;
         ts.state().audit.hooks.batch_rows.store(0, SeqCst);
         aged(&ts, 400, 5).await;
         let size = text(&ts, "body", 1).await.len() as i64;
@@ -1512,7 +1530,7 @@ async fn a_wrong_clock_deletes_nothing() {
     const YEAR: i64 = 365 * DAY;
     let (ts, _) = sealing_server(&Backend::Sqlite).await;
     let log = async |days: &[i64]| {
-        reset_log(&ts).await;
+        fresh_log(&ts).await;
         for days in days {
             aged(&ts, *days, 1).await;
         }
@@ -1586,6 +1604,7 @@ async fn two_steps_of_the_clock_delete_nothing() {
         aged(&ts, days, 1).await;
     }
     let now = now_ms();
+    confirm(&ts, now).await;
     for step in [0, 300 * DAY, 301 * DAY + 1_000] {
         retention::expire(ts.state(), now + step).await.unwrap();
     }
@@ -1601,6 +1620,7 @@ async fn a_step_that_was_not_noted_still_counts() {
         aged(&ts, days, 1).await;
     }
     let now = now_ms();
+    confirm(&ts, now).await;
     for step in [0, 300 * DAY] {
         retention::expire(ts.state(), now + step).await.unwrap();
     }
@@ -1647,6 +1667,7 @@ async fn a_value_of_the_wrong_type_stops_the_deletion() {
 async fn a_failed_pass_is_reported() {
     let (ts, api) = sealing_server(&Backend::Sqlite).await;
     aged(&ts, 400, 2).await;
+    confirm(&ts, now_ms()).await;
     sql(&ts, "UPDATE audit_head SET expire_seq = 'x'").await;
     retention::expire(ts.state(), now_ms()).await.unwrap_err();
     let got = kept(&api).await;

@@ -602,13 +602,7 @@ async fn get_retention(
     )
     .fetch_one(&mut *conn)
     .await?;
-    let problem = match days {
-        _ if keys.is_empty() => {
-            Some("No repository with a key that opens is connected, so nothing is deleted.".into())
-        }
-        Some(_) => state.audit.retention.problem(),
-        None => Some(retention::UNVERIFIED.into()),
-    };
+    let problem = retention::problem(&state, &keys, days).await?;
     Ok(Json(AuditRetention {
         days,
         problem,

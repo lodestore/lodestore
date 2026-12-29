@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
 use super::stores::{self, Known, Listed, Memory, OpenError, Place};
-use super::{anchor, log, seal as seal_keys};
+use super::{anchor, log, retention, seal as seal_keys};
 use crate::db::now_ms;
 use crate::repos::checks::redact_signatures;
 use crate::repos::db::list_repositories;
@@ -33,6 +33,7 @@ const RETRY_EVERY_MS: i64 = 60 * 60 * 1000;
 /// How long without a finished check until the last result no longer stands.
 pub const STALLED_AFTER_MS: i64 = 26 * 60 * 60 * 1000;
 pub(super) const READ_LIMIT: Duration = Duration::from_secs(10 * 60);
+const BATCH_EVERY_MS: i64 = 10_000;
 const AT_ONCE: usize = 4;
 const CHASES: u32 = 6;
 const PAGE: i64 = 500;
@@ -78,6 +79,11 @@ impl Default for Schedule {
 }
 
 impl Integrity {
+    /// Held while the log is checked, and while a batch of it is deleted.
+    pub(super) async fn lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.running.clone().lock_owned().await
+    }
+
     fn schedule(&self) -> MutexGuard<'_, Schedule> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -95,6 +101,8 @@ struct Checked {
 /// What a check found.
 struct Read {
     log: Id,
+    /// The anchor that confirms the last confirmed record.
+    confirmed: Option<Anchor>,
     report: Report,
     stores: BTreeMap<String, StoreRead>,
     unanchored_since: Option<i64>,
@@ -122,6 +130,106 @@ struct StoreRead {
     gone: Vec<Anchor>,
     /// What was listed, until it has been tidied.
     set: Option<AnchorSet>,
+}
+
+/// Why the last check does not allow a deletion.
+pub(super) enum Uncovered {
+    Lost,
+    Overflow,
+    Mismatch,
+    NotChecked,
+    /// What is in the way, as sentences.
+    Unconfirmed(String),
+}
+
+/// What the last check allows.
+pub(super) struct Covered {
+    pub confirmed_to: i64,
+    /// The anchor that confirms that record.
+    pub anchor: Option<Anchor>,
+}
+
+/// Whether the log up to record `seq` may be deleted: a check of this process,
+/// at most a day old, found it to match its anchors at least that far, and no
+/// repository has changed since.
+pub(super) async fn covers(
+    state: &AppState,
+    seq: i64,
+) -> anyhow::Result<Result<Covered, Uncovered>> {
+    let memory = stores::current(state);
+    if memory.lost {
+        return Ok(Err(Uncovered::Lost));
+    }
+    let Some(checked) = state.audit.integrity.schedule().last.clone() else {
+        return Ok(Err(Uncovered::NotChecked));
+    };
+    let Some(read) = checked.read.as_ref() else {
+        return Ok(Err(Uncovered::Unconfirmed("The last check failed.".into())));
+    };
+    if read.report.overflow {
+        return Ok(Err(Uncovered::Overflow));
+    }
+    if !read.report.problems.is_empty() {
+        return Ok(Err(Uncovered::Mismatch));
+    }
+    if checked.failed {
+        return Ok(Err(Uncovered::Unconfirmed("The last check failed.".into())));
+    }
+    if state.audit.monotonic_ms().saturating_sub(checked.mono) > CHECK_EVERY_MS {
+        return Ok(Err(Uncovered::Unconfirmed(
+            "The last check is more than a day old.".into(),
+        )));
+    }
+    let in_the_way = |name: &str, reason: Option<Reason>| {
+        let why = match reason {
+            Some(Reason::Unreachable) => "it did not answer",
+            Some(Reason::Partial) => "its anchors could not all be read",
+            Some(Reason::Crowded) => "it has too many names under locks/",
+            Some(Reason::Behind) => "no anchor could be written to it lately",
+            Some(Reason::NewerVersion) => "its anchors were made by a newer version",
+            Some(Reason::StoreChanged) => "it is not the one the log knows",
+            _ => "it has no anchor of the log yet",
+        };
+        Uncovered::Unconfirmed(format!(
+            "{name}: {why}. Fix it, connect another repository, or stop using this one for the \
+             audit log."
+        ))
+    };
+    let listed = stores::list_of(state, &memory).await?;
+    let used = |id: &str| memory.stores.get(id).is_none_or(|known| known.used);
+    if let Some(changed) = listed.iter().find(|s| s.differs.is_some() && used(&s.id)) {
+        return Ok(Err(in_the_way(&changed.name, Some(Reason::StoreChanged))));
+    }
+    let views: Vec<StoreView> = read.stores.values().map(|s| s.view.clone()).collect();
+    let (found, _) = outcome(&read.report, &views, checked.at);
+    let confirmed_to = read.report.confirmed_to;
+    if !matches!(found, Outcome::Ok | Outcome::Acknowledged) || seq > confirmed_to {
+        let ill = read.stores.iter().find_map(|(id, store)| {
+            let reason = store_state(&read.report, &store.view, checked.at)?;
+            Some((id, reason))
+        });
+        let (id, reason) = match ill {
+            Some((id, reason)) => (Some(id), Some(reason)),
+            None => (None, None),
+        };
+        let name = listed.iter().find(|s| Some(&s.id) == id).map(|s| &s.name);
+        return Ok(Err(in_the_way(
+            name.map_or("The audit log", |name| name),
+            reason,
+        )));
+    }
+    Ok(Ok(Covered {
+        confirmed_to,
+        anchor: read.confirmed,
+    }))
+}
+
+/// What the last check found and nobody had acknowledged.
+pub fn problems(state: &AppState) -> Vec<Problem> {
+    let last = state.audit.integrity.schedule().last.clone();
+    let read = last.as_ref().and_then(|checked| checked.read.as_ref());
+    read.map(|read| read.report.problems.clone())
+        .unwrap_or_default()
 }
 
 /// How many checks have ended.
@@ -169,22 +277,39 @@ pub async fn step(state: &AppState, now: i64) -> bool {
     true
 }
 
-/// Runs the checks until `stop`.
+/// Runs the checks, and after each the batches of retention, until `stop`.
 pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()> {
     let mut every = tokio::time::interval(Duration::from_secs(1));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_batch = 0;
     loop {
         tokio::select! {
             _ = stop.cancelled() => return Ok(()),
             _ = every.tick() => {}
         }
-        step(&state, now_ms()).await;
+        // A check that was asked for comes before the next batch.
+        if step(&state, now_ms()).await {
+            next_batch = 0;
+            continue;
+        }
+        let mono = state.audit.monotonic_ms();
+        if mono < next_batch {
+            continue;
+        }
+        let more = retention::expire(&state, now_ms())
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "deleting expired audit records failed");
+                false
+            });
+        let wait = if more { BATCH_EVERY_MS } else { RETRY_EVERY_MS };
+        next_batch = mono.saturating_add(wait);
     }
 }
 
 /// Checks the log now, one check at a time.
 pub async fn check(state: &AppState, now: i64) {
-    let _running = state.audit.integrity.running.clone().lock_owned().await;
+    let _running = state.audit.integrity.lock().await;
     state.audit.check_wanted.store(false, Ordering::SeqCst);
     state.audit.integrity.schedule().busy = true;
     let mut result = match read(state, now).await {
@@ -201,6 +326,12 @@ pub async fn check(state: &AppState, now: i64) {
     let mono = state.audit.monotonic_ms();
     let mut schedule = state.audit.integrity.schedule();
     let failed = result.is_err();
+    // What a pass of retention ran into is looked at again after a good check.
+    if let Ok(read) = &result
+        && !mismatched(&read.report)
+    {
+        state.audit.retention.clear();
+    }
     let read = match result {
         Ok(read) => Some(Arc::new(read)),
         // What was found wrong is not taken back by a check that could not be done.
@@ -288,7 +419,7 @@ fn mismatched(report: &Report) -> bool {
     report.overflow || !report.problems.is_empty()
 }
 
-fn hex_bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub(super) fn hex_bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
     data_encoding::HEXLOWER
         .decode(hex.as_bytes())
         .ok()?
@@ -323,7 +454,18 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
     let mut conn = state.db.pool.acquire().await?;
     let keys = memory.keys();
     let mut unsigned = Vec::new();
-    let (mut report, head) = records(&mut conn, log, points, &keys, &mut unsigned).await?;
+    let verifier = Verifier::for_log(
+        log,
+        points.iter().copied(),
+        keys.clone(),
+        memory.acknowledged(),
+    )
+    .with_max_breaks(state.audit.break_limit());
+    let (mut report, head) = records(&mut conn, verifier, &keys, &mut unsigned).await?;
+    let confirmed = points
+        .iter()
+        .find(|a| a.seq == report.confirmed_to && report.confirms(a))
+        .copied();
 
     let forgiven: HashSet<Id> = report
         .acknowledged
@@ -382,6 +524,7 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
     tracing::debug!(head, records = report.records, "the audit log checked");
     let read = Read {
         log,
+        confirmed,
         report,
         stores: read_stores,
         unanchored_since,
@@ -558,8 +701,7 @@ fn seen(set: AnchorSet, gone: Vec<Anchor>, log: Id, now: i64) -> StoreRead {
 /// the report and the number the log ends at.
 async fn records(
     conn: &mut AnyConnection,
-    log: Id,
-    points: Vec<Anchor>,
+    mut verifier: Verifier,
     keys: &[SealKey],
     unsigned: &mut Vec<i64>,
 ) -> anyhow::Result<(Report, i64)> {
@@ -580,7 +722,6 @@ async fn records(
     let head: i64 = ends.try_get("seq")?;
     let head_hash: String = ends.try_get("hash").unwrap_or_default();
 
-    let mut verifier = Verifier::for_log(log, points, keys.to_vec(), Vec::new());
     let mut read = 0;
     let to = last.map_or(head, |last| last.max(head));
     let mut from = first.unwrap_or(1);
@@ -625,13 +766,13 @@ async fn inspect(
     let digest = record_hash(body.as_bytes());
     let hashed = hash == data_encoding::HEXLOWER.encode(&digest);
     let Ok(record) = Record::parse(&body) else {
-        // Of a body that gives no record, only the time may still be read.
-        let envelope = Envelope::parse(&body).ok();
-        let at = envelope.map(|envelope| envelope.at);
-        if !hashed || at.is_some_and(|at| row.try_get::<i64, _>("at").ok() != Some(at)) {
-            verifier.mark_columns(seq, &digest);
-        }
-        if at.is_some() {
+        // Of such a body only the time may still be read, and only that column
+        // is held against it: the others could never be repaired. A wrong hash
+        // already breaks the link to the next record.
+        if let Ok(envelope) = Envelope::parse(&body) {
+            if row.try_get::<i64, _>("at").ok() != Some(envelope.at) {
+                verifier.mark_columns(seq, &digest);
+            }
             verifier.mark_unsealed(seq, &digest);
         }
         return Ok(false);
