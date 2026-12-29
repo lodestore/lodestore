@@ -169,7 +169,8 @@ async fn reenroll_keeps_agent_id_and_rebinds_snapshots() {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(sync(&second_api, &repo).await["added"], 1);
+        // Connecting starts a rebuild of its own, which may add the snapshot first.
+        assert_eq!(sync(&second_api, &repo).await["total"], 1);
 
         let token = second_api.join_token(&repo, json!([])).await;
         let new_id = lodestore_agent::enroll_with_previous(args(&second, "new", token), &old_id)
