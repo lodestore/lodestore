@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attest;
+pub mod audit;
 pub mod check;
 pub mod chunker;
 pub mod config;

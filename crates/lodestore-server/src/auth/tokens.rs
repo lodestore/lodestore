@@ -72,10 +72,13 @@ pub enum Scope {
     /// Writes over the live database; a session needs the password entered recently, as for restore:in-place.
     #[serde(rename = "restore:db-in-place")]
     RestoreDbInPlace,
+    /// Reads the audit log: names, addresses and paths of everyone who acted.
+    #[serde(rename = "audit:read")]
+    AuditRead,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 19] = [
+    pub const ALL: [Scope; 20] = [
         Scope::HostsRead,
         Scope::HostsWrite,
         Scope::AlertsWrite,
@@ -95,6 +98,7 @@ impl Scope {
         Scope::RestoreGuestInPlace,
         Scope::RestoreDb,
         Scope::RestoreDbInPlace,
+        Scope::AuditRead,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -118,6 +122,7 @@ impl Scope {
             Scope::RestoreGuestInPlace => "restore:guest-in-place",
             Scope::RestoreDb => "restore:db",
             Scope::RestoreDbInPlace => "restore:db-in-place",
+            Scope::AuditRead => "audit:read",
         }
     }
 }
@@ -151,6 +156,7 @@ scope_markers! {
     SnapshotsRead => [Right::Token(Scope::SnapshotsRead)],
     SnapshotsDelete => [Right::Token(Scope::SnapshotsDelete)],
     RestoreDownload => [Right::Token(Scope::RestoreDownload)],
+    AuditRead => [Right::Token(Scope::AuditRead)],
     ReposRead => [Right::Session(SessionScope::ReposRead)],
     ReposWrite => [Right::Session(SessionScope::ReposWrite)],
     CatalogWrite => [Right::Session(SessionScope::CatalogWrite)],
@@ -190,6 +196,7 @@ pub enum Principal {
         /// What it was issued with; `allows` narrows it to the owner's role.
         scopes: Vec<Scope>,
         owner_id: String,
+        owner_name: String,
         owner_role: UserRole,
     },
 }
@@ -295,8 +302,8 @@ pub(crate) async fn verify_token(
     }
     let now = now_ms();
     let row = sqlx::query(
-        "SELECT t.id, t.name, t.scopes_json, t.last_used_at, t.owner_user_id, u.role \
-         FROM api_tokens t JOIN admin_users u ON u.id = t.owner_user_id \
+        "SELECT t.id, t.name, t.scopes_json, t.last_used_at, t.owner_user_id, u.role, \
+         u.username AS owner_name FROM api_tokens t JOIN admin_users u ON u.id = t.owner_user_id \
          WHERE t.token_hash = $1 AND t.revoked_at IS NULL \
          AND (t.expires_at IS NULL OR t.expires_at > $2) AND u.disabled_at IS NULL",
     )
@@ -310,6 +317,7 @@ pub(crate) async fn verify_token(
     let owner_role = UserRole::parse(&row.try_get::<String, _>("role")?);
     let principal = Principal::Token {
         owner_id: row.try_get("owner_user_id")?,
+        owner_name: row.try_get("owner_name")?,
         owner_role: owner_role.ok_or(ApiError::Unauthorized)?,
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -657,7 +665,7 @@ mod tests {
         assert_eq!(scope, Scope::MetricsRead);
         assert_eq!(scope.as_str(), "metrics:read");
         assert_eq!(serde_json::to_string(&scope).unwrap(), "\"metrics:read\"");
-        assert_eq!(Scope::ALL.len(), 19);
+        assert_eq!(Scope::ALL.len(), 20);
         let names: Vec<&str> = Scope::ALL.iter().map(|s| s.as_str()).collect();
         let at = names.iter().position(|n| *n == "metrics:read").unwrap();
         assert_eq!(names[at - 1], "jobs:run");
@@ -713,6 +721,7 @@ mod tests {
             name: "ci".into(),
             scopes: scopes.to_vec(),
             owner_id: "u".into(),
+            owner_name: "owner".into(),
             owner_role: UserRole::Admin,
         };
         Scoped(principal, PhantomData)

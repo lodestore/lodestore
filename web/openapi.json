@@ -694,6 +694,70 @@
         ]
       }
     },
+    "/api/v1/audit/records": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "List audit records",
+        "description": "Who did what, newest first, 50 to a page.",
+        "operationId": "list_audit_records",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the log",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/auth/demo": {
       "post": {
         "tags": [
@@ -10013,6 +10077,238 @@
           "zip"
         ]
       },
+      "AuditActor": {
+        "type": "object",
+        "description": "As it was when the record was written.",
+        "required": [
+          "kind",
+          "exists"
+        ],
+        "properties": {
+          "exists": {
+            "type": "boolean",
+            "description": "Whether it is still there."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditOwner"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuditFollow": {
+        "type": "object",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      },
+      "AuditItem": {
+        "type": "object",
+        "required": [
+          "seq",
+          "at",
+          "action",
+          "outcome",
+          "needs",
+          "changes",
+          "details"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "details": {
+            "type": "object"
+          },
+          "first_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "follow": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditFollow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "object": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditObject"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`started`, `running`, `done`, `refused`, `failed` or `unknown`. `refused` and `failed`\nmean that nothing changed; `unknown` that the server cannot promise either way."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AuditObject": {
+        "type": "object",
+        "description": "As it was when the record was written.",
+        "required": [
+          "kind",
+          "exists"
+        ],
+        "properties": {
+          "exists": {
+            "type": "boolean",
+            "description": "Whether it is still there."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuditOwner": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "total",
+          "started_at"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditItem"
+            }
+          },
+          "started_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the log began, in milliseconds since the Unix epoch."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "BackupPolicy": {
         "type": "object",
         "required": [
@@ -18197,7 +18493,8 @@
           "restore:guest",
           "restore:guest-in-place",
           "restore:db",
-          "restore:db-in-place"
+          "restore:db-in-place",
+          "audit:read"
         ]
       },
       "ScopeKindDto": {
@@ -20553,6 +20850,10 @@
     {
       "name": "Setup",
       "description": "First start: create the administrator from the setup link."
+    },
+    {
+      "name": "Audit",
+      "description": "The audit log: who did what, to what, from where and how it ended."
     }
   ]
 }

@@ -5,6 +5,7 @@ pub mod agent_update;
 pub mod alerts;
 pub mod api;
 pub mod assets;
+pub mod audit;
 pub mod auth;
 pub mod browse;
 pub mod catalog;

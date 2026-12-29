@@ -33,6 +33,7 @@ mod anomaly;
 mod apply;
 mod attest_upgrade;
 mod attest_verify;
+mod audit;
 mod auth;
 mod bootstrap;
 mod browse;

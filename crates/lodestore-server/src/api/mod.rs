@@ -23,7 +23,7 @@ use crate::auth::access;
 use crate::error::ErrorBody;
 use crate::state::AppState;
 use crate::{
-    agent_update, alerts, assets, auth, browse, catalog, demo, download, find, fleet, hosts,
+    agent_update, alerts, assets, audit, auth, browse, catalog, demo, download, find, fleet, hosts,
     install, jobs, maintenance, metrics, notify, policies, repos, sources, system,
 };
 
@@ -54,6 +54,7 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
         (name = "Overview", description = "Fleet health at a glance: host states, last backups and storage use."),
         (name = "Server", description = "Server version and health."),
         (name = "Setup", description = "First start: create the administrator from the setup link."),
+        (name = "Audit", description = "The audit log: who did what, to what, from where and how it ended."),
     )
 )]
 struct ApiDoc;
@@ -115,6 +116,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .merge(fleet::routes())
         .merge(alerts::api::routes())
         .merge(notify::api::routes())
+        .merge(audit::api::routes())
 }
 
 pub fn openapi() -> utoipa::openapi::OpenApi {

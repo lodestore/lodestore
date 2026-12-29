@@ -18,6 +18,7 @@ use utoipa::ToSchema;
 use super::tokens::{self, Principal, Scope};
 use super::{bearer_secret, session_of};
 use crate::api::{REQUEST_TIMEOUT, docs};
+use crate::audit;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -134,6 +135,17 @@ impl From<UserRole> for Role {
     }
 }
 
+impl Role {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Operator => "operator",
+            Role::Viewer => "viewer",
+            Role::Demo => "demo",
+        }
+    }
+}
+
 /// Every right there is.
 pub fn every_right() -> impl Iterator<Item = Right> {
     let token = Scope::ALL.into_iter().map(Right::Token);
@@ -164,7 +176,8 @@ impl Role {
                     | Scope::SnapshotsDelete
                     | Scope::RestoreInPlace
                     | Scope::RestoreGuestInPlace
-                    | Scope::RestoreDbInPlace => false,
+                    | Scope::RestoreDbInPlace
+                    | Scope::AuditRead => false,
                 },
                 Right::Session(scope) => match scope {
                     SessionScope::ReposRead
@@ -200,7 +213,8 @@ impl Role {
                     | Scope::RestoreGuest
                     | Scope::RestoreGuestInPlace
                     | Scope::RestoreDb
-                    | Scope::RestoreDbInPlace => false,
+                    | Scope::RestoreDbInPlace
+                    | Scope::AuditRead => false,
                 },
                 Right::Session(scope) => match scope {
                     SessionScope::ReposRead
@@ -236,7 +250,8 @@ impl Role {
                     | Scope::RestoreGuest
                     | Scope::RestoreGuestInPlace
                     | Scope::RestoreDb
-                    | Scope::RestoreDbInPlace => false,
+                    | Scope::RestoreDbInPlace
+                    | Scope::AuditRead => false,
                 },
                 Right::Session(scope) => match scope {
                     SessionScope::ReposRead
@@ -517,7 +532,7 @@ impl Ctx {
 
 pub async fn guard(State(ctx): State<Ctx>, request: Request, next: Next) -> Response {
     let mut refused = match in_time(admit(&ctx, request)).await {
-        Ok(Ok(request)) => return next.run(request).await,
+        Ok(Ok(request)) => return run(&ctx, request, next).await,
         Ok(Err(error)) => error.into_response(),
         Err(timed_out) => timed_out.into_response(),
     };
@@ -525,6 +540,16 @@ pub async fn guard(State(ctx): State<Ctx>, request: Request, next: Next) -> Resp
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     refused
+}
+
+/// Runs the handler of an admitted request, around it the record if its route is recorded.
+async fn run(ctx: &Ctx, request: Request, next: Next) -> Response {
+    let path = request.extensions().get::<MatchedPath>();
+    let action = path.and_then(|path| audit::recorded(request.method(), path.as_str()));
+    match action {
+        Some(action) => audit::around(&ctx.state, action, request, next).await,
+        None => next.run(request).await,
+    }
 }
 
 /// The request with its `Principal`, if the route's declaration admits it.
@@ -710,7 +735,7 @@ mod tests {
                 ("POST", "/api/v1/auth/step-up"),
             ]
         );
-        assert_eq!(table.entries().count(), 138);
+        assert_eq!(table.entries().count(), 139);
     }
 
     #[test]
@@ -813,6 +838,7 @@ mod tests {
             name: "ci".into(),
             scopes: Scope::ALL.to_vec(),
             owner_id: "u".into(),
+            owner_name: "owner".into(),
             owner_role: UserRole::Admin,
         };
         let refusal = |access: Access, principal: &Principal| match access.check(principal) {
