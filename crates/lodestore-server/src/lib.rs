@@ -89,6 +89,7 @@ impl ServerHandle {
                 Err(_) => tracing::warn!("listener did not stop in time"),
             }
         }
+        audit::refusals::flush_all(&self.state).await;
         audit::worker::flush(&self.state).await;
     }
 }

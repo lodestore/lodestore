@@ -6,6 +6,7 @@ pub mod classify;
 pub mod fields;
 pub mod log;
 pub mod object;
+pub mod refusals;
 pub mod request;
 pub mod worker;
 
@@ -33,6 +34,7 @@ const PENDING_MAX: usize = 10_000;
 pub struct AuditState {
     /// Outcomes that could not be written, oldest first.
     pending: Arc<Mutex<VecDeque<Pending>>>,
+    folds: refusals::Folds,
     #[cfg(feature = "test-hooks")]
     pub hooks: Arc<Hooks>,
 }
@@ -152,8 +154,9 @@ impl AuditState {
     }
 }
 
-/// An outcome of `event` to write while its latest is still record `expected`,
-/// so writing it twice is harmless.
+/// A record to write later: an outcome of `event`, while its latest is still
+/// record `expected` so that writing it twice is harmless, or an event of its
+/// own if `event` is 0.
 struct Pending {
     event: i64,
     expected: i64,
@@ -163,8 +166,14 @@ struct Pending {
 impl Pending {
     /// Whether the log now has an answer for it.
     async fn write(&self, state: &AppState) -> bool {
-        let write = write_outcome(state, self.event, self.expected, self.entry.clone());
-        let event = self.event;
+        let (event, entry) = (self.event, self.entry.clone());
+        let write = async {
+            if event == 0 {
+                log::write(state, entry).await.map(Some)
+            } else {
+                write_outcome(state, event, self.expected, entry).await
+            }
+        };
         match tokio::time::timeout(OUTCOME_LIMIT, write).await {
             Ok(Ok(_)) => !state.audit.loses_the_answer(),
             Ok(Err(error)) => {

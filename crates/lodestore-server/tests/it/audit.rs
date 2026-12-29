@@ -4,11 +4,13 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
-use lodestore_format::audit::{Envelope, GENESIS, record_hash};
-use lodestore_server::audit::{self, Class, Entry, log, worker};
-use lodestore_server::auth::access::Table;
+use lodestore_format::audit::{Actor, ActorKind, Envelope, GENESIS, Object, Outcome, record_hash};
+use lodestore_server::audit::{self, Class, Entry, log, refusals, worker};
+use lodestore_server::auth::access::{Right, Table};
 use lodestore_server::auth::tokens::Scope;
+use lodestore_server::config::Config;
 use lodestore_server::db::{Db, Dialect, now_ms};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -836,5 +838,341 @@ async fn thresholds_show_was_and_now() {
         assert_eq!(api.put(path, &days).await.status(), 200, "[{name}]");
         assert_eq!(records(&api).await["items"][0]["changes"], json!([]));
         ts.stop().await;
+    }
+}
+
+/// The newest record.
+async fn latest(api: &Api) -> Value {
+    records(api).await["items"][0].clone()
+}
+
+/// The events of `action` as (outcome, code, how often), oldest first.
+async fn counted(ts: &TestServer, action: &str) -> Vec<(String, i64)> {
+    let rows = sqlx::query(
+        "SELECT outcome, count FROM audit_events WHERE kind = 'event' AND action = $1 \
+         ORDER BY seq",
+    )
+    .bind(action)
+    .fetch_all(&ts.state().db.pool)
+    .await
+    .unwrap();
+    rows.iter()
+        .map(|row| (row.get(0), row.get::<i64, _>(1).max(1)))
+        .collect()
+}
+
+async fn forget_password(ts: &TestServer, user: &str) {
+    sql(
+        ts,
+        format!("UPDATE sessions SET authenticated_at = 0 WHERE user_id = '{user}'"),
+    )
+    .await;
+}
+
+async fn assert_no_record_holds(ts: &TestServer, marker: &str) {
+    let rows = sqlx::query("SELECT body, search FROM audit_events")
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap();
+    for row in &rows {
+        let written = format!("{}{}", row.get::<String, _>(0), row.get::<String, _>(1));
+        assert!(!written.to_lowercase().contains(marker), "{written}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_refusal_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let api = ts.api().await;
+        let repo = seed_objects(&ts).await;
+        let admin = admin_id(&ts).await;
+        let snapshot = format!("/api/v1/snapshots/{SNAPSHOT}");
+
+        // A token without the right.
+        let token = ts.issue_token(&["snapshots:read", "restore:host"]).await;
+        let client = bearer_client(&token);
+        let url = |path: &str| format!("{}{path}", ts.rest_url());
+        let response = client.delete(url(&snapshot)).send().await.unwrap();
+        assert_eq!(response.status(), 403, "[{name}]");
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "snapshot.delete", "[{name}] {item}");
+        assert_eq!(item["outcome"], "refused", "[{name}]");
+        assert_eq!(item["code"], "forbidden", "[{name}]");
+        assert_eq!(item["needs"], json!(["snapshots:delete"]), "[{name}]");
+        assert_eq!(item["actor"]["kind"], "token", "[{name}]");
+        assert_eq!(item["actor"]["name"], "test", "[{name}]");
+        assert_eq!(item["actor"]["owner"]["name"], "admin", "[{name}]");
+        assert_eq!(item["address"], "127.0.0.1", "[{name}]");
+        assert_eq!(item["object"]["name"], "web-01", "[{name}]");
+
+        // The handler asks for more than the route does.
+        let restore = json!({
+            "snapshot_id": SNAPSHOT, "items": [], "target_host_id": "web-01",
+            "destination": "/", "in_place": true, "conflict": "skip_existing",
+            "restore_owners": false,
+        });
+        let response = client
+            .post(url("/api/v1/restores"))
+            .json(&restore)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "[{name}]");
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "restore.start", "[{name}] {item}");
+        assert_eq!(item["outcome"], "refused", "[{name}]");
+        assert_eq!(item["needs"], json!(["restore:in-place"]), "[{name}]");
+
+        // A route that reads is not recorded, its refusal is.
+        let viewer = ts.user("vic", "viewer").await;
+        assert_eq!(viewer.get("/api/v1/users").await.status(), 403, "[{name}]");
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "request.read", "[{name}] {item}");
+        assert_eq!(item["details"]["route"], "/api/v1/users", "[{name}]");
+        assert_eq!(item["needs"], json!(["users:read"]), "[{name}]");
+        assert_eq!(item["actor"]["name"], "vic", "[{name}]");
+
+        // Without the CSRF token.
+        let response = reqwest::Client::new()
+            .post(url("/api/v1/auth/logout"))
+            .header("cookie", viewer.cookie())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "[{name}]");
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "auth.sign_out", "[{name}] {item}");
+        assert_eq!(item["code"], "csrf", "[{name}]");
+        assert_eq!(item["needs"], json!([]), "[{name}]");
+        assert_eq!(item["actor"]["name"], "vic", "[{name}]");
+
+        // Without a fresh password, on a recorded route and on one that only checks.
+        let operator = ts.user("op", "operator").await;
+        forget_password(&ts, "user-op").await;
+        let body = json!({ "name": "t", "scopes": [], "expires_in_days": null });
+        let response = operator.post("/api/v1/tokens", &body).await;
+        assert_eq!(response.status(), 403, "[{name}]");
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "token.create", "[{name}] {item}");
+        assert_eq!(item["outcome"], "refused", "[{name}]");
+        assert_eq!(item["code"], "step_up_required", "[{name}]");
+
+        forget_password(&ts, &admin).await;
+        let path = format!("/api/v1/repositories/{repo}/agent-key/verify");
+        let key = json!({ "access_key_id": "a", "secret_access_key": "b" });
+        assert_eq!(api.post(&path, &key).await.status(), 403, "[{name}]");
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "request.read", "[{name}] {item}");
+        assert_eq!(item["code"], "step_up_required", "[{name}]");
+        assert_eq!(item["needs"], json!(["repos:write"]), "[{name}]");
+        let route = "/api/v1/repositories/{id}/agent-key/verify";
+        assert_eq!(item["details"]["route"], route, "[{name}]");
+
+        // Nobody, asking for what no route declares.
+        let response = reqwest::Client::new()
+            .patch(url(
+                "/api/v1/snapshots/marker-in-the-path?q=marker-in-the-path",
+            ))
+            .body("marker-in-the-path")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "[{name}]");
+        let item = latest(&api).await;
+        assert_eq!(item["action"], "request.unknown", "[{name}] {item}");
+        assert_eq!(item["actor"]["kind"], "unknown", "[{name}]");
+        assert_eq!(item["actor"]["name"], Value::Null, "[{name}]");
+        assert_eq!(item["object"], Value::Null, "[{name}]");
+        assert_eq!(item["details"], json!({ "method": "PATCH" }), "[{name}]");
+        assert_no_record_holds(&ts, "marker-in-the-path").await;
+        ts.stop().await;
+
+        let demo = TestServer::start_with(&backend, |config| config.demo_mode = true).await;
+        let visitor = Visitor::demo(&demo).await;
+        let reply = visitor.call(Method::DELETE, &snapshot, None).await;
+        assert_eq!(reply.status, 403, "[{name}]");
+        let row = sqlx::query(
+            "SELECT action, outcome, actor_kind, actor_id, actor_name, address, body \
+             FROM audit_events WHERE action = 'snapshot.delete'",
+        )
+        .fetch_one(&demo.state().db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>(1), "refused", "[{name}]");
+        assert_eq!(row.get::<String, _>(2), "unknown", "[{name}]");
+        assert_eq!(row.get::<String, _>(3), "", "[{name}]");
+        assert_eq!(row.get::<String, _>(4), "", "[{name}]");
+        assert_eq!(row.get::<String, _>(5), "127.0.0.1", "[{name}]");
+        let body: String = row.get(6);
+        assert!(body.contains("demo_mode"), "[{name}] {body}");
+        demo.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_after_a_change_is_unknown() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let state = ts.state();
+        let api = ts.api().await;
+        for (crosses, status, code, outcome) in [
+            ("nothing", 403, "forbidden", "refused"),
+            ("nothing", 409, "conflict", "failed"),
+            ("before", 403, "forbidden", "unknown"),
+            ("commit", 409, "conflict", "unknown"),
+        ] {
+            let draft = audit::begin(state, "user.change_role", Entry::default())
+                .await
+                .unwrap();
+            audit::within(draft.clone(), async {
+                audit::needs(Right::Token(Scope::HooksWrite));
+                match crosses {
+                    "before" => audit::before(state).await.unwrap(),
+                    "commit" => {
+                        let tx = state.db.begin_write().await.unwrap();
+                        audit::commit(tx).await.unwrap();
+                    }
+                    _ => {}
+                }
+            })
+            .await;
+            let status = StatusCode::from_u16(status).unwrap();
+            audit::finish(state, &draft, Some(status), Some(code)).await;
+            let item = latest(&api).await;
+            assert_eq!(item["outcome"], outcome, "[{name}] {crosses} {item}");
+            assert_eq!(item["code"], code, "[{name}] {crosses}");
+            if outcome != "failed" {
+                assert_eq!(item["needs"], json!(["hooks:write"]), "[{name}] {crosses}");
+            }
+        }
+        ts.stop().await;
+    }
+}
+
+/// A refusal of `actor` as the access layer hands it over.
+fn refused_entry(at: i64, object: &str) -> Entry {
+    Entry {
+        at,
+        actor: Some(Actor {
+            kind: ActorKind::User,
+            id: Some("u-1".into()),
+            name: Some("ann".into()),
+            ..Actor::default()
+        }),
+        action: "snapshot.delete".into(),
+        object: Some(Object {
+            kind: "host".into(),
+            id: Some(object.into()),
+            name: None,
+        }),
+        outcome: Outcome::Refused,
+        code: Some("forbidden".into()),
+        ..Entry::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_refusals_fold() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let viewer = ts.user("vic", "viewer").await;
+        for _ in 0..14 {
+            assert_eq!(viewer.get("/api/v1/users").await.status(), 403, "[{name}]");
+        }
+        assert_eq!(records(&api).await["total"], 1, "[{name}]");
+        refusals::flush_due(ts.state(), now_ms()).await;
+        assert_eq!(
+            latest(&api).await["count"],
+            Value::Null,
+            "[{name}] not ended"
+        );
+        refusals::flush_due(ts.state(), now_ms() + refusals::WINDOW_MS).await;
+        let item = latest(&api).await;
+        assert_eq!(item["count"], 14, "[{name}] {item}");
+        assert_eq!(item["outcome"], "refused", "[{name}]");
+        let first = item["first_at"].as_i64().unwrap();
+        assert_eq!(first, item["at"].as_i64().unwrap(), "[{name}]");
+        assert!(item["details"]["last_at"].as_i64().unwrap() >= first);
+        assert_eq!(records(&api).await["total"], 1, "[{name}]");
+
+        // The hour is counted from the first; another object is another kind.
+        let start = now_ms();
+        let end = start + refusals::WINDOW_MS;
+        for (at, object) in [(start, "a"), (end - 1, "a"), (start, "b"), (end, "a")] {
+            refusals::refused(ts.state(), refused_entry(at, object)).await;
+        }
+        let twice = ("refused".into(), 2);
+        let once = ("refused".into(), 1);
+        assert_eq!(
+            counted(&ts, "snapshot.delete").await,
+            [twice, once.clone(), once.clone()],
+            "[{name}]"
+        );
+
+        // A log that does not take it: still a 403, and nothing is lost.
+        ts.break_audit_log().await;
+        let path = "/api/v1/notifications/thresholds";
+        for _ in 0..3 {
+            assert_eq!(viewer.get(path).await.status(), 403, "[{name}]");
+        }
+        ts.mend_audit_log().await;
+        worker::flush(ts.state()).await;
+        assert_eq!(counted(&ts, "request.read").await.len(), 2, "[{name}]");
+
+        // A server that stops writes what it counted.
+        ts.halt().await;
+        assert_eq!(
+            counted(&ts, "request.read").await[1..],
+            [once, ("refused".into(), 2)],
+            "[{name}]"
+        );
+    }
+}
+
+/// A request that no route declares, as if from `address`.
+async fn knock(ts: &TestServer, client: &reqwest::Client, address: &str) {
+    let url = format!("{}/api/v1/users", ts.rest_url());
+    let request = client.patch(url).header("x-forwarded-for", address);
+    assert_eq!(request.send().await.unwrap().status(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_without_sign_in_stays_small() {
+    for backend in backends() {
+        let name = backend.name();
+        let trusting = |c: &mut Config| c.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+        let mut ts = TestServer::start_with(&backend, trusting).await;
+        let client = reqwest::Client::new();
+        // Two addresses of one /56 are one kind.
+        knock(&ts, &client, "2001:db8:0:1::1").await;
+        knock(&ts, &client, "2001:db8:0:2::1").await;
+        for n in 0..498 {
+            knock(&ts, &client, &format!("203.0.113.{}", n % 99 + 1)).await;
+        }
+        // Another kind has its own limit.
+        let mut other = refused_entry(0, "a");
+        other.actor = None;
+        other.action = "auth.accept_link".into();
+        refusals::refused(ts.state(), other).await;
+        assert_eq!(counted(&ts, "auth.accept_link").await.len(), 1, "[{name}]");
+
+        ts.halt().await;
+        let events = counted(&ts, "request.unknown").await;
+        assert_eq!(events.len(), refusals::ANONYMOUS_KEYS + 1, "[{name}]");
+        let total: i64 = events.iter().map(|(_, count)| count).sum();
+        assert_eq!(total, 500, "[{name}]");
+        let rest: String = sqlx::query_scalar(
+            "SELECT body FROM audit_events WHERE kind = 'event' AND address = '' \
+             AND action = 'request.unknown'",
+        )
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+        assert!(rest.contains("other_addresses"), "[{name}] {rest}");
     }
 }

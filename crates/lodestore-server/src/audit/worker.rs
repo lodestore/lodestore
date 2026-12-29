@@ -7,7 +7,7 @@ use lodestore_format::audit::Outcome;
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
-use super::{Entry, write_outcome};
+use super::{Entry, refusals, write_outcome};
 use crate::db::now_ms;
 use crate::state::AppState;
 
@@ -24,6 +24,7 @@ pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()>
             _ = stop.cancelled() => return Ok(()),
             _ = tick.tick() => {}
         }
+        refusals::flush_due(&state, now_ms()).await;
         flush(&state).await;
         if ticks % TICKS_PER_SWEEP == 0 {
             match close_lost(&state, now_ms()).await {

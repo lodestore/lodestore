@@ -263,7 +263,10 @@ fn build(state: AppState, demo_guard: bool) -> Router {
         access::guard,
     ));
     let router = if demo_guard {
-        router.route_layer(axum::middleware::from_fn(demo::guard))
+        router.route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            demo::guard,
+        ))
     } else {
         router
     };

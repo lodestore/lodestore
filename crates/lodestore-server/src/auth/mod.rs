@@ -34,7 +34,7 @@ use utoipa_axum::routes;
 
 use self::access::{Access, Right, Role, TOKEN_REFUSED, UNDECLARED, UserRole, every_right};
 use self::limits::GuardError;
-use self::tokens::Principal;
+use self::tokens::{Denied, Principal};
 use crate::config::Config;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -325,13 +325,13 @@ async fn unauthenticated(state: &AppState) -> ApiError {
 
 /// The session behind the request's cookie, past the CSRF check. A request
 /// with a bearer secret has none.
-pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> {
+pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUser, Denied> {
     if bearer_secret(&parts.headers).is_some() {
-        return Err(unauthenticated(state).await);
+        return Err(unauthenticated(state).await.into());
     }
     let jar = CookieJar::from_headers(&parts.headers);
     let Some(cookie) = jar.get(SESSION_COOKIE) else {
-        return Err(unauthenticated(state).await);
+        return Err(unauthenticated(state).await.into());
     };
     let id_hash = session_hash(cookie.value());
     let row = sqlx::query(
@@ -343,15 +343,15 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
     .fetch_optional(&state.db.pool)
     .await?;
     let Some(row) = row else {
-        return Err(unauthenticated(state).await);
+        return Err(unauthenticated(state).await.into());
     };
     let now = now_ms();
     let expires_at: i64 = row.try_get("expires_at")?;
     if expires_at <= now {
-        return Err(ApiError::Unauthorized);
+        return Err(ApiError::Unauthorized.into());
     }
     let Some(role) = session_role(&state.config, &row)? else {
-        return Err(ApiError::Unauthorized);
+        return Err(ApiError::Unauthorized.into());
     };
     let user = AuthUser {
         id_hash: id_hash.clone(),
@@ -361,8 +361,13 @@ pub(crate) async fn session_of(parts: &Parts, state: &AppState) -> Result<AuthUs
         role,
         authenticated_at: row.try_get("authenticated_at")?,
     };
-    if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        check_csrf(parts, &user, &state.config.public_url)?;
+    if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && let Err(error) = check_csrf(parts, &user, &state.config.public_url)
+    {
+        return Err(Denied {
+            error,
+            principal: Some(Box::new(Principal::Session(user))),
+        });
     }
     let last_seen_at: i64 = row.try_get("last_seen_at")?;
     if now - last_seen_at >= SESSION_TOUCH_MS {

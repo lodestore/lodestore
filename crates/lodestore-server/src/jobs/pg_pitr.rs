@@ -41,7 +41,7 @@ use crate::catalog::pg_chain::{
     unchecked_batches, unread_snapshots,
 };
 use crate::db::now_ms;
-use crate::error::{ApiError, ErrorBody};
+use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::grpc::registry::CAP_PG_PITR;
 use crate::maintenance::attest::verify::repo_locks;
 use crate::sources::{self, DbType, parse_capabilities};
@@ -392,7 +392,7 @@ pub struct PgPitrErrorBody {
 pub enum PitrFailure {
     Api(ApiError),
     /// A 422 that says what to send instead.
-    Choice(Box<PgPitrErrorBody>),
+    Choice(&'static str, Box<PgPitrErrorBody>),
 }
 
 impl<E: Into<ApiError>> From<E> for PitrFailure {
@@ -405,25 +405,29 @@ impl IntoResponse for PitrFailure {
     fn into_response(self) -> Response {
         match self {
             PitrFailure::Api(e) => e.into_response(),
-            PitrFailure::Choice(body) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, Json(*body)).into_response()
+            PitrFailure::Choice(code, body) => {
+                let status = StatusCode::UNPROCESSABLE_ENTITY;
+                let mut response = (status, Json(*body)).into_response();
+                response.extensions_mut().insert(ErrorCode(code));
+                response
             }
         }
     }
 }
 
 fn choice(
-    code: &str,
+    code: &'static str,
     message: String,
     gap: Option<PgPitrGapDto>,
     timelines: Option<Vec<u32>>,
 ) -> PitrFailure {
-    PitrFailure::Choice(Box::new(PgPitrErrorBody {
+    let body = PgPitrErrorBody {
         code: code.to_owned(),
         message,
         gap,
         timelines,
-    }))
+    };
+    PitrFailure::Choice(code, Box::new(body))
 }
 
 fn refused(code: &'static str, message: impl Into<String>) -> ApiError {
@@ -1216,7 +1220,7 @@ mod tests {
 
     #[test]
     fn with_no_timeline_to_choose_the_refusal_asks_for_the_history() {
-        let PitrFailure::Choice(body) = ambiguous(None, &[2], &[2]) else {
+        let PitrFailure::Choice(_, body) = ambiguous(None, &[2], &[2]) else {
             panic!("not a refusal with a choice");
         };
         assert_eq!(body.timelines, Some(Vec::new()));

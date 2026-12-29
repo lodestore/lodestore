@@ -16,6 +16,7 @@ use utoipa_axum::routes;
 
 use super::access::{Access, Right, Role, SessionScope, TOKEN_REFUSED, UNDECLARED, UserRole};
 use super::{AuthUser, begin_access_change};
+use crate::audit;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::hosts::tokens::hash_secret;
@@ -201,6 +202,21 @@ pub enum Principal {
     },
 }
 
+/// Why a request was not admitted, and whose it was if that is known.
+pub(crate) struct Denied {
+    pub error: ApiError,
+    pub principal: Option<Box<Principal>>,
+}
+
+impl<E: Into<ApiError>> From<E> for Denied {
+    fn from(error: E) -> Self {
+        Denied {
+            error: error.into(),
+            principal: None,
+        }
+    }
+}
+
 pub struct Scoped<S: ScopeName>(Principal, PhantomData<S>);
 
 impl Principal {
@@ -233,6 +249,7 @@ impl<S: ScopeName> Scoped<S> {
         if self.0.allows(Right::Token(scope)) {
             return Ok(());
         }
+        audit::needs(Right::Token(scope));
         let purpose = purpose.into();
         let name = scope.as_str();
         Err(ApiError::Forbidden(match &self.0 {
@@ -254,12 +271,18 @@ impl<S: ScopeName> Scoped<S> {
         purpose: impl Into<Cow<'static, str>>,
     ) -> Result<(), ApiError> {
         self.require_also(scope, purpose)?;
-        self.require_step_up()
+        self.password_is_recent()
+            .inspect_err(|_| audit::needs(Right::Token(scope)))
     }
 
     /// A session needs the password entered in the last 15 minutes; a token
     /// is held to its scope alone.
     pub fn require_step_up(&self) -> Result<(), ApiError> {
+        self.password_is_recent()
+            .inspect_err(|_| S::RIGHTS.iter().copied().for_each(audit::needs))
+    }
+
+    fn password_is_recent(&self) -> Result<(), ApiError> {
         match &self.0 {
             Principal::Session(user) => super::require_recent_password(user),
             Principal::Token { .. } => Ok(()),
@@ -296,9 +319,9 @@ pub(crate) async fn verify_token(
     state: &AppState,
     secret: &str,
     access: &Access,
-) -> Result<Principal, ApiError> {
+) -> Result<Principal, Denied> {
     if !secret.starts_with(TOKEN_PREFIX) {
-        return Err(ApiError::Unauthorized);
+        return Err(ApiError::Unauthorized.into());
     }
     let now = now_ms();
     let row = sqlx::query(
@@ -324,7 +347,12 @@ pub(crate) async fn verify_token(
         scopes: parse_scopes(&row.try_get::<String, _>("scopes_json")?)
             .map_err(|_| ApiError::Unauthorized)?,
     };
-    access.check(&principal)?;
+    if let Err(error) = access.check(&principal) {
+        return Err(Denied {
+            error,
+            principal: Some(Box::new(principal)),
+        });
+    }
     let last_used_at: Option<i64> = row.try_get("last_used_at")?;
     if last_used_at.is_none_or(|t| now - t >= LAST_USED_TOUCH_MS)
         && let Err(error) = sqlx::query("UPDATE api_tokens SET last_used_at = $1 WHERE id = $2")

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::extract::MatchedPath;
 use axum::extract::{ConnectInfo, FromRequestParts, RawPathParams, Request};
-use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use lodestore_format::audit::{
@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::classify::UNCLASSIFIED;
-use super::{Entry, INTENT_LIMIT, ObjectRef, Pending, log, object, write_outcome};
+use super::{Class, Entry, INTENT_LIMIT, ObjectRef, Pending, log, object, refusals, write_outcome};
+use crate::auth::access::{Right, Role};
 use crate::auth::limits::client_ip;
 use crate::auth::tokens::Principal;
 use crate::error::{ApiError, ErrorCode};
@@ -44,6 +45,8 @@ struct Gathered {
     event: i64,
     action: &'static str,
     actor_name: String,
+    /// The rights a refusal asked for.
+    needs: Vec<String>,
     /// The number of the event's latest outcome record, 0 while it has none.
     written_as: i64,
     /// What that record says.
@@ -91,11 +94,15 @@ impl Gathered {
     fn record(&self, (outcome, code): (Outcome, Option<String>)) -> Entry {
         // What an unchecked request body said is not written down.
         let changed = !matches!(outcome, Outcome::Failed | Outcome::Refused);
+        let refused = matches!(outcome, Outcome::Refused | Outcome::Unknown);
         let mut entry = Entry {
             outcome,
             code,
             ..Entry::default()
         };
+        if refused {
+            entry.needs = self.needs.clone();
+        }
         if changed {
             entry.changes = self.changes.clone();
             entry.details = self.details.clone();
@@ -161,6 +168,16 @@ pub fn fact(name: &str, value: impl Into<Detail>) {
     });
 }
 
+/// Notes a right that a refusal of this request asked for.
+pub fn needs(right: Right) {
+    gather(|draft| {
+        let name = right.as_str().to_string();
+        if !draft.needs.contains(&name) {
+            draft.needs.push(name);
+        }
+    });
+}
+
 /// Says that the request succeeds although not everything was done: the
 /// outcome is `unknown` with `code`.
 pub fn unsure(code: &str) {
@@ -170,12 +187,17 @@ pub fn unsure(code: &str) {
 /// The number of the request's event and who acts, for a task the handler
 /// spawns: the draft does not follow it there.
 pub fn current() -> Option<(i64, String)> {
-    DRAFT
-        .try_with(|draft| {
-            let gathered = draft.lock();
-            (gathered.event, gathered.actor_name.clone())
-        })
-        .ok()
+    recorded().map(|draft| {
+        let gathered = draft.lock();
+        (gathered.event, gathered.actor_name.clone())
+    })
+}
+
+/// The draft of a request that has an intent.
+fn recorded() -> Option<Draft> {
+    let draft = DRAFT.try_with(Draft::clone).ok()?;
+    let event = draft.lock().event;
+    (event != 0).then_some(draft)
 }
 
 /// The line after which "nothing changed" can no longer be promised: call it
@@ -183,7 +205,7 @@ pub fn current() -> Option<(i64, String)> {
 /// the handler's transaction (storage, an agent, a second transaction). An
 /// error means the action must not start.
 pub async fn before(state: &AppState) -> Result<(), ApiError> {
-    let Ok(draft) = DRAFT.try_with(Draft::clone) else {
+    let Some(draft) = recorded() else {
         return Ok(());
     };
     let started = (Outcome::Started, None);
@@ -216,7 +238,7 @@ pub async fn before(state: &AppState) -> Result<(), ApiError> {
 /// account of it appear together or not at all. Outside a recorded request this
 /// is a plain commit.
 pub async fn commit(mut tx: Transaction<'static, Any>) -> Result<(), ApiError> {
-    let Ok(draft) = DRAFT.try_with(Draft::clone) else {
+    let Some(draft) = recorded() else {
         tx.commit().await?;
         return Ok(());
     };
@@ -411,36 +433,135 @@ fn address_of(state: &AppState, parts: &Parts) -> Option<IpAddr> {
     Some(client_ip(&state.config, peer.0, &parts.headers))
 }
 
-/// The request with the intent it is to be recorded with: who, what and from where.
-async fn intent(
-    state: &AppState,
-    action: &'static str,
-    object: Option<ObjectRef>,
-    request: Request,
-) -> (Request, Entry) {
-    // The body is not `Sync`: no `&Request` may live across an await.
-    let (mut parts, body) = request.into_parts();
+/// Who asked for what and from where, for a route of `class`; `None` is a
+/// request that no route declares. The object is not named yet.
+fn described(state: &AppState, parts: &Parts, class: Option<Class>) -> Entry {
+    let principal = parts.extensions.get::<Principal>();
     let mut entry = Entry {
-        actor: parts.extensions.get::<Principal>().map(actor),
-        address: address_of(state, &parts).map(|address| address.to_string()),
+        actor: Some(principal.map_or_else(nobody, actor)),
+        address: address_of(state, parts).map(|address| address.to_string()),
         ..Entry::default()
     };
-    if let Some(object) = object {
-        let (object, facts) = named(state, &mut parts, object).await;
-        entry.object = Some(object);
-        // In the intent, so that they survive a crash.
-        entry.details = facts;
-    }
-    if action == UNCLASSIFIED
-        && let Some(path) = parts.extensions.get::<MatchedPath>()
+    let route = |entry: &mut Entry| {
+        if let Some(path) = parts.extensions.get::<MatchedPath>() {
+            entry.details.insert("route".into(), path.as_str().into());
+        }
+    };
+    let action = match class {
+        Some(Class::Recorded { action, .. }) => {
+            if action == UNCLASSIFIED {
+                route(&mut entry);
+            }
+            action
+        }
+        Some(Class::ByHandler { action }) => action,
+        Some(Class::NotRecorded { .. }) => {
+            route(&mut entry);
+            "request.read"
+        }
+        None => {
+            // Only a method with a standard name: any other is what the client typed.
+            let method = match parts.method {
+                Method::GET
+                | Method::HEAD
+                | Method::POST
+                | Method::PUT
+                | Method::DELETE
+                | Method::PATCH
+                | Method::OPTIONS
+                | Method::CONNECT
+                | Method::TRACE => parts.method.as_str(),
+                _ => "other",
+            };
+            entry.details.insert("method".into(), method.into());
+            "request.unknown"
+        }
+    };
+    entry.action = action.into();
+    entry
+}
+
+/// Names the object of a route of `class` in `entry`, with what the database
+/// knows about it, so that it survives a crash.
+async fn name(state: &AppState, parts: &mut Parts, class: Option<Class>, entry: &mut Entry) {
+    if let Some(Class::Recorded {
+        object: Some(object),
+        ..
+    }) = class
     {
-        entry.details.insert("route".into(), path.as_str().into());
+        let (object, facts) = named(state, parts, object).await;
+        entry.object = Some(object);
+        entry.details.extend(facts);
     }
-    (Request::from_parts(parts, body), entry)
+}
+
+/// Records a 403 of a request that started no action. `object` says whether to
+/// name what the path points at.
+pub(crate) async fn refuse(
+    state: AppState,
+    mut parts: Parts,
+    class: Option<Class>,
+    object: bool,
+    code: &'static str,
+    needs: Vec<String>,
+) {
+    let mut entry = described(&state, &parts, class);
+    entry.outcome = Outcome::Refused;
+    entry.code = Some(code.into());
+    entry.needs = needs;
+    // In a task of its own: a client that leaves does not take the record along.
+    let task = tokio::spawn(
+        async move {
+            if object {
+                name(&state, &mut parts, class, &mut entry).await;
+            }
+            refusals::refused(&state, entry).await;
+        }
+        .in_current_span(),
+    );
+    if let Err(error) = task.await {
+        tracing::error!(%error, "recording a refusal failed");
+    }
+}
+
+/// A route without an intent: a refusal by its handler is still recorded.
+pub(crate) async fn unrecorded(
+    state: AppState,
+    class: Option<Class>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // The body is not `Sync`: no `&Request` may live across an await.
+    let (parts, body) = request.into_parts();
+    let mut entry = described(&state, &parts, class);
+    let draft = Draft(Arc::default());
+    let request = Request::from_parts(parts, body);
+    let response = within(draft.clone(), next.run(request)).await;
+    if response.status() == StatusCode::FORBIDDEN {
+        let code = response.extensions().get::<ErrorCode>().map(|code| code.0);
+        entry.outcome = Outcome::Refused;
+        entry.code = code.map(str::to_string);
+        entry.needs = std::mem::take(&mut draft.lock().needs);
+        refusals::refused(&state, entry).await;
+    }
+    response
+}
+
+/// The actor of somebody who is not signed in.
+fn nobody() -> Actor {
+    Actor {
+        kind: ActorKind::Unknown,
+        ..Actor::default()
+    }
 }
 
 fn actor(principal: &Principal) -> Actor {
     match principal {
+        // A visitor is nobody: the session is opened under an administrator.
+        Principal::Session(user) if user.role == Role::Demo => Actor {
+            role: Some(Role::Demo.as_str().into()),
+            ..nobody()
+        },
         Principal::Session(user) => Actor {
             kind: ActorKind::User,
             id: Some(user.user_id.clone()),
@@ -472,8 +593,7 @@ fn actor(principal: &Principal) -> Actor {
 /// task, so a client that leaves cancels none of them.
 pub(crate) async fn around(
     state: AppState,
-    action: &'static str,
-    object: Option<ObjectRef>,
+    class: Class,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -481,21 +601,22 @@ pub(crate) async fn around(
     state.audit.saw_gone(&gone);
     request.extensions_mut().insert(ClientGone(gone.clone()));
     let gone = gone.drop_guard();
-    let task = tokio::spawn(run(state, action, object, request, next).in_current_span());
+    let task = tokio::spawn(run(state, class, request, next).in_current_span());
     let response = task.await.unwrap_or_else(raise);
     // The client is still there.
     gone.disarm();
     response
 }
 
-async fn run(
-    state: AppState,
-    action: &'static str,
-    object: Option<ObjectRef>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let (request, entry) = intent(&state, action, object, request).await;
+async fn run(state: AppState, class: Class, request: Request, next: Next) -> Response {
+    let Class::Recorded { action, .. } = class else {
+        return unrecorded(state, Some(class), request, next).await;
+    };
+    // The body is not `Sync`: no `&Request` may live across an await.
+    let (mut parts, body) = request.into_parts();
+    let mut entry = described(&state, &parts, Some(class));
+    name(&state, &mut parts, Some(class), &mut entry).await;
+    let request = Request::from_parts(parts, body);
     let draft = match begin(&state, action, entry).await {
         Ok(draft) => draft,
         Err(error) => return error.into_response(),

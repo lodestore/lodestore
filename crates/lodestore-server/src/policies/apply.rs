@@ -17,7 +17,7 @@ use super::{
 };
 use crate::auth::tokens::{PoliciesWrite, Scope, Scoped};
 use crate::db::now_ms;
-use crate::error::{ApiError, ErrorBody};
+use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::jobs::ACTIVE_STATES;
 use crate::state::AppState;
 
@@ -130,7 +130,7 @@ impl IntoResponse for ApplyFailure {
                     }) => format!("{source}: {message}"),
                     None => "The input is invalid.".to_string(),
                 };
-                (
+                let mut response = (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(ApplyErrorBody {
                         code: "validation".into(),
@@ -138,7 +138,9 @@ impl IntoResponse for ApplyFailure {
                         errors,
                     }),
                 )
-                    .into_response()
+                    .into_response();
+                response.extensions_mut().insert(ErrorCode("validation"));
+                response
             }
         }
     }

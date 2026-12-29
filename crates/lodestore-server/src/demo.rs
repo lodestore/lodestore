@@ -12,6 +12,7 @@ use sqlx::Row;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::audit::{self, classify};
 use crate::auth::limits::{self, GuardError};
 use crate::auth::{bearer_secret, start_session_for};
 use crate::error::{ApiError, ErrorBody};
@@ -98,10 +99,10 @@ fn answer(response: impl IntoResponse) -> Response {
 
 /// Default-deny by (method, route template): anything in neither [`ALLOWED`]
 /// nor [`OUTSIDE_API`] is refused, including HEAD, OPTIONS and wrong methods.
-pub async fn guard(request: Request, next: Next) -> Response {
-    let template = request.extensions().get::<MatchedPath>();
-    let Some(template) = template.map(MatchedPath::as_str) else {
-        return answer(ApiError::DemoMode);
+pub async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let template = request.extensions().get::<MatchedPath>().cloned();
+    let Some(template) = template.as_ref().map(MatchedPath::as_str) else {
+        return refuse(state, request).await;
     };
     if OUTSIDE_API.contains(&template) {
         return next.run(request).await;
@@ -112,12 +113,21 @@ pub async fn guard(request: Request, next: Next) -> Response {
             .iter()
             .any(|(m, path)| *m == method.as_str() && *path == template)
     {
-        return answer(ApiError::DemoMode);
+        return refuse(state, request).await;
     }
     if method == Method::GET && template == CHANNELS {
         return answer(Json(Vec::<()>::new()));
     }
     next.run(request).await
+}
+
+/// Refuses, and records it: who it was is not looked up.
+async fn refuse(state: AppState, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    let path = parts.extensions.get::<MatchedPath>();
+    let class = path.and_then(|path| classify::listed(&parts.method, path.as_str()));
+    audit::refuse(state, parts, class, false, "demo_mode", Vec::new()).await;
+    answer(ApiError::DemoMode)
 }
 
 /// Sessions of one mode must not outlive a restart in the other. `session_of`
