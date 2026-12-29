@@ -38,7 +38,7 @@ An agent on SFTP cannot be stopped from keeping a published file open and writin
 
 ## What the audit log writes
 
-The server writes [anchors of its audit log](/docs/security/threat-model/#audit-log) to every repository: empty objects `locks/audit-v1-…`, one an hour while the log grows, thinned to the last of each day after 30 days, about 1,100 in the first year. The server and `lode audit verify` list these names, and in a bucket with versions every version and delete marker of them, so on S3 their keys need `s3:ListBucketVersions`; without it the log is not confirmed. Azure Blob Storage, Google Cloud Storage, SFTP and a local folder confirm the log without versions, which is a [weaker guarantee](/docs/security/threat-model/#where-it-stops). Under Object Lock an anchor the server removes is only hidden and stays until its term ends.
+The server writes [anchors of its audit log](/docs/security/threat-model/#audit-log) to every repository, except one an administrator stopped using for the log: empty objects `locks/audit-v1-…`, one an hour while the log grows, thinned to the last of each day after 30 days, about 1,100 in the first year. The server and `lode audit verify` list these names, and in a bucket with versions every version and delete marker of them, so on S3 their keys need `s3:ListBucketVersions`; without it the log is not confirmed. Azure Blob Storage, Google Cloud Storage, SFTP and a local folder confirm the log without versions, which is a [weaker guarantee](/docs/security/threat-model/#where-it-stops). Under Object Lock an anchor the server removes is only hidden and stays until its term ends.
 
 ## Presets in the wizard
 

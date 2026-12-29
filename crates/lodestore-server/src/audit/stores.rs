@@ -20,7 +20,7 @@ use tokio::sync::OwnedMutexGuard;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::catalog::{self, OpenRepository, RepositoryUnavailable};
-use crate::db::now_ms;
+use crate::db::{Dialect, now_ms};
 use crate::repos::db::{ServerAccess, server_access};
 use crate::state::AppState;
 
@@ -198,10 +198,6 @@ fn differs(memory: &Memory, id: &str, found: Option<&Found>) -> Option<Differs> 
     let Some(found) = found else {
         return Some(Differs::Missing);
     };
-    if (&known.place.backend, &known.place.address) != (&found.place.backend, &found.place.address)
-    {
-        return Some(Differs::Moved);
-    }
     if (known.place.format_repo_id, known.place.config_hash)
         != (found.place.format_repo_id, found.place.config_hash)
     {
@@ -212,7 +208,12 @@ fn differs(memory: &Memory, id: &str, found: Option<&Found>) -> Option<Differs> 
     let same = witness.zip(found.k_srv.as_ref()).is_some_and(|(w, k_srv)| {
         blake3::Hash::from_bytes(w.k_srv) == blake3::Hash::from_bytes(**k_srv)
     });
-    (!same).then_some(Differs::Key)
+    if !same {
+        return Some(Differs::Key);
+    }
+    // Last, so that another address does not hide the rest.
+    let here = (&found.place.backend, &found.place.address);
+    ((&known.place.backend, &known.place.address) != here).then_some(Differs::Moved)
 }
 
 /// A repository the log knows of or finds in the database.
@@ -220,7 +221,8 @@ pub struct Listed {
     pub id: String,
     pub name: String,
     pub differs: Option<Differs>,
-    /// Where the database says it is now; none if it has no row.
+    /// Where the database says it is now; none if it has no row, or one that
+    /// does not say.
     pub place: Option<Place>,
 }
 
@@ -241,13 +243,24 @@ pub fn compare(memory: &Memory, found: &BTreeMap<String, Found>) -> Vec<Listed> 
                     .or_else(|| known.map(|k| k.name.clone()))
                     .unwrap_or_default(),
                 differs: differs(memory, id, now),
-                place: now.map(|f| f.place.clone()),
+                place: now
+                    .map(|f| f.place.clone())
+                    .filter(|p| !p.backend.is_empty()),
             }
         })
         .collect()
 }
 
-/// The row of a repository without its secrets; none if there is no row.
+/// Whether the database failed, rather than answered with a value that says
+/// nothing: SQLite takes any type into any column.
+pub(super) fn database_failed(error: &anyhow::Error) -> bool {
+    use sqlx::Error::{ColumnDecode, Decode};
+    let error = error.downcast_ref::<sqlx::Error>();
+    error.is_some_and(|error| !matches!(error, ColumnDecode { .. } | Decode(_)))
+}
+
+/// The row of a repository without its secrets; none if there is no row. A
+/// value that cannot be read is an empty one, and the id stands for the name.
 async fn row_facts(state: &AppState, id: &str) -> anyhow::Result<Option<Found>> {
     let row = sqlx::query(
         "SELECT name, backend, location_json, format_repo_id, config_hash \
@@ -255,11 +268,16 @@ async fn row_facts(state: &AppState, id: &str) -> anyhow::Result<Option<Found>> 
     )
     .bind(id)
     .fetch_optional(&state.db.pool)
-    .await?;
+    .await;
+    // Text that is not UTF-8 spoils the whole row.
+    let row = match row {
+        Err(sqlx::Error::Decode(_)) => return Ok(Some(unreadable(id))),
+        row => row?,
+    };
     Ok(row.map(|row| {
         let bytes = |column: &str| row.try_get::<Vec<u8>, _>(column).unwrap_or_default();
         Found::new(
-            row.try_get("name").unwrap_or_default(),
+            row.try_get("name").unwrap_or_else(|_| id.to_string()),
             row.try_get("backend").unwrap_or_default(),
             &row.try_get::<String, _>("location_json")
                 .unwrap_or_default(),
@@ -270,6 +288,11 @@ async fn row_facts(state: &AppState, id: &str) -> anyhow::Result<Option<Found>> 
     }))
 }
 
+/// A repository of whose row nothing can be read.
+fn unreadable(id: &str) -> Found {
+    Found::new(id.into(), String::new(), "", [0; 16], [0; 32], None)
+}
+
 /// One repository and, if its secrets open, the access they give.
 async fn find(state: &AppState, id: &str) -> anyhow::Result<Option<(Found, Option<ServerAccess>)>> {
     let access = server_access(state, id).await;
@@ -278,7 +301,7 @@ async fn find(state: &AppState, id: &str) -> anyhow::Result<Option<(Found, Optio
         (Some(row), Ok(access)) => Some((Found::from_access(row.name, &access), Some(access))),
         (Some(row), Err(error)) => {
             // A failing database is not a changed repository.
-            if error.downcast_ref::<sqlx::Error>().is_some() {
+            if database_failed(&error) {
                 return Err(error);
             }
             tracing::warn!(repository = id, %error, "the access to a repository does not open");
@@ -289,11 +312,28 @@ async fn find(state: &AppState, id: &str) -> anyhow::Result<Option<(Found, Optio
 }
 
 async fn found(state: &AppState) -> anyhow::Result<BTreeMap<String, Found>> {
-    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM repositories ORDER BY id")
-        .fetch_all(&state.db.pool)
-        .await?;
+    // In SQLite an id can be anything, and one that is not text would spoil the
+    // list; such a row is known by its bytes.
+    let query = match state.db.dialect {
+        Dialect::Sqlite => "SELECT hex(id) AS id, typeof(id) = 'text' AS is_text FROM repositories",
+        Dialect::Postgres => "SELECT id, 1 AS is_text FROM repositories",
+    };
+    let rows = sqlx::query(query).fetch_all(&state.db.pool).await?;
     let mut found = BTreeMap::new();
-    for id in ids {
+    for row in rows {
+        let mut id: String = row.try_get("id")?;
+        if state.db.dialect == Dialect::Sqlite {
+            let text = data_encoding::HEXUPPER.decode(id.as_bytes()).ok();
+            let text = text.filter(|_| row.try_get::<i64, _>("is_text").is_ok_and(|t| t == 1));
+            match text.and_then(|bytes| String::from_utf8(bytes).ok()) {
+                Some(text) => id = text,
+                None => {
+                    let id = format!("x'{id}'");
+                    found.insert(id.clone(), unreadable(&id));
+                    continue;
+                }
+            }
+        }
         if let Some((facts, _)) = find(state, &id).await? {
             found.insert(id, facts);
         }
@@ -316,6 +356,12 @@ pub(super) async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result
 /// administrator can accept in place of what the log remembers. `Err` says why
 /// it cannot be.
 pub(super) async fn acceptable(state: &AppState, id: &str) -> Result<Found, String> {
+    tokio::time::timeout(state.audit.store_wait(), opens(state, id))
+        .await
+        .unwrap_or_else(|_| Err("It did not answer in time.".into()))
+}
+
+async fn opens(state: &AppState, id: &str) -> Result<Found, String> {
     let found = find(state, id)
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -336,7 +382,7 @@ pub(super) async fn acceptable(state: &AppState, id: &str) -> Result<Found, Stri
 
 /// The repository as the database names it now, without its secrets.
 pub(super) async fn facts(state: &AppState, id: &str) -> anyhow::Result<Option<Found>> {
-    row_facts(state, id).await
+    Ok(found(state).await?.remove(id))
 }
 
 /// Whether the key opened is the one the repository says it has.

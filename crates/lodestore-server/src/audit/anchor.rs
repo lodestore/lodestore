@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
@@ -41,6 +42,9 @@ struct Slot {
     /// Held by the attempt under way, for as long as it takes.
     busy: Arc<tokio::sync::Mutex<()>>,
     alive: Option<i64>,
+    /// An attempt of this process has ended, or was waited for in vain: the time
+    /// the server was off is not silence of the repository.
+    tried: bool,
     placed: Option<i64>,
     looked: Option<i64>,
     /// An attempt of this process has been answered.
@@ -52,9 +56,9 @@ struct Slot {
     error: Option<String>,
     /// The head no name could be made for: a new one ends the pause.
     unnamed: Option<Head>,
-    /// The last anchor was not there: the number of checks there were then. The
-    /// next one is put after another check.
-    missing: Option<u64>,
+    /// The last anchor, if it was not there. No other is put until a check has
+    /// read the whole repository without it.
+    missing: Option<Anchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +81,7 @@ pub struct Status {
     pub error: Option<String>,
     /// The repository has not answered for longer than a record may wait.
     pub behind: bool,
-    /// How long ago it last answered; none before the first pass of this
+    /// How long ago it last answered; none before the first attempt of this
     /// process.
     pub quiet_ms: Option<i64>,
     /// If the last attempt was answered, how many have failed until then: the
@@ -122,14 +126,11 @@ pub fn status(state: &AppState, id: &str) -> Status {
     let grace = i64::try_from(GRACE.as_millis()).unwrap_or(i64::MAX);
     let slots = state.audit.anchors.slots();
     let slot = slots.get(id);
+    let alive = slot.filter(|s| s.tried).and_then(|s| s.alive);
     Status {
         error: slot.and_then(|s| s.error.clone()),
-        behind: slot
-            .and_then(|s| s.alive)
-            .is_some_and(|alive| mono.saturating_sub(alive) > grace),
-        quiet_ms: slot
-            .and_then(|s| s.alive)
-            .map(|alive| mono.saturating_sub(alive)),
+        behind: alive.is_some_and(|alive| mono.saturating_sub(alive) > grace),
+        quiet_ms: alive.map(|alive| mono.saturating_sub(alive)),
         reached: slot
             .filter(|s| s.answered && s.failures == 0)
             .map(|s| s.breaks),
@@ -188,18 +189,15 @@ pub async fn tick(state: &AppState, now: i64) -> anyhow::Result<()> {
             .iter()
             .filter_map(|id| {
                 let busy = state.audit.anchors.busy(id).try_lock_owned().ok()?;
-                Some(tokio::spawn(one(
-                    state.clone(),
-                    id.clone(),
-                    end.clone(),
-                    now,
-                    busy,
-                )))
+                let task = one(state.clone(), id.clone(), end.clone(), now, busy);
+                Some((id, tokio::spawn(task)))
             })
             .collect();
         let deadline = tokio::time::Instant::now() + state.audit.store_wait();
-        for task in tasks {
+        for (id, task) in tasks {
             let _ = tokio::time::timeout_at(deadline, task).await;
+            let mut slots = state.audit.anchors.slots();
+            slots.entry(id.clone()).or_default().tried = true;
         }
     }
     stores::sync(state).await
@@ -238,10 +236,8 @@ fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
         slot.placed = known.placed.map(|p| past(p.created));
         slot.looked = slot.looked.or(slot.placed);
     }
-    let recovering = match slot.missing {
-        Some(checks) if integrity::checks(state) <= checks => return None,
-        missing => missing.is_some(),
-    };
+    let missing = slot.missing.filter(|m| known.placed == Some(*m));
+    let recovering = missing.is_some_and(|m| integrity::absent(state, id, &m));
     let renamed = slot.unnamed.as_ref().is_some_and(|head| *head != end.head);
     if mono < slot.retry && !renamed {
         return None;
@@ -251,7 +247,10 @@ fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
             .is_none_or(|a| (p.log, p.seq, p.hash) != (a.log, a.seq, a.hash))
     });
     let older = |time: Option<i64>| time.is_none_or(|t| mono.saturating_sub(t) >= EVERY_MS);
-    let put = recovering || changed && (known.placed.is_none() || older(slot.placed));
+    // One that is missing is looked for before another is put.
+    let look_again = missing.is_none() || older(slot.looked);
+    let due = changed && look_again && (known.placed.is_none() || older(slot.placed));
+    let put = recovering || due;
     let look = known
         .placed
         .filter(|_| !recovering && (put || older(slot.looked)));
@@ -262,7 +261,7 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
     let Some(plan) = plan(&state, &id, &end, now) else {
         return;
     };
-    let put = plan.put;
+    let (look, put) = (plan.look, plan.put);
     let first = stores::current(&state)
         .stores
         .get(&id)
@@ -277,15 +276,16 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
             Ok(Done::Answered) => {
                 // A check that did not see this repository is to be run again, and
                 // the first anchor of a new one is to be checked.
-                let back = slot.failures > 0 && !integrity::confirmed(&state, &id);
+                let away = slot.failures > 0 || slot.missing.is_some();
+                let back = away && !integrity::confirmed(&state, &id);
                 let first = put && first;
                 if back || first {
                     state.audit.want_check();
                 }
                 (slot.alive, slot.looked) = (Some(mono), Some(mono));
-                slot.answered = true;
+                (slot.answered, slot.missing) = (true, None);
                 if let Some(anchor) = placed {
-                    (slot.placed, slot.missing) = (Some(mono), None);
+                    slot.placed = Some(mono);
                     let put = &state.audit.anchors.put;
                     put.lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -294,7 +294,8 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
                 (slot.failures, slot.retry, slot.error, slot.unnamed) = (0, 0, None, None);
             }
             Ok(Done::Gone) => {
-                slot.missing = Some(integrity::checks(&state));
+                (slot.missing, slot.looked) = (look, Some(mono));
+                (slot.failures, slot.retry, slot.error) = (0, 0, None);
                 state.audit.want_check();
             }
             Err(failed) => {
@@ -372,7 +373,6 @@ pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()>
 /// The most bad names one round collects, and how many it removes at once.
 const ROUND: usize = 10_000;
 const DELETES: usize = 16;
-const TIDY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// The most hidden anchors one pass purges.
 const PURGED: usize = 1000;
 
@@ -386,23 +386,29 @@ pub(super) struct Thin<'a> {
 /// Removes what a repository holds too much of: with `thin`, the anchors of this
 /// log that [`stays`] says nothing needs, and with `litter` the names that fail
 /// their MAC. The repository is opened as for an anchor, so a key that is not
-/// the remembered one removes nothing. Returns how many such names went.
+/// the remembered one removes nothing, and neither does a list that is older
+/// than the last decision. Counts in `removed` how many such names went.
 pub(super) async fn tidy(
     state: &AppState,
     id: &str,
     thin: Option<Thin<'_>>,
     litter: bool,
+    decisions: u64,
     now: i64,
-) -> u64 {
+    removed: &AtomicU64,
+) {
     let _busy = state.audit.anchors.busy(id).lock_owned().await;
     let Ok(opened) = stores::open(state, id).await else {
-        return 0;
+        return;
     };
+    let memory = stores::current(state);
+    let known = memory.stores.get(id).filter(|known| known.used);
+    if known.is_none() || integrity::decisions(state) != decisions {
+        return;
+    }
     let (keys, store) = (opened.keys, Arc::new(opened.store));
     let (k_srv, repo_id) = (keys.k_srv(), keys.repo_id());
     if let Some(Thin { set, report, log }) = thin {
-        let memory = stores::current(state);
-        let known = memory.stores.get(id);
         // The remembered ones stay, whatever the clock made of their day.
         let kept = |a: &Anchor| {
             known.is_some_and(|k| [k.placed, k.matched].contains(&Some(*a)) || k.former.contains(a))
@@ -434,12 +440,10 @@ pub(super) async fn tidy(
         }
     }
     if !litter {
-        return 0;
+        return;
     }
-    let deadline = tokio::time::Instant::now() + TIDY_LIMIT;
     let round = ROUND.min(state.audit.name_limit());
     let progress = Progress::default();
-    let mut removed = 0;
     loop {
         let mut bad = Vec::new();
         let listed = store.scan_audit_names(NameView::Current, usize::MAX, &progress, |name| {
@@ -451,8 +455,8 @@ pub(super) async fn tidy(
                 false => ControlFlow::Break(()),
             }
         });
-        // What a list that did not end has found is still to be removed.
-        if let Ok(Err(error)) = tokio::time::timeout_at(deadline, listed).await {
+        // What a list that failed has found is still to be removed.
+        if let Err(error) = listed.await {
             tracing::warn!(repository = id, %error, "listing names to remove");
         }
         let mut names = bad.into_iter();
@@ -460,20 +464,22 @@ pub(super) async fn tidy(
         let mut went = 0;
         loop {
             while deletes.len() < DELETES
-                && tokio::time::Instant::now() < deadline
                 && let Some(key) = names.next()
             {
                 let store = store.clone();
                 deletes.spawn(async move { sweep_object(&*store, &key, 0).await });
             }
             match deletes.join_next().await {
-                Some(done) => went += u64::from(done.is_ok_and(|out| out.failed.is_empty())),
+                Some(Ok(out)) if out.failed.is_empty() => {
+                    went += 1;
+                    removed.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(_) => {}
                 None => break,
             }
         }
-        removed += went;
-        if went == 0 || tokio::time::Instant::now() >= deadline {
-            return removed;
+        if went == 0 {
+            return;
         }
     }
 }

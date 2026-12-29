@@ -1336,7 +1336,7 @@
             }
           },
           "409": {
-            "description": "`integrity_changed`: the address is not the one the result shows",
+            "description": "`integrity_changed`: `place` is not the one the result shows",
             "content": {
               "application/json": {
                 "schema": {
@@ -14545,12 +14545,12 @@
           "reason"
         ],
         "properties": {
-          "address": {
+          "place": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The new address as the result shows it; none if it shows none."
+            "description": "The `place` the result shows for it; none if it shows none."
           },
           "reason": {
             "type": "string",
@@ -17517,6 +17517,13 @@
               "null"
             ],
             "description": "Where the log knows it, if it has moved."
+          },
+          "place": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stands for that place as a whole: a decision about the repository names it."
           },
           "rejected": {
             "type": "integer",

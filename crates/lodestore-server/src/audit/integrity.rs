@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -21,11 +21,13 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
 use super::stores::{self, Known, Listed, Memory, OpenError, Place};
-use super::{anchor, log, retention, seal as seal_keys};
+use super::{anchor, log, public_endpoint, retention, seal as seal_keys};
 use crate::alerts::model::UNCONFIRMED_AFTER;
+use crate::auth::random_token;
 use crate::db::now_ms;
+use crate::maintenance::gc::api::has_object_lock;
 use crate::repos::checks::redact_signatures;
-use crate::repos::db::list_repositories;
+use crate::repos::db::find_repository;
 use crate::state::AppState;
 
 pub const FIRST_CHECK_AFTER_MS: i64 = 60 * 1000;
@@ -67,8 +69,8 @@ struct Schedule {
     decisions: u64,
     /// A decision was taken and no check has ended since.
     stale: bool,
-    /// Up to which record the columns may be rewritten from the bodies.
-    repair: Option<i64>,
+    /// Which columns may be rewritten from the bodies.
+    repair: Option<Repair>,
     /// The repositories that answer and that the checks do not confirm.
     ill: BTreeMap<String, Ill>,
     /// How many checks in a row could not be done.
@@ -159,6 +161,9 @@ struct StoreRead {
     /// The latest anchor of the log that is there.
     latest: Option<Anchor>,
     gone: Vec<Anchor>,
+    /// The remembered anchors that a whole list does not have: those of `gone`,
+    /// and those that a hidden or a later one accounts for.
+    absent: Vec<Anchor>,
     /// What was listed, until it has been tidied.
     set: Option<AnchorSet>,
 }
@@ -187,7 +192,13 @@ pub(super) struct Tail {
     pub(super) end: Option<(i64, [u8; 32])>,
     /// How many rows there were beyond the head, and a digest of them.
     pub(super) beyond: (u64, blake3::Hash),
+    /// The same of the rows whose columns say something else than their bodies.
+    pub(super) columns: (u64, blake3::Hash),
 }
+
+/// The rows whose columns an administrator let the next check rewrite: those up
+/// to a number, as long as these are the ones that differ.
+type Repair = (i64, (u64, blake3::Hash));
 
 /// Why the last check does not allow a deletion.
 pub(super) enum Uncovered {
@@ -320,7 +331,7 @@ pub(super) fn decided(
     store: Option<&str>,
     closed: &HashSet<Id>,
     taken: Vec<Acknowledgement>,
-    repair: Option<i64>,
+    repair: Option<Repair>,
 ) {
     {
         let mut schedule = state.audit.integrity.schedule();
@@ -347,9 +358,22 @@ pub(super) fn decided(
     ask(state);
 }
 
+/// How many decisions there have been.
+pub(super) fn decisions(state: &AppState) -> u64 {
+    state.audit.integrity.schedule().decisions
+}
+
 /// How many checks have ended.
 pub fn checks(state: &AppState) -> u64 {
     state.audit.integrity.schedule().checks
+}
+
+/// Whether the last check that could be done read the whole repository and
+/// `anchor` was not there.
+pub(super) fn absent(state: &AppState, id: &str, anchor: &Anchor) -> bool {
+    let read = last_read(state);
+    read.and_then(|read| Some(read.stores.get(id)?.absent.contains(anchor)))
+        .unwrap_or(false)
 }
 
 /// Whether the last check confirmed the log with this repository.
@@ -431,8 +455,8 @@ pub async fn check(state: &AppState, now: i64) {
         schedule.busy = true;
         (schedule.decisions, schedule.repair.take())
     };
-    if let Some(upto) = repair
-        && let Err(error) = repair_columns(state, upto).await
+    if let Some(repair) = repair
+        && let Err(error) = repair_columns(state, repair).await
     {
         // What is left is named again, and acknowledged again.
         tracing::warn!("repairing the columns of the audit log failed: {error:#}");
@@ -441,10 +465,38 @@ pub async fn check(state: &AppState, now: i64) {
         Ok(read) => publish(state, &read, decisions).await.map(|()| read),
         Err(error) => Err(error),
     };
-    let removed = match &mut result {
-        Ok(read) => tidy(state, read, now).await,
-        Err(_) => 0,
+    let sets = match &mut result {
+        Ok(read) => {
+            let sets = read.stores.iter_mut();
+            sets.filter_map(|(id, store)| Some((id.clone(), store.set.take()?)))
+                .collect()
+        }
+        Err(_) => BTreeMap::new(),
     };
+    let Some(read) = conclude(state, result, decisions, now) else {
+        return;
+    };
+    let removed = tidy(state, &read, sets, decisions, now).await;
+    let mono = state.audit.monotonic_ms();
+    let mut schedule = state.audit.integrity.schedule();
+    // Names that are still going are worth another look at once, a few times.
+    schedule.chased = if removed > 0 { schedule.chased + 1 } else { 0 };
+    match schedule.chased {
+        0 => {}
+        1..=CHASES => schedule.next = mono,
+        _ => schedule.next = mono.saturating_add(RETRY_EVERY_MS),
+    }
+    schedule.chased = schedule.chased.min(CHASES);
+}
+
+/// Shows what a check found, and returns it; none if it could not be done, or
+/// an administrator has decided something since.
+fn conclude(
+    state: &AppState,
+    result: anyhow::Result<Read>,
+    decisions: u64,
+    now: i64,
+) -> Option<Arc<Read>> {
     if let Err(error) = &result {
         tracing::error!("the check of the audit log failed: {error:#}");
     }
@@ -459,7 +511,7 @@ pub async fn check(state: &AppState, now: i64) {
     let mut schedule = state.audit.integrity.schedule();
     if schedule.decisions != decisions {
         (schedule.busy, schedule.asked) = (false, true);
-        return;
+        return None;
     }
     let failed = result.is_err();
     schedule.stale &= failed;
@@ -533,37 +585,36 @@ pub async fn check(state: &AppState, now: i64) {
     } else {
         CHECK_EVERY_MS
     };
-    // Names that are still going are worth another look at once, a few times.
-    schedule.chased = if removed > 0 { schedule.chased + 1 } else { 0 };
-    let wait = match schedule.chased {
-        0 => wait,
-        1..=CHASES => 0,
-        _ => RETRY_EVERY_MS,
-    };
-    schedule.chased = schedule.chased.min(CHASES);
     schedule.next = mono.saturating_add(wait);
     schedule.unconfirmed = unconfirmed;
     schedule.last = Some(Arc::new(Checked {
         at: now,
         mono,
         failed,
-        read,
+        read: read.clone(),
     }));
     schedule.checks += 1;
     schedule.busy = false;
+    read.filter(|_| !failed)
 }
 
 /// Removes from the repositories just read what nothing needs. Returns how
 /// many names that are not anchors went.
-async fn tidy(state: &AppState, read: &mut Read, now: i64) -> u64 {
+async fn tidy(
+    state: &AppState,
+    read: &Read,
+    mut sets: BTreeMap<String, AnchorSet>,
+    decisions: u64,
+    now: i64,
+) -> u64 {
     let views: Vec<StoreView> = read.stores.values().map(|s| s.view.clone()).collect();
     let clean = matches!(
         outcome(&read.report, &views, now).0,
         Outcome::Ok | Outcome::Acknowledged
     );
-    let mut removed = 0;
-    for (id, store) in &mut read.stores {
-        let set = store.set.take();
+    let removed = AtomicU64::new(0);
+    for (id, store) in &read.stores {
+        let set = sets.remove(id);
         let reason = store_state(&read.report, &store.view, now);
         // Only of a whole list can one anchor be said to stand for another.
         let thin = set
@@ -577,10 +628,16 @@ async fn tidy(state: &AppState, read: &mut Read, now: i64) -> u64 {
         let litter =
             store.rejected > 0 || matches!(reason, Some(Reason::Partial | Reason::Crowded));
         if thin.is_some() || litter {
-            removed += anchor::tidy(state, id, thin, litter, now).await;
+            let tidied = anchor::tidy(state, id, thin, litter, decisions, now, &removed);
+            if tokio::time::timeout(state.audit.read_limit(), tidied)
+                .await
+                .is_err()
+            {
+                tracing::warn!(repository = id, "removing anchors did not end in time");
+            }
         }
     }
-    removed
+    removed.into_inner()
 }
 
 fn mismatched(report: &Report) -> bool {
@@ -770,7 +827,10 @@ async fn read_store(state: AppState, id: String, known: Known, log: Id, now: i64
     let scanned = progress.scanned.load(Ordering::Relaxed);
     let strangers = progress.other.load(Ordering::Relaxed);
     let mut read = match all {
-        Ok(Ok((set, gone))) => seen(set, gone, log, now),
+        Ok(Ok((set, gone, absent))) => StoreRead {
+            absent,
+            ..seen(set, gone, log, now)
+        },
         Ok(Err(OpenError::Differs(_))) => unread(Reason::StoreChanged, String::new()),
         Ok(Err(OpenError::Failed(error))) => unread(Reason::Unreachable, format!("{error:#}")),
         Err(_) if scanned > 0 => unread(Reason::Partial, unfinished(scanned, strangers)),
@@ -791,13 +851,14 @@ fn unfinished(scanned: u64, strangers: u64) -> String {
     }
 }
 
-/// The anchors of a repository, and those the server put there that are gone.
+/// The anchors of a repository, those the server put there that are gone, and
+/// all of those that are not there.
 async fn list_anchors(
     state: &AppState,
     id: &str,
     known: &Known,
     progress: &Progress,
-) -> Result<(AnchorSet, Vec<Anchor>), OpenError> {
+) -> Result<(AnchorSet, Vec<Anchor>, Vec<Anchor>), OpenError> {
     let failed = |error: lodestore_format::Error| OpenError::Failed(error.into());
     let _busy = state.audit.anchors.busy(id).lock_owned().await;
     let opened = stores::open(state, id).await?;
@@ -806,7 +867,7 @@ async fn list_anchors(
     let set = read_anchors(&opened.store, k_srv, repo_id, limit, progress)
         .await
         .map_err(failed)?;
-    let mut gone = Vec::new();
+    let (mut gone, mut absent) = (Vec::new(), Vec::new());
     // Only a whole list can say that something is not in it.
     if !set.truncated && set.versions != Versions::Refused {
         let mut points: Vec<Anchor> = [known.placed, known.matched]
@@ -821,6 +882,9 @@ async fn list_anchors(
                 *a == point || a.log == point.log && (a.created, a.seq) > (point.created, point.seq)
             });
             if accounted {
+                if !set.live.contains(&point) {
+                    absent.push(point);
+                }
                 continue;
             }
             let key = point.key(k_srv, repo_id).map_err(failed)?;
@@ -830,10 +894,11 @@ async fn list_anchors(
                 .is_none()
             {
                 gone.push(point);
+                absent.push(point);
             }
         }
     }
-    Ok((set, gone))
+    Ok((set, gone, absent))
 }
 
 fn seen(set: AnchorSet, gone: Vec<Anchor>, log: Id, now: i64) -> StoreRead {
@@ -891,6 +956,7 @@ async fn records(
 
     let mut read = 0;
     let (mut row_at_end, mut beyond) = (None, (0, blake3::Hasher::new()));
+    let mut columns = (0, blake3::Hasher::new());
     let to = last.map_or(head, |last| last.max(head));
     let mut from = first.unwrap_or(1);
     loop {
@@ -906,7 +972,12 @@ async fn records(
                 add_row(&mut beyond, seq, &digest);
             }
             let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
-            if inspect(&mut *conn, &mut verifier, keys, row, seq, rows).await? {
+            let found = inspect(&mut *conn, &mut verifier, keys, row, seq, rows).await?;
+            if found.differs {
+                verifier.mark_columns(seq, &digest);
+                add_row(&mut columns, seq, &digest);
+            }
+            if found.unsigned {
                 unsigned.push(seq);
             }
         }
@@ -927,6 +998,7 @@ async fn records(
         hash: head_hash,
         end: row_at_end,
         beyond: (beyond.0, beyond.1.finalize()),
+        columns: (columns.0, columns.1.finalize()),
     };
     Ok((report, tail))
 }
@@ -943,23 +1015,56 @@ pub(super) fn add_row(rows: &mut (u64, blake3::Hasher), seq: i64, digest: &[u8; 
     rows.1.update(&seq.to_be_bytes()).update(digest);
 }
 
-/// Rewrites from their bodies the columns of the rows up to `upto` that say
-/// something else. Of a body that gives no record only the time is written, as
-/// only that one is checked.
-async fn repair_columns(state: &AppState, upto: i64) -> anyhow::Result<()> {
-    let differing = |row: &AnyRow, outcomes: &HashMap<i64, Vec<AnyRow>>| {
-        let seq: i64 = row.try_get("seq").ok()?;
-        let body = row.try_get::<String, _>("body").ok()?;
-        let Ok(record) = Record::parse(&body) else {
-            let at = Envelope::parse(&body).ok()?.at;
-            return (row.try_get::<i64, _>("at").ok() != Some(at)).then_some((seq, Err(at)));
-        };
-        let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
-        let expected = log::Expected::of(&record, seq, rows);
-        let hash = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
-        let held = row.try_get::<String, _>("hash").is_ok_and(|h| h == hash);
-        (!held || !expected.held_by(row)).then_some((seq, Ok((expected, hash))))
+/// What the columns of a row should say, with the hash of its body. Of a body
+/// that gives no record that is only the time, as only that one is checked.
+type Fix = Result<(log::Expected, String), i64>;
+
+/// The number of a row whose columns say something else than its body.
+fn differing(row: &AnyRow, outcomes: &HashMap<i64, Vec<AnyRow>>) -> Option<(i64, Fix)> {
+    let seq: i64 = row.try_get("seq").ok()?;
+    let body = row.try_get::<String, _>("body").ok()?;
+    let Ok(record) = Record::parse(&body) else {
+        let at = Envelope::parse(&body).ok()?.at;
+        return (row.try_get::<i64, _>("at").ok() != Some(at)).then_some((seq, Err(at)));
     };
+    let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
+    let expected = log::Expected::of(&record, seq, rows);
+    let hash = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
+    let held = row.try_get::<String, _>("hash").is_ok_and(|h| h == hash);
+    (!held || !expected.held_by(row)).then_some((seq, Ok((expected, hash))))
+}
+
+/// [`Tail::columns`] as it is now.
+pub(super) async fn columns(state: &AppState) -> anyhow::Result<(u64, blake3::Hash)> {
+    let mut columns = (0, blake3::Hasher::new());
+    let mut from = i64::MIN;
+    loop {
+        let mut conn = state.db.pool.acquire().await?;
+        let (page, outcomes) = log::page(&mut conn, from, i64::MAX, PAGE).await?;
+        drop(conn);
+        for row in &page {
+            if let Some((seq, _)) = differing(row, &outcomes) {
+                add_row(&mut columns, seq, &digest_of(row));
+            }
+        }
+        let next = match page.last() {
+            Some(end) => end.try_get::<i64, _>("seq")?.checked_add(1),
+            None => None,
+        };
+        let Some(next) = next else {
+            return Ok((columns.0, columns.1.finalize()));
+        };
+        from = next;
+    }
+}
+
+/// Rewrites from their bodies the columns that say something else, unless those
+/// are no longer the rows that were acknowledged.
+async fn repair_columns(state: &AppState, (upto, shown): Repair) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        columns(state).await? == shown,
+        "other rows differ than were acknowledged"
+    );
     let mut from = i64::MIN;
     loop {
         let mut conn = state.db.pool.acquire().await?;
@@ -997,7 +1102,15 @@ async fn repair_columns(state: &AppState, upto: i64) -> anyhow::Result<()> {
     }
 }
 
-/// Returns whether the row is a record in force that lacks a seal.
+/// What the check found of one row.
+#[derive(Default)]
+struct Found {
+    /// Its columns say something else than its body, see [`differing`].
+    differs: bool,
+    /// It is a record in force that lacks a seal.
+    unsigned: bool,
+}
+
 async fn inspect(
     conn: &mut AnyConnection,
     verifier: &mut Verifier,
@@ -1005,7 +1118,7 @@ async fn inspect(
     row: &AnyRow,
     seq: i64,
     outcomes: &[AnyRow],
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Found> {
     // A value of the wrong type is an edit, not a failure.
     let text = |column: &str| row.try_get::<String, _>(column).unwrap_or_default();
     let (body, hash, seals) = (text("body"), text("hash"), seal_keys::parse(&text("seals")));
@@ -1016,18 +1129,21 @@ async fn inspect(
         // Of such a body only the time may still be read, and only that column
         // is held against it: the others could never be repaired. A wrong hash
         // already breaks the link to the next record.
+        let mut found = Found::default();
         if let Ok(envelope) = Envelope::parse(&body) {
-            if row.try_get::<i64, _>("at").ok() != Some(envelope.at) {
-                verifier.mark_columns(seq, &digest);
-            }
+            found.differs = row.try_get::<i64, _>("at").ok() != Some(envelope.at);
             verifier.mark_unsealed(seq, &digest);
         }
-        return Ok(false);
+        return Ok(found);
     };
     let expected = log::Expected::of(&record, seq, outcomes);
-    if !hashed || !expected.held_by(row) {
-        verifier.mark_columns(seq, &digest);
-    } else if row.try_get::<String, _>("search").ok().as_ref() != Some(&expected.columns.search) {
+    let mut found = Found {
+        differs: !hashed || !expected.held_by(row),
+        unsigned: false,
+    };
+    if !found.differs
+        && row.try_get::<String, _>("search").ok().as_ref() != Some(&expected.columns.search)
+    {
         // How a text is searched depends on the version of the server.
         sqlx::query("UPDATE audit_events SET search = $1 WHERE seq = $2")
             .bind(&expected.columns.search)
@@ -1037,13 +1153,14 @@ async fn inspect(
     }
     // Without any key no seal can be said to be lost.
     if keys.is_empty() || !is_service(&record) {
-        return Ok(false);
+        return Ok(found);
     }
     if !is_sealed(keys, seq, &digest, &seals) {
         verifier.mark_unsealed(seq, &digest);
-        return Ok(false);
+        return Ok(found);
     }
-    Ok(!seal_keys::missing(keys, &digest, &seals).is_empty())
+    found.unsigned = !seal_keys::missing(keys, &digest, &seals).is_empty();
+    Ok(found)
 }
 
 /// Remembers what the check saw of each repository, and seals what a repository
@@ -1208,6 +1325,8 @@ pub struct IntegrityStore {
     pub old_address: Option<String>,
     /// Where the database has a `store_changed` one now.
     pub address: Option<String>,
+    /// Stands for that place as a whole: a decision about the repository names it.
+    pub place: Option<String>,
     /// The latest decision of an administrator about it.
     pub decision: Option<IntegrityDecision>,
 }
@@ -1221,19 +1340,48 @@ pub struct IntegrityDecision {
     pub reason: String,
 }
 
-/// An address as the list of repositories shows it.
+/// An address as the list of repositories shows it, and the endpoint without
+/// what may carry a credential.
 pub(super) fn shown(place: &Place) -> String {
     let options = serde_json::from_str(&place.address).unwrap_or_default();
-    RepoLocation {
+    let mut location = RepoLocation {
         backend: place.backend.clone(),
         options,
+    };
+    // The address of SFTP begins with it.
+    if location.backend == "sftp" {
+        return location.display();
     }
-    .display()
+    let endpoint = location.options.remove("endpoint");
+    match endpoint.filter(|endpoint| !endpoint.is_empty()) {
+        Some(endpoint) => {
+            let url = match endpoint.contains("://") {
+                true => endpoint,
+                false => format!("https://{endpoint}"),
+            };
+            let endpoint = public_endpoint(&url);
+            let endpoint = endpoint
+                .as_deref()
+                .unwrap_or("an endpoint that is not a URL");
+            format!("{} at {endpoint}", location.display())
+        }
+        None => location.display(),
+    }
 }
 
-/// Where a repository that changed is now: what a decision about it is made of.
-pub(super) fn seen_address(store: &Listed) -> Option<String> {
-    store.differs.and(store.place.as_ref()).map(shown)
+/// Stands for all that the database says of where a repository that changed is
+/// now, also what [`shown`] leaves out: a decision about it holds for no other.
+/// Salted, as an address may hold a credential.
+pub(super) fn place_id(store: &Listed) -> Option<String> {
+    static SALT: LazyLock<String> = LazyLock::new(random_token);
+    let place = store.differs.and(store.place.as_ref())?;
+    let json = serde_json::to_vec(place).ok()?;
+    let key = blake3::hash(SALT.as_bytes());
+    Some(
+        blake3::keyed_hash(key.as_bytes(), &json)
+            .to_hex()
+            .to_string(),
+    )
 }
 
 /// What the alerts of the log are raised from.
@@ -1302,18 +1450,19 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
     let memory = stores::current(state);
     let mut listed = stores::list(state).await?;
     listed.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
-    let locks: HashMap<String, String> = list_repositories(state)
-        .await?
-        .into_iter()
-        .map(|repo| {
-            let lock = match &repo.checks_json {
-                None => "unknown",
-                Some(_) if crate::maintenance::gc::api::has_object_lock(&repo) => "on",
-                Some(_) => "off",
-            };
-            (repo.id, lock.to_string())
-        })
-        .collect();
+    let mut locks = HashMap::new();
+    for store in &listed {
+        let repo = match find_repository(state, &store.id).await {
+            Err(error) if !stores::database_failed(&error) => None,
+            found => found?,
+        };
+        let lock = match repo {
+            Some(repo) if has_object_lock(&repo) => "on",
+            Some(repo) if repo.checks_json.is_some() => "off",
+            _ => "unknown",
+        };
+        locks.insert(store.id.clone(), lock);
+    }
 
     let read = checked.as_ref().and_then(|checked| checked.read.as_ref());
     let at = checked.as_ref().map_or(0, |checked| checked.at);
@@ -1365,10 +1514,7 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
                 .map(|detail| redact_signatures(&detail)),
             anchor_at: last.map(|a| a.created),
             anchor_record: last.map(|a| a.seq),
-            object_lock: locks
-                .get(&store.id)
-                .cloned()
-                .unwrap_or_else(|| "unknown".into()),
+            object_lock: locks.get(&store.id).copied().unwrap_or("unknown").into(),
             versions: seen.and_then(|seen| seen.versions).map(|versions| {
                 match versions {
                     Versions::Read => "read",
@@ -1382,7 +1528,8 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
             newer: seen.is_some_and(|seen| seen.view.newer),
             strangers: seen.map_or(0, |seen| seen.strangers),
             old_address: moved.map(|(old, _)| shown(old)),
-            address: seen_address(&store),
+            address: store.differs.and(store.place.as_ref()).map(shown),
+            place: place_id(&store),
             decision: known
                 .and_then(|known| known.decision.as_ref())
                 .map(|decision| IntegrityDecision {
@@ -1520,7 +1667,7 @@ fn fill(answer: &mut AuditIntegrity, read: &Read) {
 
 #[cfg(test)]
 mod tests {
-    use super::unfinished;
+    use super::{Place, shown, unfinished};
 
     #[test]
     fn an_unfinished_list_names_what_to_remove() {
@@ -1532,5 +1679,47 @@ mod tests {
             "7 objects were read, 3 of them are not anchors. Remove the files that are not \
              anchors by hand."
         ));
+    }
+
+    #[test]
+    fn an_address_shows_the_endpoint_without_credentials() {
+        let cases = [
+            (
+                "s3",
+                "https://u:pw@s3.example:9000/x?sig=pw",
+                "s3://b at https://s3.example:9000",
+            ),
+            ("s3", "minio:9000", "s3://b at https://minio:9000"),
+            (
+                "s3",
+                "https://u:p/w@s3.example",
+                "s3://b at an endpoint that is not a URL",
+            ),
+            ("s3", "", "s3://b"),
+            (
+                "azblob",
+                "https://a.example/?sig=pw",
+                "azblob://c at https://a.example",
+            ),
+            ("gcs", "http://g.example#pw", "gcs://b at http://g.example"),
+            ("sftp", "h.example:22", "sftp://u@h.example:22"),
+            (
+                "other",
+                "https://u:pw@o.example",
+                "other:// at https://o.example",
+            ),
+        ];
+        for (backend, endpoint, expected) in cases {
+            let options = serde_json::json!({
+                "bucket": "b", "container": "c", "user": "u", "endpoint": endpoint,
+            });
+            let place = Place {
+                backend: backend.into(),
+                address: options.to_string(),
+                format_repo_id: [0; 16],
+                config_hash: [0; 32],
+            };
+            assert_eq!(shown(&place), expected, "{backend} {endpoint}");
+        }
     }
 }

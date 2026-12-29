@@ -322,7 +322,7 @@ async fn a_moved_or_missing_store_is_named() {
                   (SELECT other.master_secret_id FROM repositories other WHERE other.name = 'b') \
                   WHERE name = 'a'";
     let slot = "UPDATE repositories SET master_secret_id = server_slot_secret_id WHERE name = 'a'";
-    let cases: [(&str, &[&str], Option<Differs>); 9] = [
+    let cases: [(&str, &[&str], Option<Differs>); 11] = [
         (
             "location",
             &[
@@ -341,6 +341,23 @@ async fn a_moved_or_missing_store_is_named() {
             &["UPDATE repositories SET config_hash = zeroblob(32), \
                format_repo_id = zeroblob(16) WHERE name = 'a'"],
             Some(Differs::Contents),
+        ),
+        (
+            "location and contents",
+            &[
+                "UPDATE repositories SET location_json = '{\"path\":\"/elsewhere\"}', \
+               config_hash = format_repo_id WHERE name = 'a'",
+            ],
+            Some(Differs::Contents),
+        ),
+        (
+            "location and master",
+            &[
+                "UPDATE repositories SET location_json = '{\"path\":\"/elsewhere\"}' \
+               WHERE name = 'a'",
+                master,
+            ],
+            Some(Differs::Key),
         ),
         ("master of another", &[master], Some(Differs::Key)),
         ("server slot", &[slot], Some(Differs::Key)),
@@ -2400,6 +2417,43 @@ async fn a_slow_check_delays_nobody() {
     ts.stop().await;
 }
 
+/// The check before has confirmed the log, so nothing but the one under way
+/// keeps retention from deleting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiry_waits_for_the_end_of_a_check() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, due) = due(&backend, 5).await;
+        checked(&ts, due).await;
+        let stay = numbers(&ts).await;
+        assert_eq!(stay[0], 1, "[{name}]");
+
+        let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+        let before = ts.state().audit.hooks.listed.load(SeqCst);
+        let state = ts.state().clone();
+        let running = tokio::spawn(async move { integrity::check(&state, due).await });
+        listed_past(&ts, before).await;
+        let state = ts.state().clone();
+        let expiring =
+            tokio::spawn(
+                async move { lodestore_server::audit::retention::expire(&state, due).await },
+            );
+        let ended = || async { expiring.is_finished() };
+        let limit = std::time::Duration::from_secs(2);
+        assert!(
+            !crate::common::wait_until(limit, ended).await,
+            "[{name}] retention ran during a check"
+        );
+        assert_eq!(numbers(&ts).await, stay, "[{name}]");
+
+        drop(gate);
+        running.await.unwrap();
+        assert!(!expiring.await.unwrap().unwrap(), "[{name}]");
+        assert_eq!(numbers(&ts).await[0], 6, "[{name}]");
+        ts.stop().await;
+    }
+}
+
 const ACKNOWLEDGE: &str = "/api/v1/audit/integrity/acknowledge";
 const STORES: &str = "/api/v1/audit/integrity/stores";
 /// A row at a number of its own, copied from row `{N}`.
@@ -2437,14 +2491,16 @@ async fn accept_gap(api: &Api, got: &Value) -> Value {
     body
 }
 
-async fn decide(api: &Api, id: &str, accept: bool, address: &Value) -> reqwest::Response {
-    let body = json!({ "store": id, "use": accept, "reason": "moved it", "address": address });
+/// Decides about the repository `id` as `shown` in a result.
+async fn decide(api: &Api, id: &str, accept: bool, shown: &Value) -> reqwest::Response {
+    let place = &shown["place"];
+    let body = json!({ "store": id, "use": accept, "reason": "moved it", "place": place });
     api.post(STORES, &body).await
 }
 
 /// Decides about the repository as `got` shows it, and returns the new result.
 async fn decided(api: &Api, got: &Value, id: &str, accept: bool) -> Value {
-    let response = decide(api, id, accept, &store(got, id)["address"]).await;
+    let response = decide(api, id, accept, store(got, id)).await;
     let status = response.status();
     let body: Value = response.json().await.unwrap();
     assert_eq!(status, 200, "{body}");
@@ -3041,10 +3097,10 @@ async fn an_admin_decides_about_a_store() {
     redirect(&ts, "a", "moved").await;
     let got = check(&ts, &api, now_ms()).await;
     assert_eq!(store(&got, &a)["state"], "store_changed", "{got}");
-    let address = store(&got, &a)["address"].clone();
-    assert!(address.is_string(), "{got}");
+    let shown = store(&got, &a).clone();
+    assert!(shown["address"].is_string(), "{got}");
 
-    let body = json!({ "store": a, "use": true, "reason": "r", "address": address });
+    let body = json!({ "store": a, "use": true, "reason": "r", "place": shown["place"] });
     let mut empty = body.clone();
     empty["reason"] = json!("");
     assert_eq!(api.post(STORES, &empty).await.status(), 422);
@@ -3068,7 +3124,7 @@ async fn an_admin_decides_about_a_store() {
 
     // It moved once more since the address was shown.
     redirect(&ts, "a", "moved-again").await;
-    let response = decide(&api, &a, true, &address).await;
+    let response = decide(&api, &a, true, &shown).await;
     assert_eq!(refused(response).await, (409, "integrity_changed".into()));
     let got = view(&api).await;
     let now = decided(&api, &got, &a, true).await;
@@ -3143,7 +3199,7 @@ async fn an_admin_decides_about_a_store() {
     sql(&ts, format!("{slot} WHERE id = '{a}'")).await;
     let got = check(&ts, &api, now_ms()).await;
     assert_eq!(store(&got, &a)["state"], "store_changed", "{got}");
-    let response = decide(&api, &a, true, &store(&got, &a)["address"]).await;
+    let response = decide(&api, &a, true, store(&got, &a)).await;
     assert_eq!(
         refused(response).await,
         (422, "repository_unavailable".into())
@@ -3667,5 +3723,501 @@ async fn restarts_do_not_hide_a_silent_store() {
     let last = the_alert(&api).await;
     assert_eq!(Some(last["id"].clone()), alert);
     assert_eq!(events_of(&ts, &last).await, ["firing"]);
+    ts.stop().await;
+}
+
+/// Whatever keeps the checks from reading the repository, the anchor that is
+/// gone is not forgotten and no other takes its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_anchor_waits_for_a_check_that_reads_its_store() {
+    for edited in [false, true] {
+        for how in ["unreachable", "crowded", "failed"] {
+            let (mut ts, mut api, a) = anchored(&Backend::Sqlite).await;
+            for hours in [2, 4] {
+                one_record(&ts).await;
+                tick(&ts, now_ms() + hours * HOUR).await;
+            }
+            assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+            let lost = head(&ts).await;
+            std::fs::remove_file(&lock_files(&ts, "a")[2]).unwrap();
+            if edited {
+                rewrite(&ts, lost).await;
+            }
+            let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+            let start = now_ms() + 6 * HOUR;
+            for round in 0..4 {
+                let now = start + round * 2 * HOUR;
+                one_record(&ts).await;
+                tick(&ts, now).await;
+                let end = head(&ts).await;
+                match how {
+                    "unreachable" => std::fs::rename(&root, &away).unwrap(),
+                    "crowded" => ts.state().audit.hooks.name_limit.store(1, SeqCst),
+                    _ => {
+                        let edit = "UPDATE audit_events SET seq = 'x' WHERE seq =";
+                        sql(&ts, format!("{edit} {end}")).await;
+                    }
+                }
+                let got = check(&ts, &api, now).await;
+                assert_ne!(got["outcome"], "ok", "[{edited} {how} {round}] {got}");
+                match how {
+                    "unreachable" => std::fs::rename(&away, &root).unwrap(),
+                    "crowded" => ts.state().audit.hooks.name_limit.store(0, SeqCst),
+                    _ => {
+                        let edit = format!("UPDATE audit_events SET seq = {end}");
+                        sql(&ts, format!("{edit} WHERE seq = 'x'")).await;
+                    }
+                }
+                tick(&ts, now + MINUTE).await;
+                let files = lock_files(&ts, "a").len();
+                assert_eq!(files, 2, "[{edited} {how} {round}]");
+                if round == 1 {
+                    ts.restart().await;
+                    api = ts.api().await;
+                }
+            }
+            assert!(anchor::status(ts.state(), &a).behind, "[{edited} {how}]");
+
+            let mut now = start + 9 * HOUR;
+            let mut got = Value::Null;
+            for round in 0..3 {
+                got = check(&ts, &api, now).await;
+                assert_eq!(got["outcome"], "mismatch", "[{edited} {how} {round}] {got}");
+                assert!(kinds(&got).contains(&"anchor_gone"), "{got}");
+                assert_eq!(kinds(&got).contains(&"changed"), edited, "{got}");
+                now += 2 * HOUR;
+                one_record(&ts).await;
+                tick(&ts, now).await;
+                tick(&ts, now + MINUTE).await;
+            }
+            // Known to a check, the loss no longer keeps new anchors away.
+            assert!(lock_files(&ts, "a").len() > 2, "[{edited} {how}]");
+            accept_gap(&api, &got).await;
+            tick(&ts, now + 2 * HOUR).await;
+            let got = check(&ts, &api, now + 2 * HOUR).await;
+            assert_eq!(got["outcome"], "acknowledged", "[{edited} {how}] {got}");
+            ts.stop().await;
+        }
+    }
+}
+
+/// An anchor that only looked to be gone, for as long as the repository was
+/// not all there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_back_from_an_outage_recovers_by_itself() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let start = now_ms();
+    a_pass(&ts, start + 2 * MINUTE).await;
+    let locks = ts.local_repo_root("a").join("locks");
+    let hidden = ts.local_repo_root("a").join("hidden");
+    let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+    std::fs::rename(&locks, &hidden).unwrap();
+    std::fs::create_dir(&locks).unwrap();
+    one_record(&ts).await;
+    tick(&ts, start + 2 * HOUR).await;
+    std::fs::rename(&root, &away).unwrap();
+    integrity::step(ts.state(), start + 2 * HOUR).await;
+    assert_eq!(store(&view(&api).await, &a)["state"], "unreachable");
+    raise(&ts, start + 2 * HOUR).await;
+    std::fs::rename(&away, &root).unwrap();
+    std::fs::remove_dir(&locks).unwrap();
+    std::fs::rename(&hidden, &locks).unwrap();
+
+    for minute in 1..=70 {
+        a_pass(&ts, start + 2 * HOUR + minute * MINUTE).await;
+    }
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+    assert_eq!(lock_files(&ts, "a").len(), 2);
+    for state in ["active", "resolved"] {
+        assert!(told(&api, state).await.is_empty(), "{state}");
+    }
+    ts.stop().await;
+}
+
+/// The versions of a bucket still show it, so nothing is lost with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hidden_last_anchor_does_not_stop_the_next() {
+    let minio = MinioServer::start().await;
+    minio.create_locked_bucket("audit").await;
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let cloud = cloud_repository(&ts, &minio, minio.endpoint()).await;
+    one_record(&ts).await;
+    let start = now_ms();
+    tick(&ts, start).await;
+    let opened = stores::open(ts.state(), &cloud).await.ok().unwrap();
+    let placed = |ts: &TestServer| stores::current(ts.state()).stores[&cloud].placed.unwrap();
+    let first = placed(&ts);
+    let key = first.key(opened.keys.k_srv(), opened.keys.repo_id());
+    let swept = lodestore_format::gc::sweep::sweep_object(&opened.store, &key.unwrap(), 0).await;
+    assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+    one_record(&ts).await;
+    let later = start + 2 * HOUR;
+    tick(&ts, later).await;
+    assert_eq!(placed(&ts), first);
+    let got = check(&ts, &api, later).await;
+    assert_eq!(got["problems"], json!([]), "{got}");
+    assert_eq!(store(&got, &cloud)["hidden"], 1, "{got}");
+    tick(&ts, later + MINUTE).await;
+    assert_ne!(placed(&ts), first);
+    let got = check(&ts, &api, later + MINUTE).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    ts.stop().await;
+}
+
+/// A file whose reader waits for as long as this lives, as on a dead mount.
+struct Dead(std::path::PathBuf);
+
+impl Dead {
+    fn config(ts: &TestServer, name: &str) -> Dead {
+        let path = ts.local_repo_root(name).join("config");
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        Dead(path)
+    }
+}
+
+impl Drop for Dead {
+    fn drop(&mut self) {
+        let mut both = std::fs::OpenOptions::new();
+        let both = both.read(true).write(true).open(&self.0).unwrap();
+        // Until whoever waits to open it has done so.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(both);
+    }
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_store_does_not_hold_the_check() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let b = ts.create_local_repository("b").await;
+    tick(&ts, now_ms()).await;
+    redirect(&ts, "b", "x").await;
+    let dead = Dead::config(&ts, "x");
+    ts.state().audit.hooks.store_wait_ms.store(300, SeqCst);
+    let ended = tokio::time::timeout(SOON, integrity::check(ts.state(), now_ms())).await;
+    assert!(ended.is_ok(), "the check waits for a dead repository");
+    let got = view(&api).await;
+    assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+    assert_eq!(store(&got, &b)["state"], "store_changed", "{got}");
+    assert_eq!(store(&got, &b)["can_accept"], false, "{got}");
+    drop(dead);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_dies_before_the_cleanup_does_not_hold_the_result() {
+    let (ts, api, _) = anchored(&Backend::Sqlite).await;
+    plant(&ts, "a", 0, 3);
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    let before = integrity::checks(ts.state());
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::check(&state, now).await });
+    listed_past(&ts, 0).await;
+    let dead = Dead::config(&ts, "a");
+    ts.state().audit.hooks.read_limit_ms.store(3_000, SeqCst);
+    drop(gate);
+    let published = || async { integrity::checks(ts.state()) > before };
+    assert!(
+        crate::common::wait_until(SOON, published).await,
+        "the result waits for the cleanup"
+    );
+    assert!(!running.is_finished());
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    let ended = tokio::time::timeout(SOON, running).await;
+    assert!(ended.is_ok(), "the cleanup waits for a dead repository");
+    assert_eq!(planted(&ts, "a"), 3);
+    drop(dead);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_during_a_check_calls_off_the_cleanup() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    reset_log(&ts).await;
+    history(&ts, &[&a], 40..=41).await;
+    plant(&ts, "a", 0, 3);
+    let all = lock_files(&ts, "a");
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::check(&state, now).await });
+    listed_past(&ts, 0).await;
+    decided(&api, &view(&api).await, &a, false).await;
+    drop(gate);
+    running.await.unwrap();
+    assert_eq!(lock_files(&ts, "a"), all);
+    check(&ts, &api, now_ms()).await;
+    assert_eq!(lock_files(&ts, "a"), all);
+    ts.stop().await;
+}
+
+/// The same bucket under another endpoint is another place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swapped_endpoint_is_shown_and_decided_on() {
+    let (minio, ts, api, cloud, first) = in_the_cloud().await;
+    let second = FaultProxy::start(minio.endpoint(), FaultPlan::none()).await;
+    let third = FaultProxy::start(minio.endpoint(), FaultPlan::none()).await;
+    let point_at = |proxy: &FaultProxy| {
+        let location = json!({
+            "bucket": "audit", "endpoint": proxy.endpoint(), "path_style": "true",
+        });
+        format!("UPDATE repositories SET location_json = '{location}'")
+    };
+    sql(&ts, point_at(&second)).await;
+    let got = check(&ts, &api, now_ms()).await;
+    let shown = store(&got, &cloud).clone();
+    assert_eq!(shown["change"], "moved", "{got}");
+    for (field, proxy) in [("old_address", &first), ("address", &second)] {
+        let address = shown[field].as_str().unwrap();
+        assert!(address.contains(&proxy.endpoint()), "{field}: {got}");
+        assert!(address.starts_with("s3://audit"), "{field}: {got}");
+    }
+
+    sql(&ts, point_at(&third)).await;
+    let response = decide(&api, &cloud, true, &shown).await;
+    assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+    let puts = |proxy: &FaultProxy| {
+        proxy
+            .requests()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count()
+    };
+    assert_eq!(puts(&third), 0);
+    let got = view(&api).await;
+    decided(&api, &got, &cloud, true).await;
+    assert_eq!(puts(&third), 1);
+
+    // Nothing the address leaves out changes unseen either.
+    sql(&ts, point_at(&second)).await;
+    let shown = store(&view(&api).await, &cloud).clone();
+    let region = point_at(&second).replace("\"bucket\"", "\"region\":\"eu-1\",\"bucket\"");
+    sql(&ts, region).await;
+    let now = store(&view(&api).await, &cloud).clone();
+    assert_eq!(now["address"], shown["address"]);
+    let response = decide(&api, &cloud, true, &shown).await;
+    assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+    ts.stop().await;
+}
+
+/// Only the rows the administrator was shown are rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn columns_changed_since_the_check_are_not_repaired() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, _) = anchored(&backend).await;
+        let end = head(&ts).await;
+        let edit = |seq: i64| format!("UPDATE audit_events SET address = 'x' WHERE seq = {seq}");
+        let edited = "address = 'x'";
+        sql(&ts, edit(end)).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(kinds(&got), ["columns"], "[{name}] {got}");
+
+        // One more before the decision.
+        sql(&ts, edit(end - 1)).await;
+        let response = acknowledge(&api, &ids(&got), "r").await;
+        assert_eq!(
+            refused(response).await,
+            (409, "integrity_changed".into()),
+            "[{name}]"
+        );
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(count(&ts, edited).await, 2, "[{name}]");
+        assert_eq!(got["problems"][0]["count"], 2, "[{name}] {got}");
+
+        // And one between the decision and the repair.
+        accept_gap(&api, &got).await;
+        sql(&ts, edit(end - 2)).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(count(&ts, edited).await, 3, "[{name}]");
+        assert_eq!(got["problems"][0]["count"], 3, "[{name}] {got}");
+        accept_gap(&api, &got).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(count(&ts, edited).await, 0, "[{name}]");
+        assert_eq!(got["outcome"], "acknowledged", "[{name}] {got}");
+        ts.stop().await;
+    }
+}
+
+/// A server that was off for half a day has not seen a silent repository yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_time_the_server_was_off_is_not_silence() {
+    let (_minio, mut ts, _, _, proxy) = in_the_cloud().await;
+    ts.restart().await;
+    let api = ts.api().await;
+    let now = now_ms() + 13 * HOUR;
+    at(&ts, now);
+    let (arrived, release) = proxy.hold("GET", &[]);
+    let state = ts.state().clone();
+    let first = tokio::spawn(async move { anchor::tick(&state, now).await });
+    arrived.await.unwrap();
+    raise(&ts, now).await;
+    let shown = told(&api, "active").await;
+    assert!(shown.is_empty(), "{shown:?}");
+    release.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    raise(&ts, now).await;
+    assert!(told(&api, "active").await.is_empty());
+
+    // One that never ends is silence all the same.
+    ts.restart().await;
+    let api = ts.api().await;
+    ts.state().audit.hooks.store_wait_ms.store(200, SeqCst);
+    let (arrived, release) = proxy.hold("GET", &[]);
+    tick(&ts, now + 13 * HOUR).await;
+    arrived.await.unwrap();
+    raise(&ts, now + 13 * HOUR).await;
+    says(
+        &the_alert(&api).await,
+        &["has not taken or shown an anchor"],
+    );
+    drop(release);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_mismatch_closes_without_a_store() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let end = head(&ts).await;
+    sql(
+        &ts,
+        format!("DELETE FROM audit_events WHERE seq = {}", end - 1),
+    )
+    .await;
+    let got = check(&ts, &api, now_ms()).await;
+    raise(&ts, now_ms()).await;
+    assert_eq!(the_alert(&api).await["type"], "audit_log_mismatch");
+    decided(&api, &got, &a, false).await;
+    let got = check(&ts, &api, now_ms()).await;
+    raise(&ts, now_ms()).await;
+    assert_eq!(the_alert(&api).await["type"], "audit_log_mismatch");
+    accept_gap(&api, &got).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["reasons"], json!(["no_repository"]), "{got}");
+    raise(&ts, now_ms()).await;
+    assert!(told(&api, "active").await.is_empty());
+    ts.stop().await;
+}
+
+/// A value nobody can read concerns the repository it belongs to, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_value_spoils_only_its_store() {
+    let not_json = "location_json = 'not json'";
+    let wrong = [
+        ("location_json = x'00ff'", true),
+        ("location_json = CAST(x'ff' AS TEXT)", true),
+        ("backend = x'00ff'", true),
+        ("config_hash = 'text'", true),
+        ("format_repo_id = 7.5", true),
+        ("open_error = x'00ff'", true),
+        ("access_generation = 'x'", true),
+        ("id = x'00ff'", true),
+        ("id = CAST(x'ff' AS TEXT)", true),
+        // What the log does not go by.
+        ("name = x'00ff'", false),
+        ("guarantee_level = x'00ff'", false),
+        ("checks_json = x'00ff'", false),
+    ];
+    for backend in backends() {
+        // PostgreSQL keeps the types itself.
+        let typed = wrong.iter().filter(|_| matches!(backend, Backend::Sqlite));
+        for (edit, told_of) in std::iter::once(&(not_json, true)).chain(typed) {
+            let case = format!("{} {edit}", backend.name());
+            let (ts, api, a) = anchored(&backend).await;
+            let b = ts.create_local_repository("b").await;
+            tick(&ts, now_ms()).await;
+            check(&ts, &api, now_ms()).await;
+            let before = anchors(&ts, "b").len();
+            sql(
+                &ts,
+                format!("UPDATE repositories SET {edit} WHERE id = '{a}'"),
+            )
+            .await;
+            one_record(&ts).await;
+            let now = now_ms() + 2 * HOUR;
+            tick(&ts, now).await;
+            assert_eq!(anchors(&ts, "b").len(), before + 1, "[{case}]");
+            let got = check(&ts, &api, now).await;
+            assert_eq!(store(&got, &b)["state"], "confirmed", "[{case}] {got}");
+            let state = if *told_of {
+                "store_changed"
+            } else {
+                "confirmed"
+            };
+            assert_eq!(store(&got, &a)["state"], state, "[{case}] {got}");
+            raise(&ts, now).await;
+            let alerts = told(&api, "active").await;
+            let named = alerts
+                .iter()
+                .any(|alert| alert["title"] == "The audit log is not confirmed: a");
+            assert_eq!(named, *told_of, "[{case}] {alerts:?}");
+
+            // Not one that nobody could close.
+            let changed = got["stores"].as_array().unwrap().iter();
+            for store in changed.filter(|s| s["state"] == "store_changed") {
+                decided(&api, &got, store["id"].as_str().unwrap(), false).await;
+            }
+            raise(&ts, now).await;
+            let left = told(&api, "active").await;
+            assert!(left.is_empty(), "[{case}] {left:?}");
+            ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_that_cannot_be_read_is_told() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, _) = anchored(&backend).await;
+        check(&ts, &api, now_ms()).await;
+        let rename =
+            |from: &str, to: &str| format!("ALTER TABLE repositories RENAME COLUMN {from} TO {to}");
+        sql(&ts, rename("master_secret_id", "away")).await;
+        raise(&ts, now_ms()).await;
+        assert!(told(&api, "active").await.is_empty(), "[{name}]");
+        raise(&ts, now_ms()).await;
+        let alert = the_alert(&api).await;
+        assert_eq!(alert["title"], "The audit log is not confirmed", "[{name}]");
+        says(&alert, &["could not be read twice in a row", "server log"]);
+        sql(&ts, rename("away", "master_secret_id")).await;
+        raise(&ts, now_ms()).await;
+        assert!(told(&api, "active").await.is_empty(), "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deciding_about_the_log_needs_the_csrf_token() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let checks = integrity::checks(ts.state());
+    let bodies = [
+        (CHECK, json!({})),
+        (ACKNOWLEDGE, json!({ "problems": ["00"], "reason": "r" })),
+        (STORES, json!({ "store": a, "use": false, "reason": "r" })),
+    ];
+    for (path, body) in bodies {
+        for token in [None, Some("wrong")] {
+            let mut request = reqwest::Client::new()
+                .post(format!("{}{path}", ts.rest_url()))
+                .header("cookie", api.cookie())
+                .json(&body);
+            if let Some(token) = token {
+                request = request.header("x-csrf-token", token);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(refused(response).await, (403, "csrf".into()), "{path}");
+        }
+    }
+    assert!(stores::current(ts.state()).stores[&a].used);
+    assert_eq!(integrity::checks(ts.state()), checks);
     ts.stop().await;
 }

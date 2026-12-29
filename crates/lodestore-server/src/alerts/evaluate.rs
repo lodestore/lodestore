@@ -420,6 +420,16 @@ fn audit_alert(kind: AlertType, key: String, severity: Severity, said: String) -
     }
 }
 
+/// The state of the audit log could not be read, more than once.
+pub fn audit_unread() -> Candidate {
+    audit_alert(
+        AlertType::AuditLogUnconfirmed,
+        AUDIT_SERVER_KEY.into(),
+        Severity::Warning,
+        text::audit_unread(),
+    )
+}
+
 fn audit_candidates(watch: &Watch, out: &mut Vec<Candidate>) {
     if watch.log.outcome == IntegrityOutcome::Mismatch {
         out.push(audit_alert(
@@ -469,7 +479,8 @@ fn audit_candidates(watch: &Watch, out: &mut Vec<Candidate>) {
 }
 
 /// The alerts of the audit log that `watch` does not show to be over: a
-/// mismatch ends with a log that is confirmed, a repository's alert when it
+/// mismatch ends with a log that is confirmed, or a check that found nothing
+/// open where no repository is left to confirm it, a repository's alert when it
 /// confirms the log again or is no longer used, the server's when a check ends
 /// well.
 pub fn audit_held(watch: &Watch) -> HashSet<String> {
@@ -477,11 +488,13 @@ pub fn audit_held(watch: &Watch) -> HashSet<String> {
         .filter(|s| s.state.as_deref() != Some("confirmed"))
         .map(|s| audit_store_key(&s.id))
         .collect();
-    if !confirms_log(watch) {
+    let failed = watch.log.checked_at.is_none() || watch.failures > 0;
+    let used = in_use(watch).next().is_some();
+    let closed = !used && !failed && watch.log.problems.is_empty() && !watch.log.overflow;
+    if !confirms_log(watch) && !closed {
         held.insert(AUDIT_MISMATCH_KEY.into());
     }
-    let failed = watch.log.checked_at.is_none() || watch.failures > 0;
-    if failed && in_use(watch).next().is_some() {
+    if failed && used {
         held.insert(AUDIT_SERVER_KEY.into());
     }
     held

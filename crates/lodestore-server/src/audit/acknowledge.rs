@@ -48,6 +48,15 @@ pub async fn gap(
 ) -> Result<(), ApiError> {
     let failed = |error: sqlx::Error| audit::unavailable(ACKNOWLEDGE_GAP, &error);
     let name = name_of(&actor);
+    let has_columns = |read: &Read| {
+        let problems = &read.report.problems;
+        problems.iter().any(|p| p.kind == ProblemKind::Columns)
+    };
+    // Before anything is locked: this reads the whole log.
+    let differ = match integrity::last_read(state) {
+        Some(read) if has_columns(&read) => Some(integrity::columns(state).await?),
+        _ => None,
+    };
     let mut memory = stores::change(state).await;
     if memory.lost || memory.keys().is_empty() {
         return Err(ApiError::ConflictCode(
@@ -66,6 +75,9 @@ pub async fn gap(
         .map(|p| data_encoding::HEXLOWER.encode(&p.id))
         .collect();
     if shown.is_empty() || shown != problems.iter().cloned().collect() {
+        return Err(changed(state));
+    }
+    if has_columns(&read) && differ != Some(read.tail.columns) {
         return Err(changed(state));
     }
 
@@ -131,9 +143,8 @@ pub async fn gap(
         })?;
     state.audit.retention.clear();
     let closed = accepted.iter().map(|p| p.id).collect();
-    let columns = accepted.iter().any(|p| p.kind == ProblemKind::Columns);
-    let upto = columns.then_some(read.tail.head);
-    integrity::decided(state, None, &closed, taken, upto);
+    let repair = has_columns(&read).then_some((read.tail.head, read.tail.columns));
+    integrity::decided(state, None, &closed, taken, repair);
     let said = format!("Acknowledged by {name}. Reason: {reason}");
     alerts::closed_by(state, AUDIT_MISMATCH_KEY, &said).await;
     Ok(())
@@ -258,14 +269,14 @@ async fn unchanged(conn: &mut AnyConnection, read: &Read) -> sqlx::Result<Option
 }
 
 /// Accepts the repository `id` as the database names it now, or stops using it.
-/// `address` is where the administrator saw it to be.
+/// `place` is the one the administrator was shown.
 pub async fn store(
     state: &AppState,
     actor: Actor,
     id: &str,
     accept: bool,
     reason: &str,
-    address: Option<&str>,
+    place: Option<&str>,
 ) -> Result<(), ApiError> {
     let failed = |error: sqlx::Error| audit::unavailable(CHANGE_STORE, &error);
     // Opened before anything is locked: a repository may be slow to answer.
@@ -284,8 +295,7 @@ pub async fn store(
             "The repository changed again. Look at its address once more.".into(),
         )
     };
-    let shown = integrity::seen_address(store);
-    if address.unwrap_or_default() != shown.as_deref().unwrap_or_default() {
+    if place != integrity::place_id(store).as_deref() {
         return Err(moved());
     }
     let found = match found {

@@ -772,8 +772,8 @@ pub struct DecideStore {
     pub accept: bool,
     /// Up to 500 characters, kept in the log.
     pub reason: String,
-    /// The new address as the result shows it; none if it shows none.
-    pub address: Option<String>,
+    /// The `place` the result shows for it; none if it shows none.
+    pub place: Option<String>,
 }
 
 fn reason(text: &str) -> Result<&str, ApiError> {
@@ -834,7 +834,7 @@ async fn acknowledge_gap(
         (status = 401, description = "Not signed in", body = ErrorBody),
         (status = 403, description = "`forbidden`, `csrf` or `step_up_required`", body = ErrorBody),
         (status = 404, description = "No such repository", body = ErrorBody),
-        (status = 409, description = "`integrity_changed`: the address is not the one the result shows", body = ErrorBody),
+        (status = 409, description = "`integrity_changed`: `place` is not the one the result shows", body = ErrorBody),
         (status = 422, description = "No reason, or `repository_unavailable`: it can't be accepted", body = ErrorBody),
         (status = 503, description = "`audit_unavailable`", body = ErrorBody),
     )
@@ -853,7 +853,7 @@ async fn decide_store(
         &input.store,
         input.accept,
         reason(&input.reason)?,
-        input.address.as_deref(),
+        input.place.as_deref(),
     )
     .await?;
     Ok(Json(integrity::current(&state).await?))
