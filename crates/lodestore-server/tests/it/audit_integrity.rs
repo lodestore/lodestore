@@ -2417,9 +2417,10 @@ async fn expiry_waits_for_the_end_of_a_check() {
         let running = tokio::spawn(async move { integrity::check(&state, due).await });
         listed_past(&ts, before).await;
         let state = ts.state().clone();
-        let expiring = tokio::spawn(async move {
-            lodestore_server::audit::retention::expire(&state, due).await
-        });
+        let expiring =
+            tokio::spawn(
+                async move { lodestore_server::audit::retention::expire(&state, due).await },
+            );
         let ended = || async { expiring.is_finished() };
         let limit = std::time::Duration::from_secs(2);
         assert!(
@@ -3703,5 +3704,146 @@ async fn restarts_do_not_hide_a_silent_store() {
     let last = the_alert(&api).await;
     assert_eq!(Some(last["id"].clone()), alert);
     assert_eq!(events_of(&ts, &last).await, ["firing"]);
+    ts.stop().await;
+}
+
+/// Whatever keeps the checks from reading the repository, the anchor that is
+/// gone is not forgotten and no other takes its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_anchor_waits_for_a_check_that_reads_its_store() {
+    for edited in [false, true] {
+        for how in ["unreachable", "crowded", "failed"] {
+            let (mut ts, mut api, a) = anchored(&Backend::Sqlite).await;
+            for hours in [2, 4] {
+                one_record(&ts).await;
+                tick(&ts, now_ms() + hours * HOUR).await;
+            }
+            assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+            let lost = head(&ts).await;
+            std::fs::remove_file(&lock_files(&ts, "a")[2]).unwrap();
+            if edited {
+                rewrite(&ts, lost).await;
+            }
+            let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+            let start = now_ms() + 6 * HOUR;
+            for round in 0..4 {
+                let now = start + round * 2 * HOUR;
+                one_record(&ts).await;
+                tick(&ts, now).await;
+                let end = head(&ts).await;
+                match how {
+                    "unreachable" => std::fs::rename(&root, &away).unwrap(),
+                    "crowded" => ts.state().audit.hooks.name_limit.store(1, SeqCst),
+                    _ => {
+                        let edit = "UPDATE audit_events SET seq = 'x' WHERE seq =";
+                        sql(&ts, format!("{edit} {end}")).await;
+                    }
+                }
+                let got = check(&ts, &api, now).await;
+                assert_ne!(got["outcome"], "ok", "[{edited} {how} {round}] {got}");
+                match how {
+                    "unreachable" => std::fs::rename(&away, &root).unwrap(),
+                    "crowded" => ts.state().audit.hooks.name_limit.store(0, SeqCst),
+                    _ => {
+                        let edit = format!("UPDATE audit_events SET seq = {end}");
+                        sql(&ts, format!("{edit} WHERE seq = 'x'")).await;
+                    }
+                }
+                tick(&ts, now + MINUTE).await;
+                let files = lock_files(&ts, "a").len();
+                assert_eq!(files, 2, "[{edited} {how} {round}]");
+                if round == 1 {
+                    ts.restart().await;
+                    api = ts.api().await;
+                }
+            }
+            assert!(anchor::status(ts.state(), &a).behind, "[{edited} {how}]");
+
+            let mut now = start + 9 * HOUR;
+            let mut got = Value::Null;
+            for round in 0..3 {
+                got = check(&ts, &api, now).await;
+                assert_eq!(got["outcome"], "mismatch", "[{edited} {how} {round}] {got}");
+                assert!(kinds(&got).contains(&"anchor_gone"), "{got}");
+                assert_eq!(kinds(&got).contains(&"changed"), edited, "{got}");
+                now += 2 * HOUR;
+                one_record(&ts).await;
+                tick(&ts, now).await;
+                tick(&ts, now + MINUTE).await;
+            }
+            // Known to a check, the loss no longer keeps new anchors away.
+            assert!(lock_files(&ts, "a").len() > 2, "[{edited} {how}]");
+            accept_gap(&api, &got).await;
+            tick(&ts, now + 2 * HOUR).await;
+            let got = check(&ts, &api, now + 2 * HOUR).await;
+            assert_eq!(got["outcome"], "acknowledged", "[{edited} {how}] {got}");
+            ts.stop().await;
+        }
+    }
+}
+
+/// An anchor that only looked to be gone, for as long as the repository was
+/// not all there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_back_from_an_outage_recovers_by_itself() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let start = now_ms();
+    a_pass(&ts, start + 2 * MINUTE).await;
+    let locks = ts.local_repo_root("a").join("locks");
+    let hidden = ts.local_repo_root("a").join("hidden");
+    let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+    std::fs::rename(&locks, &hidden).unwrap();
+    std::fs::create_dir(&locks).unwrap();
+    one_record(&ts).await;
+    tick(&ts, start + 2 * HOUR).await;
+    std::fs::rename(&root, &away).unwrap();
+    integrity::step(ts.state(), start + 2 * HOUR).await;
+    assert_eq!(store(&view(&api).await, &a)["state"], "unreachable");
+    raise(&ts, start + 2 * HOUR).await;
+    std::fs::rename(&away, &root).unwrap();
+    std::fs::remove_dir(&locks).unwrap();
+    std::fs::rename(&hidden, &locks).unwrap();
+
+    for minute in 1..=70 {
+        a_pass(&ts, start + 2 * HOUR + minute * MINUTE).await;
+    }
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+    assert_eq!(lock_files(&ts, "a").len(), 2);
+    for state in ["active", "resolved"] {
+        assert!(told(&api, state).await.is_empty(), "{state}");
+    }
+    ts.stop().await;
+}
+
+/// The versions of a bucket still show it, so nothing is lost with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hidden_last_anchor_does_not_stop_the_next() {
+    let minio = MinioServer::start().await;
+    minio.create_locked_bucket("audit").await;
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let cloud = cloud_repository(&ts, &minio, minio.endpoint()).await;
+    one_record(&ts).await;
+    let start = now_ms();
+    tick(&ts, start).await;
+    let opened = stores::open(ts.state(), &cloud).await.ok().unwrap();
+    let placed = |ts: &TestServer| stores::current(ts.state()).stores[&cloud].placed.unwrap();
+    let first = placed(&ts);
+    let key = first.key(opened.keys.k_srv(), opened.keys.repo_id());
+    let swept = lodestore_format::gc::sweep::sweep_object(&opened.store, &key.unwrap(), 0).await;
+    assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+    one_record(&ts).await;
+    let later = start + 2 * HOUR;
+    tick(&ts, later).await;
+    assert_eq!(placed(&ts), first);
+    let got = check(&ts, &api, later).await;
+    assert_eq!(got["problems"], json!([]), "{got}");
+    assert_eq!(store(&got, &cloud)["hidden"], 1, "{got}");
+    tick(&ts, later + MINUTE).await;
+    assert_ne!(placed(&ts), first);
+    let got = check(&ts, &api, later + MINUTE).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
     ts.stop().await;
 }

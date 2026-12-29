@@ -52,9 +52,9 @@ struct Slot {
     error: Option<String>,
     /// The head no name could be made for: a new one ends the pause.
     unnamed: Option<Head>,
-    /// The last anchor was not there: the number of checks there were then. The
-    /// next one is put after another check.
-    missing: Option<u64>,
+    /// The last anchor, if it was not there. No other is put until a check has
+    /// read the whole repository without it.
+    missing: Option<Anchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,10 +238,8 @@ fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
         slot.placed = known.placed.map(|p| past(p.created));
         slot.looked = slot.looked.or(slot.placed);
     }
-    let recovering = match slot.missing {
-        Some(checks) if integrity::checks(state) <= checks => return None,
-        missing => missing.is_some(),
-    };
+    let missing = slot.missing.filter(|m| known.placed == Some(*m));
+    let recovering = missing.is_some_and(|m| integrity::absent(state, id, &m));
     let renamed = slot.unnamed.as_ref().is_some_and(|head| *head != end.head);
     if mono < slot.retry && !renamed {
         return None;
@@ -251,7 +249,10 @@ fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
             .is_none_or(|a| (p.log, p.seq, p.hash) != (a.log, a.seq, a.hash))
     });
     let older = |time: Option<i64>| time.is_none_or(|t| mono.saturating_sub(t) >= EVERY_MS);
-    let put = recovering || changed && (known.placed.is_none() || older(slot.placed));
+    // One that is missing is looked for before another is put.
+    let look_again = missing.is_none() || older(slot.looked);
+    let due = changed && look_again && (known.placed.is_none() || older(slot.placed));
+    let put = recovering || due;
     let look = known
         .placed
         .filter(|_| !recovering && (put || older(slot.looked)));
@@ -262,7 +263,7 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
     let Some(plan) = plan(&state, &id, &end, now) else {
         return;
     };
-    let put = plan.put;
+    let (look, put) = (plan.look, plan.put);
     let first = stores::current(&state)
         .stores
         .get(&id)
@@ -277,15 +278,16 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
             Ok(Done::Answered) => {
                 // A check that did not see this repository is to be run again, and
                 // the first anchor of a new one is to be checked.
-                let back = slot.failures > 0 && !integrity::confirmed(&state, &id);
+                let away = slot.failures > 0 || slot.missing.is_some();
+                let back = away && !integrity::confirmed(&state, &id);
                 let first = put && first;
                 if back || first {
                     state.audit.want_check();
                 }
                 (slot.alive, slot.looked) = (Some(mono), Some(mono));
-                slot.answered = true;
+                (slot.answered, slot.missing) = (true, None);
                 if let Some(anchor) = placed {
-                    (slot.placed, slot.missing) = (Some(mono), None);
+                    slot.placed = Some(mono);
                     let put = &state.audit.anchors.put;
                     put.lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -294,7 +296,8 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
                 (slot.failures, slot.retry, slot.error, slot.unnamed) = (0, 0, None, None);
             }
             Ok(Done::Gone) => {
-                slot.missing = Some(integrity::checks(&state));
+                (slot.missing, slot.looked) = (look, Some(mono));
+                (slot.failures, slot.retry, slot.error) = (0, 0, None);
                 state.audit.want_check();
             }
             Err(failed) => {

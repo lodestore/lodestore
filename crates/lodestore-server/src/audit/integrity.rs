@@ -159,6 +159,9 @@ struct StoreRead {
     /// The latest anchor of the log that is there.
     latest: Option<Anchor>,
     gone: Vec<Anchor>,
+    /// The remembered anchors that a whole list does not have: those of `gone`,
+    /// and those that a hidden or a later one accounts for.
+    absent: Vec<Anchor>,
     /// What was listed, until it has been tidied.
     set: Option<AnchorSet>,
 }
@@ -350,6 +353,14 @@ pub(super) fn decided(
 /// How many checks have ended.
 pub fn checks(state: &AppState) -> u64 {
     state.audit.integrity.schedule().checks
+}
+
+/// Whether the last check that could be done read the whole repository and
+/// `anchor` was not there.
+pub(super) fn absent(state: &AppState, id: &str, anchor: &Anchor) -> bool {
+    let read = last_read(state);
+    read.and_then(|read| Some(read.stores.get(id)?.absent.contains(anchor)))
+        .unwrap_or(false)
 }
 
 /// Whether the last check confirmed the log with this repository.
@@ -770,7 +781,10 @@ async fn read_store(state: AppState, id: String, known: Known, log: Id, now: i64
     let scanned = progress.scanned.load(Ordering::Relaxed);
     let strangers = progress.other.load(Ordering::Relaxed);
     let mut read = match all {
-        Ok(Ok((set, gone))) => seen(set, gone, log, now),
+        Ok(Ok((set, gone, absent))) => StoreRead {
+            absent,
+            ..seen(set, gone, log, now)
+        },
         Ok(Err(OpenError::Differs(_))) => unread(Reason::StoreChanged, String::new()),
         Ok(Err(OpenError::Failed(error))) => unread(Reason::Unreachable, format!("{error:#}")),
         Err(_) if scanned > 0 => unread(Reason::Partial, unfinished(scanned, strangers)),
@@ -791,13 +805,14 @@ fn unfinished(scanned: u64, strangers: u64) -> String {
     }
 }
 
-/// The anchors of a repository, and those the server put there that are gone.
+/// The anchors of a repository, those the server put there that are gone, and
+/// all of those that are not there.
 async fn list_anchors(
     state: &AppState,
     id: &str,
     known: &Known,
     progress: &Progress,
-) -> Result<(AnchorSet, Vec<Anchor>), OpenError> {
+) -> Result<(AnchorSet, Vec<Anchor>, Vec<Anchor>), OpenError> {
     let failed = |error: lodestore_format::Error| OpenError::Failed(error.into());
     let _busy = state.audit.anchors.busy(id).lock_owned().await;
     let opened = stores::open(state, id).await?;
@@ -806,7 +821,7 @@ async fn list_anchors(
     let set = read_anchors(&opened.store, k_srv, repo_id, limit, progress)
         .await
         .map_err(failed)?;
-    let mut gone = Vec::new();
+    let (mut gone, mut absent) = (Vec::new(), Vec::new());
     // Only a whole list can say that something is not in it.
     if !set.truncated && set.versions != Versions::Refused {
         let mut points: Vec<Anchor> = [known.placed, known.matched]
@@ -821,6 +836,9 @@ async fn list_anchors(
                 *a == point || a.log == point.log && (a.created, a.seq) > (point.created, point.seq)
             });
             if accounted {
+                if !set.live.contains(&point) {
+                    absent.push(point);
+                }
                 continue;
             }
             let key = point.key(k_srv, repo_id).map_err(failed)?;
@@ -830,10 +848,11 @@ async fn list_anchors(
                 .is_none()
             {
                 gone.push(point);
+                absent.push(point);
             }
         }
     }
-    Ok((set, gone))
+    Ok((set, gone, absent))
 }
 
 fn seen(set: AnchorSet, gone: Vec<Anchor>, log: Id, now: i64) -> StoreRead {
