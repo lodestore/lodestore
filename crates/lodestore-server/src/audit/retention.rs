@@ -169,14 +169,14 @@ impl Retention {
     pub fn problem(&self) -> Option<String> {
         self.blocked().map(|(_, problem)| problem).or_else(|| {
             self.failed.load(Ordering::Relaxed).then(|| {
-                "The last pass failed, so nothing was deleted. The log of the server says why."
-                    .into()
+                "The last pass failed before it was done. The log of the server says why.".into()
             })
         })
     }
 
     /// Milliseconds on a clock that nobody sets. It may stand still while the
-    /// machine sleeps, which only puts a deletion off.
+    /// machine sleeps, which only puts a deletion off: for good on a machine that
+    /// sleeps more than an hour every day.
     fn monotonic_ms(&self) -> i64 {
         static START: LazyLock<Instant> = LazyLock::new(Instant::now);
         let passed = i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX);
@@ -427,13 +427,13 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
     let noted: Option<i64> = head.try_get("expire_noted_at")?;
     // A day on the wall clock is no day if somebody set the clock forward.
     let stepped = retention.stepped(now);
-    if stepped {
-        retention.anchor(now);
-    }
     let Some(expired) = expirable(&mut conn, cutoff, now).await? else {
         // What a wrong clock noted does not count once it is right again.
         if mark.is_some() {
             note(&mut conn, None).await?;
+        }
+        if stepped {
+            retention.anchor(now);
         }
         return Ok(None);
     };

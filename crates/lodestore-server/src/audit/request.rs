@@ -542,7 +542,7 @@ pub async fn begin(
 /// too late, after the request was refused, is closed as `failed`.
 async fn write_intent(state: AppState, entry: Entry, number: oneshot::Sender<sqlx::Result<i64>>) {
     let written = async {
-        let mut tx = state.db.begin_write().await?;
+        let mut tx = log::begin(&state).await?;
         let event = log::append(&mut tx, entry).await?;
         if number.is_closed() {
             return Ok(None);

@@ -1,7 +1,8 @@
 //! What the server deletes on its own, recorded before it starts: one record
 //! for a pass that forgets snapshots, with three numbers as its outcome. A
-//! delete the storage did not answer for counts as `uncertain`, so `done` means
-//! that everything the record names is gone.
+//! delete the storage did not answer for counts as `uncertain`. The intent names
+//! what was planned; what the pass then left alone is only missing from the
+//! outcome's own list.
 //!
 //! A pass lives in a task local: a task it spawns does not see it.
 
@@ -183,7 +184,7 @@ async fn record_sweep(
     if hidden_only {
         details.insert("hidden_only".into(), true.into());
     }
-    let mut tx = state.db.begin_write().await?;
+    let mut tx = log::begin(state).await?;
     // the head first: a second writer waits here and then finds the record
     sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
         .execute(&mut *tx)

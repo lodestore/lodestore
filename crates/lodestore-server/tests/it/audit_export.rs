@@ -1703,6 +1703,28 @@ async fn two_steps_of_the_clock_delete_nothing() {
     ts.stop().await;
 }
 
+/// A step of the clock is not forgotten when it cannot be noted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_that_was_not_noted_still_counts() {
+    let (ts, _) = sealing_server(&Backend::Sqlite).await;
+    for days in [200, 100, 1] {
+        aged(&ts, days, 1).await;
+    }
+    let now = now_ms();
+    for step in [0, 300 * DAY] {
+        retention::expire(ts.state(), now + step).await.unwrap();
+    }
+    let refuse = "CREATE TRIGGER refuse BEFORE UPDATE OF expire_seq ON audit_head \
+                  BEGIN SELECT RAISE(ABORT, 'no'); END";
+    sql(&ts, refuse).await;
+    let second = now + 301 * DAY + 1_000;
+    retention::expire(ts.state(), second).await.unwrap_err();
+    sql(&ts, "DROP TRIGGER refuse").await;
+    wrong_clock(&ts, second + 1_000).await;
+    assert_eq!(numbers(&ts).await, [1, 2, 3]);
+    ts.stop().await;
+}
+
 /// SQLite takes a value of any type into any column.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_value_of_the_wrong_type_stops_the_deletion() {

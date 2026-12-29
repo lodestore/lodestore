@@ -1050,6 +1050,16 @@ async fn a_pass_does_not_wait_for_a_stuck_log() {
         assert!(matches!(answer, Ok(Err(_))), "[{name}] {answer:?}");
         let manifest = ts.local_repo_root("main").join("snapshots").join(&ids[0]);
         assert!(manifest.exists(), "[{name}]");
+
+        // Nor do the passes after it keep a connection each.
+        for _ in 0..12 {
+            let forget = forget_snapshot(ts.state(), &repo, &ids[0]);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), forget).await;
+        }
+        let pool = &ts.state().db.pool;
+        let read = sqlx::query("SELECT 1").fetch_one(pool);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
+        assert!(matches!(read, Ok(Ok(_))), "[{name}] no connection is left");
         stuck.rollback().await.unwrap();
         ts.stop().await;
     }

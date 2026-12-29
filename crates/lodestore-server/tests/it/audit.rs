@@ -2227,6 +2227,38 @@ async fn a_session_ended_by_wrong_passwords_is_recorded() {
     }
 }
 
+/// Guesses under way when the session ends do not end it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_session_ends_once() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, trusting_proxy).await;
+        let user = ts.user("vic", "viewer").await;
+        let url = format!("{}/api/v1/account/password", ts.rest_url());
+        let client = reqwest::Client::new();
+        let body = json!({ "current_password": "not it at all!", "new_password": PASSWORD });
+        let guesses: Vec<_> = (1..=16)
+            .map(|n| {
+                let request = client.post(&url).header("cookie", user.cookie());
+                let request = request.header("x-csrf-token", user.csrf()).json(&body);
+                tokio::spawn(
+                    request
+                        .header("x-forwarded-for", format!("203.0.{n}.1"))
+                        .send(),
+                )
+            })
+            .collect();
+        for guess in guesses {
+            guess.await.unwrap().unwrap();
+        }
+        wait_events(&ts, "account.change_password", 2).await;
+        refusals::flush_due(ts.state(), now_ms() + 7_200_000).await;
+        let ended = "SELECT COUNT(*) FROM audit_events WHERE body LIKE '%session_ended%'";
+        assert_eq!(number(&ts, ended).await, 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
 fn policies(prefix: &str, count: usize) -> Value {
     let docs: Vec<String> = (0..count)
         .map(|n| {

@@ -711,16 +711,17 @@ async fn live_session(
 }
 
 /// Counts a wrong password typed under a live session and ends that session
-/// on the fifth in a row, so a stolen cookie cannot keep guessing.
+/// on the fifth in a row, so a stolen cookie cannot keep guessing. Returns
+/// whether this one ended it.
 async fn session_password_failed(state: &AppState, session: &[u8]) -> Result<bool, sqlx::Error> {
-    let ended = state.auth.limits.step_up_failed(session);
-    if ended {
-        sqlx::query("DELETE FROM sessions WHERE id_hash = $1")
-            .bind(session)
-            .execute(&state.db.pool)
-            .await?;
+    if !state.auth.limits.step_up_failed(session) {
+        return Ok(false);
     }
-    Ok(ended)
+    let gone = sqlx::query("DELETE FROM sessions WHERE id_hash = $1")
+        .bind(session)
+        .execute(&state.db.pool)
+        .await?;
+    Ok(gone.rows_affected() > 0)
 }
 
 #[utoipa::path(

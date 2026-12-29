@@ -4,11 +4,11 @@
 
 use lodestore_format::audit::{MAX_SEALS, RECORD_VERSION, Record, RecordKind, seal};
 use serde_json::Value;
-use sqlx::{AnyConnection, Row};
+use sqlx::{Any, AnyConnection, Row, Transaction};
 
 use super::Entry;
 use super::seal::Keys;
-use crate::db::now_ms;
+use crate::db::{Dialect, now_ms};
 use crate::state::AppState;
 
 /// Appends `entry` to the chain and returns its number.
@@ -104,9 +104,24 @@ async fn insert(
     Ok(seq)
 }
 
+/// A transaction only for the log. On PostgreSQL it gives up on a lock, so that
+/// a stuck log does not keep a connection for each record that was abandoned.
+/// Later than whoever waits for the record, so that they answer first.
+pub(super) async fn begin(state: &AppState) -> sqlx::Result<Transaction<'static, Any>> {
+    let mut tx = state.db.begin_write().await?;
+    if state.db.dialect == Dialect::Postgres {
+        let limit = 2 * state.audit.intent_limit().as_millis();
+        let set = format!("SET LOCAL lock_timeout = {limit}");
+        sqlx::query(sqlx::AssertSqlSafe(set))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(tx)
+}
+
 /// `append` in a transaction of its own.
 pub async fn write(state: &AppState, entry: Entry) -> sqlx::Result<i64> {
-    let mut tx = state.db.begin_write().await?;
+    let mut tx = begin(state).await?;
     let seq = append(&mut tx, entry).await?;
     tx.commit().await?;
     Ok(seq)

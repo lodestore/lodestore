@@ -194,9 +194,12 @@ impl Permit {
                 retry_after_s: (FILL_MS / 1000.0) as u64,
             });
         }
-        levels
-            .hold(&self.accounts, extra, self.size, now)
-            .map_err(too_many)?;
+        if (levels.hold(&self.accounts, extra, self.size, now)).is_err() {
+            // The refused attempt is charged too, so there must be room for both.
+            let both = extra + HOLD_BYTES;
+            let wait = levels.hold(&self.accounts, both, self.size, now);
+            return Err(too_many(wait.err().unwrap_or(1)));
+        }
         self.held = bytes;
         self.charged = bytes;
         Ok(())
@@ -496,6 +499,41 @@ mod tests {
                 .hold(&[user], HOLD_BYTES, ACCOUNT_BYTES, 57_000)
                 .is_ok()
         );
+    }
+
+    /// A client that waits as long as it is told has room for the same change,
+    /// though the refused attempt was charged too.
+    #[test]
+    fn the_wait_covers_the_refused_attempt() {
+        let user = Account::Sessions("u".into());
+        let budget = Budget::default();
+        lock(&budget.levels).add(
+            &user,
+            -(ACCOUNT_BYTES as f64) / 2.0,
+            ACCOUNT_BYTES,
+            now_ms(),
+        );
+        let hold = |now| {
+            lock(&budget.levels).hold(std::slice::from_ref(&user), HOLD_BYTES, ACCOUNT_BYTES, now)
+        };
+        hold(now_ms()).unwrap();
+        let mut permit = Permit {
+            budget: budget.clone(),
+            accounts: vec![user.clone()],
+            size: ACCOUNT_BYTES,
+            held: HOLD_BYTES,
+            charged: HOLD_BYTES,
+            spent: 0,
+            exempt: false,
+            _alone: None,
+        };
+        let change = ACCOUNT_BYTES / 2 + 64 * 1024;
+        let Err(ApiError::TooManyRuns { retry_after_s, .. }) = permit.cover(change) else {
+            panic!("there was room");
+        };
+        drop(permit);
+        let later = now_ms() + retry_after_s as i64 * 1000;
+        assert!(left(&lock(&budget.levels), &user, later) >= change);
     }
 
     #[test]
