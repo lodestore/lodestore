@@ -284,7 +284,7 @@ This also meets honest files. A whole export or one by number ends at the record
 
 A file that ends after the last anchor of the repository it is checked against is `ok` with up to 2 hours of records that nothing confirms. An anchor beyond it that only another repository holds is not seen: `lode` reads one repository.
 
-Acknowledged anchors do not count as anchors beyond a file. After a gap that covers all of them is acknowledged, a made-up end of a file can be `acknowledged` until the next anchor is written, usually within the hour.
+Acknowledged anchors do not count as anchors beyond a file by number (`?after=`): after a restore the numbers of the log can stay below such an anchor for long, and an honest file would never be confirmed. The same holds in a period file for an acknowledged anchor made before its `to`. One made at `to` or later still counts, because the log did go on after that period, and the last line then has to be confirmed. The price is a window: after a gap that covers every anchor beyond the last line is acknowledged, a made-up end of a file can be `acknowledged`, never `ok`, until the next anchor is written, usually within the hour. That anchor is not acknowledged, so from then on the end has to be confirmed.
 
 ### Problems
 
