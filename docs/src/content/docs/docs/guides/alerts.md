@@ -148,11 +148,13 @@ The server has its own alert of this type when it lost its list of repositories,
 
 ### What to do when the log is not confirmed
 
+This version has no Audit log page in the web interface yet. Where an alert names that page, acknowledge a gap, accept a repository (`"use": true`) or stop using it (`"use": false`) through the [REST API](/docs/reference/api/#checking-the-log), which asks for the password of an administrator again.
+
 | What happened | What to do |
 |---|---|
-| A repository moved. | If you changed its address yourself, compare the old and the new address in the alert with what you set, then choose **Accept this address** on the Audit log page. If you did not, find out who edited the database. |
-| You no longer use a repository for the log, or it is disconnected. | Choose **Stop using it**. Backups to a repository that is only removed from the log go on. To use it again, accept it: the password and a reason, and the decision is recorded. |
-| A repository holds another key or other contents. | It cannot be accepted under the old name. Find out who edited the database or the bucket, then **Stop using it**. |
+| A repository moved. | If you changed its address yourself, compare the old and the new address in the alert with what you set, then accept it. If you did not, find out who edited the database. |
+| You no longer use a repository for the log, or it is disconnected. | Stop using it. Backups to a repository that is only removed from the log go on. To use it again, accept it: the password and a reason, and the decision is recorded. |
+| A repository holds another key or other contents. | It cannot be accepted under the old name. Find out who edited the database or the bucket, then stop using it. |
 | The server lost its list of repositories. | Accept or stop using every repository. Until the last decision, no gap can be acknowledged and no retention period set. |
 | It cannot be reached or listed. | Check the network and the credentials of the server. For `s3:ListBucketVersions`, allow the server to list versions. |
 | No recent anchor was taken or shown. | Check that the server can reach the repository and write to it, under `locks/` included. |
