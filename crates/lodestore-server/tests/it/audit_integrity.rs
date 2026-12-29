@@ -4194,3 +4194,30 @@ async fn a_state_that_cannot_be_read_is_told() {
         ts.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deciding_about_the_log_needs_the_csrf_token() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let checks = integrity::checks(ts.state());
+    let bodies = [
+        (CHECK, json!({})),
+        (ACKNOWLEDGE, json!({ "problems": ["00"], "reason": "r" })),
+        (STORES, json!({ "store": a, "use": false, "reason": "r" })),
+    ];
+    for (path, body) in bodies {
+        for token in [None, Some("wrong")] {
+            let mut request = reqwest::Client::new()
+                .post(format!("{}{path}", ts.rest_url()))
+                .header("cookie", api.cookie())
+                .json(&body);
+            if let Some(token) = token {
+                request = request.header("x-csrf-token", token);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(refused(response).await, (403, "csrf".into()), "{path}");
+        }
+    }
+    assert!(stores::current(ts.state()).stores[&a].used);
+    assert_eq!(integrity::checks(ts.state()), checks);
+    ts.stop().await;
+}
