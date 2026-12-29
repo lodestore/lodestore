@@ -701,15 +701,15 @@ async fn anchored_edge(
         }
     }
     for (id, known) in &memory.stores {
-        let held = [known.placed, known.matched].into_iter().flatten();
         let anchors = stores.entry(id.clone()).or_default();
-        anchors.extend(held.chain(known.former.iter().copied()));
+        anchors.extend(known.points());
     }
     let known: Vec<Anchor> = stores
         .values()
         .flatten()
         .copied()
-        .chain(memory.gone.iter().map(|gone| gone.anchor))
+        .chain(memory.gone.iter().map(|held| held.anchor))
+        .chain(memory.contrary.iter().map(|held| held.anchor))
         .chain(state.audit.anchors.puts())
         .filter(|anchor| anchor.log == log)
         .collect();

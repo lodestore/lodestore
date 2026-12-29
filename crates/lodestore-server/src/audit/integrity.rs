@@ -20,7 +20,7 @@ use sqlx::{AnyConnection, Row};
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
-use super::stores::{self, Known, Listed, Memory, OpenError, Place};
+use super::stores::{self, Held, Known, Listed, Memory, OpenError, Place};
 use super::{anchor, log, public_endpoint, retention, seal as seal_keys};
 use crate::alerts::model::UNCONFIRMED_AFTER;
 use crate::auth::random_token;
@@ -40,8 +40,6 @@ const BATCH_EVERY_MS: i64 = 10_000;
 const AT_ONCE: usize = 4;
 const CHASES: u32 = 6;
 const PAGE: i64 = 500;
-/// The most anchors remembered as gone until somebody acknowledges them.
-const MAX_GONE: usize = 1000;
 
 #[derive(Clone, Default)]
 pub struct Integrity {
@@ -145,6 +143,9 @@ pub(super) struct Read {
     shown_by: HashMap<Id, (String, i64)>,
     /// Service records in force that lack the seal of a repository.
     unsigned: Vec<i64>,
+    /// [`Memory::contrary`] and [`Memory::incomplete`] after this check.
+    contrary: Vec<Held>,
+    incomplete: bool,
 }
 
 /// What a check saw of one repository.
@@ -369,10 +370,13 @@ pub fn checks(state: &AppState) -> u64 {
 }
 
 /// Whether the last check that could be done read the whole repository and
-/// `anchor` was not there.
+/// `anchor` was not there, and the memory does not lose it to the next one.
 pub(super) fn absent(state: &AppState, id: &str, anchor: &Anchor) -> bool {
+    let gone = &stores::current(state).gone;
+    let room = gone.len() < state.audit.held_limit() || gone.iter().any(|h| h.anchor == *anchor);
     let read = last_read(state);
-    read.and_then(|read| Some(read.stores.get(id)?.absent.contains(anchor)))
+    room && read
+        .and_then(|read| Some(read.stores.get(id)?.absent.contains(anchor)))
         .unwrap_or(false)
 }
 
@@ -669,7 +673,7 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
         .values()
         .flat_map(|store| store.view.anchors.iter().copied())
         .chain(remembered)
-        .chain(memory.gone.iter().map(|gone| gone.anchor))
+        .chain(memory.gone.iter().map(|held| held.anchor))
         .collect();
 
     let mut conn = state.db.pool.acquire().await?;
@@ -689,11 +693,7 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
         .find(|a| a.seq == report.confirmed_to && report.confirms(a))
         .copied();
 
-    let forgiven: HashSet<Id> = report
-        .acknowledged
-        .iter()
-        .flat_map(|ack| ack.gap.points.iter().copied())
-        .collect();
+    let forgiven = forgiven_points(&report);
     let new_gone = read_stores
         .iter()
         .flat_map(|(id, store)| store.gone.iter().map(move |anchor| (id, anchor)));
@@ -701,15 +701,24 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
     let listed_anchors = read_stores
         .iter()
         .flat_map(|(id, store)| store.view.anchors.iter().map(move |a| (id, a)));
-    let held = memory.stores.iter().flat_map(|(id, known)| {
-        let points = [known.placed.as_ref(), known.matched.as_ref()];
-        points.into_iter().flatten().map(move |a| (id, a))
-    });
-    for (store, anchor) in listed_anchors.chain(held) {
+    let held = memory.contrary.iter().chain(&memory.gone);
+    let held = held.map(|held| (&held.store, held.anchor));
+    let known = memory.stores.iter();
+    let known = known.flat_map(|(id, known)| known.points().map(move |a| (id, a)));
+    let listed_anchors = listed_anchors.map(|(id, a)| (id, *a));
+    for (store, anchor) in listed_anchors.chain(held).chain(known) {
         shown_by
             .entry(anchor.point_id())
             .or_insert_with(|| (store.clone(), anchor.seq));
     }
+    let limit = state.audit.held_limit();
+    let (contrary, dropped) = contrary(&report, &points, &shown_by, &memory.contrary, limit);
+    // What found no room is seen again only where every repository is read, and
+    // not if its repository is no longer used.
+    let unread = memory.incomplete && read_stores.values().any(|s| s.view.state.is_some());
+    let unseen = unread || memory.incomplete && !dropped && !report.problems.is_empty();
+    report.overflow |= unread;
+    report.more |= unseen;
     let mut gone = HashSet::new();
     for (store, anchor) in memory
         .gone
@@ -733,6 +742,7 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
     let others = read_stores
         .values()
         .flat_map(|store| &store.view.anchors)
+        .chain(contrary.iter().map(|held| &held.anchor))
         .filter(|a| a.log == log && a.created >= started && !state.audit.anchors.put_here(a))
         .map(Anchor::point_id)
         .collect();
@@ -754,8 +764,59 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
         others,
         shown_by,
         unsigned,
+        contrary,
+        incomplete: dropped || unseen,
     };
     Ok(read)
+}
+
+fn forgiven_points(report: &Report) -> HashSet<Id> {
+    let gaps = report.acknowledged.iter().map(|ack| &ack.gap);
+    gaps.flat_map(|gap| gap.points.iter().copied()).collect()
+}
+
+/// The anchors that contradict the log, to be met by every check from now on:
+/// those of the problems in `report`, then those remembered `before` that the
+/// log does not match and nobody acknowledged, which may lie where it has no
+/// records now. At most `limit`; also says whether a problem lost one to that.
+fn contrary(
+    report: &Report,
+    points: &[Anchor],
+    shown_by: &HashMap<Id, (String, i64)>,
+    before: &[Held],
+    limit: usize,
+) -> (Vec<Held>, bool) {
+    let problems = &report.problems;
+    let open: HashSet<Id> = problems.iter().flat_map(|p| p.points.clone()).collect();
+    let mut logs: HashSet<Id> = problems.iter().flat_map(|p| p.logs.clone()).collect();
+    let gaps = report.acknowledged.iter().map(|ack| &ack.gap);
+    let forgiven_logs: HashSet<Id> = gaps.flat_map(|gap| gap.logs.iter().copied()).collect();
+    let forgiven = forgiven_points(report);
+
+    let mut held = Vec::new();
+    let mut seen = HashSet::new();
+    // The remembered ones first, so that one of another log stays the same.
+    for anchor in before.iter().map(|held| &held.anchor).chain(points) {
+        let point = anchor.point_id();
+        if (open.contains(&point) || logs.remove(&anchor.log)) && seen.insert(point) {
+            let store = shown_by.get(&point).map(|(store, _)| store.clone());
+            held.push(Held {
+                store: store.unwrap_or_default(),
+                anchor: *anchor,
+            });
+        }
+    }
+    let dropped = held.len() > limit;
+    let kept = before.iter().filter(|held| {
+        let point = held.anchor.point_id();
+        !seen.contains(&point)
+            && !report.confirms(&held.anchor)
+            && !forgiven.contains(&point)
+            && !forgiven_logs.contains(&held.anchor.log)
+    });
+    held.extend(kept.cloned());
+    held.truncate(limit);
+    (held, dropped)
 }
 
 /// Reads every repository the log uses, a few at a time, and notes the others.
@@ -1167,6 +1228,7 @@ async fn inspect(
 /// connected later has not sealed yet.
 async fn publish(state: &AppState, read: &Read, decisions: u64) -> anyhow::Result<()> {
     let confirmed = &read.report;
+    let limit = state.audit.held_limit();
     let listed = stores::list(state).await?;
     stores::update(state, |memory| {
         // Under the lock of the memory, which a decision holds while it counts.
@@ -1177,7 +1239,24 @@ async fn publish(state: &AppState, read: &Read, decisions: u64) -> anyhow::Resul
         if listed.iter().all(|s| memory.stores.contains_key(&s.id)) {
             memory.lost = false;
         }
+        memory.contrary.clone_from(&read.contrary);
+        memory.incomplete = read.incomplete;
+        let forgiven = forgiven_points(confirmed);
+        memory
+            .gone
+            .retain(|held| !forgiven.contains(&held.anchor.point_id()));
         for (id, store) in &read.stores {
+            for anchor in &store.gone {
+                if !forgiven.contains(&anchor.point_id())
+                    && !memory.gone.iter().any(|held| held.anchor == *anchor)
+                    && memory.gone.len() < limit
+                {
+                    memory.gone.push(Held {
+                        store: id.clone(),
+                        anchor: *anchor,
+                    });
+                }
+            }
             let Some(known) = memory.stores.get_mut(id) else {
                 continue;
             };
@@ -1199,19 +1278,6 @@ async fn publish(state: &AppState, read: &Read, decisions: u64) -> anyhow::Resul
                 && later(known.placed, &latest)
             {
                 known.placed = Some(latest);
-            }
-        }
-        for (store, anchor) in read
-            .stores
-            .iter()
-            .flat_map(|(id, s)| s.gone.iter().map(move |a| (id, a)))
-        {
-            let known = memory.gone.iter().any(|g| g.anchor == *anchor);
-            if !known && memory.gone.len() < MAX_GONE {
-                memory.gone.push(stores::Gone {
-                    store: store.clone(),
-                    anchor: *anchor,
-                });
             }
         }
     })
@@ -1253,7 +1319,7 @@ pub struct AuditIntegrity {
     pub problems: Vec<IntegrityProblem>,
     /// Not every break is listed.
     pub more: bool,
-    /// Too many breaks to remember: they cannot be acknowledged.
+    /// More is wrong than the server can remember: acknowledging does not end it.
     pub overflow: bool,
     pub acknowledged: Vec<IntegrityAcknowledgement>,
     pub stores: Vec<IntegrityStore>,
@@ -1611,7 +1677,10 @@ fn fill(answer: &mut AuditIntegrity, read: &Read) {
             let mut anchors = store.view.anchors.iter();
             anchors.any(|anchor| logs.contains(&anchor.log))
         });
-        held.map(|(id, _)| id.clone())
+        let kept = read.contrary.iter().find(|h| logs.contains(&h.anchor.log));
+        held.map(|(id, _)| id)
+            .or(kept.map(|held| &held.store))
+            .cloned()
     };
     answer.problems = report
         .problems

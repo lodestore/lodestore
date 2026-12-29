@@ -830,8 +830,9 @@ pub(super) async fn problem(
             "No repository with a key that opens is connected, so nothing is deleted."
         }
         (Err(Uncovered::Overflow), _) => {
-            "More than 100,000 breaks were found. They can't be acknowledged, so nothing is \
-             deleted from the audit log."
+            "More was found wrong than the server can remember: over 100,000 breaks, or over 5,000 \
+             anchors that don't match. Acknowledging does not end this, so nothing is deleted from \
+             the audit log."
         }
         (Err(Uncovered::Mismatch), _) => {
             "The audit log doesn't match its anchors, so nothing is deleted. Acknowledge the gap \

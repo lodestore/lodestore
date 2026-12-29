@@ -93,6 +93,8 @@ pub struct Hooks {
     /// records the server keeps.
     pub break_limit: std::sync::atomic::AtomicU64,
     pub kept_limit: std::sync::atomic::AtomicU64,
+    /// How many anchors of open problems the server remembers.
+    pub held_limit: std::sync::atomic::AtomicU64,
     /// Holds a check once it has listed the anchors, and counts those that have.
     pub check_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub listed: std::sync::atomic::AtomicU64,
@@ -233,6 +235,17 @@ impl AuditState {
         }
     }
 
+    fn held_limit(&self) -> usize {
+        match self
+            .hooks
+            .held_limit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => stores::MAX_HELD,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
     fn saw_gone(&self, gone: &tokio_util::sync::CancellationToken) {
         let last = self.hooks.last_gone.lock();
         *last.unwrap_or_else(PoisonError::into_inner) = Some(gone.clone());
@@ -299,6 +312,10 @@ impl AuditState {
 
     fn kept_limit(&self) -> usize {
         KEPT_LIMIT
+    }
+
+    fn held_limit(&self) -> usize {
+        stores::MAX_HELD
     }
 
     fn saw_gone(&self, _: &tokio_util::sync::CancellationToken) {}

@@ -382,8 +382,9 @@ pub fn audit_mismatch(log: &AuditIntegrity) -> String {
     let mut said = Vec::new();
     if log.overflow {
         said.push(
-            "More than 100,000 breaks were found. They can't be acknowledged, so nothing is \
-             deleted from the audit log."
+            "More was found wrong than the server can remember: over 100,000 breaks, or over 5,000 \
+             anchors that don't match. Acknowledging does not end this, so nothing is deleted from \
+             the audit log."
                 .to_string(),
         );
     }
@@ -1111,7 +1112,7 @@ mod audit_tests {
         // Breaks past what a check holds are told with nothing else left to show.
         let text = audit_mismatch(&log(Vec::new(), true));
         assert!(
-            text.starts_with("More than 100,000 breaks were found."),
+            text.starts_with("More was found wrong than the server can remember"),
             "{text}"
         );
     }
