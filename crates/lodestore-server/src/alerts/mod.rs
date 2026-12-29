@@ -6,12 +6,14 @@ pub mod reconcile;
 pub mod text;
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
+use crate::audit::integrity;
 use crate::catalog::pg_chain;
 use crate::db::now_ms;
 use crate::state::AppState;
@@ -33,7 +35,23 @@ pub async fn tick(state: &AppState, now_ms: i64) -> anyhow::Result<reconcile::Re
             "computing recovery windows failed"
         );
     }
-    let mut inputs = inputs::gather(state, now_ms).await?;
+    // What spoils the other alerts does not silence those of the audit log.
+    let (mut inputs, failed) = match inputs::gather(state, now_ms).await {
+        Ok(inputs) => (inputs, false),
+        Err(error) => {
+            tracing::warn!("reading what alerts are made of failed: {error:#}");
+            (inputs::Inputs::default(), true)
+        }
+    };
+    inputs.audit = integrity::watch(state)
+        .await
+        .inspect_err(|error| tracing::warn!("reading the state of the audit log failed: {error:#}"))
+        .ok();
+    let unread = match inputs.audit {
+        Some(_) => 0,
+        None => state.audit.unread.load(Ordering::SeqCst).saturating_add(1),
+    };
+    state.audit.unread.store(unread, Ordering::SeqCst);
     if let Err(error) = inputs::record_gone(state, &mut inputs.hosts, now_ms).await {
         tracing::warn!(
             error = format!("{error:#}"),
@@ -46,11 +64,15 @@ pub async fn tick(state: &AppState, now_ms: i64) -> anyhow::Result<reconcile::Re
             "recording unprotected guests failed"
         );
     }
-    let candidates = evaluate::evaluate(&inputs, now_ms, state.started_at_ms, &thresholds);
+    let mut candidates = evaluate::evaluate(&inputs, now_ms, state.started_at_ms, &thresholds);
+    if unread >= 2 {
+        candidates.push(evaluate::audit_unread());
+    }
     let unknown = reconcile::Unknown {
         server_cert: inputs.server_cert.is_none(),
         policies: inputs.unreadable_policies.iter().cloned().collect(),
         plugin_scopes: inputs.plugin_scopes.clone(),
+        unread: failed,
         audit_unread: inputs.audit.is_none(),
         audit: inputs
             .audit

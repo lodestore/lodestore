@@ -25,8 +25,9 @@ use super::{anchor, log, public_endpoint, retention, seal as seal_keys};
 use crate::alerts::model::UNCONFIRMED_AFTER;
 use crate::auth::random_token;
 use crate::db::now_ms;
+use crate::maintenance::gc::api::has_object_lock;
 use crate::repos::checks::redact_signatures;
-use crate::repos::db::list_repositories;
+use crate::repos::db::find_repository;
 use crate::state::AppState;
 
 pub const FIRST_CHECK_AFTER_MS: i64 = 60 * 1000;
@@ -1449,18 +1450,19 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
     let memory = stores::current(state);
     let mut listed = stores::list(state).await?;
     listed.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
-    let locks: HashMap<String, String> = list_repositories(state)
-        .await?
-        .into_iter()
-        .map(|repo| {
-            let lock = match &repo.checks_json {
-                None => "unknown",
-                Some(_) if crate::maintenance::gc::api::has_object_lock(&repo) => "on",
-                Some(_) => "off",
-            };
-            (repo.id, lock.to_string())
-        })
-        .collect();
+    let mut locks = HashMap::new();
+    for store in &listed {
+        let repo = match find_repository(state, &store.id).await {
+            Err(error) if !stores::database_failed(&error) => None,
+            found => found?,
+        };
+        let lock = match repo {
+            Some(repo) if has_object_lock(&repo) => "on",
+            Some(repo) if repo.checks_json.is_some() => "off",
+            _ => "unknown",
+        };
+        locks.insert(store.id.clone(), lock);
+    }
 
     let read = checked.as_ref().and_then(|checked| checked.read.as_ref());
     let at = checked.as_ref().map_or(0, |checked| checked.at);
@@ -1512,10 +1514,7 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
                 .map(|detail| redact_signatures(&detail)),
             anchor_at: last.map(|a| a.created),
             anchor_record: last.map(|a| a.seq),
-            object_lock: locks
-                .get(&store.id)
-                .cloned()
-                .unwrap_or_else(|| "unknown".into()),
+            object_lock: locks.get(&store.id).copied().unwrap_or("unknown").into(),
             versions: seen.and_then(|seen| seen.versions).map(|versions| {
                 match versions {
                     Versions::Read => "read",

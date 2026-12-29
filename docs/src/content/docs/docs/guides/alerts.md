@@ -144,7 +144,7 @@ Some of these are expected. After you restore the server database from a backup,
 - when it has not taken or shown an anchor for more than 12 hours;
 - when two checks an hour apart did not confirm the log from it.
 
-The server has its own alert of this type when it lost its list of repositories, when a check stalled, or when two checks in a row could not finish. While this keeps retention from deleting any record of the log, the text says so.
+The server has its own alert of this type when it lost its list of repositories, when a check stalled, when two checks in a row could not finish, or when the state of the log could not be read twice in a row. While this keeps retention from deleting any record of the log, the text says so.
 
 ### What to do when the log is not confirmed
 
@@ -160,7 +160,7 @@ This version has no Audit log page in the web interface yet. Where an alert name
 | No recent anchor was taken or shown. | Check that the server can reach the repository and write to it, under `locks/` included. |
 | Its anchors were made by a newer version. | Update the server. |
 | It has too many objects under `locks/audit-v1-`. | Revoke the key of the host that writes them, or connect another repository and stop using this one for the log. The server removes those names itself once the host stops, except under Object Lock. Other objects under `locks/` it does not touch: list them with your storage tool, for example `aws s3 ls s3://BUCKET/PREFIX/locks/`, and remove what does not belong there. |
-| A check stalled or could not finish. | Read the error in the server log; after a stall, restart the server. |
+| A check stalled or could not finish, or the state of the log could not be read. | Read the error in the server log; after a stall, restart the server. |
 | Another copy of the server writes to the bucket. | Stop the extra one, then acknowledge once. |
 
 Nothing is deleted from the log while it is not confirmed, so the database grows by the records written meanwhile. To end that: fix the repository, connect another one, stop using this one for the log, or give up cleaning the log.

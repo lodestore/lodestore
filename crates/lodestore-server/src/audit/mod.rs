@@ -21,7 +21,7 @@ pub mod stores;
 pub mod worker;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,8 @@ pub struct AuditState {
     pub integrity: integrity::Integrity,
     /// Somebody asked for a check of the log.
     check_wanted: Arc<AtomicBool>,
+    /// How many passes of the alerts in a row could not read the state of the log.
+    pub unread: Arc<AtomicU32>,
     #[cfg(feature = "test-hooks")]
     pub hooks: Arc<Hooks>,
 }

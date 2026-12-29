@@ -420,6 +420,16 @@ fn audit_alert(kind: AlertType, key: String, severity: Severity, said: String) -
     }
 }
 
+/// The state of the audit log could not be read, more than once.
+pub fn audit_unread() -> Candidate {
+    audit_alert(
+        AlertType::AuditLogUnconfirmed,
+        AUDIT_SERVER_KEY.into(),
+        Severity::Warning,
+        text::audit_unread(),
+    )
+}
+
 fn audit_candidates(watch: &Watch, out: &mut Vec<Candidate>) {
     if watch.log.outcome == IntegrityOutcome::Mismatch {
         out.push(audit_alert(

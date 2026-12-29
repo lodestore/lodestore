@@ -568,6 +568,14 @@ pub fn audit_server(log: &AuditIntegrity, lost: bool, blocked: bool) -> String {
     said
 }
 
+/// What an alert says when the server cannot tell whether the log is confirmed.
+pub fn audit_unread() -> String {
+    format!(
+        "The state of the audit log could not be read twice in a row. Look for the error in the \
+         server log.{BLOCKED}"
+    )
+}
+
 fn level_label(level: Option<&str>) -> &'static str {
     match level {
         Some("structure") => "Structure",

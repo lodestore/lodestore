@@ -28,6 +28,8 @@ pub struct Unknown {
     pub policies: HashSet<String>,
     /// Proxmox clusters and nodes whose plugin state was read this tick.
     pub plugin_scopes: HashSet<String>,
+    /// Nothing but the audit log was read this tick.
+    pub unread: bool,
     /// Nothing of the audit log was read this tick.
     pub audit_unread: bool,
     /// The alerts of the audit log that nothing read this tick shows to be over.
@@ -43,7 +45,10 @@ impl Unknown {
                 .and_then(|rest| rest.rsplit_once(':'))
                 .is_some_and(|(scope, _)| !self.plugin_scopes.contains(scope))
             || self.audit.contains(key)
-            || (self.audit_unread && key.starts_with(AUDIT_KEY))
+            || match key.starts_with(AUDIT_KEY) {
+                true => self.audit_unread,
+                false => self.unread,
+            }
     }
 }
 
@@ -204,6 +209,7 @@ mod tests {
             server_cert: true,
             policies: HashSet::from(["daily".to_string()]),
             plugin_scopes: HashSet::from(["c1".to_string()]),
+            unread: false,
             audit_unread: false,
             audit: HashSet::from(["audit_log_mismatch:server".to_string()]),
         };
@@ -214,6 +220,13 @@ mod tests {
             ..Unknown::default()
         };
         assert!(unread.covers("audit_log_unconfirmed:r1", None));
+        assert!(!unread.covers("backup_failed:h1:daily", None));
+        let only_audit = Unknown {
+            unread: true,
+            ..Unknown::default()
+        };
+        assert!(only_audit.covers("backup_failed:h1:daily", None));
+        assert!(!only_audit.covers("audit_log_unconfirmed:r1", None));
         assert!(unknown.covers(GRPC_CERT_KEY, None));
         assert!(!unknown.covers("certificate_expiring:agent:h1", None));
         assert!(unknown.covers("backup_failed:h1:daily", Some("daily")));

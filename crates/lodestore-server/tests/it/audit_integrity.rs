@@ -4106,3 +4106,91 @@ async fn an_acknowledged_mismatch_closes_without_a_store() {
     assert!(told(&api, "active").await.is_empty());
     ts.stop().await;
 }
+
+/// A value nobody can read concerns the repository it belongs to, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_value_spoils_only_its_store() {
+    let not_json = "location_json = 'not json'";
+    let wrong = [
+        ("location_json = x'00ff'", true),
+        ("location_json = CAST(x'ff' AS TEXT)", true),
+        ("backend = x'00ff'", true),
+        ("config_hash = 'text'", true),
+        ("format_repo_id = 7.5", true),
+        ("open_error = x'00ff'", true),
+        ("access_generation = 'x'", true),
+        ("id = x'00ff'", true),
+        ("id = CAST(x'ff' AS TEXT)", true),
+        // What the log does not go by.
+        ("name = x'00ff'", false),
+        ("guarantee_level = x'00ff'", false),
+        ("checks_json = x'00ff'", false),
+    ];
+    for backend in backends() {
+        // PostgreSQL keeps the types itself.
+        let typed = wrong.iter().filter(|_| matches!(backend, Backend::Sqlite));
+        for (edit, told_of) in std::iter::once(&(not_json, true)).chain(typed) {
+            let case = format!("{} {edit}", backend.name());
+            let (ts, api, a) = anchored(&backend).await;
+            let b = ts.create_local_repository("b").await;
+            tick(&ts, now_ms()).await;
+            check(&ts, &api, now_ms()).await;
+            let before = anchors(&ts, "b").len();
+            sql(
+                &ts,
+                format!("UPDATE repositories SET {edit} WHERE id = '{a}'"),
+            )
+            .await;
+            one_record(&ts).await;
+            let now = now_ms() + 2 * HOUR;
+            tick(&ts, now).await;
+            assert_eq!(anchors(&ts, "b").len(), before + 1, "[{case}]");
+            let got = check(&ts, &api, now).await;
+            assert_eq!(store(&got, &b)["state"], "confirmed", "[{case}] {got}");
+            let state = if *told_of {
+                "store_changed"
+            } else {
+                "confirmed"
+            };
+            assert_eq!(store(&got, &a)["state"], state, "[{case}] {got}");
+            raise(&ts, now).await;
+            let alerts = told(&api, "active").await;
+            let named = alerts
+                .iter()
+                .any(|alert| alert["title"] == "The audit log is not confirmed: a");
+            assert_eq!(named, *told_of, "[{case}] {alerts:?}");
+
+            // Not one that nobody could close.
+            let changed = got["stores"].as_array().unwrap().iter();
+            for store in changed.filter(|s| s["state"] == "store_changed") {
+                decided(&api, &got, store["id"].as_str().unwrap(), false).await;
+            }
+            raise(&ts, now).await;
+            let left = told(&api, "active").await;
+            assert!(left.is_empty(), "[{case}] {left:?}");
+            ts.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_that_cannot_be_read_is_told() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, _) = anchored(&backend).await;
+        check(&ts, &api, now_ms()).await;
+        let rename =
+            |from: &str, to: &str| format!("ALTER TABLE repositories RENAME COLUMN {from} TO {to}");
+        sql(&ts, rename("master_secret_id", "away")).await;
+        raise(&ts, now_ms()).await;
+        assert!(told(&api, "active").await.is_empty(), "[{name}]");
+        raise(&ts, now_ms()).await;
+        let alert = the_alert(&api).await;
+        assert_eq!(alert["title"], "The audit log is not confirmed", "[{name}]");
+        says(&alert, &["could not be read twice in a row", "server log"]);
+        sql(&ts, rename("away", "master_secret_id")).await;
+        raise(&ts, now_ms()).await;
+        assert!(told(&api, "active").await.is_empty(), "[{name}]");
+        ts.stop().await;
+    }
+}

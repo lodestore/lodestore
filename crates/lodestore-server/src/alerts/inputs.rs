@@ -12,7 +12,7 @@ use lodestore_format::pg_chain::BaseStateKind;
 use super::evaluate::{GONE_AFTER_MS, GONE_WINDOW_MS};
 use super::model::{AlertFacts, AlertType, HostFacts, PairFacts, SnapshotFacts, overdue_limit};
 use crate::agent_update::reached;
-use crate::audit::integrity::{self, Watch};
+use crate::audit::integrity::Watch;
 use crate::catalog::pg_chain::{self, ArchiveFacts, WindowSummary, refresh_window};
 use crate::maintenance::attest::verify::VERIFY_RETRY_WINDOW;
 use crate::maintenance::check::CheckLevel;
@@ -48,7 +48,7 @@ pub struct Inputs {
     pub mismatches: Vec<crate::catalog::vm::MismatchFinding>,
     pub archives: Vec<ArchiveFinding>,
     pub chains: Vec<ChainFinding>,
-    /// What is known of the audit log; `None` if it could not be read.
+    /// What is known of the audit log; `None` if it was not read.
     pub audit: Option<Watch>,
 }
 
@@ -304,10 +304,6 @@ pub async fn gather(state: &AppState, now_ms: i64) -> anyhow::Result<Inputs> {
     let mut inputs = gather_core(state, now_ms).await?;
     inputs.archives = archive_findings(state).await?;
     inputs.chains = chain_findings(state, now_ms).await?;
-    inputs.audit = integrity::watch(state)
-        .await
-        .inspect_err(|error| tracing::warn!("reading the state of the audit log failed: {error:#}"))
-        .ok();
     Ok(inputs)
 }
 
