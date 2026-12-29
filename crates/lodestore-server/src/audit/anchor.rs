@@ -42,6 +42,9 @@ struct Slot {
     /// Held by the attempt under way, for as long as it takes.
     busy: Arc<tokio::sync::Mutex<()>>,
     alive: Option<i64>,
+    /// An attempt of this process has ended, or was waited for in vain: the time
+    /// the server was off is not silence of the repository.
+    tried: bool,
     placed: Option<i64>,
     looked: Option<i64>,
     /// An attempt of this process has been answered.
@@ -78,7 +81,7 @@ pub struct Status {
     pub error: Option<String>,
     /// The repository has not answered for longer than a record may wait.
     pub behind: bool,
-    /// How long ago it last answered; none before the first pass of this
+    /// How long ago it last answered; none before the first attempt of this
     /// process.
     pub quiet_ms: Option<i64>,
     /// If the last attempt was answered, how many have failed until then: the
@@ -123,14 +126,11 @@ pub fn status(state: &AppState, id: &str) -> Status {
     let grace = i64::try_from(GRACE.as_millis()).unwrap_or(i64::MAX);
     let slots = state.audit.anchors.slots();
     let slot = slots.get(id);
+    let alive = slot.filter(|s| s.tried).and_then(|s| s.alive);
     Status {
         error: slot.and_then(|s| s.error.clone()),
-        behind: slot
-            .and_then(|s| s.alive)
-            .is_some_and(|alive| mono.saturating_sub(alive) > grace),
-        quiet_ms: slot
-            .and_then(|s| s.alive)
-            .map(|alive| mono.saturating_sub(alive)),
+        behind: alive.is_some_and(|alive| mono.saturating_sub(alive) > grace),
+        quiet_ms: alive.map(|alive| mono.saturating_sub(alive)),
         reached: slot
             .filter(|s| s.answered && s.failures == 0)
             .map(|s| s.breaks),
@@ -189,18 +189,15 @@ pub async fn tick(state: &AppState, now: i64) -> anyhow::Result<()> {
             .iter()
             .filter_map(|id| {
                 let busy = state.audit.anchors.busy(id).try_lock_owned().ok()?;
-                Some(tokio::spawn(one(
-                    state.clone(),
-                    id.clone(),
-                    end.clone(),
-                    now,
-                    busy,
-                )))
+                let task = one(state.clone(), id.clone(), end.clone(), now, busy);
+                Some((id, tokio::spawn(task)))
             })
             .collect();
         let deadline = tokio::time::Instant::now() + state.audit.store_wait();
-        for task in tasks {
+        for (id, task) in tasks {
             let _ = tokio::time::timeout_at(deadline, task).await;
+            let mut slots = state.audit.anchors.slots();
+            slots.entry(id.clone()).or_default().tried = true;
         }
     }
     stores::sync(state).await

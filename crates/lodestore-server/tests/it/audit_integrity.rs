@@ -4029,3 +4029,39 @@ async fn columns_changed_since_the_check_are_not_repaired() {
         ts.stop().await;
     }
 }
+
+/// A server that was off for half a day has not seen a silent repository yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_time_the_server_was_off_is_not_silence() {
+    let (_minio, mut ts, _, _, proxy) = in_the_cloud().await;
+    ts.restart().await;
+    let api = ts.api().await;
+    let now = now_ms() + 13 * HOUR;
+    at(&ts, now);
+    let (arrived, release) = proxy.hold("GET", &[]);
+    let state = ts.state().clone();
+    let first = tokio::spawn(async move { anchor::tick(&state, now).await });
+    arrived.await.unwrap();
+    raise(&ts, now).await;
+    let shown = told(&api, "active").await;
+    assert!(shown.is_empty(), "{shown:?}");
+    release.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    raise(&ts, now).await;
+    assert!(told(&api, "active").await.is_empty());
+
+    // One that never ends is silence all the same.
+    ts.restart().await;
+    let api = ts.api().await;
+    ts.state().audit.hooks.store_wait_ms.store(200, SeqCst);
+    let (arrived, release) = proxy.hold("GET", &[]);
+    tick(&ts, now + 13 * HOUR).await;
+    arrived.await.unwrap();
+    raise(&ts, now + 13 * HOUR).await;
+    says(
+        &the_alert(&api).await,
+        &["has not taken or shown an anchor"],
+    );
+    drop(release);
+    ts.stop().await;
+}
