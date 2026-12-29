@@ -2,12 +2,15 @@
 //! `audit_head` row, and a transaction that holds it takes no lock outside the
 //! log's own tables.
 
-use lodestore_format::audit::{MAX_SEALS, RECORD_VERSION, Record, RecordKind, seal};
+use lodestore_format::audit::{RECORD_VERSION, Record, RecordKind};
 use serde_json::Value;
+use sqlx::any::AnyRow;
 use sqlx::{Any, AnyConnection, Row, Transaction};
 
+use std::collections::HashMap;
+
 use super::Entry;
-use super::seal::Keys;
+use super::seal::{self, Keys};
 use crate::db::{Dialect, now_ms};
 use crate::state::AppState;
 
@@ -55,11 +58,7 @@ async fn insert(
     let hash = data_encoding::HEXLOWER.encode(&encoded.hash);
     let seals = match keys {
         Some(keys) => {
-            let seals: Vec<_> = keys
-                .iter()
-                .take(MAX_SEALS)
-                .map(|(repo, k_srv)| seal(k_srv, repo, &encoded.hash))
-                .collect();
+            let seals = seal::seals(keys, seq, &encoded.hash);
             serde_json::to_string(&seals).map_err(|error| sqlx::Error::Encode(error.into()))?
         }
         None => String::new(),
@@ -157,46 +156,201 @@ pub async fn outcome(
     entry.kind = RecordKind::Outcome;
     entry.of = u64::try_from(event).ok();
     entry.action = of.try_get("action")?;
-    let new = Projection::of(&entry);
     let seq = append(conn, entry).await?;
-    // The body may hold less of the name than `entry` did.
-    let object_name: String =
-        sqlx::query_scalar("SELECT object_name FROM audit_events WHERE seq = $1")
-            .bind(seq)
-            .fetch_one(&mut *conn)
-            .await?;
-    // What the outcome does not say stays as the event had it.
-    let keep = |new: String, column: &str| -> sqlx::Result<String> {
-        Ok(if new.is_empty() {
-            of.try_get(column)?
-        } else {
-            new
-        })
+    // Read back: the body may hold less than `entry` did.
+    let body: String = sqlx::query_scalar("SELECT body FROM audit_events WHERE seq = $1")
+        .bind(seq)
+        .fetch_one(&mut *conn)
+        .await?;
+    let new = Record::parse(&body).map_err(|error| sqlx::Error::Decode(error.into()))?;
+    let mut columns = Projection {
+        follow_kind: of.try_get("follow_kind")?,
+        follow_id: of.try_get("follow_id")?,
+        count: of.try_get("count")?,
+        object_kind: of.try_get("object_kind")?,
+        object_id: of.try_get("object_id")?,
+        object_name: of.try_get("object_name")?,
+        ..Projection::default()
     };
-    let count = match new.count {
-        0 => of.try_get("count")?,
-        count => count,
-    };
+    columns.overlay(Projection::of(&new));
     sqlx::query(
         "UPDATE audit_events SET outcome = $1, outcome_seq = $2, follow_kind = $3, \
          follow_id = $4, count = $5, object_kind = $6, object_id = $7, object_name = $8 \
          WHERE seq = $9",
     )
-    .bind(new.outcome)
+    .bind(columns.outcome)
     .bind(seq)
-    .bind(keep(new.follow_kind, "follow_kind")?)
-    .bind(keep(new.follow_id, "follow_id")?)
-    .bind(count)
-    .bind(keep(new.object_kind, "object_kind")?)
-    .bind(keep(new.object_id, "object_id")?)
-    .bind(keep(object_name, "object_name")?)
+    .bind(columns.follow_kind)
+    .bind(columns.follow_id)
+    .bind(columns.count)
+    .bind(columns.object_kind)
+    .bind(columns.object_id)
+    .bind(columns.object_name)
     .bind(event)
     .execute(&mut *conn)
     .await?;
     Ok(Some(seq))
 }
 
+/// The columns a check compares, and a repair writes.
+const COLUMNS: &str = "seq, hash, body, seals, at, kind, of_seq, actor_kind, actor_id, \
+    actor_name, owner_id, address, action, object_kind, object_id, object_name, outcome, \
+    outcome_seq, follow_kind, follow_id, count, search";
+
+/// Up to `limit` rows from `from` to `to`, by number, and after them the
+/// outcomes of those rows, wherever they are. One statement: an outcome changes
+/// the columns of its event, so the two have to be read together.
+pub(super) async fn page(
+    conn: &mut AnyConnection,
+    from: i64,
+    to: i64,
+    limit: i64,
+) -> sqlx::Result<(Vec<AnyRow>, HashMap<i64, Vec<AnyRow>>)> {
+    let query = format!(
+        "WITH page AS (SELECT seq FROM audit_events WHERE seq >= $1 AND seq <= $2 \
+          ORDER BY seq LIMIT $3) \
+         SELECT {COLUMNS}, CAST(0 AS BIGINT) AS later FROM audit_events \
+          WHERE seq IN (SELECT seq FROM page) \
+         UNION ALL \
+         SELECT {COLUMNS}, CAST(1 AS BIGINT) AS later FROM audit_events \
+          WHERE of_seq IN (SELECT seq FROM page WHERE seq > 0) \
+         ORDER BY later, seq"
+    );
+    let all = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .fetch_all(&mut *conn)
+        .await?;
+    let (mut rows, mut outcomes) = (Vec::new(), HashMap::<i64, Vec<AnyRow>>::new());
+    for row in all {
+        if row.try_get::<i64, _>("later")? == 0 {
+            rows.push(row);
+        } else if let Ok(of) = row.try_get("of_seq") {
+            outcomes.entry(of).or_default().push(row);
+        }
+    }
+    Ok((rows, outcomes))
+}
+
+/// What the columns of a row should say.
+pub(super) struct Expected {
+    pub columns: Projection,
+    outcome_seq: i64,
+    /// An outcome of the event gives no record, so what outcomes set is unknown.
+    open: bool,
+}
+
+impl Expected {
+    /// The columns of the record number `seq`: of its body, and for an event
+    /// with its outcomes among `rows` laid over it in their order.
+    pub fn of(record: &Record, seq: i64, rows: &[AnyRow]) -> Expected {
+        let mut expected = Expected {
+            columns: Projection::of(record),
+            outcome_seq: 0,
+            open: false,
+        };
+        if record.kind == RecordKind::Outcome {
+            return expected;
+        }
+        for row in rows {
+            let outcome = row
+                .try_get::<String, _>("body")
+                .ok()
+                .and_then(|body| Record::parse(&body).ok());
+            let (Some(outcome), Ok(number)) = (outcome, row.try_get::<i64, _>("seq")) else {
+                expected.open = true;
+                continue;
+            };
+            let of = outcome.of.and_then(|of| i64::try_from(of).ok());
+            if outcome.kind == RecordKind::Outcome && of == Some(seq) {
+                expected.columns.overlay(Projection::of(&outcome));
+                expected.outcome_seq = number;
+            }
+        }
+        expected
+    }
+
+    /// Writes these columns to the row `seq`, and `hash`, the one of its body.
+    pub async fn write(&self, conn: &mut AnyConnection, seq: i64, hash: &str) -> sqlx::Result<()> {
+        let c = &self.columns;
+        sqlx::query(
+            "UPDATE audit_events SET hash = $1, at = $2, kind = $3, of_seq = $4, \
+             actor_kind = $5, actor_id = $6, actor_name = $7, owner_id = $8, address = $9, \
+             action = $10, search = $11 WHERE seq = $12",
+        )
+        .bind(hash)
+        .bind(c.at)
+        .bind(c.kind.as_str())
+        .bind(c.of_seq)
+        .bind(c.actor_kind.as_str())
+        .bind(c.actor_id.as_str())
+        .bind(c.actor_name.as_str())
+        .bind(c.owner_id.as_str())
+        .bind(c.address.as_str())
+        .bind(c.action.as_str())
+        .bind(c.search.as_str())
+        .bind(seq)
+        .execute(&mut *conn)
+        .await?;
+        // What an outcome nobody can read has set stays.
+        if self.open {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE audit_events SET object_kind = $1, object_id = $2, object_name = $3, \
+             outcome = $4, outcome_seq = $5, follow_kind = $6, follow_id = $7, count = $8 \
+             WHERE seq = $9",
+        )
+        .bind(c.object_kind.as_str())
+        .bind(c.object_id.as_str())
+        .bind(c.object_name.as_str())
+        .bind(c.outcome.as_str())
+        .bind(self.outcome_seq)
+        .bind(c.follow_kind.as_str())
+        .bind(c.follow_id.as_str())
+        .bind(c.count)
+        .bind(seq)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether the columns of `row` say this; `search` aside, which depends on
+    /// the version of the server. A value of the wrong type says something else.
+    pub fn held_by(&self, row: &AnyRow) -> bool {
+        let c = &self.columns;
+        let text = |column: &str, want: &str| {
+            row.try_get::<String, _>(column)
+                .is_ok_and(|value| value == want)
+        };
+        let int = |column: &str, want: i64| {
+            row.try_get::<i64, _>(column)
+                .is_ok_and(|value| value == want)
+        };
+        int("at", c.at)
+            && text("kind", &c.kind)
+            && int("of_seq", c.of_seq)
+            && text("actor_kind", &c.actor_kind)
+            && text("actor_id", &c.actor_id)
+            && text("actor_name", &c.actor_name)
+            && text("owner_id", &c.owner_id)
+            && text("address", &c.address)
+            && text("action", &c.action)
+            && (self.open
+                || (text("object_kind", &c.object_kind)
+                    && text("object_id", &c.object_id)
+                    && text("object_name", &c.object_name)
+                    && text("outcome", &c.outcome)
+                    && int("outcome_seq", self.outcome_seq)
+                    && text("follow_kind", &c.follow_kind)
+                    && text("follow_id", &c.follow_id)
+                    && int("count", c.count)))
+    }
+}
+
 /// The columns of a record. Every one of them can be read back from its body.
+#[derive(Debug, Default)]
 pub struct Projection {
     pub at: i64,
     pub kind: String,
@@ -219,6 +373,27 @@ pub struct Projection {
 }
 
 impl Projection {
+    /// Lays the columns of an outcome over those of its event: what the outcome
+    /// does not say stays as the event had it. This is the one rule, for writing
+    /// an outcome, for checking the columns and for repairing them.
+    pub fn overlay(&mut self, outcome: Projection) {
+        self.outcome = outcome.outcome;
+        for (mine, theirs) in [
+            (&mut self.follow_kind, outcome.follow_kind),
+            (&mut self.follow_id, outcome.follow_id),
+            (&mut self.object_kind, outcome.object_kind),
+            (&mut self.object_id, outcome.object_id),
+            (&mut self.object_name, outcome.object_name),
+        ] {
+            if !theirs.is_empty() {
+                *mine = theirs;
+            }
+        }
+        if outcome.count != 0 {
+            self.count = outcome.count;
+        }
+    }
+
     pub fn of(record: &Record) -> Projection {
         // PostgreSQL refuses a NUL in a TEXT value.
         let clean = |text: Option<&str>| text.unwrap_or_default().replace('\0', "");

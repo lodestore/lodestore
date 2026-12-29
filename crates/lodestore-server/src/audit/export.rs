@@ -1,10 +1,16 @@
 //! Taking records out of the log: the filters the list shares, the stretch of
 //! numbers a period covers, and the three kinds of file.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 
 use axum::body::{Body, Bytes};
-use lodestore_format::audit::{EXPORT_VERSION, ExportHeader, Seal, export_line};
+use lodestore_format::audit::anchor::Anchor;
+use lodestore_format::audit::verify::{Acknowledgement, Id, break_id};
+use lodestore_format::audit::{
+    EXPORT_VERSION, Envelope, ExportHeader, MAX_HEADER, Record, Seal, export_line, is_sealed,
+    record_hash,
+};
 use lodestore_policy::jiff::Timestamp;
 use serde::Deserialize;
 use sqlx::Row;
@@ -14,13 +20,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 use utoipa::{IntoParams, ToSchema};
 
-use super::ACTIONS;
 use super::api::{self, AuditItem};
+use super::{ACTIONS, integrity, seal, stores};
 use crate::error::ApiError;
 use crate::state::AppState;
 
 /// Records read at a time.
 const PAGE: i64 = 500;
+/// How many records a file of a period may be lengthened by to reach an anchor.
+const TO_AN_ANCHOR: i64 = 10_000;
 
 const OUTCOMES: [&str; 6] = ["started", "running", "done", "refused", "failed", "unknown"];
 
@@ -208,7 +216,8 @@ impl Span {
         upto: i64,
     ) -> sqlx::Result<Span> {
         let mut sql = format!(
-            "SELECT MIN(seq) AS first, MAX(seq) AS last FROM audit_events WHERE seq <= {upto}"
+            "SELECT MIN(seq) AS first, MAX(seq) AS last FROM audit_events \
+             WHERE seq >= 1 AND seq <= {upto}"
         );
         if let Some(from) = from {
             sql.push_str(&format!(" AND at >= {from}"));
@@ -275,6 +284,11 @@ pub struct Export {
     head: Option<String>,
     /// `None` is every record; otherwise the events of a filter.
     filtered: Option<(Filter, Format)>,
+    log: Id,
+    /// The breaks somebody acknowledged: the file may go across them.
+    forgiven: HashSet<Id>,
+    /// The number and the hash of the body of the last line.
+    before: (i64, [u8; 32]),
     /// How many records the file holds.
     pub records: u64,
     pub file_name: String,
@@ -286,7 +300,8 @@ impl Export {
     pub async fn all(state: &AppState, wanted: Wanted, upto: i64) -> Result<Export, ApiError> {
         let pool = &state.db.pool;
         let now = at_of(state, upto).await?;
-        let log_first: i64 = sqlx::query_scalar("SELECT MIN(seq) FROM audit_events")
+        // A row below 1 is no record: a header cannot name it.
+        let log_first: i64 = sqlx::query_scalar("SELECT MIN(seq) FROM audit_events WHERE seq >= 1")
             .fetch_one(pool)
             .await?;
         let mut header = ExportHeader {
@@ -307,7 +322,8 @@ impl Export {
                 let before: Option<i64> = match from {
                     Some(from) => {
                         sqlx::query_scalar(
-                            "SELECT MAX(seq) FROM audit_events WHERE seq < $1 AND at < $2",
+                            "SELECT MAX(seq) FROM audit_events \
+                             WHERE seq >= 1 AND seq < $1 AND at < $2",
                         )
                         .bind(span.first.unwrap_or(upto + 1))
                         .bind(from)
@@ -328,7 +344,9 @@ impl Export {
                 .bind(upto)
                 .fetch_one(pool)
                 .await?;
-                (start, after.unwrap_or(upto), span.first, span.last)
+                let edge = after.unwrap_or(upto);
+                let through = anchored_edge(state, &header.log, to, edge, upto).await?;
+                (start, through, span.first, span.last)
             }
             Wanted::After(after) => {
                 header.after = Some(after);
@@ -338,13 +356,14 @@ impl Export {
                         "The log has no record {after} yet, so it holds fewer records than you have."
                     )));
                 }
-                // Where the start of the log was deleted, the file starts there.
-                let start = after.max(log_first);
-                let first = if after >= log_first {
-                    after + 1
-                } else {
-                    log_first
-                };
+                // Where the record asked for after is gone, deleted or acknowledged
+                // as missing, the file starts at the next one there is.
+                let start: i64 =
+                    sqlx::query_scalar("SELECT MIN(seq) FROM audit_events WHERE seq >= $1")
+                        .bind(after.max(log_first))
+                        .fetch_one(pool)
+                        .await?;
+                let first = if start == after { after + 1 } else { start };
                 let first = (first < upto).then_some(first);
                 (start, upto, first, first.map(|_| upto - 1))
             }
@@ -354,8 +373,19 @@ impl Export {
         header.last = last.map(number);
         header.through = number(through);
         if log_first > 1 {
-            header.service.extend(last_expiry(state).await?);
+            header.service.extend(last_expiry(state, upto).await?);
         }
+        let acknowledged = acknowledgements(state, &header.log, upto).await?;
+        let forgiven = acknowledged
+            .iter()
+            .flat_map(|ack| ack.breaks.iter().copied())
+            .collect();
+        let outside = acknowledged
+            .into_iter()
+            .filter(|ack| ack.seq < start || ack.seq > through)
+            .map(|ack| ack.line);
+        fill(&mut header, outside.collect())?;
+        let log = integrity::hex_bytes(&header.log).unwrap_or_default();
         let head = header.line().map_err(anyhow::Error::from)? + "\n";
         let from = match header.from {
             Some(from) => from,
@@ -367,6 +397,9 @@ impl Export {
             end: through,
             head: Some(head),
             filtered: None,
+            log,
+            forgiven,
+            before: (0, [0; 32]),
             records: count(state, start, through).await?,
             file_name: file_name(from, header.to.unwrap_or(now), Format::Jsonl),
         })
@@ -406,6 +439,9 @@ impl Export {
             end: upto,
             head: (format == Format::Csv).then(|| csv_row(&COLUMNS)),
             filtered: Some((filter, format)),
+            log: Id::default(),
+            forgiven: HashSet::new(),
+            before: (0, [0; 32]),
             records: u64::try_from(records).unwrap_or_default(),
             file_name: file_name(from, to, format),
         })
@@ -445,14 +481,28 @@ impl Export {
             return Err(gone(self.next));
         }
         for row in &rows {
-            if row.try_get::<i64, _>("seq").map_err(io::Error::other)? != self.next {
+            let seq = row.try_get::<i64, _>("seq").map_err(io::Error::other)?;
+            let body: String = row.try_get("body").map_err(io::Error::other)?;
+            if seq != self.next && !self.across(seq, &body) {
                 return Err(gone(self.next));
             }
             out.push_str(&line(row).map_err(io::Error::other)?);
             out.push('\n');
-            self.next += 1;
+            self.before = (seq, record_hash(body.as_bytes()));
+            self.next = seq.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// Whether the numbers that are missing before the row `seq` were
+    /// acknowledged.
+    fn across(&self, seq: i64, body: &str) -> bool {
+        let named = Envelope::parse(body).ok().map(|e| e.prev);
+        let named = named.and_then(|prev| integrity::hex_bytes(&prev));
+        let log = self.log;
+        let (left, hash) = &self.before;
+        let id = break_id(&log, *left, hash, seq, &named.unwrap_or_default());
+        self.forgiven.contains(&id)
     }
 
     async fn events(
@@ -542,14 +592,151 @@ fn line(row: &AnyRow) -> sqlx::Result<String> {
 }
 
 /// The record that says where a log whose start was deleted begins.
-async fn last_expiry(state: &AppState) -> sqlx::Result<Option<String>> {
+async fn last_expiry(state: &AppState, upto: i64) -> sqlx::Result<Option<String>> {
     let row = sqlx::query(
         "SELECT hash, seals, body FROM audit_events WHERE action = 'audit.expired' \
-         AND kind = 'event' AND outcome = 'done' ORDER BY seq DESC LIMIT 1",
+         AND kind = 'event' AND outcome = 'done' AND seq >= 1 AND seq <= $1 \
+         ORDER BY seq DESC LIMIT 1",
     )
+    .bind(upto)
     .fetch_optional(&state.db.pool)
     .await?;
     row.as_ref().map(line).transpose()
+}
+
+/// An acknowledgement in force, and its record as a line of an export.
+struct Acknowledged {
+    seq: i64,
+    breaks: Vec<Id>,
+    line: String,
+}
+
+/// Those of the log `log`, by number: the records there are up to `upto`, and
+/// those kept after theirs expired, sealed again for a reader of a file.
+async fn acknowledgements(
+    state: &AppState,
+    log: &str,
+    upto: i64,
+) -> sqlx::Result<Vec<Acknowledged>> {
+    let memory = stores::current(state);
+    let keys = memory.keys();
+    let ack = |body: &str| {
+        let record = Record::parse(body).ok()?;
+        let ack = Acknowledgement::from_record(&record)?;
+        (ack.log == log).then_some(ack)
+    };
+    let rows = sqlx::query(
+        "SELECT seq, hash, seals, body FROM audit_events \
+         WHERE action = 'audit.acknowledge_gap' AND kind = 'event' AND outcome = 'done' \
+         AND seq >= 1 AND seq <= $1 ORDER BY seq",
+    )
+    .bind(upto)
+    .fetch_all(&state.db.pool)
+    .await?;
+    let mut found = BTreeMap::new();
+    for kept in &memory.kept {
+        if let Some(said) = ack(&kept.body) {
+            let digest = record_hash(kept.body.as_bytes());
+            let seals = seal::missing(&keys, &digest, &[]);
+            let hash = data_encoding::HEXLOWER.encode(&digest);
+            let line = export_line(&hash, &seals, &kept.body);
+            found.insert(kept.seq, (said.gap.breaks, line));
+        }
+    }
+    for row in &rows {
+        let seq: i64 = row.try_get("seq")?;
+        let body: String = row.try_get("body")?;
+        let seals = seal::parse(&row.try_get::<String, _>("seals")?);
+        let digest = record_hash(body.as_bytes());
+        if let Some(said) = ack(&body)
+            && is_sealed(&keys, seq, &digest, &seals)
+        {
+            found.insert(seq, (said.gap.breaks, line(row)?));
+        }
+    }
+    Ok(found
+        .into_iter()
+        .map(|(seq, (breaks, line))| Acknowledged { seq, breaks, line })
+        .collect())
+}
+
+/// Adds `lines` to the header, the latest ones if not all of them fit. A reader
+/// then finds a gap nothing covers, and says so.
+fn fill(header: &mut ExportHeader, lines: Vec<String>) -> anyhow::Result<()> {
+    let size = |line: &String| serde_json::to_string(line).map(|json| json.len() + 1);
+    let room = MAX_HEADER.saturating_sub(header.line()?.len());
+    let mut taken = 0;
+    let mut first = lines.len();
+    for (index, line) in lines.iter().enumerate().rev() {
+        taken += size(line)?;
+        if taken > room {
+            break;
+        }
+        first = index;
+    }
+    header.service.extend(lines.into_iter().skip(first));
+    Ok(())
+}
+
+/// The right edge of a file of a period that ends at `to`: `base`, or a later
+/// record an anchor signs, so that a reader can tell the end was not cut. It
+/// never leaves beyond it an anchor the server knows that was made before `to`:
+/// a reader takes that for a cut end.
+async fn anchored_edge(
+    state: &AppState,
+    log: &str,
+    to: i64,
+    base: i64,
+    upto: i64,
+) -> sqlx::Result<i64> {
+    let log: Id = integrity::hex_bytes(log).unwrap_or_default();
+    let memory = stores::current(state);
+    let mut stores: BTreeMap<String, Vec<Anchor>> = BTreeMap::new();
+    if let Some(read) = integrity::last_read(state) {
+        for (id, anchor) in read.matched() {
+            stores.entry(id.into()).or_default().push(anchor);
+        }
+    }
+    for (id, known) in &memory.stores {
+        let held = [known.placed, known.matched].into_iter().flatten();
+        let anchors = stores.entry(id.clone()).or_default();
+        anchors.extend(held.chain(known.former.iter().copied()));
+    }
+    let known: Vec<Anchor> = stores
+        .values()
+        .flatten()
+        .copied()
+        .chain(memory.gone.iter().map(|gone| gone.anchor))
+        .chain(state.audit.anchors.puts())
+        .filter(|anchor| anchor.log == log)
+        .collect();
+    let last = upto.min(base.saturating_add(TO_AN_ANCHOR));
+    let numbers: BTreeSet<i64> = known
+        .iter()
+        .map(|anchor| anchor.seq)
+        .filter(|seq| (base..=last).contains(seq))
+        .collect();
+    if numbers.is_empty() {
+        return Ok(base);
+    }
+    let list: Vec<String> = numbers.iter().map(i64::to_string).collect();
+    let sql = format!(
+        "SELECT seq FROM audit_events WHERE seq IN ({}) AND at >= {to}",
+        list.join(", ")
+    );
+    let reached: BTreeSet<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&state.db.pool)
+        .await?
+        .into_iter()
+        .collect();
+    // The farthest of the nearest ones of the repositories.
+    let nearest = stores.values().filter_map(|anchors| {
+        let own = anchors.iter().filter(|a| a.log == log);
+        own.map(|a| a.seq).filter(|seq| reached.contains(seq)).min()
+    });
+    let early = known.iter().filter(|a| a.created < to).map(|a| a.seq);
+    let least = nearest.chain(early).fold(base, i64::max);
+    Ok(reached.range(least..).next().copied().unwrap_or(base))
 }
 
 async fn at_of(state: &AppState, seq: i64) -> sqlx::Result<i64> {

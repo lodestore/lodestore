@@ -343,7 +343,7 @@ pub async fn run_storage_probe(opened: &Opened) -> ProbeReport {
 }
 
 /// Hides the value of every `sig=` (an Azure SAS signature) in an error text.
-fn redact_signatures(text: &str) -> String {
+pub(crate) fn redact_signatures(text: &str) -> String {
     const MARKS: [&str; 2] = ["sig=", "sig%3d"];
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());

@@ -728,6 +728,7 @@ async fn replace_host_key(
             &state,
             &id,
             ServerAccess {
+                location_json: String::new(),
                 location: candidate,
                 ..access
             },

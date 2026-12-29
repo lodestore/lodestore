@@ -35,6 +35,7 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 #[openapi(
     info(title = "Lodestore", description = include_str!("description.md")),
     modifiers(&Security),
+    components(schemas(audit::api::AuditAction)),
     security(("session" = [])),
     tags(
         (name = "Auth", description = "Sign in and out, read the session and its CSRF token."),

@@ -1,11 +1,14 @@
 //! The audit log: every change is recorded before it starts and after it ends,
 //! in a chain where each record holds the hash of the one before it.
 
+mod acknowledge;
+pub mod anchor;
 pub mod api;
 pub mod budget;
 pub mod classify;
 pub mod export;
 pub mod fields;
+pub mod integrity;
 pub mod log;
 pub mod object;
 pub mod outcomes;
@@ -14,11 +17,13 @@ pub mod refusals;
 pub mod request;
 pub mod retention;
 pub mod seal;
+pub mod stores;
 pub mod worker;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 pub use classify::{ACTIONS, Class, ObjectRef, classes, classify};
 pub use fields::*;
@@ -46,6 +51,11 @@ pub struct AuditState {
     folds: refusals::Folds,
     budget: budget::Budget,
     pub retention: retention::Retention,
+    pub stores: stores::Stores,
+    pub anchors: anchor::Anchors,
+    pub integrity: integrity::Integrity,
+    /// Somebody asked for a check of the log.
+    check_wanted: Arc<AtomicBool>,
     #[cfg(feature = "test-hooks")]
     pub hooks: Arc<Hooks>,
 }
@@ -70,6 +80,20 @@ pub struct Hooks {
     /// The size of a batch of retention, in records and in bytes of bodies.
     pub batch_rows: std::sync::atomic::AtomicI64,
     pub batch_bytes: std::sync::atomic::AtomicI64,
+    /// Added to the monotonic clock, to move the time.
+    pub slept_ms: std::sync::atomic::AtomicI64,
+    /// How long a pass of anchors waits for one repository.
+    pub store_wait_ms: std::sync::atomic::AtomicU64,
+    /// How long a check reads one repository, and how many names it reads.
+    pub read_limit_ms: std::sync::atomic::AtomicU64,
+    pub name_limit: std::sync::atomic::AtomicU64,
+    /// How many breaks a check remembers, and how many bytes of acknowledged
+    /// records the server keeps.
+    pub break_limit: std::sync::atomic::AtomicU64,
+    pub kept_limit: std::sync::atomic::AtomicU64,
+    /// Holds a check once it has listed the anchors, and counts those that have.
+    pub check_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub listed: std::sync::atomic::AtomicU64,
     /// The `ClientGone` of the latest recorded request.
     pub last_gone: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
@@ -139,6 +163,74 @@ impl AuditState {
         )
     }
 
+    fn slept_ms(&self) -> i64 {
+        self.hooks
+            .slept_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn store_wait(&self) -> Duration {
+        match self
+            .hooks
+            .store_wait_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => anchor::WAIT,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    async fn after_listing(&self) {
+        self.hooks
+            .listed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.hooks.check_gate.lock().await);
+    }
+
+    fn read_limit(&self) -> Duration {
+        match self
+            .hooks
+            .read_limit_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => integrity::READ_LIMIT,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    fn name_limit(&self) -> usize {
+        match self
+            .hooks
+            .name_limit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => lodestore_format::audit::anchor::MAX_NAMES,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
+    fn break_limit(&self) -> usize {
+        match self
+            .hooks
+            .break_limit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => lodestore_format::audit::verify::MAX_BREAKS,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
+    fn kept_limit(&self) -> usize {
+        match self
+            .hooks
+            .kept_limit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => KEPT_LIMIT,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
     fn saw_gone(&self, gone: &tokio_util::sync::CancellationToken) {
         let last = self.hooks.last_gone.lock();
         *last.unwrap_or_else(PoisonError::into_inner) = Some(gone.clone());
@@ -181,10 +273,56 @@ impl AuditState {
         (retention::BATCH_ROWS, retention::BATCH_BYTES)
     }
 
+    fn slept_ms(&self) -> i64 {
+        0
+    }
+
+    fn store_wait(&self) -> Duration {
+        anchor::WAIT
+    }
+
+    async fn after_listing(&self) {}
+
+    fn read_limit(&self) -> Duration {
+        integrity::READ_LIMIT
+    }
+
+    fn name_limit(&self) -> usize {
+        lodestore_format::audit::anchor::MAX_NAMES
+    }
+
+    fn break_limit(&self) -> usize {
+        lodestore_format::audit::verify::MAX_BREAKS
+    }
+
+    fn kept_limit(&self) -> usize {
+        KEPT_LIMIT
+    }
+
     fn saw_gone(&self, _: &tokio_util::sync::CancellationToken) {}
 }
 
+/// The most bytes of deleted acknowledgements the server keeps.
+const KEPT_LIMIT: usize = 4 * 1024 * 1024;
+
+fn clock_ms() -> i64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
 impl AuditState {
+    /// Milliseconds on a clock that nobody sets. It may stand still while the
+    /// machine sleeps, which only makes things happen later: an expired record
+    /// stays for good on a machine that sleeps more than an hour every day.
+    pub fn monotonic_ms(&self) -> i64 {
+        clock_ms().saturating_add(self.slept_ms())
+    }
+
+    /// Asks for a check of the log as soon as one can run.
+    pub(crate) fn want_check(&self) {
+        self.check_wanted.store(true, Ordering::SeqCst);
+    }
+
     fn queue(&self) -> MutexGuard<'_, VecDeque<Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }

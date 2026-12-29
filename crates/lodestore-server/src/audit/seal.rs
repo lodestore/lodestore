@@ -1,53 +1,84 @@
-//! The keys that seal a service record: the server key of every connected
-//! repository. Writing the database does not give them.
+//! The keys that seal a service record: the server key of every repository the
+//! log has trusted, from the sealed memory of [`super::stores`]. Writing the
+//! database does not give them.
 
-use lodestore_format::audit::{Seal, seal_is_valid};
-use lodestore_format::crypto::RepoId;
-use lodestore_format::keys::{MasterKey, ReadKeys};
-use zeroize::Zeroizing;
+use lodestore_format::audit::{
+    MAX_SEALS, Record, Seal, SealKey, is_sealed, is_service, record_hash, seal, seal_is_valid,
+};
+use sqlx::Row;
 
-use crate::repos::db::server_access;
+use super::{log, stores};
 use crate::state::AppState;
 
-/// The seal key of each repository, in the order of their ids.
-pub type Keys = Vec<(RepoId, Zeroizing<[u8; 32]>)>;
+/// The seal keys, in the order their repositories were connected.
+pub type Keys = Vec<SealKey>;
 
-/// Reads the keys without touching storage. A repository whose key does not
-/// open is left out.
-pub async fn keys(state: &AppState) -> sqlx::Result<Keys> {
-    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM repositories ORDER BY id")
-        .fetch_all(&state.db.pool)
-        .await?;
-    let mut keys = Keys::new();
-    for id in ids {
-        let opened = server_access(state, &id).await.and_then(|access| {
-            let mut master = Zeroizing::new([0u8; 32]);
-            anyhow::ensure!(
-                access.master.len() == master.len(),
-                "the master key has the wrong length"
-            );
-            master.copy_from_slice(&access.master);
-            let read = ReadKeys::derive(MasterKey::from_bytes(*master), access.format_repo_id);
-            Ok((access.format_repo_id, Zeroizing::new(*read.k_srv())))
-        });
-        match opened {
-            Ok(key) => keys.push(key),
-            Err(error) => {
-                tracing::warn!(%error, repository = %id, "the audit seal key did not open");
-            }
-        }
-    }
-    Ok(keys)
+/// The keys of this process. None while the list of repositories is lost.
+pub fn keys(state: &AppState) -> Keys {
+    stores::current(state).keys()
 }
 
-/// Whether one of the seals in the column `seals` was made with one of `keys`
-/// for the record with this hash.
-pub fn is_sealed(keys: &Keys, hash: &[u8; 32], seals: &str) -> bool {
-    let Ok(seals) = serde_json::from_str::<Vec<Seal>>(seals) else {
-        return false;
-    };
-    seals.iter().any(|seal| {
-        keys.iter()
-            .any(|(repo, k_srv)| seal_is_valid(k_srv, repo, hash, seal))
-    })
+/// The seals of record number `seq`: one of every repository connected before it.
+pub fn seals(keys: &[SealKey], seq: i64, hash: &[u8; 32]) -> Vec<Seal> {
+    keys.iter()
+        .filter(|key| key.since < seq)
+        .take(MAX_SEALS)
+        .map(|key| seal(&key.k_srv, &key.repo_id, hash))
+        .collect()
+}
+
+/// The column `seals`; none for one that does not read.
+pub fn parse(column: &str) -> Vec<Seal> {
+    serde_json::from_str(column).unwrap_or_default()
+}
+
+/// The seals a record in force still lacks: of the repositories connected after
+/// it, so that any of them can vouch for it in a file of the log.
+pub(super) fn missing(keys: &[SealKey], hash: &[u8; 32], seals: &[Seal]) -> Vec<Seal> {
+    let room = MAX_SEALS.saturating_sub(seals.len());
+    keys.iter()
+        .filter(|key| {
+            !seals
+                .iter()
+                .any(|s| seal_is_valid(&key.k_srv, &key.repo_id, hash, s))
+        })
+        .take(room)
+        .map(|key| seal(&key.k_srv, &key.repo_id, hash))
+        .collect()
+}
+
+/// Appends those seals to the records `numbers`, each read again under the head
+/// of the log; one that is not in force by now is left as it is.
+pub(super) async fn extend(state: &AppState, numbers: &[i64]) -> anyhow::Result<()> {
+    for &seq in numbers {
+        let memory = stores::change(state).await;
+        let keys = memory.keys();
+        let mut tx = log::begin(state).await?;
+        sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
+            .execute(&mut *tx)
+            .await?;
+        let Some(row) = sqlx::query("SELECT body, seals FROM audit_events WHERE seq = $1")
+            .bind(seq)
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            continue;
+        };
+        let body: String = row.try_get("body")?;
+        let mut seals = parse(&row.try_get::<String, _>("seals")?);
+        let digest = record_hash(body.as_bytes());
+        if !Record::parse(&body).is_ok_and(|record| is_service(&record))
+            || !is_sealed(&keys, seq, &digest, &seals)
+        {
+            continue;
+        }
+        seals.extend(missing(&keys, &digest, &seals));
+        sqlx::query("UPDATE audit_events SET seals = $1 WHERE seq = $2")
+            .bind(serde_json::to_string(&seals)?)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
