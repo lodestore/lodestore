@@ -167,7 +167,7 @@ The end of a period file is moved forward to a record that an anchor signs, at m
 - the repository holds an anchor the server does not know;
 - the longer file runs into a gap nobody acknowledged: the export breaks off.
 
-A period that ends shortly before the latest records can be reported as not confirmed until the next anchor is written.
+A period that ends shortly before the latest records can be reported as not confirmed until the next anchor is written, and any file whose last line no anchor signs [once a later anchor is there](#the-end-of-a-file).
 
 A file holds the stored bytes of its records. If an acknowledged record was damaged so that its body is not JSON, or no longer says its own number, the file is reported as damaged and cannot be checked until retention deletes that record. It is never reported as confirmed.
 
@@ -268,13 +268,21 @@ There is one answer for the server, its alerts, the web interface and `lode`. A 
 | Answer | When | Exit code of `lode` |
 |---|---|---|
 | `mismatch` | a problem is not acknowledged, or there are more breaks than the check remembers | 3 |
-| `unconfirmed` | no problem, but no completely read repository confirms every record older than 2 hours, or a repository the server trusted has changed | 5; 8 if the only anchors are of a newer version |
+| `unconfirmed` | no problem, but no completely read repository confirms every record older than 2 hours, or a file [is not confirmed to its end](#the-end-of-a-file) although the log went on, or a repository the server trusted has changed | 5; 8 if the only anchors are of a newer version |
 | `acknowledged` | confirmed, but something was forgiven by an acknowledgement, or one is part of the log | 6 |
 | `ok` | confirmed, with nothing to forgive | 0 |
 
 `lode` has further codes for a file that gives no answer; all of them are in the [CLI reference](/docs/reference/cli/#checking-an-export-of-the-audit-log).
 
 **An incomplete read may accuse but never confirm**: a mismatch with any anchor that was read is a mismatch, and only a completely read repository can say that the log is confirmed. A record dated more than 2 hours ahead of the clock does not count as young. The reasons of `unconfirmed`, also the state of each repository: `no_repository`, `no_anchors`, `unreachable`, `partial`, `crowded` (more names than the limit), `behind`, `newer_version`, `store_changed`, `check_stalled`, `check_failed`.
+
+#### The end of a file
+
+For a file the 2 hours count back from its end, the `to` of a period or else the time of the last line (or from the clock of the reader, if that is earlier), not from the moment of the check: a file that is years old has young records too. That a record of a file is young is therefore only what the file says of itself. So where the repository holds an anchor of the log beyond the last line, the last line itself has to be confirmed: if it is not, the answer is `unconfirmed` with `behind`, whatever the age of the records. Otherwise somebody could cut a file before an anchor and make up the records at its new end.
+
+This also meets honest files. A whole export or one by number ends at the record of the export, which an anchor signs only by chance: checked at once it is `ok`, checked after the next anchor it is `unconfirmed`. The remedy is a new export that reaches further. A period file is moved forward to an anchor and stays `ok`, unless no anchor was near enough, or the anchor that signs its end was thinned since or is in another repository only.
+
+A file that ends after the last anchor of the repository it is checked against is `ok` with up to 2 hours of records that nothing confirms. An anchor beyond it that only another repository holds is not seen: `lode` reads one repository.
 
 ### Problems
 

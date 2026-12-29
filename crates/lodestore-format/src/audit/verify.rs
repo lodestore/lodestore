@@ -1377,7 +1377,9 @@ impl From<&AnchorSet> for StoreView {
 }
 
 /// Why `store` does not confirm the log; `None` if it does: its anchors reach
-/// every record but those written within [`GRACE`] of `now`.
+/// every record but those written within [`GRACE`] of `now`. A file that the log
+/// is known to go on after has to be confirmed to its end: its young records are
+/// young only by its own account.
 pub fn store_state(report: &Report, store: &StoreView, now: i64) -> Option<Reason> {
     if store.state.is_some() {
         return store.state;
@@ -1397,6 +1399,9 @@ pub fn store_state(report: &Report, store: &StoreView, now: i64) -> Option<Reaso
             Reason::NoAnchors
         });
     };
+    if report.later.is_some() && report.last.is_some_and(|last| reached < last) {
+        return Some(Reason::Behind);
+    }
     let mut after = report.open;
     for &(seq, range) in &report.spans {
         if seq > reached

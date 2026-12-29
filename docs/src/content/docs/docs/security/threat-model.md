@@ -676,7 +676,7 @@ A check finds records that were removed or changed below the last anchor, rows a
 |---|---|
 | `ok` | A completely read repository confirms every record older than 2 hours, and nothing was forgiven. |
 | `acknowledged` | Confirmed, but an administrator acknowledged a problem, or an acknowledgement is part of the log. |
-| `unconfirmed` | No problem was found, but no repository confirms the log, or a repository changed. |
+| `unconfirmed` | No problem was found, but no repository confirms the log, or not the end of an exported file after which the log went on, or a repository changed. |
 | `mismatch` | A problem that nobody acknowledged. The server raises a critical [alert](/docs/guides/alerts/#audit-log-alerts). |
 
 What someone with access can do:
@@ -694,6 +694,7 @@ What someone with access can do:
 
 - **The last records can be removed without a trace**: those written after the last anchor, so up to an hour of them, and longer while anchors are not being written. The server calls the log unconfirmed once a record has gone 2 hours without an anchor, and raises an alert after 12 hours. Where anchors are written but cannot be listed, the alert can take 25 hours.
 - **The list of repositories, their addresses and the references to their keys are in the database.** A running server notices a change within a minute and remembers what it trusted under a key that is not in the database. But whoever puts back an earlier sealed state of that memory, or erases the log together with it, points the repositories at storage of their own and waits for a restart, gets `ok` from the server, with the rest of the database untouched if they like; a restart comes with every update. Acknowledgements of records already deleted by retention are lost with the earlier memory. Only `lode audit verify`, given an address of the bucket that did not come from the server, sees this. **Keep the address of the bucket with the recovery key.**
+- **The end of an exported file can be made up** where no anchor confirms it. `lode` accepts up to 2 hours of records without an anchor, counted back from the end of the file and not from the moment of the check. If the storage holds an anchor of a later record, the file has to be confirmed to its last line, or the answer is `unconfirmed`, also for an honest file that is checked late. An anchor that only another repository holds is not seen.
 - **False records can be appended**, and a server that was taken over can stop writing or write lies about what happens now.
 - **A captured server can acknowledge its own gap.** The seal on an acknowledgement proves that the holder of a repository key wrote it, not who decided it, so `lode` exits with 6.
 - **The seals protect against edits of a stopped database.** Whoever writes to the database of a running server can set the password of an administrator, then acknowledge a gap or accept another address in that name. The record of it stays in the log and a notification goes to the channels, but the channels are configured in the database too: do not count on them.

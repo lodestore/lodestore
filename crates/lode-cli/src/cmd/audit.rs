@@ -371,6 +371,13 @@ impl Answer {
                 number(later.seq),
                 time(later.created)
             ));
+            if self.reasons.contains(&Reason::Behind) {
+                lines.push(
+                    "Nothing confirms the end of the file. Export the log again up to a later \
+                     record and check that file."
+                        .into(),
+                );
+            }
         }
         match self.versions {
             Versions::Unsupported => lines.push(

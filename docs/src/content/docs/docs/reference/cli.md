@@ -485,7 +485,11 @@ On S3 the key `lode` reads with needs `s3:ListBucketVersions`, or the answer is 
 | 8 | The file or all the anchors were made by a newer version: update `lode` |
 | 12 | Wrong password |
 
-Only 0 means confirmed. Check an export within 30 days: the server thins older anchors, and a file is confirmed only up to an anchor that is still there. Where the last records have no anchor yet, export again after an hour, or check a later `?after=` file, which starts with the last record of the earlier one and so confirms its end. An older `lode` cannot read anchors of a newer format and exits with 8.
+Only 0 means confirmed. Check an export within 30 days: the server thins older anchors, and a file is confirmed only up to an anchor that is still there.
+
+The last records of a file may have no anchor yet. `lode` accepts up to 2 hours of them, counted back from the end of the file and not from the moment of the check, and names them. Once the storage has an anchor of a later record, that no longer holds: a file whose last line no anchor confirms is then not confirmed (5), because its last records could have been made up. This happens to an honest file too when it is checked later than it was exported. So check an export at once. For an older one, export the log again up to a later record and check the new file, or check a later `?after=` file, which starts with the last record of the earlier one and so confirms its end. `lode` sees only the anchors of the repository it is given: with several, check the file against each.
+
+An older `lode` cannot read anchors of a newer format and exits with 8.
 
 Where it stops:
 
