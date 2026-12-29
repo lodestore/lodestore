@@ -48,14 +48,38 @@ pub enum ApiError {
     Backend(String),
     #[error("{0}")]
     Unavailable(String),
+    /// The intent could not be written to the audit log, so the action did not start.
+    #[error("{}", audit_unavailable(*.disk_full))]
+    AuditUnavailable {
+        action: &'static str,
+        disk_full: bool,
+    },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
+
+fn audit_unavailable(disk_full: bool) -> &'static str {
+    // A full disk stops scheduled backups too, so only the other text speaks of them.
+    if disk_full {
+        "The server could not write this action to the audit log: the database disk is full. \
+         Free up space, then try again."
+    } else {
+        "The server could not write this action to the audit log. Check the server log, then \
+         try again. Scheduled backups continue."
+    }
+}
+
+/// In the extensions of an error response: its code, for the audit log.
+#[derive(Clone, Copy)]
+pub struct ErrorCode(pub &'static str);
 
 #[derive(Serialize, ToSchema)]
 pub struct ErrorBody {
     pub code: String,
     pub message: String,
+    /// The action that did not start; only with `audit_unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 
 impl ApiError {
@@ -79,6 +103,9 @@ impl ApiError {
             ApiError::TooManyRuns { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             ApiError::Backend(_) => (StatusCode::BAD_GATEWAY, "backend"),
             ApiError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "repository_unavailable"),
+            ApiError::AuditUnavailable { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, "audit_unavailable")
+            }
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
@@ -104,14 +131,20 @@ impl IntoResponse for ApiError {
             }
             other => other.to_string(),
         };
+        let action = match &self {
+            ApiError::AuditUnavailable { action, .. } => Some(action.to_string()),
+            _ => None,
+        };
         let mut response = (
             status,
             Json(ErrorBody {
                 code: code.to_string(),
                 message,
+                action,
             }),
         )
             .into_response();
+        response.extensions_mut().insert(ErrorCode(code));
         if let Some(secs) = retry_after {
             response
                 .headers_mut()

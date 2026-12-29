@@ -547,7 +547,7 @@ async fn run(ctx: &Ctx, request: Request, next: Next) -> Response {
     let path = request.extensions().get::<MatchedPath>();
     let action = path.and_then(|path| audit::recorded(request.method(), path.as_str()));
     match action {
-        Some(action) => audit::around(&ctx.state, action, request, next).await,
+        Some(action) => audit::around(ctx.state.clone(), action, request, next).await,
         None => next.run(request).await,
     }
 }

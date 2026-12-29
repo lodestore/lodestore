@@ -317,6 +317,55 @@ impl TestServer {
         }
     }
 
+    async fn sql(&self, sql: &str) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&self.state().db.pool)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    /// Makes every write to the audit log fail until `mend_audit_log`.
+    pub async fn break_audit_log(&self) {
+        self.sql("ALTER TABLE audit_events RENAME TO audit_events_broken")
+            .await;
+    }
+
+    pub async fn mend_audit_log(&self) {
+        self.sql("ALTER TABLE audit_events_broken RENAME TO audit_events")
+            .await;
+    }
+
+    /// Makes the database refuse, with `sqlstate` on PostgreSQL, every new audit
+    /// record that `when` is true of.
+    pub async fn refuse_audit_records(&self, when: &str, sqlstate: &str) {
+        match self.state().db.dialect {
+            Dialect::Sqlite => {
+                self.sql(&format!(
+                    "CREATE TRIGGER refuse_audit BEFORE INSERT ON audit_events WHEN {when} \
+                     BEGIN SELECT RAISE(ABORT, 'refused by the test'); END"
+                ))
+                .await
+            }
+            Dialect::Postgres => {
+                self.sql(&format!(
+                    "CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN RAISE EXCEPTION 'refused by the test' \
+                     USING ERRCODE = '{sqlstate}'; END $$; \
+                     CREATE TRIGGER refuse_audit BEFORE INSERT ON audit_events \
+                     FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION refuse_audit()"
+                ))
+                .await
+            }
+        }
+    }
+
+    pub async fn accept_audit_records(&self) {
+        match self.state().db.dialect {
+            Dialect::Sqlite => self.sql("DROP TRIGGER refuse_audit").await,
+            Dialect::Postgres => self.sql("DROP FUNCTION refuse_audit CASCADE").await,
+        }
+    }
+
     pub async fn issue_token(&self, scopes: &[&str]) -> String {
         let response = self
             .api()
@@ -498,6 +547,10 @@ impl Api {
 
     pub fn cookie(&self) -> &str {
         &self.cookie
+    }
+
+    pub fn csrf(&self) -> &str {
+        &self.csrf
     }
 
     pub async fn get(&self, path: &str) -> reqwest::Response {

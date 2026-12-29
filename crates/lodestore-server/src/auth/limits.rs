@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use crate::config::{Config, parse_proxies};
-use crate::error::{ApiError, ErrorBody};
+use crate::error::{ApiError, ErrorBody, ErrorCode};
 
 const LOGIN_PER_USER_PER_MINUTE: u32 = 5;
 const LOGIN_PER_CLIENT_PER_MINUTE: u32 = 30;
@@ -365,15 +365,17 @@ impl<E: Into<ApiError>> From<E> for GuardError {
     }
 }
 
-fn retry_response(status: StatusCode, code: &str, message: &str, secs: u64) -> Response {
+fn retry_response(status: StatusCode, code: &'static str, message: &str, secs: u64) -> Response {
     let mut response = (
         status,
         Json(ErrorBody {
             code: code.to_string(),
             message: message.to_string(),
+            action: None,
         }),
     )
         .into_response();
+    response.extensions_mut().insert(ErrorCode(code));
     response
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(secs));

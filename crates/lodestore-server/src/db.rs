@@ -66,10 +66,22 @@ impl Db {
             .max_connections(if sqlite { 4 } else { 10 })
             .after_connect(|conn, _| {
                 Box::pin(async move {
+                    // The audit log's intent must be on disk before its action
+                    // starts: a power cut can undo a commit that was not flushed,
+                    // but not what the action did to storage.
                     if conn.backend_name() == "SQLite" {
-                        sqlx::query("PRAGMA synchronous = NORMAL")
+                        sqlx::query("PRAGMA synchronous = FULL")
                             .execute(&mut *conn)
                             .await?;
+                    } else {
+                        let commit: String = sqlx::query_scalar("SHOW synchronous_commit")
+                            .fetch_one(&mut *conn)
+                            .await?;
+                        if commit == "off" {
+                            sqlx::query("SET synchronous_commit = on")
+                                .execute(&mut *conn)
+                                .await?;
+                        }
                     }
                     Ok(())
                 })

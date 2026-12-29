@@ -3,10 +3,10 @@
 
 use std::net::SocketAddr;
 
-use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use axum_extra::extract::cookie::CookieJar;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -22,7 +22,7 @@ use super::{
     session_password_failed, verify_password,
 };
 use crate::db::now_ms;
-use crate::error::{ApiError, ErrorBody};
+use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::maintenance::gc::api::FieldError;
 use crate::state::AppState;
 
@@ -79,6 +79,7 @@ impl IntoResponse for AccountFailure {
             AccountFailure::Guard(error) => error.into_response(),
             AccountFailure::Email => (
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Extension(ErrorCode("validation")),
                 Json(AccountErrors {
                     errors: vec![FieldError {
                         path: "email".into(),
@@ -89,9 +90,11 @@ impl IntoResponse for AccountFailure {
                 .into_response(),
             AccountFailure::Rejected(code, message) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
+                Extension(ErrorCode(code)),
                 Json(ErrorBody {
                     code: code.into(),
                     message: message.into(),
+                    action: None,
                 }),
             )
                 .into_response(),

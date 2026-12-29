@@ -7,7 +7,7 @@ use axum::http::header::{
     CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -120,7 +120,44 @@ fn api_router() -> OpenApiRouter<AppState> {
 }
 
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    api_router().split_for_parts().1
+    let mut spec = api_router().split_for_parts().1;
+    add_audit_unavailable(&mut spec);
+    spec
+}
+
+/// Every recorded route can also answer that its action could not be written down.
+fn add_audit_unavailable(spec: &mut utoipa::openapi::OpenApi) {
+    use utoipa::openapi::{Content, Ref, RefOr, ResponseBuilder};
+    const TEXT: &str = "`audit_unavailable`: the action could not be written to the audit log, \
+        so it did not start";
+    for (path, item) in &mut spec.paths.paths {
+        for (method, operation) in [
+            (Method::GET, &mut item.get),
+            (Method::POST, &mut item.post),
+            (Method::PUT, &mut item.put),
+            (Method::DELETE, &mut item.delete),
+            (Method::PATCH, &mut item.patch),
+        ] {
+            let Some(operation) = operation else { continue };
+            if audit::recorded(&method, path).is_none() {
+                continue;
+            }
+            let responses = &mut operation.responses.responses;
+            match responses.get_mut("503") {
+                Some(RefOr::T(response)) => {
+                    response.description = format!("{}. {TEXT}", response.description);
+                }
+                Some(RefOr::Ref(_)) => {}
+                None => {
+                    let body = Content::new(Some(Ref::from_schema_name("ErrorBody")));
+                    let response = ResponseBuilder::new()
+                        .description(TEXT)
+                        .content("application/json", body);
+                    responses.insert("503".into(), response.build().into());
+                }
+            }
+        }
+    }
 }
 
 macro_rules! csp {
@@ -183,6 +220,7 @@ async fn json_errors(request: Request, next: Next) -> Response {
     let body = ErrorBody {
         code: code.into(),
         message,
+        action: None,
     };
     (parts, Json(body)).into_response()
 }

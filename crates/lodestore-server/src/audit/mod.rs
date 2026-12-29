@@ -4,9 +4,182 @@
 pub mod api;
 pub mod log;
 pub mod request;
+pub mod worker;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 pub use request::*;
+
+use crate::state::AppState;
 
 /// What `log::append` takes: a record without its place in the chain, which
 /// `append` fills in. An `at` of 0 means now.
 pub type Entry = lodestore_format::audit::Record;
+
+/// How long an action waits for its intent; one that takes longer does not start.
+const INTENT_LIMIT: Duration = Duration::from_secs(10);
+/// How long a response waits for its outcome; after that it is written later.
+const OUTCOME_LIMIT: Duration = Duration::from_secs(10);
+const PENDING_MAX: usize = 10_000;
+
+#[derive(Clone, Default)]
+pub struct AuditState {
+    /// Outcomes that could not be written, oldest first.
+    pending: Arc<Mutex<VecDeque<Pending>>>,
+    #[cfg(feature = "test-hooks")]
+    pub hooks: Arc<Hooks>,
+}
+
+/// Faults for tests. 0 and `false` change nothing.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+pub struct Hooks {
+    pub intent_limit_ms: std::sync::atomic::AtomicU64,
+    /// Between the intent's COMMIT and the handover of its number.
+    pub handover_delay_ms: std::sync::atomic::AtomicU64,
+    /// Between the end of the wait for the intent and the end of listening for it.
+    pub close_delay_ms: std::sync::atomic::AtomicU64,
+    /// As a process that dies once its handler is done.
+    pub skip_finish: std::sync::atomic::AtomicBool,
+    /// An outcome is written and the answer to its COMMIT is lost.
+    pub lose_outcome_answer: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "test-hooks")]
+impl AuditState {
+    fn intent_limit(&self) -> Duration {
+        match self
+            .hooks
+            .intent_limit_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => INTENT_LIMIT,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    async fn before_handover(&self) {
+        sleep_ms(&self.hooks.handover_delay_ms).await;
+    }
+
+    async fn before_close(&self) {
+        sleep_ms(&self.hooks.close_delay_ms).await;
+    }
+
+    fn skips_finish(&self) -> bool {
+        self.hooks
+            .skip_finish
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn loses_the_answer(&self) -> bool {
+        self.hooks
+            .lose_outcome_answer
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+async fn sleep_ms(ms: &std::sync::atomic::AtomicU64) {
+    let ms = ms.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+#[cfg(not(feature = "test-hooks"))]
+impl AuditState {
+    fn intent_limit(&self) -> Duration {
+        INTENT_LIMIT
+    }
+
+    async fn before_handover(&self) {}
+
+    async fn before_close(&self) {}
+
+    fn skips_finish(&self) -> bool {
+        false
+    }
+
+    fn loses_the_answer(&self) -> bool {
+        false
+    }
+}
+
+impl AuditState {
+    fn queue(&self) -> MutexGuard<'_, VecDeque<Pending>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep(&self, pending: Pending) {
+        let mut queue = self.queue();
+        if queue.len() < PENDING_MAX {
+            queue.push_back(pending);
+        } else {
+            // `close_lost` will close the event as interrupted.
+            tracing::error!(
+                event = pending.event,
+                "too many audit outcomes wait to be written; this one is dropped"
+            );
+        }
+    }
+
+    fn take(&self) -> Option<Pending> {
+        self.queue().pop_front()
+    }
+
+    fn put_back(&self, pending: Pending) {
+        self.queue().push_front(pending);
+    }
+
+    /// How many outcomes wait to be written.
+    pub fn waiting(&self) -> usize {
+        self.queue().len()
+    }
+}
+
+/// An outcome of `event` to write while its latest is still record `expected`,
+/// so writing it twice is harmless.
+struct Pending {
+    event: i64,
+    expected: i64,
+    entry: Entry,
+}
+
+impl Pending {
+    /// Whether the log now has an answer for it.
+    async fn write(&self, state: &AppState) -> bool {
+        let write = write_outcome(state, self.event, self.expected, self.entry.clone());
+        let event = self.event;
+        match tokio::time::timeout(OUTCOME_LIMIT, write).await {
+            Ok(Ok(_)) => !state.audit.loses_the_answer(),
+            Ok(Err(error)) => {
+                tracing::error!(%error, event, "writing the outcome to the audit log failed");
+                false
+            }
+            Err(_) => {
+                tracing::error!(event, "the audit log did not take the outcome in time");
+                false
+            }
+        }
+    }
+
+    async fn write_or_keep(self, state: &AppState) {
+        if !self.write(state).await {
+            state.audit.keep(self);
+        }
+    }
+}
+
+/// `log::outcome` in a transaction of its own.
+async fn write_outcome(
+    state: &AppState,
+    event: i64,
+    expected: i64,
+    entry: Entry,
+) -> sqlx::Result<Option<i64>> {
+    let mut tx = state.db.begin_write().await?;
+    let seq = log::outcome(&mut tx, event, expected, entry).await?;
+    tx.commit().await?;
+    Ok(seq)
+}
