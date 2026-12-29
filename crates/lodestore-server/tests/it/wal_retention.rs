@@ -1995,8 +1995,15 @@ async fn lost_wal_names_who_deleted_the_base() {
 
         let response = api.delete(&format!("/api/v1/snapshots/{old}")).await;
         assert_eq!(response.status(), 200, "[{name}]");
-        let gone = wait_until(common::WAIT, || async { wal_ids(&pg).await.is_empty() }).await;
-        assert!(gone, "[{name}] the WAL below the older base");
+        // the rows go before the pass says how it ended
+        let ended = wait_until(common::WAIT, || async {
+            let lost = audited(&api, "retention.deleted").await;
+            lost.first()
+                .is_some_and(|lost| lost["outcome"] != "started")
+        })
+        .await;
+        assert!(ended, "[{name}]");
+        assert!(wal_ids(&pg).await.is_empty(), "[{name}]");
 
         let by_hand = &audited(&api, "snapshot.delete").await[0];
         let lost = audited(&api, "retention.deleted").await;
