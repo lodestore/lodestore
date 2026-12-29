@@ -1028,6 +1028,12 @@ impl Sweep {
     }
 }
 
+/// The secret of a link the server issued.
+fn link_secret(link: &Value) -> String {
+    let url = link["url"].as_str().expect("a link");
+    url.split('#').nth(1).expect("a secret").to_string()
+}
+
 /// Every column of every record.
 async fn whole_log(ts: &TestServer) -> String {
     let rows = sqlx::query("SELECT * FROM audit_events")
@@ -1179,8 +1185,7 @@ async fn no_secret_reaches_the_log() {
         let body = json!({ "username": "cnry-user", "role": "operator" });
         let made = sweep.does(&api, Method::POST, "/api/v1/users", body).await;
         let user = made["user"]["id"].as_str().expect("a user id").to_string();
-        let link = made["link"]["url"].as_str().expect("a link");
-        let link = link.split('#').nth(1).unwrap().to_string();
+        let link = link_secret(&made["link"]);
         let body = json!({ "token": link, "password": "cnry-first-password" });
         sweep
             .does(&api, Method::POST, "/api/v1/auth/link/accept", body)
@@ -1204,6 +1209,22 @@ async fn no_secret_reaches_the_log() {
         sweep
             .does(&api, Method::PUT, &path, json!({ "role": "viewer" }))
             .await;
+
+        // The links the server issues later: a renewed invite and a reset.
+        let body = json!({ "username": "cnry-user-two", "role": "viewer" });
+        let other = sweep.does(&api, Method::POST, "/api/v1/users", body).await;
+        secrets.push(link_secret(&other["link"]));
+        for path in [
+            format!(
+                "/api/v1/users/{}/invite",
+                other["user"]["id"].as_str().unwrap()
+            ),
+            format!("/api/v1/users/{user}/password-reset"),
+        ] {
+            let (status, got) = sweep.call(&api, Method::POST, &path, None).await;
+            assert!(status < 300, "[{name}] {path}: {status} {got}");
+            secrets.push(link_secret(&got));
+        }
 
         let body = json!({
             "name": "cnry-token", "scopes": ["snapshots:read"], "expires_in_days": 30,
