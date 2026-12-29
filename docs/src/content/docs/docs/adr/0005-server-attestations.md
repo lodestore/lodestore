@@ -15,7 +15,7 @@ The format needs an object that only the server can create, that survives in the
 
 ### The server MAC key
 
-`k_srv = derive_key("lodestore v1 server mac key", M)`, where M is the master key. It exists only in `ReadKeys`. `WriteKeys`, the writer-keys file and everything the agent receives carry neither `k_srv` nor anything it can be derived from: the agent holds `k_id` and `k_idx`, and derivation runs from M, so a writer-keys holder cannot compute it.
+`k_srv = derive_key("lodestore v1 server mac key", M)`, where M is the master key. It exists only in `ReadKeys`. `WriteKeys`, the writer-keys file and everything the agent receives carry neither `k_srv` nor anything it can be derived from: the agent holds `k_id` and `k_idx`, and derivation runs from M, so a writer-keys holder cannot compute it. The anchors of the audit log use the same key under another MAC domain ([ADR 0011](/docs/adr/0011-audit-log/)).
 
 ### The attestation object
 
