@@ -249,7 +249,7 @@ A **break** is a boundary between two rows where the chain does not hold: the nu
 
 ### Reading anchors
 
-The reader lists the names under `locks/audit-v1-` and nothing else, at most 1,000,000 per repository; with more, the set is not complete. A name whose MAC does not verify is counted and otherwise ignored. In a bucket with versions it then lists every version and delete marker: an anchor seen only there is **hidden**, and counts as an anchor. Thinning deletes only what does not have to stay: an anchor younger than 30 days, and the last of its UTC day, stay. A hidden anchor that had to stay was deleted by somebody else.
+The reader lists the names under `locks/audit-v1-` and nothing else, at most 1,000,000 per repository; with more, the set is not complete. A name whose MAC does not verify is counted and otherwise ignored. In a bucket with versions it then lists every version and delete marker: an anchor seen only there is **hidden**, and counts as an anchor. Thinning deletes only what does not have to stay: an anchor younger than 30 days, and the last of its UTC day, stay. An anchor that is there yields only to a later one that is there too, not to a hidden one. A hidden anchor that had to stay was deleted by somebody else.
 
 The listing of versions has three answers: read; not supported (a folder, SFTP, a store without versions or without the call, or one whose listing is empty although anchors are there); refused (the key may not list versions). With the last two, an anchor deleted by somebody else is not seen in the listing; only a server that remembers what it wrote can miss it. Refused also means that the read was not complete.
 

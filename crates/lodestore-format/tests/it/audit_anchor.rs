@@ -227,6 +227,21 @@ async fn a_thinned_anchor_is_not_one_that_stays() {
     assert_eq!(kept, [30, 40, 35]);
 }
 
+#[tokio::test]
+async fn a_live_anchor_does_not_yield_to_a_hidden_one() {
+    let [early, live, hidden] = [1, 2, 3].map(|n| anchor(n, DAY + n));
+    let mut set = AnchorSet {
+        live: vec![early, live],
+        hidden: vec![hidden],
+        ..AnchorSet::default()
+    };
+    let stay = |set: &AnchorSet| [early, live, hidden].map(|a| stays(&a, set, 100 * DAY));
+    assert_eq!(stay(&set), [false, true, true]);
+    // A hidden one yields to any.
+    set.hidden.push(set.live.remove(1));
+    assert_eq!(stay(&set), [true, false, true]);
+}
+
 async fn read(store: &Store) -> AnchorSet {
     read_anchors(store, &K_SRV, &REPO_ID, MAX_NAMES, &Progress::default())
         .await
