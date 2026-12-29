@@ -263,7 +263,7 @@ async fn write_outcome(
     expected: i64,
     entry: Entry,
 ) -> sqlx::Result<Option<i64>> {
-    let mut tx = state.db.begin_write().await?;
+    let mut tx = log::begin(state).await?;
     let seq = log::outcome(&mut tx, event, expected, entry).await?;
     tx.commit().await?;
     Ok(seq)
