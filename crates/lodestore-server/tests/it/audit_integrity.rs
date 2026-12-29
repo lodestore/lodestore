@@ -2474,14 +2474,16 @@ async fn accept_gap(api: &Api, got: &Value) -> Value {
     body
 }
 
-async fn decide(api: &Api, id: &str, accept: bool, address: &Value) -> reqwest::Response {
-    let body = json!({ "store": id, "use": accept, "reason": "moved it", "address": address });
+/// Decides about the repository `id` as `shown` in a result.
+async fn decide(api: &Api, id: &str, accept: bool, shown: &Value) -> reqwest::Response {
+    let place = &shown["place"];
+    let body = json!({ "store": id, "use": accept, "reason": "moved it", "place": place });
     api.post(STORES, &body).await
 }
 
 /// Decides about the repository as `got` shows it, and returns the new result.
 async fn decided(api: &Api, got: &Value, id: &str, accept: bool) -> Value {
-    let response = decide(api, id, accept, &store(got, id)["address"]).await;
+    let response = decide(api, id, accept, store(got, id)).await;
     let status = response.status();
     let body: Value = response.json().await.unwrap();
     assert_eq!(status, 200, "{body}");
@@ -3078,10 +3080,10 @@ async fn an_admin_decides_about_a_store() {
     redirect(&ts, "a", "moved").await;
     let got = check(&ts, &api, now_ms()).await;
     assert_eq!(store(&got, &a)["state"], "store_changed", "{got}");
-    let address = store(&got, &a)["address"].clone();
-    assert!(address.is_string(), "{got}");
+    let shown = store(&got, &a).clone();
+    assert!(shown["address"].is_string(), "{got}");
 
-    let body = json!({ "store": a, "use": true, "reason": "r", "address": address });
+    let body = json!({ "store": a, "use": true, "reason": "r", "place": shown["place"] });
     let mut empty = body.clone();
     empty["reason"] = json!("");
     assert_eq!(api.post(STORES, &empty).await.status(), 422);
@@ -3105,7 +3107,7 @@ async fn an_admin_decides_about_a_store() {
 
     // It moved once more since the address was shown.
     redirect(&ts, "a", "moved-again").await;
-    let response = decide(&api, &a, true, &address).await;
+    let response = decide(&api, &a, true, &shown).await;
     assert_eq!(refused(response).await, (409, "integrity_changed".into()));
     let got = view(&api).await;
     let now = decided(&api, &got, &a, true).await;
@@ -3180,7 +3182,7 @@ async fn an_admin_decides_about_a_store() {
     sql(&ts, format!("{slot} WHERE id = '{a}'")).await;
     let got = check(&ts, &api, now_ms()).await;
     assert_eq!(store(&got, &a)["state"], "store_changed", "{got}");
-    let response = decide(&api, &a, true, &store(&got, &a)["address"]).await;
+    let response = decide(&api, &a, true, store(&got, &a)).await;
     assert_eq!(
         refused(response).await,
         (422, "repository_unavailable".into())
@@ -3937,5 +3939,54 @@ async fn a_decision_during_a_check_calls_off_the_cleanup() {
     assert_eq!(lock_files(&ts, "a"), all);
     check(&ts, &api, now_ms()).await;
     assert_eq!(lock_files(&ts, "a"), all);
+    ts.stop().await;
+}
+
+/// The same bucket under another endpoint is another place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swapped_endpoint_is_shown_and_decided_on() {
+    let (minio, ts, api, cloud, first) = in_the_cloud().await;
+    let second = FaultProxy::start(minio.endpoint(), FaultPlan::none()).await;
+    let third = FaultProxy::start(minio.endpoint(), FaultPlan::none()).await;
+    let point_at = |proxy: &FaultProxy| {
+        let location = json!({
+            "bucket": "audit", "endpoint": proxy.endpoint(), "path_style": "true",
+        });
+        format!("UPDATE repositories SET location_json = '{location}'")
+    };
+    sql(&ts, point_at(&second)).await;
+    let got = check(&ts, &api, now_ms()).await;
+    let shown = store(&got, &cloud).clone();
+    assert_eq!(shown["change"], "moved", "{got}");
+    for (field, proxy) in [("old_address", &first), ("address", &second)] {
+        let address = shown[field].as_str().unwrap();
+        assert!(address.contains(&proxy.endpoint()), "{field}: {got}");
+        assert!(address.starts_with("s3://audit"), "{field}: {got}");
+    }
+
+    sql(&ts, point_at(&third)).await;
+    let response = decide(&api, &cloud, true, &shown).await;
+    assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+    let puts = |proxy: &FaultProxy| {
+        proxy
+            .requests()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count()
+    };
+    assert_eq!(puts(&third), 0);
+    let got = view(&api).await;
+    decided(&api, &got, &cloud, true).await;
+    assert_eq!(puts(&third), 1);
+
+    // Nothing the address leaves out changes unseen either.
+    sql(&ts, point_at(&second)).await;
+    let shown = store(&view(&api).await, &cloud).clone();
+    let region = point_at(&second).replace("\"bucket\"", "\"region\":\"eu-1\",\"bucket\"");
+    sql(&ts, region).await;
+    let now = store(&view(&api).await, &cloud).clone();
+    assert_eq!(now["address"], shown["address"]);
+    let response = decide(&api, &cloud, true, &shown).await;
+    assert_eq!(refused(response).await, (409, "integrity_changed".into()));
     ts.stop().await;
 }

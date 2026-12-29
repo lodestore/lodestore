@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -21,8 +21,9 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
 use super::stores::{self, Known, Listed, Memory, OpenError, Place};
-use super::{anchor, log, retention, seal as seal_keys};
+use super::{anchor, log, public_endpoint, retention, seal as seal_keys};
 use crate::alerts::model::UNCONFIRMED_AFTER;
+use crate::auth::random_token;
 use crate::db::now_ms;
 use crate::repos::checks::redact_signatures;
 use crate::repos::db::list_repositories;
@@ -1265,6 +1266,8 @@ pub struct IntegrityStore {
     pub old_address: Option<String>,
     /// Where the database has a `store_changed` one now.
     pub address: Option<String>,
+    /// Stands for that place as a whole: a decision about the repository names it.
+    pub place: Option<String>,
     /// The latest decision of an administrator about it.
     pub decision: Option<IntegrityDecision>,
 }
@@ -1278,19 +1281,48 @@ pub struct IntegrityDecision {
     pub reason: String,
 }
 
-/// An address as the list of repositories shows it.
+/// An address as the list of repositories shows it, and the endpoint without
+/// what may carry a credential.
 pub(super) fn shown(place: &Place) -> String {
     let options = serde_json::from_str(&place.address).unwrap_or_default();
-    RepoLocation {
+    let mut location = RepoLocation {
         backend: place.backend.clone(),
         options,
+    };
+    // The address of SFTP begins with it.
+    if location.backend == "sftp" {
+        return location.display();
     }
-    .display()
+    let endpoint = location.options.remove("endpoint");
+    match endpoint.filter(|endpoint| !endpoint.is_empty()) {
+        Some(endpoint) => {
+            let url = match endpoint.contains("://") {
+                true => endpoint,
+                false => format!("https://{endpoint}"),
+            };
+            let endpoint = public_endpoint(&url);
+            let endpoint = endpoint
+                .as_deref()
+                .unwrap_or("an endpoint that is not a URL");
+            format!("{} at {endpoint}", location.display())
+        }
+        None => location.display(),
+    }
 }
 
-/// Where a repository that changed is now: what a decision about it is made of.
-pub(super) fn seen_address(store: &Listed) -> Option<String> {
-    store.differs.and(store.place.as_ref()).map(shown)
+/// Stands for all that the database says of where a repository that changed is
+/// now, also what [`shown`] leaves out: a decision about it holds for no other.
+/// Salted, as an address may hold a credential.
+pub(super) fn place_id(store: &Listed) -> Option<String> {
+    static SALT: LazyLock<String> = LazyLock::new(random_token);
+    let place = store.differs.and(store.place.as_ref())?;
+    let json = serde_json::to_vec(place).ok()?;
+    let key = blake3::hash(SALT.as_bytes());
+    Some(
+        blake3::keyed_hash(key.as_bytes(), &json)
+            .to_hex()
+            .to_string(),
+    )
 }
 
 /// What the alerts of the log are raised from.
@@ -1439,7 +1471,8 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
             newer: seen.is_some_and(|seen| seen.view.newer),
             strangers: seen.map_or(0, |seen| seen.strangers),
             old_address: moved.map(|(old, _)| shown(old)),
-            address: seen_address(&store),
+            address: store.differs.and(store.place.as_ref()).map(shown),
+            place: place_id(&store),
             decision: known
                 .and_then(|known| known.decision.as_ref())
                 .map(|decision| IntegrityDecision {
@@ -1577,7 +1610,7 @@ fn fill(answer: &mut AuditIntegrity, read: &Read) {
 
 #[cfg(test)]
 mod tests {
-    use super::unfinished;
+    use super::{Place, shown, unfinished};
 
     #[test]
     fn an_unfinished_list_names_what_to_remove() {
@@ -1589,5 +1622,47 @@ mod tests {
             "7 objects were read, 3 of them are not anchors. Remove the files that are not \
              anchors by hand."
         ));
+    }
+
+    #[test]
+    fn an_address_shows_the_endpoint_without_credentials() {
+        let cases = [
+            (
+                "s3",
+                "https://u:pw@s3.example:9000/x?sig=pw",
+                "s3://b at https://s3.example:9000",
+            ),
+            ("s3", "minio:9000", "s3://b at https://minio:9000"),
+            (
+                "s3",
+                "https://u:p/w@s3.example",
+                "s3://b at an endpoint that is not a URL",
+            ),
+            ("s3", "", "s3://b"),
+            (
+                "azblob",
+                "https://a.example/?sig=pw",
+                "azblob://c at https://a.example",
+            ),
+            ("gcs", "http://g.example#pw", "gcs://b at http://g.example"),
+            ("sftp", "h.example:22", "sftp://u@h.example:22"),
+            (
+                "other",
+                "https://u:pw@o.example",
+                "other:// at https://o.example",
+            ),
+        ];
+        for (backend, endpoint, expected) in cases {
+            let options = serde_json::json!({
+                "bucket": "b", "container": "c", "user": "u", "endpoint": endpoint,
+            });
+            let place = Place {
+                backend: backend.into(),
+                address: options.to_string(),
+                format_repo_id: [0; 16],
+                config_hash: [0; 32],
+            };
+            assert_eq!(shown(&place), expected, "{backend} {endpoint}");
+        }
     }
 }

@@ -1048,6 +1048,7 @@ mod audit_tests {
             strangers: 0,
             old_address: None,
             address: None,
+            place: None,
             decision: None,
         }
     }

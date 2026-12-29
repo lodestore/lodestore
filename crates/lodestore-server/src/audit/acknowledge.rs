@@ -258,14 +258,14 @@ async fn unchanged(conn: &mut AnyConnection, read: &Read) -> sqlx::Result<Option
 }
 
 /// Accepts the repository `id` as the database names it now, or stops using it.
-/// `address` is where the administrator saw it to be.
+/// `place` is the one the administrator was shown.
 pub async fn store(
     state: &AppState,
     actor: Actor,
     id: &str,
     accept: bool,
     reason: &str,
-    address: Option<&str>,
+    place: Option<&str>,
 ) -> Result<(), ApiError> {
     let failed = |error: sqlx::Error| audit::unavailable(CHANGE_STORE, &error);
     // Opened before anything is locked: a repository may be slow to answer.
@@ -284,8 +284,7 @@ pub async fn store(
             "The repository changed again. Look at its address once more.".into(),
         )
     };
-    let shown = integrity::seen_address(store);
-    if address.unwrap_or_default() != shown.as_deref().unwrap_or_default() {
+    if place != integrity::place_id(store).as_deref() {
         return Err(moved());
     }
     let found = match found {
