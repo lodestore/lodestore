@@ -579,6 +579,8 @@ fn validate_settings(
     }
 }
 
+static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[utoipa::path(
     put,
     tag = "Checks",
@@ -609,6 +611,9 @@ pub async fn put_settings(
         let levels = levels.iter().map(|(level, s)| (level.as_str(), json!(s)));
         json!(levels.collect::<BTreeMap<_, _>>())
     };
+    // One save at a time, read again, so the record names what this one replaced.
+    let _saving = SAVING.lock().await;
+    let saved = db::load_settings(&state, &id).await?;
     audit::diff(&told(&saved), &told(&settings), audit::CHECK_SETTINGS);
     audit::before(&state).await?;
     db::save_settings(&state, &id, &settings).await?;

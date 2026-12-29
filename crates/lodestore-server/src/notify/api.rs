@@ -726,13 +726,16 @@ struct Stored {
     settings: ChannelSettings,
 }
 
-async fn stored(state: &AppState, id: &str) -> Result<Stored, ApiError> {
+async fn stored<'e>(
+    on: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    id: &str,
+) -> Result<Stored, ApiError> {
     let row = sqlx::query(
         "SELECT name, enabled, types_json, kind, source, secret_id, config_json \
          FROM notification_channels WHERE id = $1",
     )
     .bind(id)
-    .fetch_optional(&state.db.pool)
+    .fetch_optional(on)
     .await?
     .ok_or_else(|| ApiError::NotFound("Channel not found.".into()))?;
     let kind: String = row.try_get("kind")?;
@@ -777,7 +780,7 @@ async fn update_channel(
     Path(id): Path<String>,
     Json(input): Json<ChannelInput>,
 ) -> Result<Json<ChannelDto>, ChannelFailure> {
-    let current = stored(&state, &id).await?;
+    let current = stored(&state.db.pool, &id).await?;
     if current.source == ChannelSource::Config {
         return Err(ApiError::Conflict(CONFIG_READ_ONLY.into()).into());
     }
@@ -799,7 +802,20 @@ async fn update_channel(
     if name_taken(&state, &prepared.name, Some(&id)).await? {
         return Err(name_taken_error());
     }
+    // Read again under the write lock, so the record names what this request
+    // replaced. The update that changes nothing locks the row on PostgreSQL.
     let mut tx = state.db.begin_write().await?;
+    sqlx::query("UPDATE notification_channels SET name = name WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    let current = stored(&mut *tx, &id).await?;
+    if prepared.secret.is_none()
+        && current.secret_id.is_some()
+        && !same_target(&current.settings, &prepared.settings)
+    {
+        return Err(ChannelFailure::Fields(vec![secret_again()]));
+    }
     let secret_id = match &prepared.secret {
         Some(secret) => Some(
             state
@@ -873,7 +889,7 @@ async fn delete_channel(
     _auth: Scoped<SettingsWrite>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let current = stored(&state, &id).await?;
+    let current = stored(&state.db.pool, &id).await?;
     if current.source == ChannelSource::Config {
         return Err(ApiError::Conflict(CONFIG_READ_ONLY.into()));
     }

@@ -2054,3 +2054,93 @@ fn every_recorded_route_names_its_refusals() {
     }
     assert!(recorded > 50, "{recorded}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_edits_record_what_each_replaced() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let repo = ts.create_local_repository("main").await;
+        seed_agent(&ts, &repo, "web-01", "[]").await;
+        let api = ts.api().await;
+        let webhook = |called: &str| {
+            json!({ "type": "webhook", "name": called, "enabled": true,
+                    "settings": { "url": "https://example.test/hook" }, "secret": null })
+        };
+        let channels = "/api/v1/notifications/channels";
+        let made: Value = api
+            .post(channels, &webhook("a"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        let channel = format!("{channels}/{}", made["id"].as_str().expect("an id"));
+        let gc = |cron: &str| {
+            json!({ "enabled": false, "cron": cron, "timezone": "UTC", "pause": "24h",
+                    "repack_below_pct": 50, "max_repack": "10GiB" })
+        };
+        let checks = |cron: &str| {
+            let level = |cron: &str| json!({ "enabled": true, "cron": cron, "timezone": "UTC" });
+            json!({ "structure": level(cron), "packs": level("0 4 * * 3"),
+                    "restore": level("0 5 2 * *") })
+        };
+        let revoke = "/api/v1/hosts/web-01/revoke".to_string();
+        let gc_path = format!("/api/v1/repositories/{repo}/gc/settings");
+        let checks_path = format!("/api/v1/repositories/{repo}/checks/settings");
+        let cases = [
+            (Method::PUT, channel, webhook("b"), webhook("c"), "name", 2),
+            (Method::POST, revoke, json!({}), json!({}), "status", 1),
+            (
+                Method::PUT,
+                gc_path,
+                gc("0 3 * * 1"),
+                gc("0 3 * * 2"),
+                "cron",
+                2,
+            ),
+            (
+                Method::PUT,
+                checks_path,
+                checks("0 2 * * 1"),
+                checks("0 2 * * 2"),
+                "cron",
+                2,
+            ),
+        ];
+        for (method, path, first, second, field, changes) in cases {
+            let before = number(&ts, "SELECT MAX(seq) FROM audit_events").await;
+            ts.state().audit.hooks.handover_delay_ms.store(500, SeqCst);
+            // Holds every record back until both requests have run into it.
+            let hold = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let mut tx = ts.state().db.begin_write().await.unwrap();
+                sqlx::query("UPDATE audit_head SET seq = seq")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                tx.commit().await.unwrap();
+            };
+            let (a, b, ()) = tokio::join!(
+                api.request(method.clone(), &path, Some(&first)),
+                api.request(method.clone(), &path, Some(&second)),
+                hold,
+            );
+            ts.state().audit.hooks.handover_delay_ms.store(0, SeqCst);
+            assert!(a.status().is_success(), "[{name}] {path} {}", a.status());
+            assert!(b.status().is_success(), "[{name}] {path} {}", b.status());
+            let items = records(&api).await;
+            let was: Vec<Value> = (items["items"].as_array().unwrap().iter())
+                .filter(|item| item["seq"].as_i64().unwrap() > before)
+                .flat_map(|item| item["changes"].as_array().unwrap().clone())
+                .filter(|change| change["field"].as_str().unwrap().ends_with(field))
+                .map(|change| change["was"].clone())
+                .collect();
+            assert_eq!(was.len(), changes, "[{name}] {path} {was:?}");
+            if changes == 2 {
+                assert_ne!(was[0], was[1], "[{name}] {path}");
+            }
+        }
+        ts.stop().await;
+    }
+}

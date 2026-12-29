@@ -362,7 +362,7 @@ async fn revoke_host(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let now = now_ms();
-    let Some(row) = sqlx::query("SELECT repository_id, status FROM agents WHERE id = $1")
+    let Some(row) = sqlx::query("SELECT repository_id FROM agents WHERE id = $1")
         .bind(&id)
         .fetch_optional(&state.db.pool)
         .await?
@@ -370,12 +370,22 @@ async fn revoke_host(
         return Err(ApiError::NotFound("host not found".into()));
     };
     let repository_id: String = row.try_get("repository_id")?;
-    let status: String = row.try_get("status")?;
     // Under the access lock, so that no SAS is issued between the status change
     // and the session being cut, even when a later step fails.
     let access = state.repos.access_lock(&repository_id);
     let held = access.lock().await;
     let mut tx = state.db.begin_write().await?;
+    // Read under the write lock, so the record names what this request replaced;
+    // the update that changes nothing locks the row on PostgreSQL.
+    sqlx::query("UPDATE agents SET status = status WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    let status: String = sqlx::query("SELECT status FROM agents WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?
+        .try_get("status")?;
     audit::change("status", Some(status.into()), Some("revoked".into()));
     sqlx::query("UPDATE agents SET status = 'revoked', revoked_at = $1 WHERE id = $2 AND status <> 'revoked'")
         .bind(now)
