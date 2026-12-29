@@ -4497,3 +4497,47 @@ async fn a_memory_without_evidence_still_reads() {
     assert_eq!(old.stores.len(), 1);
     ts.stop().await;
 }
+
+/// An anchor whose write ends after the repository was accepted elsewhere is
+/// not one of the new place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_anchor_is_not_one_of_the_new_place() {
+    let (_minio, ts, api, cloud, proxy) = in_the_cloud().await;
+    let opened = stores::open(ts.state(), &cloud).await.ok().unwrap();
+    let config = opened.store.get("config").await.unwrap();
+    let root = ts.local_repo_root("new");
+    std::fs::create_dir_all(root.join("locks")).unwrap();
+    std::fs::write(root.join("config"), &config).unwrap();
+
+    ts.state().audit.hooks.store_wait_ms.store(300, SeqCst);
+    let start = now_ms() + 2 * HOUR;
+    one_record(&ts).await;
+    let (arrived, release) = proxy.hold("PUT", &[]);
+    tick(&ts, start).await;
+    arrived.await.unwrap();
+    let location = json!({ "path": root.to_str().unwrap() });
+    sql(
+        &ts,
+        format!("UPDATE repositories SET backend = 'local', location_json = '{location}'"),
+    )
+    .await;
+    decided(&api, &view(&api).await, &cloud, true).await;
+    release.send(()).unwrap();
+    // The attempt holds the repository until it has noted how it ended.
+    let anchored = || async {
+        tick(&ts, start).await;
+        lock_files(&ts, "new").len() == 1
+    };
+    assert!(crate::common::wait_until(SOON, anchored).await);
+
+    for hours in [2, 4, 6] {
+        let now = start + hours * HOUR + MINUTE;
+        one_record(&ts).await;
+        tick(&ts, now).await;
+        tick(&ts, now + MINUTE).await;
+        let got = check(&ts, &api, now + MINUTE).await;
+        assert_eq!(got["problems"], json!([]), "[{hours}] {got}");
+        assert_eq!(got["outcome"], "ok", "[{hours}] {got}");
+    }
+    ts.stop().await;
+}
