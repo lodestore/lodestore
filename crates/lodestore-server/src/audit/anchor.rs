@@ -94,6 +94,12 @@ impl Anchors {
         }
     }
 
+    /// The anchors this process has put.
+    pub(super) fn puts(&self) -> Vec<Anchor> {
+        let put = self.put.lock().unwrap_or_else(PoisonError::into_inner);
+        put.iter().copied().collect()
+    }
+
     pub(super) fn put_here(&self, anchor: &Anchor) -> bool {
         let put = self.put.lock().unwrap_or_else(PoisonError::into_inner);
         put.contains(anchor)

@@ -4,12 +4,18 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use lodestore_format::audit::anchor::{Anchor, put_anchor, read_anchors};
+use lodestore_format::audit::verify::{
+    Checked, Gap, Outcome as Verdict, StoreView, outcome, verify_export,
+};
 use lodestore_format::audit::{
-    Actor, ActorKind, Change, Detail, Envelope, ExportHeader, GENESIS, Object, Outcome, Owner,
-    Record, export_line, is_sealed, record_hash, seal,
+    Actor, ActorKind, Change, Detail, Envelope, ExportHeader, GENESIS, MAX_HEADER, Object, Outcome,
+    Owner, Record, export_line, is_sealed, record_hash, seal,
 };
 use lodestore_server::audit::export::{Export, Wanted};
-use lodestore_server::audit::{Entry, log, outcomes, retention, seal as seal_keys};
+use lodestore_server::audit::{
+    Entry, integrity, log, outcomes, retention, seal as seal_keys, stores,
+};
 use lodestore_server::db::now_ms;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
@@ -1697,6 +1703,339 @@ async fn an_outcome_column_holds_what_its_body_holds() {
         let stored = text(&ts, "object_name", outcome).await;
         assert!(stored.len() < long.len(), "[{name}]");
         assert_eq!(text(&ts, "object_name", seq).await, stored, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+const INTEGRITY: &str = "/api/v1/audit/integrity";
+
+/// Every anchor in the repositories there are, and their keys as a reader of a
+/// file has them: nothing says when each was connected.
+async fn reader(ts: &TestServer) -> (Vec<Anchor>, seal_keys::Keys) {
+    let mut anchors = Vec::new();
+    for store in stores::list(ts.state()).await.unwrap() {
+        let opened = stores::open(ts.state(), &store.id).await.ok().unwrap();
+        let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+        let progress = Default::default();
+        let set = read_anchors(&opened.store, k_srv, repo_id, usize::MAX, &progress);
+        anchors.extend(set.await.unwrap().live);
+    }
+    let mut keys = seal_keys::keys(ts.state());
+    for key in &mut keys {
+        key.since = 0;
+    }
+    (anchors, keys)
+}
+
+/// What a reader without the server says of `file`.
+fn verified(file: &str, anchors: &[Anchor], keys: seal_keys::Keys) -> (Verdict, Checked) {
+    let checked = verify_export(file.as_bytes(), anchors.to_vec(), keys).unwrap();
+    let view = StoreView {
+        anchors: anchors.to_vec(),
+        ..StoreView::default()
+    };
+    let (verdict, _) = outcome(&checked.report, &[view], checked.now(now_ms()));
+    (verdict, checked)
+}
+
+async fn acknowledge(api: &Api) {
+    let got: Value = api.get(INTEGRITY).await.json().await.unwrap();
+    let problems = got["problems"].as_array().unwrap();
+    let ids: Vec<&Value> = problems.iter().map(|p| &p["id"]).collect();
+    let body = json!({ "problems": ids, "reason": "restored by hand" });
+    let response = api.post("/api/v1/audit/integrity/acknowledge", &body).await;
+    let status = response.status();
+    assert_eq!(status, 200, "{}", response.text().await.unwrap());
+}
+
+/// Writes a record at each of `times`.
+async fn written(ts: &TestServer, times: &[i64]) {
+    for at in times {
+        write(ts, event(*at, "user.create")).await;
+    }
+}
+
+fn numbers_of(file: &str) -> Vec<u64> {
+    let lines = file.lines().skip(1);
+    lines.map(|line| read_line(line).unwrap().seq).collect()
+}
+
+fn header_of(file: &str) -> ExportHeader {
+    ExportHeader::parse(file.lines().next().unwrap()).unwrap()
+}
+
+/// The service lines that hold an acknowledgement.
+fn acknowledgements_of(header: &ExportHeader) -> Vec<Line> {
+    let lines = header.service.iter().map(|line| read_line(line).unwrap());
+    lines
+        .filter(|line| Record::parse(&line.body).unwrap().action == "audit.acknowledge_gap")
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_log_exports_whole() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api) = sealing_server(&backend).await;
+        let t = now_ms() - 10_000_000;
+        written(
+            &ts,
+            &[t, t + 1_000, t + 2_000, t + 3_000, t + 4_000, t + 5_000],
+        )
+        .await;
+        confirm(&ts, now_ms()).await;
+        sql(&ts, "DELETE FROM audit_events WHERE seq = 3").await;
+        confirm(&ts, now_ms()).await;
+        // The answer breaks off, before or after its head was sent.
+        let request = reqwest::Client::new()
+            .get(format!("{}{EXPORT}", ts.rest_url()))
+            .header("cookie", api.cookie());
+        let whole = match request.send().await {
+            Ok(response) => response.text().await,
+            Err(error) => Err(error),
+        };
+        whole.expect_err("a file across a gap");
+
+        acknowledge(&api).await;
+        confirm(&ts, now_ms()).await;
+        let file = export(&api, &[]).await;
+        assert!(!numbers_of(&file).contains(&3), "[{name}] {file}");
+        let (anchors, keys) = reader(&ts).await;
+        let (verdict, _) = verified(&file, &anchors, keys);
+        assert_eq!(verdict, Verdict::Acknowledged, "[{name}] {file}");
+
+        // A period before the acknowledgement takes it along.
+        let to = (t + 4_000).to_string();
+        let file = export(&api, &[("to", &to)]).await;
+        assert_eq!(acknowledgements_of(&header_of(&file)).len(), 1, "[{name}]");
+        let (anchors, keys) = reader(&ts).await;
+        let (verdict, _) = verified(&file, &anchors, keys);
+        assert_eq!(verdict, Verdict::Acknowledged, "[{name}] {file}");
+
+        // A repository connected since gets its seal onto it.
+        let second = ts.create_local_repository("second").await;
+        confirm(&ts, now_ms()).await;
+        let file = export(&api, &[("to", &to)]).await;
+        let (anchors, keys) = reader(&ts).await;
+        let opened = stores::open(ts.state(), &second).await.ok().unwrap();
+        let own: seal_keys::Keys = keys
+            .into_iter()
+            .filter(|key| &key.repo_id == opened.keys.repo_id())
+            .collect();
+        assert_eq!(own.len(), 1, "[{name}]");
+        let (verdict, _) = verified(&file, &anchors, own);
+        assert_eq!(verdict, Verdict::Acknowledged, "[{name}] {file}");
+
+        // A year on the records are deleted, the acknowledgement with them.
+        let ack = sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM audit_events WHERE action = 'audit.acknowledge_gap'",
+        )
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+        let later = now_ms() + 400 * DAY;
+        assert!(!pass(&ts, later).await);
+        drain(&ts, later + DAY + 1_000).await;
+        assert!(!numbers(&ts).await.contains(&ack), "[{name}]");
+        let file = export(&api, &[]).await;
+        let header = header_of(&file);
+        let kept = acknowledgements_of(&header);
+        assert_eq!(kept.len(), 1, "[{name}] {file}");
+        assert_eq!(kept[0].seq, ack as u64, "[{name}]");
+        assert_eq!(seal_keys::parse(&kept[0].seals).len(), 2, "[{name}]");
+        let actions = header.service.iter().map(|line| read_line(line).unwrap());
+        assert!(
+            actions
+                .map(|line| Record::parse(&line.body).unwrap().action)
+                .any(|action| action == "audit.expired"),
+            "[{name}] {file}"
+        );
+        let (anchors, keys) = reader(&ts).await;
+        let (verdict, checked) = verified(&file, &anchors, keys);
+        assert!(verdict != Verdict::Mismatch, "[{name}] {file}");
+        assert!(checked.report.acknowledged.len() == 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_outside_the_log_stay_out_of_a_file() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api) = sealing_server(&backend).await;
+        let t = now_ms() - 10_000_000;
+        written(&ts, &[t, t + 1_000, t + 2_000]).await;
+        let copy = "INSERT INTO audit_events SELECT {AT}, hash, body, seals, at, kind, of_seq, \
+                    actor_kind, actor_id, actor_name, owner_id, address, action, object_kind, \
+                    object_id, object_name, outcome, outcome_seq, follow_kind, follow_id, \
+                    count, search FROM audit_events WHERE seq = 2";
+        for number in ["-5", "0", "1000"] {
+            sql(&ts, copy.replace("{AT}", number)).await;
+        }
+        // A copy of record 2 says so in its body.
+        let copies = |file: &str| numbers_of(file).iter().filter(|n| **n == 2).count();
+        let file = export(&api, &[]).await;
+        assert_eq!(numbers_of(&file), [1, 2, 3, 4], "[{name}] {file}");
+        assert_eq!(header_of(&file).first, Some(1), "[{name}]");
+
+        confirm(&ts, now_ms()).await;
+        acknowledge(&api).await;
+        confirm(&ts, now_ms()).await;
+        // Only the row the head was raised to has joined.
+        let file = export(&api, &[]).await;
+        assert_eq!(copies(&file), 2, "[{name}] {file}");
+        assert_eq!(numbers_of(&file)[0], 1, "[{name}] {file}");
+        let header = header_of(&file);
+        for number in [header.first, header.last, Some(header.through)] {
+            assert!(number.is_some_and(|n| n > 0), "[{name}] {file}");
+        }
+
+        // A head moved back: the rows beyond it are the log again.
+        fresh_log(&ts).await;
+        written(&ts, &[t, t + 1_000, t + 2_000]).await;
+        confirm(&ts, now_ms()).await;
+        sql(
+            &ts,
+            "UPDATE audit_head SET seq = 2, \
+             hash = (SELECT hash FROM audit_events WHERE seq = 2)",
+        )
+        .await;
+        confirm(&ts, now_ms()).await;
+        acknowledge(&api).await;
+        confirm(&ts, now_ms()).await;
+        let file = export(&api, &[]).await;
+        assert!(
+            numbers_of(&file).starts_with(&[1, 2, 3, 4]),
+            "[{name}] {file}"
+        );
+        let (anchors, keys) = reader(&ts).await;
+        let (verdict, _) = verified(&file, &anchors, keys);
+        assert_eq!(verdict, Verdict::Acknowledged, "[{name}] {file}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledgements_that_do_not_fit_are_dropped() {
+    let (ts, api) = sealing_server(&Backend::Sqlite).await;
+    let t = now_ms() - 10_000_000;
+    written(&ts, &[t, t + 1_000, t + 2_000, t + 3_000, t + 4_000]).await;
+    confirm(&ts, now_ms()).await;
+    sql(&ts, "DELETE FROM audit_events WHERE seq = 2").await;
+    confirm(&ts, now_ms()).await;
+    acknowledge(&api).await;
+    // More than a header holds, all later than the one that matters.
+    let filler = Gap {
+        kind: "changed".into(),
+        reason: "filler".into(),
+        breaks: (0..600_u16).map(|n| [n as u8; 16]).collect(),
+        ..Gap::default()
+    };
+    for _ in 0..50 {
+        let mut entry = event(now_ms(), "audit.acknowledge_gap");
+        entry.details = filler.details();
+        sealed(&ts, entry).await;
+    }
+    confirm(&ts, now_ms()).await;
+
+    let to = (t + 3_000).to_string();
+    let file = export(&api, &[("to", &to)]).await;
+    let header = header_of(&file);
+    assert!(file.lines().next().unwrap().len() <= MAX_HEADER);
+    let taken = acknowledgements_of(&header).len();
+    assert!((1..50).contains(&taken), "{taken}");
+    let (anchors, keys) = reader(&ts).await;
+    let (verdict, _) = verified(&file, &anchors, keys);
+    assert_eq!(verdict, Verdict::Mismatch);
+
+    let file = export(&api, &[]).await;
+    let (anchors, keys) = reader(&ts).await;
+    let (verdict, _) = verified(&file, &anchors, keys);
+    assert_eq!(verdict, Verdict::Acknowledged);
+    ts.stop().await;
+}
+
+/// Puts an anchor of record `seq`, made at `created`, and lets a check see it.
+async fn anchor_at(ts: &TestServer, seq: i64, created: i64) {
+    let store = &stores::list(ts.state()).await.unwrap()[0].id;
+    let opened = stores::open(ts.state(), store).await.ok().unwrap();
+    let log: String = sqlx::query_scalar("SELECT log_id FROM audit_head")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+    let digest = |hex: String| HEXLOWER.decode(hex.as_bytes()).unwrap();
+    let anchor = Anchor {
+        log: digest(log).try_into().unwrap(),
+        seq,
+        created,
+        hash: digest(text(ts, "hash", seq).await).try_into().unwrap(),
+    };
+    let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+    put_anchor(&opened.store, k_srv, repo_id, &anchor)
+        .await
+        .unwrap();
+    integrity::check(ts.state(), now_ms()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_period_file_agrees() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api) = sealing_server(&backend).await;
+        let t = now_ms() - 10_000_000;
+        let (from, to) = ((t + 500).to_string(), (t + 2_000).to_string());
+        let period = async |case: &str| {
+            let file = export(&api, &[("from", &from), ("to", &to)]).await;
+            let header = header_of(&file);
+            assert_eq!(header.lodestore_audit, 1, "[{name} {case}]");
+            read(&file).unwrap_or_else(|why| panic!("[{name} {case}] {why}\n{file}"));
+            let (anchors, keys) = reader(&ts).await;
+            (header.through, verified(&file, &anchors, keys).0)
+        };
+        let fresh = async || {
+            fresh_log(&ts).await;
+            // What this server remembers of the log thrown away goes with it.
+            integrity::check(ts.state(), now_ms()).await;
+        };
+        let honest = |got: (u64, Verdict), through: u64, case: &str| {
+            assert_eq!(got.0, through, "[{name} {case}]");
+            assert!(got.1 != Verdict::Mismatch, "[{name} {case}] {got:?}");
+        };
+
+        // No anchor: the first record after the period.
+        fresh().await;
+        written(&ts, &[t, t + 1_000, t + 2_000, t + 3_000, t + 4_000]).await;
+        assert_eq!(period("bare").await.0, 3, "[{name}]");
+        // Lengthened to the nearest anchor at or after it.
+        anchor_at(&ts, 4, now_ms()).await;
+        anchor_at(&ts, 5, now_ms()).await;
+        honest(period("nearest").await, 4, "nearest");
+
+        // The clock went back past the start of the period: the record of the
+        // nearest anchor is older than its end.
+        fresh().await;
+        written(&ts, &[t, t + 1_000, t + 3_000, t]).await;
+        anchor_at(&ts, 4, now_ms()).await;
+        honest(period("kept edge").await, 3, "kept edge");
+        written(&ts, &[t + 5_000]).await;
+        anchor_at(&ts, 5, now_ms()).await;
+        honest(period("next anchor").await, 5, "next anchor");
+
+        // An anchor past the edge was made before the end of the period, so the
+        // edge has to reach beyond it.
+        fresh().await;
+        written(&ts, &[t, t + 1_000, t + 3_000, t]).await;
+        anchor_at(&ts, 3, now_ms()).await;
+        anchor_at(&ts, 4, t + 1_500).await;
+        written(&ts, &[t + 5_000]).await;
+        // Without an anchor that far the file cannot be told from a cut one.
+        assert_eq!(
+            period("uncovered").await,
+            (3, Verdict::Mismatch),
+            "[{name}]"
+        );
+        anchor_at(&ts, 5, now_ms()).await;
+        honest(period("covered").await, 5, "covered");
         ts.stop().await;
     }
 }

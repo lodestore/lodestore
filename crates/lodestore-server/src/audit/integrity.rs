@@ -145,6 +145,20 @@ struct StoreRead {
     set: Option<AnchorSet>,
 }
 
+impl Read {
+    /// The anchors the check matched, each with its repository.
+    pub(super) fn matched(&self) -> impl Iterator<Item = (&str, Anchor)> {
+        self.stores.iter().flat_map(|(id, store)| {
+            let matched = store
+                .view
+                .anchors
+                .iter()
+                .filter(|a| self.report.confirms(a));
+            matched.map(move |anchor| (id.as_str(), *anchor))
+        })
+    }
+}
+
 /// The end of the log as a check saw it.
 #[derive(Clone)]
 pub(super) struct Tail {
