@@ -880,11 +880,19 @@ async fn agent_options_replacement_is_never_echoed() {
     }
     assert_eq!(agent_sas(&ts, &id).await, sas3);
 
+    let records: Vec<String> = sqlx::query_scalar("SELECT body FROM audit_events")
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap();
+    let records = records.join("\n");
+    assert!(records.contains("agentOptions.sas_token"), "{records}");
+    seen.push_str(&records);
+
     let log = logs.take();
     for signature in &signatures {
         assert!(
             !seen.contains(signature.as_str()),
-            "a signature reached a response or a column"
+            "a signature reached a response, a column or the audit log"
         );
         assert!(
             !log.contains(signature.as_str()),
