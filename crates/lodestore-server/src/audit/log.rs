@@ -271,6 +271,51 @@ impl Expected {
         expected
     }
 
+    /// Writes these columns to the row `seq`, and `hash`, the one of its body.
+    pub async fn write(&self, conn: &mut AnyConnection, seq: i64, hash: &str) -> sqlx::Result<()> {
+        let c = &self.columns;
+        sqlx::query(
+            "UPDATE audit_events SET hash = $1, at = $2, kind = $3, of_seq = $4, \
+             actor_kind = $5, actor_id = $6, actor_name = $7, owner_id = $8, address = $9, \
+             action = $10, search = $11 WHERE seq = $12",
+        )
+        .bind(hash)
+        .bind(c.at)
+        .bind(c.kind.as_str())
+        .bind(c.of_seq)
+        .bind(c.actor_kind.as_str())
+        .bind(c.actor_id.as_str())
+        .bind(c.actor_name.as_str())
+        .bind(c.owner_id.as_str())
+        .bind(c.address.as_str())
+        .bind(c.action.as_str())
+        .bind(c.search.as_str())
+        .bind(seq)
+        .execute(&mut *conn)
+        .await?;
+        // What an outcome nobody can read has set stays.
+        if self.open {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE audit_events SET object_kind = $1, object_id = $2, object_name = $3, \
+             outcome = $4, outcome_seq = $5, follow_kind = $6, follow_id = $7, count = $8 \
+             WHERE seq = $9",
+        )
+        .bind(c.object_kind.as_str())
+        .bind(c.object_id.as_str())
+        .bind(c.object_name.as_str())
+        .bind(c.outcome.as_str())
+        .bind(self.outcome_seq)
+        .bind(c.follow_kind.as_str())
+        .bind(c.follow_id.as_str())
+        .bind(c.count)
+        .bind(seq)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// Whether the columns of `row` say this; `search` aside, which depends on
     /// the version of the server. A value of the wrong type says something else.
     pub fn held_by(&self, row: &AnyRow) -> bool {

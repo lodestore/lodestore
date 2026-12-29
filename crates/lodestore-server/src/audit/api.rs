@@ -19,7 +19,7 @@ use utoipa_axum::routes;
 
 use super::export::{Export, Filter, Format, Scope, Span, Wanted};
 use super::integrity::{self, AuditIntegrity};
-use super::{ACTIONS, log, retention, seal, stores};
+use super::{ACTIONS, acknowledge, log, retention, seal, stores};
 use crate::audit;
 use crate::auth::tokens::{AuditRead, Scoped, SettingsWrite};
 use crate::db::now_ms;
@@ -755,6 +755,110 @@ async fn start_check(
     Ok(StatusCode::ACCEPTED)
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct AcknowledgeGap {
+    /// The ids of the problems the latest check shows, all of them.
+    pub problems: Vec<String>,
+    /// Up to 500 characters, kept in the log.
+    pub reason: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct DecideStore {
+    /// The id of the repository.
+    pub store: String,
+    /// Accept it as it is now, or stop using it for the audit log.
+    #[serde(rename = "use")]
+    pub accept: bool,
+    /// Up to 500 characters, kept in the log.
+    pub reason: String,
+    /// The new address as the result shows it; none if it shows none.
+    pub address: Option<String>,
+}
+
+fn reason(text: &str) -> Result<&str, ApiError> {
+    let text = text.trim();
+    if (1..=500).contains(&text.chars().count()) {
+        return Ok(text);
+    }
+    Err(ApiError::Validation(
+        "Give a reason of up to 500 characters.".into(),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    tag = "Audit",
+    operation_id = "acknowledge_audit_gap",
+    summary = "Acknowledge the gaps in the audit log",
+    description = "Says that the problems of the latest check are known. They stay in every \
+        later result, with who acknowledged them, when and why. Needs the password entered in \
+        the last 15 minutes.",
+    path = "/api/v1/audit/integrity/acknowledge",
+    security(("session" = ["settings:write"], "csrf" = [])),
+    request_body = AcknowledgeGap,
+    responses(
+        (status = 200, body = AuditIntegrity),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`, `csrf` or `step_up_required`", body = ErrorBody),
+        (status = 409, description = "`integrity_changed`: the problems are not those of the latest check, or the log changed since. `repository_required`: there is no key to seal with", body = ErrorBody),
+        (status = 422, description = "No reason, or a row that has to be removed by hand", body = ErrorBody),
+        (status = 503, description = "`audit_unavailable`", body = ErrorBody),
+    )
+)]
+async fn acknowledge_gap(
+    State(state): State<AppState>,
+    auth: Scoped<SettingsWrite>,
+    Json(input): Json<AcknowledgeGap>,
+) -> Result<Json<AuditIntegrity>, ApiError> {
+    let user = auth.session()?;
+    auth.require_step_up()?;
+    let actor = audit::person(&user.user_id, &user.username, user.role.as_str());
+    acknowledge::gap(&state, actor, &input.problems, reason(&input.reason)?).await?;
+    Ok(Json(integrity::current(&state).await?))
+}
+
+#[utoipa::path(
+    post,
+    tag = "Audit",
+    operation_id = "decide_audit_repository",
+    summary = "Accept a repository that changed, or stop using it for the audit log",
+    description = "A repository that moved, got another key or appeared outside the server is \
+        trusted only after this. Needs the password entered in the last 15 minutes. The \
+        decision is recorded with the reason.",
+    path = "/api/v1/audit/integrity/stores",
+    security(("session" = ["settings:write"], "csrf" = [])),
+    request_body = DecideStore,
+    responses(
+        (status = 200, body = AuditIntegrity),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`, `csrf` or `step_up_required`", body = ErrorBody),
+        (status = 404, description = "No such repository", body = ErrorBody),
+        (status = 409, description = "`integrity_changed`: the address is not the one the result shows", body = ErrorBody),
+        (status = 422, description = "No reason, or `repository_unavailable`: it can't be accepted", body = ErrorBody),
+        (status = 503, description = "`audit_unavailable`", body = ErrorBody),
+    )
+)]
+async fn decide_store(
+    State(state): State<AppState>,
+    auth: Scoped<SettingsWrite>,
+    Json(input): Json<DecideStore>,
+) -> Result<Json<AuditIntegrity>, ApiError> {
+    let user = auth.session()?;
+    auth.require_step_up()?;
+    let actor = audit::person(&user.user_id, &user.username, user.role.as_str());
+    acknowledge::store(
+        &state,
+        actor,
+        &input.store,
+        input.accept,
+        reason(&input.reason)?,
+        input.address.as_deref(),
+    )
+    .await?;
+    Ok(Json(integrity::current(&state).await?))
+}
+
 /// Every action code a record written by this version can name.
 pub struct AuditAction;
 
@@ -782,4 +886,6 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(preview_retention))
         .routes(routes!(get_integrity))
         .routes(routes!(start_check))
+        .routes(routes!(acknowledge_gap))
+        .routes(routes!(decide_store))
 }

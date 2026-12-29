@@ -506,6 +506,7 @@ async fn head(ts: &TestServer) -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gone_store_still_seals() {
     for (case, edit) in [
+        ("stopped using", "UPDATE repositories SET name = name"),
         ("deleted", "DELETE FROM repositories WHERE name = 'a'"),
         (
             "moved",
@@ -515,10 +516,13 @@ async fn a_gone_store_still_seals() {
     ] {
         let ts = quiet(&Backend::Sqlite).await;
         let api = ts.api().await;
-        ts.create_local_repository("a").await;
+        let a = ts.create_local_repository("a").await;
         ts.create_local_repository("b").await;
         assert_eq!(set_days(&api, 90).await, 204, "[{case}]");
         sql(&ts, edit).await;
+        if case == "stopped using" {
+            assert_eq!(decide(&api, &a, false, &Value::Null).await.status(), 200);
+        }
         assert_eq!(days(&api).await["days"], 90, "[{case}]");
         assert_eq!(set_days(&api, 100).await, 204, "[{case}]");
         assert_eq!(seals_of(&ts, head(&ts).await).await, 2, "[{case}]");
@@ -1001,6 +1005,9 @@ async fn an_honest_log_has_no_problems() {
             assert_eq!(set_days(&operator, 100).await, 403, "[{name}]");
         }
         tick(&ts, now_ms()).await;
+        check(&ts, &api, now_ms()).await;
+        let response = acknowledge(&api, &[], "r").await;
+        assert_eq!(refused(response).await, (409, "integrity_changed".into()));
 
         // An outcome written while a check is under way.
         let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
@@ -1388,6 +1395,28 @@ async fn a_new_log_in_an_old_bucket_asks_once() {
     assert_eq!(got["outcome"], "mismatch", "{got}");
     assert_eq!(kinds(&got), ["other_log"], "{got}");
     assert_eq!(got["problems"][0]["to"], old, "{got}");
+    accept_gap(&api, &got).await;
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["problems"], json!([]), "{got}");
+    assert_eq!(got["outcome"], "acknowledged", "{got}");
+
+    let a = store(&got, got["stores"][0]["id"].as_str().unwrap())["id"].clone();
+    let opened = stores::open(ts.state(), a.as_str().unwrap()).await;
+    let opened = opened.ok().unwrap();
+    let third = Anchor {
+        log: [4; 16],
+        seq: 1,
+        created: now_ms(),
+        hash: [9; 32],
+    };
+    let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+    put_anchor(&opened.store, k_srv, repo_id, &third)
+        .await
+        .unwrap();
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(kinds(&got), ["other_log"], "{got}");
     ts.stop().await;
 }
 
@@ -2308,7 +2337,7 @@ async fn a_lost_expiry_seal_does_not_stop_retention() {
     checked(&ts, due).await;
     let got = problem(&api).await;
     assert!(got.contains("match its anchors"), "{got}");
-    acknowledge_all(&ts, due).await;
+    accept_gap(&api, &view(&api).await).await;
     checked(&ts, due).await;
     let got = problem(&api).await;
     assert!(got.starts_with("The record that sets the period"), "{got}");
@@ -2320,6 +2349,23 @@ async fn a_lost_expiry_seal_does_not_stop_retention() {
     assert!(left[0] > stay[0], "{stay:?} {left:?}");
     let got = view(&api).await;
     assert_eq!(got["problems"], json!([]), "{got}");
+    assert_eq!(days(&api).await["problem"], Value::Null);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gone_repository_that_is_not_waited_for_lets_retention_on() {
+    let (ts, api, due) = due(&Backend::Sqlite, 5).await;
+    let b = ts.create_local_repository("b").await;
+    checked(&ts, due).await;
+    sql(&ts, format!("DELETE FROM repositories WHERE id = '{b}'")).await;
+    checked(&ts, due).await;
+    assert!(!expire(&ts, due).await);
+    assert!(numbers(&ts).await.contains(&5));
+    decided(&api, &view(&api).await, &b, false).await;
+    checked(&ts, due).await;
+    expire(&ts, due).await;
+    assert!(!numbers(&ts).await.contains(&5));
     assert_eq!(days(&api).await["problem"], Value::Null);
     ts.stop().await;
 }
@@ -2346,4 +2392,862 @@ async fn a_slow_check_delays_nobody() {
     drop(gate);
     running.await.unwrap();
     ts.stop().await;
+}
+
+const ACKNOWLEDGE: &str = "/api/v1/audit/integrity/acknowledge";
+const STORES: &str = "/api/v1/audit/integrity/stores";
+/// A row at a number of its own, copied from row `{N}`.
+const COPY: &str = "INSERT INTO audit_events SELECT {AT}, hash, body, seals, at, kind, of_seq, \
+                    actor_kind, actor_id, actor_name, owner_id, address, action, object_kind, \
+                    object_id, object_name, outcome, outcome_seq, follow_kind, follow_id, \
+                    count, search FROM audit_events WHERE seq = {N}";
+
+fn ids(view: &Value) -> Vec<String> {
+    let problems = view["problems"].as_array().unwrap();
+    problems
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().into())
+        .collect()
+}
+
+/// The status of a refusal and its code.
+async fn refused(response: reqwest::Response) -> (u16, String) {
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap_or_default();
+    (status, body["code"].as_str().unwrap_or_default().into())
+}
+
+async fn acknowledge(api: &Api, ids: &[String], reason: &str) -> reqwest::Response {
+    api.post(ACKNOWLEDGE, &json!({ "problems": ids, "reason": reason }))
+        .await
+}
+
+/// Acknowledges everything `got` shows, and returns the result that follows.
+async fn accept_gap(api: &Api, got: &Value) -> Value {
+    let response = acknowledge(api, &ids(got), "restored by hand").await;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+async fn decide(api: &Api, id: &str, accept: bool, address: &Value) -> reqwest::Response {
+    let body = json!({ "store": id, "use": accept, "reason": "moved it", "address": address });
+    api.post(STORES, &body).await
+}
+
+/// Decides about the repository as `got` shows it, and returns the new result.
+async fn decided(api: &Api, got: &Value, id: &str, accept: bool) -> Value {
+    let response = decide(api, id, accept, &store(got, id)["address"]).await;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+async fn count(ts: &TestServer, condition: &str) -> i64 {
+    let query = format!("SELECT COUNT(*) FROM audit_events WHERE {condition}");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+}
+
+const DONE: &str = "action = 'audit.acknowledge_gap' AND outcome = 'done'";
+
+/// What the records of acknowledgements say, one map for each.
+async fn gaps(ts: &TestServer) -> Vec<BTreeMap<String, Detail>> {
+    let query = format!("SELECT body FROM audit_events WHERE {DONE} ORDER BY seq");
+    let bodies: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap();
+    bodies
+        .iter()
+        .map(|body| Record::parse(body).unwrap().details)
+        .collect()
+}
+
+/// Appends a record with nothing but what places it in the chain.
+async fn append_bare(ts: &TestServer) {
+    let end = head(ts).await;
+    let last = text(ts, "body", end).await;
+    let mut envelope: Value = serde_json::from_str(&last).unwrap();
+    let fields = envelope.as_object_mut().unwrap();
+    fields.retain(|field, _| matches!(field.as_str(), "v" | "log" | "at"));
+    fields.insert("seq".into(), (end + 1).into());
+    fields.insert("prev".into(), text(ts, "hash", end).await.into());
+    let added = envelope.to_string();
+    let hash = data_encoding::HEXLOWER.encode(&record_hash(added.as_bytes()));
+    let copy = COPY.replace("{AT}", &(end + 1).to_string());
+    sql(ts, copy.replace("{N}", &end.to_string())).await;
+    sqlx::query("UPDATE audit_events SET body = $1, hash = $2 WHERE seq = $3")
+        .bind(added)
+        .bind(&hash)
+        .bind(end + 1)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+    let head = format!("UPDATE audit_head SET seq = {}, hash = '{hash}'", end + 1);
+    sql(ts, head).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledging_needs_a_password_and_the_same_gap() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, a) = anchored(&backend).await;
+        let end = head(&ts).await;
+        sql(
+            &ts,
+            format!("DELETE FROM audit_events WHERE seq = {}", end - 4),
+        )
+        .await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{name}] {got}");
+        let shown = ids(&got);
+
+        sql(&ts, "UPDATE sessions SET authenticated_at = 0").await;
+        let response = acknowledge(&api, &shown, "r").await;
+        assert_eq!(refused(response).await, (403, "step_up_required".into()));
+        let seals: String = sqlx::query_scalar(
+            "SELECT seals FROM audit_events WHERE action = 'audit.acknowledge_gap' \
+             AND outcome = 'refused'",
+        )
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+        assert!(seal_keys::parse(&seals).is_empty(), "[{name}]");
+
+        let api = ts.api().await;
+        for reason in ["", "  ", &"я".repeat(501)] {
+            let response = acknowledge(&api, &shown, reason).await;
+            assert_eq!(response.status(), 422, "[{name}] {reason}");
+        }
+        let body = json!({ "problems": shown, "reason": "r" });
+        let token = ts.issue_token(&["audit:read"]).await;
+        let response = reqwest::Client::new()
+            .post(format!("{}{ACKNOWLEDGE}", ts.rest_url()))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "[{name}]");
+        let operator = ts.user("op", "operator").await;
+        assert_eq!(operator.post(ACKNOWLEDGE, &body).await.status(), 403);
+
+        // Not exactly what is shown. A check is asked for.
+        integrity::step(ts.state(), now_ms()).await;
+        assert!(!integrity::step(ts.state(), now_ms()).await, "[{name}]");
+        let mut more = shown.clone();
+        more.push("00".repeat(32));
+        for wrong in [Vec::new(), more] {
+            let response = acknowledge(&api, &wrong, "r").await;
+            assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+        }
+        assert!(integrity::step(ts.state(), now_ms()).await, "[{name}]");
+        assert_eq!(count(&ts, DONE).await, 0, "[{name}]");
+
+        // A log that cannot be written.
+        let shown = ids(&view(&api).await);
+        let refuse: &[&str] = match backend {
+            Backend::Sqlite => &["CREATE TRIGGER refuse BEFORE INSERT ON audit_events \
+                                  BEGIN SELECT RAISE(ABORT, 'no'); END"],
+            Backend::Postgres(_) => &[
+                "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'no'; END $$",
+                "CREATE TRIGGER refuse BEFORE INSERT ON audit_events \
+                 FOR EACH ROW EXECUTE FUNCTION refuse()",
+            ],
+        };
+        for statement in refuse {
+            sql(&ts, *statement).await;
+        }
+        let response = acknowledge(&api, &shown, "r").await;
+        assert_eq!(refused(response).await, (503, "audit_unavailable".into()));
+        let drop = match backend {
+            Backend::Sqlite => "DROP TRIGGER refuse",
+            Backend::Postgres(_) => "DROP TRIGGER refuse ON audit_events",
+        };
+        sql(&ts, drop).await;
+        assert_eq!(count(&ts, DONE).await, 0, "[{name}]");
+
+        // Changed after the check: the record it ended at, or a row beyond.
+        for _ in 0..3 {
+            one_record(&ts).await;
+        }
+        let got = check(&ts, &api, now_ms()).await;
+        let last = head(&ts).await;
+        let edit = "UPDATE audit_events SET body = REPLACE(body, 'user.create', 'user.delete')";
+        sql(&ts, format!("{edit} WHERE seq = {last}")).await;
+        let response = acknowledge(&api, &ids(&got), "r").await;
+        assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+        for _ in 0..3 {
+            one_record(&ts).await;
+        }
+        let got = check(&ts, &api, now_ms()).await;
+        rewrite(&ts, head(&ts).await - 2).await;
+        let response = acknowledge(&api, &ids(&got), "r").await;
+        assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+        let end = head(&ts).await;
+        let copy = COPY.replace("{AT}", &(end + 1000).to_string());
+        sql(&ts, copy.replace("{N}", &end.to_string())).await;
+        let got = check(&ts, &api, now_ms()).await;
+        sql(
+            &ts,
+            format!(
+                "UPDATE audit_events SET body = 'x' WHERE seq = {}",
+                end + 1000
+            ),
+        )
+        .await;
+        let response = acknowledge(&api, &ids(&got), "r").await;
+        assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+        assert_eq!(count(&ts, DONE).await, 0, "[{name}]");
+
+        // Records appended since the check are no change.
+        let got = check(&ts, &api, now_ms()).await;
+        one_record(&ts).await;
+        accept_gap(&api, &got).await;
+
+        // Nothing to seal with: the repository is gone and was never one.
+        let got = check(&ts, &api, now_ms()).await;
+        sql(&ts, "DELETE FROM audit_memory").await;
+        sql(&ts, format!("DELETE FROM repositories WHERE id = '{a}'")).await;
+        reset_log(&ts).await;
+        let response = acknowledge(&api, &ids(&got), "r").await;
+        assert_eq!(refused(response).await, (409, "repository_required".into()));
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_problem_can_be_closed() {
+    let insert_below = COPY.replace("{AT}", "-5");
+    let insert_beyond = COPY.replace("{AT}", "{H} + 1000");
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("row", vec!["DELETE FROM audit_events WHERE seq = {N}"]),
+        (
+            "body",
+            vec![
+                "UPDATE audit_events SET body = REPLACE(body, 'user.create', 'user.delete') \
+                 WHERE seq = {N}",
+            ],
+        ),
+        (
+            "head",
+            vec![
+                "UPDATE audit_head SET hash = \
+                 '1111111111111111111111111111111111111111111111111111111111111111'",
+            ],
+        ),
+        (
+            "head moved back",
+            vec![
+                "UPDATE audit_head SET seq = {N} - 1, \
+                 hash = (SELECT hash FROM audit_events WHERE seq = {N} - 1)",
+            ],
+        ),
+        (
+            "log",
+            vec!["UPDATE audit_head SET log_id = '22222222222222222222222222222222'"],
+        ),
+        (
+            "column",
+            vec!["UPDATE audit_events SET actor_name = 'x' WHERE seq = {N}"],
+        ),
+        (
+            "seals",
+            vec!["UPDATE audit_events SET seals = '[]' WHERE action = 'audit.change_retention'"],
+        ),
+        ("a row below", vec![insert_below.as_str()]),
+        ("a row beyond", vec![insert_beyond.as_str()]),
+        (
+            "a field name",
+            vec![
+                "UPDATE audit_events SET body = REPLACE(body, '\"kind\":', '\"kinx\":') \
+                 WHERE seq = {N}",
+            ],
+        ),
+    ];
+    for backend in backends() {
+        let name = backend.name();
+        let special = ["anchor gone", "bare record"].map(|case| (case, Vec::new()));
+        for (case, edits) in cases.iter().cloned().chain(special) {
+            let (ts, api, _) = anchored(&backend).await;
+            let end = head(&ts).await;
+            if case == "anchor gone" {
+                assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+                for file in lock_files(&ts, "a") {
+                    std::fs::remove_file(file).unwrap();
+                }
+            }
+            if case == "bare record" {
+                append_bare(&ts).await;
+            }
+            for edit in edits {
+                let edit = edit.replace("{N}", &(end - 1).to_string());
+                sql(&ts, edit.replace("{H}", &end.to_string())).await;
+            }
+            let got = check(&ts, &api, now_ms()).await;
+            assert_eq!(got["outcome"], "mismatch", "[{name} {case}] {got}");
+            if matches!(case, "a row beyond" | "a field name" | "bare record") {
+                for _ in 0..3 {
+                    one_record(&ts).await;
+                }
+            }
+            let now = accept_gap(&api, &got).await;
+            assert_eq!(now["problems"], json!([]), "[{name} {case}] {now}");
+
+            let written = gaps(&ts).await;
+            for problem in got["problems"].as_array().unwrap() {
+                let id = Detail::Text(problem["id"].as_str().unwrap().into());
+                let said = written.iter().find(|gap| gap["problem"] == id);
+                let said = said.unwrap_or_else(|| panic!("[{name} {case}] {problem}"));
+                let kind = problem["kind"].as_str().unwrap();
+                assert_eq!(said["kind"], Detail::Text(kind.into()), "[{name} {case}]");
+                for field in ["from", "to", "count"] {
+                    let want = problem[field].as_i64().map(Detail::Int);
+                    assert_eq!(said.get(field), want.as_ref(), "[{name} {case}] {field}");
+                }
+            }
+
+            // An anchor that was gone is put anew only after a check.
+            for hours in [2, 4] {
+                one_record(&ts).await;
+                tick(&ts, now_ms() + hours * HOUR).await;
+                check(&ts, &api, now_ms()).await;
+            }
+            for _ in 0..2 {
+                let got = check(&ts, &api, now_ms()).await;
+                assert_eq!(got["problems"], json!([]), "[{name} {case}] {got}");
+                assert_eq!(got["outcome"], "acknowledged", "[{name} {case}] {got}");
+            }
+            ts.stop().await;
+        }
+
+        // The seals of the records the server itself writes.
+        let (ts, api, due) = due(&backend, 5).await;
+        checked(&ts, due).await;
+        expire(&ts, due).await;
+        for action in ["audit.expired", "audit.acknowledge_gap"] {
+            sql(
+                &ts,
+                format!("UPDATE audit_events SET seals = '' WHERE action = '{action}'"),
+            )
+            .await;
+            checked(&ts, due).await;
+            let got = view(&api).await;
+            assert_eq!(got["outcome"], "mismatch", "[{name} {action}] {got}");
+            accept_gap(&api, &got).await;
+            checked(&ts, due).await;
+            let got = view(&api).await;
+            assert_eq!(got["problems"], json!([]), "[{name} {action}] {got}");
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_at_the_end_of_numbers_is_refused() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, _) = anchored(&backend).await;
+        let end = head(&ts).await;
+        let far = ((1_i64 << 62) + 1).to_string();
+        let copy = COPY.replace("{AT}", &far);
+        sql(&ts, copy.replace("{N}", &end.to_string())).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{name}] {got}");
+
+        let response = acknowledge(&api, &ids(&got), "r").await;
+        assert_eq!(response.status(), 422, "[{name}]");
+        let body = response.text().await.unwrap();
+        assert!(body.contains(&far), "[{name}] {body}");
+        assert_eq!(head(&ts).await, end, "[{name}]");
+        assert_eq!(count(&ts, DONE).await, 0, "[{name}]");
+        assert_eq!(one_record(&ts).await, end + 1, "[{name}]");
+
+        sql(&ts, format!("DELETE FROM audit_events WHERE seq = {far}")).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["problems"], json!([]), "[{name}] {got}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mass_column_edit_closes_at_once() {
+    let (mut ts, api, _) = anchored(&Backend::Sqlite).await;
+    let first = head(&ts).await + 1;
+    aged(&ts, 0, 2500).await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    let edit = format!("UPDATE audit_events SET address = 'x' WHERE seq >= {first}");
+    let edited = format!("address = 'x' AND seq >= {first}");
+    sql(&ts, &edit).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(kinds(&got), ["columns"], "{got}");
+    accept_gap(&api, &got).await;
+    // A restart between the two loses the permission to repair.
+    ts.restart().await;
+    let api = ts.api().await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(kinds(&got), ["columns"], "{got}");
+    assert_eq!(count(&ts, &edited).await, 2500);
+    accept_gap(&api, &got).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["problems"], json!([]), "{got}");
+    assert_eq!(got["outcome"], "acknowledged", "{got}");
+    assert_eq!(count(&ts, &edited).await, 0);
+    ts.stop().await;
+
+    // Retention waits for the check that follows the decision.
+    let (ts, api, due) = due(&Backend::Sqlite, 5).await;
+    sql(&ts, "UPDATE audit_events SET address = 'x' WHERE seq <= 3").await;
+    checked(&ts, due).await;
+    accept_gap(&api, &view(&api).await).await;
+    let stay = numbers(&ts).await;
+    assert!(!expire(&ts, due).await);
+    assert!(numbers(&ts).await.starts_with(&stay));
+    checked(&ts, due).await;
+    expire(&ts, due).await;
+    assert!(!numbers(&ts).await.contains(&5));
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_than_shown_closes_in_rounds() {
+    let (ts, api, _) = anchored(&Backend::Sqlite).await;
+    let first = head(&ts).await + 1;
+    aged(&ts, 0, 5001).await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    sql(
+        &ts,
+        format!(
+            "DELETE FROM audit_events WHERE seq >= {first} AND (seq - {first}) % 2 = 1 \
+             AND seq < {first} + 5000"
+        ),
+    )
+    .await;
+    let mut got = check(&ts, &api, now_ms()).await;
+    let mut rounds = 0;
+    while got["outcome"] == "mismatch" {
+        assert_eq!(got["more"], rounds < 2, "{rounds}");
+        accept_gap(&api, &got).await;
+        got = check(&ts, &api, now_ms()).await;
+        rounds += 1;
+        assert!(rounds <= 3, "{got}");
+    }
+    assert_eq!(rounds, 3);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witness_newer_than_the_log_is_lowered() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    ts.create_local_repository("a").await;
+    aged(&ts, 0, 500).await;
+    ts.create_local_repository("b").await;
+    tick(&ts, now_ms()).await;
+    sql(&ts, "DELETE FROM audit_events WHERE seq > 100").await;
+    sql(
+        &ts,
+        "UPDATE audit_head SET seq = 100, \
+         hash = (SELECT hash FROM audit_events WHERE seq = 100)",
+    )
+    .await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "mismatch", "{got}");
+    accept_gap(&api, &got).await;
+    assert_eq!(set_days(&api, 100).await, 204);
+    assert_eq!(days(&api).await["days"], 100);
+
+    // Since the wipe the key of the newer repository is needed too.
+    let mut keys = seal_keys::keys(ts.state());
+    assert_eq!(keys.len(), 2);
+    keys.truncate(1);
+    let mut tx = ts.state().db.begin_write().await.unwrap();
+    log::append_sealed(&mut tx, period_entry(90), &keys)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(days(&api).await["days"], Value::Null);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_seal_stays_lost() {
+    let (ts, api, _) = anchored(&Backend::Sqlite).await;
+    assert_eq!(set_days(&api, 90).await, 204);
+    let period = head(&ts).await;
+    let lose = |seq: i64| format!("UPDATE audit_events SET seals = '' WHERE seq = {seq}");
+    sql(&ts, lose(period)).await;
+    let got = check(&ts, &api, now_ms()).await;
+    accept_gap(&api, &got).await;
+    let ack = head(&ts).await;
+    assert_eq!(days(&api).await["days"], Value::Null);
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "acknowledged", "{got}");
+    assert_eq!(seals_of(&ts, period).await, 0);
+    assert_eq!(set_days(&api, 100).await, 204);
+    assert_eq!(days(&api).await["days"], 100);
+
+    // Without its seal the acknowledgement forgives nothing.
+    sql(&ts, lose(ack)).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "mismatch", "{got}");
+    let shown = got["problems"].as_array().unwrap();
+    let numbers: Vec<i64> = shown.iter().map(|p| p["from"].as_i64().unwrap()).collect();
+    assert!(numbers.contains(&period), "{got}");
+    accept_gap(&api, &got).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["problems"], json!([]), "{got}");
+
+    // Nobody sealed this one, so a repository connected later does not either.
+    let forged = write(&ts, period_entry(3000)).await;
+    let got = check(&ts, &api, now_ms()).await;
+    accept_gap(&api, &got).await;
+    ts.create_local_repository("c").await;
+    check(&ts, &api, now_ms()).await;
+    assert_eq!(seals_of(&ts, forged).await, 0);
+    assert_eq!(seals_of(&ts, period).await, 0);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_gap_stays() {
+    let (mut ts, api, _) = anchored(&Backend::Sqlite).await;
+    let gone = head(&ts).await - 1;
+    sql(&ts, format!("DELETE FROM audit_events WHERE seq = {gone}")).await;
+    let got = check(&ts, &api, now_ms()).await;
+
+    // A check that is under way when the gap is acknowledged says nothing.
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    let listed = ts.state().audit.hooks.listed.load(SeqCst);
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::check(&state, now).await });
+    listed_past(&ts, listed).await;
+    let response = accept_gap(&api, &got).await;
+    let shows = |got: &Value| {
+        assert_eq!(got["problems"], json!([]), "{got}");
+        let gap = &got["acknowledged"][0];
+        assert_eq!(gap["name"], "admin", "{got}");
+        assert_eq!(gap["reason"], "restored by hand", "{got}");
+        assert_eq!(gap["from"], gone, "{got}");
+        assert_eq!(gap["count"], 1, "{got}");
+        assert!(gap["at"].as_i64().unwrap() > 0, "{got}");
+    };
+    shows(&response);
+    drop(gate);
+    running.await.unwrap();
+    shows(&view(&api).await);
+    assert!(integrity::step(ts.state(), now_ms()).await);
+
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    shows(&check(&ts, &api, now_ms()).await);
+    ts.restart().await;
+    let api = ts.api().await;
+    shows(&check(&ts, &api, now_ms()).await);
+    let response = api.get("/api/v1/audit/records").await;
+    let feed = response.text().await.unwrap();
+    assert!(feed.contains("audit.acknowledge_gap"), "{feed}");
+
+    let end = one_record(&ts).await;
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 4 * HOUR).await;
+    sql(&ts, format!("DELETE FROM audit_events WHERE seq = {end}")).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "mismatch", "{got}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_record_can_be_acknowledged() {
+    let (ts, api, due) = due(&Backend::Sqlite, 5).await;
+    sql(
+        &ts,
+        "UPDATE audit_events SET body = 'x' || body WHERE seq = 3",
+    )
+    .await;
+    checked(&ts, due).await;
+    assert!(!expire(&ts, due).await);
+    assert!(numbers(&ts).await.contains(&3));
+    accept_gap(&api, &view(&api).await).await;
+    checked(&ts, due).await;
+    expire(&ts, due).await;
+    assert!(!numbers(&ts).await.contains(&3));
+
+    // An event with its outcome: the columns come back from both.
+    assert_eq!(api.post(CHECK, &json!({})).await.status(), 202);
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT MAX(seq) FROM audit_events WHERE action = 'audit.check' AND kind = 'event'",
+    )
+    .fetch_one(&ts.state().db.pool)
+    .await
+    .unwrap();
+    let columns = async || {
+        let mut got = Vec::new();
+        for column in ["hash", "outcome", "object_name", "address", "action"] {
+            got.push(text(&ts, column, seq).await);
+        }
+        got.push(
+            count(&ts, &format!("seq = {seq} AND count IS NULL"))
+                .await
+                .to_string(),
+        );
+        got
+    };
+    let before = columns().await;
+    assert_eq!(before[1], "done");
+    checked(&ts, due).await;
+    sql(
+        &ts,
+        format!(
+            "UPDATE audit_events SET hash = 'x', outcome = 'failed', object_name = 'y', \
+             address = 'z', count = 7 WHERE seq = {seq}"
+        ),
+    )
+    .await;
+    checked(&ts, due).await;
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "mismatch", "{got}");
+    accept_gap(&api, &got).await;
+    checked(&ts, due).await;
+    assert_eq!(columns().await, before);
+    let got = view(&api).await;
+    assert_eq!(got["problems"], json!([]), "{got}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_decides_about_a_store() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let b = ts.create_local_repository("b").await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    redirect(&ts, "a", "moved").await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(store(&got, &a)["state"], "store_changed", "{got}");
+    let address = store(&got, &a)["address"].clone();
+    assert!(address.is_string(), "{got}");
+
+    let body = json!({ "store": a, "use": true, "reason": "r", "address": address });
+    let mut empty = body.clone();
+    empty["reason"] = json!("");
+    assert_eq!(api.post(STORES, &empty).await.status(), 422);
+    let token = ts.issue_token(&["audit:read"]).await;
+    let response = reqwest::Client::new()
+        .post(format!("{}{STORES}", ts.rest_url()))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let operator = ts.user("op", "operator").await;
+    assert_eq!(operator.post(STORES, &body).await.status(), 403);
+    sql(&ts, "UPDATE sessions SET authenticated_at = 0").await;
+    let response = api.post(STORES, &body).await;
+    assert_eq!(refused(response).await, (403, "step_up_required".into()));
+    let api = ts.api().await;
+    let done = "action = 'audit.change_store' AND outcome = 'done'";
+    assert_eq!(count(&ts, done).await, 0);
+
+    // It moved once more since the address was shown.
+    redirect(&ts, "a", "moved-again").await;
+    let response = decide(&api, &a, true, &address).await;
+    assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+    let got = view(&api).await;
+    let now = decided(&api, &got, &a, true).await;
+    assert_eq!(store(&now, &a)["decision"]["accepted"], true, "{now}");
+    assert_eq!(store(&now, &a)["decision"]["name"], "admin", "{now}");
+    assert_eq!(store(&now, &a)["decision"]["reason"], "moved it", "{now}");
+    assert_ne!(store(&now, &a)["state"], "store_changed", "{now}");
+    let record: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT body FROM audit_events WHERE {done}"
+    )))
+    .fetch_one(&ts.state().db.pool)
+    .await
+    .unwrap();
+    let details = Record::parse(&record).unwrap().details;
+    assert_ne!(details["old_address"], details["address"], "{record}");
+    assert_eq!(anchors(&ts, "moved-again").len(), 1);
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+    assert_eq!(got["outcome"], "ok", "{got}");
+
+    // Stop using it, and use it again.
+    let old = anchors(&ts, "moved-again");
+    let now = decided(&api, &got, &a, false).await;
+    assert_eq!(store(&now, &a)["state"], "not_used", "{now}");
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 4 * HOUR).await;
+    assert_eq!(anchors(&ts, "moved-again"), old);
+    let now = decided(&api, &now, &a, true).await;
+    assert_ne!(store(&now, &a)["state"], "not_used", "{now}");
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+
+    // One that is gone is not waited for.
+    sql(&ts, format!("DELETE FROM repositories WHERE id = '{b}'")).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_ne!(got["outcome"], "ok", "{got}");
+    decided(&api, &got, &b, false).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+
+    // One that appeared outside the server.
+    for statement in [
+        "CREATE TABLE copied AS SELECT * FROM repositories",
+        "UPDATE copied SET id = 'outside', name = 'c'",
+        "INSERT INTO repositories SELECT * FROM copied",
+        "DROP TABLE copied",
+    ] {
+        sql(&ts, statement).await;
+    }
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(store(&got, "outside")["state"], "store_changed", "{got}");
+    let keys = seal_keys::keys(ts.state()).len();
+    let now = decided(&api, &got, "outside", true).await;
+    assert_ne!(store(&now, "outside")["state"], "store_changed", "{now}");
+    let now = seal_keys::keys(ts.state());
+    assert_eq!(now.len(), keys + 1);
+    assert!(now.iter().any(|key| key.since > 0));
+
+    // One whose key is not the server's.
+    let slot = "UPDATE repositories SET master_secret_id = server_slot_secret_id";
+    let secret = ts
+        .state()
+        .sealer
+        .put_secret("repo-server-slot", &[1; 32])
+        .await;
+    let secret = secret.unwrap();
+    sql(
+        &ts,
+        format!("UPDATE repositories SET server_slot_secret_id = '{secret}' WHERE id = '{a}'"),
+    )
+    .await;
+    sql(&ts, format!("{slot} WHERE id = '{a}'")).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(store(&got, &a)["state"], "store_changed", "{got}");
+    let response = decide(&api, &a, true, &store(&got, &a)["address"]).await;
+    assert_eq!(
+        refused(response).await,
+        (422, "repository_unavailable".into())
+    );
+    decided(&api, &got, &a, false).await;
+    ts.stop().await;
+}
+
+/// What makes a repository of the server another one, with another key.
+async fn becomes(ts: &TestServer, id: &str, table: &str) {
+    for column in [
+        "backend",
+        "location_json",
+        "format_repo_id",
+        "config_hash",
+        "master_secret_id",
+        "server_slot_secret_id",
+    ] {
+        sql(
+            ts,
+            format!(
+                "UPDATE repositories SET {column} = (SELECT {column} FROM {table}) \
+                 WHERE id = '{id}'"
+            ),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returned_key_is_the_old_witness() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    ts.create_local_repository("b").await;
+    for (table, name) in [("first", "a"), ("second", "b")] {
+        let copy = format!("CREATE TABLE {table} AS SELECT * FROM repositories");
+        sql(&ts, format!("{copy} WHERE name = '{name}'")).await;
+    }
+    assert_eq!(seal_keys::keys(ts.state()).len(), 2);
+    for (table, witnesses, days_set) in [("second", 3, 100), ("first", 3, 200)] {
+        becomes(&ts, &a, table).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(store(&got, &a)["state"], "store_changed", "[{table}] {got}");
+        decided(&api, &got, &a, true).await;
+        assert_eq!(seal_keys::keys(ts.state()).len(), witnesses, "[{table}]");
+        assert_eq!(set_days(&api, days_set).await, 204, "[{table}]");
+        tick(&ts, now_ms() + 2 * HOUR).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["problems"], json!([]), "[{table}] {got}");
+        assert_eq!(store(&got, &a)["state"], "confirmed", "[{table}] {got}");
+        assert_eq!(days(&api).await["days"], days_set, "[{table}]");
+    }
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_memory_needs_every_decision() {
+    for case in ["accepted", "not used", "deleted"] {
+        let (mut ts, api, a) = anchored(&Backend::Sqlite).await;
+        let b = ts.create_local_repository("b").await;
+        assert_eq!(set_days(&api, 90).await, 204);
+        tick(&ts, now_ms() + 2 * HOUR).await;
+        sql(&ts, "UPDATE audit_memory SET ciphertext = nonce").await;
+        ts.restart().await;
+        let api = ts.api().await;
+        let got = check(&ts, &api, now_ms()).await;
+        for id in [&a, &b] {
+            assert_eq!(store(&got, id)["state"], "store_changed", "[{case}] {got}");
+        }
+        let blocked = async |api: &Api| {
+            let response = acknowledge(api, &ids(&view(api).await), "r").await;
+            assert_eq!(refused(response).await, (409, "repository_required".into()));
+            let response = api.put(RETENTION, &json!({ "days": 100 })).await;
+            assert_eq!(refused(response).await, (409, "repository_required".into()));
+        };
+        decided(&api, &got, &a, true).await;
+        blocked(&api).await;
+        ts.restart().await;
+        let api = ts.api().await;
+        check(&ts, &api, now_ms()).await;
+        blocked(&api).await;
+        ts.create_local_repository("c").await;
+        let got = check(&ts, &api, now_ms()).await;
+        blocked(&api).await;
+
+        match case {
+            "accepted" => {
+                decided(&api, &got, &b, true).await;
+            }
+            "not used" => {
+                decided(&api, &got, &b, false).await;
+            }
+            _ => {
+                // What the start of a server has left refers to the row.
+                let mut conn = ts.state().db.pool.acquire().await.unwrap();
+                for statement in [
+                    "PRAGMA foreign_keys = OFF".to_string(),
+                    format!("DELETE FROM repositories WHERE id = '{b}'"),
+                    "PRAGMA foreign_keys = ON".to_string(),
+                ] {
+                    sqlx::query(sqlx::AssertSqlSafe(statement))
+                        .execute(&mut *conn)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        let got = check(&ts, &api, now_ms()).await;
+        if !ids(&got).is_empty() {
+            accept_gap(&api, &got).await;
+        }
+        assert_eq!(set_days(&api, 100).await, 204, "[{case}]");
+        let witnesses = seal_keys::keys(ts.state()).len();
+        assert_eq!(seals_of(&ts, head(&ts).await).await, witnesses, "[{case}]");
+        assert_eq!(days(&api).await["days"], 100, "[{case}]");
+        tick(&ts, now_ms() + 4 * HOUR).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["problems"], json!([]), "[{case}] {got}");
+        ts.stop().await;
+    }
 }

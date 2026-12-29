@@ -1,6 +1,7 @@
 //! The audit log: every change is recorded before it starts and after it ends,
 //! in a chain where each record holds the hash of the one before it.
 
+mod acknowledge;
 pub mod anchor;
 pub mod api;
 pub mod budget;

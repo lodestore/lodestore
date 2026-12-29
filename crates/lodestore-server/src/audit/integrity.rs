@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::Context;
 use lodestore_format::audit::anchor::{Anchor, AnchorSet, Versions, read_anchors, stays};
 use lodestore_format::audit::verify::{
-    Id, Outcome, Problem, ProblemKind, Reason, Report, StoreView, Verifier, outcome, problem_id,
-    store_state,
+    Acknowledgement, Id, Outcome, Problem, ProblemKind, Reason, Report, StoreView, Verifier,
+    outcome, problem_id, store_state,
 };
 use lodestore_format::audit::{Envelope, Record, SealKey, is_sealed, is_service, record_hash};
 use lodestore_format::store::{BlobStore, Progress, RepoLocation};
@@ -61,6 +61,13 @@ struct Schedule {
     chased: u32,
     /// The repositories the last check did not confirm.
     unconfirmed: BTreeSet<String>,
+    /// How many decisions an administrator has taken: a check that one of
+    /// them overtook says nothing.
+    decisions: u64,
+    /// A decision was taken and no check has ended since.
+    stale: bool,
+    /// Up to which record the columns may be rewritten from the bodies.
+    repair: Option<i64>,
 }
 
 impl Default for Schedule {
@@ -74,6 +81,9 @@ impl Default for Schedule {
             busy: false,
             chased: 0,
             unconfirmed: BTreeSet::new(),
+            decisions: 0,
+            stale: false,
+            repair: None,
         }
     }
 }
@@ -99,11 +109,14 @@ struct Checked {
 }
 
 /// What a check found.
-struct Read {
-    log: Id,
+#[derive(Clone)]
+pub(super) struct Read {
+    pub(super) log: Id,
+    /// Where the rows it read ended.
+    pub(super) tail: Tail,
     /// The anchor that confirms the last confirmed record.
     confirmed: Option<Anchor>,
-    report: Report,
+    pub(super) report: Report,
     stores: BTreeMap<String, StoreRead>,
     unanchored_since: Option<i64>,
     /// The points of anchors another process has put since this one started.
@@ -115,7 +128,7 @@ struct Read {
 }
 
 /// What a check saw of one repository.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct StoreRead {
     view: StoreView,
     can_accept: bool,
@@ -130,6 +143,18 @@ struct StoreRead {
     gone: Vec<Anchor>,
     /// What was listed, until it has been tidied.
     set: Option<AnchorSet>,
+}
+
+/// The end of the log as a check saw it.
+#[derive(Clone)]
+pub(super) struct Tail {
+    /// The head and its hash.
+    pub(super) head: i64,
+    pub(super) hash: String,
+    /// The last row up to the head, and the hash of its body.
+    pub(super) end: Option<(i64, [u8; 32])>,
+    /// How many rows there were beyond the head, and a digest of them.
+    pub(super) beyond: (u64, blake3::Hash),
 }
 
 /// Why the last check does not allow a deletion.
@@ -160,9 +185,18 @@ pub(super) async fn covers(
     if memory.lost {
         return Ok(Err(Uncovered::Lost));
     }
-    let Some(checked) = state.audit.integrity.schedule().last.clone() else {
+    let (checked, stale) = {
+        let schedule = state.audit.integrity.schedule();
+        (schedule.last.clone(), schedule.stale)
+    };
+    let Some(checked) = checked else {
         return Ok(Err(Uncovered::NotChecked));
     };
+    if stale {
+        return Ok(Err(Uncovered::Unconfirmed(
+            "The log has not been checked since the last decision about it.".into(),
+        )));
+    }
     let Some(read) = checked.read.as_ref() else {
         return Ok(Err(Uncovered::Unconfirmed("The last check failed.".into())));
     };
@@ -230,6 +264,52 @@ pub fn problems(state: &AppState) -> Vec<Problem> {
     let read = last.as_ref().and_then(|checked| checked.read.as_ref());
     read.map(|read| read.report.problems.clone())
         .unwrap_or_default()
+}
+
+/// What the last check read, for a decision about what it found.
+pub(super) fn last_read(state: &AppState) -> Option<Arc<Read>> {
+    let last = state.audit.integrity.schedule().last.clone();
+    last.and_then(|checked| checked.read.clone())
+}
+
+/// Called before a decision is committed: a check that is under way no longer
+/// counts.
+pub(super) fn deciding(state: &AppState) {
+    let mut schedule = state.audit.integrity.schedule();
+    schedule.decisions += 1;
+    schedule.stale = true;
+}
+
+/// Shows a decision at once, until the check asked for here has ended: the
+/// problems of `closed` are gone, `taken` are acknowledged, and what was said
+/// of the repository `store` is no longer true.
+pub(super) fn decided(
+    state: &AppState,
+    store: Option<&str>,
+    closed: &HashSet<Id>,
+    taken: Vec<Acknowledgement>,
+    repair: Option<i64>,
+) {
+    {
+        let mut schedule = state.audit.integrity.schedule();
+        if let Some(last) = &schedule.last
+            && let Some(read) = &last.read
+        {
+            let mut read = (**read).clone();
+            read.report.problems.retain(|p| !closed.contains(&p.id));
+            read.report.acknowledged.extend(taken);
+            if let Some(id) = store {
+                read.stores.remove(id);
+            }
+            let checked = Checked {
+                read: Some(Arc::new(read)),
+                ..**last
+            };
+            schedule.last = Some(Arc::new(checked));
+        }
+        schedule.repair = repair.or(schedule.repair);
+    }
+    ask(state);
 }
 
 /// How many checks have ended.
@@ -311,9 +391,19 @@ pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()>
 pub async fn check(state: &AppState, now: i64) {
     let _running = state.audit.integrity.lock().await;
     state.audit.check_wanted.store(false, Ordering::SeqCst);
-    state.audit.integrity.schedule().busy = true;
+    let (decisions, repair) = {
+        let mut schedule = state.audit.integrity.schedule();
+        schedule.busy = true;
+        (schedule.decisions, schedule.repair.take())
+    };
+    if let Some(upto) = repair
+        && let Err(error) = repair_columns(state, upto).await
+    {
+        // What is left is named again, and acknowledged again.
+        tracing::warn!("repairing the columns of the audit log failed: {error:#}");
+    }
     let mut result = match read(state, now).await {
-        Ok(read) => publish(state, &read).await.map(|()| read),
+        Ok(read) => publish(state, &read, decisions).await.map(|()| read),
         Err(error) => Err(error),
     };
     let removed = match &mut result {
@@ -325,7 +415,12 @@ pub async fn check(state: &AppState, now: i64) {
     }
     let mono = state.audit.monotonic_ms();
     let mut schedule = state.audit.integrity.schedule();
+    if schedule.decisions != decisions {
+        (schedule.busy, schedule.asked) = (false, true);
+        return;
+    }
     let failed = result.is_err();
+    schedule.stale &= failed;
     // What a pass of retention ran into is looked at again after a good check.
     if let Ok(read) = &result
         && !mismatched(&read.report)
@@ -439,11 +534,7 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
     let read_stores = read_stores(state, &memory, &listed, log, now).await?;
     state.audit.after_listing().await;
 
-    let remembered = memory
-        .stores
-        .values()
-        .flat_map(|known| [known.placed, known.matched])
-        .flatten();
+    let remembered = memory.points();
     let points: Vec<Anchor> = read_stores
         .values()
         .flat_map(|store| store.view.anchors.iter().copied())
@@ -461,7 +552,8 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
         memory.acknowledged(),
     )
     .with_max_breaks(state.audit.break_limit());
-    let (mut report, head) = records(&mut conn, verifier, &keys, &mut unsigned).await?;
+    let (mut report, tail) = records(&mut conn, verifier, &keys, &mut unsigned).await?;
+    let head = tail.head;
     let confirmed = points
         .iter()
         .find(|a| a.seq == report.confirmed_to && report.confirms(a))
@@ -524,6 +616,7 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
     tracing::debug!(head, records = report.records, "the audit log checked");
     let read = Read {
         log,
+        tail,
         confirmed,
         report,
         stores: read_stores,
@@ -553,7 +646,8 @@ async fn read_stores(
         match (known, store.differs) {
             (Some(known), None) => tasks.push((store.id.clone(), known.clone())),
             _ => {
-                let openable = store.place.is_some() && stores::openable(state, &store.id).await;
+                let openable =
+                    store.place.is_some() && stores::acceptable(state, &store.id).await.is_ok();
                 let changed = StoreRead {
                     view: StoreView {
                         state: Some(Reason::StoreChanged),
@@ -704,7 +798,7 @@ async fn records(
     mut verifier: Verifier,
     keys: &[SealKey],
     unsigned: &mut Vec<i64>,
-) -> anyhow::Result<(Report, i64)> {
+) -> anyhow::Result<(Report, Tail)> {
     let ends = sqlx::query(
         "SELECT h.seq, h.hash, (SELECT MIN(seq) FROM audit_events) AS first, \
          (SELECT MAX(seq) FROM audit_events) AS last, \
@@ -723,6 +817,7 @@ async fn records(
     let head_hash: String = ends.try_get("hash").unwrap_or_default();
 
     let mut read = 0;
+    let (mut row_at_end, mut beyond) = (None, (0, blake3::Hasher::new()));
     let to = last.map_or(head, |last| last.max(head));
     let mut from = first.unwrap_or(1);
     loop {
@@ -731,6 +826,12 @@ async fn records(
         let end: i64 = end.try_get("seq").context(unnumbered)?;
         for row in &page {
             let seq: i64 = row.try_get("seq").context(unnumbered)?;
+            let digest = digest_of(row);
+            if seq <= head {
+                row_at_end = Some((seq, digest));
+            } else {
+                add_row(&mut beyond, seq, &digest);
+            }
             let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
             if inspect(&mut *conn, &mut verifier, keys, row, seq, rows).await? {
                 unsigned.push(seq);
@@ -747,7 +848,67 @@ async fn records(
         usize::try_from(rows).is_ok_and(|rows| read >= rows),
         unnumbered
     );
-    Ok((verifier.finish(Some((head, &head_hash))), head))
+    let report = verifier.finish(Some((head, &head_hash)));
+    let tail = Tail {
+        head,
+        hash: head_hash,
+        end: row_at_end,
+        beyond: (beyond.0, beyond.1.finalize()),
+    };
+    Ok((report, tail))
+}
+
+/// The hash of the body of a row; a value of the wrong type is an empty one.
+pub(super) fn digest_of(row: &AnyRow) -> [u8; 32] {
+    let body = row.try_get::<String, _>("body").unwrap_or_default();
+    record_hash(body.as_bytes())
+}
+
+/// Takes a row into the count and the digest of a set of rows.
+pub(super) fn add_row(rows: &mut (u64, blake3::Hasher), seq: i64, digest: &[u8; 32]) {
+    rows.0 += 1;
+    rows.1.update(&seq.to_be_bytes()).update(digest);
+}
+
+/// Rewrites from their bodies the columns of the rows up to `upto` that say
+/// something else. A row whose body gives no record is left as it is.
+async fn repair_columns(state: &AppState, upto: i64) -> anyhow::Result<()> {
+    let differing = |row: &AnyRow, outcomes: &HashMap<i64, Vec<AnyRow>>| {
+        let seq: i64 = row.try_get("seq").ok()?;
+        let body = row.try_get::<String, _>("body").ok()?;
+        let record = Record::parse(&body).ok()?;
+        let rows = outcomes.get(&seq).map_or(&[][..], Vec::as_slice);
+        let expected = log::Expected::of(&record, seq, rows);
+        let hash = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
+        let held = row.try_get::<String, _>("hash").is_ok_and(|h| h == hash);
+        (!held || !expected.held_by(row)).then_some((seq, expected, hash))
+    };
+    let mut from = i64::MIN;
+    loop {
+        let mut conn = state.db.pool.acquire().await?;
+        let (page, outcomes) = log::page(&mut conn, from, upto, PAGE).await?;
+        drop(conn);
+        let Some(end) = page.last() else {
+            return Ok(());
+        };
+        let end: i64 = end.try_get("seq")?;
+        if page.iter().any(|row| differing(row, &outcomes).is_some()) {
+            let mut tx = log::begin(state).await?;
+            // The head first, so that no outcome is laid over a row meanwhile.
+            sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
+                .execute(&mut *tx)
+                .await?;
+            let (page, outcomes) = log::page(&mut tx, from, end, PAGE).await?;
+            for (seq, expected, hash) in page.iter().filter_map(|row| differing(row, &outcomes)) {
+                expected.write(&mut tx, seq, &hash).await?;
+            }
+            tx.commit().await?;
+        }
+        let Some(next) = end.checked_add(1) else {
+            return Ok(());
+        };
+        from = next;
+    }
 }
 
 /// Returns whether the row is a record in force that lacks a seal.
@@ -801,9 +962,18 @@ async fn inspect(
 
 /// Remembers what the check saw of each repository, and seals what a repository
 /// connected later has not sealed yet.
-async fn publish(state: &AppState, read: &Read) -> anyhow::Result<()> {
+async fn publish(state: &AppState, read: &Read, decisions: u64) -> anyhow::Result<()> {
     let confirmed = &read.report;
+    let listed = stores::list(state).await?;
     stores::update(state, |memory| {
+        // Under the lock of the memory, which a decision holds while it counts.
+        if state.audit.integrity.schedule().decisions != decisions {
+            return;
+        }
+        // The lost list is whole again once each repository has been decided on.
+        if listed.iter().all(|s| memory.stores.contains_key(&s.id)) {
+            memory.lost = false;
+        }
         for (id, store) in &read.stores {
             let Some(known) = memory.stores.get_mut(id) else {
                 continue;
@@ -948,19 +1118,36 @@ pub struct IntegrityStore {
     pub newer: bool,
     /// Files under `locks/` that are not anchors.
     pub strangers: u64,
-    /// Where the log knows it, and where the database has it now, when they differ.
+    /// Where the log knows it, if it has moved.
     pub old_address: Option<String>,
+    /// Where the database has a `store_changed` one now.
     pub address: Option<String>,
+    /// The latest decision of an administrator about it.
+    pub decision: Option<IntegrityDecision>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IntegrityDecision {
+    /// Accepted as it was then, or no longer used for the audit log.
+    pub accepted: bool,
+    pub name: String,
+    pub at: i64,
+    pub reason: String,
 }
 
 /// An address as the list of repositories shows it.
-fn shown(place: &Place) -> String {
+pub(super) fn shown(place: &Place) -> String {
     let options = serde_json::from_str(&place.address).unwrap_or_default();
     RepoLocation {
         backend: place.backend.clone(),
         options,
     }
     .display()
+}
+
+/// Where a repository that changed is now: what a decision about it is made of.
+pub(super) fn seen_address(store: &Listed) -> Option<String> {
+    store.differs.and(store.place.as_ref()).map(shown)
 }
 
 /// The latest result, with what has changed since laid over it.
@@ -1058,7 +1245,15 @@ pub(super) async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> 
             newer: seen.is_some_and(|seen| seen.view.newer),
             strangers: seen.map_or(0, |seen| seen.strangers),
             old_address: moved.map(|(old, _)| shown(old)),
-            address: moved.map(|(_, new)| shown(new)),
+            address: seen_address(&store),
+            decision: known
+                .and_then(|known| known.decision.as_ref())
+                .map(|decision| IntegrityDecision {
+                    accepted: decision.accepted,
+                    name: decision.name.clone(),
+                    at: decision.at,
+                    reason: decision.reason.clone(),
+                }),
             name: store.name,
             id: store.id,
         });

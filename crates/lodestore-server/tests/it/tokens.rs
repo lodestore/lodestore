@@ -546,7 +546,13 @@ const MATRIX: &[(&str, &str, &str)] = &[
     ("GET", "/api/v1/audit/actors", "audit:read"),
     ("GET", "/api/v1/audit/export", "audit:read"),
     ("GET", "/api/v1/audit/integrity", "audit:read"),
+    (
+        "POST",
+        "/api/v1/audit/integrity/acknowledge",
+        "settings:write",
+    ),
     ("POST", "/api/v1/audit/integrity/check", "settings:write"),
+    ("POST", "/api/v1/audit/integrity/stores", "settings:write"),
     ("GET", "/api/v1/audit/retention", "audit:read"),
     ("PUT", "/api/v1/audit/retention", "settings:write"),
     ("GET", "/api/v1/audit/retention/preview", "audit:read"),

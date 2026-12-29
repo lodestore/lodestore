@@ -71,6 +71,21 @@ pub struct Known {
     pub alive_at: i64,
     /// Its place in `witnesses`; none while its key never opened.
     pub witness: Option<usize>,
+    /// The anchors remembered of where it was, or of the key it had, before an
+    /// administrator accepted a new one: the log still has to meet them.
+    #[serde(default)]
+    pub former: Vec<Anchor>,
+    /// The latest decision of an administrator about it.
+    #[serde(default)]
+    pub decision: Option<Decision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub accepted: bool,
+    pub name: String,
+    pub at: i64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,15 +312,31 @@ pub(super) async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result
     Ok(compare(memory, &found))
 }
 
-/// Whether the repository the database names now opens with its own key, as the
-/// one an administrator could accept in place of what the log remembers.
-pub(super) async fn openable(state: &AppState, id: &str) -> bool {
-    let Ok(Some((_, Some(access)))) = find(state, id).await else {
-        return false;
-    };
-    catalog::open_with_access(state, id, access)
+/// The repository the database names now, if it opens with its own key: one an
+/// administrator can accept in place of what the log remembers. `Err` says why
+/// it cannot be.
+pub(super) async fn acceptable(state: &AppState, id: &str) -> Result<Found, String> {
+    let found = find(state, id)
         .await
-        .is_ok_and(|opened| own_key(&opened))
+        .map_err(|error| format!("{error:#}"))?;
+    let Some((found, access)) = found else {
+        return Err("It is not connected any more.".into());
+    };
+    let Some(access) = access else {
+        return Err("The server's access to it does not open.".into());
+    };
+    let opened = catalog::open_with_access(state, id, access)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if !own_key(&opened) {
+        return Err("The server does not have its key.".into());
+    }
+    Ok(found)
+}
+
+/// The repository as the database names it now, without its secrets.
+pub(super) async fn facts(state: &AppState, id: &str) -> anyhow::Result<Option<Found>> {
+    row_facts(state, id).await
 }
 
 /// Whether the key opened is the one the repository says it has.
@@ -377,8 +408,91 @@ impl Memory {
             matched: None,
             alive_at: now,
             witness,
+            former: Vec::new(),
+            decision: None,
         };
         self.stores.insert(id.to_string(), known);
+    }
+
+    /// Every anchor remembered: the log has to meet each.
+    pub(super) fn points(&self) -> impl Iterator<Item = Anchor> {
+        self.stores.values().flat_map(|known| {
+            let held = [known.placed, known.matched].into_iter().flatten();
+            held.chain(known.former.iter().copied())
+        })
+    }
+
+    /// Accepts a repository as `found` names it now, when record `head` is the
+    /// last one. While the list is lost its key counts for every record.
+    pub(super) fn accept(&mut self, id: &str, found: Found, head: i64, now: i64) {
+        let since = if self.lost { 0 } else { head };
+        if !self.stores.contains_key(id) {
+            return self.enter(id, found, since, now);
+        }
+        let Some(k_srv) = found.k_srv.as_ref() else {
+            return;
+        };
+        // `blake3::Hash` compares in constant time.
+        let own = self.witnesses.iter().position(|w| {
+            w.store == id
+                && w.format_repo_id == found.place.format_repo_id
+                && blake3::Hash::from_bytes(w.k_srv) == blake3::Hash::from_bytes(**k_srv)
+        });
+        let witness = own.unwrap_or_else(|| {
+            self.witnesses.push(Witness {
+                store: id.to_string(),
+                format_repo_id: found.place.format_repo_id,
+                k_srv: **k_srv,
+                since,
+            });
+            self.witnesses.len() - 1
+        });
+        let Some(known) = self.stores.get_mut(id) else {
+            return;
+        };
+        if known.place != found.place || known.witness != Some(witness) {
+            let old = [known.placed.take(), known.matched.take()];
+            for anchor in old.into_iter().flatten() {
+                if !known.former.contains(&anchor) {
+                    known.former.push(anchor);
+                }
+            }
+        }
+        known.name = found.name;
+        known.place = found.place;
+        known.witness = Some(witness);
+        (known.used, known.alive_at) = (true, now);
+    }
+
+    /// Stops waiting for a repository and writing to it; its key still seals.
+    pub(super) fn decline(&mut self, id: &str, found: Option<Found>, now: i64) {
+        if let Some(known) = self.stores.get_mut(id) {
+            known.used = false;
+            return;
+        }
+        let Some(found) = found else {
+            return;
+        };
+        let known = Known {
+            name: found.name,
+            place: found.place,
+            used: false,
+            placed: None,
+            matched: None,
+            alive_at: now,
+            witness: None,
+            former: Vec::new(),
+            decision: None,
+        };
+        self.stores.insert(id.to_string(), known);
+    }
+
+    /// No key is said to have come after record `head`: the log may have been
+    /// cut short since it was connected.
+    pub(super) fn lower_witnesses(&mut self, head: i64) {
+        for witness in &mut self.witnesses {
+            witness.since = witness.since.min(head);
+        }
     }
 
     /// The keys that seal service records; none while the list is lost.

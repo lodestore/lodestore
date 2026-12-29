@@ -85,6 +85,15 @@ impl Anchors {
         self.slots().entry(id.to_string()).or_default().busy.clone()
     }
 
+    /// Forgets what this process knows of a repository an administrator has
+    /// decided about: an anchor is due there at once.
+    pub(super) fn reset(&self, id: &str) {
+        if let Some(slot) = self.slots().get_mut(id) {
+            (slot.placed, slot.looked, slot.alive, slot.missing) = (None, None, None, None);
+            (slot.failures, slot.retry, slot.error, slot.unnamed) = (0, 0, None, None);
+        }
+    }
+
     pub(super) fn put_here(&self, anchor: &Anchor) -> bool {
         let put = self.put.lock().unwrap_or_else(PoisonError::into_inner);
         put.contains(anchor)
@@ -370,7 +379,9 @@ pub(super) async fn tidy(
         let memory = stores::current(state);
         let known = memory.stores.get(id);
         // The remembered ones stay, whatever the clock made of their day.
-        let kept = |a: &Anchor| known.is_some_and(|k| [k.placed, k.matched].contains(&Some(*a)));
+        let kept = |a: &Anchor| {
+            known.is_some_and(|k| [k.placed, k.matched].contains(&Some(*a)) || k.former.contains(a))
+        };
         let spare =
             |a: &&Anchor| a.log == log && !kept(a) && !stays(a, set, now) && report.confirms(a);
         for key in set

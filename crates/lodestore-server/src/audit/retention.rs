@@ -512,13 +512,7 @@ fn verifier(
     keys: &Keys,
     covered: Option<Anchor>,
 ) -> Verifier {
-    let points: Vec<Anchor> = memory
-        .stores
-        .values()
-        .flat_map(|known| [known.placed, known.matched])
-        .flatten()
-        .chain(covered)
-        .collect();
+    let points: Vec<Anchor> = memory.points().chain(covered).collect();
     let log = integrity::hex_bytes(log).unwrap_or_default();
     Verifier::for_log(log, points, keys.clone(), memory.acknowledged())
         .with_max_breaks(state.audit.break_limit())

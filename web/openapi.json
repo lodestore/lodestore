@@ -1115,6 +1115,105 @@
         ]
       }
     },
+    "/api/v1/audit/integrity/acknowledge": {
+      "post": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Acknowledge the gaps in the audit log",
+        "description": "Says that the problems of the latest check are known. They stay in every later result, with who acknowledged them, when and why. Needs the password entered in the last 15 minutes.",
+        "operationId": "acknowledge_audit_gap",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcknowledgeGap"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditIntegrity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `csrf` or `step_up_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`integrity_changed`: the problems are not those of the latest check, or the log changed since. `repository_required`: there is no key to seal with",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No reason, or a row that has to be removed by hand",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "settings:write"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/audit/integrity/check": {
       "post": {
         "tags": [
@@ -1159,6 +1258,115 @@
           },
           "503": {
             "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "settings:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/integrity/stores": {
+      "post": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Accept a repository that changed, or stop using it for the audit log",
+        "description": "A repository that moved, got another key or appeared outside the server is trusted only after this. Needs the password entered in the last 15 minutes. The decision is recorded with the reason.",
+        "operationId": "decide_audit_repository",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideStore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditIntegrity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `csrf` or `step_up_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`integrity_changed`: the address is not the one the result shows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No reason, or `repository_unavailable`: it can't be accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
             "content": {
               "application/json": {
                 "schema": {
@@ -10771,6 +10979,26 @@
           }
         }
       },
+      "AcknowledgeGap": {
+        "type": "object",
+        "required": [
+          "problems",
+          "reason"
+        ],
+        "properties": {
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ids of the problems the latest check shows, all of them."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Up to 500 characters, kept in the log."
+          }
+        }
+      },
       "AgentBinaryDto": {
         "type": "object",
         "required": [
@@ -11881,7 +12109,9 @@
           "alert.change_thresholds",
           "alert.resume",
           "alert.silence",
+          "audit.acknowledge_gap",
           "audit.change_retention",
+          "audit.change_store",
           "audit.check",
           "audit.expired",
           "audit.export",
@@ -14302,6 +14532,35 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "DecideStore": {
+        "type": "object",
+        "required": [
+          "store",
+          "use",
+          "reason"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new address as the result shows it; none if it shows none."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Up to 500 characters, kept in the log."
+          },
+          "store": {
+            "type": "string",
+            "description": "The id of the repository."
+          },
+          "use": {
+            "type": "boolean",
+            "description": "Accept it as it is now, or stop using it for the audit log."
           }
         }
       },
@@ -17055,6 +17314,31 @@
           }
         }
       },
+      "IntegrityDecision": {
+        "type": "object",
+        "required": [
+          "accepted",
+          "name",
+          "at",
+          "reason"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Accepted as it was then, or no longer used for the audit log."
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
       "IntegrityOutcome": {
         "type": "string",
         "enum": [
@@ -17159,7 +17443,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Where the database has a `store_changed` one now."
           },
           "anchor_at": {
             "type": [
@@ -17186,6 +17471,17 @@
               "null"
             ],
             "description": "What changed of a `store_changed` one: `moved`, `contents`, `key`, `missing`,\n`unknown` or `lost`."
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IntegrityDecision",
+                "description": "The latest decision of an administrator about it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "detail": {
             "type": [
@@ -17218,7 +17514,7 @@
               "string",
               "null"
             ],
-            "description": "Where the log knows it, and where the database has it now, when they differ."
+            "description": "Where the log knows it, if it has moved."
           },
           "rejected": {
             "type": "integer",
