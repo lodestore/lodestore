@@ -34,6 +34,7 @@ mod apply;
 mod attest_upgrade;
 mod attest_verify;
 mod audit;
+mod audit_details;
 mod auth;
 mod bootstrap;
 mod browse;

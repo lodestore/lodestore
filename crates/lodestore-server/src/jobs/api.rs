@@ -18,6 +18,7 @@ use super::{
     enqueue, gc_select, gc_summary, job_spec, limit_runs, load_agent_update, load_download,
     load_job, summary_from_row,
 };
+use crate::audit;
 use crate::auth::access::Right;
 use crate::auth::require_recent_password;
 use crate::auth::tokens::{JobsRead, JobsRun, Principal, RestoreWrite, Scope, Scoped};
@@ -761,12 +762,13 @@ pub async fn cancel_job(
     _auth: Scoped<JobsRun>,
     Path(id): Path<String>,
 ) -> Result<Json<JobDetail>, ApiError> {
+    let mut tx = state.db.begin_write().await?;
     let cancelled = sqlx::query(
         "UPDATE jobs SET state = 'cancelled', finished_at = $1 WHERE id = $2 AND state = 'queued'",
     )
     .bind(now_ms())
     .bind(&id)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected()
         == 1;
@@ -776,11 +778,12 @@ pub async fn cancel_job(
              WHERE id = $1 AND state IN ('assigned', 'running')",
         )
         .bind(&id)
-        .execute(&state.db.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
             == 1;
         if !requested {
+            drop(tx);
             return Err(match load_job(&state, &id).await? {
                 Some(_) => ApiError::Conflict("The job has already finished.".into()),
                 None if load_download(&state, &id).await?.is_some() => downloads_refused(),
@@ -788,6 +791,15 @@ pub async fn cancel_job(
             });
         }
     }
+    audit::fact(
+        "state",
+        if cancelled {
+            "cancelled"
+        } else {
+            "cancel_requested"
+        },
+    );
+    audit::commit(tx).await?;
     job_detail(&state, &id).await
 }
 
@@ -848,6 +860,10 @@ pub async fn rerun_job(
     };
     let host = [(job.summary.host_id.clone(), job.summary.hostname.clone())];
     limit_runs(&state, auth.principal(), &policy_id, &host).await?;
+    audit::fact("policy", policy.metadata.name.clone());
+    audit::fact("host", job.summary.hostname.clone());
+    // Before the job: one that is queued runs even if the answer is lost.
+    audit::before(&state).await?;
     let run = enqueue(
         &state,
         &policy_id,
@@ -858,6 +874,7 @@ pub async fn rerun_job(
     .await?
     .pop()
     .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no job was queued")))?;
+    audit::fact("job", run.id.clone());
     Ok(Json(run))
 }
 

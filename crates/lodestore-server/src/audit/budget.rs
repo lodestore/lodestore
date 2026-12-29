@@ -162,9 +162,14 @@ pub struct Permit {
 }
 
 impl Permit {
+    /// Counts records the request wrote besides its own.
+    pub fn spend(&mut self, bytes: i64) {
+        self.spent += bytes;
+    }
+
     /// Reads what the event `event` and its outcomes came to.
     pub async fn settle(mut self, state: &AppState, event: i64) {
-        self.spent = bytes_of(state, event).await;
+        self.spent += bytes_of(state, event).await;
     }
 }
 
@@ -190,6 +195,23 @@ pub(crate) async fn bytes_of(state: &AppState, event: i64) -> i64 {
     .and_then(|row| row.try_get("n"))
     .inspect_err(|error| tracing::warn!(%error, "reading the size of an audit record failed"))
     .unwrap_or(0)
+}
+
+/// The size of the records `first` to `last`.
+pub(crate) async fn bytes_between(
+    conn: &mut sqlx::AnyConnection,
+    first: i64,
+    last: i64,
+) -> sqlx::Result<i64> {
+    sqlx::query(
+        "SELECT CAST(COALESCE(SUM(octet_length(body)), 0) AS BIGINT) AS n FROM audit_events \
+         WHERE seq BETWEEN $1 AND $2",
+    )
+    .bind(first)
+    .bind(last)
+    .fetch_one(conn)
+    .await?
+    .try_get("n")
 }
 
 /// The accounts of `principal`; `None` is a visitor of the demo.

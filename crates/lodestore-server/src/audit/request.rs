@@ -47,7 +47,9 @@ struct Gathered {
     event: i64,
     action: &'static str,
     actor_name: String,
-    /// Where a request without an intent came from, for what its handler records.
+    /// Who asked, for the further events of this request.
+    actor: Option<Actor>,
+    /// Where the request came from, for what its handler records.
     address: Option<String>,
     /// The rights a refusal asked for.
     needs: Vec<String>,
@@ -63,6 +65,12 @@ struct Gathered {
     unsure: Option<String>,
     /// The job that carries the action on.
     follow: Option<Follow>,
+    /// The object, when the path does not name it.
+    object: Option<Object>,
+    /// Further events that `commit` writes after the outcome.
+    also: Vec<Entry>,
+    /// What those came to, for the limit of the log.
+    also_bytes: i64,
 }
 
 impl Draft {
@@ -108,6 +116,7 @@ impl Gathered {
             entry.needs = self.needs.clone();
         }
         if changed {
+            entry.object = self.object.clone();
             entry.changes = self.changes.clone();
             entry.details = self.details.clone();
             entry.follow = self.follow.clone();
@@ -138,8 +147,38 @@ fn gather(add: impl FnOnce(&mut Gathered)) {
 }
 
 /// Adds a change `diff` found.
-pub(super) fn push(change: Change) {
+pub(crate) fn push(change: Change) {
     gather(|draft| draft.changes.push(change));
+}
+
+/// Names what the request acts on, when its path does not.
+pub fn set_object(object: Object) {
+    gather(|draft| draft.object = Some(object));
+}
+
+/// Says that the action goes on in `id` of `kind` after the answer: the
+/// outcome is `running`.
+pub fn follow(kind: &str, id: &str) {
+    gather(|draft| {
+        draft.follow = Some(Follow {
+            kind: kind.into(),
+            id: id.into(),
+        })
+    });
+}
+
+/// Adds a further event of the same actor, which `commit` writes in the same
+/// transaction. Nothing is written if the request does not commit.
+pub fn also(action: &'static str, object: Object, changes: Vec<Change>) {
+    gather(|draft| {
+        draft.also.push(Entry {
+            action: action.into(),
+            object: Some(object),
+            outcome: Outcome::Done,
+            changes,
+            ..Entry::default()
+        })
+    });
 }
 
 /// Notes that `field` was `was` and is `now`; nothing if the two are equal.
@@ -298,21 +337,51 @@ pub async fn commit(mut tx: Transaction<'static, Any>) -> Result<(), ApiError> {
         tx.commit().await?;
         return Ok(());
     };
-    let (action, event, expected, outcome, entry) = {
-        let gathered = draft.lock();
+    let (action, event, expected, outcome, entry, also) = {
+        let mut gathered = draft.lock();
         let outcome = gathered.outcome(Some(StatusCode::OK), None);
-        let entry = gathered.record(outcome.clone());
+        let mut entry = gathered.record(outcome.clone());
+        let mut also = std::mem::take(&mut gathered.also);
+        if !also.is_empty() {
+            entry.count = Some(also.len() as u64);
+        }
+        for further in &mut also {
+            further.actor.clone_from(&gathered.actor);
+            further.address.clone_from(&gathered.address);
+        }
         let written_as = gathered.written_as;
-        (gathered.action, gathered.event, written_as, outcome, entry)
+        (
+            gathered.action,
+            gathered.event,
+            written_as,
+            outcome,
+            entry,
+            also,
+        )
     };
+    let failed = |error: sqlx::Error| unavailable(action, &error);
     let seq = log::outcome(&mut tx, event, expected, entry)
         .await
-        .map_err(|error| unavailable(action, &error))?;
+        .map_err(failed)?;
+    // Numbered one after another: the head is locked until the commit.
+    let mut appended: Option<(i64, i64)> = None;
+    for further in also {
+        let number = log::append(&mut tx, further).await.map_err(failed)?;
+        appended = Some((appended.map_or(number, |(first, _)| first), number));
+    }
+    let also_bytes = match appended {
+        Some((first, last)) => budget::bytes_between(&mut tx, first, last)
+            .await
+            .map_err(failed)?,
+        None => 0,
+    };
     // Before the commit: one that fails may still have happened.
     draft.lock().crossed = true;
     tx.commit().await?;
+    let mut gathered = draft.lock();
+    gathered.also_bytes = also_bytes;
     if let Some(seq) = seq {
-        draft.lock().wrote(seq, outcome);
+        gathered.wrote(seq, outcome);
     }
     Ok(())
 }
@@ -340,8 +409,10 @@ pub async fn begin(
     mut entry: Entry,
 ) -> Result<Draft, ApiError> {
     entry.action = action.into();
-    let actor = entry.actor.as_ref().and_then(|actor| actor.name.as_ref());
-    let actor_name = actor.map_or_else(String::new, |name| name.as_str().into());
+    let actor = entry.actor.clone();
+    let name = actor.as_ref().and_then(|actor| actor.name.as_ref());
+    let actor_name = name.map_or_else(String::new, |name| name.as_str().into());
+    let address = entry.address.clone();
     let (number, mut handed_over) = oneshot::channel();
     // In a task of its own: giving up on a transaction does not say whether it committed.
     tokio::spawn(write_intent(state.clone(), entry, number).in_current_span());
@@ -359,6 +430,8 @@ pub async fn begin(
             event,
             action,
             actor_name,
+            actor,
+            address,
             ..Gathered::default()
         })))),
         Some(Err(error)) => Err(unavailable(action, &error)),
@@ -685,7 +758,7 @@ async fn run(state: AppState, class: Class, request: Request, next: Next) -> Res
         .as_ref()
         .and_then(|object| object.id.as_deref());
     let principal = parts.extensions.get::<Principal>();
-    let permit = match budget::admit(&state, action, principal, object, asked).await {
+    let mut permit = match budget::admit(&state, action, principal, object, asked).await {
         Ok(permit) => permit,
         Err(error) => return error.into_response(),
     };
@@ -704,7 +777,11 @@ async fn run(state: AppState, class: Class, request: Request, next: Next) -> Res
         }
         Err(_) => finish(&state, &draft, None, None).await,
     }
-    let event = draft.lock().event;
+    let (event, also_bytes) = {
+        let gathered = draft.lock();
+        (gathered.event, gathered.also_bytes)
+    };
+    permit.spend(also_bytes);
     permit.settle(&state, event).await;
     answer.unwrap_or_else(raise)
 }

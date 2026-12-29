@@ -4,6 +4,7 @@ use anyhow::anyhow;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use lodestore_format::audit::Scalar;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use utoipa::{IntoParams, ToSchema};
@@ -12,6 +13,7 @@ use utoipa_axum::routes;
 
 use super::model::{AlertFacts, AlertState, AlertType, CertKind, Severity};
 use super::silences;
+use crate::audit;
 use crate::auth::tokens::{AlertsWrite, HostsRead, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -319,6 +321,11 @@ async fn silence_host(
         created_at: now,
         created_by: auth.actor(),
     };
+    match silence.until {
+        Some(until) => audit::fact("until", until),
+        None => audit::fact("until", "forever"),
+    }
+    let mut tx = state.db.begin_write().await?;
     sqlx::query(
         "INSERT INTO alert_silences (host_id, until_ms, created_by, created_at) \
          VALUES ($1, $2, $3, $4) ON CONFLICT (host_id) DO UPDATE SET \
@@ -329,8 +336,9 @@ async fn silence_host(
     .bind(silence.until)
     .bind(&silence.created_by)
     .bind(silence.created_at)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?;
+    audit::commit(tx).await?;
     Ok(Json(silence))
 }
 
@@ -357,10 +365,17 @@ async fn resume_host_alerts(
         .fetch_optional(&state.db.pool)
         .await?
         .ok_or_else(|| ApiError::NotFound("host not found".into()))?;
-    sqlx::query("DELETE FROM alert_silences WHERE host_id = $1")
+    let mut tx = state.db.begin_write().await?;
+    let lifted = sqlx::query("DELETE FROM alert_silences WHERE host_id = $1 RETURNING until_ms")
         .bind(&id)
-        .execute(&state.db.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+    if let Some(row) = lifted {
+        let until: Option<i64> = row.try_get("until_ms")?;
+        let was = until.map_or_else(|| "forever".into(), Scalar::Int);
+        audit::change("silence.until", Some(was), None);
+    }
+    audit::commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

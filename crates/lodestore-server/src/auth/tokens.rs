@@ -6,8 +6,10 @@ use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use data_encoding::BASE64URL_NOPAD;
+use lodestore_format::audit::Object;
 use lodestore_format::crypto::Entropy;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 use utoipa::{IntoParams, ToSchema};
@@ -623,7 +625,18 @@ async fn create_token(
     .fetch_one(&mut *tx)
     .await?;
     let item = item_from_row(&row)?;
-    tx.commit().await?;
+    audit::set_object(Object {
+        kind: "token".into(),
+        id: Some(id.clone()),
+        name: Some(name.into()),
+    });
+    audit::codes("scopes", &[], &scopes);
+    audit::diff(
+        &Value::Null,
+        &json!({ "expires_at": expires_at }),
+        audit::TOKEN,
+    );
+    audit::commit(tx).await?;
     Ok((StatusCode::CREATED, Json(CreatedToken { token, item })))
 }
 

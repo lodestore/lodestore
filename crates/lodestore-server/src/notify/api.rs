@@ -5,8 +5,9 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use lodestore_format::audit::Object;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 use utoipa::ToSchema;
@@ -522,7 +523,7 @@ async fn create_channel(
         return Err(name_taken_error());
     }
     let id = uuid::Uuid::now_v7().to_string();
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let secret_id = match &prepared.secret {
         Some(secret) => Some(
             state
@@ -548,7 +549,19 @@ async fn create_channel(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
+    audit_object(Some(&id), &prepared.name);
+    let told = audit_channel(
+        &prepared.name,
+        prepared.kind,
+        prepared.enabled,
+        &prepared.settings,
+    );
+    audit::diff(&Value::Null, &told, audit::CHANNEL);
+    audit::codes("alert_types", &[], &prepared.types);
+    if prepared.secret.is_some() {
+        audit::secret_changed("secret");
+    }
+    audit::commit(tx).await?;
     Ok((StatusCode::CREATED, Json(channel_dto(&state, &id).await?)))
 }
 
@@ -575,6 +588,7 @@ async fn get_channel(
 }
 
 async fn record_test(state: &AppState, id: &str, error: Option<&str>) -> Result<(), ApiError> {
+    let mut tx = state.db.begin_write().await?;
     sqlx::query(
         "UPDATE notification_channels SET last_ok = $1, last_at = $2, last_error = $3 \
          WHERE id = $4",
@@ -583,8 +597,9 @@ async fn record_test(state: &AppState, id: &str, error: Option<&str>) -> Result<
     .bind(now_ms())
     .bind(error)
     .bind(id)
-    .execute(&state.db.pool)
+    .execute(&mut *tx)
     .await?;
+    audit::commit(tx).await?;
     Ok(())
 }
 
@@ -659,7 +674,14 @@ async fn test_channel(
     };
     // A saved channel counts too: saving and testing would get around the limit.
     let _probe = state.auth.limits.probe(&auth.session()?.id_hash)?;
+    audit_object(record.as_deref(), &channel.name);
+    audit::fact("type", channel.kind.as_str());
+    // Before the message leaves.
+    audit::before(&state).await?;
     let result = send_test(&state, &channel).await;
+    if result.is_err() {
+        audit::unsure("test_failed");
+    }
     if let Some(id) = record {
         let error = result.as_ref().err().map(ToString::to_string);
         record_test(&state, &id, error.as_deref()).await?;
@@ -676,7 +698,28 @@ async fn test_channel(
     }))
 }
 
+/// A channel as the log compares it; its alert types and secret go apart.
+fn audit_channel(
+    name: &str,
+    kind: ChannelKind,
+    enabled: bool,
+    settings: &ChannelSettings,
+) -> Value {
+    json!({ "name": name, "type": kind.as_str(), "enabled": enabled, "settings": settings })
+}
+
+fn audit_object(id: Option<&str>, name: &str) {
+    audit::set_object(Object {
+        kind: "channel".into(),
+        id: id.map(Into::into),
+        name: Some(name.into()),
+    });
+}
+
 struct Stored {
+    name: String,
+    enabled: bool,
+    types: Vec<AlertType>,
     kind: ChannelKind,
     source: ChannelSource,
     secret_id: Option<String>,
@@ -685,7 +728,8 @@ struct Stored {
 
 async fn stored(state: &AppState, id: &str) -> Result<Stored, ApiError> {
     let row = sqlx::query(
-        "SELECT kind, source, secret_id, config_json FROM notification_channels WHERE id = $1",
+        "SELECT name, enabled, types_json, kind, source, secret_id, config_json \
+         FROM notification_channels WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db.pool)
@@ -694,7 +738,11 @@ async fn stored(state: &AppState, id: &str) -> Result<Stored, ApiError> {
     let kind: String = row.try_get("kind")?;
     let source: String = row.try_get("source")?;
     let settings: String = row.try_get("config_json")?;
+    let types: String = row.try_get("types_json")?;
     Ok(Stored {
+        name: row.try_get("name")?,
+        enabled: row.try_get::<i64, _>("enabled")? != 0,
+        types: serde_json::from_str(&types).map_err(anyhow::Error::from)?,
         settings: serde_json::from_str(&settings).map_err(anyhow::Error::from)?,
         kind: ChannelKind::parse(&kind)
             .ok_or_else(|| anyhow::anyhow!("unknown channel kind {kind:?}"))?,
@@ -751,7 +799,7 @@ async fn update_channel(
     if name_taken(&state, &prepared.name, Some(&id)).await? {
         return Err(name_taken_error());
     }
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let secret_id = match &prepared.secret {
         Some(secret) => Some(
             state
@@ -782,7 +830,24 @@ async fn update_channel(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
+    let was = audit_channel(
+        &current.name,
+        current.kind,
+        current.enabled,
+        &current.settings,
+    );
+    let now = audit_channel(
+        &prepared.name,
+        prepared.kind,
+        prepared.enabled,
+        &prepared.settings,
+    );
+    audit::diff(&was, &now, audit::CHANNEL);
+    audit::codes("alert_types", &current.types, &prepared.types);
+    if prepared.secret.is_some() {
+        audit::secret_changed("secret");
+    }
+    audit::commit(tx).await?;
     Ok(Json(channel_dto(&state, &id).await?))
 }
 
@@ -812,7 +877,7 @@ async fn delete_channel(
     if current.source == ChannelSource::Config {
         return Err(ApiError::Conflict(CONFIG_READ_ONLY.into()));
     }
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     sqlx::query("DELETE FROM alert_deliveries WHERE channel_id = $1")
         .bind(&id)
         .execute(&mut *tx)
@@ -827,7 +892,8 @@ async fn delete_channel(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
+    audit::fact("type", current.kind.as_str());
+    audit::commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -3,6 +3,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::CACHE_CONTROL;
 use axum::response::{IntoResponse, Response};
+use lodestore_format::audit::Object;
 use lodestore_format::config::config_hash;
 use lodestore_format::crypto::Entropy;
 use lodestore_format::keys::{MasterKey, RecoveryKey};
@@ -12,11 +13,13 @@ use lodestore_format::store::policy::{
 };
 use lodestore_format::store::{BlobStore, SftpStore};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use zeroize::Zeroizing;
 
+use crate::audit;
 use crate::auth::tokens::{ReposRead, ReposWrite, Scoped};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -38,6 +41,57 @@ const TOFU_MESSAGE: &str =
     "Confirm the SFTP server's host key and send it back as the host_key option.";
 const MIN_PASSWORD_CHARS: usize = 12;
 const MAX_NAME_CHARS: usize = 48;
+
+/// Where a repository is being set up, as the log tells it: of a key, a token
+/// or a password only that one was given.
+fn audit_location(draft: &RepositoryDraft) {
+    let location = &draft.location;
+    let mut told = json!({ "name": draft.name, "backend": location.backend });
+    for field in audit::REPOSITORY {
+        let Some(value) = location.options.get(field.path) else {
+            continue;
+        };
+        if field.path != "endpoint" {
+            told[field.path] = json!(value);
+            continue;
+        }
+        // SFTP takes `host[:port]`.
+        let url = if location.backend == "sftp" && !value.contains("://") {
+            format!("sftp://{value}")
+        } else {
+            value.clone()
+        };
+        match audit::public_endpoint(&url) {
+            Some(endpoint) => told["endpoint"] = json!(endpoint),
+            None => audit::secret_changed("endpoint"),
+        }
+    }
+    audit::diff(&Value::Null, &told, audit::REPOSITORY);
+    if draft.server_credentials.is_some() {
+        audit::secret_changed("serverCredentials");
+    }
+    if draft.agent_credentials.is_some() {
+        audit::secret_changed("agentCredentials");
+    }
+    for name in split_secret_options(&format_location(location)).1.keys() {
+        audit::secret_changed(&format!("options.{name}"));
+    }
+    for name in draft
+        .agent_options
+        .iter()
+        .flat_map(|options| options.keys())
+    {
+        audit::secret_changed(&format!("agentOptions.{name}"));
+    }
+}
+
+fn audit_repository(summary: &RepositorySummary) {
+    audit::set_object(Object {
+        kind: "repository".into(),
+        id: Some(summary.base.id.clone()),
+        name: Some(summary.base.name.clone().into()),
+    });
+}
 
 #[derive(Serialize, ToSchema)]
 pub struct WizardStarted {
@@ -244,6 +298,7 @@ async fn start_wizard(
     let recovery_key = pending.recovery_key().encode();
     let wizard_id = random_id();
     let expires_at = now_ms() + WIZARD_TTL_MS;
+    audit_location(&draft);
     {
         let mut inner = state.repos.lock();
         inner.purge_expired();
@@ -337,6 +392,9 @@ async fn commit_wizard(
     let hash = config_hash(pending.config_bytes());
 
     let mut entropy = Entropy::os();
+    audit_location(&draft);
+    // Before the first object in the storage: it stays if what follows fails.
+    audit::before(&state).await?;
     opened
         .server
         .ensure_prefixes(&[])
@@ -368,6 +426,7 @@ async fn commit_wizard(
         },
     )
     .await?;
+    audit_repository(&summary);
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -524,6 +583,8 @@ async fn connect_repository(
 
     let mut entropy = Entropy::os();
     let server_secret = Zeroizing::new(entropy.bytes::<32>().to_vec());
+    audit_location(&draft);
+    audit::before(&state).await?;
     repository
         .add_password_slot(&opened.server, &server_secret, &mut entropy)
         .await
@@ -541,6 +602,7 @@ async fn connect_repository(
         },
     )
     .await?;
+    audit_repository(&summary);
     crate::catalog::start_rebuild(&state, &summary.base.id);
     Ok((StatusCode::CREATED, Json(summary)).into_response())
 }

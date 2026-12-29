@@ -29,7 +29,10 @@ pub async fn append(conn: &mut AnyConnection, mut entry: Entry) -> sqlx::Result<
         .encode()
         .map_err(|error| sqlx::Error::Encode(error.into()))?;
     let hash = data_encoding::HEXLOWER.encode(&encoded.hash);
-    let row = Projection::of(&entry);
+    // Read back from the body, which may hold less than the entry: nothing is
+    // stored that the body does not say.
+    let stored = Record::parse(&encoded.body).map_err(|error| sqlx::Error::Decode(error.into()))?;
+    let row = Projection::of(&stored);
     sqlx::query(
         "INSERT INTO audit_events (seq, hash, body, seals, at, kind, of_seq, actor_kind, \
          actor_id, actor_name, owner_id, address, action, object_kind, object_id, object_name, \

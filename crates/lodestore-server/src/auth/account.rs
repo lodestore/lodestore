@@ -181,12 +181,24 @@ async fn update_account(
     {
         return Err(AccountFailure::Email);
     }
+    let mut tx = state.db.begin_write().await.map_err(ApiError::from)?;
+    let was: Option<String> = sqlx::query_scalar("SELECT email FROM admin_users WHERE id = $1")
+        .bind(&user.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ApiError::from)?
+        .flatten();
     sqlx::query("UPDATE admin_users SET email = $1 WHERE id = $2")
         .bind(email)
         .bind(&user.user_id)
-        .execute(&state.db.pool)
+        .execute(&mut *tx)
         .await
         .map_err(ApiError::from)?;
+    // The address is personal data and the log is kept for long: only that it changed.
+    if was.as_deref() != email {
+        audit::secret_changed("email");
+    }
+    audit::commit(tx).await?;
     Ok(Json(account_of(&state, &user).await?))
 }
 
