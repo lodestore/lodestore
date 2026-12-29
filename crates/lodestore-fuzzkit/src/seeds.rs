@@ -751,6 +751,9 @@ pub fn try_seeds(fixtures: &Path) -> Result<Seeds, String> {
     for name in string_fields(&vectors(fixtures, "audit-anchor-vectors.json")?, "name")? {
         out.push(("audit_anchor_key", name.into_bytes()));
     }
+    // An acknowledgement, with changes of a later version.
+    let ack = r#"{"v":1,"log":"","seq":1,"prev":"","at":0,"kind":"event","action":"audit.acknowledge_gap","outcome":"done","changes":[{"field":"a","was":1.5},{"field":"b","mood":1}],"details":{"breaks":{"items":["22222222222222222222222222222222"],"total":1,"codes":true},"from":1,"kind":"changed","problem":"02020202020202020202020202020202","reason":"restored","to":2}}"#;
+    out.push(("audit_record", ack.into()));
 
     let source = vectors(fixtures, "source-vectors.json")?;
     let encoded = source

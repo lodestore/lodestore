@@ -34,6 +34,132 @@
       "seq": 9223372036854775807
     }
   ],
+  "digests": [
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "5c2a1d33892a7c5191f0ab791aaba1ba",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000001a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c00000000000000025555555555555555555555555555555555555555555555555555555555555555",
+      "name": "middle"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "ac4c9a180872d12cb2e9964c0f857b5b",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001f55555555555555555555555555555555555555555555555555555555555555555",
+      "name": "cut start"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "2b6d228b7930097f70b55ed31363c3d6",
+      "input_hex": "00112233445566778899aabbccddeeff00000000000000000000000000000000000000000000000000000000000000000000000000000000fffffffffffffffb0000000000000000000000000000000000000000000000000000000000000000",
+      "name": "first row below 1"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "f87136ef1aff350718662d7673555ee3",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000002c74ef7829f5ff1063cff83428493d43f3df81f426ad059b650206a33504923bf0000000000000009c74ef7829f5ff1063cff83428493d43f3df81f426ad059b650206a33504923bf",
+      "name": "row beyond head"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "1b8d71f827322093e6c9089d2169b1dc",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000015555555555555555555555555555555555555555555555555555555555555555",
+      "name": "record 1 with a foreign prev"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "0d2cc90927bb79b67470a0448519ff06",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000001a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c00000000000000045555555555555555555555555555555555555555555555555555555555555555",
+      "name": "end against the head"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "5c70949e3d5c05fadfdcbfc28ab65f7d",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000001a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c00000000000000020000000000000000000000000000000000000000000000000000000000000000",
+      "name": "right record cut short"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "5c70949e3d5c05fadfdcbfc28ab65f7d",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000001a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c00000000000000020000000000000000000000000000000000000000000000000000000000000000",
+      "name": "prev that is no hash"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "7d6ac030a50395377307b849c3819934",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000001a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c0000000000000002a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c",
+      "name": "foreign number in the body"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "7d6ac030a50395377307b849c3819934",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000001a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c0000000000000002a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c",
+      "name": "foreign log in the body"
+    },
+    {
+      "context": "lodestore v1 audit break",
+      "digest": "5c70949e3d5c05fadfdcbfc28ab65f7d",
+      "input_hex": "00112233445566778899aabbccddeeff0000000000000001a9b5566656cbd73a0212c3ea1be4125a139b5c6633cedf7984b565780c31601c00000000000000020000000000000000000000000000000000000000000000000000000000000000",
+      "name": "body that is not text"
+    },
+    {
+      "context": "lodestore v1 audit unsealed",
+      "digest": "e1c3dfc0e4b874d92ee8ef5fb8d6f5c0",
+      "input_hex": "00112233445566778899aabbccddeeff00000000000000037b77ebf34805810e68c48afe401b561ad85ee2032e969d16020511415fb436ba",
+      "name": "record without a seal"
+    },
+    {
+      "context": "lodestore v1 audit problem",
+      "digest": "9b34782070194b4ddabc953fc0a7fcef",
+      "input_hex": "00112233445566778899aabbccddeeff010101010101010101010101010101010102020202020202020202020202020202",
+      "name": "problem missing"
+    },
+    {
+      "context": "lodestore v1 audit problem",
+      "digest": "7f8adf30fc566a3251a112079623d274",
+      "input_hex": "00112233445566778899aabbccddeeff020101010101010101010101010101010102020202020202020202020202020202",
+      "name": "problem changed"
+    },
+    {
+      "context": "lodestore v1 audit problem",
+      "digest": "e865ff5bd3bf650fe826c8098e25ca45",
+      "input_hex": "00112233445566778899aabbccddeeff030101010101010101010101010101010102020202020202020202020202020202",
+      "name": "problem other_log"
+    },
+    {
+      "context": "lodestore v1 audit problem",
+      "digest": "186a63f26f2753483cce4a85497527c1",
+      "input_hex": "00112233445566778899aabbccddeeff050101010101010101010101010101010102020202020202020202020202020202",
+      "name": "problem anchor_gone"
+    },
+    {
+      "context": "lodestore v1 audit problem",
+      "digest": "f01f4af88a9cacbac177fa44b776d68c",
+      "input_hex": "00112233445566778899aabbccddeeff04a9b5566656cbd73a0212c3ea1be4125ac74ef7829f5ff1063cff83428493d43f7b77ebf34805810e68c48afe401b561aa650b8b7f43a21f5bb7db2cfa97f0d49",
+      "name": "problem columns"
+    }
+  ],
+  "gaps": [
+    {
+      "details": "{\"breaks\":{\"items\":[],\"total\":0,\"codes\":true},\"count\":254,\"from\":17951,\"from_at\":1700000000000,\"kind\":\"missing\",\"logs\":{\"items\":[],\"total\":0,\"codes\":true},\"points\":{\"items\":[\"11111111111111111111111111111111\"],\"total\":1,\"codes\":true},\"problem\":\"01010101010101010101010101010101\",\"reason\":\"Restored the database\",\"to\":18204,\"to_at\":1700003600000,\"unsealed\":{\"items\":[],\"total\":0,\"codes\":true}}",
+      "kind": "missing"
+    },
+    {
+      "details": "{\"breaks\":{\"items\":[\"22222222222222222222222222222222\"],\"total\":1,\"codes\":true},\"count\":254,\"from\":17951,\"kind\":\"changed\",\"logs\":{\"items\":[],\"total\":0,\"codes\":true},\"points\":{\"items\":[],\"total\":0,\"codes\":true},\"problem\":\"02020202020202020202020202020202\",\"reason\":\"Restored the database\",\"to\":18204,\"unsealed\":{\"items\":[\"23232323232323232323232323232323\"],\"total\":1,\"codes\":true}}",
+      "kind": "changed"
+    },
+    {
+      "details": "{\"breaks\":{\"items\":[],\"total\":0,\"codes\":true},\"from\":17951,\"kind\":\"other_log\",\"logs\":{\"items\":[\"33333333333333333333333333333333\"],\"total\":1,\"codes\":true},\"points\":{\"items\":[],\"total\":0,\"codes\":true},\"problem\":\"03030303030303030303030303030303\",\"reason\":\"Restored the database\",\"to\":18204,\"unsealed\":{\"items\":[],\"total\":0,\"codes\":true}}",
+      "kind": "other_log"
+    },
+    {
+      "details": "{\"breaks\":{\"items\":[],\"total\":0,\"codes\":true},\"count\":254,\"from\":17951,\"kind\":\"columns\",\"logs\":{\"items\":[],\"total\":0,\"codes\":true},\"points\":{\"items\":[],\"total\":0,\"codes\":true},\"problem\":\"04040404040404040404040404040404\",\"reason\":\"Restored the database\",\"to\":18204,\"unsealed\":{\"items\":[],\"total\":0,\"codes\":true}}",
+      "kind": "columns"
+    },
+    {
+      "details": "{\"breaks\":{\"items\":[],\"total\":0,\"codes\":true},\"count\":254,\"from\":17951,\"kind\":\"anchor_gone\",\"logs\":{\"items\":[],\"total\":0,\"codes\":true},\"points\":{\"items\":[\"55555555555555555555555555555555\"],\"total\":1,\"codes\":true},\"problem\":\"05050505050505050505050505050505\",\"reason\":\"Restored the database\",\"to\":18204,\"unsealed\":{\"items\":[],\"total\":0,\"codes\":true}}",
+      "kind": "anchor_gone"
+    }
+  ],
   "k_srv": "0707070707070707070707070707070707070707070707070707070707070707",
   "mac_domain": "lodestore v1 audit anchor",
   "point_context": "lodestore v1 audit point",

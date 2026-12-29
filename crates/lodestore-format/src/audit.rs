@@ -8,6 +8,7 @@
 //! reader can still check the chain (`Envelope`).
 
 pub mod anchor;
+pub mod verify;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,7 +16,7 @@ use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use crate::crypto::{RepoId, audit_seal_mac};
+use crate::crypto::{Key32, RepoId, audit_seal_mac};
 use crate::error::{Error, Result};
 
 pub const RECORD_VERSION: u32 = 1;
@@ -33,6 +34,12 @@ pub const MAX_SEALS: usize = 128;
 pub const EXPORT_VERSION: u32 = 1;
 /// The largest first line of an export.
 pub const MAX_HEADER: usize = 1024 * 1024;
+
+/// The actions of the service records.
+pub const CHANGE_RETENTION: &str = "audit.change_retention";
+pub const EXPIRED: &str = "audit.expired";
+pub const ACKNOWLEDGE_GAP: &str = "audit.acknowledge_gap";
+const SERVICE_ACTIONS: [&str; 3] = [CHANGE_RETENTION, EXPIRED, ACKNOWLEDGE_GAP];
 
 const HASH_CONTEXT: &str = "lodestore v1 audit record";
 /// How many items of a list and how many bytes of a string, as JSON writes it,
@@ -276,10 +283,12 @@ pub enum Scalar {
     Bool(bool),
     Int(i64),
     Text(Text),
+    /// What a later version writes.
+    Other(serde_json::Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Change {
     /// The value changed and neither side of it may be written down.
     Secret { field: String, secret: bool },
@@ -301,6 +310,8 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         now: Option<Scalar>,
     },
+    /// A form of a later version, or a known one with a field it added.
+    Other(serde_json::Value),
 }
 
 impl Change {
@@ -469,7 +480,7 @@ impl Record {
                     cut_list(added);
                     cut_list(removed);
                 }
-                Change::List { .. } | Change::Secret { .. } => {}
+                Change::List { .. } | Change::Secret { .. } | Change::Other(_) => {}
             }
         }
         for detail in record.details.values_mut() {
@@ -557,6 +568,44 @@ pub fn seal_is_valid(k_srv: &[u8; 32], repo_id: &RepoId, hash: &[u8; 32], seal: 
         && HEXLOWER
             .decode(seal.mac.as_bytes())
             .is_ok_and(|mac| bool::from(expected.ct_eq(mac.as_slice())))
+}
+
+/// The key of one repository that seals service records.
+#[derive(Clone)]
+pub struct SealKey {
+    pub repo_id: RepoId,
+    pub k_srv: Key32,
+    /// The number the log ended at when the repository was connected: it sealed
+    /// none of the records up to there.
+    pub since: i64,
+}
+
+/// A service record is what the server itself did to the log. A refusal under
+/// the same action is an ordinary record.
+pub fn is_service(record: &Record) -> bool {
+    record.kind == RecordKind::Event
+        && record.outcome == Outcome::Done
+        && SERVICE_ACTIONS.contains(&record.action.as_str())
+}
+
+/// Whether the seals give the service record `seq` with this hash its force:
+/// every repository connected before it has sealed it, the first `MAX_SEALS`
+/// of them, and there is at least one. `keys` are in the order the repositories
+/// were connected.
+pub fn is_sealed(keys: &[SealKey], seq: i64, hash: &[u8; 32], seals: &[Seal]) -> bool {
+    let mut needed = keys
+        .iter()
+        .filter(|key| key.since < seq)
+        .take(MAX_SEALS)
+        .peekable();
+    needed.peek().is_some()
+        && needed.all(|key| {
+            let repo = HEXLOWER.encode(&key.repo_id);
+            seals
+                .iter()
+                .filter(|seal| seal.repo == repo)
+                .any(|seal| seal_is_valid(&key.k_srv, &key.repo_id, hash, seal))
+        })
 }
 
 /// The first line of an export of all records. A reader skips a field it does

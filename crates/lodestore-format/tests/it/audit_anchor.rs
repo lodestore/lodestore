@@ -25,6 +25,7 @@ use opendal::{Operator, services};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+use crate::audit_verify::{digest_vectors, gap_vectors};
 use crate::gc_support::Fx;
 
 pub(crate) const K_SRV: [u8; 32] = [7; 32];
@@ -567,5 +568,7 @@ fn vectors() -> Value {
         "mac_domain": MAC_DOMAIN,
         "point_context": POINT_CONTEXT,
         "anchors": anchor_vectors(),
+        "digests": digest_vectors(),
+        "gaps": gap_vectors(),
     })
 }

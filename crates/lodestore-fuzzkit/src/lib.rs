@@ -20,6 +20,7 @@ use lodestore_format::attest::{
     peek_attestation,
 };
 use lodestore_format::audit::anchor::Anchor;
+use lodestore_format::audit::verify::{Acknowledgement, Gap};
 use lodestore_format::audit::{Envelope, ExportHeader, Record};
 use lodestore_format::crypto::{
     self, Entropy, NONCE_LEN, RepoId, attest_mac, open_gc_manifest_body, open_index_shard,
@@ -121,7 +122,12 @@ pub fn audit_record(data: &[u8]) {
     let envelope = Envelope::parse(body);
     if let Ok(record) = Record::parse(body) {
         let envelope = envelope.expect("a record that parses has an envelope");
-        assert_eq!((envelope.seq, envelope.prev), (record.seq, record.prev));
+        assert_eq!((envelope.seq, &envelope.prev), (record.seq, &record.prev));
+        // What an acknowledgement says is read from the details.
+        if let Some(gap) = Gap::parse(&record.details) {
+            assert_eq!(Gap::parse(&gap.details()), Some(gap));
+        }
+        let _ = Acknowledgement::from_record(&record);
     }
     // The first line of an export of the log.
     let _ = ExportHeader::parse(body);
