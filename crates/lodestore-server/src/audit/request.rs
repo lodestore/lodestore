@@ -31,6 +31,7 @@ use crate::auth::access::{Right, Role};
 use crate::auth::limits::client_ip;
 use crate::auth::tokens::Principal;
 use crate::error::{ApiError, ErrorCode};
+use crate::jobs::restore::{RestoreRecord, conflict_name};
 use crate::state::AppState;
 
 /// In the extensions of a recorded request, which runs on when the client
@@ -179,6 +180,72 @@ pub fn also(action: &'static str, object: Object, changes: Vec<Change>) {
             ..Entry::default()
         })
     });
+}
+
+/// What a restore takes, from where and to where. The object is the host the
+/// snapshot comes from, and `target` the host that restores it.
+pub fn restore(record: &RestoreRecord, target: &Object) {
+    set_object(Object {
+        kind: "host".into(),
+        id: record.source_host_id.clone(),
+        name: Some(record.source_hostname.clone().into()),
+    });
+    fact("snapshot", record.snapshot_id.clone());
+    if let Some(id) = &target.id {
+        fact("target_host_id", id.clone());
+    }
+    if let Some(name) = &target.name {
+        fact("target_host", Detail::Text(name.clone()));
+    }
+    let replace = if let Some(pitr) = &record.pitr {
+        fact("kind", "pitr");
+        fact("sysid", pitr.sysid.clone());
+        fact("directory", pitr.directory.clone());
+        fact("port", i64::from(pitr.port));
+        fact("target_kind", pitr.target_kind.clone());
+        if let Some(value) = &pitr.target_value {
+            fact("target_value", value.clone());
+        }
+        fact("timeline", i64::from(pitr.timeline));
+        fact("then", pitr.action.clone());
+        false
+    } else if let Some(database) = &record.database {
+        fact("kind", "database");
+        fact("engine", database.engine.clone());
+        fact("source_database", database.source_database.clone());
+        fact("database", database.database.clone());
+        database.replace
+    } else if let Some(guest) = &record.guest {
+        fact("kind", guest.kind.as_str());
+        fact("node", guest.node.clone());
+        fact("vmid", i64::from(guest.vmid));
+        fact("storage", guest.storage.clone());
+        guest.replace
+    } else {
+        fact(
+            "kind",
+            if record.image.is_some() {
+                "image"
+            } else {
+                "files"
+            },
+        );
+        if let Some(image) = &record.image {
+            fact("image", image.clone());
+        }
+        match record.items() {
+            Some(items) => fact("paths", super::paths(&items)),
+            None => fact("paths", "unreadable"),
+        }
+        fact("destination", record.destination.clone());
+        fact("in_place", record.in_place);
+        fact("restore_owners", record.restore_owners);
+        fact("conflict", record.conflict.clone());
+        record.in_place
+            || record.conflict
+                == conflict_name(lodestore_proto::agent::v1::ConflictPolicy::OverwriteChanged)
+    };
+    fact("replace", replace);
 }
 
 /// Notes that `field` was `was` and is `now`; nothing if the two are equal.

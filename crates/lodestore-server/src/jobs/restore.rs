@@ -1,3 +1,4 @@
+use lodestore_format::audit::Object;
 use lodestore_format::crypto::BlobId;
 use lodestore_format::ct::{self, IdMap};
 use lodestore_format::image::{ImageMeta, load_image};
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::sync::Semaphore;
 
+use crate::audit;
 use crate::auth::access::{Right, Role, UserRole};
 use crate::auth::tokens::{Principal, Scope};
 use crate::browse::tree::{read_error, reader, require_items_exist};
@@ -568,7 +570,15 @@ pub(crate) async fn insert_restore_job_as(
     record: &RestoreRecord,
     plan: Option<&str>,
 ) -> Result<(), ApiError> {
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
+    let hostname: Option<String> = sqlx::query_scalar("SELECT hostname FROM agents WHERE id = $1")
+        .bind(host_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let taken_at: Option<i64> = sqlx::query_scalar("SELECT time_ms FROM snapshots WHERE id = $1")
+        .bind(&record.snapshot_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, restore_json) \
          VALUES ($1, $2, 'manual', 'queued', $3, $4, 'restore', $5)",
@@ -587,7 +597,18 @@ pub(crate) async fn insert_restore_job_as(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
+    let target = Object {
+        kind: "host".into(),
+        id: Some(host_id.into()),
+        name: hostname.map(Into::into),
+    };
+    // The job and what the log says of it appear together.
+    audit::restore(record, &target);
+    if let Some(taken_at) = taken_at {
+        audit::fact("snapshot_at", taken_at);
+    }
+    audit::follow("job", id);
+    audit::commit(tx).await?;
     Ok(())
 }
 

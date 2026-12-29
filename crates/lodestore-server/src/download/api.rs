@@ -24,7 +24,7 @@ use utoipa_axum::routes;
 
 use super::archive::{ArchiveFormat, write_archive};
 use crate::api::CSP_SAME_ORIGIN_FRAME;
-use crate::audit::ClientGone;
+use crate::audit::{self, ClientGone};
 use crate::auth::tokens::{RestoreDownload, Scoped};
 use crate::browse::tree::{
     decode_items, decode_paths, read_error, reader, require_items_exist, snapshot_repository,
@@ -364,9 +364,14 @@ async fn download_archive(
     // waits on slow storage.
     let cancelled = gone.child_token();
     let _cancel_on_drop = cancelled.clone().drop_guard();
-    tokio::spawn(claim_and_start(state, id, cancelled))
+    let started = tokio::spawn(claim_and_start(state, id.clone(), cancelled))
         .await
-        .map_err(|e| ApiError::Internal(e.into()))?
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    if started.is_ok() {
+        // The archive is still being written when the answer starts.
+        audit::follow("download", &id);
+    }
+    started
 }
 
 async fn claim_and_start(

@@ -3,7 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 
+use data_encoding::BASE64URL_NOPAD;
 use lodestore_format::audit::MAX_CHANGES;
+use lodestore_format::index::hex32;
+use lodestore_format::repo::Repository;
+use lodestore_format::store::LocalFsStore;
+use lodestore_format::writer::{BackupOptions, Writer};
 use lodestore_policy::source::{
     DatabaseSource, FilesSource, NonTransactional, PgMode, ProxmoxGuests, Source,
 };
@@ -11,11 +16,19 @@ use lodestore_policy::{
     Alerts, Hook, Hooks, IoniceClass, Limits, PolicySpec, Retention, Schedule, Selector,
 };
 use lodestore_server::audit;
+use lodestore_server::catalog::ingest_snapshot;
 use lodestore_server::db::Dialect;
 use lodestore_testkit::minio::MinioServer;
 use serde_json::{Value, json};
 
 use crate::common::{Api, TestServer, backends, seed_agent};
+use crate::db_facts::db_snapshot;
+use crate::db_jobs;
+use crate::guest_restore::{
+    CONFIG, enroll, node_facts, seed_facts, set_capabilities, write_ct, write_vm,
+};
+use crate::pg_pitr::cluster_base;
+use crate::pg_window::{Pg, SEG, SYSID};
 
 const RECORDS: &str = "/api/v1/audit/records";
 
@@ -594,6 +607,245 @@ async fn a_partial_run_is_not_called_failed() {
             .unwrap();
         assert_eq!(status, "revoked", "[{name}]");
         sql(&ts, "ALTER TABLE jobs_away RENAME TO jobs").await;
+        ts.stop().await;
+    }
+}
+
+/// A repository `main` with a snapshot of `count` files; its id and the paths of
+/// the files as a request names them.
+async fn tree_snapshot(ts: &TestServer, repo: &str, count: usize) -> (String, Vec<String>) {
+    let store = LocalFsStore::new(ts.local_repo_root("main"));
+    let opened = Repository::open(&store, b"test-password").await.unwrap();
+    let keys = opened.read_keys().write_keys(opened.config_hash());
+    let mut writer = Writer::new(&store, keys, opened.config()).await.unwrap();
+    let data = tempfile::tempdir_in(ts.dir.path()).unwrap();
+    let base = data.path().canonicalize().unwrap();
+    let paths = (0..count).map(|i| {
+        let path = base.join(format!("f{i:02}"));
+        std::fs::write(&path, b"data").unwrap();
+        BASE64URL_NOPAD.encode(path.to_str().unwrap().as_bytes())
+    });
+    let paths: Vec<String> = paths.collect();
+    let outcome = writer
+        .backup(&[base], BackupOptions::default(), &|_| {})
+        .await
+        .unwrap();
+    let snapshot = hex32(&outcome.snapshot_id);
+    ingest_snapshot(ts.state(), repo, &snapshot, None)
+        .await
+        .unwrap();
+    (snapshot, paths)
+}
+
+async fn restore_jobs(ts: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'restore'")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+}
+
+/// Asks for a restore and returns what the log says of it, after checking what
+/// every kind of restore says alike.
+async fn restored(api: &Api, url: &str, body: &Value, target: &str) -> Value {
+    let made = ok(api.post(url, body).await, 201).await;
+    let item = newest(api, "restore.start").await;
+    assert_eq!(item["outcome"], "running", "{item}");
+    assert_eq!(
+        item["follow"],
+        json!({ "kind": "job", "id": made["job_id"] }),
+        "{item}"
+    );
+    assert_eq!(item["object"]["kind"], "host", "{item}");
+    let details = &item["details"];
+    assert!(details["snapshot"].is_string(), "{item}");
+    assert!(details["snapshot_at"].is_i64(), "{item}");
+    assert_eq!(details["target_host_id"], target, "{item}");
+    assert!(details["target_host"].is_string(), "{item}");
+    assert_eq!(details["replace"], false, "{item}");
+    item
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kind_of_restore_is_described() {
+    for backend in backends() {
+        let name = backend.name();
+
+        // Files.
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "web").await;
+        set_capabilities(&ts, &host, r#"["restore_v1","restore_roots_v1"]"#).await;
+        let (snapshot, paths) = tree_snapshot(&ts, &repo, 12).await;
+        let files = |items: &[String]| {
+            json!({
+                "snapshot_id": snapshot, "items": items, "target_host_id": host.id,
+                "destination": "/srv/restore", "in_place": false,
+                "conflict": "skip_existing", "restore_owners": false, "accept_unverified": true,
+            })
+        };
+        // The log fails in the transaction that queues the job.
+        ts.refuse_audit_records("NEW.kind = 'outcome'", "P0001")
+            .await;
+        let response = api.post("/api/v1/restores", &files(&paths)).await;
+        let (status, text) = (response.status(), response.text().await.unwrap());
+        assert!(status.is_server_error(), "[{name}] {status} {text}");
+        assert_eq!(restore_jobs(&ts).await, 0, "[{name}]");
+        ts.accept_audit_records().await;
+
+        let item = restored(&api, "/api/v1/restores", &files(&paths), &host.id).await;
+        let details = &item["details"];
+        assert_eq!(details["kind"], "files", "[{name}] {item}");
+        assert_eq!(details["destination"], "/srv/restore", "[{name}]");
+        assert_eq!(details["paths"]["total"], 12, "[{name}] {item}");
+        assert_eq!(details["paths"]["items"].as_array().unwrap().len(), 10);
+        let all = [BASE64URL_NOPAD.encode(b"/")];
+        let item = restored(&api, "/api/v1/restores", &files(&all), &host.id).await;
+        assert_eq!(item["details"]["paths"], "all", "[{name}] {item}");
+        ts.stop().await;
+
+        // A container and a virtual machine.
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "pve1").await;
+        set_capabilities(
+            &ts,
+            &host,
+            r#"["restore_v1","restore_roots_v1","guest_restore_ct_v1","guest_restore_vm_v1",
+                "source:proxmox-ct","source:proxmox-vm"]"#,
+        )
+        .await;
+        let ct = write_ct(&ts, &repo, &host, 200, CONFIG, None).await;
+        let config = "boot: order=scsi0\nmemory: 2048\nname: web\n\
+                      scsi0: local-lvm:vm-201-disk-0,size=10G\n";
+        let vm = write_vm(&ts, &repo, &host, (201, config), &["scsi0"]).await;
+        let mut facts = node_facts("c1", "pve1", Vec::new());
+        facts.plugin_current = true;
+        seed_facts(&ts, &host, facts, 0).await;
+        let url = "/api/v1/restores/guest";
+        let body = json!({
+            "snapshot_id": ct, "target_host_id": host.id, "storage": "local-lvm", "vmid": 105,
+        });
+        let item = restored(&api, url, &body, &host.id).await;
+        let details = &item["details"];
+        assert_eq!(details["kind"], "ct", "[{name}] {item}");
+        assert_eq!(details["node"], "pve1", "[{name}]");
+        assert_eq!(details["vmid"], 105, "[{name}]");
+        assert_eq!(details["storage"], "local-lvm", "[{name}]");
+        assert_eq!(item["object"]["id"], host.id, "[{name}]");
+
+        ok(
+            api.get(&format!(
+                "/api/v1/restore/snapshots/{vm}/vm-config?host_id={}",
+                host.id
+            ))
+            .await,
+            200,
+        )
+        .await;
+        let item = newest(&api, "download.vm_config").await;
+        assert_eq!(item["details"]["snapshot"], vm, "[{name}] {item}");
+        assert_eq!(item["object"]["id"], host.id, "[{name}] {item}");
+
+        let body = json!({ "snapshot_id": vm, "target_host_id": host.id, "vmid": 106 });
+        let item = restored(&api, url, &body, &host.id).await;
+        assert_eq!(item["details"]["kind"], "vm", "[{name}] {item}");
+        assert_eq!(item["details"]["vmid"], 106, "[{name}]");
+        ts.stop().await;
+
+        // A database.
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let host = enroll(&ts, &api, &repo, "db1").await;
+        set_capabilities(
+            &ts,
+            &host,
+            r#"["restore_v1","restore_roots_v1","db_restore_v1"]"#,
+        )
+        .await;
+        let facts = db_jobs::facts(vec![db_jobs::postgres("7", 5432, &["app"])]);
+        db_jobs::seed_facts(&ts, &host, &facts).await;
+        let backup = db_jobs::pg_backup(7, 16384);
+        let snapshot = db_snapshot(&ts, &repo, &host, ("postgres", backup)).await;
+        let body = json!({
+            "snapshot_id": snapshot, "target_host_id": host.id, "server_id": "7",
+            "mode": "new", "name": "app_copy",
+        });
+        let item = restored(&api, "/api/v1/restores/database", &body, &host.id).await;
+        let details = &item["details"];
+        assert_eq!(details["kind"], "database", "[{name}] {item}");
+        assert_eq!(details["engine"], "postgres", "[{name}] {item}");
+        assert_eq!(details["database"], "app_copy", "[{name}]");
+        assert_eq!(details["source_database"], "app", "[{name}]");
+        ts.stop().await;
+
+        // A cluster at a point in time.
+        let mut pg = Pg::start(&backend).await;
+        let api = pg.ts.api().await;
+        let caps = r#"["restore_v1","restore_roots_v1","pg_pitr_v1"]"#;
+        set_capabilities(&pg.ts, &pg.host, caps).await;
+        let roots = json!({ "restore": { "pitr_roots": ["/var/lib/lodestore-pitr"] } });
+        sql(
+            &pg.ts,
+            format!(
+                "UPDATE agents SET facts_json = '{roots}' WHERE id = '{}'",
+                pg.host.id
+            ),
+        )
+        .await;
+        cluster_base(&pg, 3, 1).await;
+        pg.wal(1, &[3, 4, 5], &[(3 * SEG + 0x28, 3 * SEG + 0x228)])
+            .await;
+        let body = json!({
+            "host_id": pg.host.id, "sysid": SYSID.to_string(), "target": { "kind": "latest" },
+        });
+        let item = restored(&api, "/api/v1/restores/postgres-pitr", &body, &pg.host.id).await;
+        let details = &item["details"];
+        assert_eq!(details["kind"], "pitr", "[{name}] {item}");
+        assert_eq!(details["target_kind"], "latest", "[{name}] {item}");
+        assert!(
+            details["directory"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("/var/lib/lodestore-pitr")),
+            "[{name}] {item}"
+        );
+        pg.ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_is_described() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let (snapshot, paths) = tree_snapshot(&ts, &repo, 2).await;
+        let body = json!({ "snapshot_id": snapshot, "items": paths, "format": "zip" });
+        let made = ok(api.post("/api/v1/downloads", &body).await, 201).await;
+        assert_eq!(count_of(&api, "download.archive").await, 0, "[{name}]");
+        let link = format!("/api/v1/downloads/{}/archive", made["id"].as_str().unwrap());
+        let response = api.get(&link).await;
+        assert_eq!(response.status(), 200, "[{name}]");
+        response.bytes().await.unwrap();
+        let item = newest(&api, "download.archive").await;
+        assert_eq!(item["actor"]["name"], "admin", "[{name}] {item}");
+        assert_eq!(
+            item["follow"],
+            json!({ "kind": "download", "id": made["id"] }),
+            "[{name}] {item}"
+        );
+        let details = &item["details"];
+        assert_eq!(details["snapshot"], snapshot, "[{name}] {item}");
+        assert_eq!(details["format"], "zip", "[{name}] {item}");
+        assert_eq!(details["paths"]["total"], 2, "[{name}] {item}");
+
+        assert_eq!(api.get(&link).await.status(), 404, "[{name}]");
+        let again = newest(&api, "download.archive").await;
+        assert_ne!(again["seq"], item["seq"], "[{name}]");
+        assert_eq!(again["outcome"], "failed", "[{name}] {again}");
         ts.stop().await;
     }
 }
