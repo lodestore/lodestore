@@ -1185,6 +1185,8 @@ async fn delete_tombstoned(
     source: &OpenRepository,
     ids: Vec<(String, BlobId)>,
 ) -> anyhow::Result<()> {
+    let due: Vec<String> = ids.iter().map(|(hex, _)| hex.clone()).collect();
+    pass::plan(&due, false);
     for (hex, id) in ids {
         let one = std::slice::from_ref(&hex);
         if let Err(error) = pass::before_delete(state, repository_id, one).await {

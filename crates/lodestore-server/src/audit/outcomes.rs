@@ -84,28 +84,37 @@ async fn cleanups(state: &AppState) -> sqlx::Result<u64> {
     let rows = sqlx::query(
         "SELECT e.seq, e.outcome_seq, c.id AS cycle, c.state, c.finished_at, \
          (SELECT COUNT(*) FROM gc_events g WHERE g.cycle_id = c.id \
-          AND g.kind = 'forgotten_left') AS left_behind \
+          AND g.kind IN ('forgotten_left', 'sweep_resumed')) AS incomplete \
          FROM audit_events e LEFT JOIN gc_cycles c ON c.id = e.follow_id \
          WHERE e.kind = 'event' AND e.follow_kind = 'gc' AND ( \
          (e.outcome = 'running' AND (c.id IS NULL OR c.state IN ('done', 'failed', 'aborted'))) \
          OR (e.outcome = 'unknown' AND c.state = 'done' AND NOT EXISTS (SELECT 1 FROM gc_events g \
-         WHERE g.cycle_id = c.id AND g.kind = 'forgotten_left'))) \
+         WHERE g.cycle_id = c.id AND g.kind IN ('forgotten_left', 'sweep_resumed')))) \
          ORDER BY e.seq LIMIT $1",
     )
     .bind(PER_TICK)
     .fetch_all(&state.db.pool)
     .await?;
     let mut written = 0;
+    let mut unread = None;
     for row in rows {
         let Some(cycle) = row.try_get::<Option<String>, _>("cycle")? else {
             written += write(state, &row, ended(Outcome::Unknown, Some("not_found"))).await?;
             continue;
         };
         let entry = match GcState::parse(&row.try_get::<String, _>("state")?) {
-            Some(GcState::Done) if row.try_get::<i64, _>("left_behind")? > 0 => {
+            Some(GcState::Done) if row.try_get::<i64, _>("incomplete")? > 0 => {
                 ended(Outcome::Unknown, Some("gc_incomplete"))
             }
-            Some(GcState::Done) => swept(state, &cycle).await,
+            Some(GcState::Done) => match swept(state, &cycle).await {
+                Ok(entry) => entry,
+                // The next tick tries again; the other cycles do not wait.
+                Err(error) => {
+                    tracing::warn!(cycle_id = cycle, error = %format!("{error:#}"), "reading the report of a cleanup failed");
+                    unread = Some(error);
+                    continue;
+                }
+            },
             Some(GcState::Failed) => ended(Outcome::Unknown, Some("gc_failed")),
             Some(GcState::Aborted) => ended(Outcome::Unknown, Some("gc_aborted")),
             Some(
@@ -119,30 +128,27 @@ async fn cleanups(state: &AppState) -> sqlx::Result<u64> {
         };
         written += write(state, &row, finished(entry, &row)?).await?;
     }
-    Ok(written)
+    match unread {
+        Some(error) => Err(sqlx::Error::Decode(error.into())),
+        None => Ok(written),
+    }
 }
 
 /// `done`, with what the report of the cycle says it erased and the storage kept.
-async fn swept(state: &AppState, cycle: &str) -> Entry {
+async fn swept(state: &AppState, cycle: &str) -> anyhow::Result<Entry> {
     let mut entry = ended(Outcome::Done, None);
-    match db::load_plan_report(state, cycle).await {
-        Ok(Some(report)) => {
-            for (name, count) in [
-                ("packs_deleted", report.summary.packs_deleted),
-                ("bytes_freed", report.summary.bytes_freed),
-                ("locked_versions", report.locked.len() as u64),
-                ("locked_bytes", report.summary.locked_bytes),
-            ] {
-                let count = i64::try_from(count).unwrap_or(i64::MAX);
-                entry.details.insert(name.into(), count.into());
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(cycle_id = cycle, error = %format!("{error:#}"), "reading the report of a cleanup failed");
+    if let Some(report) = db::load_plan_report(state, cycle).await? {
+        for (name, count) in [
+            ("packs_deleted", report.summary.packs_deleted),
+            ("bytes_freed", report.summary.bytes_freed),
+            ("locked_versions", report.locked.len() as u64),
+            ("locked_bytes", report.summary.locked_bytes),
+        ] {
+            let count = i64::try_from(count).unwrap_or(i64::MAX);
+            entry.details.insert(name.into(), count.into());
         }
     }
-    entry
+    Ok(entry)
 }
 
 fn ended(outcome: Outcome, code: Option<&str>) -> Entry {

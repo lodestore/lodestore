@@ -1119,6 +1119,13 @@ async fn retain_pair(
     }
     let mut changed: BTreeSet<u64> = BTreeSet::new();
     let decisions = decide(policy, &rules, &refs);
+    // The record of the pass is written before the first delete and names all of them.
+    let going: Vec<String> = decisions
+        .iter()
+        .filter(|decision| !decision.keep)
+        .map(|decision| decision.id.clone())
+        .collect();
+    pass::plan(&going, rows.iter().any(|r| is_pg_base(r) || is_wal(r)));
     for decision in decisions {
         if decision.keep {
             outcome.kept += u64::from(!decision.reasons.contains(&Rule::Suspicious));

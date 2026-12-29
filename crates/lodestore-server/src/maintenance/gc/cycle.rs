@@ -792,7 +792,7 @@ async fn verifying(state: &AppState, cycle: &CycleRow) -> anyhow::Result<StepOut
         return Ok(StepOutcome::Postponed);
     }
     // Before the check: a log that can't be written must not repeat it every tick.
-    if !recorded(state, cycle, false).await {
+    if recorded(state, cycle, false).await.is_none() {
         return Ok(StepOutcome::Postponed);
     }
 
@@ -1037,12 +1037,14 @@ async fn pack_sizes<S: BlobStore>(
     Ok(out)
 }
 
-/// Whether the audit log has the record of what this cycle erases. Without it
-/// nothing is erased, which the cycle says once.
-async fn recorded(state: &AppState, cycle: &CycleRow, hidden_only: bool) -> bool {
+/// Whether the audit log has the record of what this cycle erases: `true` if it
+/// was written now. Without it, `None`, nothing is erased, which the cycle says
+/// once.
+async fn recorded(state: &AppState, cycle: &CycleRow, hidden_only: bool) -> Option<bool> {
     const KIND: &str = "audit_unavailable";
-    let Err(error) = pass::sweep_intent(state, cycle, hidden_only).await else {
-        return true;
+    let error = match pass::sweep_intent(state, cycle, hidden_only).await {
+        Ok(written) => return Some(written),
+        Err(error) => error,
     };
     tracing::warn!(cycle_id = %cycle.id, error = %format!("{error:#}"), "the audit record of a cleanup can't be written");
     if db::count_events(state, &cycle.id, KIND)
@@ -1052,7 +1054,7 @@ async fn recorded(state: &AppState, cycle: &CycleRow, hidden_only: bool) -> bool
         let message = "The audit log can't be written, so nothing is deleted.";
         event(state, &cycle.id, "warning", KIND, message).await;
     }
-    false
+    None
 }
 
 /// Removes the objects a versioned bucket only hides, once their delete
@@ -1067,7 +1069,7 @@ async fn sweep_deleted(
     let mut swept = SweepOutcome::default();
     for prefix in SWEPT_PREFIXES {
         let keys = store.deleted_keys(prefix, older_than).await?;
-        if !keys.is_empty() && !recorded(state, cycle, true).await {
+        if !keys.is_empty() && recorded(state, cycle, true).await.is_none() {
             return Ok(None);
         }
         for key in keys {
@@ -1138,6 +1140,7 @@ async fn purge_forgotten(
     let mut failed = 0u64;
     let mut first_failure = None;
     let mut after = String::new();
+    let mut unrecorded = false;
     loop {
         let ids: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(query.clone()))
             .bind(&cycle.repository_id)
@@ -1150,7 +1153,8 @@ async fn purge_forgotten(
             .map(|row| row.try_get("id"))
             .collect::<Result<_, _>>()?;
         let Some(last) = ids.last() else { break };
-        if !recorded(state, cycle, true).await {
+        if recorded(state, cycle, true).await.is_none() {
+            unrecorded = true;
             break;
         }
         after.clone_from(last);
@@ -1217,11 +1221,21 @@ async fn purge_forgotten(
             break;
         }
     }
-    if let Some(first) = first_failure {
-        let message = format!(
-            "{failed} forgotten snapshot manifest(s) could not be removed; the next cleanup tries \
-             again. First: {first}"
-        );
+    let message = first_failure
+        .map(|first| {
+            format!(
+                "{failed} forgotten snapshot manifest(s) could not be removed; the next cleanup \
+                 tries again. First: {first}"
+            )
+        })
+        .or_else(|| {
+            unrecorded.then(|| {
+                "Forgotten snapshot manifests were left, as the audit log can't be written; the \
+                 next cleanup tries again."
+                    .into()
+            })
+        });
+    if let Some(message) = message {
         // the outcome of the audit record rests on this event, so losing it fails the step
         db::append_event(state, &cycle.id, "warning", "forgotten_left", &message).await?;
     }
@@ -1360,9 +1374,21 @@ async fn sweep_stale_tmp(
 
 async fn sweeping(state: &AppState, cycle: &CycleRow, now_ms: i64) -> anyhow::Result<StepOutcome> {
     // a cycle that was already sweeping when the server learnt to record has none yet
-    if !recorded(state, cycle, false).await {
+    let Some(unrecorded_until_now) = recorded(state, cycle, false).await else {
         return Ok(StepOutcome::Postponed);
-    }
+    };
+    // A run counts only what it removes itself. After an earlier one, or one of
+    // a server that did not record, the counts are not those of the cycle.
+    let again = unrecorded_until_now || db::count_events(state, &cycle.id, "sweep_run").await? > 0;
+    let (kind, message) = if again {
+        (
+            "sweep_resumed",
+            "Deleting continues after a stop. The report counts only what this run removes.",
+        )
+    } else {
+        ("sweep_run", "Deleting started.")
+    };
+    db::append_event(state, &cycle.id, "info", kind, message).await?;
     let gc_id = cycle_gc_id(cycle)?;
     let source = Arc::new(open_repository(state, &cycle.repository_id).await?);
     let store = &source.store;

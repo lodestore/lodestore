@@ -58,6 +58,11 @@ struct Counted {
     first: Vec<Text>,
     total: u64,
     retried: bool,
+    /// What the pass is going to forget, as far as it has said.
+    planned: Vec<Text>,
+    planned_total: u64,
+    /// WAL batches that are only chosen later may go too.
+    may_follow: bool,
 }
 
 tokio::task_local! {
@@ -87,6 +92,19 @@ pub async fn run<T>(
     result
 }
 
+/// Says what the pass is going to forget, before it forgets any of it, so that
+/// its intent names all of it. `may_follow` if it can't know all of it yet.
+pub(crate) fn plan(ids: &[String], may_follow: bool) {
+    let _ = PASS.try_with(|pass| {
+        let mut counted = pass.counted();
+        let room = IDS_KEPT.saturating_sub(counted.planned.len());
+        let named = ids.iter().take(room).map(|id| Text::from(id.as_str()));
+        counted.planned.extend(named);
+        counted.planned_total += ids.len() as u64;
+        counted.may_follow |= may_follow;
+    });
+}
+
 /// Call before the first write or delete that forgets the snapshots `ids`. An
 /// error means that nothing may be deleted. Inside a recorded request the
 /// intent of the request already names what goes.
@@ -107,7 +125,12 @@ pub async fn before_delete(
     };
     debug_assert_eq!(pass.scope.repository, repository_id);
     pass.event
-        .get_or_try_init(|| pass.intent(state, ids))
+        .get_or_try_init(|| async {
+            tokio::time::timeout(state.audit.intent_limit(), pass.intent(state, ids))
+                .await
+                .context("the audit log did not take the record in time")?
+                .map_err(anyhow::Error::from)
+        })
         .await
         .context("the audit log can't be written, so nothing is deleted")?;
     let mut counted = pass.counted();
@@ -120,18 +143,32 @@ pub async fn before_delete(
     Ok(())
 }
 
-/// The record of what a cleanup erases, written once for the cycle before its
-/// first erase; how the cycle ends is its outcome. `hidden_only` says that all
-/// the cycle erases is what was already hidden. An error means that nothing may
-/// be erased.
+/// The record of what a cleanup erases, written before its first erase; how the
+/// cycle ends is its outcome. `hidden_only` says that all this call erases is
+/// what was already hidden: a record that says so does not cover a later call
+/// that erases more. Returns whether a record was written now. An error means
+/// that nothing may be erased.
 pub async fn sweep_intent(
     state: &AppState,
     cycle: &CycleRow,
     hidden_only: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    tokio::time::timeout(
+        state.audit.intent_limit(),
+        record_sweep(state, cycle, hidden_only),
+    )
+    .await
+    .context("the audit log did not take the record in time")?
+}
+
+async fn record_sweep(
+    state: &AppState,
+    cycle: &CycleRow,
+    hidden_only: bool,
+) -> anyhow::Result<bool> {
     let mut conn = state.db.pool.acquire().await?;
-    if swept(&mut conn, &cycle.id).await? {
-        return Ok(());
+    if swept(&mut conn, &cycle.id, hidden_only).await? {
+        return Ok(false);
     }
     drop(conn);
     let mut entry = system(state, "gc.deleted", &cycle.repository_id).await?;
@@ -151,22 +188,27 @@ pub async fn sweep_intent(
     sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
         .execute(&mut *tx)
         .await?;
-    if !swept(&mut tx, &cycle.id).await? {
-        log::append(&mut tx, entry).await?;
-        tx.commit().await?;
+    if swept(&mut tx, &cycle.id, hidden_only).await? {
+        return Ok(false);
     }
-    Ok(())
+    log::append(&mut tx, entry).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
-async fn swept(conn: &mut AnyConnection, cycle_id: &str) -> sqlx::Result<bool> {
-    let row = sqlx::query(
-        "SELECT seq FROM audit_events WHERE kind = 'event' AND action = 'gc.deleted' \
+/// Whether a record of the cycle covers a call with this `hidden_only`.
+async fn swept(conn: &mut AnyConnection, cycle_id: &str, hidden_only: bool) -> sqlx::Result<bool> {
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM audit_events WHERE kind = 'event' AND action = 'gc.deleted' \
          AND follow_id = $1",
     )
     .bind(cycle_id)
-    .fetch_optional(conn)
+    .fetch_all(conn)
     .await?;
-    Ok(row.is_some())
+    Ok(bodies.iter().any(|body| {
+        hidden_only
+            || Record::parse(body).is_ok_and(|record| !record.details.contains_key("hidden_only"))
+    }))
 }
 
 /// Moves snapshots out of `uncertain` on the storage's own answer: `deleted`
@@ -212,14 +254,27 @@ impl Pass {
             details.insert("caused_by".into(), Detail::Int(*event));
             details.insert("caused_by_name".into(), name.as_str().into());
         }
-        let named = ids.iter().take(IDS_KEPT);
-        details.insert(
-            "snapshots".into(),
-            listed(
-                named.map(|id| Text::from(id.as_str())).collect(),
-                ids.len() as u64,
-            ),
-        );
+        // A caller that said no plan has handed over all it forgets.
+        let (mut named, mut total, may_follow) = {
+            let counted = self.counted();
+            (
+                counted.planned.clone(),
+                counted.planned_total,
+                counted.may_follow,
+            )
+        };
+        if total == 0 {
+            named = ids
+                .iter()
+                .take(IDS_KEPT)
+                .map(|id| Text::from(id.as_str()))
+                .collect();
+            total = ids.len() as u64;
+        }
+        details.insert("snapshots".into(), listed(named, total));
+        if may_follow {
+            details.insert("wal_may_follow".into(), true.into());
+        }
         log::write(state, entry).await
     }
 

@@ -11,7 +11,9 @@ use common::{AgentEnv, Api, Backend, TestServer, WAIT, backends, seed_agent};
 use lodestore_format::store::{BlobStore, LocalFsStore};
 use lodestore_policy::{BackupPolicy, Retention, parse_yaml};
 use lodestore_server::audit::{pass, worker};
-use lodestore_server::catalog::retention::{after_backup, plan_policy, run_for_pair};
+use lodestore_server::catalog::retention::{
+    after_backup, forget_snapshot, plan_policy, run_for_pair,
+};
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::db::{Dialect, now_ms};
 use lodestore_testkit::minio::MinioServer;
@@ -800,6 +802,20 @@ async fn a_pass_leaves_one_record() {
             ids[..3].iter().map(String::as_str).collect(),
             "[{name}]"
         );
+        // What was recorded before the first delete already says all of it.
+        let body: String = sqlx::query_scalar(
+            "SELECT body FROM audit_events WHERE kind = 'event' AND action = 'retention.deleted'",
+        )
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+        let intent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            intent["details"]["snapshots"]["total"], 3,
+            "[{name}] {intent}"
+        );
+        let planned = intent["details"]["snapshots"]["items"].as_array().unwrap();
+        assert_eq!(planned.len(), 3, "[{name}] {intent}");
         ts.stop().await;
 
         // one delete answers with an error
@@ -1006,5 +1022,35 @@ async fn nothing_is_forgotten_without_a_record() {
         assert_eq!(records.len(), 1, "[{name}] {records:?}");
         assert_eq!(records[0]["details"]["deleted"], 1, "[{name}]");
         env.stop().await;
+    }
+}
+
+/// A head of the log that nobody lets go of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_does_not_wait_for_a_stuck_log() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, ids) = five_snapshots(&backend).await;
+        ts.state()
+            .audit
+            .hooks
+            .intent_limit_ms
+            .store(300, std::sync::atomic::Ordering::SeqCst);
+        let repo: String = sqlx::query_scalar("SELECT id FROM repositories")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+        let mut stuck = ts.state().db.begin_write().await.unwrap();
+        sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
+            .execute(&mut *stuck)
+            .await
+            .unwrap();
+        let forget = forget_snapshot(ts.state(), &repo, &ids[0]);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(3), forget).await;
+        assert!(matches!(answer, Ok(Err(_))), "[{name}] {answer:?}");
+        let manifest = ts.local_repo_root("main").join("snapshots").join(&ids[0]);
+        assert!(manifest.exists(), "[{name}]");
+        stuck.rollback().await.unwrap();
+        ts.stop().await;
     }
 }

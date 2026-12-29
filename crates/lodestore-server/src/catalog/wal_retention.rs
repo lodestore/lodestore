@@ -670,6 +670,7 @@ async fn forget_below_bases(
                 Ok(source) => {
                     let source = Arc::new(source);
                     let due = &plan.forget[..plan.forget.len().min(limit)];
+                    pass::plan(due, false);
                     for ids in due.chunks(WAL_CHUNK) {
                         let chunk = forget_chunk(
                             state,

@@ -1850,3 +1850,44 @@ async fn a_purge_that_stops_midway_is_unknown() {
     })
     .await;
 }
+
+/// The record of the purge stops being writable after its first page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_that_loses_the_log_says_so() {
+    on_each_backend(Bucket::VersionedB2, async |_, ts, repo| {
+        for n in 0..300 {
+            sqlx::query(
+                "INSERT INTO forgotten_snapshots (id, repository_id, forgotten_at) \
+                 VALUES ($1, $2, 0)",
+            )
+            .bind(format!("{n:064x}"))
+            .bind(repo)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        }
+        let gone = "DELETE FROM audit_events WHERE action = 'gc.deleted'; DELETE FROM audit_head";
+        let sql = match ts.state().db.dialect {
+            Dialect::Sqlite => format!(
+                "CREATE TRIGGER lose_log AFTER DELETE ON forgotten_snapshots BEGIN {gone}; END"
+            ),
+            Dialect::Postgres => format!(
+                "CREATE FUNCTION lose_log() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN {gone}; RETURN NULL; END $$; \
+                 CREATE TRIGGER lose_log AFTER DELETE ON forgotten_snapshots \
+                 FOR EACH ROW EXECUTE FUNCTION lose_log()"
+            ),
+        };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+
+        let id = real_cycle(ts, repo).await;
+        finish(ts, &id, three_days_on()).await;
+        assert_eq!(forget_records(ts).await.len(), 44);
+        let said = db::count_events(ts.state(), &id, "forgotten_left").await;
+        assert_eq!(said.unwrap(), 1);
+    })
+    .await;
+}
