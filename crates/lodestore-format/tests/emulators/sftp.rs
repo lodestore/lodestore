@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
+use lodestore_format::audit::anchor::{Anchor, MAX_NAMES, Progress, put_anchor, read_anchors};
 use lodestore_format::crypto::BlobId;
 use lodestore_format::index::{open_shard, parse_hex32};
 use lodestore_format::pack::pack_object_key;
@@ -309,6 +310,45 @@ async fn sftp_list_returns_nested_pack_keys_with_sizes() {
     assert_eq!(meta.size, 3);
     assert!(meta.modified_ms.is_some());
     assert_eq!(server.stat("index/none").await.unwrap(), None);
+}
+
+#[tokio::test]
+#[ignore = "needs the storage emulators: scripts/test-emulators.sh"]
+async fn sftp_audit_names_are_read_in_parts() {
+    let sshd = SshdServer::start().await;
+    let server = store(&sshd, SshUser::Srv);
+    server.ensure_prefixes(&["locks"]).await.unwrap();
+    let (k_srv, repo_id) = ([7; 32], [9; 16]);
+    let anchor = Anchor {
+        log: [1; 16],
+        seq: 1,
+        created: 1,
+        hash: [2; 32],
+    };
+    let key = put_anchor(&server, &k_srv, &repo_id, &anchor)
+        .await
+        .unwrap();
+    let plant = format!(
+        "cd {REPO}/locks && seq -f audit-v1-planted-%g 5000 | xargs touch && touch audit-v2-x clock"
+    );
+    exec(&sshd, &["sh", "-c", &plant]);
+
+    let progress = Progress::default();
+    let set = read_anchors(&server, &k_srv, &repo_id, MAX_NAMES, &progress)
+        .await
+        .unwrap();
+    assert_eq!(set.live, [anchor]);
+    assert_eq!(
+        (set.rejected, set.newer, set.truncated),
+        (5000, true, false)
+    );
+    assert_eq!(progress.scanned.load(Ordering::Relaxed), 5003);
+    let set = read_anchors(&server, &k_srv, &repo_id, 100, &Progress::default())
+        .await
+        .unwrap();
+    assert!(set.truncated);
+    // The connection serves on after a scan that stopped early.
+    assert_eq!(server.object_size(&key).await.unwrap(), Some(0));
 }
 
 #[tokio::test]

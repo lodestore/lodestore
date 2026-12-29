@@ -23,9 +23,10 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["rt", "rt-multi-thread", "sync", "time", "io-util"] }
 data-encoding = "2.11.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ignore = "0.4.33"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 opendal = { version = "0.59.4", default-features = false, features = ["services-s3", "services-azblob", "services-gcs", "layers-retry", "layers-timeout", "executors-tokio", "http-transport-reqwest"] }
 opendal-http-transport-reqwest = { version = "0.59.4", default-features = false, features = ["rustls"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }

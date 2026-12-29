@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -8,7 +9,7 @@ use bytes::Bytes;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
 use super::purge::{BlobPurge, PurgeOutcome};
-use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta};
+use super::{AuditName, BlobDelete, BlobError, BlobStore, ListEntry, NameScan, ObjectMeta};
 
 const TMP_PREFIX: &str = ".lode-tmp-";
 
@@ -35,6 +36,55 @@ impl LocalFsStore {
             .await
             .map_err(io_err)?
             .map_err(map_read_err)
+    }
+
+    /// The files of `locks/`, read in batches, so that a caller that gives up
+    /// stops the scan.
+    pub(super) async fn scan_locks<F>(&self, names: &mut NameScan<'_, F>) -> Result<(), BlobError>
+    where
+        F: FnMut(AuditName<'_>) -> ControlFlow<()> + Send,
+    {
+        const BATCH: usize = 1024;
+        let path = self.path_of("locks")?;
+        let opened = tokio::task::spawn_blocking(move || std::fs::read_dir(path))
+            .await
+            .map_err(io_err)?;
+        let mut dir = match opened {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_err(e)),
+        };
+        loop {
+            let (rest, batch) = tokio::task::spawn_blocking(move || {
+                let batch: Vec<std::io::Result<Option<String>>> = dir
+                    .by_ref()
+                    .take(BATCH)
+                    .map(|entry| {
+                        let entry = entry?;
+                        let file = entry.file_type()?.is_file();
+                        Ok(file.then(|| entry.file_name().into_string().ok()).flatten())
+                    })
+                    .collect();
+                (dir, batch)
+            })
+            .await
+            .map_err(io_err)?;
+            dir = rest;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            for name in batch {
+                let Some(name) = name.map_err(io_err)? else {
+                    continue;
+                };
+                if names
+                    .offer(&format!("locks/{name}"), true, false)
+                    .is_break()
+                {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     fn path_of(&self, key: &str) -> Result<PathBuf, BlobError> {

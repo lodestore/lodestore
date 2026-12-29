@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
 use lodestore_format::Error;
+use lodestore_format::audit::verify::Verifier;
 use lodestore_format::audit::{
     Actor, ActorKind, Change, Detail, Envelope, ExportHeader, Follow, GENESIS, MAX_BODY,
     MAX_CHANGES, MAX_DETAILS, MAX_HEADER, Object, Outcome, Owner, Record, RecordKind, Scalar, Seal,
@@ -355,6 +356,9 @@ fn scalar(string: fn() -> BoxedStrategy<String>) -> impl Strategy<Value = Scalar
         any::<bool>().prop_map(Scalar::Bool),
         any::<i64>().prop_map(Scalar::Int),
         text(string()).prop_map(Scalar::Text),
+        // What a later version writes: quarters are exact in binary.
+        any::<i32>().prop_map(|n| Scalar::Other(json!(f64::from(n) + 0.25))),
+        any::<i64>().prop_map(|n| Scalar::Other(json!([n, { "x": n }]))),
     ]
 }
 
@@ -396,6 +400,7 @@ fn change(string: fn() -> BoxedStrategy<String>, items: usize) -> impl Strategy<
                     codes: false,
                 }
             }),
+        "f[a-z]{0,20}".prop_map(|field| Change::Other(json!({ "field": field, "mood": "calm" }))),
     ]
 }
 
@@ -710,6 +715,56 @@ fn unknown_values_do_not_break_the_chain() {
     let oversized = format!("{body}{}", " ".repeat(MAX_BODY));
     assert!(Envelope::parse(&oversized).is_err());
     assert!(Record::parse(&oversized).is_err());
+
+    // A value or a form of change a later version writes is kept whole.
+    let forms = [
+        json!({ "field": "a", "was": 1.5, "now": null }),
+        json!({ "field": "b", "was": [1], "now": { "x": 1 } }),
+        json!({ "field": "c", "was": 1, "mood": "calm" }),
+        json!({ "field": "d", "secret": true, "mood": "calm" }),
+        json!({ "field": "e", "added": [], "removed": [] }),
+        json!({ "field": "f" }),
+        json!({ "field": "g", "secret": true }),
+    ];
+    let body = body.replacen(
+        r#""mood":"calm""#,
+        &format!(r#""changes":{}"#, json!(forms)),
+        1,
+    );
+    let record = Record::parse(&body).unwrap();
+    let value = |field: &str, was, now| Change::Value {
+        field: field.into(),
+        was,
+        now,
+    };
+    assert_eq!(
+        record.changes,
+        [
+            value("a", Some(Scalar::Other(json!(1.5))), None),
+            value(
+                "b",
+                Some(Scalar::Other(json!([1]))),
+                Some(Scalar::Other(json!({ "x": 1 }))),
+            ),
+            Change::Other(forms[2].clone()),
+            Change::Other(forms[3].clone()),
+            Change::Other(forms[4].clone()),
+            value("f", None, None),
+            Change::Secret {
+                field: "g".into(),
+                secret: true,
+            },
+        ]
+    );
+    let written = record.encode().unwrap().body;
+    assert_eq!(Record::parse(&written).unwrap(), record);
+    let mut verifier = Verifier::for_log([0; 16], Vec::new(), Vec::new(), Vec::new());
+    let mut first = record.clone();
+    (first.log, first.seq, first.prev) = ("0".repeat(32), 1, GENESIS.into());
+    let encoded = first.encode().unwrap();
+    let hash = HEXLOWER.encode(&encoded.hash);
+    verifier.push(1, &hash, &encoded.body, &[]);
+    assert_eq!(verifier.finish(Some((1, &hash))).problems, []);
 }
 
 #[test]

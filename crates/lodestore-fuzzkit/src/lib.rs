@@ -19,7 +19,11 @@ use lodestore_format::attest::{
     ATTEST_FRAME_V1, MAX_ATTEST_SIZE, attest_key, open_attestation, open_provenance,
     peek_attestation,
 };
+use lodestore_format::audit::SealKey;
+use lodestore_format::audit::anchor::Anchor;
+use lodestore_format::audit::verify::{Acknowledgement, Gap, StoreView, outcome, verify_export};
 use lodestore_format::audit::{Envelope, ExportHeader, Record};
+use lodestore_format::crypto::Key32;
 use lodestore_format::crypto::{
     self, Entropy, NONCE_LEN, RepoId, attest_mac, open_gc_manifest_body, open_index_shard,
     open_provenance_body, open_writer_marker_body, seal_gc_manifest_body, seal_index_shard,
@@ -101,6 +105,44 @@ pub fn tree_cursor(data: &[u8]) {
     }
 }
 
+pub fn audit_anchor_key(data: &[u8]) {
+    // The key and repository of the golden vectors, so that their names open.
+    let (k_srv, repo_id) = ([7; 32], [9; 16]);
+    let Ok(key) = std::str::from_utf8(data) else {
+        return;
+    };
+    if let Some(anchor) = Anchor::open(&k_srv, &repo_id, key) {
+        assert_eq!(anchor.key(&k_srv, &repo_id).ok().as_deref(), Some(key));
+        let _ = anchor.point_id();
+    }
+}
+
+pub fn audit_export(data: &[u8]) {
+    // The key and the log of the golden vectors, so that a seed reaches the
+    // seals and the anchors.
+    let mut k_srv = Key32::default();
+    k_srv.fill(101);
+    let keys = vec![SealKey {
+        repo_id: [1; 16],
+        k_srv,
+        since: 0,
+    }];
+    let log = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff_u128.to_be_bytes();
+    let anchors = [1, 3, 1_000].map(|seq| Anchor {
+        log,
+        seq,
+        created: 0,
+        hash: [0; 32],
+    });
+    if let Ok(checked) = verify_export(data, anchors.to_vec(), keys) {
+        let _ = outcome(
+            &checked.report,
+            &[StoreView::default()],
+            checked.now(i64::MAX),
+        );
+    }
+}
+
 pub fn audit_record(data: &[u8]) {
     let Ok(body) = std::str::from_utf8(data) else {
         return;
@@ -108,7 +150,12 @@ pub fn audit_record(data: &[u8]) {
     let envelope = Envelope::parse(body);
     if let Ok(record) = Record::parse(body) {
         let envelope = envelope.expect("a record that parses has an envelope");
-        assert_eq!((envelope.seq, envelope.prev), (record.seq, record.prev));
+        assert_eq!((envelope.seq, &envelope.prev), (record.seq, &record.prev));
+        // What an acknowledgement says is read from the details.
+        if let Some(gap) = Gap::parse(&record.details) {
+            assert_eq!(Gap::parse(&gap.details()), Some(gap));
+        }
+        let _ = Acknowledgement::from_record(&record);
     }
     // The first line of an export of the log.
     let _ = ExportHeader::parse(body);
@@ -1083,6 +1130,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("tree_cursor", tree_cursor),
     ("attest_peek", attest_peek),
     ("audit_record", audit_record),
+    ("audit_anchor_key", audit_anchor_key),
+    ("audit_export", audit_export),
     ("index_shard", index_shard),
     ("gc_manifest", gc_manifest),
     ("writer_marker", writer_marker),

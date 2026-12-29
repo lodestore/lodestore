@@ -13,6 +13,8 @@ mod attest;
 mod attest_lifecycle;
 mod attested_dedup;
 mod audit;
+mod audit_anchor;
+mod audit_verify;
 mod backup_behavior;
 mod bounded_reads;
 mod check;
