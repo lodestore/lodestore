@@ -6,7 +6,7 @@ use std::time::Duration;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use lodestore_format::audit::anchor::{Anchor, put_anchor, read_anchors};
 use lodestore_format::audit::verify::{
-    Checked, Gap, Outcome as Verdict, StoreView, outcome, verify_export,
+    Checked, FileError, Gap, Outcome as Verdict, StoreView, outcome, verify_export,
 };
 use lodestore_format::audit::{
     Actor, ActorKind, Change, Detail, Envelope, ExportHeader, GENESIS, MAX_HEADER, Object, Outcome,
@@ -2036,6 +2036,117 @@ async fn a_period_file_agrees() {
         );
         anchor_at(&ts, 5, now_ms()).await;
         honest(period("covered").await, 5, "covered");
+        ts.stop().await;
+    }
+}
+
+/// The record a caller asks to go on from may be gone by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_after_a_record_that_is_gone_checks_out() {
+    for backend in backends() {
+        let name = backend.name();
+        // Which records are lost, whether retention took the ones before, and
+        // the numbers a caller asks to go on from.
+        let cases: [(&str, i64, &[&str]); 3] = [
+            ("seq IN (3, 4)", 0, &["2", "3", "4", "5"]),
+            ("seq = 1", 0, &["0", "1", "2"]),
+            ("seq IN (3, 4)", 2, &["1", "2", "3", "4"]),
+        ];
+        for (lost, expired, asked) in cases {
+            let (ts, api) = sealing_server(&backend).await;
+            let t = now_ms() - 10_000_000;
+            written(
+                &ts,
+                &[t, t + 1_000, t + 2_000, t + 3_000, t + 4_000, t + 5_000],
+            )
+            .await;
+            confirm(&ts, now_ms()).await;
+            if expired > 0 {
+                expire_by_hand(&ts, expired).await;
+                confirm(&ts, now_ms()).await;
+            }
+            sql(&ts, format!("DELETE FROM audit_events WHERE {lost}")).await;
+            confirm(&ts, now_ms()).await;
+            acknowledge(&api).await;
+            confirm(&ts, now_ms()).await;
+            for after in asked {
+                let file = export(&api, &[("after", after)]).await;
+                let (anchors, keys) = reader(&ts).await;
+                let (verdict, checked) = verified(&file, &anchors, keys);
+                assert_eq!(
+                    verdict,
+                    Verdict::Acknowledged,
+                    "[{name}] {lost}, {expired} expired, after {after}: {:?}\n{file}",
+                    checked.report.problems
+                );
+                // Nothing the caller asked for is left out.
+                let asked: u64 = after.parse().unwrap();
+                assert!(header_of(&file).after.unwrap() <= asked, "[{name}] {file}");
+            }
+            ts.stop().await;
+        }
+
+        // Retention alone: the file starts with what is left.
+        let (ts, api) = sealing_server(&backend).await;
+        let t = now_ms() - 10_000_000;
+        written(&ts, &[t, t + 1_000, t + 2_000, t + 3_000]).await;
+        confirm(&ts, now_ms()).await;
+        expire_by_hand(&ts, 3).await;
+        confirm(&ts, now_ms()).await;
+        for after in ["1", "3"] {
+            let file = export(&api, &[("after", after)]).await;
+            let (anchors, keys) = reader(&ts).await;
+            let (verdict, _) = verified(&file, &anchors, keys);
+            assert_eq!(verdict, Verdict::Ok, "[{name}] after {after}: {file}");
+        }
+        ts.stop().await;
+
+        // A record lost and not acknowledged gives no file that passes.
+        for (lost, after) in [("seq = 3", "3"), ("seq = 1", "1")] {
+            let (ts, api) = sealing_server(&backend).await;
+            let t = now_ms() - 10_000_000;
+            written(&ts, &[t, t + 1_000, t + 2_000, t + 3_000]).await;
+            confirm(&ts, now_ms()).await;
+            sql(&ts, format!("DELETE FROM audit_events WHERE {lost}")).await;
+            confirm(&ts, now_ms()).await;
+            let request = reqwest::Client::new()
+                .get(format!("{}{EXPORT}?after={after}", ts.rest_url()))
+                .header("cookie", api.cookie());
+            let whole = match request.send().await {
+                Ok(response) => response.text().await,
+                Err(error) => Err(error),
+            };
+            if let Ok(file) = whole {
+                let (anchors, keys) = reader(&ts).await;
+                let (verdict, _) = verified(&file, &anchors, keys);
+                assert_eq!(verdict, Verdict::Mismatch, "[{name}] {lost}: {file}");
+            }
+            ts.stop().await;
+        }
+    }
+}
+
+/// A stored body that is not JSON goes into the file as it is, and the file then
+/// gives no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_body_that_is_not_json_gives_no_answer() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api) = sealing_server(&backend).await;
+        let t = now_ms() - 10_000_000;
+        written(&ts, &[t, t + 1_000, t + 2_000]).await;
+        confirm(&ts, now_ms()).await;
+        sql(&ts, "UPDATE audit_events SET body = 'x' WHERE seq = 2").await;
+        confirm(&ts, now_ms()).await;
+        acknowledge(&api).await;
+        confirm(&ts, now_ms()).await;
+        let file = export(&api, &[]).await;
+        let (anchors, keys) = reader(&ts).await;
+        let answer = verify_export(file.as_bytes(), anchors, keys);
+        assert!(
+            matches!(answer, Err(FileError::Malformed { .. })),
+            "[{name}] {answer:?}\n{file}"
+        );
         ts.stop().await;
     }
 }

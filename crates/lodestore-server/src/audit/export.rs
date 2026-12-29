@@ -348,22 +348,25 @@ impl Export {
                 let through = anchored_edge(state, &header.log, to, edge, upto).await?;
                 (start, through, span.first, span.last)
             }
-            Wanted::After(after) => {
-                header.after = Some(after);
-                let after = i64::try_from(after).unwrap_or(i64::MAX);
+            Wanted::After(asked) => {
+                let after = i64::try_from(asked).unwrap_or(i64::MAX);
                 if after >= upto {
                     return Err(ApiError::Validation(format!(
                         "The log has no record {after} yet, so it holds fewer records than you have."
                     )));
                 }
-                // Where the record asked for after is gone, deleted or acknowledged
-                // as missing, the file starts at the next one there is.
-                let start: i64 =
-                    sqlx::query_scalar("SELECT MIN(seq) FROM audit_events WHERE seq >= $1")
-                        .bind(after.max(log_first))
-                        .fetch_one(pool)
-                        .await?;
-                let first = if start == after { after + 1 } else { start };
+                // Where the record asked for is gone, the file is after the last
+                // one before it: an acknowledged gap is then seen whole. With none
+                // before it, deleted or missing, the file starts with the log.
+                let before: Option<i64> = sqlx::query_scalar(
+                    "SELECT MAX(seq) FROM audit_events WHERE seq >= 1 AND seq <= $1",
+                )
+                .bind(after)
+                .fetch_one(pool)
+                .await?;
+                header.after = Some(before.and_then(|n| u64::try_from(n).ok()).unwrap_or(asked));
+                let start = before.unwrap_or(log_first);
+                let first = before.map_or(log_first, |n| n + 1);
                 let first = (first < upto).then_some(first);
                 (start, upto, first, first.map(|_| upto - 1))
             }
