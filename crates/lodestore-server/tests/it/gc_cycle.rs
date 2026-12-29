@@ -1,4 +1,5 @@
 use crate::common;
+use crate::restore_jobs::{outcome_of, outcomes_of};
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ use lodestore_format::repo::Repository;
 use lodestore_format::snapshot::snapshot_object_key;
 use lodestore_format::store::{LocalFsStore, put_named};
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::audit::{outcomes, pass};
 use lodestore_server::catalog::open_repository;
 use lodestore_server::db::now_ms;
 use lodestore_server::maintenance::attest::record_distrusted;
@@ -3035,6 +3037,23 @@ async fn a_sweep_leaves_one_record() {
             "[{name}]"
         );
 
+        outcomes::tick(ts.state()).await.unwrap();
+        assert_eq!(
+            outcome_of(&ts, &id).await,
+            (Outcome::Done, None),
+            "[{name}]"
+        );
+        let done = serde_json::to_value(&outcomes_of(&ts, &id).await[0].details).unwrap();
+        let report = report(&api, &repo, &id).await;
+        assert_eq!(done["packs_deleted"], report["packs_deleted"], "[{name}]");
+        assert!(done["packs_deleted"].as_u64().unwrap() > 0, "[{name}]");
+        assert_eq!(
+            done["bytes_freed"], report["bytes_freed"],
+            "[{name}] {done}"
+        );
+        assert_eq!(done["locked_versions"], 0, "[{name}]");
+        assert_eq!(done["locked_bytes"], 0, "[{name}]");
+
         // a cleanup that erases nothing has nothing to say
         age_packs(&ts, "main");
         let second = run_cycle(&api, &repo).await;
@@ -3162,6 +3181,68 @@ async fn a_resumed_sweep_is_recorded() {
         assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
         assert_eq!(sweep_records(&ts).await.len(), 1, "[{name}]");
         assert_ne!(pack_files(&ts), packs, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// The latest outcome of the cycle's record and how many it has had.
+async fn latest(ts: &TestServer, id: &str) -> (usize, Option<(Outcome, Option<String>)>) {
+    outcomes::tick(ts.state()).await.unwrap();
+    let records = outcomes_of(ts, id).await;
+    let last = records.last().map(|r| (r.outcome.clone(), r.code.clone()));
+    (records.len(), last)
+}
+
+/// A cycle that only exists in the database, with the record of what it is about to erase.
+async fn recorded_cycle(ts: &TestServer, repo: &str, hidden_only: bool) -> String {
+    let id = gc::start_cycle(ts.state(), repo, false, gc::GcOrigin::Manual, "admin")
+        .await
+        .unwrap();
+    let cycle = gc::db::load_cycle(ts.state(), &id).await.unwrap().unwrap();
+    pass::sweep_intent(ts.state(), &cycle, hidden_only)
+        .await
+        .unwrap();
+    id
+}
+
+async fn set_state(ts: &TestServer, id: &str, state: &str) {
+    sqlx::query("UPDATE gc_cycles SET state = $1 WHERE id = $2")
+        .bind(state)
+        .bind(id)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_gets_its_outcome() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = ts.create_local_repository("main").await;
+        let unknown = |code: &str| Some((Outcome::Unknown, Some(code.to_owned())));
+        for hidden_only in [false, true] {
+            for (end, code) in [("failed", "gc_failed"), ("aborted", "gc_aborted")] {
+                let id = recorded_cycle(&ts, &repo, hidden_only).await;
+                assert_eq!(latest(&ts, &id).await, (0, None), "[{name}] it runs");
+                set_state(&ts, &id, end).await;
+                assert_eq!(latest(&ts, &id).await, (1, unknown(code)), "[{name}]");
+                assert_eq!(latest(&ts, &id).await, (1, unknown(code)), "[{name}]");
+                // the same cycle gets there after all
+                set_state(&ts, &id, "done").await;
+                let done = Some((Outcome::Done, None));
+                assert_eq!(latest(&ts, &id).await, (2, done), "[{name}]");
+            }
+
+            let id = recorded_cycle(&ts, &repo, hidden_only).await;
+            gc::db::append_event(ts.state(), &id, "warning", "forgotten_left", "left")
+                .await
+                .unwrap();
+            set_state(&ts, &id, "done").await;
+            let left = unknown("gc_incomplete");
+            assert_eq!(latest(&ts, &id).await, (1, left.clone()), "[{name}]");
+            assert_eq!(latest(&ts, &id).await, (1, left), "[{name}]");
+        }
         ts.stop().await;
     }
 }

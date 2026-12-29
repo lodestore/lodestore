@@ -6,9 +6,15 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{AgentEnv, TestServer, WAIT, backends, wait_until};
-use lodestore_proto::agent::v1::ConflictPolicy;
+use common::{AgentEnv, TestServer, WAIT, backends, seed_agent, wait_until};
+use lodestore_format::audit::{Follow, Outcome, Record};
+use lodestore_proto::agent::v1::server_message::Body;
+use lodestore_proto::agent::v1::{ConflictPolicy, JobSpec};
+use lodestore_server::audit::{Entry, log, outcomes};
+use lodestore_server::db::now_ms;
+use lodestore_server::grpc::dispatch::{assign_queued, janitor_once};
 use lodestore_server::jobs::restore::{RestoreRequest, enqueue_restore};
+use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -800,6 +806,168 @@ async fn adv_restore_survives_certificate_renew() {
             backend.name()
         );
         env.stop().await;
+        ts.stop().await;
+    }
+}
+
+/// Writes an event that waits for the `kind` `id` to end, as the request that starts it does.
+pub(crate) async fn follow_event(ts: &TestServer, kind: &str, id: &str) {
+    let entry = Entry {
+        action: "restore.start".into(),
+        outcome: Outcome::Running,
+        follow: Some(Follow {
+            kind: kind.into(),
+            id: id.into(),
+        }),
+        ..Entry::default()
+    };
+    log::write(ts.state(), entry).await.unwrap();
+}
+
+/// The outcome records of the event that follows `id`, oldest first.
+pub(crate) async fn outcomes_of(ts: &TestServer, id: &str) -> Vec<Record> {
+    sqlx::query(
+        "SELECT o.body FROM audit_events e JOIN audit_events o ON o.of_seq = e.seq \
+         WHERE e.kind = 'event' AND e.follow_id = $1 ORDER BY o.seq",
+    )
+    .bind(id)
+    .fetch_all(&ts.state().db.pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| Record::parse(&row.get::<String, _>("body")).unwrap())
+    .collect()
+}
+
+/// The one outcome of the event that follows `id`, and its code.
+pub(crate) async fn outcome_of(ts: &TestServer, id: &str) -> (Outcome, Option<String>) {
+    let records = outcomes_of(ts, id).await;
+    assert_eq!(records.len(), 1, "{id}: {records:?}");
+    (records[0].outcome.clone(), records[0].code.clone())
+}
+
+/// A job of `host` as dispatch and the agent would have left it.
+async fn insert_job(
+    ts: &TestServer,
+    (id, host): (&str, &str),
+    state: &str,
+    error_code: Option<&str>,
+    sent_at: Option<i64>,
+) {
+    sqlx::query(
+        "INSERT INTO jobs (id, host_id, source, state, spec, queued_at, kind, error_code, \
+         sent_at, finished_at) VALUES ($1, $2, 'manual', $3, $4, $5, 'backup', $6, $7, 7)",
+    )
+    .bind(id)
+    .bind(host)
+    .bind(state)
+    .bind(JobSpec::default().encode_to_vec())
+    .bind(now_ms())
+    .bind(error_code)
+    .bind(sent_at)
+    .execute(&ts.state().db.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_gets_its_outcome() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = ts.create_local_repository("main").await;
+        let api = ts.api().await;
+        for host in ["h1", "lost", "never"] {
+            seed_agent(&ts, &repo, host, "[]").await;
+        }
+
+        let mut table = Vec::new();
+        for state in ["succeeded", "warnings"] {
+            let code = (state == "warnings").then_some("warnings");
+            table.push((
+                state,
+                None,
+                Some(5),
+                (Outcome::Done, code.map(str::to_owned)),
+            ));
+        }
+        for state in ["failed", "cancelled", "interrupted", "not_started"] {
+            // the job's own code, and the name of its state when it has none
+            let own = (state == "failed").then_some("restore_failed");
+            let code = Some(own.unwrap_or(state).to_owned());
+            table.push((state, own, None, (Outcome::Failed, code.clone())));
+            table.push((state, own, Some(5), (Outcome::Unknown, code)));
+        }
+        let id = |state: &str, sent: Option<i64>| format!("{state}-{}", sent.is_some());
+        for (state, error_code, sent, _) in &table {
+            let job = id(state, *sent);
+            insert_job(&ts, (&job, "h1"), state, *error_code, *sent).await;
+            follow_event(&ts, "job", &job).await;
+        }
+        insert_job(&ts, ("going", "h1"), "running", None, Some(5)).await;
+        follow_event(&ts, "job", "going").await;
+        follow_event(&ts, "job", "gone").await;
+
+        let other = ts.state().clone();
+        let (first, second) = tokio::join!(outcomes::tick(ts.state()), outcomes::tick(&other));
+        first.unwrap();
+        second.unwrap();
+
+        for (state, _, sent, expected) in &table {
+            let job = id(state, *sent);
+            assert_eq!(&outcome_of(&ts, &job).await, expected, "[{name}] {job}");
+        }
+        let details = serde_json::to_value(&outcomes_of(&ts, "succeeded-true").await[0].details);
+        assert_eq!(details.unwrap(), json!({"finished_at": 7}), "[{name}]");
+        assert_eq!(
+            outcome_of(&ts, "gone").await,
+            (Outcome::Unknown, Some("not_found".into())),
+            "[{name}]"
+        );
+        assert!(outcomes_of(&ts, "going").await.is_empty(), "[{name}]");
+
+        // the job went out, the answer of the agent did not come back, a person cancelled
+        insert_job(&ts, ("lost", "lost"), "queued", None, None).await;
+        follow_event(&ts, "job", "lost").await;
+        let mut session = ts.state().registry.register("lost", &repo, None);
+        let mut sent_to_agent = session.take_rx();
+        ts.state().registry.live.set_ready("lost", true);
+        assign_queued(ts.state(), Some("lost")).await.unwrap();
+        let assigned = std::iter::from_fn(|| sent_to_agent.try_recv().ok())
+            .any(|message| matches!(message.body, Some(Body::JobAssign(_))));
+        assert!(assigned, "[{name}]");
+        drop(session);
+        let response = api.post("/api/v1/jobs/lost/cancel", &json!({})).await;
+        assert!(response.status().is_success(), "[{name}]");
+        janitor_once(ts.state(), now_ms() + 3_600_000)
+            .await
+            .unwrap();
+
+        // no agent ever saw this one
+        insert_job(&ts, ("never", "never"), "queued", None, None).await;
+        follow_event(&ts, "job", "never").await;
+        let response = api.post("/api/v1/jobs/never/cancel", &json!({})).await;
+        assert!(response.status().is_success(), "[{name}]");
+        outcomes::tick(ts.state()).await.unwrap();
+
+        let row = sqlx::query("SELECT state, assigned_at, sent_at FROM jobs WHERE id = 'lost'")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(row.get::<String, _>("state"), "cancelled", "[{name}]");
+        assert_eq!(row.get::<Option<i64>, _>("assigned_at"), None, "[{name}]");
+        assert!(row.get::<Option<i64>, _>("sent_at").is_some(), "[{name}]");
+        let cancelled = Some("cancelled".to_owned());
+        assert_eq!(
+            outcome_of(&ts, "lost").await,
+            (Outcome::Unknown, cancelled.clone()),
+            "[{name}]"
+        );
+        assert_eq!(
+            outcome_of(&ts, "never").await,
+            (Outcome::Failed, cancelled),
+            "[{name}]"
+        );
         ts.stop().await;
     }
 }

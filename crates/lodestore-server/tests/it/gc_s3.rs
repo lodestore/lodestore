@@ -1,6 +1,7 @@
 use crate::common;
 use crate::gc_cycle::sweep_records;
 use crate::pg_window::{SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
+use crate::restore_jobs::outcome_of;
 use crate::wal_retention::put_manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use common::{Backend, TestServer, backends, seed_agent, seed_backup_job};
 use lodestore_format::attest::{ATTEST_PREFIX, put_attestation};
+use lodestore_format::audit::Outcome;
 use lodestore_format::crypto::Entropy;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::{KdfCost, MasterKey};
@@ -23,12 +25,13 @@ use lodestore_format::store::{
     BlobDelete, BlobError, BlobPurge, BlobStore, RepoLocation, StaticCredentials, Store,
 };
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::audit::outcomes;
 use lodestore_server::catalog::retention::{ForgetOutcome, bury, forget_snapshot, run_for_pair};
 use lodestore_server::catalog::sync_repository;
 use lodestore_server::catalog::wal_retention::{
     WalHold, WalPlan, WalUnknown, forget_wal, wal_plan,
 };
-use lodestore_server::db::now_ms;
+use lodestore_server::db::{Dialect, now_ms};
 use lodestore_server::maintenance::attest::verify::mark_verified;
 use lodestore_server::maintenance::attest::{consolidate_due, ensure_upgraded};
 use lodestore_server::maintenance::gc::cycle::{StepOutcome, step};
@@ -1785,6 +1788,65 @@ async fn purging_hidden_versions_is_recorded_first() {
         assert_eq!(records[0].follow.as_ref().unwrap().id, id);
         let details = serde_json::to_value(&records[0].details).unwrap();
         assert_eq!(details["hidden_only"], true, "{details}");
+    })
+    .await;
+}
+
+/// Aborts the cycle the moment its erasing is recorded, before the first erase.
+async fn abort_as_it_erases(ts: &TestServer) {
+    let sql = match ts.state().db.dialect {
+        Dialect::Sqlite => {
+            "CREATE TRIGGER abort_now AFTER INSERT ON audit_events \
+             WHEN NEW.action = 'gc.deleted' BEGIN \
+             UPDATE gc_cycles SET state = 'aborted' WHERE id = NEW.follow_id; END"
+        }
+        Dialect::Postgres => {
+            "CREATE FUNCTION abort_now() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.action = 'gc.deleted' THEN \
+             UPDATE gc_cycles SET state = 'aborted' WHERE id = NEW.follow_id; END IF; \
+             RETURN NEW; END $$; \
+             CREATE TRIGGER abort_now AFTER INSERT ON audit_events FOR EACH ROW \
+             EXECUTE FUNCTION abort_now()"
+        }
+    };
+    sqlx::raw_sql(sql)
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_that_stops_midway_is_unknown() {
+    on_each_backend(Bucket::Versioned, async |cloud, ts, repo| {
+        cloud.backup("a", 11).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        let first = hidden_pack(cloud, 7).await;
+        let second = hidden_pack(cloud, 9).await;
+        let rule = FaultRule {
+            method: "DELETE",
+            key_prefix: second.clone(),
+            action: FaultAction::NotImplemented,
+            times: u32::MAX,
+        };
+        let _proxy = through_proxy(cloud, ts, repo, FaultPlan::none().with(rule)).await;
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(finish(ts, &id, three_days_on()).await, GcState::Failed);
+        assert_eq!(versions(cloud, &first).await, 0);
+        assert_eq!(versions(cloud, &second).await, 2);
+        outcomes::tick(ts.state()).await.unwrap();
+        let failed = (Outcome::Unknown, Some("gc_failed".to_owned()));
+        assert_eq!(outcome_of(ts, &id).await, failed);
+
+        abort_as_it_erases(ts).await;
+        let _clean = through_proxy(cloud, ts, repo, FaultPlan::none()).await;
+        let third = hidden_pack(cloud, 11).await;
+        let id = real_cycle(ts, repo).await;
+        finish(ts, &id, three_days_on()).await;
+        assert_eq!(versions(cloud, &third).await, 0, "the erase went on");
+        outcomes::tick(ts.state()).await.unwrap();
+        let aborted = (Outcome::Unknown, Some("gc_aborted".to_owned()));
+        assert_eq!(outcome_of(ts, &id).await, aborted);
     })
     .await;
 }

@@ -1,5 +1,5 @@
-//! What the request layer could not finish: outcomes that were not written, and
-//! events whose process died before it wrote one.
+//! What the request layer could not finish: outcomes that were not written,
+//! events whose process died before it wrote one, and work that ran on.
 
 use std::time::Duration;
 
@@ -7,7 +7,7 @@ use lodestore_format::audit::Outcome;
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
-use super::{Entry, refusals, write_outcome};
+use super::{Entry, outcomes, refusals, write_outcome};
 use crate::db::now_ms;
 use crate::state::AppState;
 
@@ -26,6 +26,9 @@ pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()>
         }
         refusals::flush_due(&state, now_ms()).await;
         flush(&state).await;
+        if let Err(error) = outcomes::tick(&state).await {
+            tracing::warn!(%error, "writing the outcomes of finished work failed");
+        }
         if ticks % TICKS_PER_SWEEP == 0 {
             match close_lost(&state, now_ms()).await {
                 Ok(0) => {}

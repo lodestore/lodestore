@@ -1,4 +1,5 @@
 use crate::common;
+use crate::restore_jobs::{follow_event, outcome_of};
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
@@ -7,11 +8,13 @@ use std::time::Duration;
 
 use common::{Api, TestServer, backends, wait_until};
 use data_encoding::BASE64URL_NOPAD;
+use lodestore_format::audit::Outcome;
 use lodestore_format::index::hex32;
 use lodestore_format::keys::MasterKey;
 use lodestore_format::repo::Repository;
 use lodestore_format::store::LocalFsStore;
 use lodestore_format::writer::{BackupOptions, Writer};
+use lodestore_server::audit::outcomes;
 use lodestore_server::auth::session_janitor;
 use lodestore_server::catalog::ingest_snapshot;
 use lodestore_server::db::{Dialect, now_ms};
@@ -710,6 +713,52 @@ async fn a_started_stream_is_marked() {
         let response = api.get(created["url"].as_str().unwrap()).await;
         assert_eq!(response.status(), 409, "[{name}]");
         assert_eq!(sent_at(&ts, id).await, None, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_gets_its_outcome() {
+    for backend in backends() {
+        let name = backend.name();
+        let mut ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = ts.create_local_repository("main").await;
+        let snapshot = "0".repeat(64);
+        let closed = Some("client_closed");
+        for (id, state, code, sent) in [
+            ("d-done", "succeeded", None, Some(3_i64)),
+            ("d-never", "interrupted", closed, None),
+            // nothing counted as sent, and the stream had begun
+            ("d-midway", "interrupted", closed, Some(3)),
+            ("d-restart", "running", None, Some(3)),
+        ] {
+            let times = (now_ms(), Some(now_ms()));
+            insert_download(&ts, id, &repo, &snapshot, state, times).await;
+            sqlx::query("UPDATE downloads SET error_code = $1, sent_at = $2 WHERE id = $3")
+                .bind(code)
+                .bind(sent)
+                .bind(id)
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+            follow_event(&ts, "download", id).await;
+        }
+
+        ts.restart().await;
+        outcomes::tick(ts.state()).await.unwrap();
+
+        let closed = closed.map(str::to_owned);
+        for (id, expected) in [
+            ("d-done", (Outcome::Done, None)),
+            ("d-never", (Outcome::Failed, closed.clone())),
+            ("d-midway", (Outcome::Unknown, closed)),
+            (
+                "d-restart",
+                (Outcome::Unknown, Some("server_restarted".to_owned())),
+            ),
+        ] {
+            assert_eq!(outcome_of(&ts, id).await, expected, "[{name}] {id}");
+        }
         ts.stop().await;
     }
 }
