@@ -284,6 +284,8 @@ This also meets honest files. A whole export or one by number ends at the record
 
 A file that ends after the last anchor of the repository it is checked against is `ok` with up to 2 hours of records that nothing confirms. An anchor beyond it that only another repository holds is not seen: `lode` reads one repository.
 
+Acknowledged anchors do not count as anchors beyond a file. After a gap that covers all of them is acknowledged, a made-up end of a file can be `acknowledged` until the next anchor is written, usually within the hour.
+
 ### Problems
 
 The anchors that do not match are taken in the order they were made. A matching anchor, or a number that goes back, ends a problem. It is **missing** records if a row numbered at or below an anchor is later than the anchor, or the anchor is beyond the last row or in a gap of the numbers; else **changed** records. Breaks with a side inside the problem belong to it. Other breaks on boundaries next to each other are one **changed** problem, so that thousands of damaged records in a row need one acknowledgement and not thousands; a single break over a gap is **missing**. Rows numbered below 1 and rows beyond the head are problems of their own. Each foreign log is one problem. The id of a problem is the digest of its kind and its parts, so a change of what is wrong changes the id, and an edit made after a restore is a second problem and does not disappear into the first.
