@@ -71,18 +71,18 @@ async fn export(api: &Api, query: &[(&str, &str)]) -> String {
 // A reader of a full export, written from the rules of the ADR alone.
 
 #[derive(Debug, Clone)]
-struct Line {
-    seq: u64,
-    prev: String,
-    at: i64,
-    hash: String,
-    body: String,
+pub(crate) struct Line {
+    pub(crate) seq: u64,
+    pub(crate) prev: String,
+    pub(crate) at: i64,
+    pub(crate) hash: String,
+    pub(crate) body: String,
     /// The line's seals, as JSON; empty without any.
-    seals: String,
-    text: String,
+    pub(crate) seals: String,
+    pub(crate) text: String,
 }
 
-fn read_line(text: &str) -> Result<Line, String> {
+pub(crate) fn read_line(text: &str) -> Result<Line, String> {
     let shape = || format!("not a line of an export: {text}");
     let rest = text.strip_prefix(r#"{"hash":""#).ok_or_else(shape)?;
     let (hash, rest) = rest.split_at_checked(64).ok_or_else(shape)?;
@@ -225,7 +225,7 @@ fn read_with(file: &str, keys: &seal_keys::Keys) -> Result<(ExportHeader, Vec<Li
 
 /// `lines` with a header that fits them, as somebody who cut the file would
 /// write it.
-fn rewritten(header: &ExportHeader, lines: &[Line]) -> String {
+pub(crate) fn rewritten(header: &ExportHeader, lines: &[Line]) -> String {
     let mut header = header.clone();
     let inside: Vec<u64> = lines
         .iter()
@@ -1023,7 +1023,7 @@ const RETENTION: &str = "/api/v1/audit/retention";
 const PREVIEW: &str = "/api/v1/audit/retention/preview";
 
 /// A server with a repository, whose key seals, and an empty log.
-async fn sealing_server(backend: &Backend) -> (TestServer, Api) {
+pub(crate) async fn sealing_server(backend: &Backend) -> (TestServer, Api) {
     // The tasks that check and delete are left to the test.
     let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
     let api = ts.api().await;
@@ -1033,7 +1033,7 @@ async fn sealing_server(backend: &Backend) -> (TestServer, Api) {
 }
 
 /// An empty log, without the anchors of the one thrown away.
-async fn fresh_log(ts: &TestServer) {
+pub(crate) async fn fresh_log(ts: &TestServer) {
     for entry in std::fs::read_dir(ts.local_repo_root("main").join("locks")).unwrap() {
         let path = entry.unwrap().path();
         if path.to_string_lossy().contains("audit-v1-") {
@@ -1760,7 +1760,7 @@ fn numbers_of(file: &str) -> Vec<u64> {
     lines.map(|line| read_line(line).unwrap().seq).collect()
 }
 
-fn header_of(file: &str) -> ExportHeader {
+pub(crate) fn header_of(file: &str) -> ExportHeader {
     ExportHeader::parse(file.lines().next().unwrap()).unwrap()
 }
 

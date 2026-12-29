@@ -623,7 +623,11 @@ async fn a_wrong_clock_does_not_stop_anchors() {
 }
 
 /// A repository in a MinIO bucket, reached at `endpoint`.
-async fn cloud_repository(ts: &TestServer, minio: &MinioServer, endpoint: &str) -> String {
+pub(crate) async fn cloud_repository(
+    ts: &TestServer,
+    minio: &MinioServer,
+    endpoint: &str,
+) -> String {
     let (key, secret) = minio.root_credentials();
     let options = BTreeMap::from([
         ("bucket".to_string(), "audit".to_string()),
@@ -755,7 +759,7 @@ async fn anchored(backend: &Backend) -> (TestServer, Api, String) {
 
 /// Changes record `from` and makes every record after it, and the head, follow
 /// from it, as somebody who has the database can.
-async fn rewrite(ts: &TestServer, from: i64) {
+pub(crate) async fn rewrite(ts: &TestServer, from: i64) {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT seq, hash, body FROM audit_events WHERE seq >= {from} ORDER BY seq"
     )))
@@ -1559,8 +1563,9 @@ async fn in_the_cloud() -> (MinioServer, TestServer, Api, String, FaultProxy) {
     (minio, ts, api, cloud, proxy)
 }
 
-const DENIED: &str = "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>";
-const NOT_IMPLEMENTED: &str =
+pub(crate) const DENIED: &str =
+    "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>";
+pub(crate) const NOT_IMPLEMENTED: &str =
     "<Error><Code>NotImplemented</Code><Message>Not implemented.</Message></Error>";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
