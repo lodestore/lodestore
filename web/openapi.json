@@ -1211,6 +1211,220 @@
         ]
       }
     },
+    "/api/v1/audit/retention": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "How long the audit log is kept",
+        "operationId": "get_audit_retention",
+        "responses": {
+          "200": {
+            "description": "The period and what the log holds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditRetention"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Set how long the audit log is kept",
+        "description": "Records older than the period are deleted, from the start of the log, no sooner than a day later. A shorter period, or any period while the current one can't be verified, needs the password entered in the last 15 minutes. The change is recorded and sealed with the key of every connected repository.",
+        "operationId": "set_audit_retention",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAuditRetention"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `csrf` or `step_up_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`repository_required`: no repository is connected, so there is no key to seal the change with",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A period out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "settings:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/retention/preview": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Count what a period would delete",
+        "operationId": "preview_audit_retention",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What would be deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditRetentionPreview"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: the role does not include `audit:read`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A period out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/auth/demo": {
       "post": {
         "tags": [
@@ -11813,6 +12027,69 @@
           }
         }
       },
+      "AuditRetention": {
+        "type": "object",
+        "required": [
+          "records",
+          "started_at"
+        ],
+        "properties": {
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long records are kept; `null` when the record that sets it can't be\nverified."
+          },
+          "oldest_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time of the oldest record, in milliseconds since the Unix epoch."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why nothing is deleted, if something is wrong."
+          },
+          "records": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many records the log holds.",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the log began."
+          }
+        }
+      },
+      "AuditRetentionPreview": {
+        "type": "object",
+        "required": [
+          "records",
+          "before"
+        ],
+        "properties": {
+          "before": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The time before which they are, in milliseconds since the Unix epoch."
+          },
+          "records": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Records that the period would delete.",
+            "minimum": 0
+          }
+        }
+      },
       "BackupPolicy": {
         "type": "object",
         "required": [
@@ -20236,6 +20513,19 @@
           },
           "username": {
             "type": "string"
+          }
+        }
+      },
+      "SetAuditRetention": {
+        "type": "object",
+        "required": [
+          "days"
+        ],
+        "properties": {
+          "days": {
+            "type": "integer",
+            "format": "int64",
+            "description": "From 90 to 3650."
           }
         }
       },

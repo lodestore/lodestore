@@ -453,7 +453,7 @@ pub async fn commit(mut tx: Transaction<'static, Any>) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn unavailable(action: &'static str, error: &sqlx::Error) -> ApiError {
+pub(crate) fn unavailable(action: &'static str, error: &sqlx::Error) -> ApiError {
     tracing::error!(%error, action, "writing to the audit log failed");
     ApiError::AuditUnavailable {
         action,

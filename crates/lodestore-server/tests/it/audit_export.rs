@@ -1,5 +1,6 @@
 //! Filtering the audit log, exporting it, and keeping it for a set time.
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -7,7 +8,8 @@ use lodestore_format::audit::{
     Actor, ActorKind, Change, Detail, Envelope, ExportHeader, GENESIS, Object, Outcome, Owner,
     Record, record_hash, seal,
 };
-use lodestore_server::audit::{Entry, log, outcomes};
+use lodestore_server::audit::export::{Export, Wanted};
+use lodestore_server::audit::{Entry, log, outcomes, retention, seal as seal_keys};
 use lodestore_server::db::now_ms;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
@@ -963,4 +965,623 @@ async fn a_finished_job_reaches_the_record() {
         }
         env.stop().await;
     }
+}
+
+const RETENTION: &str = "/api/v1/audit/retention";
+const PREVIEW: &str = "/api/v1/audit/retention/preview";
+const DAY: i64 = 86_400_000;
+
+/// A server with a repository, whose key seals, and an empty log.
+async fn sealing_server(backend: &Backend) -> (TestServer, Api) {
+    let ts = TestServer::start(backend).await;
+    let api = ts.api().await;
+    ts.create_local_repository("main").await;
+    reset_log(&ts).await;
+    (ts, api)
+}
+
+/// Writes `count` records that are `days` old.
+async fn aged(ts: &TestServer, days: i64, count: usize) {
+    let mut tx = ts.state().db.begin_write().await.unwrap();
+    for _ in 0..count {
+        let entry = event(now_ms() - days * DAY, "user.create");
+        log::append(&mut tx, entry).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+/// A record of the service, sealed as the server seals it.
+async fn sealed(ts: &TestServer, entry: Entry) -> i64 {
+    let keys = seal_keys::keys(ts.state()).await.unwrap();
+    let mut tx = ts.state().db.begin_write().await.unwrap();
+    let seq = log::append_sealed(&mut tx, entry, &keys).await.unwrap();
+    tx.commit().await.unwrap();
+    seq
+}
+
+fn period_entry(days: i64) -> Entry {
+    let mut entry = event(now_ms(), "audit.change_retention");
+    entry.details.insert("days".into(), days.into());
+    entry
+}
+
+async fn numbers(ts: &TestServer) -> Vec<i64> {
+    sqlx::query_scalar("SELECT seq FROM audit_events ORDER BY seq")
+        .fetch_all(&ts.state().db.pool)
+        .await
+        .unwrap()
+}
+
+async fn text(ts: &TestServer, column: &str, seq: i64) -> String {
+    let query = format!("SELECT {column} FROM audit_events WHERE seq = {seq}");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap()
+}
+
+/// The records that tell of a deletion, oldest first.
+async fn expired(ts: &TestServer) -> Vec<Record> {
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM audit_events WHERE action = 'audit.expired' ORDER BY seq",
+    )
+    .fetch_all(&ts.state().db.pool)
+    .await
+    .unwrap();
+    bodies
+        .iter()
+        .map(|body| Record::parse(body).unwrap())
+        .collect()
+}
+
+fn int(record: &Record, name: &str) -> i64 {
+    match record.details.get(name) {
+        Some(Detail::Int(value)) => *value,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+async fn pass(ts: &TestServer, now: i64) -> bool {
+    retention::expire(ts.state(), now).await.unwrap()
+}
+
+/// Every batch that is ready at `now`.
+async fn drain(ts: &TestServer, now: i64) {
+    while pass(ts, now).await {}
+}
+
+/// Three days of passes from `now`.
+async fn days_of_passes(ts: &TestServer, now: i64) {
+    for day in 0..4 {
+        drain(ts, now + day * (DAY + 1_000)).await;
+    }
+}
+
+async fn kept(api: &Api) -> Value {
+    let response = api.get(RETENTION).await;
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+async fn set_days(api: &Api, days: i64) -> (u16, String) {
+    let response = api.put(RETENTION, &json!({ "days": days })).await;
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap_or_default();
+    let code = body["code"].as_str().unwrap_or_default().into();
+    (status, code)
+}
+
+async fn old_password(ts: &TestServer) {
+    sql(ts, "UPDATE sessions SET authenticated_at = 0").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_has_a_floor() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let (status, code) = set_days(&api, 90).await;
+        assert_eq!(
+            (status, code.as_str()),
+            (409, "repository_required"),
+            "[{name}]"
+        );
+        ts.create_local_repository("main").await;
+        ts.create_local_repository("second").await;
+
+        let got = kept(&api).await;
+        assert_eq!(got["days"], 365, "[{name}] {got}");
+        assert_eq!(got["problem"], Value::Null, "[{name}] {got}");
+        assert!(got["records"].as_u64().unwrap() > 0, "[{name}] {got}");
+        assert!(got["oldest_at"].as_i64().unwrap() >= got["started_at"].as_i64().unwrap());
+
+        for (days, status) in [(89, 422), (90, 204), (3650, 204), (3651, 422)] {
+            assert_eq!(set_days(&api, days).await.0, status, "[{name}] {days}");
+        }
+        assert_eq!(kept(&api).await["days"], 3650, "[{name}]");
+        let item = newest(&api, "audit.change_retention").await;
+        assert_eq!(item["outcome"], "done", "[{name}] {item}");
+        assert_eq!(item["actor"]["name"], "admin", "[{name}] {item}");
+        assert_eq!(item["details"], json!({ "days": 3650 }), "[{name}]");
+        assert_eq!(item["changes"][0]["field"], "days", "[{name}] {item}");
+        assert_eq!(item["changes"][0]["was"], 90, "[{name}] {item}");
+        assert_eq!(item["changes"][0]["now"], 3650, "[{name}] {item}");
+        let seq = item["seq"].as_i64().unwrap();
+        let seals: Vec<Value> = serde_json::from_str(&text(&ts, "seals", seq).await).unwrap();
+        assert_eq!(seals.len(), 2, "[{name}] one for each repository");
+
+        let token = ts.issue_token(&["audit:read"]).await;
+        let client = bearer_client(&token);
+        for path in [RETENTION.to_string(), format!("{PREVIEW}?days=90")] {
+            let url = format!("{}{path}", ts.rest_url());
+            let response = client.get(url).send().await.unwrap();
+            assert_eq!(response.status(), 200, "[{name}] {path}");
+        }
+        let url = format!("{}{RETENTION}", ts.rest_url());
+        let response = client.put(url).json(&json!({ "days": 400 })).send();
+        assert_eq!(response.await.unwrap().status(), 403, "[{name}]");
+        assert_eq!(kept(&api).await["days"], 3650, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shortening_needs_the_password() {
+    let (ts, api) = sealing_server(&Backend::Sqlite).await;
+    old_password(&ts).await;
+    let refused = (403, "step_up_required".to_string());
+    assert_eq!(set_days(&api, 90).await, refused);
+    assert_eq!(set_days(&api, 3000).await.0, 204);
+    assert_eq!(set_days(&api, 90).await, refused);
+    assert_eq!(set_days(&api, 3000).await.0, 204, "no shorter");
+    assert_eq!(kept(&api).await["days"], 3000);
+
+    // Nobody knows what the period is: any value could be shorter.
+    write(&ts, period_entry(90)).await;
+    assert_eq!(kept(&api).await["days"], Value::Null);
+    assert_eq!(set_days(&api, 3650).await, refused);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_counts_what_would_go() {
+    let (ts, api) = sealing_server(&Backend::Sqlite).await;
+    for days in [200, 100, 95, 10] {
+        aged(&ts, days, 1).await;
+    }
+    for (days, records) in [(90, 3), (99, 2), (365, 0)] {
+        let response = api.get(&format!("{PREVIEW}?days={days}")).await;
+        assert_eq!(response.status(), 200);
+        let got: Value = response.json().await.unwrap();
+        let before = (now_ms() / DAY - days) * DAY;
+        assert_eq!(
+            got,
+            json!({ "records": records, "before": before }),
+            "{days}"
+        );
+    }
+    for days in [89, 3651] {
+        let response = api.get(&format!("{PREVIEW}?days={days}")).await;
+        assert_eq!(response.status(), 422, "{days}");
+    }
+    assert_eq!(numbers(&ts).await.len(), 4);
+    ts.stop().await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Forgery {
+    SettingsRow,
+    NoSeal,
+    ForeignSeal,
+    OtherSeal,
+    ThirtyDays,
+    ExpiredNoSeal,
+    ActionColumn,
+    SealsColumn,
+    ForeignRecord,
+}
+
+/// Writes what somebody with the database would, and returns the numbers that
+/// must stay.
+async fn forge(ts: &TestServer, forgery: Forgery) -> Vec<i64> {
+    match forgery {
+        Forgery::SettingsRow => {
+            sql(
+                ts,
+                "INSERT INTO settings (key, value) VALUES ('audit.retention_days', '90')",
+            )
+            .await;
+            // The real period is 365 days: records older than that may go.
+            return numbers(ts).await[2..].to_vec();
+        }
+        Forgery::NoSeal => {
+            write(ts, period_entry(90)).await;
+        }
+        Forgery::ForeignSeal => {
+            let seq = write(ts, period_entry(90)).await;
+            let hash = HEXLOWER.decode(text(ts, "hash", seq).await.as_bytes());
+            let hash: [u8; 32] = hash.unwrap().try_into().unwrap();
+            let repo = seal_keys::keys(ts.state()).await.unwrap()[0].0;
+            let seals = serde_json::to_string(&[seal(&[9; 32], &repo, &hash)]).unwrap();
+            let update = format!("UPDATE audit_events SET seals = '{seals}' WHERE seq = {seq}");
+            sql(ts, update).await;
+        }
+        Forgery::OtherSeal => {
+            let genuine = sealed(ts, period_entry(3650)).await;
+            let seals = text(ts, "seals", genuine).await;
+            let seq = write(ts, period_entry(90)).await;
+            let update = format!("UPDATE audit_events SET seals = '{seals}' WHERE seq = {seq}");
+            sql(ts, update).await;
+        }
+        Forgery::ThirtyDays => {
+            sealed(ts, period_entry(30)).await;
+        }
+        Forgery::ExpiredNoSeal => {
+            let mut entry = event(now_ms(), "audit.expired");
+            entry.details.insert("days".into(), 90.into());
+            write(ts, entry).await;
+        }
+        Forgery::ActionColumn => {
+            let seq = sealed(ts, period_entry(3650)).await;
+            let update =
+                format!("UPDATE audit_events SET action = 'user.create' WHERE seq = {seq}");
+            sql(ts, update).await;
+        }
+        Forgery::SealsColumn => {
+            let seq = sealed(ts, period_entry(3650)).await;
+            let update = format!("UPDATE audit_events SET seals = '' WHERE seq = {seq}");
+            sql(ts, update).await;
+        }
+        Forgery::ForeignRecord => {
+            let mut entry = period_entry(90);
+            entry.action = "user.create".into();
+            let seq = sealed(ts, entry).await;
+            let update = format!(
+                "UPDATE audit_events SET action = 'audit.change_retention' WHERE seq = {seq}"
+            );
+            sql(ts, update).await;
+        }
+    }
+    numbers(ts).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_period_comes_from_a_sealed_record() {
+    use Forgery::*;
+    for forgery in [
+        SettingsRow,
+        NoSeal,
+        ForeignSeal,
+        OtherSeal,
+        ThirtyDays,
+        ExpiredNoSeal,
+        ActionColumn,
+        SealsColumn,
+        ForeignRecord,
+    ] {
+        let (ts, api) = sealing_server(&Backend::Sqlite).await;
+        aged(&ts, 400, 2).await;
+        aged(&ts, 200, 2).await;
+        let stay = forge(&ts, forgery).await;
+        let now = now_ms();
+        days_of_passes(&ts, now).await;
+        let left = numbers(&ts).await;
+        assert!(
+            stay.iter().all(|seq| left.contains(seq)),
+            "{forgery:?}: {left:?} of {stay:?}"
+        );
+        let got = kept(&api).await;
+        if forgery == SettingsRow {
+            assert_eq!(got["days"], 365, "{got}");
+            assert_eq!(got["problem"], Value::Null, "{got}");
+            assert!(!left.contains(&1), "the period of 365 days works");
+            ts.stop().await;
+            continue;
+        }
+        assert!(got["problem"].is_string(), "{forgery:?}: {got}");
+
+        assert_eq!(set_days(&api, 365).await.0, 204, "{forgery:?}");
+        days_of_passes(&ts, now + 10 * DAY).await;
+        let got = kept(&api).await;
+        let left = numbers(&ts).await;
+        match forgery {
+            // The record that was spoiled is no longer the one that counts.
+            NoSeal | ForeignSeal | OtherSeal | ThirtyDays | ExpiredNoSeal | SealsColumn => {
+                assert_eq!(got["problem"], Value::Null, "{forgery:?}: {got}");
+                assert!(!left.contains(&1), "{forgery:?}: {left:?}");
+                assert!(left.contains(&3), "{forgery:?}: {left:?}");
+            }
+            // The log still contradicts itself.
+            ActionColumn | ForeignRecord => {
+                assert!(got["problem"].is_string(), "{forgery:?}: {got}");
+                assert!(left.contains(&1), "{forgery:?}: {left:?}");
+            }
+            SettingsRow => unreachable!(),
+        }
+        ts.stop().await;
+    }
+
+    // A start cut off, with a record of the deletion that nobody sealed.
+    let (ts, api) = sealing_server(&Backend::Sqlite).await;
+    aged(&ts, 400, 4).await;
+    expire_by_hand(&ts, 2).await;
+    assert_eq!(set_days(&api, 365).await.0, 204);
+    let stay = numbers(&ts).await;
+    days_of_passes(&ts, now_ms()).await;
+    assert_eq!(numbers(&ts).await, stay);
+    let got = kept(&api).await;
+    assert!(
+        got["problem"].as_str().unwrap().contains("record 3"),
+        "{got}"
+    );
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_walk_ends_at_the_head() {
+    for statement in [
+        "UPDATE audit_head SET seq = 4, hash = (SELECT hash FROM audit_events WHERE seq = 4)",
+        "DELETE FROM audit_events WHERE seq = 5",
+        "UPDATE audit_head SET hash = 'ff'",
+    ] {
+        let (ts, api) = sealing_server(&Backend::Sqlite).await;
+        aged(&ts, 400, 3).await;
+        aged(&ts, 200, 2).await;
+        sql(&ts, statement).await;
+        let stay = numbers(&ts).await;
+        days_of_passes(&ts, now_ms()).await;
+        assert_eq!(numbers(&ts).await, stay, "{statement}");
+        let got = kept(&api).await;
+        assert!(got["problem"].is_string(), "{statement}: {got}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backdated_record_is_not_expired() {
+    let rewrites = [
+        (
+            0,
+            format!(
+                "UPDATE audit_events SET at = {} WHERE seq < 3",
+                now_ms() - 400 * DAY
+            ),
+        ),
+        (
+            400,
+            "UPDATE audit_events SET body = REPLACE(body, 'user.create', 'user.delete') \
+               WHERE seq = 2"
+                .to_string(),
+        ),
+    ];
+    for (days, statement) in rewrites {
+        let (ts, api) = sealing_server(&Backend::Sqlite).await;
+        aged(&ts, days, 3).await;
+        sql(&ts, statement.clone()).await;
+        let stay = numbers(&ts).await;
+        days_of_passes(&ts, now_ms()).await;
+        assert_eq!(numbers(&ts).await, stay, "{statement}");
+        let got = kept(&api).await;
+        assert!(got["problem"].is_string(), "{statement}: {got}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiry_keeps_the_chain() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api) = sealing_server(&backend).await;
+        aged(&ts, 200, 3).await;
+        aged(&ts, 10, 1).await;
+        assert_eq!(set_days(&api, 90).await.0, 204, "[{name}]");
+        let third = text(&ts, "hash", 3).await;
+        let now = now_ms();
+        assert!(!pass(&ts, now).await);
+        assert_eq!(numbers(&ts).await, [1, 2, 3, 4, 5], "[{name}]");
+        drain(&ts, now + DAY + 1_000).await;
+        assert_eq!(numbers(&ts).await, [4, 5, 6], "[{name}]");
+        let records = expired(&ts).await;
+        let record = &records[0];
+        assert_eq!(int(record, "through_seq"), 3, "[{name}]");
+        assert_eq!(int(record, "count"), 3, "[{name}]");
+        assert_eq!(int(record, "days"), 90, "[{name}]");
+        assert_eq!(
+            int(record, "cutoff"),
+            ((now + DAY + 1_000) / DAY - 90) * DAY
+        );
+        assert_eq!(
+            record.details.get("through_hash"),
+            Some(&third.as_str().into())
+        );
+        assert_eq!(record.details.get("days_set_by"), Some(&"admin".into()));
+        let body = text(&ts, "body", 4).await;
+        assert_eq!(Record::parse(&body).unwrap().prev, third, "[{name}]");
+        assert!(text(&ts, "seals", 6).await.contains("mac"), "[{name}]");
+        let file = export(&api, &[]).await;
+        read(&file).unwrap_or_else(|why| panic!("[{name}] {why}\n{file}"));
+
+        // Later, everything is older than the period, the change that set it too.
+        let later = now + 200 * DAY;
+        drain(&ts, later).await;
+        drain(&ts, later + DAY + 1_000).await;
+        let left = numbers(&ts).await;
+        assert_eq!(left.len(), 1, "[{name}] {left:?}");
+        let got = kept(&api).await;
+        assert_eq!(got["days"], 90, "[{name}] {got}");
+        assert_eq!(got["problem"], Value::Null, "[{name}] {got}");
+        assert_eq!(
+            expired(&ts).await[0].details.get("days_set_by"),
+            Some(&"admin".into())
+        );
+        let last = text(&ts, "hash", left[0]).await;
+        let next = write(&ts, event(now_ms(), "user.create")).await;
+        assert_eq!(next, left[0] + 1, "[{name}]");
+        let body = text(&ts, "body", next).await;
+        assert_eq!(Record::parse(&body).unwrap().prev, last, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// The counts of the batches deleted so far, after checking that what is left is
+/// one chain.
+async fn batches(ts: &TestServer, api: &Api) -> Vec<i64> {
+    let counts = expired(ts).await;
+    let counts = counts.iter().map(|record| int(record, "count")).collect();
+    let file = export(api, &[]).await;
+    read(&file).unwrap_or_else(|why| panic!("{why}\n{file}"));
+    counts
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_backlog_goes_in_batches() {
+    for backend in backends() {
+        let name = backend.name();
+        let (mut ts, api) = sealing_server(&backend).await;
+        let small = |ts: &TestServer| ts.state().audit.hooks.batch_rows.store(10, SeqCst);
+        small(&ts);
+        aged(&ts, 400, 25).await;
+        aged(&ts, 10, 1).await;
+        let now = now_ms();
+        assert!(!pass(&ts, now).await);
+        let due = now + DAY + 1_000;
+        assert!(pass(&ts, due).await, "[{name}]");
+        assert_eq!(batches(&ts, &api).await, [10], "[{name}]");
+        // Others write between batches.
+        ts.user("vera", "viewer").await;
+        ts.set_role("vera", "operator").await;
+        assert!(pass(&ts, due).await, "[{name}]");
+        assert_eq!(batches(&ts, &api).await, [10, 10], "[{name}]");
+        // A crash loses what the walk found, and the next run walks again.
+        ts.restart().await;
+        small(&ts);
+        assert!(!pass(&ts, due).await, "[{name}]");
+        let api = ts.api().await;
+        assert_eq!(batches(&ts, &api).await, [10, 10, 5], "[{name}]");
+
+        // Records written while the batches run end up in the chain that stays.
+        reset_log(&ts).await;
+        aged(&ts, 400, 25).await;
+        let now = now_ms();
+        assert!(!pass(&ts, now).await);
+        let writes = async {
+            for _ in 0..20 {
+                write(&ts, event(now_ms(), "user.create")).await;
+            }
+        };
+        tokio::join!(drain(&ts, now + DAY + 1_000), writes);
+        assert_eq!(batches(&ts, &api).await, [10, 10, 5], "[{name}]");
+
+        // A period set between batches is obeyed from the next one, whatever
+        // happens to its column.
+        for spoil_column in [false, true] {
+            reset_log(&ts).await;
+            aged(&ts, 400, 25).await;
+            let now = now_ms();
+            assert!(!pass(&ts, now).await);
+            assert!(pass(&ts, now + DAY + 1_000).await, "[{name}]");
+            assert_eq!(set_days(&api, 3650).await.0, 204, "[{name}]");
+            let stay = numbers(&ts).await;
+            if spoil_column {
+                sql(
+                    &ts,
+                    "UPDATE audit_events SET action = 'user.create' \
+                     WHERE action = 'audit.change_retention'",
+                )
+                .await;
+            }
+            days_of_passes(&ts, now + DAY + 2_000).await;
+            assert_eq!(numbers(&ts).await, stay, "[{name}] {spoil_column}");
+            assert_eq!(kept(&api).await["problem"].is_string(), spoil_column);
+            ts.state().audit.retention.clear();
+        }
+
+        // Large bodies bound a batch by their bytes.
+        reset_log(&ts).await;
+        ts.state().audit.hooks.batch_rows.store(0, SeqCst);
+        aged(&ts, 400, 5).await;
+        let size = text(&ts, "body", 1).await.len() as i64;
+        let limit = 2 * size + 10;
+        ts.state().audit.hooks.batch_bytes.store(limit, SeqCst);
+        let now = now_ms();
+        assert!(!pass(&ts, now).await);
+        drain(&ts, now + DAY + 1_000).await;
+        let counts: Vec<i64> = expired(&ts)
+            .await
+            .iter()
+            .map(|record| int(record, "count"))
+            .collect();
+        assert_eq!(counts, [2, 2, 1], "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_clock_deletes_nothing() {
+    const YEAR: i64 = 365 * DAY;
+    let (ts, _) = sealing_server(&Backend::Sqlite).await;
+    let log = async |days: &[i64]| {
+        reset_log(&ts).await;
+        for days in days {
+            aged(&ts, *days, 1).await;
+        }
+        now_ms()
+    };
+
+    // A year forward and back within a day: what a day alone would delete.
+    let now = log(&[400, 400, 300, 300, 1]).await;
+    assert!(!pass(&ts, now).await);
+    drain(&ts, now + 3_600_000 + YEAR).await;
+    drain(&ts, now + 7_200_000).await;
+    assert_eq!(numbers(&ts).await, [3, 4, 5, 6]);
+    drain(&ts, now + DAY - 1_000).await;
+    assert_eq!(numbers(&ts).await, [3, 4, 5, 6]);
+
+    // The wrong clock first: coming back forgets what it noted.
+    let now = log(&[400, 400, 300, 300, 1]).await;
+    drain(&ts, now + YEAR).await;
+    drain(&ts, now).await;
+    assert_eq!(numbers(&ts).await, [1, 2, 3, 4, 5]);
+    drain(&ts, now + DAY + 1_000).await;
+    assert_eq!(numbers(&ts).await, [3, 4, 5, 6]);
+
+    // A first start with a wrong clock deletes nothing.
+    let now = log(&[400, 1]).await;
+    drain(&ts, now + 10 * YEAR).await;
+    assert_eq!(numbers(&ts).await, [1, 2]);
+
+    // A record from 2037 at the start of the log does not stop the clean-up.
+    let now = log(&[-4_000, 400, 400, 1]).await;
+    assert!(!pass(&ts, now).await);
+    drain(&ts, now + DAY + 1_000).await;
+    assert_eq!(numbers(&ts).await, [4, 5]);
+
+    // At the end it stays.
+    let now = log(&[400, 400, -4_000]).await;
+    assert!(!pass(&ts, now).await);
+    drain(&ts, now + DAY + 1_000).await;
+    assert_eq!(numbers(&ts).await, [3, 4]);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_never_has_a_hole() {
+    let (ts, _) = sealing_server(&Backend::Sqlite).await;
+    // More than one page of the export, all of it expired but the last record.
+    aged(&ts, 400, 600).await;
+    aged(&ts, 1, 1).await;
+    let now = now_ms();
+    assert!(!pass(&ts, now).await);
+    let mut file = Export::all(ts.state(), Wanted::After(0), 601)
+        .await
+        .unwrap();
+    assert!(file.next_chunk().await.unwrap().is_some());
+    // Two passes at once delete once.
+    let due = now + DAY + 1_000;
+    let _ = tokio::join!(pass(&ts, due), pass(&ts, due));
+    assert_eq!(expired(&ts).await.len(), 1);
+    let error = file.next_chunk().await.unwrap_err();
+    assert!(error.to_string().contains("left the audit log"), "{error}");
+    ts.stop().await;
 }

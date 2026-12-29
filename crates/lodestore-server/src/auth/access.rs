@@ -768,7 +768,7 @@ mod tests {
                 ("POST", "/api/v1/auth/step-up"),
             ]
         );
-        assert_eq!(table.entries().count(), 141);
+        assert_eq!(table.entries().count(), 144);
     }
 
     #[test]

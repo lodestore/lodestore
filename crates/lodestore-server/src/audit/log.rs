@@ -2,16 +2,38 @@
 //! `audit_head` row, and a transaction that holds it takes no lock outside the
 //! log's own tables.
 
-use lodestore_format::audit::{RECORD_VERSION, Record, RecordKind};
+use lodestore_format::audit::{MAX_SEALS, RECORD_VERSION, Record, RecordKind, seal};
 use serde_json::Value;
 use sqlx::{AnyConnection, Row};
 
 use super::Entry;
+use super::seal::Keys;
 use crate::db::now_ms;
 use crate::state::AppState;
 
 /// Appends `entry` to the chain and returns its number.
-pub async fn append(conn: &mut AnyConnection, mut entry: Entry) -> sqlx::Result<i64> {
+pub async fn append(conn: &mut AnyConnection, entry: Entry) -> sqlx::Result<i64> {
+    insert(conn, entry, None).await
+}
+
+/// `append` of a service record: nothing of it is cut, and every repository of
+/// `keys` seals it.
+pub async fn append_sealed(
+    conn: &mut AnyConnection,
+    entry: Entry,
+    keys: &Keys,
+) -> sqlx::Result<i64> {
+    if keys.is_empty() {
+        return Err(sqlx::Error::Encode("no key to seal the record with".into()));
+    }
+    insert(conn, entry, Some(keys)).await
+}
+
+async fn insert(
+    conn: &mut AnyConnection,
+    mut entry: Entry,
+    keys: Option<&Keys>,
+) -> sqlx::Result<i64> {
     let head =
         sqlx::query("UPDATE audit_head SET seq = seq + 1 WHERE id = 1 RETURNING seq, hash, log_id")
             .fetch_optional(&mut *conn)
@@ -25,10 +47,23 @@ pub async fn append(conn: &mut AnyConnection, mut entry: Entry) -> sqlx::Result<
     if entry.at == 0 {
         entry.at = now_ms();
     }
-    let encoded = entry
-        .encode()
-        .map_err(|error| sqlx::Error::Encode(error.into()))?;
+    let encoded = match keys {
+        Some(_) => entry.encode_whole(),
+        None => entry.encode(),
+    }
+    .map_err(|error| sqlx::Error::Encode(error.into()))?;
     let hash = data_encoding::HEXLOWER.encode(&encoded.hash);
+    let seals = match keys {
+        Some(keys) => {
+            let seals: Vec<_> = keys
+                .iter()
+                .take(MAX_SEALS)
+                .map(|(repo, k_srv)| seal(k_srv, repo, &encoded.hash))
+                .collect();
+            serde_json::to_string(&seals).map_err(|error| sqlx::Error::Encode(error.into()))?
+        }
+        None => String::new(),
+    };
     // Read back from the body, which may hold less than the entry: nothing is
     // stored that the body does not say.
     let stored = Record::parse(&encoded.body).map_err(|error| sqlx::Error::Decode(error.into()))?;
@@ -36,12 +71,13 @@ pub async fn append(conn: &mut AnyConnection, mut entry: Entry) -> sqlx::Result<
     sqlx::query(
         "INSERT INTO audit_events (seq, hash, body, seals, at, kind, of_seq, actor_kind, \
          actor_id, actor_name, owner_id, address, action, object_kind, object_id, object_name, \
-         outcome, outcome_seq, follow_kind, follow_id, count, search) VALUES ($1, $2, $3, '', \
-         $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 0, $17, $18, $19, $20)",
+         outcome, outcome_seq, follow_kind, follow_id, count, search) VALUES ($1, $2, $3, $4, \
+         $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 0, $18, $19, $20, $21)",
     )
     .bind(seq)
     .bind(&hash)
     .bind(encoded.body)
+    .bind(seals)
     .bind(row.at)
     .bind(row.kind)
     .bind(row.of_seq)

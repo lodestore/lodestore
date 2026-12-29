@@ -12,6 +12,8 @@ pub mod outcomes;
 pub mod pass;
 pub mod refusals;
 pub mod request;
+pub mod retention;
+pub mod seal;
 pub mod worker;
 
 use std::collections::VecDeque;
@@ -21,7 +23,7 @@ use std::time::Duration;
 pub use classify::{ACTIONS, Class, ObjectRef, classes, classify};
 pub use fields::*;
 pub use request::*;
-pub(crate) use request::{handled, nobody, person, record, user_object};
+pub(crate) use request::{handled, nobody, person, record, unavailable, user_object};
 
 use crate::state::AppState;
 
@@ -41,6 +43,7 @@ pub struct AuditState {
     pending: Arc<Mutex<VecDeque<Pending>>>,
     folds: refusals::Folds,
     budget: budget::Budget,
+    pub retention: retention::Retention,
     #[cfg(feature = "test-hooks")]
     pub hooks: Arc<Hooks>,
 }
@@ -62,6 +65,9 @@ pub struct Hooks {
     pub account_bytes: std::sync::atomic::AtomicI64,
     /// Stands for the free space of the database's disk.
     pub free_disk_bytes: std::sync::atomic::AtomicU64,
+    /// The size of a batch of retention, in records and in bytes of bodies.
+    pub batch_rows: std::sync::atomic::AtomicI64,
+    pub batch_bytes: std::sync::atomic::AtomicI64,
     /// The `ClientGone` of the latest recorded request.
     pub last_gone: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
@@ -118,6 +124,19 @@ impl AuditState {
         (free != 0).then_some(free)
     }
 
+    fn batch_limits(&self) -> (i64, i64) {
+        let or = |hook: &std::sync::atomic::AtomicI64, limit: i64| match hook
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => limit,
+            set => set,
+        };
+        (
+            or(&self.hooks.batch_rows, retention::BATCH_ROWS),
+            or(&self.hooks.batch_bytes, retention::BATCH_BYTES),
+        )
+    }
+
     fn saw_gone(&self, gone: &tokio_util::sync::CancellationToken) {
         let last = self.hooks.last_gone.lock();
         *last.unwrap_or_else(PoisonError::into_inner) = Some(gone.clone());
@@ -154,6 +173,10 @@ impl AuditState {
 
     fn free_disk_bytes(&self) -> Option<u64> {
         None
+    }
+
+    fn batch_limits(&self) -> (i64, i64) {
+        (retention::BATCH_ROWS, retention::BATCH_BYTES)
     }
 
     fn saw_gone(&self, _: &tokio_util::sync::CancellationToken) {}

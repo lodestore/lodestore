@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::anyhow;
 use axum::Json;
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
-use lodestore_format::audit::{Actor, Outcome, Record};
+use lodestore_format::audit::{Actor, Change, Outcome, Record, Scalar};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::Row;
@@ -17,8 +18,10 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::export::{Export, Filter, Format, Scope, Span, Wanted};
+use super::{log, retention, seal};
 use crate::audit;
-use crate::auth::tokens::{AuditRead, Scoped};
+use crate::auth::tokens::{AuditRead, Scoped, SettingsWrite};
+use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 
@@ -526,9 +529,184 @@ fn item(record: Record, existing: &HashSet<(String, String)>) -> AuditItem {
     }
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct AuditRetention {
+    /// How long records are kept; `null` when the record that sets it can't be
+    /// verified.
+    pub days: Option<i64>,
+    /// Why nothing is deleted, if something is wrong.
+    pub problem: Option<String>,
+    /// The time of the oldest record, in milliseconds since the Unix epoch.
+    pub oldest_at: Option<i64>,
+    /// How many records the log holds.
+    pub records: u64,
+    /// When the log began.
+    pub started_at: i64,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RetentionPreviewQuery {
+    pub days: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AuditRetentionPreview {
+    /// Records that the period would delete.
+    pub records: u64,
+    /// The time before which they are, in milliseconds since the Unix epoch.
+    pub before: i64,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SetAuditRetention {
+    /// From 90 to 3650.
+    pub days: i64,
+}
+
+fn check_days(days: i64) -> Result<(), ApiError> {
+    if (retention::MIN_DAYS..=retention::MAX_DAYS).contains(&days) {
+        return Ok(());
+    }
+    Err(ApiError::Validation(format!(
+        "The log is kept from {} to {} days.",
+        retention::MIN_DAYS,
+        retention::MAX_DAYS
+    )))
+}
+
+#[utoipa::path(
+    get,
+    tag = "Audit",
+    operation_id = "get_audit_retention",
+    summary = "How long the audit log is kept",
+    security(("session" = []), ("bearer" = ["audit:read"])),
+    path = "/api/v1/audit/retention",
+    responses(
+        (status = 200, description = "The period and what the log holds", body = AuditRetention),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `audit:read`", body = ErrorBody),
+    )
+)]
+async fn get_retention(
+    State(state): State<AppState>,
+    _auth: Scoped<AuditRead>,
+) -> Result<Json<AuditRetention>, ApiError> {
+    let keys = seal::keys(&state).await?;
+    let mut conn = state.db.pool.acquire().await?;
+    let days = retention::period(&mut conn, &keys).await?.days();
+    let row = sqlx::query(
+        "SELECT MIN(at) AS oldest_at, COUNT(*) AS records, \
+         (SELECT started_at FROM audit_head WHERE id = 1) AS started_at FROM audit_events",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let problem = match days {
+        Some(_) => state.audit.retention.problem(),
+        None => Some(retention::UNVERIFIED.into()),
+    };
+    Ok(Json(AuditRetention {
+        days,
+        problem,
+        oldest_at: row.try_get("oldest_at")?,
+        records: u64::try_from(row.try_get::<i64, _>("records")?).unwrap_or_default(),
+        started_at: row.try_get("started_at")?,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    tag = "Audit",
+    operation_id = "preview_audit_retention",
+    summary = "Count what a period would delete",
+    security(("session" = []), ("bearer" = ["audit:read"])),
+    path = "/api/v1/audit/retention/preview",
+    params(RetentionPreviewQuery),
+    responses(
+        (status = 200, description = "What would be deleted", body = AuditRetentionPreview),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`: the role does not include `audit:read`", body = ErrorBody),
+        (status = 422, description = "A period out of range", body = ErrorBody),
+    )
+)]
+async fn preview_retention(
+    State(state): State<AppState>,
+    _auth: Scoped<AuditRead>,
+    Query(query): Query<RetentionPreviewQuery>,
+) -> Result<Json<AuditRetentionPreview>, ApiError> {
+    check_days(query.days)?;
+    let (records, before) = retention::preview(&state, query.days, now_ms()).await?;
+    Ok(Json(AuditRetentionPreview { records, before }))
+}
+
+#[utoipa::path(
+    put,
+    tag = "Audit",
+    operation_id = "set_audit_retention",
+    summary = "Set how long the audit log is kept",
+    description = "Records older than the period are deleted, from the start of the log, no \
+        sooner than a day later. A shorter period, or any period while the current one can't be \
+        verified, needs the password entered in the last 15 minutes. The change is recorded and \
+        sealed with the key of every connected repository.",
+    security(("session" = ["settings:write"], "csrf" = [])),
+    path = "/api/v1/audit/retention",
+    request_body = SetAuditRetention,
+    responses(
+        (status = 204, description = "Set"),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`, `csrf` or `step_up_required`", body = ErrorBody),
+        (status = 409, description = "`repository_required`: no repository is connected, so there is no key to seal the change with", body = ErrorBody),
+        (status = 422, description = "A period out of range", body = ErrorBody),
+    )
+)]
+async fn set_retention(
+    State(state): State<AppState>,
+    auth: Scoped<SettingsWrite>,
+    Json(input): Json<SetAuditRetention>,
+) -> Result<StatusCode, ApiError> {
+    check_days(input.days)?;
+    let user = auth.session()?;
+    let keys = seal::keys(&state).await?;
+    if keys.is_empty() {
+        return Err(ApiError::ConflictCode(
+            "repository_required",
+            "Connect a repository first: the period is sealed with its key.".into(),
+        ));
+    }
+    let failed = |error: sqlx::Error| audit::unavailable(retention::CHANGE, &error);
+    let mut tx = state.db.begin_write().await.map_err(failed)?;
+    // The head first, so that the period it is compared with cannot change
+    // before the new one is written.
+    sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    let was = retention::period(&mut tx, &keys).await?.days();
+    if was.is_none_or(|was| input.days < was) {
+        auth.require_step_up()?;
+    }
+    let actor = audit::person(&user.user_id, &user.username, user.role.as_str());
+    let mut entry = audit::handled(retention::CHANGE, actor);
+    entry.outcome = Outcome::Done;
+    entry.details.insert("days".into(), input.days.into());
+    entry.changes.push(Change::Value {
+        field: "days".into(),
+        was: was.map(Scalar::Int),
+        now: Some(Scalar::Int(input.days)),
+    });
+    log::append_sealed(&mut tx, entry, &keys)
+        .await
+        .map_err(failed)?;
+    tx.commit().await?;
+    state.audit.retention.clear();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_records))
         .routes(routes!(list_actors))
         .routes(routes!(export_records))
+        .routes(routes!(get_retention, set_retention))
+        .routes(routes!(preview_retention))
 }

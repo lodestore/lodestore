@@ -1419,6 +1419,15 @@ async fn no_secret_reaches_the_log() {
             )
             .await;
 
+        sweep
+            .does(
+                &api,
+                Method::PUT,
+                "/api/v1/audit/retention",
+                json!({ "days": 400 }),
+            )
+            .await;
+
         let (snapshot, _) = tree_snapshot(&ts, &repo, 1).await;
         let body = json!({
             "snapshot_id": snapshot, "items": [BASE64URL_NOPAD.encode(b"/")],

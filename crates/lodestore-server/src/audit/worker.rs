@@ -7,18 +7,21 @@ use lodestore_format::audit::Outcome;
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
-use super::{Entry, outcomes, refusals, write_outcome};
+use super::{Entry, outcomes, refusals, retention, write_outcome};
 use crate::db::now_ms;
 use crate::state::AppState;
 
 const TICK: Duration = Duration::from_secs(10);
 /// Every five minutes.
 const TICKS_PER_SWEEP: u64 = 30;
+/// Retention looks once an hour, and at every tick while it has more to delete.
+const TICKS_PER_EXPIRY: u64 = 360;
 /// An event still `started` after this long will never get its outcome.
 const LOST_AFTER_MS: i64 = 3_600_000;
 
 pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(TICK);
+    let mut expiring = false;
     for ticks in 0u64.. {
         tokio::select! {
             _ = stop.cancelled() => return Ok(()),
@@ -28,6 +31,14 @@ pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()>
         flush(&state).await;
         if let Err(error) = outcomes::tick(&state).await {
             tracing::warn!(%error, "writing the outcomes of finished work failed");
+        }
+        if expiring || ticks % TICKS_PER_EXPIRY == 0 {
+            expiring = retention::expire(&state, now_ms())
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "deleting expired audit records failed");
+                    false
+                });
         }
         if ticks % TICKS_PER_SWEEP == 0 {
             match close_lost(&state, now_ms()).await {
