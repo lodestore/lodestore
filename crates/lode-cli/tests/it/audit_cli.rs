@@ -293,7 +293,7 @@ async fn a_whole_export_is_confirmed() {
             "Records 1 to 40, ",
             "Confirmed up to record 35 (anchor of ",
             &format!(" UTC in {}).", world.repo.display()),
-            "Records 36 to 40 have no anchor yet.",
+            "Records 36 to 41 have no anchor yet.",
             "This storage can't list earlier versions",
         ],
     );
@@ -309,6 +309,14 @@ async fn a_whole_export_is_confirmed() {
     assert_eq!((&got["first"], &got["last"]), (&json!(1), &json!(40)));
     assert_eq!(got["anchor_at"], world.row(35).at + 1000);
     assert_eq!(got["storage"], world.repo.display().to_string());
+
+    // The record of the export ends the file and is none it was asked for.
+    world.anchor(40).await;
+    let text = answered(world.verify(&file), 0);
+    says(
+        &text,
+        &["Records 1 to 40, ", "Record 41 has no anchor yet."],
+    );
 }
 
 #[tokio::test]
@@ -388,7 +396,7 @@ async fn nothing_confirmed_is_not_success() {
         &text,
         &[
             "No record is confirmed.",
-            "Records 1 to 9 have no anchor yet.",
+            "Records 1 to 10 have no anchor yet.",
             "Not confirmed: this storage holds no anchor",
         ],
     );
@@ -401,7 +409,7 @@ async fn nothing_confirmed_is_not_success() {
         &text,
         &[
             "No record is confirmed.",
-            "Records 1 to 9 are not confirmed.",
+            "Records 1 to 10 are not confirmed.",
             "made by a newer version",
         ],
     );
@@ -420,7 +428,7 @@ async fn nothing_confirmed_is_not_success() {
         &text,
         &[
             "No record is confirmed.",
-            "Records 1 to 4 are not confirmed.",
+            "Records 1 to 5 are not confirmed.",
             "Export the log again up to a later record",
         ],
     );
@@ -437,7 +445,7 @@ async fn nothing_confirmed_is_not_success() {
     says(
         &text,
         &[
-            "Records 6 to 9 have no anchor yet.",
+            "Records 6 to 10 have no anchor yet.",
             "Not confirmed: no anchor reaches the last records",
         ],
     );
@@ -529,7 +537,7 @@ async fn earlier_and_later_anchors_are_named() {
         &text,
         &[
             "Confirmed up to record 20 ",
-            "Records 21 to 29 are not confirmed.",
+            "Records 21 to 30 are not confirmed.",
             "Export the log again up to a later record",
             "Not confirmed: no anchor reaches the last records of the file.",
         ],
