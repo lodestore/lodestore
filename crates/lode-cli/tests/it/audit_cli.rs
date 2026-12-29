@@ -384,19 +384,47 @@ async fn nothing_confirmed_is_not_success() {
 
     let world = World::with(10).await;
     let (text, reasons) = unconfirmed(&world, 5);
-    says(&text, &["Not confirmed: this storage holds no anchor"]);
+    says(
+        &text,
+        &[
+            "No record is confirmed.",
+            "Records 1 to 9 have no anchor yet.",
+            "Not confirmed: this storage holds no anchor",
+        ],
+    );
     assert_eq!(reasons, json!(["no_anchors"]));
 
     // Anchors only of a format this `lode` does not read.
     std::fs::write(world.repo.join("locks/audit-v2-later"), b"").unwrap();
     let (text, reasons) = unconfirmed(&world, 8);
-    says(&text, &["made by a newer version"]);
+    says(
+        &text,
+        &[
+            "No record is confirmed.",
+            "Records 1 to 9 are not confirmed.",
+            "made by a newer version",
+        ],
+    );
     assert_eq!(reasons, json!(["newer_version"]));
 
     // Beside anchors that confirm, they change nothing.
     world.anchor(9).await;
     let (header, lines) = world.whole();
     answered(world.verify(&world.file("log.jsonl", &header, &lines)), 0);
+
+    // The only anchor is of a record after the file.
+    let (header, lines) = world.period(None, 5);
+    let file = world.file("early.jsonl", &header, &lines);
+    let text = answered(world.verify(&file), 5);
+    says(
+        &text,
+        &[
+            "No record is confirmed.",
+            "Records 1 to 4 are not confirmed.",
+        ],
+    );
+    assert!(!text.contains("no anchor yet"), "{text}");
+    assert_eq!(answered_json(world.verify(&file), 5)["confirmed_to"], 0);
 
     // The anchors stopped a day before the file ends.
     let mut world = World::new().await;

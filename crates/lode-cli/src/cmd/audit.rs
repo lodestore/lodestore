@@ -311,15 +311,27 @@ impl Answer {
                 self.storage
             ));
         }
+        if confirmed == 0 {
+            lines.push("No record is confirmed.".into());
+        }
         if let Some((first, last)) = range
-            && confirmed > 0
             && u64::try_from(confirmed).is_ok_and(|confirmed| confirmed < last)
         {
             let from = first.max(u64::try_from(confirmed).map_or(first, |n| n + 1));
+            // Only a storage read to the end shows that there is none.
+            let unread = self.view.state.is_some() || self.view.newer;
+            let reached = self.view.anchors.iter().any(|a| {
+                HEXLOWER.encode(&a.log) == header.log
+                    && u64::try_from(a.seq).is_ok_and(|seq| seq >= from)
+            });
             lines.push(format!(
-                "Records {} to {} have no anchor yet.",
+                "Records {} to {} {}.",
                 count(from),
-                count(last)
+                count(last),
+                match unread || reached {
+                    true => "are not confirmed",
+                    false => "have no anchor yet",
+                }
             ));
         }
         let (own, earlier) = self.gaps();
