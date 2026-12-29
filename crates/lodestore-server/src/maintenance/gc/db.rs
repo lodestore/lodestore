@@ -577,7 +577,7 @@ async fn try_append_event(
     kind: &str,
     message: &str,
 ) -> anyhow::Result<bool> {
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let seq: i64 =
         sqlx::query("SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM gc_events WHERE cycle_id = $1")
             .bind(cycle_id)
@@ -796,7 +796,7 @@ pub async fn replace_quarantine(
     now_ms: i64,
     survey_started_ms: i64,
 ) -> anyhow::Result<()> {
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let before = quarantined_ids(&mut tx, repository_id).await?;
     sqlx::query("DELETE FROM gc_quarantine WHERE repository_id = $1 AND confirmed_at IS NULL")
         .bind(repository_id)

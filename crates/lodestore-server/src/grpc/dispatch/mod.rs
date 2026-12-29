@@ -944,7 +944,7 @@ async fn selector_gap(
     (source_type, code, message): (&str, &str, &str),
     planned: &[Planned],
 ) -> sqlx::Result<()> {
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let Some(row) = sqlx::query(
         "SELECT host_id, policy_id, policy_name, spec, queued_at, origin FROM jobs \
          WHERE id = $1 AND state = 'queued' AND source_ref = ''",
@@ -995,7 +995,7 @@ async fn expand_selector(
     source_type: &str,
     planned: &[Planned],
 ) -> sqlx::Result<Option<SourceInstance>> {
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     let Some(row) = sqlx::query(
         "SELECT host_id, policy_id, policy_name, spec, queued_at, origin FROM jobs \
          WHERE id = $1 AND state = 'queued' AND source_ref = ''",

@@ -1921,7 +1921,7 @@ pub async fn record_archive(
         accepted.push((sysid, json, stored));
     }
     let now = now_ms();
-    let mut tx = state.db.pool.begin().await?;
+    let mut tx = state.db.begin_write().await?;
     for (sysid, json, facts) in &accepted {
         let before = sqlx::query(
             "SELECT conflicts_total, conflicts_seen_at, unavailable_since FROM pg_archive_status \
