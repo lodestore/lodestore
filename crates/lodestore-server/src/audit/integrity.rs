@@ -34,6 +34,7 @@ const RETRY_EVERY_MS: i64 = 60 * 60 * 1000;
 pub const STALLED_AFTER_MS: i64 = 26 * 60 * 60 * 1000;
 pub(super) const READ_LIMIT: Duration = Duration::from_secs(10 * 60);
 const AT_ONCE: usize = 4;
+const CHASES: u32 = 6;
 const PAGE: i64 = 500;
 /// The most anchors remembered as gone until somebody acknowledges them.
 const MAX_GONE: usize = 1000;
@@ -55,6 +56,8 @@ struct Schedule {
     /// Somebody pressed the button.
     asked: bool,
     busy: bool,
+    /// How many checks in a row were run again at once for names removed.
+    chased: u32,
     /// The repositories the last check did not confirm.
     unconfirmed: BTreeSet<String>,
 }
@@ -68,6 +71,7 @@ impl Default for Schedule {
             next: 0,
             asked: false,
             busy: false,
+            chased: 0,
             unconfirmed: BTreeSet::new(),
         }
     }
@@ -90,6 +94,7 @@ struct Checked {
 
 /// What a check found.
 struct Read {
+    log: Id,
     report: Report,
     stores: BTreeMap<String, StoreRead>,
     unanchored_since: Option<i64>,
@@ -115,6 +120,8 @@ struct StoreRead {
     /// The latest anchor of the log that is there.
     latest: Option<Anchor>,
     gone: Vec<Anchor>,
+    /// What was listed, until it has been tidied.
+    set: Option<AnchorSet>,
 }
 
 /// How many checks have ended.
@@ -180,9 +187,13 @@ pub async fn check(state: &AppState, now: i64) {
     let _running = state.audit.integrity.running.clone().lock_owned().await;
     state.audit.check_wanted.store(false, Ordering::SeqCst);
     state.audit.integrity.schedule().busy = true;
-    let result = match read(state, now).await {
+    let mut result = match read(state, now).await {
         Ok(read) => publish(state, &read).await.map(|()| read),
         Err(error) => Err(error),
+    };
+    let removed = match &mut result {
+        Ok(read) => tidy(state, read, now).await,
+        Err(_) => 0,
     };
     if let Err(error) = &result {
         tracing::error!("the check of the audit log failed: {error:#}");
@@ -223,6 +234,14 @@ pub async fn check(state: &AppState, now: i64) {
     } else {
         CHECK_EVERY_MS
     };
+    // Names that are still going are worth another look at once, a few times.
+    schedule.chased = if removed > 0 { schedule.chased + 1 } else { 0 };
+    let wait = match schedule.chased {
+        0 => wait,
+        1..=CHASES => 0,
+        _ => RETRY_EVERY_MS,
+    };
+    schedule.chased = schedule.chased.min(CHASES);
     schedule.next = mono.saturating_add(wait);
     schedule.unconfirmed = unconfirmed;
     schedule.last = Some(Arc::new(Checked {
@@ -233,6 +252,36 @@ pub async fn check(state: &AppState, now: i64) {
     }));
     schedule.checks += 1;
     schedule.busy = false;
+}
+
+/// Removes from the repositories just read what nothing needs. Returns how
+/// many names that are not anchors went.
+async fn tidy(state: &AppState, read: &mut Read, now: i64) -> u64 {
+    let views: Vec<StoreView> = read.stores.values().map(|s| s.view.clone()).collect();
+    let clean = matches!(
+        outcome(&read.report, &views, now).0,
+        Outcome::Ok | Outcome::Acknowledged
+    );
+    let mut removed = 0;
+    for (id, store) in &mut read.stores {
+        let set = store.set.take();
+        let reason = store_state(&read.report, &store.view, now);
+        // Only of a whole list can one anchor be said to stand for another.
+        let thin = set
+            .as_ref()
+            .filter(|set| clean && reason.is_none() && !set.truncated)
+            .map(|set| anchor::Thin {
+                set,
+                report: &read.report,
+                log: read.log,
+            });
+        let litter =
+            store.rejected > 0 || matches!(reason, Some(Reason::Partial | Reason::Crowded));
+        if thin.is_some() || litter {
+            removed += anchor::tidy(state, id, thin, litter, now).await;
+        }
+    }
+    removed
 }
 
 fn mismatched(report: &Report) -> bool {
@@ -332,6 +381,7 @@ async fn read(state: &AppState, now: i64) -> anyhow::Result<Read> {
             .flatten();
     tracing::debug!(head, records = report.records, "the audit log checked");
     let read = Read {
+        log,
         report,
         stores: read_stores,
         unanchored_since,
@@ -486,13 +536,20 @@ fn seen(set: AnchorSet, gone: Vec<Anchor>, log: Id, now: i64) -> StoreRead {
         .max_by_key(|a| (a.created, a.seq))
         .copied();
     StoreRead {
-        detail: (set.versions == Versions::Refused).then(|| "Versions could not be listed.".into()),
+        detail: if set.truncated {
+            Some("There are too many names under locks/audit-v1- to read them all.".into())
+        } else if set.versions == Versions::Refused {
+            Some("Versions could not be listed.".into())
+        } else {
+            None
+        },
         view,
         versions: Some(set.versions),
         hidden: hidden as u64,
         rejected: set.rejected,
         latest,
         gone,
+        set: Some(set),
         ..StoreRead::default()
     }
 }

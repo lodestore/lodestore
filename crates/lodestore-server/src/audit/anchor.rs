@@ -2,12 +2,14 @@
 //! object, into every repository the log uses.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
-use lodestore_format::audit::anchor::{Anchor, put_anchor};
-use lodestore_format::audit::verify::GRACE;
-use lodestore_format::store::BlobStore;
+use lodestore_format::audit::anchor::{Anchor, AnchorSet, put_anchor, stays};
+use lodestore_format::audit::verify::{GRACE, Id, Report};
+use lodestore_format::gc::sweep::{purge_object, sweep_object};
+use lodestore_format::store::{BlobStore, NameView, Progress};
 use sqlx::Row;
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
@@ -329,6 +331,113 @@ pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()>
         }
         if let Err(error) = tick(&state, now_ms()).await {
             tracing::warn!(%error, "putting the anchors of the audit log failed");
+        }
+    }
+}
+
+/// The most bad names one round collects, and how many it removes at once.
+const ROUND: usize = 10_000;
+const DELETES: usize = 16;
+const TIDY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The most hidden anchors one pass purges.
+const PURGED: usize = 1000;
+
+/// What a check that confirmed the log read of one repository.
+pub(super) struct Thin<'a> {
+    pub set: &'a AnchorSet,
+    pub report: &'a Report,
+    pub log: Id,
+}
+
+/// Removes what a repository holds too much of: with `thin`, the anchors of this
+/// log that [`stays`] says nothing needs, and with `litter` the names that fail
+/// their MAC. The repository is opened as for an anchor, so a key that is not
+/// the remembered one removes nothing. Returns how many such names went.
+pub(super) async fn tidy(
+    state: &AppState,
+    id: &str,
+    thin: Option<Thin<'_>>,
+    litter: bool,
+    now: i64,
+) -> u64 {
+    let _busy = state.audit.anchors.busy(id).lock_owned().await;
+    let Ok(opened) = stores::open(state, id).await else {
+        return 0;
+    };
+    let (keys, store) = (opened.keys, Arc::new(opened.store));
+    let (k_srv, repo_id) = (keys.k_srv(), keys.repo_id());
+    if let Some(Thin { set, report, log }) = thin {
+        let memory = stores::current(state);
+        let known = memory.stores.get(id);
+        // The remembered ones stay, whatever the clock made of their day.
+        let kept = |a: &Anchor| known.is_some_and(|k| [k.placed, k.matched].contains(&Some(*a)));
+        let spare =
+            |a: &&Anchor| a.log == log && !kept(a) && !stays(a, set, now) && report.confirms(a);
+        for key in set
+            .live
+            .iter()
+            .filter(spare)
+            .filter_map(|a| a.key(k_srv, repo_id).ok())
+        {
+            for (key, error) in sweep_object(&*store, &key, 0).await.failed {
+                tracing::warn!(repository = id, key, error, "removing an anchor");
+            }
+        }
+        // Somebody hid these already: only their versions are left.
+        let mut hidden: Vec<&Anchor> = set.hidden.iter().filter(spare).collect();
+        hidden.sort_unstable_by_key(|a| (a.created, a.seq));
+        for key in hidden
+            .into_iter()
+            .take(PURGED)
+            .filter_map(|a| a.key(k_srv, repo_id).ok())
+        {
+            let purged = purge_object(&*store, &key, 0).await;
+            if !purged.retained.is_empty() || !purged.failed.is_empty() {
+                break;
+            }
+        }
+    }
+    if !litter {
+        return 0;
+    }
+    let deadline = tokio::time::Instant::now() + TIDY_LIMIT;
+    let round = ROUND.min(state.audit.name_limit());
+    let progress = Progress::default();
+    let mut removed = 0;
+    loop {
+        let mut bad = Vec::new();
+        let listed = store.scan_audit_names(NameView::Current, usize::MAX, &progress, |name| {
+            if Anchor::open(k_srv, repo_id, name.key).is_none() {
+                bad.push(name.key.to_owned());
+            }
+            match bad.len() < round {
+                true => ControlFlow::Continue(()),
+                false => ControlFlow::Break(()),
+            }
+        });
+        // What a list that did not end has found is still to be removed.
+        if let Ok(Err(error)) = tokio::time::timeout_at(deadline, listed).await {
+            tracing::warn!(repository = id, %error, "listing names to remove");
+        }
+        let mut names = bad.into_iter();
+        let mut deletes = tokio::task::JoinSet::new();
+        let mut went = 0;
+        loop {
+            while deletes.len() < DELETES
+                && tokio::time::Instant::now() < deadline
+                && let Some(key) = names.next()
+            {
+                let store = store.clone();
+                deletes.spawn(async move { sweep_object(&*store, &key, 0).await });
+            }
+            match deletes.join_next().await {
+                Some(done) => went += u64::from(done.is_ok_and(|out| out.failed.is_empty())),
+                None => break,
+            }
+        }
+        removed += went;
+        if went == 0 || tokio::time::Instant::now() >= deadline {
+            return removed;
         }
     }
 }

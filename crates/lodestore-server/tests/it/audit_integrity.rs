@@ -4,10 +4,11 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 
-use lodestore_format::audit::anchor::{Anchor, put_anchor};
+use lodestore_format::audit::anchor::{Anchor, put_anchor, read_anchors};
 use lodestore_format::audit::{Record, is_sealed, record_hash};
 use lodestore_format::crypto::Entropy;
 use lodestore_format::repo::{InitOptions, PendingInit};
+use lodestore_format::store::BlobStore;
 use lodestore_format::store::s3::StaticCredentials;
 use lodestore_server::audit::stores::{self, Differs};
 use lodestore_server::audit::{anchor, integrity, log, seal as seal_keys};
@@ -19,8 +20,8 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use crate::common::audit::{
-    HOUR, aged, at, days_of_passes, event, expired, period_entry, reset_log, sealed, sql, text,
-    write,
+    DAY, HOUR, aged, at, days_of_passes, event, expired, period_entry, reset_log, sealed, sql,
+    text, write,
 };
 use crate::common::{Api, Backend, LOW_KDF, TestServer, backends};
 
@@ -1601,5 +1602,318 @@ async fn strangers_in_locks_are_counted_and_left() {
     assert_eq!(store(&got, &a)["strangers"], 1, "{got}");
     assert_eq!(got["outcome"], "ok", "{got}");
     assert!(foreign.exists());
+    ts.stop().await;
+}
+
+/// Records `days` old, four to a day, oldest first, and an anchor of each in
+/// every one of `ids`, a second after it.
+async fn history(ts: &TestServer, ids: &[&str], days: std::ops::RangeInclusive<i64>) {
+    let today = now_ms() / DAY * DAY;
+    for day in days.rev() {
+        for hour in 0..4 {
+            let at = today - day * DAY + hour * HOUR;
+            let seq = write(ts, event(at, "user.create")).await;
+            for id in ids {
+                put_for(ts, id, seq, at + 1_000).await;
+            }
+        }
+    }
+}
+
+async fn log_of(ts: &TestServer) -> [u8; 16] {
+    let log: String = sqlx::query_scalar("SELECT log_id FROM audit_head")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+    let log = data_encoding::HEXLOWER.decode(log.as_bytes()).unwrap();
+    log.try_into().unwrap()
+}
+
+/// Puts the anchor of record `seq` as made at `created`.
+async fn put_for(ts: &TestServer, id: &str, seq: i64, created: i64) {
+    let opened = stores::open(ts.state(), id).await.ok().unwrap();
+    let hash = text(ts, "hash", seq).await;
+    let hash = data_encoding::HEXLOWER.decode(hash.as_bytes()).unwrap();
+    let anchor = Anchor {
+        log: log_of(ts).await,
+        seq,
+        created,
+        hash: hash.try_into().unwrap(),
+    };
+    let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+    put_anchor(&opened.store, k_srv, repo_id, &anchor)
+        .await
+        .unwrap();
+}
+
+/// How many anchors each UTC day of `ago` days back still has, on disk.
+async fn per_day(ts: &TestServer, id: &str, name: &str) -> BTreeMap<i64, usize> {
+    let opened = stores::open(ts.state(), id).await.ok().unwrap();
+    let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+    let today = now_ms() / DAY;
+    let mut days = BTreeMap::new();
+    for file in lock_files(ts, name) {
+        let key = format!("locks/{}", file.file_name().unwrap().to_str().unwrap());
+        if let Some(anchor) = Anchor::open(k_srv, repo_id, &key) {
+            *days.entry(today - anchor.created / DAY).or_default() += 1;
+        }
+    }
+    days
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extra_anchors_are_removed_after_a_check() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    reset_log(&ts).await;
+    history(&ts, &[&a], 1..=40).await;
+    let all = lock_files(&ts, "a");
+    assert_eq!(all.len(), 160);
+
+    // Nothing is removed while the log does not match, or is not confirmed.
+    let seq = head(&ts).await;
+    let was = text(&ts, "address", seq).await;
+    sql(
+        &ts,
+        format!("UPDATE audit_events SET address = 'x' WHERE seq = {seq}"),
+    )
+    .await;
+    assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "mismatch");
+    assert_eq!(lock_files(&ts, "a"), all);
+    sql(
+        &ts,
+        format!("UPDATE audit_events SET address = '{was}' WHERE seq = {seq}"),
+    )
+    .await;
+    ts.state().audit.hooks.name_limit.store(100, SeqCst);
+    assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "unconfirmed");
+    assert_eq!(lock_files(&ts, "a"), all);
+    ts.state().audit.hooks.name_limit.store(0, SeqCst);
+
+    assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+    let days = per_day(&ts, &a, "a").await;
+    for day in 1..=40 {
+        let kept = days[&day];
+        match day {
+            1..=29 => assert_eq!(kept, 4, "day {day}"),
+            31.. => assert_eq!(kept, 1, "day {day}"),
+            _ => {}
+        }
+    }
+    assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extra_anchors_leave_their_locked_versions() {
+    let minio = MinioServer::start().await;
+    minio.create_locked_bucket("audit").await;
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let cloud = cloud_repository(&ts, &minio, minio.endpoint()).await;
+    reset_log(&ts).await;
+    history(&ts, &[&cloud], 40..=41).await;
+    let opened = stores::open(ts.state(), &cloud).await.ok().unwrap();
+    let listed = async || {
+        let progress = Default::default();
+        let limit = usize::MAX;
+        let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+        let set = read_anchors(&opened.store, k_srv, repo_id, limit, &progress);
+        let set = set.await.unwrap();
+        (set.live.len(), set.hidden.len())
+    };
+    assert_eq!(listed().await, (8, 0));
+    assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+    assert_eq!(listed().await, (2, 6));
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    assert_eq!(store(&got, &cloud)["hidden"], 0, "{got}");
+    assert_eq!(listed().await, (2, 6));
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_keeps_the_remembered_anchors() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    reset_log(&ts).await;
+    let then = (now_ms() / DAY - 40) * DAY;
+    // The clock stepped back: the later record was signed "before".
+    let first = write(&ts, event(then, "user.create")).await;
+    put_for(&ts, &a, first, then + 2 * HOUR).await;
+    let second = write(&ts, event(then, "user.create")).await;
+    put_for(&ts, &a, second, then + HOUR).await;
+    let both = lock_files(&ts, "a");
+    for later in [0, 40 * DAY] {
+        let got = check(&ts, &api, now_ms() + later).await;
+        assert_eq!(got["outcome"], "ok", "{got}");
+        assert_eq!(lock_files(&ts, "a"), both);
+    }
+    let known = &stores::current(ts.state()).stores[&a];
+    assert_eq!(known.matched.unwrap().seq, second);
+    assert_eq!(known.placed.unwrap().seq, first);
+    ts.stop().await;
+}
+
+/// Files whose names look like anchors and fail their check.
+fn plant(ts: &TestServer, name: &str, from: usize, count: usize) {
+    let locks = ts.local_repo_root(name).join("locks");
+    for n in from..from + count {
+        std::fs::write(locks.join(format!("audit-v1-!{n:05}")), b"").unwrap();
+    }
+}
+
+fn planted(ts: &TestServer, name: &str) -> usize {
+    let files = lock_files(ts, name);
+    let names = files.iter().filter_map(|f| f.file_name()?.to_str());
+    names.filter(|n| n.starts_with("audit-v1-!")).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anchors_of_another_log_are_never_removed() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    reset_log(&ts).await;
+    history(&ts, &[&a], 40..=41).await;
+    let opened = stores::open(ts.state(), &a).await.ok().unwrap();
+    for seq in [1, 2] {
+        let other = Anchor {
+            log: [7; 16],
+            seq,
+            created: now_ms() - 400 * DAY + seq,
+            hash: [9; 32],
+        };
+        let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+        put_anchor(&opened.store, k_srv, repo_id, &other)
+            .await
+            .unwrap();
+    }
+    let locks = ts.local_repo_root("a").join("locks");
+    for name in ["audit-v2-later", "x-not-an-anchor"] {
+        std::fs::write(locks.join(name), b"").unwrap();
+    }
+    let kept = lock_files(&ts, "a");
+    plant(&ts, "a", 0, 300);
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "mismatch", "{got}");
+    assert_eq!(lock_files(&ts, "a"), kept);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swapped_key_erases_nothing() {
+    let master = "UPDATE repositories SET master_secret_id = \
+                  (SELECT other.master_secret_id FROM repositories other WHERE other.name = 'b') \
+                  WHERE name = 'a'";
+    let slot = "UPDATE repositories SET master_secret_id = server_slot_secret_id WHERE name = 'a'";
+    for swap in [master, slot] {
+        let ts = quiet(&Backend::Sqlite).await;
+        let api = ts.api().await;
+        let a = ts.create_local_repository("a").await;
+        let b = ts.create_local_repository("b").await;
+        let sealer = &ts.state().sealer;
+        let secret = sealer.put_secret("repo-server-slot", &[1; 32]).await;
+        let secret = secret.unwrap();
+        sql(
+            &ts,
+            format!("UPDATE repositories SET server_slot_secret_id = '{secret}' WHERE id = '{a}'"),
+        )
+        .await;
+        reset_log(&ts).await;
+        history(&ts, &[&a, &b], 40..=44).await;
+        let all = lock_files(&ts, "a");
+        assert_eq!(all.len(), 20);
+        let own: String =
+            sqlx::query_scalar("SELECT master_secret_id FROM repositories WHERE name = 'a'")
+                .fetch_one(&ts.state().db.pool)
+                .await
+                .unwrap();
+        sql(&ts, swap).await;
+        one_record(&ts).await;
+        tick(&ts, now_ms()).await;
+        for _ in 0..2 {
+            let got = check(&ts, &api, now_ms()).await;
+            assert_eq!(store(&got, &a)["state"], "store_changed", "{got}");
+            assert_eq!(store(&got, &a)["change"], "key", "{got}");
+            assert_eq!(lock_files(&ts, "a"), all);
+        }
+        sql(
+            &ts,
+            format!("UPDATE repositories SET master_secret_id = '{own}' WHERE name = 'a'"),
+        )
+        .await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planted_names_do_not_stick() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    ts.state().audit.hooks.name_limit.store(10, SeqCst);
+    plant(&ts, "a", 0, 30);
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(store(&got, &a)["state"], "crowded", "{got}");
+    assert_eq!(planted(&ts, "a"), 0);
+    assert!(integrity::step(ts.state(), now_ms()).await);
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+
+    // Names that keep coming are followed at once only so often.
+    let mut checks = 0;
+    let now = now_ms() + 30 * HOUR;
+    at(&ts, now);
+    loop {
+        plant(&ts, "a", 100 + checks * 20, 20);
+        if !integrity::step(ts.state(), now).await {
+            break;
+        }
+        checks += 1;
+        assert!(checks < 20);
+    }
+    assert_eq!(checks, 7);
+    at(&ts, now + HOUR + 1_000);
+    assert!(integrity::step(ts.state(), now + HOUR).await);
+    assert!(!integrity::step(ts.state(), now + HOUR).await);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planted_names_under_object_lock_stay_and_are_named() {
+    let minio = MinioServer::start().await;
+    minio.create_locked_bucket("audit").await;
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let cloud = cloud_repository(&ts, &minio, minio.endpoint()).await;
+    let local = ts.create_local_repository("local").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    let opened = stores::open(ts.state(), &cloud).await.ok().unwrap();
+    for n in 0..12 {
+        let name = format!("locks/audit-v1-!{n:05}");
+        opened
+            .store
+            .put_if_absent(&name, Default::default())
+            .await
+            .unwrap();
+    }
+    ts.state().audit.hooks.name_limit.store(10, SeqCst);
+    for _ in 0..2 {
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "ok", "{got}");
+        assert_eq!(store(&got, &local)["state"], "confirmed", "{got}");
+        let shown = store(&got, &cloud);
+        assert_eq!(shown["state"], "crowded", "{got}");
+        let detail = shown["detail"].as_str().unwrap();
+        assert!(detail.contains("locks/audit-v1-"), "{detail}");
+    }
     ts.stop().await;
 }
