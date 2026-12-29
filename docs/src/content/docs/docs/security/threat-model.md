@@ -205,10 +205,11 @@ A user signs in with a name and a password and gets a session cookie. The sign-i
 
 **Limits on sign-in.**
 
-- Only failed attempts count. Per client address and user name the limit is 5 a minute, and per client address 30 a minute. A client address is the address of the TCP connection, or, behind `trusted_proxies`, the address from `X-Forwarded-For`; IPv6 clients are grouped by their /56 prefix. Without `trusted_proxies` behind a reverse proxy every client has the address of the proxy and shares these limits.
+- Apart from the last limit of this list, only failed attempts count. Per client address and user name the limit is 5 a minute, and per client address 30 a minute. A client address is the address of the TCP connection, or, behind `trusted_proxies`, the address from `X-Forwarded-For`; IPv6 clients are grouped by their /56 prefix. Without `trusted_proxies` behind a reverse proxy every client has the address of the proxy and shares these limits.
 - A user has a limit of its own: 60 failed attempts an hour. A name that does not exist, is disabled or has no password yet has the same limit, so the answer `429` does not tell an address from which nobody has signed in which accounts exist. All names, with an account or not, are counted in 65,536 shared counters, picked by a hash of the name, so guesses at one name can use up the limit of another and that shows nothing about either. It does not lock out an address from which the user has signed in or set a password with a link (the server keeps up to 16 of them per user in memory, and a request that carries the user's live session counts as one). An address the server has not seen can be refused while a guess is going on, and also right after a restart, because the list of known addresses is in memory only and starts empty. Behind a reverse proxy without `trusted_proxies` the limit for a name does not hold: all clients have the address of the proxy, which becomes a known address after the first successful sign-in.
 - The hashing of passwords (Argon2) runs through a gate: at most twice the number of CPU cores (between 2 and 32) at once, and a request that waits more than 2 seconds gets `503` `busy` with `Retry-After`. A refused request spends none of the attempts above, so a flood of sign-ins cannot lock a user out by itself, and it cannot make the server hash without bound.
 - A new password may have at most 1024 bytes, and a password over 4096 bytes is refused before it is hashed or counted. A longer password that was set earlier still works up to that size.
+- A user who is not an `admin` can sign in with the correct password, or change it, at most 60 times an hour, and gets `429` after that: each of these is written to the [audit log](#audit-log).
 
 **Entering the password again (step-up).** A session can create an API token, create a join token, start a restore that writes in place, restores owners or targets an agent without the capability `restore_roots_v1` (these also need the scope `restore:in-place`), change policy hooks or retention (including any change of the schedule of a policy with retention (cron, time zone, jitter or catch-up window), a change of what or where it backs up, the deletion of a policy with retention, and labels that make a policy with hooks reach a host), delete or mark snapshots, start a cleanup, close its backup markers, exclude a quarantined snapshot or change the cleanup settings, create or connect a repository, check a new agent key, replace the agent key, the agents' options or an SFTP host key, accept the measured guarantee level, start or continue an agent update, invite a user, issue a new invitation link or a password reset link, and change the role of a user, disable, enable or delete a user only if its password was entered in the last 15 minutes. Finishing a wizard that was started with the password, and the plain storage checks, do not ask for it. Signing in counts, and so does accepting an invitation or a password reset link. Otherwise the answer is `403` `step_up_required` before anything is created, and `POST /api/v1/auth/step-up` opens the next 15 minutes. A wrong password there counts against the per-address limits of a sign-in (not the limit for a user name), and five wrong ones in a row end the session; that counter is in memory. A wrong current password when changing the password, and a failed sign-in that carries the cookie of a live session of that user, count into the same counter, so a stolen cookie cannot guess the password through those either. A session that was open before the update has no such time, so it is asked at its first dangerous action. This limits what a stolen session cookie does without the password: it can read, back up and restore into a new folder, but it cannot run code on hosts through hooks, shorten retention, delete data, push a new agent binary or make the server trust other storage; it does not stop someone who also knows the password. The password does not replace a scope: a session needs both, and the scope is checked first. An API token never needs a step-up, and it cannot create tokens or join tokens at all (see [API tokens](#api-tokens)).
 
@@ -517,7 +518,7 @@ Root on any node of a Proxmox VE cluster can change `/etc/pve`, which every node
 
 A server has one or more users, and each has one role. An administrator creates a user with a name and a role under [Settings, Users](/docs/guides/users/) or through the [REST API](/docs/reference/api/#users) and passes on the link that comes back; the person who opens it sets a password. The role is kept with the account and read from the database on every request. It covers the whole server: no role is limited to some hosts, repositories or policies.
 
-The first nineteen scopes below are the ones an [API token](#api-tokens) can carry; the last eleven exist only for sessions. A session has every scope of its role. A token has the scopes it was issued with that the role of its owner still allows. `demo` is the role of a visitor of the [demo](#demo-mode) and cannot be given to a user.
+The first twenty scopes below are the ones an [API token](#api-tokens) can carry; the last eleven exist only for sessions. A session has every scope of its role. A token has the scopes it was issued with that the role of its owner still allows. `demo` is the role of a visitor of the [demo](#demo-mode) and cannot be given to a user.
 
 | Scope | `admin` | `operator` | `viewer` | `demo` |
 | --- | --- | --- | --- | --- |
@@ -540,6 +541,7 @@ The first nineteen scopes below are the ones an [API token](#api-tokens) can car
 | `restore:guest-in-place` | yes | no | no | no |
 | `restore:db` | yes | yes | no | no |
 | `restore:db-in-place` | yes | no | no | no |
+| `audit:read` | yes | no | no | no |
 | `repos:read` | yes | yes | yes | yes |
 | `repos:write` | yes | no | no | no |
 | `settings:read` | yes | no | no | yes |
@@ -658,9 +660,41 @@ A restore into a new folder is `restore:host` and a restore in place is `restore
 - **Storage.** Only the SHA-256 hash and the first characters of the token are stored. The secret is shown once, so the database and its backups do not hold a usable token.
 - **Revocation.** Every request looks the token up in the database, so a revoked or expired token stops working at once. There is no cache to wait out.
 - **No CSRF with Bearer.** The browser does not attach an `Authorization` header by itself, so a Bearer request cannot be forged from another site. Session requests keep their CSRF check. A request with a Bearer header is never mixed with the cookie: the token alone decides.
-- **Audit.** A restore or download started by a token records `token:<name>` as who started it.
+- **Audit.** A restore or download started by a token records `token:<name>` as who started it, and the [audit log](#audit-log) records what a token changed, downloaded or was refused, with the token and its owner. A token with `audit:read` reads and exports the whole log.
 - **Plain HTTP.** A token sent over HTTP without TLS can be read on the network. Serving the API over TLS, or keeping CI and server on a trusted network, is up to whoever runs the server. `lode` warns when it sends a token to a non-loopback `http://` address.
 - **What a stolen token gives.** Everything its scopes allow and nothing else; read the table for the scope in question. The scopes that read backed-up data are `restore:download` (through the server, files of every source including disk images) and `restore:host` (written to a host), so give them to few jobs and use short expiry. The scopes that can lead to commands as root on hosts are `restore:in-place` on a host that allows it, `restore:guest` and `restore:guest-in-place` (a guest restore is root on the Proxmox VE node within the allowlists of [Container restore](#container-restore) and [Virtual machine restore](#virtual-machine-restore), and a replace destroys every volume of the container, or the restored disks of the virtual machine, it replaces), `hooks:write` together with `policies:write`, `hosts:write` or both (hooks run as root and an inline command runs wherever `allow_inline` is on), and `agents:update`, which can make hosts install a newer agent binary that a trusted key signed. The scopes that can make the server delete are `snapshots:delete` and, together with it, `policies:write`. A token cannot create other tokens, change the password, manage users or touch repositories.
+
+## Audit log
+
+The server keeps a log of who did what. It is read through the [REST API](/docs/reference/api/#audit-log), with `audit:read`, which of the roles only `admin` has; its form and the rules of retention are in [ADR 0011](/docs/adr/0011-audit-log/).
+
+**Lodestore does not check the audit log yet.** Whoever can write to the database of the server can change or delete ordinary records, and the product will not notice. A server that has been taken over can stop writing. What protects the history is a copy in another system: fetch the log regularly with a token that holds `audit:read`, as described under [Fetching the log into another system](/docs/reference/api/#fetching-the-log-into-another-system).
+
+**What is recorded.** Requests that change something, restores, downloads of files and of the configuration of a virtual machine, exports of the log, sign-ins and sign-outs, requests that are refused, the enrollment of a host, and what the server deletes by itself (snapshots by retention, cleanup, expired records of the log).
+
+**What is not recorded.**
+
+- Scheduled backups and the other work of agents, apart from their enrollment.
+- Reading: lists, details, searches, file listings, and reading the log page by page. Of the reading of the log, only an export is recorded.
+- A request without valid credentials, such as one with an unknown or expired token.
+- Notification channels that come from the configuration file when the server starts.
+- Whatever `lode` does with the bucket directly, without the server.
+- The server's own service objects in the bucket: `tmp/`, the lock and writer markers and clock probes under `locks/`, the probe of the storage check, and the merging of attestations.
+
+**Before the action.** The server writes a record before it does anything, and flushes it to disk. If it cannot, the action does not start. The outcome `unknown` means that the server cannot say that nothing happened; see [ADR 0011](/docs/adr/0011-audit-log/#order-of-writing). On PostgreSQL the server raises `synchronous_commit` to `on` for its connections; with `fsync` off on the database server, nothing is guaranteed to survive a power cut.
+
+**Contents.** The log and its exports hold user names, addresses, host and channel names, file paths and database names. Passwords, keys, the secrets of notification channels, webhook URLs and hook commands are not written; the record says that they changed. A secret typed into a field that is written, such as a name or a label, is in the log. A failed sign-in names a user only if the typed name is an existing account; other names are not written.
+
+**Limits on growth.** So that the log cannot be used to fill the disk:
+
+- The first refusal of a kind is written at once, and its repeats within an hour as one record with their count; wrong passwords for one account are folded the same way. The counts live in the memory of the server process and are lost if it stops.
+- The sessions of a user who is not an `admin`, the tokens of a user, and the demo can each add 8 MiB of records at once and 512 KiB an hour after that. Past it an action answers `429` `rate_limited`, cancelling a job included. Correct passwords have [a limit of their own](#signing-in-and-sensitive-actions). These counts too are per process: a restart resets them, and two servers on one database allow twice as much.
+- The limit does not stop an administrator's session, sign-in, sign-out, revoking a token of your own or changing your own password.
+- On SQLite, with less than 256 MiB of room for the database, actions of tokens and of users who are not `admin` answer `503` `audit_unavailable`. On PostgreSQL the server does not see the free space of the disk.
+
+**Retention.** The log is kept for 365 days unless an administrator sets another period, from 90 to 3650 days; a shorter one needs the password entered in the last 15 minutes. Only the start of the log is deleted, and nothing sooner than a day after the server noted that it had expired, so a clock that is wrong for more than a day can delete records early. Records written while the clock was in the past, such as on a first start without the right time, expire early too. A log that does not fit together, for example after a record was changed in the database, is not cleaned at all until it is repaired by hand; `GET /api/v1/audit/retention` gives the reason. Nothing is deleted while no repository is connected.
+
+**Seals.** The record that sets the period and the record of each deletion carry a MAC under the server key of every connected repository. Writing to the database does not forge it: if the latest record that sets the period does not check out, nothing is deleted until the period is set again. The limits: whoever holds the password of a repository or its master key can make a seal; and whoever cuts or rewrites the log in the database so that the record of the period is gone brings back the previous period, or the default of 365 days.
 
 ## Retention and forgetting snapshots
 
@@ -867,6 +901,8 @@ Saving, running or deleting a policy stays closed. Any other route under `/api/v
 - The notification channel page. The list of channels answers with an empty list in the demo, so webhook addresses, chat ids and SMTP hosts never leave the server. The server test walks the schema of every allowed response for secret-looking field names and seeds secrets to check that no allowed read returns them.
 - `/metrics` is not mounted.
 - Archive downloads are limited to two at a time, and each stops after two minutes. A slow download would otherwise hold a thread and keep garbage collection waiting.
+
+**The audit log.** A demo server keeps the [audit log](#audit-log) like any other; visitors cannot read it, and what they do is recorded without a name.
 
 **What stays open.** `/install.sh` and `/install/agent/{name}` serve the public installer and the agent binaries and their signatures, and the archive download serves whatever the demo repository holds. All three are fine only because the data is synthetic.
 
