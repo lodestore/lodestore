@@ -75,6 +75,8 @@ struct Gathered {
     also: Vec<Entry>,
     /// What those came to, for the limit of the log.
     also_bytes: i64,
+    /// The request's place on its accounts.
+    permit: Option<budget::Permit>,
     /// A wrong password ended the session: said even of a `failed` action.
     session_ended: bool,
 }
@@ -449,17 +451,28 @@ pub async fn commit(mut tx: Transaction<'static, Any>) -> Result<(), ApiError> {
         let number = log::append(&mut tx, further).await.map_err(failed)?;
         appended = Some((appended.map_or(number, |(first, _)| first), number));
     }
-    let also_bytes = match appended {
+    let mut also_bytes = match appended {
         Some((first, last)) => budget::bytes_between(&mut tx, first, last)
             .await
             .map_err(failed)?,
         None => 0,
     };
-    // Before the commit: one that fails may still have happened.
-    draft.lock().crossed = true;
+    let own = budget::bytes_of(&mut *tx, event).await.map_err(failed)?;
+    {
+        let mut gathered = draft.lock();
+        also_bytes += gathered.also_bytes;
+        // Once something happened outside this transaction, it must commit.
+        if !gathered.crossed
+            && let Some(permit) = &mut gathered.permit
+        {
+            permit.cover(own + also_bytes)?;
+        }
+        gathered.also_bytes = also_bytes;
+        // Before the commit: one that fails may still have happened.
+        gathered.crossed = true;
+    }
     tx.commit().await?;
     let mut gathered = draft.lock();
-    gathered.also_bytes = also_bytes;
     if let Some(seq) = seq {
         gathered.wrote(seq, outcome);
     }
@@ -843,10 +856,13 @@ async fn run(state: AppState, class: Class, request: Request, next: Next) -> Res
         Err(error) => return error.into_response(),
     };
     let request = Request::from_parts(parts, body);
+    // An action that does not start gives its hold back.
     let draft = match begin(&state, action, entry).await {
         Ok(draft) => draft,
         Err(error) => return error.into_response(),
     };
+    permit.started();
+    draft.lock().permit = Some(permit);
     // A task inside the task, so that a panic comes back here to be recorded.
     let handler = tokio::spawn(within(draft.clone(), next.run(request)).in_current_span());
     let answer = handler.await;
@@ -857,12 +873,14 @@ async fn run(state: AppState, class: Class, request: Request, next: Next) -> Res
         }
         Err(_) => finish(&state, &draft, None, None).await,
     }
-    let (event, also_bytes) = {
-        let gathered = draft.lock();
-        (gathered.event, gathered.also_bytes)
+    let (event, also_bytes, permit) = {
+        let mut gathered = draft.lock();
+        (gathered.event, gathered.also_bytes, gathered.permit.take())
     };
-    permit.spend(also_bytes);
-    permit.settle(&state, event).await;
+    if let Some(mut permit) = permit {
+        permit.spend(also_bytes);
+        permit.settle(&state, event).await;
+    }
     answer.unwrap_or_else(raise)
 }
 

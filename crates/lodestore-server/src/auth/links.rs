@@ -199,6 +199,7 @@ async fn accept(
         .await?
         .ok_or(ApiError::Unauthorized)?;
     let actor = signed_in.actor.clone().unwrap_or_default();
+    let role = actor.role.clone();
     let mut accepted = audit::handled(ACCEPT_LINK, actor);
     accepted.outcome = Outcome::Done;
     let kind = match link.kind {
@@ -209,8 +210,10 @@ async fn accept(
     let accepted = audit::record(&mut tx, ACCEPT_LINK, accepted).await?;
     let signed_in = audit::record(&mut tx, SIGN_IN, signed_in).await?;
     tx.commit().await?;
-    for record in [accepted, signed_in] {
-        budget::charge(&state, &user_id, budget::bytes_of(&state, record).await);
+    if role.as_deref() != Some(crate::auth::access::Role::Admin.as_str()) {
+        for record in [accepted, signed_in] {
+            budget::charge(&state, &user_id, record).await;
+        }
     }
     state.auth.limits.remember(client, &user_id);
     let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));

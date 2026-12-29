@@ -18,7 +18,7 @@ use super::{
     SESSION_LIFETIME, SIGN_IN, add_first_admin, admin_count, check_password, hash_password,
     open_session, random_token, session_cookie, setup_record,
 };
-use crate::audit::{self, budget};
+use crate::audit;
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
@@ -161,12 +161,9 @@ async fn create_admin(
         .await?
         .ok_or(ApiError::Unauthorized)?;
     let made = setup_record(audit::nobody(), &user_id, &req.username);
-    let made = audit::record(&mut tx, "auth.setup", made).await?;
-    let signed_in = audit::record(&mut tx, SIGN_IN, signed_in).await?;
+    audit::record(&mut tx, "auth.setup", made).await?;
+    audit::record(&mut tx, SIGN_IN, signed_in).await?;
     tx.commit().await?;
-    for record in [made, signed_in] {
-        budget::charge(&state, &user_id, budget::bytes_of(&state, record).await);
-    }
     state.auth.setup.disarm();
     tracing::info!(username = %req.username, "admin account created");
     state.auth.limits.setup_succeeded(client);

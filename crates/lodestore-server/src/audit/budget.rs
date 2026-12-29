@@ -81,17 +81,19 @@ impl Levels {
     }
 
     fn add(&mut self, account: &Account, bytes: f64, size: i64, now: i64) {
-        let left = self.left(account, size, now) + bytes;
-        if left >= account.size(size) {
+        let full = account.size(size);
+        // The floor: what an account owes is cleared within one refill.
+        let left = (self.left(account, size, now) + bytes).max(-full);
+        if left >= full {
             self.0.remove(account);
         } else {
             self.0.insert(account.clone(), Level { left, at: now });
         }
     }
 
-    /// Reserves `HOLD_BYTES` on each of `accounts` if all have that much, else
-    /// says in how many seconds they will.
-    fn hold(&mut self, accounts: &[Account], size: i64, now: i64) -> Result<(), u64> {
+    /// Takes `bytes` from each of `accounts` if all have that much, else says
+    /// in how many seconds they will.
+    fn hold(&mut self, accounts: &[Account], bytes: i64, size: i64, now: i64) -> Result<(), u64> {
         if self.0.len() > PRUNE_ABOVE {
             let full: Vec<Account> = (self.0.keys())
                 .filter(|account| self.left(account, size, now) >= account.size(size))
@@ -104,7 +106,7 @@ impl Levels {
         let wait = accounts
             .iter()
             .filter_map(|account| {
-                let short = HOLD_BYTES as f64 - self.left(account, size, now);
+                let short = bytes as f64 - self.left(account, size, now);
                 let seconds = short * FILL_MS / account.size(size) / 1000.0;
                 (short > 0.0).then(|| seconds.ceil() as u64)
             })
@@ -113,7 +115,7 @@ impl Levels {
             return Err(wait.max(1));
         }
         for account in accounts {
-            self.add(account, -(HOLD_BYTES as f64), size, now);
+            self.add(account, -(bytes as f64), size, now);
         }
         Ok(())
     }
@@ -157,11 +159,49 @@ pub struct Permit {
     accounts: Vec<Account>,
     size: i64,
     held: i64,
+    /// What the permit costs if it is dropped as it is.
+    charged: i64,
     spent: i64,
+    /// Never refused.
+    exempt: bool,
     _alone: Option<Alone>,
 }
 
 impl Permit {
+    /// The action starts: from here what is held is charged, unless the size of
+    /// its records is read.
+    pub fn started(&mut self) {
+        self.charged = self.held;
+    }
+
+    /// Before a transaction that brings the records of the action to `bytes`
+    /// commits: takes what that is beyond the hold, or says why it may not.
+    pub(crate) fn cover(&mut self, bytes: i64) -> Result<(), ApiError> {
+        let extra = bytes - self.held;
+        if self.exempt || extra <= 0 {
+            return Ok(());
+        }
+        let now = now_ms();
+        let mut levels = lock(&self.budget.levels);
+        let smallest = (self.accounts.iter())
+            .map(|account| account.size(self.size))
+            .fold(f64::INFINITY, f64::min);
+        if bytes as f64 > smallest {
+            return Err(ApiError::TooManyRuns {
+                message: "This writes more to the audit log than the limit allows at once. \
+                          Make the change in smaller parts."
+                    .into(),
+                retry_after_s: (FILL_MS / 1000.0) as u64,
+            });
+        }
+        levels
+            .hold(&self.accounts, extra, self.size, now)
+            .map_err(too_many)?;
+        self.held = bytes;
+        self.charged = bytes;
+        Ok(())
+    }
+
     /// Counts records the request wrote besides its own.
     pub fn spend(&mut self, bytes: i64) {
         self.spent += bytes;
@@ -169,32 +209,37 @@ impl Permit {
 
     /// Reads what the event `event` and its outcomes came to.
     pub async fn settle(mut self, state: &AppState, event: i64) {
-        self.spent += bytes_of(state, event).await;
+        self.started();
+        match bytes_of(&state.db.pool, event).await {
+            Ok(bytes) => self.charged = bytes + self.spent,
+            Err(error) => tracing::warn!(%error, "reading the size of an audit record failed"),
+        }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut levels = lock(&self.budget.levels);
-        let back = (self.held - self.spent) as f64;
+        let back = (self.held - self.charged) as f64;
         for account in &self.accounts {
             levels.add(account, back, self.size, now_ms());
         }
     }
 }
 
-/// The size of the records of the event `event`; 0 if it cannot be read.
-pub(crate) async fn bytes_of(state: &AppState, event: i64) -> i64 {
+/// The size of the records of the event `event`.
+pub(crate) async fn bytes_of<'e>(
+    on: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    event: i64,
+) -> sqlx::Result<i64> {
     sqlx::query(
         "SELECT CAST(COALESCE(SUM(octet_length(body)), 0) AS BIGINT) AS n FROM audit_events \
          WHERE seq = $1 OR of_seq = $1",
     )
     .bind(event)
-    .fetch_one(&state.db.pool)
-    .await
-    .and_then(|row| row.try_get("n"))
-    .inspect_err(|error| tracing::warn!(%error, "reading the size of an audit record failed"))
-    .unwrap_or(0)
+    .fetch_one(on)
+    .await?
+    .try_get("n")
 }
 
 /// The size of the records `first` to `last`.
@@ -238,7 +283,9 @@ fn permit(state: &AppState, accounts: Vec<Account>, held: i64, alone: Option<Alo
         accounts,
         size: state.audit.account_bytes(),
         held,
+        charged: 0,
         spent: 0,
+        exempt: false,
         _alone: alone,
     }
 }
@@ -253,13 +300,18 @@ pub fn take(
 ) -> Result<Permit, u64> {
     let accounts = accounts(principal, address);
     let size = state.audit.account_bytes();
-    lock(&state.audit.budget.levels).hold(&accounts, size, now)?;
+    lock(&state.audit.budget.levels).hold(&accounts, HOLD_BYTES, size, now)?;
     Ok(permit(state, accounts, HOLD_BYTES, None))
 }
 
-/// Takes `bytes` from the account of the sessions of `user_id`, for a sign-in
-/// or a password change, which no limit stops.
-pub fn charge(state: &AppState, user_id: &str, bytes: i64) {
+/// Takes the size of record `record` from the account of the sessions of
+/// `user_id`, for a sign-in or a password change, which no limit stops. Not
+/// for an administrator, whom none does.
+pub async fn charge(state: &AppState, user_id: &str, record: i64) {
+    let bytes = bytes_of(&state.db.pool, record)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "reading the size of an audit record failed"))
+        .unwrap_or(HOLD_BYTES);
     let size = state.audit.account_bytes();
     let account = Account::Sessions(user_id.into());
     lock(&state.audit.budget.levels).add(&account, -(bytes as f64), size, now_ms());
@@ -328,8 +380,16 @@ pub(crate) async fn admit(
 ) -> Result<Permit, ApiError> {
     let address = entry.address.as_deref().and_then(|a| a.parse().ok());
     if let Some(alone) = exempt(state, principal, action, object).await {
-        let accounts = accounts(principal, address);
-        return Ok(permit(state, accounts, 0, alone));
+        // An administrator's records count against nothing, so that a demotion
+        // does not find the account empty.
+        let admin = matches!(principal, Some(Principal::Session(u)) if u.role == Role::Admin);
+        let accounts = match admin {
+            true => Vec::new(),
+            false => accounts(principal, address),
+        };
+        let mut permit = permit(state, accounts, 0, alone);
+        permit.exempt = true;
+        return Ok(permit);
     }
     if disk_is_low(state).await {
         return Err(ApiError::AuditUnavailable {
@@ -343,15 +403,17 @@ pub(crate) async fn admit(
             entry.outcome = lodestore_format::audit::Outcome::Refused;
             entry.code = Some(LOG_BUDGET.into());
             super::refusals::refused(state, entry).await;
-            let minutes = retry_after_s.div_ceil(60);
-            let unit = if minutes == 1 { "minute" } else { "minutes" };
-            Err(ApiError::TooManyRuns {
-                message: format!(
-                    "Too many actions in a short time. Try again in {minutes} {unit}."
-                ),
-                retry_after_s,
-            })
+            Err(too_many(retry_after_s))
         }
+    }
+}
+
+fn too_many(retry_after_s: u64) -> ApiError {
+    let minutes = retry_after_s.div_ceil(60);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    ApiError::TooManyRuns {
+        message: format!("Too many actions in a short time. Try again in {minutes} {unit}."),
+        retry_after_s,
     }
 }
 
@@ -427,9 +489,22 @@ mod tests {
         assert_eq!(left(&levels, &token, 1000 * HOUR), ACCOUNT_BYTES / 2);
 
         // 8 KiB come back in 56.25 seconds.
-        let wait = levels.hold(std::slice::from_ref(&user), ACCOUNT_BYTES, 0);
+        let wait = levels.hold(std::slice::from_ref(&user), HOLD_BYTES, ACCOUNT_BYTES, 0);
         assert_eq!(wait, Err(57));
-        assert!(levels.hold(&[user], ACCOUNT_BYTES, 57_000).is_ok());
+        assert!(
+            levels
+                .hold(&[user], HOLD_BYTES, ACCOUNT_BYTES, 57_000)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_debt_is_cleared_within_one_refill() {
+        let user = Account::Sessions("u".into());
+        let mut levels = Levels::default();
+        levels.add(&user, -10.0 * ACCOUNT_BYTES as f64, ACCOUNT_BYTES, 0);
+        assert_eq!(left(&levels, &user, 0), -ACCOUNT_BYTES);
+        assert_eq!(left(&levels, &user, 16 * HOUR), 0);
     }
 
     #[test]
@@ -438,9 +513,9 @@ mod tests {
         let mut levels = Levels::default();
         let room = ACCOUNT_BYTES / HOLD_BYTES;
         for _ in 0..room {
-            levels.hold(&user, ACCOUNT_BYTES, 0).unwrap();
+            levels.hold(&user, HOLD_BYTES, ACCOUNT_BYTES, 0).unwrap();
         }
-        assert!(levels.hold(&user, ACCOUNT_BYTES, 0).is_err());
+        assert!(levels.hold(&user, HOLD_BYTES, ACCOUNT_BYTES, 0).is_err());
         // What was given back in full leaves nothing to remember.
         levels.add(&user[0], ACCOUNT_BYTES as f64, ACCOUNT_BYTES, 0);
         assert!(levels.0.is_empty());

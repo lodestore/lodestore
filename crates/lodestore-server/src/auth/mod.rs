@@ -822,7 +822,9 @@ async fn login(
         state.auth.limits.check_password_use(&user_id)?;
     }
     let (jar, record) = start_session(&state, jar, &user_id, &hash).await?;
-    budget::charge(&state, &user_id, budget::bytes_of(&state, record).await);
+    if role != UserRole::Admin.as_str() {
+        budget::charge(&state, &user_id, record).await;
+    }
     Ok((jar, StatusCode::NO_CONTENT))
 }
 

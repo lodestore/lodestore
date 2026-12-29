@@ -200,7 +200,7 @@ async fn auth_demo(
         ..audit::nobody()
     };
     let asked = audit::handled(SIGN_IN, visitor);
-    let permit = budget::admit(&state, SIGN_IN, None, None, asked).await?;
+    let mut permit = budget::admit(&state, SIGN_IN, None, None, asked).await?;
     let admin = sqlx::query(
         "SELECT id, password_hash FROM admin_users \
          WHERE role = 'admin' AND disabled_at IS NULL AND password_hash <> '' \
@@ -209,6 +209,7 @@ async fn auth_demo(
     .fetch_optional(&state.db.pool)
     .await?
     .ok_or(ApiError::SetupRequired)?;
+    permit.started();
     let (jar, record) = start_session_for(
         &state,
         jar,

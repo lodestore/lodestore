@@ -334,8 +334,9 @@ async fn change_password(
     entry.details.insert("revoke_tokens".into(), revoked);
     let record = audit::record(&mut tx, CHANGE_PASSWORD, entry).await?;
     tx.commit().await.map_err(ApiError::from)?;
-    let written = budget::bytes_of(&state, record).await;
-    budget::charge(&state, &user.user_id, written);
+    if user.role != Role::Admin {
+        budget::charge(&state, &user.user_id, record).await;
+    }
     let jar = jar.add(session_cookie(&state, cookie, SESSION_LIFETIME));
     Ok((jar, StatusCode::NO_CONTENT))
 }

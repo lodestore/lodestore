@@ -2226,3 +2226,107 @@ async fn a_session_ended_by_wrong_passwords_is_recorded() {
         ts.stop().await;
     }
 }
+
+fn policies(prefix: &str, count: usize) -> Value {
+    let docs: Vec<String> = (0..count)
+        .map(|n| {
+            format!(
+                "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  \
+                 name: {prefix}-{n}\nspec:\n  repository: main\n  selector:\n    \
+                 matchLabels:\n      env: prod\n  paths:\n    - /etc\n"
+            )
+        })
+        .collect();
+    json!({ "documents": [{ "source": "a.yaml", "yaml": docs.join("---\n") }] })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_written_with_a_change_stay_within_the_account() {
+    const APPLY: &str = "/api/v1/policies/apply";
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        ts.create_local_repository("main").await;
+        let ola = ts.user("ola", "operator").await;
+        let val = ts.user("val", "operator").await;
+        small_accounts(&ts, 64 * KIB);
+        let count = "SELECT COUNT(*) FROM policies";
+
+        // More than the whole account holds.
+        let response = val.post(APPLY, &policies("all", 400)).await;
+        assert_eq!(response.status(), 429, "[{name}]");
+        assert!(response.headers().contains_key("retry-after"), "[{name}]");
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["code"], "rate_limited", "[{name}]");
+        assert!(
+            error["message"].as_str().unwrap().contains("smaller parts"),
+            "[{name}] {error}"
+        );
+        assert_eq!(number(&ts, count).await, 0, "[{name}]");
+        let failed = "SELECT COUNT(*) FROM audit_events WHERE kind = 'event' \
+                      AND action = 'policy.apply' AND actor_id = 'user-val' AND outcome = 'failed'";
+        assert_eq!(number(&ts, failed).await, 1, "[{name}]");
+
+        let bodies: Vec<Value> = (0..6).map(|b| policies(&format!("b{b}"), 100)).collect();
+        let answers = tokio::join!(
+            ola.post(APPLY, &bodies[0]),
+            ola.post(APPLY, &bodies[1]),
+            ola.post(APPLY, &bodies[2]),
+            ola.post(APPLY, &bodies[3]),
+            ola.post(APPLY, &bodies[4]),
+            ola.post(APPLY, &bodies[5]),
+        );
+        let answers = [
+            answers.0, answers.1, answers.2, answers.3, answers.4, answers.5,
+        ];
+        let statuses: Vec<u16> = answers.iter().map(|a| a.status().as_u16()).collect();
+        let done = statuses.iter().filter(|s| **s == 200).count();
+        assert!(
+            statuses.iter().all(|s| *s == 200 || *s == 429),
+            "{statuses:?}"
+        );
+        assert!(done >= 1, "[{name}] {statuses:?}");
+        assert_eq!(number(&ts, count).await, 100 * done as i64, "[{name}]");
+        let written = bytes_where(&ts, "actor_id = 'user-ola'").await;
+        assert!(
+            written <= 64 * KIB + budget::HOLD_BYTES,
+            "[{name}] {written} {statuses:?}"
+        );
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_spends_nothing() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        small_accounts(&ts, 32 * KIB);
+        let ada = ts.user("ada", "admin").await;
+        for n in 0..100 {
+            let response = ada.post("/api/v1/tokens", &new_token()).await;
+            assert_eq!(response.status(), 201, "[{name}] {n}");
+        }
+        let demote = "UPDATE admin_users SET role = 'operator' WHERE id = 'user-ada'";
+        sql(&ts, demote.into()).await;
+        let response = ada.post("/api/v1/tokens", &new_token()).await;
+        assert_eq!(response.status(), 201, "[{name}] after the demotion");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_size_that_cannot_be_read_still_costs_the_hold() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        small_accounts(&ts, budget::HOLD_BYTES);
+        let take = || budget::take(ts.state(), None, None, now_ms());
+        let permit = take().expect("a full account");
+        ts.break_audit_log().await;
+        permit.settle(ts.state(), 1).await;
+        ts.mend_audit_log().await;
+        assert!(take().is_err(), "[{name}] nothing was charged");
+        ts.stop().await;
+    }
+}
