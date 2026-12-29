@@ -10,6 +10,7 @@ use common::{
 use lodestore_format::attest::{
     MARKER_LEGACY_SHARDS, ensure_upgraded, put_attestation, read_attestations, seal_provenance,
 };
+use lodestore_format::audit::{ActorKind, Outcome, Record};
 use lodestore_format::crypto::{BLOB_TYPE_DATA, BlobId, Entropy, HPKE_ENC_LEN, SEALED_KEY_LEN};
 use lodestore_format::gc::mark::{Quarantined, load_shards};
 use lodestore_format::index::{
@@ -2954,6 +2955,213 @@ async fn gc_cycle_sweep_refuses_shard_skipped_after_verify() {
         }
         assert_restores(&ts, "main", &b).await;
         assert_restores(&ts, "main", &c).await;
+        ts.stop().await;
+    }
+}
+
+/// The `gc.deleted` events as they were written, without what outcomes added.
+pub(crate) async fn sweep_records(ts: &TestServer) -> Vec<Record> {
+    sqlx::query(
+        "SELECT body FROM audit_events WHERE kind = 'event' AND action = 'gc.deleted' \
+         ORDER BY seq",
+    )
+    .fetch_all(&ts.state().db.pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| Record::parse(&row.get::<String, _>("body")).unwrap())
+    .collect()
+}
+
+fn index_files(ts: &TestServer) -> Vec<PathBuf> {
+    files_under(&ts.local_repo_root("main").join("index"))
+}
+
+fn pack_files(ts: &TestServer) -> Vec<PathBuf> {
+    files_under(&ts.local_repo_root("main").join("packs"))
+}
+
+/// A cycle with packs to delete whose pause has ended, and the time to step it at.
+async fn ready_to_sweep(backend: &common::Backend) -> (TestServer, Api, String, String, i64) {
+    let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
+    let api = ts.api().await;
+    let repo = ts.create_local_repository("main").await;
+    forgotten_a(&ts, "main").await;
+    enable(&ts, &api, &repo).await;
+    let id = run_cycle(&api, &repo).await;
+    let later = after_pause(&ts, &id).await;
+    (ts, api, repo, id, later)
+}
+
+const DONE: StepOutcome = StepOutcome::Finished(GcState::Done);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_leaves_one_record() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        forgotten_a(&ts, "main").await;
+        enable(&ts, &api, &repo).await;
+        dry_run(&ts, &api, &repo).await;
+        assert!(sweep_records(&ts).await.is_empty(), "[{name}] a dry run");
+
+        let id = run_cycle(&api, &repo).await;
+        let later = after_pause(&ts, &id).await;
+        assert!(
+            sweep_records(&ts).await.is_empty(),
+            "[{name}] nothing erased yet"
+        );
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+
+        let records = sweep_records(&ts).await;
+        assert_eq!(records.len(), 1, "[{name}] {records:?}");
+        let record = &records[0];
+        assert_eq!(record.actor.as_ref().unwrap().kind, ActorKind::System);
+        let object = record.object.as_ref().unwrap();
+        assert_eq!(object.kind, "repository", "[{name}]");
+        assert_eq!(object.id.as_deref(), Some(repo.as_str()), "[{name}]");
+        assert_eq!(record.outcome, Outcome::Running, "[{name}]");
+        let follow = record.follow.as_ref().unwrap();
+        assert_eq!(
+            (follow.kind.as_str(), follow.id.as_str()),
+            ("gc", id.as_str())
+        );
+        let details = serde_json::to_value(&record.details).unwrap();
+        assert_eq!(
+            details,
+            json!({"origin": "manual", "started_by": "admin"}),
+            "[{name}]"
+        );
+
+        // a cleanup that erases nothing has nothing to say
+        age_packs(&ts, "main");
+        let second = run_cycle(&api, &repo).await;
+        wait_state(&ts, &second, "done").await;
+        assert_eq!(sweep_records(&ts).await.len(), 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_swept_without_a_record() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        let (packs, before) = (pack_files(&ts), packs_size(&ts, "main"));
+
+        ts.break_audit_log().await;
+        for _ in 0..2 {
+            assert_eq!(
+                steps(&ts, &id, later).await,
+                StepOutcome::Postponed,
+                "[{name}]"
+            );
+        }
+
+        assert!(!cycle(&ts, &id).await.sweep_started, "[{name}]");
+        assert_eq!(pack_files(&ts), packs, "[{name}]");
+        assert_eq!(
+            events_of(&ts, &id, "audit_unavailable").await,
+            1,
+            "[{name}]"
+        );
+
+        ts.mend_audit_log().await;
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        assert!(packs_size(&ts, "main") < before, "[{name}]");
+        assert_eq!(sweep_records(&ts).await.len(), 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broken_log_does_not_repeat_the_check() {
+    use std::os::unix::fs::PermissionsExt;
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        assert_eq!(
+            step(ts.state(), &id, later).await.unwrap(),
+            StepOutcome::Advanced(GcState::Verifying),
+            "[{name}]"
+        );
+        // a check of the snapshots would fail the cycle now
+        let manifests = files_under(&ts.local_repo_root("main").join("snapshots"));
+        for manifest in &manifests {
+            std::fs::set_permissions(manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let shards = index_files(&ts);
+        ts.break_audit_log().await;
+
+        for _ in 0..3 {
+            assert_eq!(
+                steps(&ts, &id, later).await,
+                StepOutcome::Postponed,
+                "[{name}]"
+            );
+        }
+
+        assert_eq!(cycle(&ts, &id).await.state, "verifying", "[{name}]");
+        assert_eq!(index_files(&ts), shards, "[{name}]");
+        for manifest in &manifests {
+            std::fs::set_permissions(manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        ts.mend_audit_log().await;
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// A cycle that was deleting when the server was updated has no record yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_sweep_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, _, id, later) = ready_to_sweep(&backend).await;
+        for _ in 0..2 {
+            step(ts.state(), &id, later).await.unwrap();
+        }
+        assert_eq!(cycle(&ts, &id).await.state, "sweeping", "[{name}]");
+        let forget = async || {
+            sqlx::query("DELETE FROM audit_events WHERE action = 'gc.deleted'")
+                .execute(&ts.state().db.pool)
+                .await
+                .unwrap();
+        };
+        let packs = pack_files(&ts);
+
+        // still sweeping
+        forget().await;
+        ts.break_audit_log().await;
+        assert_eq!(
+            steps(&ts, &id, later).await,
+            StepOutcome::Postponed,
+            "[{name}]"
+        );
+        assert_eq!(pack_files(&ts), packs, "[{name}]");
+
+        // stopped while deleting and continued
+        ts.mend_audit_log().await;
+        forget().await;
+        gc::db::fail_cycle(ts.state(), &id, "stopped by the test")
+            .await
+            .unwrap();
+        assert!(gc::db::resume_failed(ts.state(), &id).await.unwrap());
+        ts.break_audit_log().await;
+        assert_eq!(
+            steps(&ts, &id, later).await,
+            StepOutcome::Postponed,
+            "[{name}]"
+        );
+        assert_eq!(pack_files(&ts), packs, "[{name}]");
+
+        ts.mend_audit_log().await;
+        assert!(sweep_records(&ts).await.is_empty(), "[{name}]");
+        assert_eq!(steps(&ts, &id, later).await, DONE, "[{name}]");
+        assert_eq!(sweep_records(&ts).await.len(), 1, "[{name}]");
+        assert_ne!(pack_files(&ts), packs, "[{name}]");
         ts.stop().await;
     }
 }

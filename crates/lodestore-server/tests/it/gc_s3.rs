@@ -1,4 +1,5 @@
 use crate::common;
+use crate::gc_cycle::sweep_records;
 use crate::pg_window::{SYSID, T0, base_facts, snapshot_row, start_in, wal_facts};
 use crate::wal_retention::put_manifest;
 
@@ -1743,4 +1744,47 @@ async fn gc_s3_b2_preset_keeps_the_wal_when_the_history_cannot_be_listed() {
         assert_eq!(cluster_plan(&ts, &repo).await.hold, unknown);
         ts.stop().await;
     }
+}
+
+/// A pack that was deleted and is only hidden now: a cleanup has nothing to mark, and still
+/// erases it.
+async fn hidden_pack(cloud: &Cloud, tag: u8) -> String {
+    let key = pack_object_key(&[tag; 32]);
+    let bytes = Bytes::from_static(b"left behind");
+    cloud.server_store.put_if_absent(&key, bytes).await.unwrap();
+    cloud.server_store.delete(&key).await.unwrap();
+    key
+}
+
+async fn versions(cloud: &Cloud, key: &str) -> usize {
+    cloud.minio.object_versions_all(BUCKET, key).await.len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purging_hidden_versions_is_recorded_first() {
+    on_each_backend(Bucket::Versioned, async |cloud, ts, repo| {
+        cloud.backup("a", 11).await;
+        sync_repository(ts.state(), repo).await.unwrap();
+        let key = hidden_pack(cloud, 7).await;
+        let hidden = versions(cloud, &key).await;
+        assert_eq!(hidden, 2, "a version and its delete marker");
+
+        ts.break_audit_log().await;
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(finish(ts, &id, three_days_on()).await, GcState::Done);
+        assert_eq!(versions(cloud, &key).await, hidden);
+        let said = db::count_events(ts.state(), &id, "audit_unavailable").await;
+        assert_eq!(said.unwrap(), 1);
+        ts.mend_audit_log().await;
+
+        let id = real_cycle(ts, repo).await;
+        assert_eq!(finish(ts, &id, three_days_on()).await, GcState::Done);
+        assert_eq!(versions(cloud, &key).await, 0);
+        let records = sweep_records(ts).await;
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].follow.as_ref().unwrap().id, id);
+        let details = serde_json::to_value(&records[0].details).unwrap();
+        assert_eq!(details["hidden_only"], true, "{details}");
+    })
+    .await;
 }

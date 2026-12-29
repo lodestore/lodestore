@@ -3,9 +3,10 @@ use crate::common;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use common::{Backend, TestServer, backends, wait_until};
+use common::{Api, Backend, TestServer, backends, wait_until};
 use data_encoding::BASE64URL_NOPAD;
 use lodestore_agent::{AgentError, EnrollArgs, NetOptions, RunArgs, connect, tls};
 use lodestore_format::keys::WriteKeys;
@@ -541,6 +542,108 @@ async fn enroll_agent_already_enrolled() {
             )
             .await,
             1
+        );
+        ts.stop().await;
+    }
+}
+
+async fn audited(api: &Api) -> Vec<Value> {
+    let page: Value = api.get("/api/v1/audit/records").await.json().await.unwrap();
+    let items = page["items"].as_array().unwrap().iter().rev();
+    items
+        .filter(|item| item["action"] == "host.enroll")
+        .cloned()
+        .collect()
+}
+
+async fn enrolled(ts: &TestServer, token: &str, previous: &str) -> EnrollResponse {
+    let (channel, _) = pinned_channel(ts, None).await;
+    let mut request = enroll_request(token, csr_with(CertificateParams::default()));
+    request.previous_agent_id = previous.into();
+    EnrollmentClient::new(channel)
+        .enroll(request)
+        .await
+        .expect("enrolled")
+        .into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolling_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        // a disk below the reserve refuses requests, not the hosts whose tokens are out
+        let labels = json!([{ "key": "env", "value": "test" }]);
+        let first = api.join_token(&repo, labels).await;
+        let second = api.join_token(&repo, json!([])).await;
+        ts.state()
+            .audit
+            .hooks
+            .free_disk_bytes
+            .store(1, Ordering::SeqCst);
+
+        let host = enrolled(&ts, &first, "").await;
+        let previous = "0190a000-0000-7000-8000-000000000000";
+        enrolled(&ts, &second, previous).await;
+
+        let records = audited(&api).await;
+        assert_eq!(records.len(), 2, "[{name}] {records:?}");
+        let record = &records[0];
+        assert_eq!(record["actor"]["kind"], "host", "[{name}]");
+        assert_eq!(record["actor"]["id"], host.agent_id.as_str(), "[{name}]");
+        assert_eq!(record["actor"]["name"], "raw-host", "[{name}] {record}");
+        assert_eq!(record["address"], "127.0.0.1", "[{name}]");
+        assert_eq!(record["object"]["kind"], "host", "[{name}]");
+        assert_eq!(record["outcome"], "done", "[{name}]");
+        let details = &record["details"];
+        assert_eq!(details["repository"], "main", "[{name}] {details}");
+        assert_eq!(details["repository_id"], repo.as_str(), "[{name}]");
+        assert_eq!(details["labels"]["items"], json!(["env=test"]), "[{name}]");
+        assert_eq!(details["token_created_by"], "admin", "[{name}]");
+        assert_eq!(details["reenrolled"], Value::Null, "[{name}]");
+        assert_eq!(records[1]["actor"]["id"], previous, "[{name}]");
+        assert_eq!(records[1]["details"]["reenrolled"], true, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_host_without_a_record() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start(&backend).await;
+        let api = ts.api().await;
+        let repo = ts.create_local_repository("main").await;
+        let token = api.join_token(&repo, json!([])).await;
+
+        ts.break_audit_log().await;
+        let (code, _) = refusal(&ts, &token).await;
+        assert_eq!(code, tonic::Code::Unavailable, "[{name}]");
+        assert_eq!(count(&ts, "SELECT COUNT(*) AS n FROM agents").await, 0);
+        ts.mend_audit_log().await;
+
+        // the token is still good
+        enrolled(&ts, &token, "").await;
+        // and then used up
+        for _ in 0..2 {
+            let (code, _) = refusal(&ts, &token).await;
+            assert_eq!(code, tonic::Code::PermissionDenied, "[{name}]");
+        }
+
+        let records = audited(&api).await;
+        let refused: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["outcome"] == "refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "[{name}] folded: {records:?}");
+        assert_eq!(refused[0]["code"], "token_invalid", "[{name}]");
+        assert_eq!(refused[0]["address"], "127.0.0.1", "[{name}]");
+        assert_eq!(refused[0]["actor"]["kind"], "unknown", "[{name}]");
+        assert!(
+            !format!("{records:?}").contains(&secret_of(&token)),
+            "[{name}] the token is in the log"
         );
         ts.stop().await;
     }

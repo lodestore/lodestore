@@ -39,6 +39,7 @@ use super::api::{GcFullReport, GcLockedItem, WriterMarkerDto};
 use super::db::{self, CycleRow};
 use super::preflight::{old_agents, own_gc_ids};
 use super::{GcState, StoredProgress, backups_end, bucket_retention, build_report, held_until};
+use crate::audit::pass;
 use crate::catalog::{OpenRepository, open_repository};
 use crate::db::now_ms;
 use crate::grpc::registry::{CAP_GC, CAP_SHARD_LIMIT};
@@ -790,6 +791,10 @@ async fn verifying(state: &AppState, cycle: &CycleRow) -> anyhow::Result<StepOut
     if hold_for_restores(state, cycle, &seen).await? {
         return Ok(StepOutcome::Postponed);
     }
+    // Before the check: a log that can't be written must not repeat it every tick.
+    if !recorded(state, cycle, false).await {
+        return Ok(StepOutcome::Postponed);
+    }
 
     let policy = db::load_mark_policy(state, &cycle.repository_id, &source).await?;
     let mut verified = tracked(
@@ -1032,21 +1037,46 @@ async fn pack_sizes<S: BlobStore>(
     Ok(out)
 }
 
+/// Whether the audit log has the record of what this cycle erases. Without it
+/// nothing is erased, which the cycle says once.
+async fn recorded(state: &AppState, cycle: &CycleRow, hidden_only: bool) -> bool {
+    const KIND: &str = "audit_unavailable";
+    let Err(error) = pass::sweep_intent(state, cycle, hidden_only).await else {
+        return true;
+    };
+    tracing::warn!(cycle_id = %cycle.id, error = %format!("{error:#}"), "the audit record of a cleanup can't be written");
+    if db::count_events(state, &cycle.id, KIND)
+        .await
+        .is_ok_and(|said| said == 0)
+    {
+        let message = "The audit log can't be written, so nothing is deleted.";
+        event(state, &cycle.id, "warning", KIND, message).await;
+    }
+    false
+}
+
 /// Removes the objects a versioned bucket only hides, once their delete
 /// marker is older than the pause: all their versions, then the markers.
-async fn sweep_deleted<S: BlobStore + BlobDelete + BlobPurge>(
-    store: &S,
+/// `None` when the audit log can't take the record of it.
+async fn sweep_deleted(
+    state: &AppState,
+    cycle: &CycleRow,
+    store: &Store,
     older_than: i64,
-) -> anyhow::Result<SweepOutcome> {
+) -> anyhow::Result<Option<SweepOutcome>> {
     let mut swept = SweepOutcome::default();
     for prefix in SWEPT_PREFIXES {
-        for key in store.deleted_keys(prefix, older_than).await? {
+        let keys = store.deleted_keys(prefix, older_than).await?;
+        if !keys.is_empty() && !recorded(state, cycle, true).await {
+            return Ok(None);
+        }
+        for key in keys {
             let out = purge_object(store, &key, 0).await;
             check(&out)?;
             swept.merge(out);
         }
     }
-    Ok(swept)
+    Ok(Some(swept))
 }
 
 /// [`sweep_deleted`], unless the store's `sweeps_delete_markers()` is false:
@@ -1061,7 +1091,9 @@ async fn sweep_hidden(
     older_than: i64,
 ) -> anyhow::Result<SweepOutcome> {
     if source.store.sweeps_delete_markers() {
-        let swept = sweep_deleted(&source.store, older_than).await?;
+        let Some(swept) = sweep_deleted(state, cycle, &source.store, older_than).await? else {
+            return Ok(SweepOutcome::default());
+        };
         // only a store whose markers stay asks for the records
         let query = format!(
             "DELETE FROM forgotten_snapshots AS f WHERE f.repository_id = $1 \
@@ -1118,6 +1150,9 @@ async fn purge_forgotten(
             .map(|row| row.try_get("id"))
             .collect::<Result<_, _>>()?;
         let Some(last) = ids.last() else { break };
+        if !recorded(state, cycle, true).await {
+            break;
+        }
         after.clone_from(last);
         let (page, failed_before) = (ids.len() as u64, failed);
         let mut ids = ids.into_iter();
@@ -1187,7 +1222,8 @@ async fn purge_forgotten(
             "{failed} forgotten snapshot manifest(s) could not be removed; the next cleanup tries \
              again. First: {first}"
         );
-        event(state, &cycle.id, "warning", "forgotten_left", &message).await;
+        // the outcome of the audit record rests on this event, so losing it fails the step
+        db::append_event(state, &cycle.id, "warning", "forgotten_left", &message).await?;
     }
     Ok(swept)
 }
@@ -1323,6 +1359,10 @@ async fn sweep_stale_tmp(
 }
 
 async fn sweeping(state: &AppState, cycle: &CycleRow, now_ms: i64) -> anyhow::Result<StepOutcome> {
+    // a cycle that was already sweeping when the server learnt to record has none yet
+    if !recorded(state, cycle, false).await {
+        return Ok(StepOutcome::Postponed);
+    }
     let gc_id = cycle_gc_id(cycle)?;
     let source = Arc::new(open_repository(state, &cycle.repository_id).await?);
     let store = &source.store;

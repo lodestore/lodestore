@@ -9,11 +9,12 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
-use lodestore_format::audit::{Actor, ActorKind, Detail, Object, Outcome, Record, Text};
-use sqlx::Row;
+use lodestore_format::audit::{Actor, ActorKind, Detail, Follow, Object, Outcome, Record, Text};
+use sqlx::{AnyConnection, Row};
 use tokio::sync::OnceCell;
 
 use super::{Entry, Pending, log};
+use crate::maintenance::gc::db::CycleRow;
 use crate::state::AppState;
 
 /// The snapshots a record names; it holds how many there were.
@@ -117,6 +118,55 @@ pub async fn before_delete(
     let named = ids.iter().take(room).map(|id| Text::from(id.as_str()));
     counted.first.extend(named);
     Ok(())
+}
+
+/// The record of what a cleanup erases, written once for the cycle before its
+/// first erase; how the cycle ends is its outcome. `hidden_only` says that all
+/// the cycle erases is what was already hidden. An error means that nothing may
+/// be erased.
+pub async fn sweep_intent(
+    state: &AppState,
+    cycle: &CycleRow,
+    hidden_only: bool,
+) -> anyhow::Result<()> {
+    let mut conn = state.db.pool.acquire().await?;
+    if swept(&mut conn, &cycle.id).await? {
+        return Ok(());
+    }
+    drop(conn);
+    let mut entry = system(state, "gc.deleted", &cycle.repository_id).await?;
+    entry.outcome = Outcome::Running;
+    entry.follow = Some(Follow {
+        kind: "gc".into(),
+        id: cycle.id.clone(),
+    });
+    let details = &mut entry.details;
+    details.insert("origin".into(), cycle.origin.as_str().into());
+    details.insert("started_by".into(), cycle.started_by.as_str().into());
+    if hidden_only {
+        details.insert("hidden_only".into(), true.into());
+    }
+    let mut tx = state.db.begin_write().await?;
+    // the head first: a second writer waits here and then finds the record
+    sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
+        .execute(&mut *tx)
+        .await?;
+    if !swept(&mut tx, &cycle.id).await? {
+        log::append(&mut tx, entry).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+async fn swept(conn: &mut AnyConnection, cycle_id: &str) -> sqlx::Result<bool> {
+    let row = sqlx::query(
+        "SELECT seq FROM audit_events WHERE kind = 'event' AND action = 'gc.deleted' \
+         AND follow_id = $1",
+    )
+    .bind(cycle_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.is_some())
 }
 
 /// Moves snapshots out of `uncertain` on the storage's own answer: `deleted`
