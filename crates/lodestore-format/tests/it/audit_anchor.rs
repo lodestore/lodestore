@@ -362,6 +362,12 @@ async fn a_store_without_version_listing_is_recognised() {
             "<Error><Code>AccessDenied</Code></Error>",
             Versions::Refused,
         ),
+        // A listing that lacks even what is there.
+        (
+            200,
+            "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+            Versions::Unsupported,
+        ),
     ] {
         let set = through(status, body).await.unwrap();
         assert_eq!((set.versions, set.live), (versions, vec![a]), "{status}");

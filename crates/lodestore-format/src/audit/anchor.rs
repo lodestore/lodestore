@@ -183,9 +183,10 @@ pub async fn read_anchors(
             ControlFlow::Continue(())
         })
         .await?;
-    let mut hidden = HashSet::new();
+    let (mut hidden, mut listed) = (HashSet::new(), false);
     let earlier = store
         .scan_audit_names(NameView::Versions, limit, progress, |name| {
+            listed = true;
             if let Some(anchor) = Anchor::open(k_srv, repo_id, name.key) {
                 // An anchor written between the two listings is current, not hidden.
                 match name.current {
@@ -202,7 +203,12 @@ pub async fn read_anchors(
     set.hidden = hidden.into_iter().collect();
     set.hidden.sort_unstable();
     set.newer = scan.newer;
-    set.versions = earlier.versions;
+    // A listing of versions without even the anchors that are there tells nothing
+    // of the deleted ones.
+    set.versions = match earlier.versions {
+        Versions::Read if !listed && !set.live.is_empty() => Versions::Unsupported,
+        versions => versions,
+    };
     set.truncated = scan.truncated || earlier.truncated;
     Ok(set)
 }
