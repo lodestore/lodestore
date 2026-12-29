@@ -203,6 +203,15 @@ fn remote_location(url: &str) -> Result<RepoLocation> {
     Ok(location)
 }
 
+/// The location to show for `url` once it has opened: a remote one without
+/// anything a mistake may have put next to it.
+pub fn shown_location(url: &str) -> Result<String> {
+    match is_remote_scheme(url) {
+        true => Ok(remote_location(url)?.display()),
+        false => Ok(url.to_string()),
+    }
+}
+
 pub fn open_store(url: &str) -> Result<Store> {
     if is_remote_scheme(url) {
         // The URL is not echoed here: a mistake in it may sit next to a secret.

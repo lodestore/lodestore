@@ -43,7 +43,11 @@ struct Slot {
     alive: Option<i64>,
     placed: Option<i64>,
     looked: Option<i64>,
+    /// An attempt of this process has been answered.
+    answered: bool,
     failures: u32,
+    /// Every attempt that failed, ever.
+    breaks: u64,
     retry: i64,
     error: Option<String>,
     /// The head no name could be made for: a new one ends the pause.
@@ -73,6 +77,12 @@ pub struct Status {
     pub error: Option<String>,
     /// The repository has not answered for longer than a record may wait.
     pub behind: bool,
+    /// How long ago it last answered; none before the first pass of this
+    /// process.
+    pub quiet_ms: Option<i64>,
+    /// If the last attempt was answered, how many have failed until then: the
+    /// same number later says that none has failed in between.
+    pub reached: Option<u64>,
 }
 
 impl Anchors {
@@ -90,6 +100,7 @@ impl Anchors {
     pub(super) fn reset(&self, id: &str) {
         if let Some(slot) = self.slots().get_mut(id) {
             (slot.placed, slot.looked, slot.alive, slot.missing) = (None, None, None, None);
+            slot.answered = false;
             (slot.failures, slot.retry, slot.error, slot.unnamed) = (0, 0, None, None);
         }
     }
@@ -116,6 +127,12 @@ pub fn status(state: &AppState, id: &str) -> Status {
         behind: slot
             .and_then(|s| s.alive)
             .is_some_and(|alive| mono.saturating_sub(alive) > grace),
+        quiet_ms: slot
+            .and_then(|s| s.alive)
+            .map(|alive| mono.saturating_sub(alive)),
+        reached: slot
+            .filter(|s| s.answered && s.failures == 0)
+            .map(|s| s.breaks),
     }
 }
 
@@ -266,6 +283,7 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
                     state.audit.want_check();
                 }
                 (slot.alive, slot.looked) = (Some(mono), Some(mono));
+                slot.answered = true;
                 if let Some(anchor) = placed {
                     (slot.placed, slot.missing) = (Some(mono), None);
                     let put = &state.audit.anchors.put;
@@ -281,6 +299,7 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
             }
             Err(failed) => {
                 slot.failures = slot.failures.saturating_add(1);
+                slot.breaks = slot.breaks.saturating_add(1);
                 let minutes = 5i64 << slot.failures.saturating_sub(1).min(4);
                 slot.retry = mono.saturating_add(minutes.min(60) * MINUTE_MS);
                 let (error, unnamed) = match failed {

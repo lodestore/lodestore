@@ -175,7 +175,7 @@ fn deploy_files_rules_structure() {
     );
 
     let rules = rules_of(&document);
-    assert_eq!(rules.len(), 20);
+    assert_eq!(rules.len(), 22);
     for (kind, severity) in [
         (AlertType::BackupFailed, "critical"),
         (AlertType::NoRecentBackup, "warning"),
@@ -197,6 +197,8 @@ fn deploy_files_rules_structure() {
         (AlertType::PgWalSize, "warning"),
         (AlertType::WalChainGap, "warning"),
         (AlertType::WalArchiveConflict, "warning"),
+        (AlertType::AuditLogMismatch, "critical"),
+        (AlertType::AuditLogUnconfirmed, "warning"),
     ] {
         let name = alertname(kind);
         let rule = rules

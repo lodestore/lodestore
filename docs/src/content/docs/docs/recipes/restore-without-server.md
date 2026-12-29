@@ -131,6 +131,10 @@ A container snapshot restores like any snapshot: `lode restore ID --target DIR` 
 
 A recovery key that does not parse or fails its checksum makes `lode` exit with code 12.
 
+## Check a saved audit log
+
+An export of the server's audit log that you saved can be checked without the server too: `lode audit verify audit.jsonl` reads the anchors the server left in the bucket. The key `lode` uses needs to list objects under `locks/`, and on S3 their versions (`s3:ListBucketVersions`). Keep the address of the bucket with the recovery key, and see [Checking an export of the audit log](/docs/reference/cli/#checking-an-export-of-the-audit-log).
+
 ## After the restore
 
 Check the result before you declare it good: compare a few files, or run with `--verify`.

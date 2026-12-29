@@ -1,7 +1,9 @@
+use lodestore_format::store::probe::is_invisible_format;
 use lodestore_policy::jiff::Timestamp;
 
 use super::evaluate::Candidate;
 use super::model::{AlertType, CertKind};
+use crate::audit::integrity::{AuditIntegrity, IntegrityProblem, IntegrityStore};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -27,6 +29,8 @@ pub fn alertname(kind: AlertType) -> &'static str {
         AlertType::PgWalSize => "LodestorePgWalSize",
         AlertType::WalChainGap => "LodestoreWalChainGap",
         AlertType::WalArchiveConflict => "LodestoreWalArchiveConflict",
+        AlertType::AuditLogMismatch => "LodestoreAuditLogMismatch",
+        AlertType::AuditLogUnconfirmed => "LodestoreAuditLogUnconfirmed",
     }
 }
 
@@ -147,6 +151,11 @@ pub fn title(c: &Candidate, now_ms: i64) -> String {
                 format!("{name} expires in {days} {}", plural(days, "day"))
             }
         }
+        AlertType::AuditLogMismatch => "The audit log does not match its anchors".to_string(),
+        AlertType::AuditLogUnconfirmed => match c.repository_name.as_deref() {
+            Some(name) => plain(&format!("The audit log is not confirmed: {name}")),
+            None => "The audit log is not confirmed".to_string(),
+        },
     }
 }
 
@@ -347,7 +356,215 @@ pub fn detail(c: &Candidate) -> String {
             _ if c.agent_online => "Renews automatically while the agent is online.".to_string(),
             _ => "The agent is offline and cannot renew it.".to_string(),
         },
+        AlertType::AuditLogMismatch | AlertType::AuditLogUnconfirmed => {
+            c.facts.text.clone().unwrap_or_default()
+        }
     }
+}
+
+/// The most problems of the audit log one alert spells out.
+const SHOWN_PROBLEMS: usize = 5;
+/// The most characters of a store's own error one alert repeats.
+const SHOWN_ERROR: usize = 300;
+const BLOCKED: &str = " Nothing is deleted from the audit log until this is fixed.";
+
+/// A text with names, addresses and reasons in it, without the characters that
+/// would move or hide the rest of it.
+pub(crate) fn plain(text: &str) -> String {
+    let hidden = |c: char| c.is_control() || is_invisible_format(c);
+    text.chars()
+        .map(|c| if hidden(c) { ' ' } else { c })
+        .collect()
+}
+
+/// What an alert says of a log that does not match its anchors.
+pub fn audit_mismatch(log: &AuditIntegrity) -> String {
+    let mut said = Vec::new();
+    if log.overflow {
+        said.push(
+            "More than 100,000 breaks were found. They can't be acknowledged, so nothing is \
+             deleted from the audit log."
+                .to_string(),
+        );
+    }
+    if log.problems.len() > 1 {
+        said.push(format!("{} problems found.", log.problems.len()));
+    }
+    for problem in log.problems.iter().take(SHOWN_PROBLEMS) {
+        let store = log
+            .stores
+            .iter()
+            .find(|s| Some(&s.id) == problem.store.as_ref());
+        said.push(audit_problem(problem, store.map(|s| s.name.as_str())));
+    }
+    if let Some(more @ 1..) = log.problems.len().checked_sub(SHOWN_PROBLEMS) {
+        said.push(format!("And {more} more."));
+    }
+    if !log.overflow {
+        said.push(
+            "Look at it on the Audit log page and acknowledge the gap. New actions are still \
+             recorded."
+                .to_string(),
+        );
+    }
+    plain(&said.join(" "))
+}
+
+fn audit_problem(p: &IntegrityProblem, store: Option<&str>) -> String {
+    let repo = store.unwrap_or("A repository");
+    let (from, to) = (p.from, p.to);
+    let anchored = store.zip(p.anchor);
+    let shown_by = anchored.map_or_else(String::new, |(store, record)| {
+        format!(" The anchor of record {record} in {store} shows it.")
+    });
+    let mut said = match p.kind.as_str() {
+        "missing" => {
+            let lost = match p.count {
+                Some(1) => "1 record is missing.".to_string(),
+                Some(count) => format!("{count} records are missing."),
+                None => "Records are missing.".to_string(),
+            };
+            let written = anchored.zip(p.to_at).map_or_else(
+                || shown_by.clone(),
+                |((store, record), at)| {
+                    format!(
+                        " The anchor written to {store} at {} covers record {record}.",
+                        utc(at)
+                    )
+                },
+            );
+            format!(
+                "{lost}{written} If you restored the server database from a backup, this is \
+                 expected. If not, someone with access to the database removed records."
+            )
+        }
+        "changed" if from == to => format!("Record {from} was changed.{shown_by}"),
+        "changed" => format!("Records {from} to {to} were changed.{shown_by}"),
+        "columns" => {
+            let lead = "The list doesn't match the records.";
+            let count = p.count.unwrap_or(0);
+            match p.records.as_slice() {
+                [n, m, ..] if count > 2 => format!(
+                    "{lead} Records {n}, {m} and {} more are shown differently from what was \
+                     recorded, or lost their seal.",
+                    count - 2
+                ),
+                [n, m] => format!(
+                    "{lead} Records {n} and {m} are shown differently from what was recorded, or \
+                     lost their seal."
+                ),
+                _ => format!(
+                    "{lead} Record {from} is shown differently from what was recorded, or lost its \
+                     seal."
+                ),
+            }
+        }
+        "other_log" => format!(
+            "Another log was here before. {repo} holds anchors of an earlier log, up to record \
+             {to}. If you installed this server again or two servers share the bucket, this is \
+             expected. If not, someone replaced the database."
+        ),
+        "anchor_gone" => {
+            format!("An anchor is missing. The anchor for record {from} is gone from {repo}.")
+        }
+        other => format!("{other}: records {from} to {to}."),
+    };
+    if p.other_server {
+        said.push_str(" Another copy of this server writes to this bucket.");
+    }
+    said
+}
+
+/// What an alert says of a repository that changed or does not confirm the log.
+/// `silent` is one that has not answered for too long.
+pub fn audit_store(store: &IntegrityStore, silent: bool, blocked: bool) -> String {
+    let name = &store.name;
+    let error = store.detail.as_deref().map_or_else(String::new, |detail| {
+        let cut: String = detail.chars().take(SHOWN_ERROR).collect();
+        format!(" {}.", cut.trim_end_matches('.'))
+    });
+    let mut said = match (store.change.as_deref(), store.state.as_deref()) {
+        (Some(change), _) => {
+            let what = match change {
+                "moved" => format!(
+                    "{name} moved to another address: the log knows it at {}, and the database now \
+                     says {}.",
+                    store.old_address.as_deref().unwrap_or("its old one"),
+                    store.address.as_deref().unwrap_or("another one"),
+                ),
+                "contents" | "key" => {
+                    format!("{name} holds another key or other contents than before.")
+                }
+                "missing" => format!("{name} is no longer connected."),
+                "unknown" => format!("{name} was added outside Lodestore."),
+                _ => format!("The server does not know what {name} was before."),
+            };
+            let buttons = if store.can_accept || change == "moved" {
+                "\"Accept this address\" or \"Stop using it\""
+            } else {
+                "\"Stop using it\""
+            };
+            format!("{what} Find out who did this, then choose {buttons} on the Audit log page.")
+        }
+        (None, Some("crowded")) => format!(
+            "{name} holds too many objects under locks/audit-v1- to read them all. Revoke the key \
+             of the host that writes them, or connect another repository and stop using this one \
+             for the audit log."
+        ),
+        (None, Some("newer_version")) => format!(
+            "The anchors in {name} were made by a newer version of Lodestore. Update this server."
+        ),
+        (None, _) if silent => {
+            let since = store.since.map_or_else(
+                || "for more than 12 hours".to_string(),
+                |at| format!("since {}", utc(at)),
+            );
+            format!(
+                "{name} has not taken or shown an anchor of the log {since}.{error} Check that the \
+                 server can reach it and write to it."
+            )
+        }
+        (None, Some("partial")) => {
+            let fix = match store.versions.as_deref() {
+                Some("refused") => " Allow the server to list versions (s3:ListBucketVersions).",
+                _ => "",
+            };
+            format!("{name} did not return every anchor.{error}{fix}")
+        }
+        (None, Some("unreachable")) => format!(
+            "The anchors in {name} could not be read.{error} Check that the server can reach it \
+             and list it."
+        ),
+        (None, _) => format!("No recent anchor of the log was read from {name}.{error}"),
+    };
+    if blocked {
+        said.push_str(BLOCKED);
+    }
+    plain(&said)
+}
+
+/// What an alert says when the server itself keeps the log from being confirmed.
+pub fn audit_server(log: &AuditIntegrity, lost: bool, blocked: bool) -> String {
+    let stalled = log.reasons.iter().any(|r| r == "check_stalled");
+    let mut said = if lost {
+        "The server lost its list of repositories. On the Audit log page, accept each one or stop \
+         using it for the audit log."
+            .to_string()
+    } else if stalled {
+        let last = log.checked_at.map_or_else(
+            || "No check of the audit log has finished since the server started.".to_string(),
+            |at| format!("The last check of the audit log finished {}.", utc(at)),
+        );
+        format!("{last} Look for errors of the check in the server log, then restart the server.")
+    } else {
+        "The check of the audit log could not finish twice in a row. Look for its error in the \
+         server log."
+            .to_string()
+    };
+    if blocked {
+        said.push_str(BLOCKED);
+    }
+    said
 }
 
 fn level_label(level: Option<&str>) -> &'static str {
@@ -788,5 +1005,125 @@ mod tests {
             title(&grpc, NOW),
             "Server gRPC certificate expires in 1 day"
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::audit::integrity::IntegrityOutcome;
+
+    fn problem(kind: &str, from: i64, to: i64) -> IntegrityProblem {
+        IntegrityProblem {
+            id: "p".into(),
+            kind: kind.into(),
+            from,
+            to,
+            from_at: None,
+            to_at: None,
+            count: None,
+            records: Vec::new(),
+            store: Some("s".into()),
+            anchor: None,
+            other_server: false,
+        }
+    }
+
+    fn store(change: Option<&str>) -> IntegrityStore {
+        IntegrityStore {
+            id: "s".into(),
+            name: "off\u{202e}site".into(),
+            state: Some("partial".into()),
+            change: change.map(Into::into),
+            can_accept: false,
+            since: None,
+            detail: Some("Versions could not be listed.".into()),
+            anchor_at: None,
+            anchor_record: None,
+            object_lock: "off".into(),
+            versions: Some("refused".into()),
+            hidden: 0,
+            rejected: 0,
+            newer: false,
+            strangers: 0,
+            old_address: None,
+            address: None,
+            decision: None,
+        }
+    }
+
+    fn log(problems: Vec<IntegrityProblem>, overflow: bool) -> AuditIntegrity {
+        AuditIntegrity {
+            outcome: IntegrityOutcome::Mismatch,
+            reasons: Vec::new(),
+            checked_at: None,
+            next_at: None,
+            running: false,
+            records: 0,
+            confirmed_to: 0,
+            unanchored_since: None,
+            problems,
+            more: false,
+            overflow,
+            acknowledged: Vec::new(),
+            stores: vec![store(None)],
+        }
+    }
+
+    #[test]
+    fn each_problem_of_the_log_has_its_sentence() {
+        let cases = [
+            ("changed", 4, 4, "Record 4 was changed."),
+            ("changed", 4, 9, "Records 4 to 9 were changed."),
+            ("columns", 4, 4, "Record 4 is shown differently"),
+            (
+                "other_log",
+                1,
+                7,
+                "Another log was here before. off site holds",
+            ),
+            (
+                "anchor_gone",
+                4,
+                4,
+                "The anchor for record 4 is gone from off site.",
+            ),
+        ];
+        for (kind, from, to, said) in cases {
+            let text = audit_mismatch(&log(vec![problem(kind, from, to)], false));
+            assert!(text.contains(said), "{text}");
+            assert!(!text.contains("backup"), "{text}");
+        }
+        let mut other = problem("changed", 4, 4);
+        other.other_server = true;
+        let text = audit_mismatch(&log(vec![other], false));
+        assert!(text.contains("Another copy of this server writes to this bucket."));
+        // Breaks past what a check holds are told with nothing else left to show.
+        let text = audit_mismatch(&log(Vec::new(), true));
+        assert!(
+            text.starts_with("More than 100,000 breaks were found."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn each_change_of_a_repository_has_its_sentence() {
+        let cases = [
+            (
+                "contents",
+                "holds another key or other contents than before.",
+            ),
+            ("key", "holds another key or other contents than before."),
+            ("missing", "is no longer connected."),
+            ("unknown", "was added outside Lodestore."),
+        ];
+        for (change, said) in cases {
+            let text = audit_store(&store(Some(change)), false, true);
+            assert!(text.starts_with(&format!("off site {said}")), "{text}");
+            assert!(text.ends_with(BLOCKED), "{text}");
+        }
+        let text = audit_store(&store(None), false, false);
+        assert!(text.contains("s3:ListBucketVersions"), "{text}");
+        assert!(!text.contains(BLOCKED), "{text}");
     }
 }

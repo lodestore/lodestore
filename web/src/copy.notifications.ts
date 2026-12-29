@@ -30,6 +30,8 @@ export const notifications = {
 		pg_wal_size: "pg_wal running out of space",
 		wal_chain_gap: "WAL chain gap",
 		wal_archive_conflict: "WAL archive conflict",
+		audit_log_mismatch: "Audit log mismatch",
+		audit_log_unconfirmed: "Audit log not confirmed",
 	},
 	kinds: {
 		telegram: "Telegram",

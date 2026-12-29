@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Context;
 use sqlx::{Any, Row, Transaction};
 
-use super::evaluate::{Candidate, PLUGIN_KEY};
+use super::evaluate::{AUDIT_KEY, Candidate, PLUGIN_KEY};
 use super::model::REMINDER_EVERY;
 use super::{silences, text};
 use crate::state::AppState;
@@ -28,6 +28,10 @@ pub struct Unknown {
     pub policies: HashSet<String>,
     /// Proxmox clusters and nodes whose plugin state was read this tick.
     pub plugin_scopes: HashSet<String>,
+    /// Nothing of the audit log was read this tick.
+    pub audit_unread: bool,
+    /// The alerts of the audit log that nothing read this tick shows to be over.
+    pub audit: HashSet<String>,
 }
 
 impl Unknown {
@@ -38,6 +42,8 @@ impl Unknown {
                 .strip_prefix(PLUGIN_KEY)
                 .and_then(|rest| rest.rsplit_once(':'))
                 .is_some_and(|(scope, _)| !self.plugin_scopes.contains(scope))
+            || self.audit.contains(key)
+            || (self.audit_unread && key.starts_with(AUDIT_KEY))
     }
 }
 
@@ -198,7 +204,16 @@ mod tests {
             server_cert: true,
             policies: HashSet::from(["daily".to_string()]),
             plugin_scopes: HashSet::from(["c1".to_string()]),
+            audit_unread: false,
+            audit: HashSet::from(["audit_log_mismatch:server".to_string()]),
         };
+        assert!(unknown.covers("audit_log_mismatch:server", None));
+        assert!(!unknown.covers("audit_log_unconfirmed:server", None));
+        let unread = Unknown {
+            audit_unread: true,
+            ..Unknown::default()
+        };
+        assert!(unread.covers("audit_log_unconfirmed:r1", None));
         assert!(unknown.covers(GRPC_CERT_KEY, None));
         assert!(!unknown.covers("certificate_expiring:agent:h1", None));
         assert!(unknown.covers("backup_failed:h1:daily", Some("daily")));

@@ -30,6 +30,8 @@ export const ALL_TYPES: ChannelDto["alert_types"] = [
 	"pg_wal_size",
 	"wal_chain_gap",
 	"wal_archive_conflict",
+	"audit_log_mismatch",
+	"audit_log_unconfirmed",
 ];
 
 export const channel = (

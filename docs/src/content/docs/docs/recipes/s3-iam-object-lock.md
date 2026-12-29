@@ -142,6 +142,8 @@ and, on a bucket with Object Lock, `s3:GetObjectRetention`, `s3:GetObjectLegalHo
 
 Keep this key off the backed-up hosts. Only the server uses it. [Cleanup](/docs/guides/gc/#server-key) explains what each right is for.
 
+The [audit log](/docs/security/threat-model/#audit-log) needs no right beyond these. The server writes its anchors as empty objects `locks/audit-v1-…`, about 1,100 per repository in the first year, and removes the ones it no longer needs. Without `s3:ListBucketVersions`, neither the server nor `lode audit verify` confirms the log, and the server deletes no record of it. Under Object Lock a removed anchor is only hidden by a delete marker and stays until its term ends.
+
 ## Turn on Object Lock
 
 In COMPLIANCE mode, Object Lock makes S3 refuse to delete or overwrite an object version until its retention period ends, whoever asks. In GOVERNANCE mode, a user with the `s3:BypassGovernanceRetention` right can still delete it. With either mode, even a stolen server key, or a stolen agent key on MinIO, cannot destroy backups that are still inside the period, as long as the key has no bypass right, which the policies on this page do not grant.

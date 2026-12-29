@@ -11685,7 +11685,9 @@
           "wal_archive_failing",
           "pg_wal_size",
           "wal_chain_gap",
-          "wal_archive_conflict"
+          "wal_archive_conflict",
+          "audit_log_mismatch",
+          "audit_log_unconfirmed"
         ]
       },
       "Alerts": {

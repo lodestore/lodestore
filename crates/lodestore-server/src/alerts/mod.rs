@@ -51,8 +51,30 @@ pub async fn tick(state: &AppState, now_ms: i64) -> anyhow::Result<reconcile::Re
         server_cert: inputs.server_cert.is_none(),
         policies: inputs.unreadable_policies.iter().cloned().collect(),
         plugin_scopes: inputs.plugin_scopes.clone(),
+        audit_unread: inputs.audit.is_none(),
+        audit: inputs
+            .audit
+            .as_ref()
+            .map(evaluate::audit_held)
+            .unwrap_or_default(),
     };
     reconcile::reconcile(state, candidates, &unknown, now_ms).await
+}
+
+/// Puts who closed an alert of the audit log, and why, into it, for the
+/// notification that closes it. The decision stands whether this works or not.
+pub async fn closed_by(state: &AppState, key: &str, detail: &str) {
+    let result = sqlx::query(
+        "UPDATE alerts SET detail = $1, updated_at = $2 WHERE key = $3 AND state = 'firing'",
+    )
+    .bind(text::plain(detail))
+    .bind(now_ms())
+    .bind(key)
+    .execute(&state.db.pool)
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, key, "naming who closed an alert of the audit log failed");
+    }
 }
 
 pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()> {

@@ -126,6 +126,13 @@ pub fn error_line(exit_code: u8, message: &str) -> String {
     line("error", ErrorBody { exit_code, message })
 }
 
+/// Text for a terminal, its control characters replaced.
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 /// A path as a JSON string when its bytes are UTF-8, else `{"b64": "<bytes>"}`.
 pub struct JsonPath<'a>(pub &'a [u8]);
 

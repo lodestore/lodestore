@@ -16,6 +16,9 @@ pub const OFFLINE_AFTER_CEILING: Duration = Duration::from_secs(30 * 24 * 3600);
 pub const CERT_DAYS_DEFAULT: u32 = 14;
 pub const CERT_DAYS_MAX: u32 = 60;
 pub const REMINDER_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How long a repository may go without answering for an anchor of the audit log
+/// before that is told.
+pub const UNCONFIRMED_AFTER: Duration = Duration::from_secs(12 * 3600);
 
 pub const WAL_ARCHIVE_FAILING_DEFAULT: Duration = Duration::from_secs(900);
 pub const WAL_ARCHIVE_FAILING_FLOOR: Duration = Duration::from_secs(60);
@@ -178,6 +181,8 @@ pub enum AlertType {
     PgWalSize,
     WalChainGap,
     WalArchiveConflict,
+    AuditLogMismatch,
+    AuditLogUnconfirmed,
 }
 
 impl AlertType {
@@ -203,6 +208,8 @@ impl AlertType {
             AlertType::PgWalSize => "pg_wal_size",
             AlertType::WalChainGap => "wal_chain_gap",
             AlertType::WalArchiveConflict => "wal_archive_conflict",
+            AlertType::AuditLogMismatch => "audit_log_mismatch",
+            AlertType::AuditLogUnconfirmed => "audit_log_unconfirmed",
         }
     }
 
@@ -228,6 +235,8 @@ impl AlertType {
             "pg_wal_size" => AlertType::PgWalSize,
             "wal_chain_gap" => AlertType::WalChainGap,
             "wal_archive_conflict" => AlertType::WalArchiveConflict,
+            "audit_log_mismatch" => AlertType::AuditLogMismatch,
+            "audit_log_unconfirmed" => AlertType::AuditLogUnconfirmed,
             _ => return None,
         })
     }
@@ -307,6 +316,9 @@ impl CertKind {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AlertFacts {
+    /// The text of an alert of the audit log, made where the check's result is at hand.
+    #[serde(skip)]
+    pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

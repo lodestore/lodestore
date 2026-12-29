@@ -131,21 +131,34 @@ These routes take a session or a token with `audit:read`, which of the roles onl
 | `GET /api/v1/audit/records` | The events, newest first, 50 to a `page`, each with the outcome known by now; `total` counts the events that match, `period_records` every record of the period, and `started_at` is when the log began. |
 | `GET /api/v1/audit/actors` | Who the log names, at most 500, by name: `kind`, `id`, `name`. |
 | `GET /api/v1/audit/export` | The log as a file, see below. |
-| `GET /api/v1/audit/retention` | `days` (`null` when the record that sets it can't be verified), `problem` (why nothing is deleted), `oldest_at`, `records`, `started_at`. |
+| `GET /api/v1/audit/retention` | `days` (`null` when the record that sets it can't be verified), `problem` (why nothing is deleted: the list of repositories was lost, no repository with a key that opens is connected, the log does not match its anchors or itself, has more than 100,000 breaks, has not been checked since the server started or is not confirmed by the latest check, the record of the period can't be verified, there is no room to keep an acknowledgement, or the last pass failed), `oldest_at`, `records`, `started_at`. |
 | `GET /api/v1/audit/retention/preview?days=90` | `records` that this period would delete and the time `before` which they are. |
-| `PUT /api/v1/audit/retention` with `{"days": 400}` | `204`. A session with `settings:write` and the CSRF token, not a token. From 90 to 3650, else `422`; a shorter period, or any while the current one is unknown, needs [the password entered again](#entering-the-password-again). `409` `repository_required` when no repository is connected. Setting the period again resumes the deletion only if the record of the period was all that could not be verified, not if the start of the log can no longer be [accounted for](/docs/adr/0011-audit-log/#retention). |
+| `PUT /api/v1/audit/retention` with `{"days": 400}` | `204`. A session with `settings:write` and the CSRF token, not a token. From 90 to 3650, else `422`; a shorter period, or any while the current one is unknown, needs [the password entered again](#entering-the-password-again). `409` `repository_required` when no repository is connected. Where the start of the log can no longer be [accounted for](/docs/adr/0011-audit-log/#retention), acknowledge that problem first and then set the period. |
 
 **Filters.** The list and the filtered export take `q` (a text in the actor, address, action, object, code, changes or details, ignoring case), `actor` (the exact id), `group` (`restores`, `deletions`, `policies`, `users`, `hosts`, `repositories`, `settings`, `jobs`, `sign_ins` or `downloads`), `outcome` (`started`, `running`, `done`, `refused`, `failed` or `unknown`), `object_kind`, `object_id`, and `from` and `to` in milliseconds since the Unix epoch, the period `[from, to)`.
 
 **Export.** `GET /api/v1/audit/export` answers with a file and records who asked, for what and how many records.
 
 - `scope=all` (the default), `format=jsonl`: every record of the period `from`, `to`, with its hash, and the neighbours of the period. The other filters answer `422`.
-- `after=N`, instead of a period: every record after number `N`.
+- `after=N`, instead of a period: every record after number `N`. Where record `N` is gone, the file starts at the last record before it, or at the start of the log, and `after` in its header says so.
 - `scope=filtered`, `format=jsonl` or `csv`: the events that the filters select. This file has no hashes and cannot be checked.
 
-The form of the first two and the rules that tell a complete file from a cut one are in [ADR 0011](/docs/adr/0011-audit-log/#export). There is no command that checks a file yet. A full export (`scope=all`) that ends early, for example because records expired while it was being read, is an error of the transfer: ask again. A filtered export can miss rows that expire while it runs, without an error.
+The form of the first two and the rules that tell a complete file from a cut one are in [ADR 0011](/docs/adr/0011-audit-log/#export). [`lode audit verify`](/docs/reference/cli/#checking-an-export-of-the-audit-log) checks such a file against the anchors in a repository. The end of a period file may be moved forward, at most 10,000 records, to a record that an anchor signs. A full export (`scope=all`) that ends early is an error of the transfer: records expired while it was being read, and asking again helps, or records are missing and nobody acknowledged the gap, see below. A filtered export can miss rows that expire while it runs, without an error.
 
 **Other codes.** An action that changes something, an export included, can answer `503` `audit_unavailable` (the server could not record it, so it did not start; `action` names it) and, for a token or a user who is not an `admin`, `429` `rate_limited` with `Retry-After`, see [the limits](/docs/security/threat-model/#audit-log).
+
+### Checking the log
+
+The server checks the log against its [anchors](/docs/security/threat-model/#audit-log) by itself; these routes show the result and decide about it. The three `POST` routes take a session with `settings:write` and the CSRF token, not a token; the last two need [the password entered again](#entering-the-password-again).
+
+| Request | Answer |
+| --- | --- |
+| `GET /api/v1/audit/integrity` | `outcome` (`ok`, `acknowledged`, `unconfirmed`, `mismatch`, or `not_checked` before the first check ends), `reasons`, `checked_at`, `next_at`, `running`, `records`, `confirmed_to`, `unanchored_since`, `problems`, `more`, `overflow`, `acknowledged` and `stores`, one for each repository, with its `state`, `change`, `can_accept`, `since`, `detail`, `anchor_at`, `anchor_record`, `object_lock`, `versions`, `hidden`, `rejected`, `newer`, `strangers`, `old_address`, `address` and the latest `decision`. |
+| `POST /api/v1/audit/integrity/check` | `202`: a check runs or is about to. |
+| `POST /api/v1/audit/integrity/acknowledge` with `{"problems": ["<id>"], "reason": "..."}` | `200` with the new result. `problems` are the ids of all problems of the latest check. `409` `integrity_changed` if they are not, or the log changed since; `409` `repository_required` without a key to seal with; `422` without a reason of up to 500 characters, or for a row that has to be removed by hand. |
+| `POST /api/v1/audit/integrity/stores` with `{"store": "<id>", "use": true, "reason": "...", "address": "..."}` | `200`. `use` accepts a repository that changed as it is now, or stops using it for the audit log; `address` is the new one as the result shows it. `404` for an unknown repository, `409` `integrity_changed` if it changed again, `422` `repository_unavailable` if it can't be accepted. |
+
+The codes of `reasons`, set when the outcome is `unconfirmed`: `no_repository`, `no_anchors`, `unreachable`, `partial`, `crowded`, `behind`, `newer_version`, `store_changed`, `check_stalled`, `check_failed`. The `state` of a repository is `confirmed`, `not_used`, `store_changed`, `unreachable`, `partial`, `crowded`, `behind`, `newer_version` or `no_anchors`; the `change` of a changed one is `moved`, `contents`, `key`, `missing`, `unknown` or `lost`. What to do about each is in [the alerts guide](/docs/guides/alerts/#what-to-do-when-the-log-is-not-confirmed).
 
 ### Fetching the log into another system
 
@@ -157,7 +170,7 @@ curl -fsS -H "Authorization: Bearer $LODESTORE_TOKEN" \
   -o audit.jsonl "https://lodestore.example.com/api/v1/audit/export?after=$AFTER"
 ```
 
-The next `after` is `last` of the header; if `last` is `null`, keep the previous one. Keep with that number the `hash` of its line: unless that record has expired since, it is the first line of the next file, so another hash there means that the database of the server was restored from a copy or rewritten. Fetch hourly or less often: every fetch writes two records.
+The next `after` is `last` of the header; if `last` is `null`, keep the previous one. Keep with that number the `hash` of its line: unless that record is gone since, it is the first line of the next file, so another hash there means that the database of the server was restored from a copy or rewritten. Fetch hourly or less often: every fetch writes two records.
 
 ## Directory tree limit
 

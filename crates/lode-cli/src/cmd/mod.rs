@@ -1,4 +1,5 @@
 mod apply;
+mod audit;
 mod backup;
 mod backup_agent;
 mod check;
@@ -26,7 +27,7 @@ use lodestore_format::snapshot::SnapshotEntry;
 use lodestore_format::source::SourceKey;
 use lodestore_format::store::Store;
 
-use crate::cli::{Cli, Command, UsageError};
+use crate::cli::{AuditCommand, Cli, Command, UsageError};
 use crate::client::Client;
 use crate::open::{ShardCache, resolve_repository};
 use crate::output::{Output, warn_latest};
@@ -109,6 +110,9 @@ pub fn run(cli: Cli) -> Result<u8> {
                 .await
                 .map(|()| 0),
             Command::Check(args) => check::run(&url, &secret, out, args).await,
+            Command::Audit {
+                command: AuditCommand::Verify { file },
+            } => audit::verify(&url, &secret, out, &file).await,
             Command::Dump {
                 snapshot,
                 host,

@@ -1465,6 +1465,8 @@ pub struct Checked {
     pub report: Report,
     /// The end of the period, else the time of the last line.
     pub at: i64,
+    /// The time of the first line.
+    pub first_at: i64,
 }
 
 impl Checked {
@@ -1574,6 +1576,7 @@ pub fn verify_export(
     // The numbers of the first and the last line, the time of the last one and
     // the numbers inside the period.
     let mut first = None;
+    let mut first_at = 0;
     let mut last: Option<(u64, i64)> = None;
     let mut inside: Option<(u64, u64)> = None;
     while next_line(&mut reader, &mut buffer, MAX_LINE, line + 1)? {
@@ -1588,7 +1591,9 @@ pub fn verify_export(
         }
         let number = i64::try_from(seq).map_err(|_| malformed(line, "not a record number"))?;
         verifier.push(number, &parsed.hash, parsed.record.get(), &parsed.seals);
-        first.get_or_insert(seq);
+        if first.is_none() {
+            (first, first_at) = (Some(seq), at);
+        }
         last = Some((seq, at));
         if header.after.is_none()
             && header.from.is_none_or(|from| at >= from)
@@ -1643,6 +1648,7 @@ pub fn verify_export(
     Ok(Checked {
         report: verifier.finish(None),
         at: header.to.unwrap_or(last_at),
+        first_at,
         header,
     })
 }
