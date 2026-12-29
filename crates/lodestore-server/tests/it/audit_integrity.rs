@@ -2400,6 +2400,42 @@ async fn a_slow_check_delays_nobody() {
     ts.stop().await;
 }
 
+/// The check before has confirmed the log, so nothing but the one under way
+/// keeps retention from deleting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiry_waits_for_the_end_of_a_check() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, _, due) = due(&backend, 5).await;
+        checked(&ts, due).await;
+        let stay = numbers(&ts).await;
+        assert_eq!(stay[0], 1, "[{name}]");
+
+        let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+        let before = ts.state().audit.hooks.listed.load(SeqCst);
+        let state = ts.state().clone();
+        let running = tokio::spawn(async move { integrity::check(&state, due).await });
+        listed_past(&ts, before).await;
+        let state = ts.state().clone();
+        let expiring = tokio::spawn(async move {
+            lodestore_server::audit::retention::expire(&state, due).await
+        });
+        let ended = || async { expiring.is_finished() };
+        let limit = std::time::Duration::from_secs(2);
+        assert!(
+            !crate::common::wait_until(limit, ended).await,
+            "[{name}] retention ran during a check"
+        );
+        assert_eq!(numbers(&ts).await, stay, "[{name}]");
+
+        drop(gate);
+        running.await.unwrap();
+        assert!(!expiring.await.unwrap().unwrap(), "[{name}]");
+        assert_eq!(numbers(&ts).await[0], 6, "[{name}]");
+        ts.stop().await;
+    }
+}
+
 const ACKNOWLEDGE: &str = "/api/v1/audit/integrity/acknowledge";
 const STORES: &str = "/api/v1/audit/integrity/stores";
 /// A row at a number of its own, copied from row `{N}`.
