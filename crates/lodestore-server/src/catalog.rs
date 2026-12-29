@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use lodestore_format::attest::read_attestations_complete;
 use lodestore_format::config::MAX_CONFIG_SIZE;
+use lodestore_format::crypto::BlobId;
 use lodestore_format::index::{hex32, parse_hex32};
 use lodestore_format::keys::{MasterKey, ReadKeys};
 use lodestore_format::pb;
@@ -26,6 +27,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::audit::pass;
 use crate::auth::tokens::{CatalogWrite, ReposRead, Scoped, SnapshotsRead};
 use crate::db::now_ms;
 use crate::error::{ApiError, ErrorBody};
@@ -1165,14 +1167,36 @@ async fn retry_tombstones(
     .bind(cutoff)
     .fetch_all(&state.db.pool)
     .await?;
+    let mut ids = Vec::with_capacity(due.len());
     for row in due {
         let hex: String = row.try_get("id")?;
-        let Some(id) = parse_hex32(&hex).filter(|_| listed.contains(&hex)) else {
-            continue;
-        };
+        if let Some(id) = parse_hex32(&hex).filter(|_| listed.contains(&hex)) {
+            ids.push((hex, id));
+        }
+    }
+    let scope = pass::Scope::retention(repository_id);
+    let retry = delete_tombstoned(state, repository_id, source, ids);
+    pass::run(state, scope, Box::pin(retry)).await
+}
+
+async fn delete_tombstoned(
+    state: &AppState,
+    repository_id: &str,
+    source: &OpenRepository,
+    ids: Vec<(String, BlobId)>,
+) -> anyhow::Result<()> {
+    for (hex, id) in ids {
+        let one = std::slice::from_ref(&hex);
+        if let Err(error) = pass::before_delete(state, repository_id, one).await {
+            // the sync goes on; the next one tries again
+            tracing::warn!(repository = repository_id, error = %format!("{error:#}"), "a denied snapshot delete is not retried");
+            return Ok(());
+        }
+        pass::retried();
         match source.store.delete(&snapshot_object_key(&id)).await {
             Ok(()) | Err(BlobError::NotFound) => {
                 drop_tombstone(state, repository_id, &hex).await?;
+                pass::settled(1, 0);
             }
             Err(BlobError::Denied { message }) => {
                 sqlx::query(
@@ -1185,6 +1209,7 @@ async fn retry_tombstones(
                 .bind(repository_id)
                 .execute(&state.db.pool)
                 .await?;
+                pass::settled(0, 1);
             }
             Err(error) => {
                 tracing::warn!(snapshot = %hex, %error, "retrying a denied snapshot delete failed");

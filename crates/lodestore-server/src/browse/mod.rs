@@ -11,6 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::audit;
 use crate::auth::tokens::{Scoped, SnapshotsDelete, SnapshotsRead};
 use crate::catalog::retention::{ForgetOutcome, forget_snapshot};
 use crate::catalog::wal_retention::{after_base_deleted, base_stream};
@@ -527,8 +528,10 @@ async fn delete_snapshot(
     ) && let Some((host_id, sysid)) = stream
     {
         let state = state.clone();
+        // read here: the draft of the request does not follow into the task
+        let cause = audit::current();
         tokio::spawn(async move {
-            after_base_deleted(&state, &repository_id, &host_id, sysid).await;
+            after_base_deleted(&state, &repository_id, &host_id, sysid, cause).await;
         });
     }
     match outcome {
@@ -537,11 +540,17 @@ async fn delete_snapshot(
             storage_kept: false,
             reason: None,
         })),
-        ForgetOutcome::Blocked { reason } => Ok(Json(DeletedSnapshot {
-            id,
-            storage_kept: true,
-            reason: Some(reason),
-        })),
+        ForgetOutcome::Blocked { reason } => {
+            // the answer is 200, and the snapshot is still in the storage
+            audit::fact("storage_kept", true);
+            audit::fact("reason", reason.as_str());
+            audit::unsure("storage_kept");
+            Ok(Json(DeletedSnapshot {
+                id,
+                storage_kept: true,
+                reason: Some(reason),
+            }))
+        }
         ForgetOutcome::Failed { reason } => Err(ApiError::Backend(format!(
             "the repository storage failed: {reason}"
         ))),

@@ -1,13 +1,20 @@
 use crate::common;
+use crate::snapshot_actions::{insert_snapshot, s3_repository};
+use crate::wal_retention::put_manifest;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use common::{AgentEnv, TestServer, WAIT, backends};
-use lodestore_policy::{BackupPolicy, Retention};
+use common::{AgentEnv, Api, Backend, TestServer, WAIT, backends, seed_agent};
+use lodestore_format::store::{BlobStore, LocalFsStore};
+use lodestore_policy::{BackupPolicy, Retention, parse_yaml};
+use lodestore_server::audit::{pass, worker};
 use lodestore_server::catalog::retention::{after_backup, plan_policy, run_for_pair};
-use lodestore_server::db::now_ms;
+use lodestore_server::catalog::sync_repository;
+use lodestore_server::db::{Dialect, now_ms};
+use lodestore_testkit::minio::MinioServer;
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -663,6 +670,341 @@ async fn retention_postponed_while_times_unconfirmed() {
         .await;
         after_backup(state, job_id).await.unwrap();
         assert_eq!(env.catalog_ids().await.len(), 2, "{name}");
+        env.stop().await;
+    }
+}
+
+/// The records of `action`, oldest first, each with what its outcomes added.
+pub(crate) async fn audited(api: &Api, action: &str) -> Vec<Value> {
+    let response = api.get("/api/v1/audit/records").await;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await.unwrap();
+    let items = page["items"].as_array().unwrap().iter().rev();
+    items
+        .filter(|item| item["action"] == action)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn outcome_of(record: &Value) -> (&str, Option<&str>) {
+    (record["outcome"].as_str().unwrap(), record["code"].as_str())
+}
+
+fn keep_last_one() -> BackupPolicy {
+    parse_yaml(
+        "apiVersion: lodestore.io/v1alpha1\nkind: BackupPolicy\nmetadata:\n  name: inst\n\
+         spec:\n  repository: main\n  selector:\n    matchLabels:\n      env: test\n  \
+         paths:\n    - /data\n  retention:\n    keepLast: 1\n",
+    )
+    .unwrap()
+}
+
+/// Five snapshots of host `h1` by policy `inst`, oldest first, with their manifests in the
+/// directory of the repository.
+async fn five_snapshots(backend: &Backend) -> (TestServer, Api, Vec<String>) {
+    let ts = TestServer::start_with(backend, |c| c.schedule_tick_secs = 0).await;
+    let repo = ts.create_local_repository("main").await;
+    seed_agent(&ts, &repo, "h1", "[]").await;
+    let api = ts.api().await;
+    let mut ids = Vec::new();
+    let manifests = ts.local_repo_root("main").join("snapshots");
+    std::fs::create_dir_all(&manifests).unwrap();
+    for n in 1..=5u32 {
+        let received = i64::from(n) * 1000;
+        let id = insert_snapshot(&ts, n.into(), Some("h1"), "h1", Some("inst"), received).await;
+        std::fs::write(manifests.join(&id), b"manifest").unwrap();
+        ids.push(id);
+    }
+    (ts, api, ids)
+}
+
+async fn forget_old(ts: &TestServer) -> u64 {
+    run_for_pair(ts.state(), &keep_last_one(), "h1", "no-such-job")
+        .await
+        .unwrap()
+        .forgot
+}
+
+async fn execute(ts: &TestServer, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&ts.state().db.pool)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+/// Makes the catalog refuse to drop the row of a snapshot.
+pub(crate) async fn keep_rows(ts: &TestServer) {
+    match ts.state().db.dialect {
+        Dialect::Sqlite => {
+            execute(
+                ts,
+                "CREATE TRIGGER keep_rows BEFORE DELETE ON snapshots \
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+            )
+            .await;
+        }
+        Dialect::Postgres => {
+            execute(
+                ts,
+                "CREATE FUNCTION keep_rows() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+                 CREATE TRIGGER keep_rows BEFORE DELETE ON snapshots \
+                 FOR EACH ROW EXECUTE FUNCTION keep_rows()",
+            )
+            .await;
+        }
+    }
+}
+
+/// A manifest whose delete answers with an error that does not say what happened.
+pub(crate) fn lose_the_answer(manifest: &Path) {
+    std::fs::remove_file(manifest).unwrap();
+    std::fs::create_dir(manifest).unwrap();
+    std::fs::write(manifest.join("x"), b"x").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_leaves_one_record() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, ids) = five_snapshots(&backend).await;
+
+        assert_eq!(forget_old(&ts).await, 3, "[{name}]");
+        assert_eq!(forget_old(&ts).await, 0, "[{name}]");
+
+        let records = audited(&api, "retention.deleted").await;
+        assert_eq!(records.len(), 1, "[{name}] {records:?}");
+        let record = &records[0];
+        assert_eq!(record["actor"]["kind"], "system", "[{name}]");
+        assert_eq!(record["object"]["kind"], "repository", "[{name}]");
+        assert_eq!(record["object"]["name"], "main", "[{name}]");
+        assert_eq!(outcome_of(record), ("done", None), "[{name}]");
+        let details = &record["details"];
+        assert_eq!(details["policy"], "inst", "[{name}]");
+        assert_eq!(
+            (&details["host"], &details["host_id"]),
+            (&json!("h1"), &json!("h1"))
+        );
+        assert_eq!(details["deleted"], 3, "[{name}] {details}");
+        assert_eq!(details["kept_by_storage"], 0, "[{name}]");
+        assert_eq!(details["uncertain"], 0, "[{name}]");
+        assert_eq!(details["snapshots"]["total"], 3, "[{name}]");
+        let named: BTreeSet<&str> = details["snapshots"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            named,
+            ids[..3].iter().map(String::as_str).collect(),
+            "[{name}]"
+        );
+        ts.stop().await;
+
+        // one delete answers with an error
+        let (ts, api, ids) = five_snapshots(&backend).await;
+        lose_the_answer(&ts.local_repo_root("main").join("snapshots").join(&ids[1]));
+        forget_old(&ts).await;
+        let record = &audited(&api, "retention.deleted").await[0];
+        assert_eq!(
+            outcome_of(record),
+            ("unknown", Some("delete_uncertain")),
+            "[{name}]"
+        );
+        assert_eq!(record["details"]["deleted"], 2, "[{name}] {record}");
+        assert_eq!(record["details"]["uncertain"], 1, "[{name}]");
+        ts.stop().await;
+
+        // the manifests go and the catalog keeps the rows
+        let (ts, api, _) = five_snapshots(&backend).await;
+        keep_rows(&ts).await;
+        forget_old(&ts).await;
+        let record = &audited(&api, "retention.deleted").await[0];
+        assert_eq!(
+            outcome_of(record),
+            ("unknown", Some("delete_uncertain")),
+            "[{name}]"
+        );
+        assert_eq!(record["details"]["deleted"], 0, "[{name}] {record}");
+        assert_eq!(record["details"]["uncertain"], 3, "[{name}]");
+
+        // a pass of over an hour, closed as lost meanwhile, still tells its numbers
+        let state = ts.state();
+        let repo = record["object"]["id"].as_str().unwrap().to_owned();
+        let scope = pass::Scope {
+            action: "retention.deleted",
+            repository: repo.clone(),
+            policy: None,
+            host: None,
+            cause: None,
+        };
+        pass::run(state, scope, async {
+            pass::before_delete(state, &repo, &["long".to_owned()]).await?;
+            assert_eq!(
+                worker::close_lost(state, now_ms() + 2 * 3_600_000).await?,
+                1
+            );
+            pass::settled(1, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let record = audited(&api, "retention.deleted").await.pop().unwrap();
+        assert_eq!(outcome_of(&record), ("done", None), "[{name}] {record}");
+        assert_eq!(record["details"]["deleted"], 1, "[{name}]");
+        ts.stop().await;
+    }
+}
+
+/// Deletes of one snapshot are refused by the policy of the server's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_counts_what_the_storage_kept() {
+    let arn = |path: &str| format!("arn:aws:s3:::repo{path}");
+    let kept = format!("{:064x}", 2);
+    let policy = json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+             "Resource": [arn("/*")]},
+            {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+             "Resource": [arn("")]},
+            {"Effect": "Deny", "Action": ["s3:DeleteObject"],
+             "Resource": [arn(&format!("/snapshots/{kept}"))]},
+        ],
+    });
+    let minio = MinioServer::start().await;
+    let (ts, store) = s3_repository(&minio, &policy).await;
+    let api = ts.api().await;
+    let repo: String = sqlx::query_scalar("SELECT id FROM repositories WHERE name = 'main'")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+    seed_agent(&ts, &repo, "h1", "[]").await;
+    for n in 1..=5u32 {
+        let received = i64::from(n) * 1000;
+        let id = insert_snapshot(&ts, n.into(), Some("h1"), "h1", Some("inst"), received).await;
+        store
+            .put_if_absent(&format!("snapshots/{id}"), b"manifest".to_vec().into())
+            .await
+            .unwrap();
+    }
+
+    forget_old(&ts).await;
+
+    let record = &audited(&api, "retention.deleted").await[0];
+    assert_eq!(
+        outcome_of(record),
+        ("unknown", Some("storage_kept")),
+        "{record}"
+    );
+    assert_eq!(record["details"]["deleted"], 2, "{record}");
+    assert_eq!(record["details"]["kept_by_storage"], 1, "{record}");
+    assert_eq!(record["details"]["uncertain"], 0, "{record}");
+    assert!(store.get(&format!("snapshots/{kept}")).await.is_ok());
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_delete_is_recorded() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = TestServer::start_with(&backend, |c| c.schedule_tick_secs = 0).await;
+        let repo = ts.create_local_repository("main").await;
+        let api = ts.api().await;
+        let store = LocalFsStore::new(ts.local_repo_root("main"));
+        sync_repository(ts.state(), &repo).await.unwrap();
+        let refused_before = async |id: &str| {
+            sqlx::query(
+                "INSERT INTO snapshot_tombstones (id, repository_id, forgotten_at, reason) \
+                 VALUES ($1, $2, 1000, 'denied')",
+            )
+            .bind(id)
+            .bind(&repo)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        };
+        let listed = async || store.list("snapshots/").await.unwrap().len();
+
+        let first = put_manifest(&store, "h1", "").await;
+        refused_before(&first).await;
+        ts.break_audit_log().await;
+        sync_repository(ts.state(), &repo).await.unwrap();
+        assert_eq!(listed().await, 1, "[{name}] nothing is retried");
+        ts.mend_audit_log().await;
+
+        sync_repository(ts.state(), &repo).await.unwrap();
+        assert_eq!(listed().await, 0, "[{name}]");
+        let record = &audited(&api, "retention.deleted").await[0];
+        assert_eq!(outcome_of(record), ("done", None), "[{name}] {record}");
+        assert_eq!(record["details"]["retried"], true, "[{name}]");
+        assert_eq!(record["details"]["deleted"], 1, "[{name}]");
+
+        assert_eq!(
+            record["details"]["snapshots"]["items"],
+            json!([first]),
+            "[{name}]"
+        );
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_forgotten_without_a_record() {
+    for backend in backends() {
+        let name = backend.name();
+        let env = AgentEnv::start(&backend).await;
+        let data = env.retention_data("data");
+        env.retention_policy("p", &data, "").await;
+        let jobs = env.retention_runs("p", 3).await;
+        let job_id = jobs[2]["id"].as_str().unwrap();
+        let mut policy = env.stored_policy("p", 1).await;
+        policy.spec.retention = Some(Retention {
+            keep_last: Some(1),
+            ..Retention::default()
+        });
+        env.run_sql(
+            "UPDATE policies SET spec_json = $1 WHERE name = 'p'",
+            &[&serde_json::to_string(&policy).unwrap()],
+        )
+        .await;
+        let store = LocalFsStore::new(env.ts().local_repo_root("main"));
+        let manifests = async || store.list("snapshots/").await.unwrap().len();
+        let again = async || {
+            env.run_sql(
+                "UPDATE jobs SET retention_json = NULL WHERE id = $1",
+                &[job_id],
+            )
+            .await;
+            after_backup(env.ts().state(), job_id).await.unwrap();
+        };
+
+        env.ts().break_audit_log().await;
+        again().await;
+
+        assert_eq!(manifests().await, 3, "[{name}]");
+        assert_eq!(env.catalog_ids().await.len(), 3, "[{name}]");
+        let forgotten: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM forgotten_snapshots")
+            .fetch_one(&env.ts().state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(forgotten, 0, "[{name}]");
+        let state: String = sqlx::query_scalar("SELECT state FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&env.ts().state().db.pool)
+            .await
+            .unwrap();
+        assert_eq!(state, "succeeded", "[{name}]");
+
+        env.ts().mend_audit_log().await;
+        again().await;
+
+        // the two newest always stay
+        assert_eq!(manifests().await, 2, "[{name}]");
+        let records = audited(&env.api, "retention.deleted").await;
+        assert_eq!(records.len(), 1, "[{name}] {records:?}");
+        assert_eq!(records[0]["details"]["deleted"], 1, "[{name}]");
         env.stop().await;
     }
 }

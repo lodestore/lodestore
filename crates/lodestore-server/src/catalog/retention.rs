@@ -22,6 +22,7 @@ use super::wal_retention::{
     forget_wal, hold_with_unread_label, wal_holder, wal_plan,
 };
 use super::{OpenRepository, open_repository};
+use crate::audit::pass;
 use crate::db::now_ms;
 use crate::find;
 use crate::grpc::dispatch::messages::{LOG_LIMIT, LOG_LIMIT_MESSAGE, clip};
@@ -748,6 +749,19 @@ pub(super) async fn forget_ids(
     repository_id: &str,
     ids: &[String],
 ) -> anyhow::Result<Vec<(String, ForgetOutcome)>> {
+    // A caller that opened no pass gets one record for this call rather than none.
+    let scope = pass::Scope::retention(repository_id);
+    let forget = delete_manifests(state, source, repository_id, ids);
+    pass::run(state, scope, Box::pin(forget)).await
+}
+
+async fn delete_manifests(
+    state: &AppState,
+    source: &Arc<OpenRepository>,
+    repository_id: &str,
+    ids: &[String],
+) -> anyhow::Result<Vec<(String, ForgetOutcome)>> {
+    pass::before_delete(state, repository_id, ids).await?;
     let mut keys = Vec::with_capacity(ids.len());
     for hex in ids {
         let id = parse_hex32(hex).context("snapshot id must be 64 hex characters")?;
@@ -792,6 +806,14 @@ pub(super) async fn forget_ids(
         }
     }
     tx.commit().await?;
+    // What the storage said; a denied delete did nothing, any other error may have.
+    pass::settled(
+        deleted.iter().filter(|(_, result)| gone(result)).count() as u64,
+        deleted
+            .iter()
+            .filter(|(_, result)| matches!(result, Err(BlobError::Denied { .. })))
+            .count() as u64,
+    );
 
     let cache = find::cache::dir(&state.config.data_dir);
     let mut outcomes = Vec::with_capacity(ids.len());
@@ -1049,22 +1071,38 @@ pub async fn run_for_pair(
     host_id: &str,
     job_id: &str,
 ) -> anyhow::Result<PairOutcome> {
-    let rules = policy.spec.retention.clone().unwrap_or_default();
     let repository_id = repository_of(state, policy).await?;
+    let scope = pass::Scope {
+        policy: Some(policy.metadata.name.clone()),
+        host: Some(host_id.to_owned()),
+        ..pass::Scope::retention(&repository_id)
+    };
+    let pair = retain_pair(state, policy, &repository_id, host_id, job_id);
+    pass::run(state, scope, Box::pin(pair)).await
+}
+
+async fn retain_pair(
+    state: &AppState,
+    policy: &BackupPolicy,
+    repository_id: &str,
+    host_id: &str,
+    job_id: &str,
+) -> anyhow::Result<PairOutcome> {
+    let rules = policy.spec.retention.clone().unwrap_or_default();
     let lock = state.catalog.pair_lock(&policy.metadata.name, host_id);
     let _pair = lock.lock().await;
     let mut rows = load_pairs(
         state,
-        &repository_id,
+        repository_id,
         &policy.metadata.name,
         Some(host_id),
         rules.include_stdin,
     )
     .await?;
     // read before the marks, so that a change between the two shows
-    let mut versions = stream_versions(state, &repository_id, host_id, &rows).await;
-    mark_pg_keep(state, &repository_id, &mut rows).await;
-    let locks = repo_locks(&repository_id);
+    let mut versions = stream_versions(state, repository_id, host_id, &rows).await;
+    mark_pg_keep(state, repository_id, &mut rows).await;
+    let locks = repo_locks(repository_id);
     let refs: Vec<&PairRow> = rows.iter().collect();
     let mut outcome = PairOutcome::default();
     if times_unconfirmed(&refs) {
@@ -1098,15 +1136,15 @@ pub async fn run_for_pair(
             let _bases = locks.bases.read().await;
             // a sync or a check may have told of a timeline that needs this base since
             let version =
-                super::pg_chain::stream_version(state, &repository_id, host_id, sysid).await;
+                super::pg_chain::stream_version(state, repository_id, host_id, sysid).await;
             let same = version.is_ok_and(|v| versions.get(&sysid) == Some(&v));
             if !same
-                || all_read(state, &repository_id, host_id, sysid)
+                || all_read(state, repository_id, host_id, sysid)
                     .await
                     .is_some()
             {
-                versions = stream_versions(state, &repository_id, host_id, &rows).await;
-                mark_pg_keep(state, &repository_id, &mut rows).await;
+                versions = stream_versions(state, repository_id, host_id, &rows).await;
+                mark_pg_keep(state, repository_id, &mut rows).await;
             }
             let free = |r: &PairRow| r.pg_keep == Some(PgBaseKeep::Restorable);
             if !rows.iter().any(|r| r.candidate.id == *id && free(r)) {
@@ -1114,7 +1152,7 @@ pub async fn run_for_pair(
                 outcome.kept += 1;
                 continue;
             }
-            let result = forget_locked(state, &repository_id, id.clone()).await;
+            let result = forget_locked(state, repository_id, id.clone()).await;
             // our own delete moves the version by one; anything else marks again
             if matches!(
                 result,
@@ -1125,7 +1163,7 @@ pub async fn run_for_pair(
             }
             result
         } else {
-            forget_snapshot(state, &repository_id, id).await
+            forget_snapshot(state, repository_id, id).await
         };
         match result {
             Ok(ForgetOutcome::Deleted) => {
@@ -1179,7 +1217,7 @@ pub async fn run_for_pair(
         .filter_map(sysid_of)
         .collect();
     for sysid in streams {
-        match forget_wal(state, &repository_id, host_id, sysid, Some(job_id)).await {
+        match forget_wal(state, repository_id, host_id, sysid, Some(job_id)).await {
             Ok(pass) if !pass.forgot.is_empty() => {
                 let gone: BTreeSet<&str> = pass.forgot.iter().map(String::as_str).collect();
                 let counted = rows
@@ -1198,7 +1236,7 @@ pub async fn run_for_pair(
     }
     for sysid in changed {
         if let Err(error) =
-            super::pg_chain::refresh_window(state, &repository_id, host_id, sysid).await
+            super::pg_chain::refresh_window(state, repository_id, host_id, sysid).await
         {
             tracing::warn!(%error, host_id, sysid, "the recovery window could not be refreshed after retention");
         }

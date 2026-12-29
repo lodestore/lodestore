@@ -7,6 +7,7 @@ pub mod classify;
 pub mod fields;
 pub mod log;
 pub mod object;
+pub mod pass;
 pub mod refusals;
 pub mod request;
 pub mod worker;
