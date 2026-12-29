@@ -192,7 +192,7 @@ A record has expired if it is older than the start of the current day (UTC) less
 
 The chain and the seals live in the database, so whoever can write to it can rewrite the log or cut its end off. Anchors put the head of the chain where that person cannot reach: in the bucket. With them the log is tamper-evident, **within the limits listed under [What an attacker can do](#what-an-attacker-can-do)**: nothing is prevented, and some changes are not seen.
 
-The server writes an anchor to every connected repository once an hour, when the log has grown. It keeps every anchor for 30 days and after that the last one of each UTC day, without a time limit. Records after the last anchor can be removed unnoticed.
+The server writes an anchor to every connected repository once an hour, when the log has grown. A repository an administrator stopped using for the log gets none. The server keeps every anchor for 30 days and after that the last one of each UTC day, without a time limit. Records after the last anchor can be removed unnoticed.
 
 ### The name
 
