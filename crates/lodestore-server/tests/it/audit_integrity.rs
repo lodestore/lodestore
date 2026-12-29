@@ -3847,3 +3847,95 @@ async fn a_hidden_last_anchor_does_not_stop_the_next() {
     assert_eq!(got["outcome"], "ok", "{got}");
     ts.stop().await;
 }
+
+/// A file whose reader waits for as long as this lives, as on a dead mount.
+struct Dead(std::path::PathBuf);
+
+impl Dead {
+    fn config(ts: &TestServer, name: &str) -> Dead {
+        let path = ts.local_repo_root(name).join("config");
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        Dead(path)
+    }
+}
+
+impl Drop for Dead {
+    fn drop(&mut self) {
+        let mut both = std::fs::OpenOptions::new();
+        let both = both.read(true).write(true).open(&self.0).unwrap();
+        // Until whoever waits to open it has done so.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(both);
+    }
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_store_does_not_hold_the_check() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let b = ts.create_local_repository("b").await;
+    tick(&ts, now_ms()).await;
+    redirect(&ts, "b", "x").await;
+    let dead = Dead::config(&ts, "x");
+    ts.state().audit.hooks.store_wait_ms.store(300, SeqCst);
+    let ended = tokio::time::timeout(SOON, integrity::check(ts.state(), now_ms())).await;
+    assert!(ended.is_ok(), "the check waits for a dead repository");
+    let got = view(&api).await;
+    assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+    assert_eq!(store(&got, &b)["state"], "store_changed", "{got}");
+    assert_eq!(store(&got, &b)["can_accept"], false, "{got}");
+    drop(dead);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_dies_before_the_cleanup_does_not_hold_the_result() {
+    let (ts, api, _) = anchored(&Backend::Sqlite).await;
+    plant(&ts, "a", 0, 3);
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    let before = integrity::checks(ts.state());
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::check(&state, now).await });
+    listed_past(&ts, 0).await;
+    let dead = Dead::config(&ts, "a");
+    ts.state().audit.hooks.read_limit_ms.store(3_000, SeqCst);
+    drop(gate);
+    let published = || async { integrity::checks(ts.state()) > before };
+    assert!(
+        crate::common::wait_until(SOON, published).await,
+        "the result waits for the cleanup"
+    );
+    assert!(!running.is_finished());
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    let ended = tokio::time::timeout(SOON, running).await;
+    assert!(ended.is_ok(), "the cleanup waits for a dead repository");
+    assert_eq!(planted(&ts, "a"), 3);
+    drop(dead);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_during_a_check_calls_off_the_cleanup() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    reset_log(&ts).await;
+    history(&ts, &[&a], 40..=41).await;
+    plant(&ts, "a", 0, 3);
+    let all = lock_files(&ts, "a");
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::check(&state, now).await });
+    listed_past(&ts, 0).await;
+    decided(&api, &view(&api).await, &a, false).await;
+    drop(gate);
+    running.await.unwrap();
+    assert_eq!(lock_files(&ts, "a"), all);
+    check(&ts, &api, now_ms()).await;
+    assert_eq!(lock_files(&ts, "a"), all);
+    ts.stop().await;
+}

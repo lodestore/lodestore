@@ -350,6 +350,11 @@ pub(super) fn decided(
     ask(state);
 }
 
+/// How many decisions there have been.
+pub(super) fn decisions(state: &AppState) -> u64 {
+    state.audit.integrity.schedule().decisions
+}
+
 /// How many checks have ended.
 pub fn checks(state: &AppState) -> u64 {
     state.audit.integrity.schedule().checks
@@ -452,10 +457,38 @@ pub async fn check(state: &AppState, now: i64) {
         Ok(read) => publish(state, &read, decisions).await.map(|()| read),
         Err(error) => Err(error),
     };
-    let removed = match &mut result {
-        Ok(read) => tidy(state, read, now).await,
-        Err(_) => 0,
+    let sets = match &mut result {
+        Ok(read) => {
+            let sets = read.stores.iter_mut();
+            sets.filter_map(|(id, store)| Some((id.clone(), store.set.take()?)))
+                .collect()
+        }
+        Err(_) => BTreeMap::new(),
     };
+    let Some(read) = conclude(state, result, decisions, now) else {
+        return;
+    };
+    let removed = tidy(state, &read, sets, decisions, now).await;
+    let mono = state.audit.monotonic_ms();
+    let mut schedule = state.audit.integrity.schedule();
+    // Names that are still going are worth another look at once, a few times.
+    schedule.chased = if removed > 0 { schedule.chased + 1 } else { 0 };
+    match schedule.chased {
+        0 => {}
+        1..=CHASES => schedule.next = mono,
+        _ => schedule.next = mono.saturating_add(RETRY_EVERY_MS),
+    }
+    schedule.chased = schedule.chased.min(CHASES);
+}
+
+/// Shows what a check found, and returns it; none if it could not be done, or
+/// an administrator has decided something since.
+fn conclude(
+    state: &AppState,
+    result: anyhow::Result<Read>,
+    decisions: u64,
+    now: i64,
+) -> Option<Arc<Read>> {
     if let Err(error) = &result {
         tracing::error!("the check of the audit log failed: {error:#}");
     }
@@ -470,7 +503,7 @@ pub async fn check(state: &AppState, now: i64) {
     let mut schedule = state.audit.integrity.schedule();
     if schedule.decisions != decisions {
         (schedule.busy, schedule.asked) = (false, true);
-        return;
+        return None;
     }
     let failed = result.is_err();
     schedule.stale &= failed;
@@ -544,37 +577,36 @@ pub async fn check(state: &AppState, now: i64) {
     } else {
         CHECK_EVERY_MS
     };
-    // Names that are still going are worth another look at once, a few times.
-    schedule.chased = if removed > 0 { schedule.chased + 1 } else { 0 };
-    let wait = match schedule.chased {
-        0 => wait,
-        1..=CHASES => 0,
-        _ => RETRY_EVERY_MS,
-    };
-    schedule.chased = schedule.chased.min(CHASES);
     schedule.next = mono.saturating_add(wait);
     schedule.unconfirmed = unconfirmed;
     schedule.last = Some(Arc::new(Checked {
         at: now,
         mono,
         failed,
-        read,
+        read: read.clone(),
     }));
     schedule.checks += 1;
     schedule.busy = false;
+    read.filter(|_| !failed)
 }
 
 /// Removes from the repositories just read what nothing needs. Returns how
 /// many names that are not anchors went.
-async fn tidy(state: &AppState, read: &mut Read, now: i64) -> u64 {
+async fn tidy(
+    state: &AppState,
+    read: &Read,
+    mut sets: BTreeMap<String, AnchorSet>,
+    decisions: u64,
+    now: i64,
+) -> u64 {
     let views: Vec<StoreView> = read.stores.values().map(|s| s.view.clone()).collect();
     let clean = matches!(
         outcome(&read.report, &views, now).0,
         Outcome::Ok | Outcome::Acknowledged
     );
-    let mut removed = 0;
-    for (id, store) in &mut read.stores {
-        let set = store.set.take();
+    let removed = AtomicU64::new(0);
+    for (id, store) in &read.stores {
+        let set = sets.remove(id);
         let reason = store_state(&read.report, &store.view, now);
         // Only of a whole list can one anchor be said to stand for another.
         let thin = set
@@ -588,10 +620,16 @@ async fn tidy(state: &AppState, read: &mut Read, now: i64) -> u64 {
         let litter =
             store.rejected > 0 || matches!(reason, Some(Reason::Partial | Reason::Crowded));
         if thin.is_some() || litter {
-            removed += anchor::tidy(state, id, thin, litter, now).await;
+            let tidied = anchor::tidy(state, id, thin, litter, decisions, now, &removed);
+            if tokio::time::timeout(state.audit.read_limit(), tidied)
+                .await
+                .is_err()
+            {
+                tracing::warn!(repository = id, "removing anchors did not end in time");
+            }
         }
     }
-    removed
+    removed.into_inner()
 }
 
 fn mismatched(report: &Report) -> bool {

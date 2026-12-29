@@ -316,6 +316,12 @@ pub(super) async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result
 /// administrator can accept in place of what the log remembers. `Err` says why
 /// it cannot be.
 pub(super) async fn acceptable(state: &AppState, id: &str) -> Result<Found, String> {
+    tokio::time::timeout(state.audit.store_wait(), opens(state, id))
+        .await
+        .unwrap_or_else(|_| Err("It did not answer in time.".into()))
+}
+
+async fn opens(state: &AppState, id: &str) -> Result<Found, String> {
     let found = find(state, id)
         .await
         .map_err(|error| format!("{error:#}"))?;

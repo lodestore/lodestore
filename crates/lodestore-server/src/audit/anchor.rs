@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
@@ -375,7 +376,6 @@ pub async fn run(state: AppState, stop: CancellationToken) -> anyhow::Result<()>
 /// The most bad names one round collects, and how many it removes at once.
 const ROUND: usize = 10_000;
 const DELETES: usize = 16;
-const TIDY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// The most hidden anchors one pass purges.
 const PURGED: usize = 1000;
 
@@ -389,23 +389,29 @@ pub(super) struct Thin<'a> {
 /// Removes what a repository holds too much of: with `thin`, the anchors of this
 /// log that [`stays`] says nothing needs, and with `litter` the names that fail
 /// their MAC. The repository is opened as for an anchor, so a key that is not
-/// the remembered one removes nothing. Returns how many such names went.
+/// the remembered one removes nothing, and neither does a list that is older
+/// than the last decision. Counts in `removed` how many such names went.
 pub(super) async fn tidy(
     state: &AppState,
     id: &str,
     thin: Option<Thin<'_>>,
     litter: bool,
+    decisions: u64,
     now: i64,
-) -> u64 {
+    removed: &AtomicU64,
+) {
     let _busy = state.audit.anchors.busy(id).lock_owned().await;
     let Ok(opened) = stores::open(state, id).await else {
-        return 0;
+        return;
     };
+    let memory = stores::current(state);
+    let known = memory.stores.get(id).filter(|known| known.used);
+    if known.is_none() || integrity::decisions(state) != decisions {
+        return;
+    }
     let (keys, store) = (opened.keys, Arc::new(opened.store));
     let (k_srv, repo_id) = (keys.k_srv(), keys.repo_id());
     if let Some(Thin { set, report, log }) = thin {
-        let memory = stores::current(state);
-        let known = memory.stores.get(id);
         // The remembered ones stay, whatever the clock made of their day.
         let kept = |a: &Anchor| {
             known.is_some_and(|k| [k.placed, k.matched].contains(&Some(*a)) || k.former.contains(a))
@@ -437,12 +443,10 @@ pub(super) async fn tidy(
         }
     }
     if !litter {
-        return 0;
+        return;
     }
-    let deadline = tokio::time::Instant::now() + TIDY_LIMIT;
     let round = ROUND.min(state.audit.name_limit());
     let progress = Progress::default();
-    let mut removed = 0;
     loop {
         let mut bad = Vec::new();
         let listed = store.scan_audit_names(NameView::Current, usize::MAX, &progress, |name| {
@@ -454,8 +458,8 @@ pub(super) async fn tidy(
                 false => ControlFlow::Break(()),
             }
         });
-        // What a list that did not end has found is still to be removed.
-        if let Ok(Err(error)) = tokio::time::timeout_at(deadline, listed).await {
+        // What a list that failed has found is still to be removed.
+        if let Err(error) = listed.await {
             tracing::warn!(repository = id, %error, "listing names to remove");
         }
         let mut names = bad.into_iter();
@@ -463,20 +467,22 @@ pub(super) async fn tidy(
         let mut went = 0;
         loop {
             while deletes.len() < DELETES
-                && tokio::time::Instant::now() < deadline
                 && let Some(key) = names.next()
             {
                 let store = store.clone();
                 deletes.spawn(async move { sweep_object(&*store, &key, 0).await });
             }
             match deletes.join_next().await {
-                Some(done) => went += u64::from(done.is_ok_and(|out| out.failed.is_empty())),
+                Some(Ok(out)) if out.failed.is_empty() => {
+                    went += 1;
+                    removed.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(_) => {}
                 None => break,
             }
         }
-        removed += went;
-        if went == 0 || tokio::time::Instant::now() >= deadline {
-            return removed;
+        if went == 0 {
+            return;
         }
     }
 }
