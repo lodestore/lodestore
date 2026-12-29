@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 /// Routes of a server that is not a demo.
-const ROUTES: usize = 144;
+const ROUTES: usize = 146;
 
 fn table() -> Table {
     Table::from_spec(&lodestore_server::api::openapi())

@@ -178,6 +178,10 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
             state.clone(),
             stop.clone(),
         )));
+        tasks.push(tokio::spawn(audit::integrity::run(
+            state.clone(),
+            stop.clone(),
+        )));
         tasks.push(tokio::spawn(schedule::run(state.clone(), stop.clone())));
         tasks.push(tokio::spawn(maintenance::gc::run(
             state.clone(),

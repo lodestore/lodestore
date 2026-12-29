@@ -41,6 +41,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("alert.resume", "settings"),
     ("alert.silence", "settings"),
     ("audit.change_retention", "settings"),
+    ("audit.check", "settings"),
     ("audit.expired", "deletions"),
     ("audit.export", "downloads"),
     ("auth.accept_link", "sign_ins"),
@@ -144,6 +145,7 @@ const READS: &str = "reads only";
 const CHANGES: &[(&str, &str, Class)] = &[
     does("PUT", "/api/v1/account", "account.update"),
     does("GET", "/api/v1/audit/export", "audit.export"),
+    does("POST", "/api/v1/audit/integrity/check", "audit.check"),
     ("PUT", "/api/v1/audit/retention", Class::ByHandler { action: "audit.change_retention" }),
     handled("/api/v1/account/password", "account.change_password"),
     does("POST", "/api/v1/agent-updates", "agent_update.start"),
@@ -239,6 +241,7 @@ const READ_ONLY: &[&str] = &[
     "/api/v1/alerts",
     "/api/v1/alerts/count",
     "/api/v1/audit/actors",
+    "/api/v1/audit/integrity",
     "/api/v1/audit/records",
     "/api/v1/audit/retention",
     "/api/v1/audit/retention/preview",

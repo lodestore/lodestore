@@ -4,7 +4,10 @@
 
 use lodestore_format::audit::{RECORD_VERSION, Record, RecordKind};
 use serde_json::Value;
+use sqlx::any::AnyRow;
 use sqlx::{Any, AnyConnection, Row, Transaction};
+
+use std::collections::HashMap;
 
 use super::Entry;
 use super::seal::{self, Keys};
@@ -187,6 +190,118 @@ pub async fn outcome(
     .execute(&mut *conn)
     .await?;
     Ok(Some(seq))
+}
+
+/// The columns a check compares, and a repair writes.
+const COLUMNS: &str = "seq, hash, body, seals, at, kind, of_seq, actor_kind, actor_id, \
+    actor_name, owner_id, address, action, object_kind, object_id, object_name, outcome, \
+    outcome_seq, follow_kind, follow_id, count, search";
+
+/// Up to `limit` rows from `from` to `to`, by number, and after them the
+/// outcomes of those rows, wherever they are. One statement: an outcome changes
+/// the columns of its event, so the two have to be read together.
+pub(super) async fn page(
+    conn: &mut AnyConnection,
+    from: i64,
+    to: i64,
+    limit: i64,
+) -> sqlx::Result<(Vec<AnyRow>, HashMap<i64, Vec<AnyRow>>)> {
+    let query = format!(
+        "WITH page AS (SELECT seq FROM audit_events WHERE seq >= $1 AND seq <= $2 \
+          ORDER BY seq LIMIT $3) \
+         SELECT {COLUMNS}, CAST(0 AS BIGINT) AS later FROM audit_events \
+          WHERE seq IN (SELECT seq FROM page) \
+         UNION ALL \
+         SELECT {COLUMNS}, CAST(1 AS BIGINT) AS later FROM audit_events \
+          WHERE of_seq IN (SELECT seq FROM page WHERE seq > 0) \
+         ORDER BY later, seq"
+    );
+    let all = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .fetch_all(&mut *conn)
+        .await?;
+    let (mut rows, mut outcomes) = (Vec::new(), HashMap::<i64, Vec<AnyRow>>::new());
+    for row in all {
+        if row.try_get::<i64, _>("later")? == 0 {
+            rows.push(row);
+        } else if let Ok(of) = row.try_get("of_seq") {
+            outcomes.entry(of).or_default().push(row);
+        }
+    }
+    Ok((rows, outcomes))
+}
+
+/// What the columns of a row should say.
+pub(super) struct Expected {
+    pub columns: Projection,
+    outcome_seq: i64,
+    /// An outcome of the event gives no record, so what outcomes set is unknown.
+    open: bool,
+}
+
+impl Expected {
+    /// The columns of the record number `seq`: of its body, and for an event
+    /// with its outcomes among `rows` laid over it in their order.
+    pub fn of(record: &Record, seq: i64, rows: &[AnyRow]) -> Expected {
+        let mut expected = Expected {
+            columns: Projection::of(record),
+            outcome_seq: 0,
+            open: false,
+        };
+        if record.kind == RecordKind::Outcome {
+            return expected;
+        }
+        for row in rows {
+            let outcome = row
+                .try_get::<String, _>("body")
+                .ok()
+                .and_then(|body| Record::parse(&body).ok());
+            let (Some(outcome), Ok(number)) = (outcome, row.try_get::<i64, _>("seq")) else {
+                expected.open = true;
+                continue;
+            };
+            let of = outcome.of.and_then(|of| i64::try_from(of).ok());
+            if outcome.kind == RecordKind::Outcome && of == Some(seq) {
+                expected.columns.overlay(Projection::of(&outcome));
+                expected.outcome_seq = number;
+            }
+        }
+        expected
+    }
+
+    /// Whether the columns of `row` say this; `search` aside, which depends on
+    /// the version of the server. A value of the wrong type says something else.
+    pub fn held_by(&self, row: &AnyRow) -> bool {
+        let c = &self.columns;
+        let text = |column: &str, want: &str| {
+            row.try_get::<String, _>(column)
+                .is_ok_and(|value| value == want)
+        };
+        let int = |column: &str, want: i64| {
+            row.try_get::<i64, _>(column)
+                .is_ok_and(|value| value == want)
+        };
+        int("at", c.at)
+            && text("kind", &c.kind)
+            && int("of_seq", c.of_seq)
+            && text("actor_kind", &c.actor_kind)
+            && text("actor_id", &c.actor_id)
+            && text("actor_name", &c.actor_name)
+            && text("owner_id", &c.owner_id)
+            && text("address", &c.address)
+            && text("action", &c.action)
+            && (self.open
+                || (text("object_kind", &c.object_kind)
+                    && text("object_id", &c.object_id)
+                    && text("object_name", &c.object_name)
+                    && text("outcome", &c.outcome)
+                    && int("outcome_seq", self.outcome_seq)
+                    && text("follow_kind", &c.follow_kind)
+                    && text("follow_id", &c.follow_id)
+                    && int("count", c.count)))
+    }
 }
 
 /// The columns of a record. Every one of them can be read back from its body.

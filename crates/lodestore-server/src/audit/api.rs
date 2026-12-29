@@ -18,7 +18,8 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::export::{Export, Filter, Format, Scope, Span, Wanted};
-use super::{log, retention, seal, stores};
+use super::integrity::{self, AuditIntegrity};
+use super::{ACTIONS, log, retention, seal, stores};
 use crate::audit;
 use crate::auth::tokens::{AuditRead, Scoped, SettingsWrite};
 use crate::db::now_ms;
@@ -714,6 +715,70 @@ async fn set_retention(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    tag = "Audit",
+    operation_id = "get_audit_integrity",
+    summary = "Whether the audit log matches its anchors",
+    description = "The result of the latest check, with the state of each repository that holds \
+        anchors of the log. A repository that moved or stopped answering shows within a minute, \
+        without waiting for the next check.",
+    path = "/api/v1/audit/integrity",
+    security(("session" = []), ("bearer" = ["audit:read"])),
+    responses(
+        (status = 200, body = AuditIntegrity),
+        (status = 401, description = "No valid session or token", body = ErrorBody),
+        (status = 403, description = "The token lacks `audit:read`, or the role does", body = ErrorBody),
+    )
+)]
+async fn get_integrity(
+    State(state): State<AppState>,
+    _auth: Scoped<AuditRead>,
+) -> Result<Json<AuditIntegrity>, ApiError> {
+    Ok(Json(integrity::current(&state).await?))
+}
+
+#[utoipa::path(
+    post,
+    tag = "Audit",
+    operation_id = "start_audit_check",
+    summary = "Check the audit log now",
+    description = "Starts a check, unless one is running. Read the result from the same place.",
+    path = "/api/v1/audit/integrity/check",
+    security(("session" = ["settings:write"], "csrf" = [])),
+    responses(
+        (status = 202, description = "A check runs, or is about to"),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "`forbidden` or `csrf`", body = ErrorBody),
+    )
+)]
+async fn start_check(
+    State(state): State<AppState>,
+    auth: Scoped<SettingsWrite>,
+) -> Result<StatusCode, ApiError> {
+    auth.session()?;
+    integrity::ask(&state);
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Every action code a record written by this version can name.
+pub struct AuditAction;
+
+impl utoipa::PartialSchema for AuditAction {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::Type::String)
+            .enum_values(Some(ACTIONS.iter().map(|(code, _)| *code)))
+            .into()
+    }
+}
+
+impl ToSchema for AuditAction {
+    fn name() -> std::borrow::Cow<'static, str> {
+        "AuditAction".into()
+    }
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_records))
@@ -721,4 +786,6 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(export_records))
         .routes(routes!(get_retention, set_retention))
         .routes(routes!(preview_retention))
+        .routes(routes!(get_integrity))
+        .routes(routes!(start_check))
 }

@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 
-use lodestore_format::audit::{Record, is_sealed};
+use lodestore_format::audit::anchor::{Anchor, put_anchor};
+use lodestore_format::audit::{Record, is_sealed, record_hash};
 use lodestore_format::crypto::Entropy;
 use lodestore_format::repo::{InitOptions, PendingInit};
 use lodestore_format::store::s3::StaticCredentials;
 use lodestore_server::audit::stores::{self, Differs};
-use lodestore_server::audit::{anchor, log, seal as seal_keys};
+use lodestore_server::audit::{anchor, integrity, log, seal as seal_keys};
 use lodestore_server::db::now_ms;
 use lodestore_server::repos::db::{AccessKey, NewRepository, RepoLocation, create_repository};
 use lodestore_testkit::fault_proxy::{FaultPlan, FaultProxy};
@@ -17,7 +18,10 @@ use lodestore_testkit::minio::MinioServer;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use crate::common::audit::{HOUR, at, event, period_entry, reset_log, sealed, sql, text, write};
+use crate::common::audit::{
+    HOUR, aged, at, days_of_passes, event, expired, period_entry, reset_log, sealed, sql, text,
+    write,
+};
 use crate::common::{Api, Backend, LOW_KDF, TestServer, backends};
 
 const RETENTION: &str = "/api/v1/audit/retention";
@@ -543,8 +547,13 @@ async fn a_period_needs_every_seal() {
         let got = days(&api).await;
         assert_eq!(got["days"], Value::Null, "[{only}] {got}");
     }
-    sealed(&ts, period_entry(90)).await;
+    let seq = sealed(&ts, period_entry(90)).await;
     assert_eq!(days(&api).await["days"], 90);
+    // A check adds the seal of one connected afterwards to the record in force.
+    ts.create_local_repository("c").await;
+    assert_eq!(seals_of(&ts, seq).await, 2);
+    integrity::check(ts.state(), now_ms()).await;
+    assert_eq!(seals_of(&ts, seq).await, 3);
     ts.stop().await;
 }
 
@@ -575,7 +584,7 @@ async fn a_store_and_a_sealed_record_race() {
             let seq: i64 = row.get("seq");
             let body: String = row.get("body");
             assert!(Record::parse(&body).is_ok(), "[{name}] {seq}");
-            let hash = lodestore_format::audit::record_hash(body.as_bytes());
+            let hash = record_hash(body.as_bytes());
             let seals = seal_keys::parse(&row.get::<String, _>("seals"));
             assert!(is_sealed(&keys, seq, &hash, &seals), "[{name}] {seq}");
         }
@@ -691,5 +700,906 @@ async fn a_hung_store_holds_one_task() {
     })
     .await;
     assert!(placed);
+    ts.stop().await;
+}
+
+const INTEGRITY: &str = "/api/v1/audit/integrity";
+const CHECK: &str = "/api/v1/audit/integrity/check";
+
+async fn view(api: &Api) -> Value {
+    let response = api.get(INTEGRITY).await;
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+/// Checks the log at `now` and returns what the server then says.
+async fn check(ts: &TestServer, api: &Api, now: i64) -> Value {
+    at(ts, now);
+    integrity::check(ts.state(), now).await;
+    view(api).await
+}
+
+fn kinds(view: &Value) -> Vec<&str> {
+    let problems = view["problems"].as_array().unwrap();
+    problems
+        .iter()
+        .map(|p| p["kind"].as_str().unwrap())
+        .collect()
+}
+
+fn store<'a>(view: &'a Value, id: &str) -> &'a Value {
+    let stores = view["stores"].as_array().unwrap();
+    stores.iter().find(|s| s["id"] == id).unwrap()
+}
+
+/// A log in one repository, anchored at its end. Its last records are an event
+/// with its outcome, a sealed record and three of `user.create`.
+async fn anchored(backend: &Backend) -> (TestServer, Api, String) {
+    let ts = quiet(backend).await;
+    let api = ts.api().await;
+    let a = ts.create_local_repository("a").await;
+    assert_eq!(api.post(CHECK, &json!({})).await.status(), 202);
+    sealed(&ts, period_entry(90)).await;
+    for _ in 0..3 {
+        one_record(&ts).await;
+    }
+    tick(&ts, now_ms()).await;
+    (ts, api, a)
+}
+
+/// Changes record `from` and makes every record after it, and the head, follow
+/// from it, as somebody who has the database can.
+async fn rewrite(ts: &TestServer, from: i64) {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT seq, hash, body FROM audit_events WHERE seq >= {from} ORDER BY seq"
+    )))
+    .fetch_all(&ts.state().db.pool)
+    .await
+    .unwrap();
+    let mut before: Option<(String, String)> = None;
+    for row in rows {
+        let (seq, old, body): (i64, String, String) =
+            (row.get("seq"), row.get("hash"), row.get("body"));
+        let body = match &before {
+            Some((was, is)) => body.replace(was, is),
+            None => body.replace("\"user.create\"", "\"user.delete\""),
+        };
+        let new = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
+        sqlx::query("UPDATE audit_events SET body = $1, hash = $2 WHERE seq = $3")
+            .bind(body)
+            .bind(&new)
+            .bind(seq)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        before = Some((old, new));
+    }
+    let (_, last) = before.unwrap();
+    sql(ts, format!("UPDATE audit_head SET hash = '{last}'")).await;
+    sql(
+        ts,
+        format!("UPDATE audit_events SET action = 'user.delete' WHERE seq = {from}"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_in_the_database_are_found() {
+    let body = "UPDATE audit_events SET body = REPLACE(body, 'user.create', 'user.delete') \
+                WHERE seq = {N}";
+    let tail: [&str; 2] = [
+        "DELETE FROM audit_events WHERE seq > {N}",
+        "UPDATE audit_head SET seq = {N}, \
+         hash = (SELECT hash FROM audit_events WHERE seq = {N})",
+    ];
+    let copy = "INSERT INTO audit_events SELECT {AT}, hash, body, seals, at, kind, of_seq, \
+                actor_kind, actor_id, actor_name, owner_id, address, action, object_kind, \
+                object_id, object_name, outcome, outcome_seq, follow_kind, follow_id, count, \
+                search FROM audit_events WHERE seq = {N}";
+    let below = copy.replace("{AT}", "-5");
+    let beyond = copy.replace("{AT}", "{H} + 1000");
+    let cases: Vec<(&str, Vec<&str>, &str)> = vec![
+        ("body", vec![body], "columns"),
+        (
+            "actor",
+            vec!["UPDATE audit_events SET actor_name = 'x' WHERE seq = {N}"],
+            "columns",
+        ),
+        (
+            "action",
+            vec!["UPDATE audit_events SET action = 'x' WHERE seq = {N}"],
+            "columns",
+        ),
+        (
+            "at",
+            vec!["UPDATE audit_events SET at = at + 1 WHERE seq = {N}"],
+            "columns",
+        ),
+        (
+            "seals",
+            vec!["UPDATE audit_events SET seals = '[]' WHERE action = 'audit.change_retention'"],
+            "columns",
+        ),
+        (
+            "outcome of an event",
+            vec![
+                "UPDATE audit_events SET outcome = 'failed' \
+                 WHERE action = 'audit.check' AND kind = 'event'",
+            ],
+            "columns",
+        ),
+        (
+            "row",
+            vec!["DELETE FROM audit_events WHERE seq = {N}"],
+            "missing",
+        ),
+        ("tail", tail.to_vec(), "missing"),
+        (
+            "head",
+            vec![
+                "UPDATE audit_head SET hash = \
+                 '1111111111111111111111111111111111111111111111111111111111111111'",
+            ],
+            "changed",
+        ),
+        (
+            "log",
+            vec!["UPDATE audit_head SET log_id = '22222222222222222222222222222222'"],
+            "other_log",
+        ),
+        ("a row below", vec![below.as_str()], "changed"),
+        ("a row beyond", vec![beyond.as_str()], "changed"),
+        (
+            "a field name",
+            vec![
+                "UPDATE audit_events SET body = REPLACE(body, '\"kind\":', '\"kinx\":') \
+                 WHERE seq = {N}",
+            ],
+            "columns",
+        ),
+    ];
+    let sqlite_only: [(&str, Vec<&str>, &str); 3] = [
+        (
+            "blob body",
+            vec!["UPDATE audit_events SET body = x'00' WHERE seq = {N}"],
+            "columns",
+        ),
+        (
+            "number hash",
+            vec!["UPDATE audit_events SET hash = x'07' WHERE seq = {N}"],
+            "columns",
+        ),
+        (
+            "text time",
+            vec!["UPDATE audit_events SET at = 'abc' WHERE seq = {N}"],
+            "columns",
+        ),
+    ];
+    for backend in backends() {
+        let name = backend.name();
+        let extra: &[_] = match backend {
+            Backend::Sqlite => &sqlite_only,
+            Backend::Postgres(_) => &[],
+        };
+        for (case, edits, kind) in cases.iter().chain(extra) {
+            let (ts, api, _) = anchored(&backend).await;
+            let end = head(&ts).await;
+            for edit in edits {
+                let edit = edit.replace("{N}", &(end - 1).to_string());
+                sql(&ts, edit.replace("{H}", &end.to_string())).await;
+            }
+            let got = check(&ts, &api, now_ms()).await;
+            assert_eq!(got["outcome"], "mismatch", "[{name} {case}] {got}");
+            assert!(kinds(&got).contains(kind), "[{name} {case}] {got}");
+            ts.stop().await;
+        }
+
+        let (ts, api, _) = anchored(&backend).await;
+        rewrite(&ts, head(&ts).await - 1).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{name} rewritten] {got}");
+        assert!(kinds(&got).contains(&"changed"), "[{name} rewritten] {got}");
+        ts.stop().await;
+
+        // A record of a form this server does not know, chained on correctly.
+        let (ts, api, _) = anchored(&backend).await;
+        let end = head(&ts).await;
+        let last = text(&ts, "body", end).await;
+        let mut envelope: Value = serde_json::from_str(&last).unwrap();
+        let fields = envelope.as_object_mut().unwrap();
+        fields.retain(|field, _| matches!(field.as_str(), "v" | "log" | "at"));
+        fields.insert("seq".into(), (end + 1).into());
+        fields.insert("prev".into(), text(&ts, "hash", end).await.into());
+        let added = envelope.to_string();
+        let hash = data_encoding::HEXLOWER.encode(&record_hash(added.as_bytes()));
+        sql(
+            &ts,
+            copy.replace("{AT}", "{H}")
+                .replace("{H}", &(end + 1).to_string())
+                .replace("{N}", &end.to_string()),
+        )
+        .await;
+        sqlx::query("UPDATE audit_events SET body = $1, hash = $2 WHERE seq = $3")
+            .bind(added)
+            .bind(&hash)
+            .bind(end + 1)
+            .execute(&ts.state().db.pool)
+            .await
+            .unwrap();
+        sql(
+            &ts,
+            format!("UPDATE audit_head SET seq = {}, hash = '{hash}'", end + 1),
+        )
+        .await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{name} envelope] {got}");
+        ts.stop().await;
+    }
+
+    // A row without a number cannot be placed at all.
+    for number in ["NULL", "'x'"] {
+        let (ts, api, _) = anchored(&Backend::Sqlite).await;
+        let end = head(&ts).await;
+        sql(
+            &ts,
+            format!("UPDATE audit_events SET seq = {number} WHERE seq = {end}"),
+        )
+        .await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "unconfirmed", "[{number}] {got}");
+        assert_eq!(got["reasons"], json!(["check_failed"]), "[{number}] {got}");
+        assert!(got["checked_at"].is_i64(), "[{number}] {got}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mass_edit_is_one_problem() {
+    let (ts, api, _) = anchored(&Backend::Sqlite).await;
+    let first = head(&ts).await + 1;
+    aged(&ts, 0, 2501).await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    let edit = |to: i64| {
+        format!("UPDATE audit_events SET address = 'x' WHERE seq >= {first} AND seq < {to}")
+    };
+    sql(&ts, edit(first + 2500)).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(kinds(&got), ["columns"], "{got}");
+    let problem = &got["problems"][0];
+    assert_eq!(problem["count"], 2500);
+    assert_eq!(problem["records"].as_array().unwrap().len(), 1000);
+    let id = problem["id"].clone();
+    sql(&ts, edit(first + 2501)).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_ne!(got["problems"][0]["id"], id);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_honest_log_has_no_problems() {
+    for backend in backends() {
+        let name = backend.name();
+        let ts = quiet(&backend).await;
+        let api = ts.api().await;
+        ts.create_local_repository("a").await;
+        reset_log(&ts).await;
+        aged(&ts, 100, 10).await;
+        assert_eq!(set_days(&api, 90).await, 204, "[{name}]");
+        days_of_passes(&ts, now_ms()).await;
+        at(&ts, now_ms());
+        assert_eq!(expired(&ts).await.len(), 1, "[{name}]");
+        assert_eq!(set_days(&api, 400).await, 204, "[{name}]");
+        sql(&ts, "UPDATE sessions SET authenticated_at = 0").await;
+        assert_eq!(set_days(&api, 200).await, 403, "[{name}]");
+        let api = ts.api().await;
+        let token = json!({ "name": "t", "scopes": ["audit:read"], "expires_in_days": null });
+        let made = api.post("/api/v1/tokens", &token).await;
+        assert_eq!(made.status(), 201, "[{name}]");
+        let operator = ts.user("op", "operator").await;
+        for _ in 0..30 {
+            assert_eq!(set_days(&operator, 100).await, 403, "[{name}]");
+        }
+        tick(&ts, now_ms()).await;
+
+        // An outcome written while a check is under way.
+        let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+        let listed = ts.state().audit.hooks.listed.load(SeqCst);
+        let (state, now) = (ts.state().clone(), now_ms());
+        let running = tokio::spawn(async move { integrity::check(&state, now).await });
+        listed_past(&ts, listed).await;
+        assert_eq!(api.post(CHECK, &json!({})).await.status(), 202);
+        drop(gate);
+        running.await.unwrap();
+        for got in [view(&api).await, check(&ts, &api, now_ms()).await] {
+            assert_eq!(got["outcome"], "ok", "[{name}] {got}");
+            assert_eq!(got["reasons"], json!([]), "[{name}]");
+        }
+        ts.stop().await;
+    }
+}
+
+/// Waits for a check to have listed the anchors since `before`.
+async fn listed_past(ts: &TestServer, before: u64) {
+    let listed = || async { ts.state().audit.hooks.listed.load(SeqCst) > before };
+    assert!(crate::common::wait_until(std::time::Duration::from_secs(10), listed).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seal_of_a_new_store_proves_nothing() {
+    for action in [
+        "audit.expired",
+        "audit.change_retention",
+        "audit.acknowledge_gap",
+    ] {
+        let (ts, api, _) = anchored(&Backend::Sqlite).await;
+        let through = head(&ts).await;
+        ts.create_local_repository("m").await;
+        one_record(&ts).await;
+        tick(&ts, now_ms() + 2 * HOUR).await;
+        let hash = text(&ts, "hash", through).await;
+        sql(
+            &ts,
+            format!("DELETE FROM audit_events WHERE seq <= {through}"),
+        )
+        .await;
+        let mut entry = event(now_ms(), action);
+        entry.details.insert("through_seq".into(), through.into());
+        entry.details.insert("through_hash".into(), hash.into());
+        entry.details.insert("days".into(), 90.into());
+        let keys = seal_keys::keys(ts.state());
+        let mut tx = ts.state().db.begin_write().await.unwrap();
+        log::append_sealed(&mut tx, entry, &keys[1..].to_vec())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{action}] {got}");
+        if action != "audit.acknowledge_gap" {
+            assert_eq!(days(&api).await["days"], Value::Null, "[{action}]");
+        }
+        ts.stop().await;
+    }
+}
+
+/// The files under `locks/` of a repository on disk, sorted.
+fn lock_files(ts: &TestServer, name: &str) -> Vec<std::path::PathBuf> {
+    let locks = ts.local_repo_root(name).join("locks");
+    let mut files: Vec<_> = std::fs::read_dir(locks)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_confirmed_is_not_ok() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "unconfirmed", "{got}");
+    assert_eq!(got["reasons"], json!(["no_repository"]));
+
+    let a = ts.create_local_repository("a").await;
+    let got = view(&api).await;
+    assert_eq!(store(&got, &a)["state"], "no_anchors", "{got}");
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["reasons"], json!(["no_anchors"]), "{got}");
+    tick(&ts, now_ms()).await;
+    assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+
+    ts.state().audit.hooks.name_limit.store(1, SeqCst);
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["reasons"], json!(["crowded"]), "{got}");
+    assert_eq!(kinds(&got), Vec::<&str>::new(), "{got}");
+    ts.state().audit.hooks.name_limit.store(0, SeqCst);
+
+    // Records nothing can be put for, for three hours.
+    let locks = ts.local_repo_root("a").join("locks");
+    let mode = |mode| std::fs::set_permissions(&locks, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o555);
+    one_record(&ts).await;
+    let start = now_ms() + 4 * HOUR;
+    for hour in 0..3 {
+        tick(&ts, start + hour * HOUR + 1_000 * hour).await;
+    }
+    let got = check(&ts, &api, start + 3 * HOUR).await;
+    assert_eq!(got["outcome"], "unconfirmed", "{got}");
+    assert_eq!(got["reasons"], json!(["behind"]), "{got}");
+    mode(0o755);
+
+    // One that answers is enough; the other says what is wrong with it.
+    let b = ts.create_local_repository("b").await;
+    tick(&ts, start + 6 * HOUR).await;
+    let root = ts.local_repo_root("b");
+    std::fs::rename(&root, ts.local_repo_root("away")).unwrap();
+    let got = check(&ts, &api, start + 6 * HOUR).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    assert_eq!(store(&got, &a)["state"], "confirmed", "{got}");
+    assert_eq!(store(&got, &b)["state"], "unreachable", "{got}");
+    assert!(store(&got, &b)["detail"].is_string(), "{got}");
+    assert!(store(&got, &b)["since"].is_i64(), "{got}");
+    std::fs::rename(ts.local_repo_root("a"), ts.local_repo_root("gone")).unwrap();
+    let got = check(&ts, &api, start + 7 * HOUR).await;
+    assert_eq!(got["outcome"], "unconfirmed", "{got}");
+    assert_eq!(got["reasons"], json!(["unreachable"]), "{got}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_never_ends_is_reported() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::check(&state, now).await });
+    listed_past(&ts, 0).await;
+    at(&ts, now_ms() + 25 * HOUR);
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "not_checked", "{got}");
+    assert_eq!(got["running"], true);
+    at(&ts, now_ms() + 27 * HOUR);
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "unconfirmed", "{got}");
+    assert_eq!(got["reasons"], json!(["check_stalled"]), "{got}");
+    drop(gate);
+    running.await.unwrap();
+
+    // And one that ended long ago no longer stands.
+    tick(&ts, now_ms()).await;
+    assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+    at(&ts, now_ms() + 27 * HOUR);
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "unconfirmed", "{got}");
+    let reasons = got["reasons"].as_array().unwrap();
+    assert!(reasons.contains(&json!("check_stalled")), "{got}");
+    ts.stop().await;
+}
+
+/// Copies a repository without its anchors to `to`, and points the row at it.
+async fn redirect(ts: &TestServer, from: &str, to: &str) {
+    let (source, copy) = (ts.local_repo_root(from), ts.local_repo_root(to));
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::copy(source.join("config"), copy.join("config")).unwrap();
+    let location = json!({ "path": copy.to_str().unwrap() }).to_string();
+    sql(
+        ts,
+        format!("UPDATE repositories SET location_json = '{location}' WHERE name = '{from}'"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirected_store_never_confirms() {
+    for case in ["moved", "one row", "every row", "anchored again"] {
+        let (ts, api, a) = anchored(&Backend::Sqlite).await;
+        let b = ts.create_local_repository("b").await;
+        tick(&ts, now_ms()).await;
+        assert_eq!(
+            check(&ts, &api, now_ms()).await["outcome"],
+            "ok",
+            "[{case}]"
+        );
+        match case {
+            "moved" => redirect(&ts, "a", "x").await,
+            "one row" => sql(&ts, "DELETE FROM repositories WHERE name = 'a'").await,
+            "every row" => sql(&ts, "DELETE FROM repositories").await,
+            _ => {}
+        }
+        rewrite(&ts, head(&ts).await - 1).await;
+        if case == "anchored again" {
+            one_record(&ts).await;
+            tick(&ts, now_ms() + 2 * HOUR).await;
+        }
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{case}] {got}");
+        if case != "anchored again" {
+            assert_eq!(store(&got, &a)["state"], "store_changed", "[{case}] {got}");
+        }
+        if case == "every row" {
+            assert_eq!(store(&got, &b)["state"], "store_changed", "[{case}] {got}");
+            assert_eq!(store(&got, &b)["change"], "missing", "[{case}] {got}");
+        }
+        if case == "moved" {
+            assert_eq!(store(&got, &a)["change"], "moved", "{got}");
+            assert!(
+                store(&got, &a)["address"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("repo-x")
+            );
+            assert!(
+                store(&got, &a)["old_address"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("repo-a")
+            );
+        }
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_anchor_is_noticed() {
+    for edited in [false, true] {
+        let (ts, api, a) = anchored(&Backend::Sqlite).await;
+        one_record(&ts).await;
+        let second = head(&ts).await;
+        tick(&ts, now_ms() + 2 * HOUR).await;
+        let files = lock_files(&ts, "a");
+        assert_eq!(files.len(), 2);
+        assert_eq!(check(&ts, &api, now_ms()).await["outcome"], "ok");
+        std::fs::remove_file(&files[1]).unwrap();
+        if edited {
+            rewrite(&ts, second - 2).await;
+        }
+        for round in 0..2 {
+            let got = check(&ts, &api, now_ms()).await;
+            assert_eq!(got["outcome"], "mismatch", "[{edited} {round}] {got}");
+            let problems = got["problems"].as_array().unwrap();
+            let gone = problems.iter().find(|p| p["kind"] == "anchor_gone");
+            let gone = gone.unwrap_or_else(|| panic!("[{edited} {round}] {got}"));
+            assert_eq!(gone["store"], a.as_str(), "{got}");
+            assert_eq!(gone["anchor"], second, "{got}");
+            assert_eq!(kinds(&got).contains(&"changed"), edited, "{got}");
+            one_record(&ts).await;
+            tick(&ts, now_ms() + (round + 2) * 2 * HOUR).await;
+        }
+        ts.stop().await;
+    }
+
+    // A memory older than the list, which has a later anchor, says nothing.
+    let mut ts = quiet(&Backend::Sqlite).await;
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    sql(&ts, "CREATE TABLE kept AS SELECT * FROM audit_memory").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    sql(&ts, "DELETE FROM audit_memory").await;
+    sql(&ts, "INSERT INTO audit_memory SELECT * FROM kept").await;
+    ts.restart().await;
+    std::fs::remove_file(&lock_files(&ts, "a")[0]).unwrap();
+    let api = ts.api().await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anchor_placed_during_a_check_is_not_missing() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let before = stores::current(ts.state()).stores[&a].placed.unwrap();
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::check(&state, now).await });
+    listed_past(&ts, 0).await;
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    drop(gate);
+    running.await.unwrap();
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    let placed = stores::current(ts.state()).stores[&a].placed.unwrap();
+    assert!(placed.seq > before.seq);
+    ts.stop().await;
+}
+
+/// Puts an anchor as another process with this database would.
+async fn put_as_another(ts: &TestServer, id: &str, ahead: i64) {
+    let opened = stores::open(ts.state(), id).await.ok().unwrap();
+    let log: String = sqlx::query_scalar("SELECT log_id FROM audit_head")
+        .fetch_one(&ts.state().db.pool)
+        .await
+        .unwrap();
+    let log = data_encoding::HEXLOWER.decode(log.as_bytes()).unwrap();
+    let anchor = Anchor {
+        log: log.try_into().unwrap(),
+        seq: head(ts).await + ahead,
+        created: now_ms(),
+        hash: [9; 32],
+    };
+    let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+    put_anchor(&opened.store, k_srv, repo_id, &anchor)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_copy_is_named() {
+    for (ahead, kind) in [(0, "changed"), (5, "missing")] {
+        let (ts, api, a) = anchored(&Backend::Sqlite).await;
+        put_as_another(&ts, &a, ahead).await;
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{kind}] {got}");
+        assert_eq!(kinds(&got), [kind], "{got}");
+        assert_eq!(got["problems"][0]["other_server"], true, "{got}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_database_is_noticed() {
+    let mut ts = quiet(&Backend::Sqlite).await;
+    let a = ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    let copy = ts.dir.path().join("copy.db");
+    sql(&ts, format!("VACUUM INTO '{}'", copy.display())).await;
+    for _ in 0..5 {
+        one_record(&ts).await;
+    }
+    let ended = head(&ts).await;
+    // The wall clock of the anchor stays before the restart below.
+    at(&ts, now_ms() + 2 * HOUR);
+    anchor::tick(ts.state(), now_ms()).await.unwrap();
+    let anchored_at = stores::current(ts.state()).stores[&a]
+        .placed
+        .unwrap()
+        .created;
+
+    let url = format!("sqlite://{}?mode=rw", copy.display());
+    ts.config.database_url = lodestore_server::config::Secret::new(url);
+    ts.restart().await;
+    let api = ts.api().await;
+    assert_eq!(set_days(&api, 90).await, 204);
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "mismatch", "{got}");
+    let problem = got["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["to"] == ended)
+        .unwrap_or_else(|| panic!("{got}"));
+    assert!(problem["count"].as_u64().unwrap() > 0, "{got}");
+    assert_eq!(problem["to_at"], anchored_at, "{got}");
+    assert_eq!(problem["store"], a.as_str(), "{got}");
+    assert_eq!(problem["anchor"], ended, "{got}");
+    assert_eq!(problem["other_server"], false, "{got}");
+    assert_eq!(set_days(&api, 100).await, 204);
+    assert!(head(&ts).await > 0);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_log_in_an_old_bucket_asks_once() {
+    let ts = quiet(&Backend::Sqlite).await;
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    let old = one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    reset_log(&ts).await;
+    sql(
+        &ts,
+        "UPDATE audit_head SET log_id = '33333333333333333333333333333333'",
+    )
+    .await;
+    let api = ts.api().await;
+    at(&ts, now_ms() + 2 * MINUTE);
+    assert!(integrity::step(ts.state(), now_ms()).await);
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "mismatch", "{got}");
+    assert_eq!(kinds(&got), ["other_log"], "{got}");
+    assert_eq!(got["problems"][0]["to"], old, "{got}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_check_comes_a_minute_after_start() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let step = async |later: i64| {
+        at(&ts, now_ms() + later);
+        integrity::step(ts.state(), now_ms() + later).await
+    };
+    assert!(!step(50_000).await);
+    assert!(step(MINUTE).await);
+    assert!(!step(MINUTE + 1_000).await);
+    // A new repository gets its first anchor, and that is checked.
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms() + 2 * MINUTE).await;
+    assert!(step(2 * MINUTE).await);
+    assert!(!step(3 * MINUTE).await);
+    // Confirmed: in a day. With nothing to confirm it: in an hour.
+    assert!(!step(23 * HOUR).await);
+    assert!(step(25 * HOUR).await);
+    std::fs::rename(ts.local_repo_root("a"), ts.local_repo_root("away")).unwrap();
+    assert!(step(50 * HOUR).await);
+    assert!(!step(50 * HOUR + 59 * MINUTE).await);
+    assert!(step(52 * HOUR).await);
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returned_store_is_checked_at_once() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+    std::fs::rename(&root, &away).unwrap();
+    one_record(&ts).await;
+    let start = now_ms() + 2 * HOUR;
+    tick(&ts, start).await;
+    at(&ts, start);
+    assert!(integrity::step(ts.state(), start).await);
+    assert_eq!(store(&view(&api).await, &a)["state"], "unreachable");
+    let later = start + 3 * HOUR;
+    tick(&ts, later).await;
+    assert!(integrity::step(ts.state(), later).await);
+    assert!(!integrity::step(ts.state(), later).await);
+
+    // The next check is an hour away, and the pause after the failure is not.
+    std::fs::rename(&away, &root).unwrap();
+    let back = later + 11 * MINUTE;
+    tick(&ts, back).await;
+    if !integrity::step(ts.state(), back).await {
+        panic!("{}", view(&api).await);
+    }
+    let got = view(&api).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_can_be_asked_for() {
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    ts.create_local_repository("a").await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    let records = |action: &str| {
+        let query = format!("SELECT COUNT(*) FROM audit_events WHERE action = '{action}'");
+        let pool = ts.state().db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let operator = ts.user("op", "operator").await;
+    assert_eq!(operator.post(CHECK, &json!({})).await.status(), 403);
+    let token = json!({ "name": "t", "scopes": ["audit:read"], "expires_in_days": null });
+    let made: Value = api
+        .post("/api/v1/tokens", &token)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let bearer = reqwest::Client::new()
+        .post(format!("{}{CHECK}", ts.rest_url()))
+        .bearer_auth(made["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), 403);
+
+    let gate = ts.state().audit.hooks.check_gate.clone().lock_owned().await;
+    assert_eq!(api.post(CHECK, &json!({})).await.status(), 202);
+    let (state, now) = (ts.state().clone(), now_ms());
+    let running = tokio::spawn(async move { integrity::step(&state, now).await });
+    listed_past(&ts, 0).await;
+    assert_eq!(view(&api).await["running"], true);
+    assert_eq!(api.post(CHECK, &json!({})).await.status(), 202);
+    drop(gate);
+    assert!(running.await.unwrap());
+    // The one that was running is the one that was asked for again.
+    assert!(!integrity::step(ts.state(), now_ms()).await);
+    assert_eq!(view(&api).await["running"], false);
+
+    let asked = records("audit.check").await;
+    assert!(asked > 0);
+    let all = head(&ts).await;
+    check(&ts, &api, now_ms()).await;
+    assert_eq!(head(&ts).await, all);
+    ts.stop().await;
+}
+
+#[test]
+fn every_action_is_in_the_schema() {
+    let spec = serde_json::to_value(lodestore_server::api::openapi()).unwrap();
+    let schemas = &spec["components"]["schemas"];
+    let codes: Vec<&str> = lodestore_server::audit::ACTIONS
+        .iter()
+        .map(|(code, _)| *code)
+        .collect();
+    assert_eq!(schemas["AuditAction"]["type"], "string");
+    assert_eq!(schemas["AuditAction"]["enum"], json!(codes));
+    assert_eq!(
+        schemas["AuditItem"]["properties"]["action"]["type"],
+        "string"
+    );
+}
+
+/// A server with one repository behind a proxy, anchored at its end.
+async fn in_the_cloud() -> (MinioServer, TestServer, Api, String, FaultProxy) {
+    let minio = MinioServer::start().await;
+    minio.create_bucket("audit").await;
+    let proxy = FaultProxy::start(minio.endpoint(), FaultPlan::none()).await;
+    let ts = quiet(&Backend::Sqlite).await;
+    let api = ts.api().await;
+    let cloud = cloud_repository(&ts, &minio, &proxy.endpoint()).await;
+    one_record(&ts).await;
+    tick(&ts, now_ms()).await;
+    (minio, ts, api, cloud, proxy)
+}
+
+const DENIED: &str = "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>";
+const NOT_IMPLEMENTED: &str =
+    "<Error><Code>NotImplemented</Code><Message>Not implemented.</Message></Error>";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_is_judged_by_what_its_lists_say() {
+    let nothing = "<ListBucketResult><Name>audit</Name><IsTruncated>false</IsTruncated>\
+                   </ListBucketResult>";
+    let no_versions = "<ListVersionsResult><Name>audit</Name><IsTruncated>false</IsTruncated>\
+                       </ListVersionsResult>";
+    let cases = [
+        // A store without versions confirms; one that refuses to list them does not.
+        ("versions", 501, NOT_IMPLEMENTED, "confirmed", "unsupported"),
+        ("versions", 403, DENIED, "partial", "refused"),
+        // Listing forbidden.
+        ("list-type", 403, DENIED, "unreachable", ""),
+    ];
+    for (query, status, body, state, versions) in cases {
+        let (_minio, ts, api, cloud, proxy) = in_the_cloud().await;
+        proxy.answer_query("GET", query, status, body);
+        let got = check(&ts, &api, now_ms()).await;
+        let shown = store(&got, &cloud);
+        assert_eq!(shown["state"], state, "[{status}] {got}");
+        assert_eq!(shown["versions"].as_str().unwrap_or(""), versions, "{got}");
+        let outcome = if state == "confirmed" {
+            "ok"
+        } else {
+            "unconfirmed"
+        };
+        assert_eq!(got["outcome"], outcome, "[{status}] {got}");
+        ts.stop().await;
+    }
+
+    // Lists that leave the anchors out, while each of them can still be read.
+    let (_minio, ts, api, cloud, proxy) = in_the_cloud().await;
+    proxy.answer_query("GET", "list-type", 200, nothing);
+    proxy.answer_query("GET", "versions", 200, no_versions);
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(kinds(&got), Vec::<&str>::new(), "{got}");
+    assert_eq!(got["outcome"], "unconfirmed", "{got}");
+    assert!(store(&got, &cloud)["anchor_record"].is_i64(), "{got}");
+    ts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_list_is_partial() {
+    let (_minio, ts, api, cloud, proxy) = in_the_cloud().await;
+    ts.state().audit.hooks.read_limit_ms.store(3_000, SeqCst);
+    let (_arrived, _release) = proxy.hold("GET", &["versions"]);
+    let got = check(&ts, &api, now_ms()).await;
+    let shown = store(&got, &cloud);
+    assert_eq!(shown["state"], "partial", "{got}");
+    assert_eq!(got["reasons"], json!(["partial"]), "{got}");
+    let detail = shown["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("locks/") && detail.contains("1 objects"),
+        "{detail}"
+    );
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "ok", "{got}");
+    ts.stop().await;
+}
+
+/// A folder is listed whole, unlike a bucket, so anything can be in the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_in_locks_are_counted_and_left() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    let foreign = ts.local_repo_root("a").join("locks/x-not-an-anchor");
+    std::fs::write(&foreign, b"").unwrap();
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(store(&got, &a)["strangers"], 1, "{got}");
+    assert_eq!(got["outcome"], "ok", "{got}");
+    assert!(foreign.exists());
     ts.stop().await;
 }

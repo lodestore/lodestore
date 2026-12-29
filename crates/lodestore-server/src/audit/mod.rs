@@ -7,6 +7,7 @@ pub mod budget;
 pub mod classify;
 pub mod export;
 pub mod fields;
+pub mod integrity;
 pub mod log;
 pub mod object;
 pub mod outcomes;
@@ -51,6 +52,7 @@ pub struct AuditState {
     pub retention: retention::Retention,
     pub stores: stores::Stores,
     pub anchors: anchor::Anchors,
+    pub integrity: integrity::Integrity,
     /// Somebody asked for a check of the log.
     check_wanted: Arc<AtomicBool>,
     #[cfg(feature = "test-hooks")]
@@ -81,6 +83,12 @@ pub struct Hooks {
     pub slept_ms: std::sync::atomic::AtomicI64,
     /// How long a pass of anchors waits for one repository.
     pub store_wait_ms: std::sync::atomic::AtomicU64,
+    /// How long a check reads one repository, and how many names it reads.
+    pub read_limit_ms: std::sync::atomic::AtomicU64,
+    pub name_limit: std::sync::atomic::AtomicU64,
+    /// Holds a check once it has listed the anchors, and counts those that have.
+    pub check_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub listed: std::sync::atomic::AtomicU64,
     /// The `ClientGone` of the latest recorded request.
     pub last_gone: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
@@ -167,6 +175,35 @@ impl AuditState {
         }
     }
 
+    async fn after_listing(&self) {
+        self.hooks
+            .listed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.hooks.check_gate.lock().await);
+    }
+
+    fn read_limit(&self) -> Duration {
+        match self
+            .hooks
+            .read_limit_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => integrity::READ_LIMIT,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    fn name_limit(&self) -> usize {
+        match self
+            .hooks
+            .name_limit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => lodestore_format::audit::anchor::MAX_NAMES,
+            limit => usize::try_from(limit).unwrap_or(usize::MAX),
+        }
+    }
+
     fn saw_gone(&self, gone: &tokio_util::sync::CancellationToken) {
         let last = self.hooks.last_gone.lock();
         *last.unwrap_or_else(PoisonError::into_inner) = Some(gone.clone());
@@ -217,7 +254,22 @@ impl AuditState {
         anchor::WAIT
     }
 
+    async fn after_listing(&self) {}
+
+    fn read_limit(&self) -> Duration {
+        integrity::READ_LIMIT
+    }
+
+    fn name_limit(&self) -> usize {
+        lodestore_format::audit::anchor::MAX_NAMES
+    }
+
     fn saw_gone(&self, _: &tokio_util::sync::CancellationToken) {}
+}
+
+fn clock_ms() -> i64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
 impl AuditState {
@@ -225,9 +277,7 @@ impl AuditState {
     /// machine sleeps, which only makes things happen later: an expired record
     /// stays for good on a machine that sleeps more than an hour every day.
     pub fn monotonic_ms(&self) -> i64 {
-        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-        let passed = i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX);
-        passed.saturating_add(self.slept_ms())
+        clock_ms().saturating_add(self.slept_ms())
     }
 
     /// Asks for a check of the log as soon as one can run.

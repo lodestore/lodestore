@@ -1,7 +1,7 @@
 //! Anchors: once an hour the end of the log is signed, by the name of an empty
 //! object, into every repository the log uses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
@@ -12,6 +12,7 @@ use sqlx::Row;
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
+use super::integrity;
 use super::stores::{self, OpenError};
 use crate::db::now_ms;
 use crate::state::AppState;
@@ -29,6 +30,8 @@ const MINUTE_MS: i64 = 60 * 1000;
 #[derive(Clone, Default)]
 pub struct Anchors {
     slots: Arc<Mutex<HashMap<String, Slot>>>,
+    /// Those this process put, to tell them from another's.
+    put: Arc<Mutex<HashSet<Anchor>>>,
 }
 
 #[derive(Default)]
@@ -43,6 +46,9 @@ struct Slot {
     error: Option<String>,
     /// The head no name could be made for: a new one ends the pause.
     unnamed: Option<Head>,
+    /// The last anchor was not there: the number of checks there were then. The
+    /// next one is put after another check.
+    missing: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +76,16 @@ pub struct Status {
 impl Anchors {
     fn slots(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Held by whoever reads or writes the anchors of a repository.
+    pub(super) fn busy(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.slots().entry(id.to_string()).or_default().busy.clone()
+    }
+
+    pub(super) fn put_here(&self, anchor: &Anchor) -> bool {
+        let put = self.put.lock().unwrap_or_else(PoisonError::into_inner);
+        put.contains(anchor)
     }
 }
 
@@ -137,15 +153,7 @@ pub async fn tick(state: &AppState, now: i64) -> anyhow::Result<()> {
         let tasks: Vec<_> = chunk
             .iter()
             .filter_map(|id| {
-                let busy = state
-                    .audit
-                    .anchors
-                    .slots()
-                    .entry(id.clone())
-                    .or_default()
-                    .busy
-                    .clone();
-                let busy = busy.try_lock_owned().ok()?;
+                let busy = state.audit.anchors.busy(id).try_lock_owned().ok()?;
                 Some(tokio::spawn(one(
                     state.clone(),
                     id.clone(),
@@ -196,6 +204,10 @@ fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
         slot.placed = known.placed.map(|p| past(p.created));
         slot.looked = slot.looked.or(slot.placed);
     }
+    let recovering = match slot.missing {
+        Some(checks) if integrity::checks(state) <= checks => return None,
+        missing => missing.is_some(),
+    };
     let renamed = slot.unnamed.as_ref().is_some_and(|head| *head != end.head);
     if mono < slot.retry && !renamed {
         return None;
@@ -205,8 +217,10 @@ fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
             .is_none_or(|a| (p.log, p.seq, p.hash) != (a.log, a.seq, a.hash))
     });
     let older = |time: Option<i64>| time.is_none_or(|t| mono.saturating_sub(t) >= EVERY_MS);
-    let put = changed && (known.placed.is_none() || older(slot.placed));
-    let look = known.placed.filter(|_| put || older(slot.looked));
+    let put = recovering || changed && (known.placed.is_none() || older(slot.placed));
+    let look = known
+        .placed
+        .filter(|_| !recovering && (put || older(slot.looked)));
     (put || look.is_some()).then_some(Plan { look, put })
 }
 
@@ -215,6 +229,10 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
         return;
     };
     let put = plan.put;
+    let first = stores::current(&state)
+        .stores
+        .get(&id)
+        .is_some_and(|k| k.placed.is_none());
     let result = attempt(&state, &id, &end, plan).await;
     let mono = state.audit.monotonic_ms();
     let placed = end.anchor.filter(|_| put);
@@ -223,16 +241,27 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
         let slot = slots.entry(id.clone()).or_default();
         match &result {
             Ok(Done::Answered) => {
-                if slot.failures > 0 {
+                // A check that did not see this repository is to be run again, and
+                // the first anchor of a new one is to be checked.
+                let back = slot.failures > 0 && !integrity::confirmed(&state, &id);
+                let first = put && first;
+                if back || first {
                     state.audit.want_check();
                 }
                 (slot.alive, slot.looked) = (Some(mono), Some(mono));
-                if put {
-                    slot.placed = Some(mono);
+                if let Some(anchor) = placed {
+                    (slot.placed, slot.missing) = (Some(mono), None);
+                    let put = &state.audit.anchors.put;
+                    put.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(anchor);
                 }
                 (slot.failures, slot.retry, slot.error, slot.unnamed) = (0, 0, None, None);
             }
-            Ok(Done::Gone) => state.audit.want_check(),
+            Ok(Done::Gone) => {
+                slot.missing = Some(integrity::checks(&state));
+                state.audit.want_check();
+            }
             Err(failed) => {
                 slot.failures = slot.failures.saturating_add(1);
                 let minutes = 5i64 << slot.failures.saturating_sub(1).min(4);

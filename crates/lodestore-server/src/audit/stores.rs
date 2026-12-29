@@ -33,6 +33,16 @@ pub struct Memory {
     pub stores: BTreeMap<String, Known>,
     /// In the order their repositories were connected.
     pub witnesses: Vec<Witness>,
+    /// Anchors that were put and are not there any more, until an
+    /// administrator has acknowledged them.
+    #[serde(default)]
+    pub gone: Vec<Gone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gone {
+    pub store: String,
+    pub anchor: Anchor,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -183,6 +193,8 @@ pub struct Listed {
     pub id: String,
     pub name: String,
     pub differs: Option<Differs>,
+    /// Where the database says it is now; none if it has no row.
+    pub place: Option<Place>,
 }
 
 /// Every repository the log remembers or the database has, and how each
@@ -202,6 +214,7 @@ pub fn compare(memory: &Memory, found: &BTreeMap<String, Found>) -> Vec<Listed> 
                     .or_else(|| known.map(|k| k.name.clone()))
                     .unwrap_or_default(),
                 differs: differs(memory, id, now),
+                place: now.map(|f| f.place.clone()),
             }
         })
         .collect()
@@ -263,8 +276,30 @@ async fn found(state: &AppState) -> anyhow::Result<BTreeMap<String, Found>> {
 
 /// [`compare`] against the database as it is now.
 pub async fn list(state: &AppState) -> anyhow::Result<Vec<Listed>> {
+    list_of(state, &current(state)).await
+}
+
+/// [`list`] for a memory somebody holds on to.
+pub(super) async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result<Vec<Listed>> {
     let found = found(state).await?;
-    Ok(compare(&current(state), &found))
+    Ok(compare(memory, &found))
+}
+
+/// Whether the repository the database names now opens with its own key, as the
+/// one an administrator could accept in place of what the log remembers.
+pub(super) async fn openable(state: &AppState, id: &str) -> bool {
+    let Ok(Some((_, Some(access)))) = find(state, id).await else {
+        return false;
+    };
+    catalog::open_with_access(state, id, access)
+        .await
+        .is_ok_and(|opened| own_key(&opened))
+}
+
+/// Whether the key opened is the one the repository says it has.
+fn own_key(opened: &OpenRepository) -> bool {
+    let public_key = opened.config.hpke.as_ref().map(|h| &h.public_key);
+    public_key == Some(&opened.keys.public_key_bytes())
 }
 
 pub enum OpenError {
@@ -296,8 +331,7 @@ pub async fn open(state: &AppState, id: &str) -> Result<OpenRepository, OpenErro
             Ok(_) => OpenError::Differs(Differs::Contents),
             Err(error) => OpenError::Failed(error),
         })?;
-    let public_key = opened.config.hpke.as_ref().map(|h| &h.public_key);
-    if public_key != Some(&opened.keys.public_key_bytes()) {
+    if !own_key(&opened) {
         return Err(OpenError::Differs(Differs::Key));
     }
     Ok(opened)
