@@ -161,7 +161,8 @@ export function IntegrityLine() {
 		</Button>
 	);
 
-	const retention = useGetAuditRetention().data;
+	const period = useGetAuditRetention();
+	const retention = period.data;
 	const [keeping, setKeeping] = useState(false);
 	const keptButton = useRef<HTMLButtonElement>(null);
 	const kept = retention && (
@@ -223,6 +224,17 @@ export function IntegrityLine() {
 				className="flex flex-col gap-2 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
 			>
 				{body}
+				{period.isError && !retention && (
+					<Line
+						icon={TriangleAlert}
+						tone="text-warning"
+						words={copy.audit.retention.loadFailed}
+					>
+						<Button variant="outline" onClick={() => void period.refetch()}>
+							{copy.errors.retry}
+						</Button>
+					</Line>
+				)}
 			</div>
 			{data !== undefined && (
 				<AcknowledgeGapDialog

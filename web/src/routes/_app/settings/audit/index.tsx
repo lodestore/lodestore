@@ -2,7 +2,7 @@ import { keepPreviousData } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
-import { useListAuditRecords } from "@/api/gen/endpoints";
+import { useGetAuditRetention, useListAuditRecords } from "@/api/gen/endpoints";
 import type { ListAuditRecordsParams } from "@/api/gen/model";
 import { ScopeGate } from "@/components/no-access";
 import {
@@ -165,6 +165,7 @@ function AuditLog({ filters }: { filters: ExportFilters }) {
 		}
 	}, [offLast, lastPage, records.isPlaceholderData, navigate]);
 
+	const keptDays = useGetAuditRetention().data?.days;
 	const narrowed = Boolean(q || actor || action || outcome || object);
 	// A log older than the period may hold records the period hides.
 	const nothingRecorded =
@@ -204,6 +205,9 @@ function AuditLog({ filters }: { filters: ExportFilters }) {
 			<Empty>
 				<EmptyHeader>
 					<EmptyTitle>{text.noMatch}</EmptyTitle>
+					{keptDays != null && (
+						<EmptyDescription>{text.noMatchBody(keptDays)}</EmptyDescription>
+					)}
 				</EmptyHeader>
 				<EmptyContent>
 					<Button

@@ -152,6 +152,8 @@ function Store({
 						</Button>
 					)}
 					<Button
+						// Its own element, so a decision's opener is gone once it turns into the other.
+						key={unused ? "again" : "stop"}
 						type="button"
 						variant="outline"
 						data-decides={store.id}
@@ -267,12 +269,12 @@ function Details({
 					event.preventDefault();
 					const button = opener.current;
 					if (button?.isConnected) return button.focus();
-					// The decision took the button away: the row, or what it offers now.
+					// The decision took the button away, and the next check may take
+					// the one that replaces it: the row stays.
 					const id = button?.dataset.decides;
-					const row = list.current?.querySelector<HTMLElement>(
-						`[data-store="${id}"]`,
-					);
-					(row?.querySelector("button") ?? row)?.focus();
+					list.current
+						?.querySelector<HTMLElement>(`[data-store="${id}"]`)
+						?.focus();
 				}}
 			/>
 		</>

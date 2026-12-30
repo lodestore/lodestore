@@ -515,6 +515,15 @@ describe("audit filters", () => {
 		).toBeInTheDocument();
 	});
 
+	it("says how old a record that is gone would be", async () => {
+		mockAudit([]);
+		await open("?q=zzz");
+
+		expect(
+			await screen.findByText("Records older than 1 year are deleted."),
+		).toBeInTheDocument();
+	});
+
 	it("offers to clear filters that match nothing", async () => {
 		const user = userEvent.setup();
 		mockAudit([]);
@@ -564,7 +573,11 @@ describe("audit filters", () => {
 		);
 
 		mockAudit([policyChange]);
-		await user.click(screen.getByRole("button", { name: "Retry loading" }));
+		await user.click(
+			within(screen.getByRole("alert")).getByRole("button", {
+				name: "Retry loading",
+			}),
+		);
 		await rows();
 	});
 });
@@ -595,6 +608,35 @@ const buttons = (row: HTMLElement) =>
 		.map((b) => b.textContent);
 
 describe("expanded record", () => {
+	it("words what a restore does with a file that is there", async () => {
+		const { fields } = await expand({
+			...policyChange,
+			action: "restore.start",
+			changes: [],
+			details: { replace: true, conflict: "overwrite_changed" },
+		});
+
+		expect(fields()).toMatchObject({
+			"If a file already exists": "Overwrite changed files",
+		});
+	});
+
+	it("words a refusal for an old password", async () => {
+		const [row] = await show([
+			{
+				...policyChange,
+				action: "audit.change_store",
+				outcome: "refused",
+				code: "step_up_required",
+				changes: [],
+				details: {},
+			},
+		]);
+
+		expect(row).toHaveTextContent("The password had to be confirmed first.");
+		expect(row).not.toHaveTextContent("step_up_required");
+	});
+
 	const job = (found: boolean) =>
 		server.use(
 			http.get("/api/v1/jobs/job-1", () =>
@@ -1336,6 +1378,27 @@ describe("check details", () => {
 		expect(sent).toMatchObject([{ use, reason: "Because" }]);
 	});
 
+	it("keeps the focus on the row when its new button may go too", async () => {
+		const { user, decision, box } = await deciding(
+			() =>
+				HttpResponse.json(
+					integrity({
+						outcome: "unconfirmed",
+						reasons: ["unreachable"],
+						stores: [auditStore("s3-main", { state: "unreachable" })],
+					}),
+				),
+			auditStore("s3-main", { state: "not_used" }),
+			"Use again",
+		);
+		await user.type(within(decision).getByRole("textbox"), "Back");
+		await user.click(
+			within(decision).getByRole("button", { name: "Use again" }),
+		);
+
+		await waitFor(() => expect(row(box, "s3-main")).toHaveFocus());
+	});
+
 	it("opens from a gap that cannot be acknowledged without a repository", async () => {
 		const click = user();
 		await checked(gap(), [record(17950)]);
@@ -1361,6 +1424,28 @@ describe("check details", () => {
 });
 
 describe("how long records are kept", () => {
+	it("says that the period did not load and asks again", async () => {
+		const user = userEvent.setup();
+		mockAudit(f1);
+		server.use(
+			http.get("/api/v1/audit/retention", () => apiError(500, "x", "x"), {
+				once: true,
+			}),
+		);
+		await open();
+
+		const failed = await screen.findByText(
+			"Could not load how long records are kept.",
+		);
+		await user.click(
+			within(line()).getByRole("button", { name: "Retry loading" }),
+		);
+		expect(
+			await screen.findByRole("button", { name: "Kept for 1 year" }),
+		).toBeInTheDocument();
+		expect(failed).not.toBeInTheDocument();
+	});
+
 	/** The page with the dialog of the period open. */
 	async function kept(
 		over: Parameters<typeof period>[0] = {},
@@ -1967,6 +2052,13 @@ describe("mismatch", () => {
 		expect(ackButton()).toBeInTheDocument();
 		expect(line().querySelector(".lucide-shield-alert")).not.toBeNull();
 		expect(line().querySelector(".text-success")).toBeNull();
+	});
+
+	it("ends the log before the gap, not at what was recorded since", async () => {
+		await checked(gap(), [record(17952)]);
+		await waitFor(() =>
+			expect(alert()).toHaveTextContent("This log ends at 17,950."),
+		);
 	});
 
 	it("does not say the log ends where it goes on", async () => {

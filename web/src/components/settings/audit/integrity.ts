@@ -57,10 +57,11 @@ export function problemBody(
 	if (kind === "missing") {
 		if (shown && to_at != null) {
 			const covered = text.covers(repo, atWhen(to_at), anchor);
-			// Only a log that is shorter than the anchor says ends there.
+			// Only a log cut short says where it ends: before the gap, as what was
+			// recorded since takes the lost numbers again.
 			body.push(
-				head !== undefined && head < anchor
-					? `${covered} ${text.endsAt(head)}`
+				head !== undefined && head < anchor && to === anchor
+					? `${covered} ${text.endsAt(from - 1)}`
 					: covered,
 			);
 		}

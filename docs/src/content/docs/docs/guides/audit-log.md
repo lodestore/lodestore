@@ -70,7 +70,7 @@ The server remembers the repositories it writes anchors to, apart from their row
 - **Stop using it**, for a repository you removed, or one that changed, does not answer or holds too many objects. No new anchors go there and checks no longer wait for it. Existing anchors stay, and backups are not affected.
 - **Use again** brings it back.
 
-Each asks for a reason and your password, and is recorded. **If you did not make the change, do not accept it:** someone edited the server database or the bucket.
+Each asks for a reason, and for your password if you have not entered it in the last 15 minutes, and is recorded. **If you did not make the change, do not accept it:** someone edited the server database or the bucket.
 
 ## Other files under `locks/`
 
@@ -80,7 +80,7 @@ If a host floods the repository with names `locks/audit-v1-…` (**too many obje
 
 ## How long records are kept
 
-The log is kept for 365 days. Change it with **Kept for …** above the filters: from 90 to 3650 days. Before you shorten it, the dialog shows how many records will be deleted and older than which date; this cannot be undone, so export them first if you need them. A shorter period asks for your password.
+The log is kept for 365 days. Change it with **Kept for …** above the filters: from 90 to 3650 days. Before you shorten it, the dialog shows how many records will be deleted and older than which date; this cannot be undone, so export them first if you need them. A shorter period asks for your password if you have not entered it in the last 15 minutes.
 
 The server deletes only the oldest records, at least a day after it noted that they had expired, and **only after a check against the anchors confirms them**. Otherwise a damaged or rewritten log could be cleaned away. While it does not delete, the dialog says why and what to do; the database grows meanwhile.
 
