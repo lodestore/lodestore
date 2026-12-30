@@ -3,7 +3,7 @@
 //! there. The row is sealed with the unlock key, so writing the database does
 //! not change what the log trusts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -373,8 +373,19 @@ pub async fn list(state: &AppState) -> anyhow::Result<Vec<Listed>> {
 }
 
 /// [`list`] for a memory somebody holds on to.
-pub(super) async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result<Vec<Listed>> {
-    let found = found(state).await?;
+pub async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result<Vec<Listed>> {
+    let mut found = found(state).await?;
+    // One the server connected after `memory` was taken is not one added past
+    // it. Asked after the rows, and `coming` before the memory: an id leaves
+    // the first only once it is in the second. Takes no lock of the writer:
+    // some callers hold it.
+    if found.keys().any(|id| !memory.stores.contains_key(id)) {
+        let coming = state.audit.stores.coming();
+        let now = current(state);
+        found.retain(|id, _| {
+            memory.stores.contains_key(id) || !(coming.contains(id) || now.stores.contains_key(id))
+        });
+    }
     Ok(compare(memory, &found))
 }
 
@@ -590,11 +601,39 @@ pub struct Stores {
     /// whether the memory has moved on since.
     writer: Arc<tokio::sync::Mutex<(Option<Sealed>, bool)>>,
     current: Arc<RwLock<Arc<Memory>>>,
+    /// What a change being committed adds: its row may be seen before the
+    /// memory is published.
+    coming: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl Stores {
     fn publish(&self, memory: Memory) {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(memory);
+    }
+
+    fn coming(&self) -> BTreeSet<String> {
+        let coming = self.coming.read();
+        coming.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn announce(&self, memory: &Memory) -> Coming<'_> {
+        *self.coming.write().unwrap_or_else(PoisonError::into_inner) =
+            memory.stores.keys().cloned().collect();
+        Coming(self)
+    }
+}
+
+/// Withdraws what was announced, also when the commit fails or is abandoned.
+struct Coming<'a>(&'a Stores);
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        let mut coming = self
+            .0
+            .coming
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        coming.clear();
     }
 }
 
@@ -639,6 +678,7 @@ impl Change {
     ) -> anyhow::Result<()> {
         let sealed = seal(state, &self.memory)?;
         upsert(&mut *tx, &sealed).await?;
+        let _coming = state.audit.stores.announce(&self.memory);
         if let Err(error) = tx.commit().await
             // The commit may have happened all the same.
             && read_row(state).await? != Some(sealed.clone())
