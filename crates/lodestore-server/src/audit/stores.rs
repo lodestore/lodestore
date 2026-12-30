@@ -138,7 +138,7 @@ pub struct Found {
     pub name: String,
     pub place: Place,
     /// The pinned key of an SFTP host.
-    host_key: Option<String>,
+    pub(super) host_key: Option<String>,
     /// Of the master key in the same row; none if it does not open.
     k_srv: Option<Key32>,
 }

@@ -831,8 +831,9 @@ pub(super) async fn problem(
         }
         (Err(Uncovered::Overflow), _) => {
             "More was found wrong than the server can remember: over 100,000 breaks, or over 5,000 \
-             anchors that don't match. Acknowledging does not end this, so nothing is deleted from \
-             the audit log."
+             anchors that don't match. Acknowledging alone does not end this: after too many \
+             anchors, every repository used for the log also has to be read whole. Until then \
+             nothing is deleted from the audit log."
         }
         (Err(Uncovered::Mismatch), _) => {
             "The audit log doesn't match its anchors, so nothing is deleted. Acknowledge the gap \

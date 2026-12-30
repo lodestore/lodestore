@@ -299,7 +299,11 @@ pub async fn store(
         return Err(moved());
     }
     let found = match found {
-        Some(Ok(found)) if Some(&found.place) == store.place.as_ref() => Some(found),
+        Some(Ok(found))
+            if Some(&found.place) == store.place.as_ref() && found.host_key == store.host_key =>
+        {
+            Some(found)
+        }
         Some(Ok(_)) => return Err(moved()),
         Some(Err(why)) => {
             return Err(ApiError::Unprocessable(
