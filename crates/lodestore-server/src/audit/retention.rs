@@ -2,21 +2,26 @@
 //! of the log, older than the period, a batch at a time, each batch with a
 //! sealed record of itself in the same transaction.
 //!
-//! The columns are not believed. Before the first batch the whole log is read
-//! and checked from its bodies, and what is appended meanwhile is checked before
-//! each batch.
+//! Nothing is deleted unless a fresh check confirmed the log against its
+//! anchors. And the columns are not believed: before the first batch the whole
+//! log is read again from its bodies, and what is appended meanwhile is read
+//! before each batch.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use lodestore_format::audit::anchor::Anchor;
+use lodestore_format::audit::verify::Verifier;
 use lodestore_format::audit::{
-    Detail, Envelope, GENESIS, Outcome, Record, RecordKind, record_hash,
+    ACKNOWLEDGE_GAP, Detail, Envelope, Outcome, Record, RecordKind, is_sealed, is_service,
+    record_hash,
 };
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row};
 
+use super::integrity::{self, Uncovered};
 use super::seal::{self, Keys};
+use super::stores::{self, Kept, Memory};
 use super::{Entry, log};
 use crate::state::AppState;
 
@@ -41,8 +46,7 @@ pub(super) const CHANGE: &str = "audit.change_retention";
 const EXPIRED: &str = "audit.expired";
 
 pub const UNVERIFIED: &str = "The record that sets the period can't be verified, so nothing is \
-                              deleted. Set the period again. If the log then does not match itself, its \
-                              start can no longer be accounted for and is not cleaned.";
+                              deleted. Set the period again.";
 
 /// What the log says about how long it is kept.
 pub enum Period {
@@ -117,7 +121,7 @@ pub async fn period(conn: &mut AnyConnection, keys: &Keys) -> sqlx::Result<Perio
         Some(Detail::Int(days)) if (MIN_DAYS..=MAX_DAYS).contains(days) => *days,
         _ => return Ok(Period::Unverified),
     };
-    if !seal::is_sealed(keys, &hash, &seals) {
+    if !is_sealed(keys, seq, &hash, &seal::parse(&seals)) {
         return Ok(Period::Unverified);
     }
     let set_by = if record.action == CHANGE {
@@ -145,12 +149,12 @@ pub struct Retention {
     blocked: Arc<Mutex<Option<(i64, String)>>>,
     /// Whether the latest pass ended in an error.
     failed: Arc<AtomicBool>,
+    /// The record a check was last asked about, so that a pass and a check
+    /// that disagree do not call each other without end.
+    asked: Arc<Mutex<Option<i64>>>,
     /// The monotonic and the wall clock at the latest note, or at the first pass
     /// of this process.
     anchor: Arc<Mutex<Option<(i64, i64)>>>,
-    /// Added to the monotonic clock, for tests that move the time.
-    #[cfg(feature = "test-hooks")]
-    pub slept_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Retention {
@@ -174,30 +178,19 @@ impl Retention {
         })
     }
 
-    /// Milliseconds on a clock that nobody sets. It may stand still while the
-    /// machine sleeps, which only puts a deletion off: for good on a machine that
-    /// sleeps more than an hour every day.
-    fn monotonic_ms(&self) -> i64 {
-        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-        let passed = i64::try_from(START.elapsed().as_millis()).unwrap_or(i64::MAX);
-        #[cfg(feature = "test-hooks")]
-        let passed = passed.saturating_add(self.slept_ms.load(Ordering::SeqCst));
-        passed
+    fn anchor(&self, monotonic: i64, now: i64) {
+        *self.anchor.lock().unwrap_or_else(PoisonError::into_inner) = Some((monotonic, now));
     }
 
-    fn anchor(&self, now: i64) {
-        *self.anchor.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((self.monotonic_ms(), now));
-    }
-
-    /// Whether the wall clock was set forward since the anchor.
-    fn stepped(&self, now: i64) -> bool {
+    /// Whether the wall clock was set forward since the anchor, `monotonic`
+    /// being the clock nobody sets.
+    fn stepped(&self, monotonic: i64, now: i64) -> bool {
         let anchor = *self.anchor.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((monotonic, wall)) = anchor else {
-            self.anchor(now);
+        let Some((then, wall)) = anchor else {
+            self.anchor(monotonic, now);
             return false;
         };
-        let passed = self.monotonic_ms().saturating_sub(monotonic);
+        let passed = monotonic.saturating_sub(then);
         now.saturating_sub(wall) > passed.saturating_add(STEP_MS)
     }
 
@@ -205,12 +198,27 @@ impl Retention {
     pub fn clear(&self) {
         self.set_blocked(None);
     }
+}
 
-    fn block(&self, now: i64, seq: i64) {
-        let problem =
-            format!("The audit log doesn't match itself at record {seq}, so nothing is deleted.");
-        tracing::warn!(seq, "{problem}");
-        self.set_blocked(Some((now, problem)));
+/// The log was found wrong at record `seq`: nothing is deleted for a day, and
+/// the log is to be checked.
+fn block(state: &AppState, now: i64, seq: i64) {
+    let problem =
+        format!("The audit log doesn't match itself at record {seq}, so nothing is deleted.");
+    tracing::warn!(seq, "{problem}");
+    state.audit.retention.set_blocked(Some((now, problem)));
+    ask_check(state, seq);
+}
+
+/// Asks for a check of the log, once for each record that was found wrong.
+fn ask_check(state: &AppState, seq: i64) {
+    let retention = &state.audit.retention;
+    let mut asked = retention
+        .asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if asked.replace(seq) != Some(seq) {
+        state.audit.want_check();
     }
 }
 
@@ -228,17 +236,18 @@ struct Sweep {
 
 /// The log as read so far, record by record from its bodies.
 struct Walk {
-    log: String,
-    /// The number and hash of the last record checked.
+    /// Holds the rows against each other, the anchors and what was
+    /// acknowledged.
+    verifier: Verifier,
+    keys: Keys,
+    /// The anchor the check confirmed the log with: the rows must meet it.
+    anchor: Option<Anchor>,
+    /// The number of the last row read; the smallest there is before the first.
     seq: i64,
-    hash: String,
-    /// The number and `prev` of the first record.
-    first: Option<(i64, String)>,
+    /// The number of the first row.
+    first: Option<i64>,
     /// The latest record that sets the period, 0 while there is none.
     period: i64,
-    /// Up to which number and hash the latest sealed `audit.expired` says the
-    /// log was deleted.
-    start: Option<(i64, String)>,
     /// No record up to `target` may have a time in `[cutoff, now]`.
     target: i64,
     cutoff: i64,
@@ -246,32 +255,32 @@ struct Walk {
 }
 
 impl Walk {
-    /// Takes the next record; `false` if it does not follow from the one before
-    /// or its columns do not say what its body says.
-    fn check(&mut self, row: &AnyRow, keys: &Keys) -> sqlx::Result<bool> {
+    /// Takes the next row; `false` if its columns do not say what its body says,
+    /// or it is too young to go. What does not follow from the row before is
+    /// for `end` to say.
+    fn check(&mut self, row: &AnyRow) -> sqlx::Result<bool> {
         let seq: i64 = row.try_get("seq")?;
-        let at: i64 = row.try_get("at")?;
-        let body: String = row.try_get("body")?;
-        let digest = record_hash(body.as_bytes());
-        let hash = data_encoding::HEXLOWER.encode(&digest);
+        // A body of the wrong type is a body that says nothing.
+        let text = |column: &str| row.try_get::<String, _>(column).unwrap_or_default();
+        let (body, seals) = (text("body"), seal::parse(&text("seals")));
+        self.verifier.push(seq, &text("hash"), &body, &seals);
+        self.first.get_or_insert(seq);
+        self.seq = seq;
+        if let Ok(envelope) = Envelope::parse(&body) {
+            let young = seq <= self.target && (self.cutoff..=self.now).contains(&envelope.at);
+            if young || row.try_get::<i64, _>("at").ok() != Some(envelope.at) {
+                return Ok(false);
+            }
+        }
         let Ok(record) = Record::parse(&body) else {
-            return Ok(false);
+            return Ok(true);
         };
-        if hash != row.try_get::<String, _>("hash")?
-            || i64::try_from(record.seq) != Ok(seq)
-            || record.log != self.log
-            || record.at != at
-            || record.action != row.try_get::<String, _>("action")?
-        {
+        if row.try_get::<String, _>("action").ok().as_ref() != Some(&record.action) {
             return Ok(false);
         }
-        match &self.first {
-            None => self.first = Some((seq, record.prev.clone())),
-            Some(_) if seq == self.seq + 1 && record.prev == self.hash => {}
-            Some(_) => return Ok(false),
-        }
-        if seq <= self.target && (self.cutoff..=self.now).contains(&at) {
-            return Ok(false);
+        let digest = record_hash(body.as_bytes());
+        if is_service(&record) && !is_sealed(&self.keys, seq, &digest, &seals) {
+            self.verifier.mark_unsealed(seq, &digest);
         }
         // A refused attempt to set the period sets nothing.
         if record.kind == RecordKind::Event
@@ -279,27 +288,15 @@ impl Walk {
             && (record.action == CHANGE || record.action == EXPIRED)
         {
             self.period = seq;
-            if record.action == EXPIRED
-                && seal::is_sealed(keys, &digest, &row.try_get::<String, _>("seals")?)
-                && let (Some(Detail::Int(through)), Some(Detail::Text(last))) = (
-                    record.details.get("through_seq"),
-                    record.details.get("through_hash"),
-                )
-            {
-                self.start = Some((*through, last.as_str().into()));
-            }
         }
-        self.seq = seq;
-        self.hash = hash;
         Ok(true)
     }
 
-    /// Checks up to `limit` records after the last one. `Ok(Err(seq))` names the
+    /// Reads up to `limit` rows after the last one. `Ok(Err(seq))` names the
     /// record that is wrong; `Ok(Ok(read))` says how many there were.
     async fn follow(
         &mut self,
         conn: &mut AnyConnection,
-        keys: &Keys,
         limit: i64,
     ) -> sqlx::Result<Result<i64, i64>> {
         let rows = sqlx::query(
@@ -311,16 +308,15 @@ impl Walk {
         .fetch_all(&mut *conn)
         .await?;
         for row in &rows {
-            // A column of the wrong type is as wrong as one that says something else.
-            if !self.check(row, keys).unwrap_or(false) {
+            if !self.check(row)? {
                 return Ok(Err(row.try_get("seq")?));
             }
         }
         Ok(Ok(rows.len() as i64))
     }
 
-    /// Whether the records checked are the whole log, up to its head:
-    /// `Ok(true)` if it has grown past them meanwhile.
+    /// Whether the rows read are the whole log, up to its head, and nothing in
+    /// them is wrong: `Ok(true)` if it has grown past them meanwhile.
     async fn end(&self, conn: &mut AnyConnection) -> sqlx::Result<Result<bool, i64>> {
         let row = sqlx::query(
             "SELECT h.seq, h.hash, (SELECT MAX(seq) FROM audit_events) AS last \
@@ -329,31 +325,19 @@ impl Walk {
         .fetch_one(&mut *conn)
         .await?;
         let head: i64 = row.try_get("seq")?;
-        Ok(if row.try_get::<Option<i64>, _>("last")? != Some(head) {
-            Err(self.seq)
-        } else if head > self.seq {
-            Ok(true)
-        } else if head == self.seq && row.try_get::<String, _>("hash")? == self.hash {
-            Ok(false)
-        } else {
-            Err(self.seq)
-        })
-    }
-
-    /// The first record of the log is record 1, or follows what a sealed
-    /// `audit.expired` says was deleted.
-    fn start_is_accounted_for(&self) -> Result<(), i64> {
-        let Some((seq, prev)) = &self.first else {
-            return Err(0);
-        };
-        let known = if *seq == 1 {
-            prev == GENESIS
-        } else {
-            self.start
-                .as_ref()
-                .is_some_and(|(through, hash)| *through == seq - 1 && hash == prev)
-        };
-        known.then_some(()).ok_or(*seq)
+        if row.try_get::<Option<i64>, _>("last")? != Some(head) {
+            return Ok(Err(self.seq));
+        }
+        if head > self.seq {
+            return Ok(Ok(true));
+        }
+        let hash: String = row.try_get("hash")?;
+        let report = self.verifier.finish(Some((head, &hash)));
+        if let Some(problem) = report.problems.first() {
+            return Ok(Err(problem.from));
+        }
+        let met = self.anchor.is_none_or(|anchor| report.confirms(&anchor));
+        Ok((!report.overflow && met).then_some(false).ok_or(self.seq))
     }
 }
 
@@ -410,12 +394,13 @@ async fn note(conn: &mut AnyConnection, mark: Option<(i64, i64)>) -> sqlx::Resul
 
 /// Whether there is anything to delete, and the walk that allows it. Nothing is
 /// deleted before it was noted a day earlier.
-async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option<Sweep>> {
+async fn prepare(state: &AppState, keys: &Keys, now: i64) -> anyhow::Result<Option<Sweep>> {
     let retention = &state.audit.retention;
     let mut conn = state.db.pool.acquire().await?;
     let period = period(&mut conn, keys).await?;
     let Some(days) = period.days() else {
         tracing::warn!("{UNVERIFIED}");
+        ask_check(state, period.seq());
         return Ok(None);
     };
     let cutoff = cutoff(now, days);
@@ -426,14 +411,14 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
     let mark: Option<i64> = head.try_get("expire_seq")?;
     let noted: Option<i64> = head.try_get("expire_noted_at")?;
     // A day on the wall clock is no day if somebody set the clock forward.
-    let stepped = retention.stepped(now);
+    let stepped = retention.stepped(state.audit.monotonic_ms(), now);
     let Some(expired) = expirable(&mut conn, cutoff, now).await? else {
         // What a wrong clock noted does not count once it is right again.
         if mark.is_some() {
             note(&mut conn, None).await?;
         }
         if stepped {
-            retention.anchor(now);
+            retention.anchor(state.audit.monotonic_ms(), now);
         }
         return Ok(None);
     };
@@ -446,7 +431,7 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
         }
         _ => {
             note(&mut conn, Some((expired, now))).await?;
-            retention.anchor(now);
+            retention.anchor(state.audit.monotonic_ms(), now);
             return Ok(None);
         }
     };
@@ -461,29 +446,35 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
         .await?;
     if first.is_none_or(|first| target < first) {
         note(&mut conn, Some((expired, now))).await?;
-        retention.anchor(now);
+        retention.anchor(state.audit.monotonic_ms(), now);
         return Ok(None);
     }
+    // The mark above needs no check; what is deleted by it does.
+    let Ok(covered) = integrity::covers(state, 0).await? else {
+        return Ok(None);
+    };
+    let memory = stores::current(state);
+    let log: String = head.try_get("log_id")?;
     let mut walk = Walk {
-        log: head.try_get("log_id")?,
-        seq: 0,
-        hash: String::new(),
+        verifier: verifier(state, &memory, &log, keys, covered.anchor),
+        keys: keys.clone(),
+        anchor: covered.anchor,
+        seq: i64::MIN,
         first: None,
         period: 0,
-        start: None,
         target,
         cutoff,
         now,
     };
     let checked = loop {
-        match walk.follow(&mut conn, keys, PAGE).await? {
+        match walk.follow(&mut conn, PAGE).await? {
             Err(seq) => break Err(seq),
             Ok(PAGE) => continue,
             Ok(_) => {}
         }
         match walk.end(&mut conn).await? {
             Ok(true) => continue,
-            Ok(false) => break walk.start_is_accounted_for(),
+            Ok(false) => break Ok(()),
             Err(seq) => break Err(seq),
         }
     };
@@ -494,7 +485,7 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
             .ok_or(walk.period.max(period.seq()))
     });
     if let Err(seq) = checked {
-        retention.block(now, seq);
+        block(state, now, seq);
         return Ok(None);
     }
     retention.clear();
@@ -512,22 +503,145 @@ async fn prepare(state: &AppState, keys: &Keys, now: i64) -> sqlx::Result<Option
     }))
 }
 
+/// The reader of a walk: against the anchors the server remembers, the one the
+/// check confirmed the log with, and what was acknowledged and deleted since.
+fn verifier(
+    state: &AppState,
+    memory: &Memory,
+    log: &str,
+    keys: &Keys,
+    covered: Option<Anchor>,
+) -> Verifier {
+    let points: Vec<Anchor> = memory.points().chain(covered).collect();
+    let log = integrity::hex_bytes(log).unwrap_or_default();
+    Verifier::for_log(log, points, keys.clone(), memory.acknowledged())
+        .with_max_breaks(state.audit.break_limit())
+}
+
+/// The last record of a batch: after it the log has to stay one that proves
+/// itself. It is a record that reads, has expired by its own body, sits where
+/// it says it does and is followed by the one that names it. The farthest such
+/// one of the batch, or else the first one after it up to `target`.
+async fn boundary(
+    conn: &mut AnyConnection,
+    batch: i64,
+    target: i64,
+    cutoff: i64,
+) -> sqlx::Result<Option<(i64, String)>> {
+    let row = async |conn: &mut AnyConnection, seq: i64| {
+        let body: Option<AnyRow> = sqlx::query("SELECT body FROM audit_events WHERE seq = $1")
+            .bind(seq)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok::<_, sqlx::Error>(body.map(|row| row.try_get::<String, _>("body").unwrap_or_default()))
+    };
+    // Whether the batch may end with `seq`, and the hash it would end with.
+    let whole = async |conn: &mut AnyConnection, seq: i64| {
+        let Some(body) = row(conn, seq).await? else {
+            return Ok::<_, sqlx::Error>(None);
+        };
+        let hash = data_encoding::HEXLOWER.encode(&record_hash(body.as_bytes()));
+        let expired = Record::parse(&body)
+            .is_ok_and(|record| i64::try_from(record.seq) == Ok(seq) && record.at < cutoff);
+        if seq < 1 || !expired {
+            return Ok(None);
+        }
+        let follows = match seq.checked_add(1) {
+            Some(next) => row(conn, next).await?,
+            None => None,
+        };
+        let follows =
+            follows.is_none_or(|next| Envelope::parse(&next).is_ok_and(|next| next.prev == hash));
+        Ok(follows.then_some((seq, hash)))
+    };
+    let before = sqlx::query_scalar::<_, i64>(
+        "SELECT seq FROM audit_events WHERE seq <= $1 AND seq >= 1 ORDER BY seq DESC LIMIT $2",
+    );
+    let before = before.bind(batch).bind(PAGE).fetch_all(&mut *conn).await?;
+    for seq in before {
+        if let Some(found) = whole(conn, seq).await? {
+            return Ok(Some(found));
+        }
+    }
+    let mut after = batch;
+    loop {
+        let next = sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM audit_events WHERE seq > $1 AND seq <= $2 ORDER BY seq LIMIT $3",
+        )
+        .bind(after)
+        .bind(target)
+        .bind(PAGE)
+        .fetch_all(&mut *conn)
+        .await?;
+        let Some(&last) = next.last() else {
+            return Ok(None);
+        };
+        for seq in next {
+            if let Some(found) = whole(conn, seq).await? {
+                return Ok(Some(found));
+            }
+        }
+        after = last;
+    }
+}
+
+/// The acknowledgements in force up to record `through` that are not kept yet,
+/// and `Err` with the first that no longer fits.
+async fn to_keep(
+    conn: &mut AnyConnection,
+    memory: &Memory,
+    keys: &Keys,
+    through: i64,
+    limit: usize,
+) -> sqlx::Result<Result<Vec<Kept>, i64>> {
+    let rows = sqlx::query(
+        "SELECT seq, body, seals FROM audit_events WHERE seq <= $1 AND action = $2 ORDER BY seq",
+    )
+    .bind(through)
+    .bind(ACKNOWLEDGE_GAP)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut bytes: usize = memory.kept.iter().map(|kept| kept.body.len()).sum();
+    let mut keep = Vec::new();
+    for row in rows {
+        let seq: i64 = row.try_get("seq")?;
+        let (Ok(body), Ok(seals)) = (
+            row.try_get::<String, _>("body"),
+            row.try_get::<String, _>("seals"),
+        ) else {
+            continue;
+        };
+        // One without force goes without a copy.
+        let in_force = Record::parse(&body).is_ok_and(|record| is_service(&record))
+            && is_sealed(
+                keys,
+                seq,
+                &record_hash(body.as_bytes()),
+                &seal::parse(&seals),
+            );
+        if !in_force || memory.kept.iter().any(|kept| kept.body == body) {
+            continue;
+        }
+        bytes = bytes.saturating_add(body.len());
+        if bytes > limit {
+            return Ok(Err(seq));
+        }
+        keep.push(Kept { seq, body });
+    }
+    Ok(Ok(keep))
+}
+
 /// Deletes the next batch of `sweep` and records it, in one transaction.
 /// Returns the sweep while it has more to do.
-async fn batch(
-    state: &AppState,
-    keys: &Keys,
-    mut sweep: Sweep,
-    now: i64,
-) -> sqlx::Result<Option<Sweep>> {
+async fn batch(state: &AppState, mut sweep: Sweep, now: i64) -> anyhow::Result<Option<Sweep>> {
     let retention = &state.audit.retention;
     // What was appended since the walk: most of it here, the rest under the lock.
     {
         let mut conn = state.db.pool.acquire().await?;
         loop {
-            match sweep.walk.follow(&mut conn, keys, PAGE).await? {
+            match sweep.walk.follow(&mut conn, PAGE).await? {
                 Err(seq) => {
-                    retention.block(now, seq);
+                    block(state, now, seq);
                     return Ok(None);
                 }
                 Ok(PAGE) => continue,
@@ -535,17 +649,22 @@ async fn batch(
             }
         }
     }
-    let mut tx = state.db.begin_write().await?;
+    let mut memory = stores::change(state).await;
+    let Ok(covered) = integrity::covers(state, 0).await? else {
+        return Ok(None);
+    };
+    let keys = memory.keys();
+    let mut tx = log::begin(state).await?;
     // The head first: nobody appends until this batch is committed.
     sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
         .execute(&mut *tx)
         .await?;
-    match sweep.walk.follow(&mut tx, keys, PAGE + 1).await? {
+    match sweep.walk.follow(&mut tx, PAGE + 1).await? {
         Err(seq) => {
-            retention.block(now, seq);
+            block(state, now, seq);
             return Ok(None);
         }
-        // Too much arrived meanwhile: check it outside the lock next time.
+        // Too much arrived meanwhile: read it outside the lock next time.
         Ok(read) if read > PAGE => return Ok(Some(sweep)),
         Ok(_) => {}
     }
@@ -553,7 +672,7 @@ async fn batch(
         Ok(false) => {}
         Ok(true) => return Ok(Some(sweep)),
         Err(seq) => {
-            retention.block(now, seq);
+            block(state, now, seq);
             return Ok(None);
         }
     }
@@ -561,8 +680,11 @@ async fn batch(
     let first: Option<i64> = sqlx::query_scalar("SELECT MIN(seq) FROM audit_events")
         .fetch_one(&mut *tx)
         .await?;
-    let started_at = sweep.walk.first.as_ref().map(|(seq, _)| *seq);
-    if sweep.walk.period != sweep.period || first != started_at {
+    let in_force = period(&mut tx, &keys).await?;
+    if sweep.walk.period != sweep.period
+        || in_force.seq() != sweep.period
+        || first != sweep.walk.first
+    {
         return Ok(None);
     }
     let (max_rows, max_bytes) = state.audit.batch_limits();
@@ -574,37 +696,49 @@ async fn batch(
     .bind(max_rows)
     .fetch_all(&mut *tx)
     .await?;
-    let (mut last, mut count, mut bytes) = (0, 0i64, 0i64);
+    let (mut end, mut bytes) = (None, 0i64);
     for row in &sizes {
         bytes = bytes.saturating_add(row.try_get("size")?);
-        if count > 0 && bytes > max_bytes {
+        if end.is_some() && bytes > max_bytes {
             break;
         }
-        (last, count) = (row.try_get("seq")?, count + 1);
+        end = Some(row.try_get::<i64, _>("seq")?);
     }
-    if count == 0 {
+    let Some(end) = end else {
         return Ok(None);
-    }
-    let through_hash: String = sqlx::query_scalar("SELECT hash FROM audit_events WHERE seq = $1")
-        .bind(last)
-        .fetch_one(&mut *tx)
-        .await?;
-    let next: Option<String> = sqlx::query_scalar("SELECT body FROM audit_events WHERE seq = $1")
-        .bind(last + 1)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let follows = match next {
-        Some(body) => Envelope::parse(&body).is_ok_and(|next| next.prev == through_hash),
-        None => last == sweep.walk.seq && through_hash == sweep.walk.hash,
     };
-    if !follows {
-        retention.block(now, last);
+    let Some(mut found) = boundary(&mut tx, end, sweep.target, sweep.cutoff).await? else {
+        return Ok(None);
+    };
+    let limit = state.audit.kept_limit();
+    let keep = loop {
+        match to_keep(&mut tx, &memory, &keys, found.0, limit).await? {
+            Ok(keep) => break keep,
+            Err(full) => {
+                let shorter = boundary(&mut tx, full - 1, full - 1, sweep.cutoff).await?;
+                let Some(shorter) = shorter else {
+                    retention.set_blocked(Some((
+                        now,
+                        format!(
+                            "There is no room left to keep the acknowledgement in record {full}, \
+                             so nothing more is deleted."
+                        ),
+                    )));
+                    return Ok(None);
+                };
+                found = shorter;
+            }
+        }
+    };
+    let (last, through_hash) = found;
+    if last > covered.confirmed_to {
         return Ok(None);
     }
-    sqlx::query("DELETE FROM audit_events WHERE seq <= $1")
+    let count = sqlx::query("DELETE FROM audit_events WHERE seq <= $1")
         .bind(last)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
     let mut entry = Entry {
         at: now,
         action: EXPIRED.into(),
@@ -617,9 +751,9 @@ async fn batch(
     };
     let mut details = vec![
         ("through_seq", Detail::Int(last)),
-        ("through_hash", through_hash.clone().into()),
+        ("through_hash", through_hash.into()),
         ("cutoff", sweep.cutoff.into()),
-        ("count", count.into()),
+        ("count", i64::try_from(count).unwrap_or(i64::MAX).into()),
         ("days", sweep.days.into()),
     ];
     if let Some(name) = &sweep.set_by {
@@ -629,34 +763,32 @@ async fn batch(
         .into_iter()
         .map(|(name, value)| (name.into(), value))
         .collect();
-    let appended = log::append_sealed(&mut tx, entry, keys).await?;
-    let hash: String = sqlx::query_scalar("SELECT hash FROM audit_head WHERE id = 1")
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    let appended = log::append_sealed(&mut tx, entry, &keys).await?;
+    memory.kept.extend(keep);
+    memory.commit(state, tx).await?;
     tracing::info!(count, through = last, "expired audit records deleted");
 
-    // The record just written is the last one checked, so that the next batch
-    // does not take it for a new period.
-    sweep.walk.seq = appended;
-    sweep.walk.hash = hash;
+    // The record just written is not a new period, and the next row read is it.
     sweep.walk.period = appended;
     sweep.period = appended;
-    sweep.walk.first = Some((last + 1, through_hash.clone()));
-    sweep.walk.start = Some((last, through_hash));
+    let mut conn = state.db.pool.acquire().await?;
+    sweep.walk.first = sqlx::query_scalar("SELECT MIN(seq) FROM audit_events")
+        .fetch_one(&mut *conn)
+        .await?;
     if last < sweep.target {
         return Ok(Some(sweep));
     }
-    let mut conn = state.db.pool.acquire().await?;
     let next = expirable(&mut conn, sweep.cutoff, now).await?;
     note(&mut conn, next.map(|seq| (seq, now))).await?;
-    retention.anchor(now);
+    retention.anchor(state.audit.monotonic_ms(), now);
     Ok(None)
 }
 
 /// One step of retention at `now`: notes what has expired, or, a day after that,
 /// deletes one batch of it. Returns whether more batches are waiting.
 pub async fn expire(state: &AppState, now: i64) -> anyhow::Result<bool> {
+    // Not while a check reads the log.
+    let _running = state.audit.integrity.lock().await;
     let result = step(state, now).await;
     let failed = &state.audit.retention.failed;
     failed.store(result.is_err(), Ordering::Relaxed);
@@ -665,7 +797,7 @@ pub async fn expire(state: &AppState, now: i64) -> anyhow::Result<bool> {
 
 async fn step(state: &AppState, now: i64) -> anyhow::Result<bool> {
     let mut running = state.audit.retention.sweep.lock().await;
-    let keys = seal::keys(state).await?;
+    let keys = seal::keys(state);
     // Without a repository there is no key to seal the deletion with.
     if keys.is_empty() {
         *running = None;
@@ -677,7 +809,44 @@ async fn step(state: &AppState, now: i64) -> anyhow::Result<bool> {
         None => prepare(state, &keys, now).await?,
     };
     if let Some(sweep) = sweep {
-        *running = batch(state, &keys, sweep, now).await?;
+        *running = batch(state, sweep, now).await?;
     }
     Ok(running.is_some())
+}
+
+/// Why nothing is deleted, or what the last pass ran into.
+pub(super) async fn problem(
+    state: &AppState,
+    keys: &Keys,
+    days: Option<i64>,
+) -> anyhow::Result<Option<String>> {
+    let covered = integrity::covers(state, 0).await?;
+    let text = match (covered, days) {
+        (Err(Uncovered::Lost), _) => {
+            "The server lost its list of repositories, so nothing is deleted. Accept or stop \
+             using every repository first."
+        }
+        _ if keys.is_empty() => {
+            "No repository with a key that opens is connected, so nothing is deleted."
+        }
+        (Err(Uncovered::Overflow), _) => {
+            "More was found wrong than the server can remember: over 100,000 breaks, or over 5,000 \
+             anchors that don't match. Acknowledging alone does not end this: after too many \
+             anchors, every repository used for the log also has to be read whole. Until then \
+             nothing is deleted from the audit log."
+        }
+        (Err(Uncovered::Mismatch), _) => {
+            "The audit log doesn't match its anchors, so nothing is deleted. Acknowledge the gap \
+             first."
+        }
+        (_, None) => UNVERIFIED,
+        (Err(Uncovered::NotChecked), _) => "The log has not been checked since the server started.",
+        (Err(Uncovered::Unconfirmed(why)), _) => {
+            return Ok(Some(format!(
+                "Nothing is deleted from the audit log until a check confirms it. {why}"
+            )));
+        }
+        (Ok(_), Some(_)) => return Ok(state.audit.retention.problem()),
+    };
+    Ok(Some(text.into()))
 }

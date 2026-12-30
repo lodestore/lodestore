@@ -36,6 +36,10 @@ The web wizard creates repositories on every backend below, from a tile for each
 
 An agent on SFTP cannot be stopped from keeping a published file open and writing to it. The server cannot revoke that handle (`held_handle_rewrite`), so an SFTP repository is never reported above **Host can overwrite or delete**, whatever the account may do otherwise.
 
+## What the audit log writes
+
+The server writes [anchors of its audit log](/docs/security/threat-model/#audit-log) to every repository, except one an administrator stopped using for the log: empty objects `locks/audit-v1-…`, one an hour while the log grows, thinned to the last of each day after 30 days, about 1,100 in the first year. The server and `lode audit verify` list these names, and in a bucket with versions every version and delete marker of them, so on S3 their keys need `s3:ListBucketVersions`; without it the log is not confirmed. Azure Blob Storage, Google Cloud Storage, SFTP and a local folder confirm the log without versions, which is a [weaker guarantee](/docs/security/threat-model/#where-it-stops). Under Object Lock an anchor the server removes is only hidden and stays until its term ends.
+
 ## Presets in the wizard
 
 `GET /api/v1/storage-presets` lists the tiles of the wizard. Each preset fixes the backend and the options that follow from the provider (an endpoint template, `provider = b2` for Backblaze B2, path-style addressing for MinIO) and says how the agent key is limited. Only the `minio` and `sftp` presets are marked verified, which means their commands have been run against a real MinIO and an OpenSSH server; a level that a preset gives is known only after the check has measured it.

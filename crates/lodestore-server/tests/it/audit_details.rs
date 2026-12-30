@@ -17,14 +17,15 @@ use lodestore_policy::source::{
 use lodestore_policy::{
     Alerts, Hook, Hooks, IoniceClass, Limits, PolicySpec, Retention, Schedule, Selector,
 };
-use lodestore_server::audit::{self, Class};
+use lodestore_server::audit::{self, Class, integrity};
 use lodestore_server::catalog::ingest_snapshot;
-use lodestore_server::db::Dialect;
+use lodestore_server::db::{Dialect, now_ms};
 use lodestore_testkit::minio::MinioServer;
 use reqwest::Method;
 use serde_json::{Value, json};
 use sqlx::{Column, Row};
 
+use crate::common::audit::{event, write};
 use crate::common::{
     ADMIN_PASSWORD, Api, TestServer, backends, concrete, operations, seed_agent, setup_lines,
     setup_token,
@@ -891,6 +892,10 @@ const SHOWN: &[(&str, &str)] = &[
         "the mail server, its sender, user and recipient",
     ),
     ("cnry-repo", "the name and folder of a repository"),
+    (
+        "cnry-gap",
+        "why an admin acknowledged a gap or left a repository out",
+    ),
 ];
 
 /// Actions with a request body that the sweep cannot make succeed, and why.
@@ -1427,6 +1432,33 @@ async fn no_secret_reaches_the_log() {
                 json!({ "days": 400 }),
             )
             .await;
+
+        let gone = write(&ts, event(now_ms(), "user.create")).await;
+        write(&ts, event(now_ms(), "user.create")).await;
+        sql(&ts, format!("DELETE FROM audit_events WHERE seq = {gone}")).await;
+        integrity::check(ts.state(), now_ms()).await;
+        let path = "/api/v1/audit/integrity";
+        let shown = ok(api.get(path).await, 200).await;
+        let problems: Vec<&Value> = shown["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["id"])
+            .collect();
+        for (route, body) in [
+            (
+                "acknowledge",
+                json!({ "problems": problems, "reason": "cnry-gap-lost" }),
+            ),
+            (
+                "stores",
+                json!({ "store": repo, "use": false, "reason": "cnry-gap-store" }),
+            ),
+        ] {
+            sweep
+                .does(&api, Method::POST, &format!("{path}/{route}"), body)
+                .await;
+        }
 
         let (snapshot, _) = tree_snapshot(&ts, &repo, 1).await;
         let body = json!({

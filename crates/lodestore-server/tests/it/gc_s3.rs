@@ -1891,3 +1891,40 @@ async fn a_purge_that_loses_the_log_says_so() {
     })
     .await;
 }
+
+/// An anchor somebody hid stays, pause or no pause: it is the trace of its removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_leaves_hidden_anchors() {
+    let cloud = Cloud::start(Bucket::Versioned).await;
+    let mut ts = TestServer::start_with(&Backend::Sqlite, |c| c.schedule_tick_secs = 0).await;
+    let repo = cloud.register(&ts).await;
+    ts.halt().await;
+    let entry = lodestore_server::audit::Entry {
+        action: "user.create".into(),
+        ..Default::default()
+    };
+    lodestore_server::audit::log::write(ts.state(), entry)
+        .await
+        .unwrap();
+    lodestore_server::audit::anchor::tick(ts.state(), now_ms())
+        .await
+        .unwrap();
+    let placed = cloud.server_store.list("locks/audit-").await.unwrap();
+    let [anchor] = placed.as_slice() else {
+        panic!("{placed:?}");
+    };
+    let hider = operator_as(&cloud.minio, &cloud.server_key.0, &cloud.server_key.1);
+    hider.delete(&anchor.key).await.unwrap();
+
+    let id = real_cycle(&ts, &repo).await;
+    assert_eq!(finish(&ts, &id, three_days_on()).await, GcState::Done);
+    let versions = cloud.minio.object_versions_all(BUCKET, &anchor.key).await;
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    let records: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'gc.deleted'")
+            .fetch_one(&ts.state().db.pool)
+            .await
+            .unwrap();
+    assert_eq!(records, 0);
+    ts.stop().await;
+}

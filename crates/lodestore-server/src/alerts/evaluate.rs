@@ -1,6 +1,6 @@
 use lodestore_format::store::probe::GuaranteeLevel;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use lodestore_format::pg_chain::BaseStateKind;
 
@@ -9,12 +9,22 @@ use super::model::{
     AlertFacts, AlertType, CertKind, HostFacts, Severity, Thresholds, WAL_CONFLICT_WINDOW,
     WAL_FACTS_FRESH, offline,
 };
+use super::text;
+use crate::audit::integrity::{IntegrityOutcome, IntegrityStore, Watch};
 
 const DAY_MS: i64 = 86_400_000;
 pub const SECURITY_ALERT_WINDOW_MS: i64 = DAY_MS;
 pub const GONE_AFTER_MS: i64 = 3_600_000;
 pub const GONE_WINDOW_MS: i64 = DAY_MS;
 pub const PLUGIN_KEY: &str = "pve_plugin_missing:";
+/// What every key of an alert of the audit log starts with.
+pub const AUDIT_KEY: &str = "audit_log_";
+pub const AUDIT_MISMATCH_KEY: &str = "audit_log_mismatch:server";
+pub const AUDIT_SERVER_KEY: &str = "audit_log_unconfirmed:server";
+
+pub fn audit_store_key(id: &str) -> String {
+    format!("audit_log_unconfirmed:{id}")
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -371,7 +381,123 @@ pub fn evaluate(
         });
     }
     wal_candidates(inputs, now_ms, thresholds, &mut out);
+    if let Some(watch) = &inputs.audit {
+        audit_candidates(watch, &mut out);
+    }
     out
+}
+
+/// The repositories the log still writes to and waits for.
+fn in_use(watch: &Watch) -> impl Iterator<Item = &IntegrityStore> {
+    let used = |s: &&IntegrityStore| s.state.as_deref() != Some("not_used");
+    watch.log.stores.iter().filter(used)
+}
+
+fn confirms_log(watch: &Watch) -> bool {
+    matches!(
+        watch.log.outcome,
+        IntegrityOutcome::Ok | IntegrityOutcome::Acknowledged
+    )
+}
+
+fn audit_alert(kind: AlertType, key: String, severity: Severity, said: String) -> Candidate {
+    Candidate {
+        kind,
+        key,
+        severity,
+        host_id: None,
+        hostname: None,
+        agent_online: false,
+        repository_id: None,
+        repository_name: None,
+        policy: None,
+        check_level: None,
+        cert: None,
+        facts: AlertFacts {
+            text: Some(said),
+            ..AlertFacts::default()
+        },
+    }
+}
+
+/// The state of the audit log could not be read, more than once.
+pub fn audit_unread() -> Candidate {
+    audit_alert(
+        AlertType::AuditLogUnconfirmed,
+        AUDIT_SERVER_KEY.into(),
+        Severity::Warning,
+        text::audit_unread(),
+    )
+}
+
+fn audit_candidates(watch: &Watch, out: &mut Vec<Candidate>) {
+    if watch.log.outcome == IntegrityOutcome::Mismatch {
+        out.push(audit_alert(
+            AlertType::AuditLogMismatch,
+            AUDIT_MISMATCH_KEY.into(),
+            Severity::Critical,
+            text::audit_mismatch(&watch.log),
+        ));
+    }
+    // With no repository there is nothing that could confirm the log.
+    if in_use(watch).next().is_none() {
+        return;
+    }
+    for store in in_use(watch) {
+        let silent = watch.silent.contains(&store.id);
+        let told = match store.change.as_deref() {
+            // The alert of the server speaks of a lost list.
+            Some("lost") => false,
+            Some(_) => true,
+            None => silent || watch.unconfirmed.contains(&store.id),
+        };
+        if !told {
+            continue;
+        }
+        // A repository without a row cannot be named by the alert's column.
+        let row = store.change.is_none() || store.address.is_some();
+        out.push(Candidate {
+            repository_id: row.then(|| store.id.clone()),
+            repository_name: Some(store.name.clone()),
+            ..audit_alert(
+                AlertType::AuditLogUnconfirmed,
+                audit_store_key(&store.id),
+                Severity::Warning,
+                text::audit_store(store, silent, watch.blocked),
+            )
+        });
+    }
+    let stalled = watch.log.reasons.iter().any(|r| r == "check_stalled");
+    if watch.lost || stalled || watch.failures >= 2 {
+        out.push(audit_alert(
+            AlertType::AuditLogUnconfirmed,
+            AUDIT_SERVER_KEY.into(),
+            Severity::Warning,
+            text::audit_server(&watch.log, watch.lost, watch.blocked),
+        ));
+    }
+}
+
+/// The alerts of the audit log that `watch` does not show to be over: a
+/// mismatch ends with a log that is confirmed, or a check that found nothing
+/// open where no repository is left to confirm it, a repository's alert when it
+/// confirms the log again or is no longer used, the server's when a check ends
+/// well.
+pub fn audit_held(watch: &Watch) -> HashSet<String> {
+    let mut held: HashSet<String> = in_use(watch)
+        .filter(|s| s.state.as_deref() != Some("confirmed"))
+        .map(|s| audit_store_key(&s.id))
+        .collect();
+    let failed = watch.log.checked_at.is_none() || watch.failures > 0;
+    let used = in_use(watch).next().is_some();
+    let closed = !used && !failed && watch.log.problems.is_empty() && !watch.log.overflow;
+    if !confirms_log(watch) && !closed {
+        held.insert(AUDIT_MISMATCH_KEY.into());
+    }
+    if failed && used {
+        held.insert(AUDIT_SERVER_KEY.into());
+    }
+    held
 }
 
 fn millis(d: std::time::Duration) -> i64 {

@@ -5,6 +5,7 @@ mod planted;
 
 mod adv_lode;
 mod apply_cli;
+mod audit_cli;
 mod backup_behavior;
 mod backup_strict;
 mod check_cli;

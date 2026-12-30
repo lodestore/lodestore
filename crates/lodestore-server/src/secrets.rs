@@ -18,6 +18,8 @@ const AAD_PREFIX: &[u8] = b"lodestore secret v2";
 const FORMAT: i64 = 2;
 const LEGACY_AAD_PREFIX: &[u8] = b"lodestore secret v1";
 const LEGACY_FORMAT: i64 = 1;
+/// No `aad` of a secret starts like this, so neither kind of row opens as the other.
+const AUDIT_MEMORY_AAD: &[u8] = b"lodestore audit memory v1";
 
 #[derive(Clone)]
 pub struct Sealer {
@@ -243,15 +245,27 @@ impl Sealer {
         id: &str,
         plaintext: &[u8],
     ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
-        let mut sealed = crypto::aead_seal(
-            &self.key,
-            &Self::aad(kind, id)?,
-            plaintext,
-            &mut Entropy::os(),
-        )
-        .map_err(|e| anyhow::anyhow!("sealing a secret: {e}"))?;
+        self.seal_with_aad(&Self::aad(kind, id)?, plaintext)
+    }
+
+    fn seal_with_aad(&self, aad: &[u8], plaintext: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let mut sealed = crypto::aead_seal(&self.key, aad, plaintext, &mut Entropy::os())
+            .map_err(|e| anyhow::anyhow!("sealing a secret: {e}"))?;
         let ciphertext = sealed.split_off(NONCE_LEN);
         Ok((sealed, ciphertext))
+    }
+
+    /// The row of `audit_memory`.
+    pub(crate) fn seal_audit_memory(&self, plaintext: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        self.seal_with_aad(AUDIT_MEMORY_AAD, plaintext)
+    }
+
+    pub(crate) fn open_audit_memory(
+        &self,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        self.open_with_aad(AUDIT_MEMORY_AAD, "audit memory", nonce, ciphertext)
     }
 
     pub fn open(

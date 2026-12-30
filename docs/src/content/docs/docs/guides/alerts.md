@@ -28,6 +28,8 @@ Lodestore watches the fleet and raises an alert when something needs a person. A
 | pg_wal running out of space | warning | The filesystem of `pg_wal` of a PostgreSQL cluster has less free space than its threshold (default 20 %). One alert per cluster. | Free space is above the threshold again. |
 | WAL chain gap | warning | A WAL file is missing or unusable after the newest restorable base backup of a PostgreSQL cluster, or the newest base backup still waits for the WAL it needs, for longer than the grace (default 15 minutes). One alert per cluster. | The gap closes, or a newer base backup is restorable with no gap after it. |
 | WAL archive conflict | warning | A WAL file of a PostgreSQL cluster arrived twice with different contents: the agent refused one in the last 24 hours, or two batches of the cluster, in any of its repositories, hold different contents for one file. One alert per cluster. | 24 hours after the last refusal, while no two batches in the catalog disagree. |
+| Audit log does not match | critical | The [check of the audit log](/docs/security/threat-model/#audit-log) finds a problem that nobody acknowledged, see [below](#audit-log-alerts). One alert per server. | An administrator acknowledges the problems, or a check confirms the log. |
+| Audit log not confirmed | warning | A repository no longer confirms the audit log, or the server cannot check it, see [below](#audit-log-alerts). One alert for each repository, and one for the server. | The repository confirms the log again or is no longer used for it; the alert of the server when a check finishes. |
 
 `source_instance_gone` is raised once for each source that a policy used to back up on a host and no longer expects. It does not depend on when the last backup of that source succeeded or on the limit of the policy. It does not appear for a policy of files, whose source is the host. See [below](#source-no-longer-selected).
 
@@ -128,6 +130,41 @@ The age of the last archived segment is shown in the [recovery window](/docs/ref
 
 Silences of the host apply as for every other alert.
 
+### Audit log alerts
+
+The server writes [anchors](/docs/security/threat-model/#audit-log) of its audit log to the repositories and checks the log against them. Both alerts belong to the server, not to a host, so no silence of a host applies to them.
+
+**Audit log does not match** (`audit_log_mismatch`, critical) says what was found: records that are missing or changed, a list that shows something else than the records, an anchor that is gone, another copy of the server writing to the bucket, anchors of an earlier log, or more than the server can remember: over 100,000 breaks, which acknowledging does not end, or over 5,000 anchors that do not match, where every repository used for the log has to be read again as well. It stays open until the log is `ok` or `acknowledged`; a check that can only say `unconfirmed` does not close it, unless no repository is used for the log any more and nothing is left to acknowledge. The server remembers the anchors that showed the problem, so it does not close either when their repository stops answering, is removed or is no longer used for the log. After an acknowledgement the resolved alert names who acknowledged and why.
+
+Some of these are expected. After you restore the server database from a backup, records are missing: acknowledge the gap. After you install the server again over the same bucket, or where two servers share a bucket, the anchors of the other log are found: each server asks to acknowledge them once.
+
+**Audit log not confirmed** (`audit_log_unconfirmed`, warning) is raised for a repository
+
+- at once, when it moved, holds another key or other contents, is no longer connected or was added outside Lodestore;
+- when it has not taken or shown an anchor for more than 12 hours;
+- when two checks an hour apart did not confirm the log from it.
+
+The server has its own alert of this type when it lost its list of repositories, when a check stalled, when two checks in a row could not finish, or when the state of the log could not be read twice in a row. While this keeps retention from deleting any record of the log, the text says so.
+
+### What to do when the log is not confirmed
+
+This version has no Audit log page in the web interface yet. Where an alert names that page, acknowledge a gap, accept a repository (`"use": true`) or stop using it (`"use": false`) through the [REST API](/docs/reference/api/#checking-the-log), which asks for the password of an administrator again.
+
+| What happened | What to do |
+|---|---|
+| A repository moved. | If you changed its address yourself, compare the old and the new address in the alert with what you set, then accept it. If you did not, find out who edited the database. |
+| You no longer use a repository for the log, or it is disconnected. | Stop using it. Backups to a repository that is only removed from the log go on. To use it again, accept it: the password and a reason, and the decision is recorded. |
+| A repository holds another key or other contents. | If you put another repository in its place yourself, accept it: that works when the server opens it with its own key. If you did not, find out who edited the database or the bucket, then stop using it. The alert also gives both addresses if the repository moved as well. |
+| The server lost its list of repositories. | Accept or stop using every repository. Until the last decision, no gap can be acknowledged and no retention period set. |
+| It cannot be reached or listed. | Check the network and the credentials of the server. For `s3:ListBucketVersions`, allow the server to list versions. |
+| No recent anchor was taken or shown. | Check that the server can reach the repository and write to it, under `locks/` included. |
+| Its anchors were made by a newer version. | Update the server. |
+| It has too many objects under `locks/audit-v1-`. | Revoke the key of the host that writes them, or connect another repository and stop using this one for the log. The server removes those names itself once the host stops, except under Object Lock. Other objects under `locks/` it does not touch: list them with your storage tool, for example `aws s3 ls s3://BUCKET/PREFIX/locks/`, and remove what does not belong there. |
+| A check stalled or could not finish, or the state of the log could not be read. | Read the error in the server log; after a stall, restart the server. |
+| Another copy of the server writes to the bucket. | Stop the extra one, then acknowledge once. |
+
+Nothing is deleted from the log while it is not confirmed, so the database grows by the records written meanwhile. To end that: fix the repository, connect another one, stop using this one for the log, or give up cleaning the log.
+
 ## Reminders and silences
 
 A notification goes out when an alert fires and when it resolves. While it keeps firing, a reminder repeats it every 24 hours. Resolved messages are always sent for the alert types a channel has chosen.
@@ -154,7 +191,7 @@ A channel is a place alerts are sent to. Add them under Settings, Notifications,
 | Email | SMTP host, port, security (`starttls` or `tls`), optional user name and password, a `from` address and the recipients. Without recipients the message goes to the email (Settings, Account) of the oldest administrator that is not disabled and has one. Plain SMTP without TLS is not supported. |
 | Webhook | A URL and an optional secret. See [the webhook payload](#the-webhook-payload). |
 
-A channel created in the web interface before 0.2 with every alert type checked also receives `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict` and `agent_certificate_rejected` after the update. A channel created in the web interface with every alert type checked also receives `source_instance_gone`, `guarantee_downgraded` and `host_key_changed`, and after the update to the version that adds `guest_unprotected` and `pve_plugin_missing`, those two as well, after the update to the version that adds `incremental_mismatch`, that one as well, and after the update to the version that adds the PostgreSQL WAL alerts, `wal_archive_failing`, `pg_wal_size`, `wal_chain_gap` and `wal_archive_conflict` as well. A channel with a chosen list is left as it is; check the new types yourself if you want them.
+A channel created in the web interface before 0.2 with every alert type checked also receives `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict` and `agent_certificate_rejected` after the update. A channel created in the web interface with every alert type checked also receives `source_instance_gone`, `guarantee_downgraded` and `host_key_changed`, and after the update to the version that adds `guest_unprotected` and `pve_plugin_missing`, those two as well, after the update to the version that adds `incremental_mismatch`, that one as well, and after the update to the version that adds the PostgreSQL WAL alerts, `wal_archive_failing`, `pg_wal_size`, `wal_chain_gap` and `wal_archive_conflict` as well, and after the update to the version that adds the audit log alerts, `audit_log_mismatch` and `audit_log_unconfirmed`. A channel with a chosen list is left as it is; check the new types yourself if you want them.
 
 Use **Send test message** on a channel to check it end to end. The result of the last delivery is shown in the channel list. Secrets entered in the web interface are encrypted in the server database and are never shown again; leaving a secret field empty on edit keeps the saved one.
 
@@ -197,7 +234,7 @@ notifications:
 | `name` | Required, unique. |
 | `type` | `telegram`, `slack`, `email` or `webhook`. |
 | `enabled` | `true` by default. |
-| `alerts` | List of `backup_failed`, `no_recent_backup`, `agent_offline`, `check_failed`, `certificate_expiring`, `agent_update_failed`, `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict`, `agent_certificate_rejected`, `source_instance_gone`, `guarantee_downgraded`, `host_key_changed`, `guest_unprotected`, `pve_plugin_missing`, `incremental_mismatch`, `wal_archive_failing`, `pg_wal_size`, `wal_chain_gap`, `wal_archive_conflict`. All when left out; an empty list is an error. |
+| `alerts` | List of `backup_failed`, `no_recent_backup`, `agent_offline`, `check_failed`, `certificate_expiring`, `agent_update_failed`, `snapshot_quarantined`, `repository_unavailable`, `agent_session_conflict`, `agent_certificate_rejected`, `source_instance_gone`, `guarantee_downgraded`, `host_key_changed`, `guest_unprotected`, `pve_plugin_missing`, `incremental_mismatch`, `wal_archive_failing`, `pg_wal_size`, `wal_chain_gap`, `wal_archive_conflict`, `audit_log_mismatch`, `audit_log_unconfirmed`. All when left out; an empty list is an error. |
 | `bot_token_file`, `chat_id` | Telegram. |
 | `webhook_url_file` | Slack. |
 | `smtp_host`, `port`, `security`, `username`, `password_file`, `from`, `to` | Email. `port` is `587` by default, `security` is `starttls` by default (`tls` for a connection that is encrypted from the start, usually port 465). |
@@ -254,7 +291,7 @@ The webhook sends the format of the Alertmanager webhook receiver, version 4, so
 
 - `status` is `firing` for a new alert and for a reminder, and `resolved` when the cause is gone. A resolved message has the real `endsAt`.
 - `receiver` is the name of the channel. `fingerprint` and `groupKey` stay the same for the whole life of an alert, so a receiver can match a resolved message to the alert it closes.
-- `labels.alertname` is `LodestoreBackupFailed`, `LodestoreNoRecentBackup`, `LodestoreAgentOffline`, `LodestoreCheckFailed`, `LodestoreCertificateExpiring`, `LodestoreAgentUpdateFailed`, `LodestoreSnapshotQuarantined`, `LodestoreRepositoryUnavailable`, `LodestoreAgentSessionConflict`, `LodestoreAgentCertificateRejected`, `LodestoreSourceInstanceGone`, `LodestoreGuaranteeDowngraded`, `LodestoreHostKeyChanged`, `LodestoreGuestUnprotected`, `LodestorePvePluginMissing`, `LodestoreIncrementalMismatch`, `LodestoreWalArchiveFailing`, `LodestorePgWalSize`, `LodestoreWalChainGap` or `LodestoreWalArchiveConflict`, the same names as in the [Prometheus rules](/docs/reference/metrics/#importing-the-dashboard-and-the-rules). `severity` is `critical` or `warning`.
+- `labels.alertname` is `LodestoreBackupFailed`, `LodestoreNoRecentBackup`, `LodestoreAgentOffline`, `LodestoreCheckFailed`, `LodestoreCertificateExpiring`, `LodestoreAgentUpdateFailed`, `LodestoreSnapshotQuarantined`, `LodestoreRepositoryUnavailable`, `LodestoreAgentSessionConflict`, `LodestoreAgentCertificateRejected`, `LodestoreSourceInstanceGone`, `LodestoreGuaranteeDowngraded`, `LodestoreHostKeyChanged`, `LodestoreGuestUnprotected`, `LodestorePvePluginMissing`, `LodestoreIncrementalMismatch`, `LodestoreWalArchiveFailing`, `LodestorePgWalSize`, `LodestoreWalChainGap`, `LodestoreWalArchiveConflict`, `LodestoreAuditLogMismatch` or `LodestoreAuditLogUnconfirmed`, the same names as in the [Prometheus rules](/docs/reference/metrics/#importing-the-dashboard-and-the-rules). `severity` is `critical` or `warning`.
 - Other labels depend on the type and are present only when they apply: `host` and `host_id`, `policy`, `repository` and `level` (a check), `cert` (`agent` or `grpc`).
 - `annotations.summary` is the title shown in the web interface and `annotations.description` its detail line. For the alerts of a guest or database, the title names the source (for example "VM 101 · web") next to the host.
 - A test message has `alertname` `LodestoreTest` and severity `info`.

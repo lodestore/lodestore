@@ -1064,6 +1064,328 @@
         ]
       }
     },
+    "/api/v1/audit/integrity": {
+      "get": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Whether the audit log matches its anchors",
+        "description": "The result of the latest check, with the state of each repository that holds anchors of the log. A repository that moved or stopped answering shows within a minute, without waiting for the next check.",
+        "operationId": "get_audit_integrity",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditIntegrity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The token lacks `audit:read`, or the role does",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": [
+              "audit:read"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/integrity/acknowledge": {
+      "post": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Acknowledge the gaps in the audit log",
+        "description": "Says that the problems of the latest check are known. They stay in every later result, with who acknowledged them, when and why. Needs the password entered in the last 15 minutes.",
+        "operationId": "acknowledge_audit_gap",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcknowledgeGap"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditIntegrity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `csrf` or `step_up_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`integrity_changed`: the problems are not those of the latest check, or the log changed since. `repository_required`: there is no key to seal with",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No reason, or a row that has to be removed by hand",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "settings:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/integrity/check": {
+      "post": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Check the audit log now",
+        "description": "Starts a check, unless one is running. Read the result from the same place.",
+        "operationId": "start_audit_check",
+        "responses": {
+          "202": {
+            "description": "A check runs, or is about to"
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden` or `csrf`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "settings:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/audit/integrity/stores": {
+      "post": {
+        "tags": [
+          "Audit"
+        ],
+        "summary": "Accept a repository that changed, or stop using it for the audit log",
+        "description": "A repository that moved, got another key or appeared outside the server is trusted only after this. Needs the password entered in the last 15 minutes. The decision is recorded with the reason.",
+        "operationId": "decide_audit_repository",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideStore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditIntegrity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`, `csrf` or `step_up_required`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such repository",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`integrity_changed`: `place` is not the one the result shows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No reason, or `repository_unavailable`: it can't be accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`, with `Retry-After`: too many recorded actions in a short time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`audit_unavailable`. `audit_unavailable`: the action could not be written to the audit log, so it did not start",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "csrf": [],
+            "session": [
+              "settings:write"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/audit/records": {
       "get": {
         "tags": [
@@ -10657,6 +10979,26 @@
           }
         }
       },
+      "AcknowledgeGap": {
+        "type": "object",
+        "required": [
+          "problems",
+          "reason"
+        ],
+        "properties": {
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ids of the problems the latest check shows, all of them."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Up to 500 characters, kept in the log."
+          }
+        }
+      },
       "AgentBinaryDto": {
         "type": "object",
         "required": [
@@ -11343,7 +11685,9 @@
           "wal_archive_failing",
           "pg_wal_size",
           "wal_chain_gap",
-          "wal_archive_conflict"
+          "wal_archive_conflict",
+          "audit_log_mismatch",
+          "audit_log_unconfirmed"
         ]
       },
       "Alerts": {
@@ -11754,6 +12098,85 @@
           "zip"
         ]
       },
+      "AuditAction": {
+        "type": "string",
+        "enum": [
+          "account.change_password",
+          "account.update",
+          "agent_update.cancel",
+          "agent_update.dismiss",
+          "agent_update.pause",
+          "agent_update.resume",
+          "agent_update.start",
+          "alert.change_thresholds",
+          "alert.resume",
+          "alert.silence",
+          "audit.acknowledge_gap",
+          "audit.change_retention",
+          "audit.change_store",
+          "audit.check",
+          "audit.expired",
+          "audit.export",
+          "auth.accept_link",
+          "auth.setup",
+          "auth.sign_in",
+          "auth.sign_out",
+          "auth.step_up",
+          "catalog.rebuild",
+          "catalog.sync",
+          "channel.create",
+          "channel.delete",
+          "channel.test",
+          "channel.update",
+          "check.cancel",
+          "check.change_settings",
+          "check.start",
+          "download.archive",
+          "download.vm_config",
+          "gc.abort",
+          "gc.change_settings",
+          "gc.deleted",
+          "gc.dry_run",
+          "gc.exclude_snapshot",
+          "gc.start",
+          "gc.unlock",
+          "host.enroll",
+          "host.revoke",
+          "host.run",
+          "host.set_labels",
+          "job.cancel",
+          "job.rerun",
+          "join_token.create",
+          "policy.apply",
+          "policy.create",
+          "policy.delete",
+          "policy.run",
+          "policy.update",
+          "repository.accept_guarantee",
+          "repository.connect",
+          "repository.create",
+          "repository.recheck",
+          "repository.replace_agent_key",
+          "repository.replace_agent_options",
+          "repository.replace_host_key",
+          "repository.start_wizard",
+          "request.read",
+          "request.unknown",
+          "restore.start",
+          "retention.deleted",
+          "snapshot.delete",
+          "snapshot.set_suspicious",
+          "token.create",
+          "token.revoke",
+          "user.change_role",
+          "user.create",
+          "user.delete",
+          "user.disable",
+          "user.enable",
+          "user.renew_invite",
+          "user.reset_password"
+        ]
+      },
       "AuditActor": {
         "type": "object",
         "description": "As it was when the record was written.",
@@ -11845,6 +12268,97 @@
           },
           "kind": {
             "type": "string"
+          }
+        }
+      },
+      "AuditIntegrity": {
+        "type": "object",
+        "description": "What the latest check of the audit log found, and how its repositories are now.",
+        "required": [
+          "outcome",
+          "reasons",
+          "running",
+          "records",
+          "confirmed_to",
+          "problems",
+          "more",
+          "overflow",
+          "acknowledged",
+          "stores"
+        ],
+        "properties": {
+          "acknowledged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IntegrityAcknowledgement"
+            }
+          },
+          "checked_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the latest check ended."
+          },
+          "confirmed_to": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The last record an anchor confirms; 0 if none does."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Not every break is listed."
+          },
+          "next_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/IntegrityOutcome"
+          },
+          "overflow": {
+            "type": "boolean",
+            "description": "More is wrong than the server can remember: acknowledging does not end it."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IntegrityProblem"
+            }
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why it is `unconfirmed`: `no_repository`, `no_anchors`, `unreachable`, `partial`,\n`crowded`, `behind`, `newer_version`, `store_changed`, `check_stalled`, `check_failed`."
+          },
+          "records": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The records the latest check read.",
+            "minimum": 0
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "stores": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IntegrityStore"
+            }
+          },
+          "unanchored_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time of the oldest record no anchor confirms."
           }
         }
       },
@@ -14020,6 +14534,35 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "DecideStore": {
+        "type": "object",
+        "required": [
+          "store",
+          "use",
+          "reason"
+        ],
+        "properties": {
+          "place": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `place` the result shows for it; none if it shows none."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Up to 500 characters, kept in the log."
+          },
+          "store": {
+            "type": "string",
+            "description": "The id of the repository."
+          },
+          "use": {
+            "type": "boolean",
+            "description": "Accept it as it is now, or stop using it for the audit log."
           }
         }
       },
@@ -16722,6 +17265,299 @@
           },
           "source_type": {
             "type": "string"
+          }
+        }
+      },
+      "IntegrityAcknowledgement": {
+        "type": "object",
+        "required": [
+          "problem",
+          "kind",
+          "from",
+          "to",
+          "at",
+          "reason"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "problem": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "IntegrityDecision": {
+        "type": "object",
+        "required": [
+          "accepted",
+          "name",
+          "at",
+          "reason"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "Accepted as it was then, or no longer used for the audit log."
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "IntegrityOutcome": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "acknowledged",
+          "unconfirmed",
+          "mismatch",
+          "not_checked"
+        ]
+      },
+      "IntegrityProblem": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "from",
+          "to",
+          "records",
+          "other_server"
+        ],
+        "properties": {
+          "anchor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first and the last record number."
+          },
+          "from_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`missing`, `changed`, `other_log`, `columns` or `anchor_gone`."
+          },
+          "other_server": {
+            "type": "boolean",
+            "description": "Another copy of this server writes to the same repository."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "Of `columns`: the first record numbers."
+          },
+          "store": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The repository whose anchor shows it, and the record that anchor signed."
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "to_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "IntegrityStore": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "can_accept",
+          "object_lock",
+          "hidden",
+          "rejected",
+          "newer",
+          "strangers"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the database has a `store_changed` one now."
+          },
+          "anchor_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time and the record of the last anchor put there."
+          },
+          "anchor_record": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "can_accept": {
+            "type": "boolean",
+            "description": "The repository as it is now could be accepted in place of the old one."
+          },
+          "change": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What changed of a `store_changed` one: `moved`, `contents`, `key`, `missing`,\n`unknown` or `lost`."
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IntegrityDecision",
+                "description": "The latest decision of an administrator about it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hidden": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Anchors somebody deleted, which earlier versions still show.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "newer": {
+            "type": "boolean",
+            "description": "There are anchors of a later version."
+          },
+          "object_lock": {
+            "type": "string",
+            "description": "`on`, `off` or `unknown`."
+          },
+          "old_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the log knows it, if it has moved."
+          },
+          "place": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stands for that place as a whole: a decision about the repository names it."
+          },
+          "rejected": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Anchor names that fail their check.",
+            "minimum": 0
+          },
+          "since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it last answered for an anchor, if it does not confirm the log."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`confirmed`, `not_used`, `store_changed`, `unreachable`, `partial`, `crowded`,\n`behind`, `newer_version` or `no_anchors`; none before the first check."
+          },
+          "strangers": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files under `locks/` that are not anchors.",
+            "minimum": 0
+          },
+          "versions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`read`, `unsupported` or `refused`."
           }
         }
       },

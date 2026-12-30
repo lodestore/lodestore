@@ -35,7 +35,7 @@ use lodestore_policy::{format_duration, parse_duration};
 const SECRET_KIND: &str = "notification-channel";
 const CONFIG_READ_ONLY: &str =
     "This channel is defined in the server configuration. Change it there and restart the server.";
-const ALL_TYPES: [AlertType; 20] = [
+const ALL_TYPES: [AlertType; 22] = [
     AlertType::BackupFailed,
     AlertType::NoRecentBackup,
     AlertType::AgentOffline,
@@ -56,6 +56,8 @@ const ALL_TYPES: [AlertType; 20] = [
     AlertType::PgWalSize,
     AlertType::WalChainGap,
     AlertType::WalArchiveConflict,
+    AlertType::AuditLogMismatch,
+    AlertType::AuditLogUnconfirmed,
 ];
 
 fn all_types() -> Vec<AlertType> {

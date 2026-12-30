@@ -142,6 +142,8 @@ struct Inner {
     counters: Arc<Counters>,
     requests: Mutex<Vec<RecordedRequest>>,
     holds: Mutex<Vec<Hold>>,
+    /// (method, query part, status, body)
+    answers: Mutex<Vec<(&'static str, &'static str, u16, &'static str)>>,
 }
 
 pub struct FaultProxy {
@@ -171,6 +173,7 @@ impl FaultProxy {
             counters: Arc::clone(&counters),
             requests: Mutex::default(),
             holds: Mutex::default(),
+            answers: Mutex::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -216,6 +219,22 @@ impl FaultProxy {
             resume,
         });
         (arrived, release)
+    }
+
+    /// Answers every later `method` request whose query contains `query_part`
+    /// with `status` and `body`, without contacting the upstream.
+    pub fn answer_query(
+        &self,
+        method: &'static str,
+        query_part: &'static str,
+        status: u16,
+        body: &'static str,
+    ) {
+        self.inner
+            .answers
+            .lock()
+            .unwrap()
+            .push((method, query_part, status, body));
     }
 
     /// Every request received so far, in arrival order, whatever the rules did
@@ -280,6 +299,20 @@ async fn handle(State(st): State<Arc<Inner>>, req: Request) -> Response {
         name == "uploads" || name == "uploadId"
     }) {
         st.counters.multipart.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let answer = st
+        .answers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(method, part, _, _)| *method == verb && query.contains(part))
+        .map(|&(_, _, status, body)| (status, body));
+    if let Some((status, body)) = answer {
+        return xml(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            body,
+        );
     }
 
     let action = {

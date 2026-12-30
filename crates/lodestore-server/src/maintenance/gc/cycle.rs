@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use lodestore_format::attest::{consolidate_attestations, put_attestation};
+use lodestore_format::audit::anchor::ANCHOR_PREFIX;
 use lodestore_format::check::is_data_error;
 use lodestore_format::crypto::{BlobId, Entropy};
 use lodestore_format::gc::compact::{compact_plan, write_compacted};
@@ -1068,7 +1069,9 @@ async fn sweep_deleted(
 ) -> anyhow::Result<Option<SweepOutcome>> {
     let mut swept = SweepOutcome::default();
     for prefix in SWEPT_PREFIXES {
-        let keys = store.deleted_keys(prefix, older_than).await?;
+        let mut keys = store.deleted_keys(prefix, older_than).await?;
+        // A hidden anchor of the audit log is the trace of its removal: it stays.
+        keys.retain(|key| !key.starts_with(ANCHOR_PREFIX));
         if !keys.is_empty() && recorded(state, cycle, true).await.is_none() {
             return Ok(None);
         }

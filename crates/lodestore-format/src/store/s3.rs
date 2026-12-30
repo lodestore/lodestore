@@ -1,8 +1,9 @@
 use std::fmt;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use opendal::layers::{RetryLayer, TimeoutLayer};
 use opendal::{ErrorKind, Operator, services};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -11,7 +12,11 @@ use super::purge::{
     BlobPurge, PurgeOutcome, deleted_keys_op, purge_hidden_op, purge_op, rewritten_keys_op,
 };
 use super::transport::stay_on_endpoint;
-use super::{BlobDelete, BlobError, BlobStore, ListEntry, ObjectMeta, Presigned};
+use super::{
+    AuditName, BlobDelete, BlobError, BlobStore, ListEntry, NameScan, ObjectMeta, Presigned,
+    Versions,
+};
+use crate::audit::anchor::{ANCHOR_PREFIX, ANCHOR_V1};
 use crate::error::{Error, Result};
 
 pub(crate) const DEFAULT_REGION: &str = "us-east-1";
@@ -410,6 +415,121 @@ pub(super) async fn list_op(
     Ok(out)
 }
 
+/// Offers every object under the anchor prefix, a page at a time, then asks
+/// for one name of each later version.
+pub(super) async fn scan_current<F>(
+    op: &Operator,
+    names: &mut NameScan<'_, F>,
+) -> std::result::Result<(), BlobError>
+where
+    F: FnMut(AuditName<'_>) -> ControlFlow<()> + Send,
+{
+    let mut entries = op
+        .lister_with(ANCHOR_V1)
+        .recursive(true)
+        .await
+        .map_err(map_err)?;
+    while let Some(entry) = entries.next().await {
+        let entry = entry.map_err(map_err)?;
+        let key = entry.path().trim_start_matches('/');
+        if entry.metadata().is_file() && names.offer(key, true, false).is_break() {
+            break;
+        }
+    }
+    for version in 2..=9 {
+        let mut newer = op
+            .lister_with(&format!("{ANCHOR_PREFIX}v{version}-"))
+            .recursive(true)
+            .limit(1)
+            .await
+            .map_err(map_err)?;
+        if let Some(entry) = newer.next().await {
+            entry.map_err(map_err)?;
+            names.scan.newer = true;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// What a failed listing of versions means; `None` for a failure to read.
+fn versions_answer(error: &opendal::Error) -> Option<Versions> {
+    const NOT_THERE: [&str; 4] = [
+        "status: 501",
+        "status: 405",
+        r#"code: "NotImplemented""#,
+        r#"code: "MethodNotAllowed""#,
+    ];
+    match error.kind() {
+        ErrorKind::PermissionDenied => Some(Versions::Refused),
+        ErrorKind::Unsupported => Some(Versions::Unsupported),
+        _ => {
+            let text = error.to_string();
+            NOT_THERE
+                .iter()
+                .any(|mark| text.contains(mark))
+                .then_some(Versions::Unsupported)
+        }
+    }
+}
+
+/// Offers every version and delete marker under the anchor prefix. A store
+/// whose version ids are all `null` keeps no versions.
+pub(super) async fn scan_versions<F>(
+    op: &Operator,
+    names: &mut NameScan<'_, F>,
+) -> std::result::Result<(), BlobError>
+where
+    F: FnMut(AuditName<'_>) -> ControlFlow<()> + Send,
+{
+    let capability = op.info().capability();
+    if !(capability.list_with_versions && capability.list_with_deleted) {
+        return Ok(());
+    }
+    let failed = |names: &mut NameScan<'_, F>, error: opendal::Error| match versions_answer(&error)
+    {
+        Some(answer) => {
+            names.scan.versions = answer;
+            Ok(())
+        }
+        None => Err(map_err(error)),
+    };
+    let mut entries = match op
+        .lister_with(ANCHOR_V1)
+        .recursive(true)
+        .versions(true)
+        .deleted(true)
+        .await
+    {
+        Ok(entries) => entries,
+        Err(error) => return failed(names, error),
+    };
+    let (mut listed, mut versioned) = (false, false);
+    while let Some(entry) = entries.next().await {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return failed(names, error),
+        };
+        let meta = entry.metadata();
+        if !meta.is_file() {
+            continue;
+        }
+        listed = true;
+        versioned |= meta.version().is_some_and(|id| id != "null");
+        let current = meta.is_current() == Some(true) && !meta.is_deleted();
+        let key = entry.path().trim_start_matches('/');
+        if names.offer(key, current, meta.is_deleted()).is_break() {
+            break;
+        }
+    }
+    names.scan.versions = if listed && !versioned {
+        Versions::Unsupported
+    } else {
+        Versions::Read
+    };
+    Ok(())
+}
+
 fn url_options(url: &str) -> Result<S3Options> {
     let url = S3Url::parse(url)?;
     Ok(S3Options {
@@ -663,6 +783,44 @@ mod tests {
         );
         assert_eq!(redact_query_strings("what? no"), "what? no");
         assert_eq!(redact_query_strings("plain"), "plain");
+    }
+
+    #[test]
+    fn a_version_listing_failure_is_told_apart() {
+        let answer =
+            |kind, message: &str| versions_answer(&opendal::Error::new(kind, message.to_string()));
+        for (text, expected) in [
+            (
+                "Parts { status: 501, version: HTTP/1.1 }",
+                Some(Versions::Unsupported),
+            ),
+            (
+                "Parts { status: 405, version: HTTP/1.1 }",
+                Some(Versions::Unsupported),
+            ),
+            (
+                r#"S3Error { code: "NotImplemented" }"#,
+                Some(Versions::Unsupported),
+            ),
+            (
+                r#"S3Error { code: "MethodNotAllowed" }"#,
+                Some(Versions::Unsupported),
+            ),
+            ("Parts { status: 500, version: HTTP/1.1 }", None),
+            ("Parts { status: 503 } S3Error { code: \"SlowDown\" }", None),
+            ("connection reset", None),
+        ] {
+            assert_eq!(answer(ErrorKind::Unexpected, text), expected, "{text}");
+        }
+        assert_eq!(
+            answer(ErrorKind::PermissionDenied, ""),
+            Some(Versions::Refused)
+        );
+        assert_eq!(
+            answer(ErrorKind::Unsupported, ""),
+            Some(Versions::Unsupported)
+        );
+        assert_eq!(answer(ErrorKind::NotFound, ""), None);
     }
 
     #[test]

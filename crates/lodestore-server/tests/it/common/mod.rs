@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod audit;
 pub mod fake_agent;
 
 use std::collections::BTreeMap;
@@ -31,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub const ADMIN_PASSWORD: &str = "test-admin-password";
-const LOW_KDF: KdfCost = KdfCost {
+pub const LOW_KDF: KdfCost = KdfCost {
     memory_kib: 64,
     iterations: 1,
     parallelism: 1,

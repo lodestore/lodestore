@@ -335,7 +335,7 @@ pub struct GcStarted {
     pub cycle_id: String,
 }
 
-fn has_object_lock(repo: &RepoFull) -> bool {
+pub(crate) fn has_object_lock(repo: &RepoFull) -> bool {
     repo.checks_json
         .as_deref()
         .and_then(|json| serde_json::from_str::<Vec<CheckDto>>(json).ok())

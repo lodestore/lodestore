@@ -9,7 +9,7 @@ use super::gc::{POLL, POLL_RETRIES, transient};
 use super::server::{table, time};
 use crate::cli::{ServerFindArgs, UsageError};
 use crate::client::{Client, failure, seg};
-use crate::output::{Output, spinner};
+use crate::output::{Output, clean, spinner};
 
 #[derive(Deserialize)]
 struct Started {
@@ -66,14 +66,7 @@ struct Progress {
     groups: Vec<Value>,
 }
 
-/// Text that came from a bucket or a host, with control characters replaced so
-/// that a file name cannot steer the terminal.
-fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
-}
-
+/// `text` as one word of a shell command, quoted where it has to be.
 fn shell_word(text: &str) -> String {
     let plain = !text.is_empty()
         && text

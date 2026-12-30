@@ -46,6 +46,12 @@ const AAD_GC_MANIFEST: &[u8] = b"gc-manifest";
 const AAD_WRITER_MARKER: &[u8] = b"writer-marker";
 const ATTEST_MAC_DOMAIN: &[u8] = b"lodestore v1 attestation";
 const AUDIT_SEAL_DOMAIN: &[u8] = b"lodestore v1 audit seal";
+const AUDIT_ANCHOR_DOMAIN: &[u8] = b"lodestore v1 audit anchor";
+/// `derive_key` contexts of the digests that name parts of an audit log.
+pub const CTX_AUDIT_POINT: &str = "lodestore v1 audit point";
+pub const CTX_AUDIT_BREAK: &str = "lodestore v1 audit break";
+pub const CTX_AUDIT_UNSEALED: &str = "lodestore v1 audit unsealed";
+pub const CTX_AUDIT_PROBLEM: &str = "lodestore v1 audit problem";
 const AAD_PROVENANCE: &[u8] = b"lodestore v1 provenance";
 
 /// The only source of randomness in the format: master key, pack keys,
@@ -390,6 +396,33 @@ pub fn audit_seal_mac(k_srv: &[u8; 32], repo_id: &RepoId, hash: &[u8; 32]) -> [u
     hasher.update(repo_id);
     hasher.update(hash);
     *hasher.finalize().as_bytes()
+}
+
+/// Keyed BLAKE3 over domain, repository and what an anchor says (`point`: log,
+/// number, time and hash), cut to the 16 bytes an anchor name holds.
+pub fn audit_anchor_mac(k_srv: &[u8; 32], repo_id: &RepoId, point: &[u8]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new_keyed(k_srv);
+    hasher.update(AUDIT_ANCHOR_DOMAIN);
+    hasher.update(repo_id);
+    hasher.update(point);
+    let mut mac = [0; 16];
+    mac.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    mac
+}
+
+/// The first 16 bytes of `derive_key` over `parts`, one after another.
+pub(crate) fn audit_digest(context: &str, parts: &[&[u8]]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    for part in parts {
+        hasher.update(part);
+    }
+    finish_audit_digest(&hasher)
+}
+
+pub(crate) fn finish_audit_digest(hasher: &blake3::Hasher) -> [u8; 16] {
+    let mut digest = [0; 16];
+    digest.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    digest
 }
 
 pub fn seal_provenance_body(

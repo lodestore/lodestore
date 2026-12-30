@@ -128,6 +128,8 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
         find: find::FindSessions::new(),
         audit: audit::AuditState::default(),
     };
+    // Before the first record, or a new server would look like one that lost its memory.
+    audit::stores::init(&state).await?;
     auth::bootstrap_admin(&state).await?;
     demo::reset_sessions_on_mode_change(&state).await?;
     if state.config.demo_mode {
@@ -172,6 +174,14 @@ pub async fn serve(config: Config, listeners: Listeners) -> anyhow::Result<Serve
     let audit = tokio::spawn(audit::worker::run(state.clone(), stop.clone()));
     let mut tasks = vec![rest, grpc, janitor, catalog, find, agent_update, audit];
     if state.config.schedule_tick_secs > 0 {
+        tasks.push(tokio::spawn(audit::anchor::run(
+            state.clone(),
+            stop.clone(),
+        )));
+        tasks.push(tokio::spawn(audit::integrity::run(
+            state.clone(),
+            stop.clone(),
+        )));
         tasks.push(tokio::spawn(schedule::run(state.clone(), stop.clone())));
         tasks.push(tokio::spawn(maintenance::gc::run(
             state.clone(),

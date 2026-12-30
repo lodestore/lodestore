@@ -18,7 +18,8 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use super::export::{Export, Filter, Format, Scope, Span, Wanted};
-use super::{log, retention, seal};
+use super::integrity::{self, AuditIntegrity};
+use super::{ACTIONS, acknowledge, log, retention, seal, stores};
 use crate::audit;
 use crate::auth::tokens::{AuditRead, Scoped, SettingsWrite};
 use crate::db::now_ms;
@@ -592,7 +593,7 @@ async fn get_retention(
     State(state): State<AppState>,
     _auth: Scoped<AuditRead>,
 ) -> Result<Json<AuditRetention>, ApiError> {
-    let keys = seal::keys(&state).await?;
+    let keys = seal::keys(&state);
     let mut conn = state.db.pool.acquire().await?;
     let days = retention::period(&mut conn, &keys).await?.days();
     let row = sqlx::query(
@@ -601,13 +602,7 @@ async fn get_retention(
     )
     .fetch_one(&mut *conn)
     .await?;
-    let problem = match days {
-        _ if keys.is_empty() => {
-            Some("No repository with a key that opens is connected, so nothing is deleted.".into())
-        }
-        Some(_) => state.audit.retention.problem(),
-        None => Some(retention::UNVERIFIED.into()),
-    };
+    let problem = retention::problem(&state, &keys, days).await?;
     Ok(Json(AuditRetention {
         days,
         problem,
@@ -669,7 +664,16 @@ async fn set_retention(
 ) -> Result<StatusCode, ApiError> {
     check_days(input.days)?;
     let user = auth.session()?;
-    let keys = seal::keys(&state).await?;
+    // Held to the end: the record is sealed with the keys that are there when it is written.
+    let memory = stores::change(&state).await;
+    if memory.lost {
+        return Err(ApiError::ConflictCode(
+            "repository_required",
+            "The server lost its list of repositories. Accept or stop using every repository first."
+                .into(),
+        ));
+    }
+    let keys = memory.keys();
     if keys.is_empty() {
         return Err(ApiError::ConflictCode(
             "repository_required",
@@ -677,7 +681,7 @@ async fn set_retention(
         ));
     }
     let failed = |error: sqlx::Error| audit::unavailable(retention::CHANGE, &error);
-    let mut tx = state.db.begin_write().await.map_err(failed)?;
+    let mut tx = log::begin(&state).await.map_err(failed)?;
     // The head first, so that the period it is compared with cannot change
     // before the new one is written.
     sqlx::query("UPDATE audit_head SET seq = seq WHERE id = 1")
@@ -705,6 +709,174 @@ async fn set_retention(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    tag = "Audit",
+    operation_id = "get_audit_integrity",
+    summary = "Whether the audit log matches its anchors",
+    description = "The result of the latest check, with the state of each repository that holds \
+        anchors of the log. A repository that moved or stopped answering shows within a minute, \
+        without waiting for the next check.",
+    path = "/api/v1/audit/integrity",
+    security(("session" = []), ("bearer" = ["audit:read"])),
+    responses(
+        (status = 200, body = AuditIntegrity),
+        (status = 401, description = "No valid session or token", body = ErrorBody),
+        (status = 403, description = "The token lacks `audit:read`, or the role does", body = ErrorBody),
+    )
+)]
+async fn get_integrity(
+    State(state): State<AppState>,
+    _auth: Scoped<AuditRead>,
+) -> Result<Json<AuditIntegrity>, ApiError> {
+    Ok(Json(integrity::current(&state).await?))
+}
+
+#[utoipa::path(
+    post,
+    tag = "Audit",
+    operation_id = "start_audit_check",
+    summary = "Check the audit log now",
+    description = "Starts a check, unless one is running. Read the result from the same place.",
+    path = "/api/v1/audit/integrity/check",
+    security(("session" = ["settings:write"], "csrf" = [])),
+    responses(
+        (status = 202, description = "A check runs, or is about to"),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "`forbidden` or `csrf`", body = ErrorBody),
+    )
+)]
+async fn start_check(
+    State(state): State<AppState>,
+    auth: Scoped<SettingsWrite>,
+) -> Result<StatusCode, ApiError> {
+    auth.session()?;
+    integrity::ask(&state);
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct AcknowledgeGap {
+    /// The ids of the problems the latest check shows, all of them.
+    pub problems: Vec<String>,
+    /// Up to 500 characters, kept in the log.
+    pub reason: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct DecideStore {
+    /// The id of the repository.
+    pub store: String,
+    /// Accept it as it is now, or stop using it for the audit log.
+    #[serde(rename = "use")]
+    pub accept: bool,
+    /// Up to 500 characters, kept in the log.
+    pub reason: String,
+    /// The `place` the result shows for it; none if it shows none.
+    pub place: Option<String>,
+}
+
+fn reason(text: &str) -> Result<&str, ApiError> {
+    let text = text.trim();
+    if (1..=500).contains(&text.chars().count()) {
+        return Ok(text);
+    }
+    Err(ApiError::Validation(
+        "Give a reason of up to 500 characters.".into(),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    tag = "Audit",
+    operation_id = "acknowledge_audit_gap",
+    summary = "Acknowledge the gaps in the audit log",
+    description = "Says that the problems of the latest check are known. They stay in every \
+        later result, with who acknowledged them, when and why. Needs the password entered in \
+        the last 15 minutes.",
+    path = "/api/v1/audit/integrity/acknowledge",
+    security(("session" = ["settings:write"], "csrf" = [])),
+    request_body = AcknowledgeGap,
+    responses(
+        (status = 200, body = AuditIntegrity),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`, `csrf` or `step_up_required`", body = ErrorBody),
+        (status = 409, description = "`integrity_changed`: the problems are not those of the latest check, or the log changed since. `repository_required`: there is no key to seal with", body = ErrorBody),
+        (status = 422, description = "No reason, or a row that has to be removed by hand", body = ErrorBody),
+        (status = 503, description = "`audit_unavailable`", body = ErrorBody),
+    )
+)]
+async fn acknowledge_gap(
+    State(state): State<AppState>,
+    auth: Scoped<SettingsWrite>,
+    Json(input): Json<AcknowledgeGap>,
+) -> Result<Json<AuditIntegrity>, ApiError> {
+    let user = auth.session()?;
+    auth.require_step_up()?;
+    let actor = audit::person(&user.user_id, &user.username, user.role.as_str());
+    acknowledge::gap(&state, actor, &input.problems, reason(&input.reason)?).await?;
+    Ok(Json(integrity::current(&state).await?))
+}
+
+#[utoipa::path(
+    post,
+    tag = "Audit",
+    operation_id = "decide_audit_repository",
+    summary = "Accept a repository that changed, or stop using it for the audit log",
+    description = "A repository that moved, got another key or appeared outside the server is \
+        trusted only after this. Needs the password entered in the last 15 minutes. The \
+        decision is recorded with the reason.",
+    path = "/api/v1/audit/integrity/stores",
+    security(("session" = ["settings:write"], "csrf" = [])),
+    request_body = DecideStore,
+    responses(
+        (status = 200, body = AuditIntegrity),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "`forbidden`, `csrf` or `step_up_required`", body = ErrorBody),
+        (status = 404, description = "No such repository", body = ErrorBody),
+        (status = 409, description = "`integrity_changed`: `place` is not the one the result shows", body = ErrorBody),
+        (status = 422, description = "No reason, or `repository_unavailable`: it can't be accepted", body = ErrorBody),
+        (status = 503, description = "`audit_unavailable`", body = ErrorBody),
+    )
+)]
+async fn decide_store(
+    State(state): State<AppState>,
+    auth: Scoped<SettingsWrite>,
+    Json(input): Json<DecideStore>,
+) -> Result<Json<AuditIntegrity>, ApiError> {
+    let user = auth.session()?;
+    auth.require_step_up()?;
+    let actor = audit::person(&user.user_id, &user.username, user.role.as_str());
+    acknowledge::store(
+        &state,
+        actor,
+        &input.store,
+        input.accept,
+        reason(&input.reason)?,
+        input.place.as_deref(),
+    )
+    .await?;
+    Ok(Json(integrity::current(&state).await?))
+}
+
+/// Every action code a record written by this version can name.
+pub struct AuditAction;
+
+impl utoipa::PartialSchema for AuditAction {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::Type::String)
+            .enum_values(Some(ACTIONS.iter().map(|(code, _)| *code)))
+            .into()
+    }
+}
+
+impl ToSchema for AuditAction {
+    fn name() -> std::borrow::Cow<'static, str> {
+        "AuditAction".into()
+    }
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_records))
@@ -712,4 +884,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(export_records))
         .routes(routes!(get_retention, set_retention))
         .routes(routes!(preview_retention))
+        .routes(routes!(get_integrity))
+        .routes(routes!(start_check))
+        .routes(routes!(acknowledge_gap))
+        .routes(routes!(decide_store))
 }

@@ -12,6 +12,7 @@ use lodestore_format::pg_chain::BaseStateKind;
 use super::evaluate::{GONE_AFTER_MS, GONE_WINDOW_MS};
 use super::model::{AlertFacts, AlertType, HostFacts, PairFacts, SnapshotFacts, overdue_limit};
 use crate::agent_update::reached;
+use crate::audit::integrity::Watch;
 use crate::catalog::pg_chain::{self, ArchiveFacts, WindowSummary, refresh_window};
 use crate::maintenance::attest::verify::VERIFY_RETRY_WINDOW;
 use crate::maintenance::check::CheckLevel;
@@ -47,6 +48,8 @@ pub struct Inputs {
     pub mismatches: Vec<crate::catalog::vm::MismatchFinding>,
     pub archives: Vec<ArchiveFinding>,
     pub chains: Vec<ChainFinding>,
+    /// What is known of the audit log; `None` if it was not read.
+    pub audit: Option<Watch>,
 }
 
 /// The archive facts of one PostgreSQL cluster as the server keeps them.

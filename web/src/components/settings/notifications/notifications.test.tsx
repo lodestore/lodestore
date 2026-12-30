@@ -62,7 +62,7 @@ describe("notifications: tabs and list", () => {
 			within(row("from-yaml")).getByText("From server config"),
 		).toBeInTheDocument();
 		expect(within(row("from-yaml")).getByText("Failed")).toBeInTheDocument();
-		expect(within(row("from-yaml")).getByText("2 of 20")).toBeInTheDocument();
+		expect(within(row("from-yaml")).getByText("2 of 22")).toBeInTheDocument();
 		expect(within(row("quiet")).getByText("Never sent")).toBeInTheDocument();
 	});
 });
@@ -88,7 +88,7 @@ describe("notifications: webhook channel", () => {
 			settings: { url: "https://am.example.com/hook" },
 			secret: null,
 		});
-		expect(calls.created[0].alert_types).toHaveLength(20);
+		expect(calls.created[0].alert_types).toHaveLength(22);
 		expect(
 			(await screen.findAllByText("Channel saved.")).length,
 		).toBeGreaterThan(0);
@@ -232,6 +232,8 @@ describe("notifications: channel types", () => {
 			"pg_wal running out of space",
 			"WAL chain gap",
 			"WAL archive conflict",
+			"Audit log mismatch",
+			"Audit log not confirmed",
 		]) {
 			await user.click(screen.getByRole("checkbox", { name: label }));
 		}
