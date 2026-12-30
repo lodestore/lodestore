@@ -2054,6 +2054,13 @@ describe("mismatch", () => {
 		expect(line().querySelector(".text-success")).toBeNull();
 	});
 
+	it("ends the log before the gap, not at what was recorded since", async () => {
+		await checked(gap(), [record(17952)]);
+		await waitFor(() =>
+			expect(alert()).toHaveTextContent("This log ends at 17,950."),
+		);
+	});
+
 	it("does not say the log ends where it goes on", async () => {
 		await checked(gap(), [record(18300)]);
 		await rows();
