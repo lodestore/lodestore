@@ -1,3 +1,4 @@
+import { CircleX } from "lucide-react";
 import type { ReactNode } from "react";
 import { type ExternalToast, toast } from "sonner";
 import { ApiError } from "@/api/fetcher";
@@ -23,12 +24,18 @@ export function failure(error: unknown, fallback: ReactNode): ReactNode {
 	const refused = refusal(error);
 	if (!refused) return fallback;
 	return (
-		<>
-			<span className="block font-semibold text-destructive">
-				{refused.title}
+		<span className="flex gap-2">
+			<CircleX
+				aria-hidden
+				className="mt-px size-4 shrink-0 text-destructive [[data-slot=alert]:has(>svg)_&]:hidden"
+			/>
+			<span>
+				<span className="block font-semibold text-destructive">
+					{refused.title}
+				</span>
+				<span className="block text-foreground">{refused.message}</span>
 			</span>
-			<span className="block text-foreground">{refused.message}</span>
-		</>
+		</span>
 	);
 }
 

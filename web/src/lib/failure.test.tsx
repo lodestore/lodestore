@@ -36,6 +36,10 @@ describe("failure", () => {
 		);
 	});
 
+	it("draws the cross of a refusal", () => {
+		expect(shown(refused("policy.update")).querySelector("svg")).not.toBeNull();
+	});
+
 	it.each([undefined, "something.new"])("names no action for %s", (action) => {
 		shown(refused(action));
 		expect(screen.getByText("Action not started")).toBeInTheDocument();

@@ -379,10 +379,15 @@ const reasons: Record<string, string> = {
 	gc_incomplete: "The cleanup did not finish.",
 	interrupted: "The server restarted before the result was recorded.",
 	pass_failed: "Retention did not finish.",
+	step_up_required: "The password had to be confirmed first.",
 	storage_kept: "The storage kept some snapshots.",
 	unreadable: "This record cannot be read.",
 	warnings: "Finished with warnings.",
 };
+
+/** A period of retention, in years where it is a whole number of them. */
+const span = (days: number) =>
+	days % 365 === 0 ? plural(days / 365, "year") : plural(days, "day");
 
 const fields: Record<string, string> = {
 	account_name: "Account name",
@@ -473,6 +478,7 @@ const details: Record<string, string> = {
 	bytes_freed: "Freed",
 	caused_by: "Caused by record",
 	caused_by_name: "Caused by",
+	conflict: "If a file already exists",
 	count: "Records",
 	cutoff: "Older than",
 	cycle: "Cleanup ID",
@@ -594,6 +600,8 @@ export const audit = {
 	about: (name: string) => `About ${name}`,
 	clearFilters: "Clear filters",
 	noMatch: "No records match",
+	noMatchBody: (days: number) =>
+		`Records older than ${span(days)} are deleted.`,
 	nothing: "Nothing recorded yet",
 	nothingBody: (since?: string) =>
 		`Recording started with this version${since ? `, on ${since}` : ""}. Earlier actions are not here.`,
@@ -740,10 +748,8 @@ export const audit = {
 		failed: "acknowledge the gap",
 	},
 	retention: {
-		kept: (days: number) =>
-			days % 365 === 0
-				? `Kept for ${plural(days / 365, "year")}`
-				: `Kept for ${plural(days, "day")}`,
+		kept: (days: number) => `Kept for ${span(days)}`,
+		loadFailed: "Could not load how long records are kept.",
 		unknown: "Kept until the period is set again",
 		title: "Keep records for",
 		body: "Older records are deleted by the server. A single record can't be deleted.",

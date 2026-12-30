@@ -507,6 +507,9 @@ const RECORDS = new Set(["after", "caused_by", "through_seq"]);
 
 /** A fact of a kind this version has no words for keeps its value. */
 function factValue(item: AuditItem, key: string, value: unknown): ReactNode {
+	const conflicts = copy.restore.restoreDialog.conflictOptions;
+	if (key === "conflict" && typeof value === "string" && has(conflicts, value))
+		return conflicts[value];
 	// `from` and `to` are moments of an export and record numbers of a gap.
 	const span = key === "from" || key === "to";
 	const list = asList(value);
