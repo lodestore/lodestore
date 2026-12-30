@@ -12322,7 +12322,7 @@
           },
           "overflow": {
             "type": "boolean",
-            "description": "Too many breaks to remember: they cannot be acknowledged."
+            "description": "More is wrong than the server can remember: acknowledging does not end it."
           },
           "problems": {
             "type": "array",

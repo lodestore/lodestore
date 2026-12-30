@@ -903,6 +903,12 @@ impl Verifier {
                 && beyond
                 && !file.to.is_some_and(|to| anchor.created < to)
             {
+                // After a restore the log may stay below an acknowledged anchor
+                // for long, and a file by number says no time to tell them apart.
+                if file.to.is_none() && forgiven_points.contains(&anchor.point_id()) {
+                    closed = true;
+                    continue;
+                }
                 if later.is_none_or(|l| (l.created, l.seq) < (anchor.created, anchor.seq)) {
                     later = Some(anchor);
                 }

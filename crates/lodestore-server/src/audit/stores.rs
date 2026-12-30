@@ -25,6 +25,9 @@ use crate::repos::db::{ServerAccess, server_access};
 use crate::state::AppState;
 
 const VERSION: u32 = 1;
+/// The most anchors remembered as gone, and the most that contradict the log,
+/// until somebody acknowledges them. Ten years of one repository are 4,400.
+pub(super) const MAX_HELD: usize = 5000;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Memory {
@@ -38,7 +41,16 @@ pub struct Memory {
     /// Anchors that were put and are not there any more, until an
     /// administrator has acknowledged them.
     #[serde(default)]
-    pub gone: Vec<Gone>,
+    pub gone: Vec<Held>,
+    /// The anchors that contradict the log: the log has to meet them, or an
+    /// administrator to acknowledge them, wherever they were seen and whether
+    /// they are still there. Of another log, one is enough.
+    #[serde(default)]
+    pub contrary: Vec<Held>,
+    /// There were more of them than fit, and since then either a problem was
+    /// open or a repository in use could not be read whole.
+    #[serde(default)]
+    pub incomplete: bool,
     /// The acknowledgements whose records have been deleted as expired.
     #[serde(default)]
     pub kept: Vec<Kept>,
@@ -52,7 +64,8 @@ pub struct Kept {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Gone {
+pub struct Held {
+    /// The repository it was put into.
     pub store: String,
     pub anchor: Anchor,
 }
@@ -78,6 +91,13 @@ pub struct Known {
     /// The latest decision of an administrator about it.
     #[serde(default)]
     pub decision: Option<Decision>,
+}
+
+impl Known {
+    pub(super) fn points(&self) -> impl Iterator<Item = Anchor> {
+        let held = [self.placed, self.matched].into_iter().flatten();
+        held.chain(self.former.iter().copied())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +137,8 @@ impl Drop for Witness {
 pub struct Found {
     pub name: String,
     pub place: Place,
+    /// The pinned key of an SFTP host.
+    host_key: Option<String>,
     /// Of the master key in the same row; none if it does not open.
     k_srv: Option<Key32>,
 }
@@ -130,10 +152,11 @@ impl Found {
         config_hash: [u8; 32],
         master: Option<MasterKey>,
     ) -> Found {
+        let mut host_key = None;
         let address = serde_json::from_str::<BTreeMap<String, String>>(location_json)
             .ok()
             .and_then(|mut options| {
-                options.remove("host_key");
+                host_key = options.remove("host_key");
                 serde_json::to_string(&options).ok()
             })
             .unwrap_or_else(|| location_json.to_string());
@@ -145,6 +168,7 @@ impl Found {
                 format_repo_id,
                 config_hash,
             },
+            host_key,
             k_srv: master
                 .map(|master| Zeroizing::new(*ReadKeys::derive(master, format_repo_id).k_srv())),
         }
@@ -224,6 +248,7 @@ pub struct Listed {
     /// Where the database says it is now; none if it has no row, or one that
     /// does not say.
     pub place: Option<Place>,
+    pub(super) host_key: Option<String>,
 }
 
 /// Every repository the log remembers or the database has, and how each
@@ -246,6 +271,7 @@ pub fn compare(memory: &Memory, found: &BTreeMap<String, Found>) -> Vec<Listed> 
                 place: now
                     .map(|f| f.place.clone())
                     .filter(|p| !p.backend.is_empty()),
+                host_key: now.and_then(|f| f.host_key.clone()),
             }
         })
         .collect()
@@ -462,10 +488,8 @@ impl Memory {
 
     /// Every anchor remembered: the log has to meet each.
     pub(super) fn points(&self) -> impl Iterator<Item = Anchor> {
-        self.stores.values().flat_map(|known| {
-            let held = [known.placed, known.matched].into_iter().flatten();
-            held.chain(known.former.iter().copied())
-        })
+        let known = self.stores.values().flat_map(Known::points);
+        known.chain(self.contrary.iter().map(|held| held.anchor))
     }
 
     /// Accepts a repository as `found` names it now, when record `head` is the

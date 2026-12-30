@@ -2222,7 +2222,7 @@ async fn a_log_with_too_many_breaks_keeps_everything() {
     assert!(!expire(&ts, due).await);
     assert!(numbers(&ts).await.starts_with(&stay));
     let got = problem(&api).await;
-    assert!(got.starts_with("More than 100,000 breaks"), "{got}");
+    assert!(got.starts_with("More was found wrong than"), "{got}");
     ts.stop().await;
 }
 
@@ -4219,5 +4219,344 @@ async fn deciding_about_the_log_needs_the_csrf_token() {
     }
     assert!(stores::current(ts.state()).stores[&a].used);
     assert_eq!(integrity::checks(ts.state()), checks);
+    ts.stop().await;
+}
+
+fn mismatch_alert(alerts: &[Value]) -> bool {
+    alerts.iter().any(|a| a["type"] == "audit_log_mismatch")
+}
+
+/// Puts an anchor of record `seq` of `log` that the server knows nothing of.
+async fn put_foreign(ts: &TestServer, id: &str, log: [u8; 16], seq: i64) {
+    let opened = stores::open(ts.state(), id).await.ok().unwrap();
+    let anchor = Anchor {
+        log,
+        seq,
+        created: now_ms() - MINUTE,
+        hash: [9; 32],
+    };
+    let (k_srv, repo_id) = (opened.keys.k_srv(), opened.keys.repo_id());
+    put_anchor(&opened.store, k_srv, repo_id, &anchor)
+        .await
+        .unwrap();
+}
+
+fn id_of(view: &Value, name: &str) -> String {
+    let stores = view["stores"].as_array().unwrap();
+    let store = stores.iter().find(|s| s["name"] == name).unwrap();
+    store["id"].as_str().unwrap().into()
+}
+
+/// Only `a` shows what is wrong, and then nothing shows it any more: that ends
+/// no mismatch, and an acknowledgement does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mismatch_outlives_the_store_that_shows_it() {
+    for kind in ["changed", "missing", "other_log", "anchor_gone"] {
+        for how in [
+            "outage",
+            "crowded",
+            "deleted",
+            "not used",
+            "removed",
+            "accepted elsewhere",
+            "restart",
+        ] {
+            let case = format!("{kind}, {how}");
+            let (mut ts, mut api, due) = due(&Backend::Sqlite, 5).await;
+            let a = id_of(&view(&api).await, "a");
+            match kind {
+                "changed" => rewrite(&ts, 3).await,
+                "missing" => put_foreign(&ts, &a, log_of(&ts).await, 400).await,
+                "other_log" => put_foreign(&ts, &a, [4; 16], 7).await,
+                _ => std::fs::remove_file(&lock_files(&ts, "a")[0]).unwrap(),
+            }
+            ts.create_local_repository("b").await;
+            one_record(&ts).await;
+            tick(&ts, due).await;
+            let first = check(&ts, &api, due).await;
+            assert_eq!(kinds(&first), [kind], "[{case}] {first}");
+            assert_eq!(first["problems"][0]["store"], a.as_str(), "[{case}]");
+            raise(&ts, due).await;
+            assert!(mismatch_alert(&told(&api, "active").await), "[{case}]");
+
+            let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+            match how {
+                "outage" => std::fs::rename(&root, &away).unwrap(),
+                "crowded" => ts.state().audit.hooks.name_limit.store(1, SeqCst),
+                "deleted" => {
+                    for file in lock_files(&ts, "a") {
+                        std::fs::remove_file(file).unwrap();
+                    }
+                }
+                "not used" => {
+                    decided(&api, &first, &a, false).await;
+                }
+                "removed" => {
+                    sql(&ts, "DELETE FROM repo_usage").await;
+                    sql(&ts, "UPDATE alerts SET repository_id = NULL").await;
+                    sql(&ts, format!("DELETE FROM repositories WHERE id = '{a}'")).await;
+                }
+                "accepted elsewhere" => {
+                    redirect(&ts, "a", "x").await;
+                    let got = view(&api).await;
+                    decided(&api, &got, &a, true).await;
+                }
+                _ => {
+                    std::fs::rename(&root, &away).unwrap();
+                    ts.restart().await;
+                    api = ts.api().await;
+                }
+            }
+            let mut got = Value::Null;
+            for round in 1..=3 {
+                let now = due + round * 2 * HOUR;
+                one_record(&ts).await;
+                tick(&ts, now).await;
+                got = check(&ts, &api, now).await;
+                assert_eq!(got["outcome"], "mismatch", "[{case} {round}] {got}");
+                assert!(ids(&got).contains(&ids(&first)[0]), "[{case}] {got}");
+                raise(&ts, now).await;
+                let alerts = told(&api, "active").await;
+                assert!(mismatch_alert(&alerts), "[{case} {round}] {alerts:?}");
+                assert!(!expire(&ts, now).await, "[{case} {round}]");
+                assert_eq!(numbers(&ts).await[0], 1, "[{case} {round}]");
+            }
+
+            let end = due + 8 * HOUR;
+            at(&ts, end);
+            accept_gap(&api, &got).await;
+            tick(&ts, end).await;
+            let got = check(&ts, &api, end).await;
+            assert_eq!(got["problems"], json!([]), "[{case}] {got}");
+            assert_eq!(got["overflow"], false, "[{case}] {got}");
+            raise(&ts, end).await;
+            if !matches!(how, "crowded" | "removed") {
+                assert_eq!(got["outcome"], "acknowledged", "[{case}] {got}");
+                let alerts = told(&api, "active").await;
+                assert!(!mismatch_alert(&alerts), "[{case}] {alerts:?}");
+            }
+            // What was acknowledged is not told again once it shows up.
+            if away.exists() {
+                std::fs::rename(&away, &root).unwrap();
+                let got = check(&ts, &api, end).await;
+                assert_eq!(got["outcome"], "acknowledged", "[{case}] {got}");
+            }
+            ts.stop().await;
+        }
+    }
+}
+
+/// The records put back from a copy end the mismatch without anybody, also
+/// while the repository that showed it is away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repaired_log_matches_again_by_itself() {
+    for backend in backends() {
+        let name = backend.name();
+        let (ts, api, due) = due(&backend, 5).await;
+        ts.create_local_repository("b").await;
+        one_record(&ts).await;
+        tick(&ts, due).await;
+        assert_eq!(check(&ts, &api, due).await["outcome"], "ok", "[{name}]");
+        for copy in [
+            "CREATE TABLE kept_events AS SELECT * FROM audit_events",
+            "CREATE TABLE kept_head AS SELECT * FROM audit_head",
+        ] {
+            sql(&ts, copy).await;
+        }
+        rewrite(&ts, 3).await;
+        let got = check(&ts, &api, due).await;
+        assert_eq!(kinds(&got), ["changed"], "[{name}] {got}");
+        raise(&ts, due).await;
+        std::fs::rename(ts.local_repo_root("a"), ts.local_repo_root("away")).unwrap();
+        let got = check(&ts, &api, due).await;
+        assert_eq!(kinds(&got), ["changed"], "[{name}] {got}");
+        assert!(!stores::current(ts.state()).contrary.is_empty(), "[{name}]");
+
+        for back in [
+            "DELETE FROM audit_events",
+            "INSERT INTO audit_events SELECT * FROM kept_events",
+            "UPDATE audit_head SET hash = (SELECT hash FROM kept_head)",
+        ] {
+            sql(&ts, back).await;
+        }
+        let got = check(&ts, &api, due).await;
+        assert_eq!(got["outcome"], "ok", "[{name}] {got}");
+        assert!(stores::current(ts.state()).contrary.is_empty(), "[{name}]");
+        raise(&ts, due).await;
+        let alerts = told(&api, "active").await;
+        assert!(!mismatch_alert(&alerts), "[{name}] {alerts:?}");
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_evidence_than_is_remembered_stays_a_mismatch() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    ts.state().audit.hooks.held_limit.store(1, SeqCst);
+    let log = log_of(&ts).await;
+    for seq in [400, 401] {
+        put_foreign(&ts, &a, log, seq).await;
+    }
+    ts.create_local_repository("b").await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["overflow"], false, "{got}");
+    assert_eq!(kinds(&got), ["missing"], "{got}");
+    let (root, away) = (ts.local_repo_root("a"), ts.local_repo_root("away"));
+    std::fs::rename(&root, &away).unwrap();
+    // Neither acknowledging what is still known nor another check ends it.
+    for round in 0..3 {
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(got["outcome"], "mismatch", "[{round}] {got}");
+        assert_eq!(got["overflow"], true, "[{round}] {got}");
+        if round == 0 {
+            accept_gap(&api, &got).await;
+        }
+    }
+    std::fs::rename(&away, &root).unwrap();
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(kinds(&got), ["missing"], "{got}");
+    assert_eq!(got["overflow"], false, "{got}");
+    accept_gap(&api, &got).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "acknowledged", "{got}");
+    ts.stop().await;
+
+    // Out of use its repository is not read again: the result says that there
+    // is more, and an acknowledgement ends it.
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    ts.state().audit.hooks.held_limit.store(1, SeqCst);
+    let log = log_of(&ts).await;
+    for seq in [400, 401] {
+        put_foreign(&ts, &a, log, seq).await;
+    }
+    ts.create_local_repository("b").await;
+    tick(&ts, now_ms() + 2 * HOUR).await;
+    let got = check(&ts, &api, now_ms()).await;
+    decided(&api, &got, &a, false).await;
+    for _ in 0..2 {
+        let got = check(&ts, &api, now_ms()).await;
+        assert_eq!(kinds(&got), ["missing"], "{got}");
+        assert_eq!(
+            (&got["more"], &got["overflow"]),
+            (&json!(true), &json!(false))
+        );
+    }
+    accept_gap(&api, &view(&api).await).await;
+    let got = check(&ts, &api, now_ms()).await;
+    assert_eq!(got["outcome"], "acknowledged", "{got}");
+    assert_eq!(got["more"], false, "{got}");
+    ts.stop().await;
+
+    // An anchor that is gone and has no room is not replaced by another.
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    ts.state().audit.hooks.held_limit.store(1, SeqCst);
+    let mut lost = Vec::new();
+    for hours in [2, 4, 6, 8] {
+        for file in lock_files(&ts, "a") {
+            std::fs::remove_file(file).unwrap();
+        }
+        lost.push(stores::current(ts.state()).stores[&a].placed.unwrap().seq);
+        one_record(&ts).await;
+        tick(&ts, now_ms() + hours * HOUR).await;
+        check(&ts, &api, now_ms() + hours * HOUR).await;
+        tick(&ts, now_ms() + hours * HOUR + MINUTE).await;
+    }
+    lost.dedup();
+    assert_eq!(lost.len(), 2);
+    let got = view(&api).await;
+    let shown: Vec<i64> = got["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["anchor"].as_i64().unwrap())
+        .collect();
+    assert_eq!(shown, lost, "{got}");
+    accept_gap(&api, &got).await;
+    one_record(&ts).await;
+    let end = now_ms() + 12 * HOUR;
+    checked(&ts, end).await;
+    checked(&ts, end + HOUR).await;
+    let got = check(&ts, &api, end + HOUR).await;
+    assert_eq!(got["outcome"], "acknowledged", "{got}");
+    ts.stop().await;
+}
+
+/// A memory written before it kept the evidence of open problems.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_memory_without_evidence_still_reads() {
+    let ts = quiet(&Backend::Sqlite).await;
+    ts.create_local_repository("a").await;
+    let memory = stores::current(ts.state());
+    let mut json = serde_json::to_value(&*memory).unwrap();
+    let fields = json.as_object_mut().unwrap();
+    assert!(fields.remove("contrary").is_some());
+    assert!(fields.remove("incomplete").is_some());
+    let old: stores::Memory = serde_json::from_value(json).unwrap();
+    assert!(old.contrary.is_empty() && !old.incomplete);
+    assert_eq!(old.stores.len(), 1);
+    ts.stop().await;
+}
+
+/// An anchor whose write ends after the repository was accepted elsewhere is
+/// not one of the new place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_anchor_is_not_one_of_the_new_place() {
+    let (_minio, ts, api, cloud, proxy) = in_the_cloud().await;
+    let opened = stores::open(ts.state(), &cloud).await.ok().unwrap();
+    let config = opened.store.get("config").await.unwrap();
+    let root = ts.local_repo_root("new");
+    std::fs::create_dir_all(root.join("locks")).unwrap();
+    std::fs::write(root.join("config"), &config).unwrap();
+
+    ts.state().audit.hooks.store_wait_ms.store(300, SeqCst);
+    let start = now_ms() + 2 * HOUR;
+    one_record(&ts).await;
+    let (arrived, release) = proxy.hold("PUT", &[]);
+    tick(&ts, start).await;
+    arrived.await.unwrap();
+    let location = json!({ "path": root.to_str().unwrap() });
+    sql(
+        &ts,
+        format!("UPDATE repositories SET backend = 'local', location_json = '{location}'"),
+    )
+    .await;
+    decided(&api, &view(&api).await, &cloud, true).await;
+    release.send(()).unwrap();
+    // The attempt holds the repository until it has noted how it ended.
+    let anchored = || async {
+        tick(&ts, start).await;
+        lock_files(&ts, "new").len() == 1
+    };
+    assert!(crate::common::wait_until(SOON, anchored).await);
+
+    for hours in [2, 4, 6] {
+        let now = start + hours * HOUR + MINUTE;
+        one_record(&ts).await;
+        tick(&ts, now).await;
+        tick(&ts, now + MINUTE).await;
+        let got = check(&ts, &api, now + MINUTE).await;
+        assert_eq!(got["problems"], json!([]), "[{hours}] {got}");
+        assert_eq!(got["outcome"], "ok", "[{hours}] {got}");
+    }
+    ts.stop().await;
+}
+
+/// The pinned host key is not a move, but it is part of where a moved one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swapped_host_key_is_another_place() {
+    let (ts, api, a) = anchored(&Backend::Sqlite).await;
+    redirect(&ts, "a", "x").await;
+    let shown = store(&view(&api).await, &a).clone();
+    assert_eq!(shown["change"], "moved");
+    let pin = "UPDATE repositories SET location_json = \
+               json_set(location_json, '$.host_key', 'ssh-ed25519 AAAA')";
+    sql(&ts, pin).await;
+    let now = store(&view(&api).await, &a).clone();
+    assert_eq!(now["address"], shown["address"]);
+    assert_ne!(now["place"], shown["place"]);
+    let response = decide(&api, &a, false, &shown).await;
+    assert_eq!(refused(response).await, (409, "integrity_changed".into()));
+    decided(&api, &view(&api).await, &a, false).await;
     ts.stop().await;
 }

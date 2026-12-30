@@ -258,6 +258,7 @@ fn plan(state: &AppState, id: &str, end: &End, now: i64) -> Option<Plan> {
 }
 
 async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexGuard<()>) {
+    let decisions = integrity::decisions(&state);
     let Some(plan) = plan(&state, &id, &end, now) else {
         return;
     };
@@ -269,7 +270,18 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
     let result = attempt(&state, &id, &end, plan).await;
     let mono = state.audit.monotonic_ms();
     let placed = end.anchor.filter(|_| put);
-    {
+    if let (Ok(Done::Answered), Some(anchor)) = (&result, placed) {
+        let put = &state.audit.anchors.put;
+        put.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(anchor);
+    }
+    stores::update(&state, |memory| {
+        // Compared under the lock of the memory, which a decision holds while it
+        // counts: the repository may be at another place since.
+        if integrity::decisions(&state) != decisions {
+            return;
+        }
         let mut slots = state.audit.anchors.slots();
         let slot = slots.entry(id.clone()).or_default();
         match &result {
@@ -284,14 +296,14 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
                 }
                 (slot.alive, slot.looked) = (Some(mono), Some(mono));
                 (slot.answered, slot.missing) = (true, None);
-                if let Some(anchor) = placed {
+                if placed.is_some() {
                     slot.placed = Some(mono);
-                    let put = &state.audit.anchors.put;
-                    put.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(anchor);
                 }
                 (slot.failures, slot.retry, slot.error, slot.unnamed) = (0, 0, None, None);
+                if let Some(known) = memory.stores.get_mut(&id) {
+                    known.alive_at = now;
+                    known.placed = placed.or(known.placed);
+                }
             }
             Ok(Done::Gone) => {
                 (slot.missing, slot.looked) = (look, Some(mono));
@@ -311,16 +323,8 @@ async fn one(state: AppState, id: String, end: End, now: i64, _busy: OwnedMutexG
                 (slot.error, slot.unnamed) = (Some(error.clone()), unnamed);
             }
         }
-    }
-    if matches!(result, Ok(Done::Answered)) {
-        stores::update(&state, |memory| {
-            if let Some(known) = memory.stores.get_mut(&id) {
-                known.alive_at = now;
-                known.placed = placed.or(known.placed);
-            }
-        })
-        .await;
-    }
+    })
+    .await;
 }
 
 async fn attempt(state: &AppState, id: &str, end: &End, plan: Plan) -> Result<Done, Failed> {

@@ -2058,6 +2058,56 @@ fn a_forged_tail_before_the_next_anchor_is_not_confirmed() {
 }
 
 #[test]
+fn an_acknowledged_anchor_is_not_beyond_a_file_by_number() {
+    // Restored to record 20 while an anchor at 60 is there.
+    let mut world = World::with(20);
+    world.anchor();
+    world.append_many(40);
+    world.anchor();
+    let lost = *world.anchors.last().unwrap();
+    world.rows.truncate(20);
+    world.cut_head();
+    world.append_many(2);
+    world.acknowledge(&world.report().problems);
+    world.anchor();
+    world.append(event("audit.export"));
+    let said = |world: &World, header: &ExportHeader, lines: &[Row]| {
+        let (got, report) =
+            answer(world, &text(&with_bounds(header.clone(), lines), lines)).unwrap();
+        assert_eq!(report.problems, []);
+        (got, report.later.map(|a| a.seq))
+    };
+
+    let (number, lines) = export(&world, None, None, Some(18));
+    assert_eq!(said(&world, &number, &lines), (Outcome::Acknowledged, None));
+    // A made-up end is told once the log has an anchor after it, and never `Ok`.
+    let made_up = &forged(&world, 24, 1)[17..];
+    assert_eq!(
+        said(&world, &number, made_up),
+        (Outcome::Acknowledged, None)
+    );
+    let mut later = world.clone();
+    later.append_many(3);
+    later.anchor();
+    for lines in [&lines[..], made_up] {
+        let behind = (Outcome::Unconfirmed, Some(27));
+        assert_eq!(said(&later, &number, lines), behind);
+    }
+
+    // A period ended before or after the acknowledged anchor was made.
+    world.anchors.retain(|a| a.created <= lost.created);
+    let (mut period, lines) = export(&world, None, None, None);
+    assert_eq!(said(&world, &period, &lines), (Outcome::Acknowledged, None));
+    let twenty = world.rows[19].record().at;
+    period.to = Some(twenty + 1);
+    let behind = (Outcome::Unconfirmed, Some(60));
+    assert_eq!(said(&world, &period, &lines[..21]), behind);
+    period.to = Some(twenty);
+    let whole = (Outcome::Ok, Some(60));
+    assert_eq!(said(&world, &period, &lines[..20]), whole);
+}
+
+#[test]
 fn an_anchor_of_another_repository_beyond_the_file_counts() {
     let mut world = World::with(20);
     world.anchor();

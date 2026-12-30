@@ -267,7 +267,7 @@ There is one answer for the server, its alerts, the web interface and `lode`. A 
 
 | Answer | When | Exit code of `lode` |
 |---|---|---|
-| `mismatch` | a problem is not acknowledged, or there are more breaks than the check remembers | 3 |
+| `mismatch` | a problem is not acknowledged, or more is wrong than the check [remembers](#problems) | 3 |
 | `unconfirmed` | no problem, but no completely read repository confirms every record older than 2 hours, or a file [is not confirmed to its end](#the-end-of-a-file) although the log went on, or a repository the server trusted has changed | 5; 8 if the only anchors are of a newer version |
 | `acknowledged` | confirmed, but something was forgiven by an acknowledgement, or one is part of the log; in a file also one whose seal does not verify, because it was removed or because a repository connected later has not sealed it yet | 6 |
 | `ok` | confirmed, with nothing to forgive | 0 |
@@ -278,13 +278,13 @@ There is one answer for the server, its alerts, the web interface and `lode`. A 
 
 #### The end of a file
 
-For a file the 2 hours count back from its end, the `to` of a period or else the time of the last line (or from the clock of the reader, if that is earlier), not from the moment of the check: a file that is years old has young records too. That a record of a file is young is therefore only what the file says of itself. So where the repository holds an anchor of the log beyond the last line, the last line itself has to be confirmed: if it is not, the answer is `unconfirmed` with `behind`, whatever the age of the records. Otherwise somebody could cut a file before an anchor and make up the records at its new end.
+For a file the 2 hours count from its end, the `to` of a period or else the time of the last line (or from the clock of the reader, if that is earlier), not from the moment of the check: a file that is years old has young records too. They count to both sides, as the lines of a period can go on past its `to`: records without an anchor pass if their times lie less than 2 hours before that end and at most 2 hours after it. The times in a file are what the file claims, so that a record of it is young is only what the file says of itself. So where the repository holds an anchor of the log beyond the last line, the last line itself has to be confirmed: if it is not, the answer is `unconfirmed` with `behind`, whatever the age of the records. Otherwise somebody could cut a file before an anchor and make up the records at its new end.
 
 This also meets honest files. A whole export or one by number ends at the record of the export, which an anchor signs only by chance: checked at once it is `ok`, checked after the next anchor it is `unconfirmed`. The remedy is a new export that reaches further. A period file is moved forward to an anchor and stays `ok`, unless no anchor was near enough, or the anchor that signs its end was thinned since or is in another repository only.
 
-A file that ends after the last anchor of the repository it is checked against is `ok` with up to 2 hours of records that nothing confirms. An anchor beyond it that only another repository holds is not seen: `lode` reads one repository.
+A file that ends after the last anchor of the repository it is checked against is `ok` with records that nothing confirms, dated up to 2 hours to either side of its end. `lode` names them, up to the last line. An anchor beyond it that only another repository holds is not seen: `lode` reads one repository.
 
-Acknowledged anchors do not count as anchors beyond a file. After a gap that covers all of them is acknowledged, a made-up end of a file can be `acknowledged` until the next anchor is written, usually within the hour.
+Acknowledged anchors do not count as anchors beyond a file by number (`?after=`): after a restore the numbers of the log can stay below such an anchor for long, and an honest file would never be confirmed. The same holds in a period file for an acknowledged anchor made before its `to`. One made at `to` or later still counts, because the log did go on after that period, and the last line then has to be confirmed. The price is a window: after a gap that covers every anchor beyond the last line is acknowledged, a made-up end of a file can be `acknowledged`, never `ok`, until the next anchor is written, usually within the hour. That anchor is not acknowledged, so from then on the end has to be confirmed.
 
 ### Problems
 
@@ -293,6 +293,14 @@ The anchors that do not match are taken in the order they were made. A matching 
 The server adds two kinds that the bodies cannot show: **columns** that differ from their bodies, and an **anchor gone**, one it wrote and no repository has.
 
 The check remembers at most 100,000 breaks and records without a seal together. With more, the answer is always `mismatch`, even if everything it remembered is acknowledged: what was not remembered was seen by nobody. Retention deletes nothing then. A report names at most 1000 breaks and 1000 records without a seal; the rest appear after those are acknowledged.
+
+#### How a problem ends
+
+On the server a problem ends in two ways: an administrator acknowledges it, or a later check compares the log with the same evidence and it fits again, as after the right database was put back. That the evidence is no longer to be seen ends nothing. What is wrong inside the database, breaks, columns and lost seals, is read again whole by every check. An anchor that does not match the log is kept in the sealed memory of the server from the check that found it, one for each other log, and every later check holds the log to it: after its repository stopped answering, was crowded, removed, accepted at another place or taken out of use for the log, after the anchor was deleted, and after a restart. An anchor that is gone is kept the same way.
+
+The memory holds up to 5000 anchors that do not match and up to 5000 that are gone. With more of the first, `more` says that not everything is listed, and the answer stays `mismatch`, acknowledged or not, until every repository in use has been read whole again. With more of the second, no new anchor is put where the last one is gone until those are acknowledged.
+
+Two limits remain. A break above the last anchor can be undone by whoever made it, by writing the rest of the chain anew, like any change up there. And with the memory itself lost, what it held is lost: the server then asks for a decision about every repository.
 
 ### Acknowledging a problem
 

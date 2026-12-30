@@ -322,7 +322,12 @@ impl Answer {
         if confirmed == 0 {
             lines.push("No record is confirmed.".into());
         }
-        if let Some((first, last)) = range
+        // To the last line, which may be past what the file was asked for.
+        let first = header
+            .first
+            .or(report.first.and_then(|n| n.try_into().ok()));
+        let last = report.last.and_then(|n| u64::try_from(n).ok());
+        if let Some((first, last)) = first.zip(last)
             && u64::try_from(confirmed).is_ok_and(|confirmed| confirmed < last)
         {
             let from = first.max(u64::try_from(confirmed).map_or(first, |n| n + 1));
@@ -332,15 +337,21 @@ impl Answer {
                 HEXLOWER.encode(&a.log) == header.log
                     && u64::try_from(a.seq).is_ok_and(|seq| seq >= from)
             });
-            lines.push(format!(
-                "Records {} to {} {}.",
-                count(from),
-                count(last),
-                match unread || reached {
-                    true => "are not confirmed",
-                    false => "have no anchor yet",
-                }
-            ));
+            let unread = unread || reached;
+            lines.push(match (from == last, unread) {
+                (true, true) => format!("Record {} is not confirmed.", count(last)),
+                (true, false) => format!("Record {} has no anchor yet.", count(last)),
+                (false, true) => format!(
+                    "Records {} to {} are not confirmed.",
+                    count(from),
+                    count(last)
+                ),
+                (false, false) => format!(
+                    "Records {} to {} have no anchor yet.",
+                    count(from),
+                    count(last)
+                ),
+            });
         }
         let (own, earlier) = self.gaps();
         if !own.is_empty() {
