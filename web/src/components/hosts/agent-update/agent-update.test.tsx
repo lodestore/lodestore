@@ -17,7 +17,13 @@ import {
 	rollout,
 	wave,
 } from "@/test/agent-update";
-import { renderApp, type roleScopes, useSignedIn } from "@/test/app";
+import {
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	type roleScopes,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 const DAY = 86_400_000;
@@ -499,6 +505,19 @@ describe("rollout card", () => {
 		expect(
 			within(card).getByRole("link", { name: "Open update jobs" }),
 		).toHaveAttribute("href", "/jobs?kind=agent_update");
+	});
+
+	it("says when the audit log stops a pause", async () => {
+		server.use(
+			http.post("/api/v1/agent-updates/rollout-1/pause", () =>
+				auditRefusal("agent_update.pause"),
+			),
+		);
+		await openHosts(fleet(), running());
+		await userEvent.click(await screen.findByRole("button", { name: "Pause" }));
+
+		expect(await screen.findByText("Update not paused")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
 	});
 
 	it("pauses a running update", async () => {

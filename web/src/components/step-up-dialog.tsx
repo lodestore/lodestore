@@ -90,8 +90,11 @@ export function StepUpDialog() {
 					) {
 						setError(copy.login.busy(e.retryAfter ?? 5));
 					} else {
+						// One element: the field's error lays its children in a row.
 						setError(
-							failure(e, copy.errors.submit(copy.stepUp.action, e.message)),
+							<span>
+								{failure(e, copy.errors.submit(copy.stepUp.action, e.message))}
+							</span>,
 						);
 					}
 				},

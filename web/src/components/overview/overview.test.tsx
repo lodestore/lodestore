@@ -19,7 +19,7 @@ import {
 	packCount,
 	problemCount,
 } from "@/lib/plural";
-import { renderApp, useSignedIn } from "@/test/app";
+import { auditRefusal, NOT_RECORDED, renderApp, useSignedIn } from "@/test/app";
 import {
 	alertFixture,
 	fleetHost,
@@ -1739,5 +1739,25 @@ describe.each(["viewer", "operator"] as const)("overview as %s", (role) => {
 		expect(
 			screen.queryByRole("link", { name: copy.overview.empty.action }),
 		).toBeNull();
+	});
+});
+
+describe("run backup: an audit refusal", () => {
+	it("is a toast with a title and the server's text", async () => {
+		useSignedIn();
+		server.use(
+			http.post("/api/v1/hosts/:id/run", () => auditRefusal("host.run")),
+		);
+		await renderTable();
+		const user = userEvent.setup();
+		await user.click(
+			screen.getByRole("button", { name: "Actions for a-healthy" }),
+		);
+		await user.click(
+			await screen.findByRole("menuitem", { name: "Run backup" }),
+		);
+
+		expect(await screen.findByText("Backup not started")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
 	});
 });

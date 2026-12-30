@@ -36,6 +36,7 @@ import {
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { type LabelRow, validateLabels } from "@/lib/labels";
 import { infoQuery, repositoriesQuery } from "@/lib/session";
 
@@ -275,7 +276,10 @@ export function AddHostPanel({
 			{create.isError && (
 				<Alert variant="destructive" role="alert">
 					<AlertDescription>
-						{copy.errors.submit("generate the token", create.error.message)}
+						{failure(
+							create.error,
+							copy.errors.submit("generate the token", create.error.message),
+						)}
 					</AlertDescription>
 				</Alert>
 			)}

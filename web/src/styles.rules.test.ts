@@ -178,18 +178,6 @@ const SHOWN_BY: Record<string, string> = {
 
 // Not converted to failure() yet.
 const PENDING = new Set([
-	"web/src/components/add-host-panel.tsx",
-	"web/src/components/hosts/agent-update/use-rollout.ts",
-	"web/src/components/hosts/edit-labels-dialog.tsx",
-	"web/src/components/hosts/revoke-host-dialog.tsx",
-	"web/src/components/hosts/run-backup-button.tsx",
-	"web/src/components/hosts/snapshots-table.tsx",
-	"web/src/components/jobs/cancel-job-dialog.tsx",
-	"web/src/components/overview/fleet-table.tsx",
-	"web/src/components/overview/silence-menu.tsx",
-	"web/src/components/policies/delete-policy-dialog.tsx",
-	"web/src/components/policies/policy-editor.tsx",
-	"web/src/components/policies/run-now-dialog.tsx",
 	"web/src/components/repos/catalog-card.tsx",
 	"web/src/components/repos/checks/check-level-item.tsx",
 	"web/src/components/repos/checks/check-settings.tsx",

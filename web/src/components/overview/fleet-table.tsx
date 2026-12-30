@@ -31,7 +31,6 @@ import {
 	DropdownMenuSubTrigger,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-
 import { Skeleton } from "@/components/ui/skeleton";
 import {
 	Table,
@@ -42,6 +41,7 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
@@ -174,7 +174,8 @@ function useRunAll(host: FleetHost) {
 					});
 				},
 				onError: (error) =>
-					toast.error(
+					toastFailure(
+						error,
 						copy.errors.submit(copy.hostBackup.startFailed, error.message),
 					),
 			},

@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 
 const TOAST_MS = 8_000;
 
@@ -72,7 +73,8 @@ export function RunBackupButton({ host }: { host: HostDetail }) {
 					});
 				},
 				onError: (error) =>
-					toast.error(
+					toastFailure(
+						error,
 						copy.errors.submit(copy.hostBackup.startFailed, error.message),
 					),
 			},

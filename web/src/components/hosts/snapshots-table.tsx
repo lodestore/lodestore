@@ -56,6 +56,7 @@ import {
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import {
 	formatBytes,
 	formatCount,
@@ -680,7 +681,8 @@ export function SnapshotsTable({ host }: { host: HostDetail }) {
 					});
 				},
 				onError: (error) =>
-					toast.error(
+					toastFailure(
+						error,
 						copy.errors.submit(copy.snapshots.syncFailed, error.message),
 					),
 			},

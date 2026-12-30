@@ -24,7 +24,7 @@ export function ErrorText({
 	return (
 		<p id={id} className="flex items-start gap-1 text-xs text-destructive">
 			<CircleAlert aria-hidden className="mt-1 size-3 shrink-0" />
-			<span>{message}</span>
+			{message}
 		</p>
 	);
 }
