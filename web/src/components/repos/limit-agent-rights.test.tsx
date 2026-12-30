@@ -3,7 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it } from "vitest";
-import { apiError, renderApp, repository, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	repository,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 const s3Repository = {
@@ -599,5 +606,30 @@ describe("check host key again", () => {
 		).toBeInTheDocument();
 		expect(mock.hostKey.puts).toEqual([{ host_key: "ssh-ed25519 NEWKEY" }]);
 		await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+	});
+});
+
+describe("limit agent rights: an audit refusal", () => {
+	afterEach(() => {
+		toast.dismiss();
+	});
+
+	it("keeps the sheet and the typed key", async () => {
+		mockRepository(s3Detail, {
+			reply: () => auditRefusal("repository.replace_agent_key"),
+		});
+		const user = userEvent.setup();
+		const { sheet } = await openSheet(user);
+		await fillS3Key(sheet, user);
+		await user.click(submit(sheet));
+		await confirmPassword(user);
+
+		expect(
+			await within(sheet).findByText("Agent key not replaced"),
+		).toBeInTheDocument();
+		expect(within(sheet).getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(within(sheet).getByLabelText(/Access key ID/)).toHaveValue(
+			"AKIANEW",
+		);
 	});
 });

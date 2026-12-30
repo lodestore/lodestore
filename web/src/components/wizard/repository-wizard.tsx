@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { repositoriesQuery } from "@/lib/session";
 import { ConnectExistingStep } from "./connect-existing-step";
 import { ConnectionStep } from "./connection-step";
@@ -227,7 +228,10 @@ export function RepositoryWizard({
 			);
 			setCheck({
 				phase: "error",
-				message: copy.errors.submit(text.checkAction, message || undefined),
+				message: failure(
+					error,
+					copy.errors.submit(text.checkAction, message || undefined),
+				),
 			});
 		}
 	}

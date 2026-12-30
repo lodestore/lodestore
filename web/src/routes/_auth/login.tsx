@@ -1,7 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { CircleAlert, Eye, EyeOff, Info } from "lucide-react";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import {
+	type FormEvent,
+	type ReactNode,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
 import { ApiError } from "@/api/fetcher";
 import { useLogin } from "@/api/gen/endpoints";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -16,6 +22,7 @@ import {
 } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal } from "@/lib/failure";
 import {
 	isSetupRequired,
 	redirectIfSignedIn,
@@ -44,7 +51,7 @@ function LoginPage() {
 	const [username, setUsername] = useState("");
 	const [password, setPassword] = useState("");
 	const [showPassword, setShowPassword] = useState(false);
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const [wait, setWait] = useState(0);
 	const [busy, setBusy] = useState(false);
 	const [failures, setFailures] = useState(0);
@@ -76,7 +83,9 @@ function LoginPage() {
 					try {
 						await queryClient.fetchQuery({ ...sessionQuery, staleTime: 0 });
 					} catch (e) {
-						setError(copy.errors.submit("sign in", (e as Error).message));
+						setError(
+							failure(e, copy.errors.submit("sign in", (e as Error).message)),
+						);
 						return;
 					}
 					router.history.push(next ?? "/hosts");
@@ -89,7 +98,7 @@ function LoginPage() {
 						setWait(e.retryAfter ?? 60);
 						return;
 					}
-					if (e instanceof ApiError && e.status === 503) {
+					if (e instanceof ApiError && e.status === 503 && !isAuditRefusal(e)) {
 						setBusy(true);
 						setWait(e.retryAfter ?? 5);
 						return;
@@ -99,7 +108,7 @@ function LoginPage() {
 						return;
 					}
 					if (isSetupRequired(e)) return;
-					setError(copy.errors.submit("sign in", e.message));
+					setError(failure(e, copy.errors.submit("sign in", e.message)));
 				},
 			},
 		);

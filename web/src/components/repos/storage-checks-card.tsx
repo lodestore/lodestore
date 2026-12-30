@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { TriangleAlert } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import {
 	getGetRepositoryQueryKey,
 	getListRepositoriesQueryKey,
@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 export function StorageChecksCard({
@@ -45,13 +46,15 @@ export function StorageChecksCard({
 	unavailableReason?: string | null;
 }) {
 	const queryClient = useQueryClient();
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const can = useCan();
 	const recheck = useRecheck({
 		mutation: {
 			onMutate: () => setError(undefined),
 			onError: (e) =>
-				setError(copy.errors.submit(copy.repos.checkFailed, e.message)),
+				setError(
+					failure(e, copy.errors.submit(copy.repos.checkFailed, e.message)),
+				),
 			onSuccess: () =>
 				Promise.all([
 					queryClient.invalidateQueries({

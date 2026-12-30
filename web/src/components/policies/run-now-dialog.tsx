@@ -24,6 +24,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 
 const VISIBLE = 10;
 const TOAST_MS = 8000;
@@ -173,9 +174,12 @@ export function RunNowDialog({
 				{run.isError && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							<TextWithPaths
-								text={copy.errors.submit(text.failed, run.error.message)}
-							/>
+							{failure(
+								run.error,
+								<TextWithPaths
+									text={copy.errors.submit(text.failed, run.error.message)}
+								/>,
+							)}
 						</AlertDescription>
 					</Alert>
 				)}

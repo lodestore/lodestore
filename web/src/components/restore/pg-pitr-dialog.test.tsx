@@ -10,7 +10,13 @@ import type {
 	RestoreHost,
 } from "@/api/gen/model";
 import { formatDuration, formatMoment } from "@/lib/format";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import {
 	at,
 	gap,
@@ -1265,3 +1271,17 @@ describe("a restore the server refuses", { timeout: 30_000 }, () => {
 function dialogText({ dialog }: Opened) {
 	return dialog.textContent ?? "";
 }
+
+describe("a restore the audit log stops", { timeout: 30_000 }, () => {
+	it("says so instead of the usual failure", async () => {
+		const opened = await open();
+		server.use(
+			http.post("/api/v1/restores/postgres-pitr", () =>
+				auditRefusal("restore.start"),
+			),
+		);
+		expect((await refusedRestore(opened)).textContent).toBe(
+			`Restore not started${NOT_RECORDED}`,
+		);
+	});
+});

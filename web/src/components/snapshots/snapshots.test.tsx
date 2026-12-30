@@ -9,7 +9,13 @@ import type {
 	SnapshotItem,
 	SuspicionDto,
 } from "@/api/gen/model";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 const DAY = 86_400_000;
@@ -777,5 +783,52 @@ describe("Host snapshots: instance label", () => {
 		expect(created.querySelector("span.mt-1")).toBeNull();
 		expect(source).not.toHaveClass("hidden");
 		expect(source).toHaveTextContent(/^etc$/);
+	});
+});
+
+describe("Host snapshots: an audit refusal", () => {
+	it("keeps the reason of a mark", async () => {
+		await openSnapshots([makeSnapshot()]);
+		server.use(
+			http.put(`/api/v1/snapshots/${ID}/suspicious`, () =>
+				auditRefusal("snapshot.set_suspicious"),
+			),
+		);
+		const user = await openMenu(SHORT);
+		await user.click(
+			await screen.findByRole("menuitem", { name: "Mark as suspicious" }),
+		);
+		const dialog = await screen.findByRole("dialog");
+		await user.type(within(dialog).getByRole("textbox"), "odd");
+		await user.click(
+			within(dialog).getByRole("button", { name: "Mark as suspicious" }),
+		);
+
+		expect(
+			await within(dialog).findByText("Snapshot mark not changed"),
+		).toBeInTheDocument();
+		expect(within(dialog).getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(within(dialog).getByRole("textbox")).toHaveValue("odd");
+	});
+
+	it("is shown in the delete confirmation", async () => {
+		await openSnapshots([makeSnapshot()]);
+		server.use(
+			http.delete(`/api/v1/snapshots/${ID}`, () =>
+				auditRefusal("snapshot.delete"),
+			),
+		);
+		const user = await openMenu(SHORT);
+		await user.click(
+			await screen.findByRole("menuitem", { name: "Delete snapshot" }),
+		);
+		const dialog = await screen.findByRole("alertdialog");
+		await user.click(
+			within(dialog).getByRole("button", { name: "Delete snapshot" }),
+		);
+
+		expect(
+			await within(dialog).findByText("Snapshot not deleted"),
+		).toBeInTheDocument();
 	});
 });

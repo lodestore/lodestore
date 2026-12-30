@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { type LabelRow, validateLabels } from "@/lib/labels";
 
 function LabelsForm({ host, onDone }: { host: Host; onDone: () => void }) {
@@ -59,7 +60,10 @@ function LabelsForm({ host, onDone }: { host: Host; onDone: () => void }) {
 			{save.isError && (
 				<Alert variant="destructive" role="alert">
 					<AlertDescription>
-						{copy.errors.submit("save labels", save.error.message)}
+						{failure(
+							save.error,
+							copy.errors.submit("save labels", save.error.message),
+						)}
 					</AlertDescription>
 				</Alert>
 			)}

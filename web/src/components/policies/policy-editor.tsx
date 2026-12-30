@@ -61,6 +61,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
@@ -383,14 +384,14 @@ export function PolicyEditor({
 	});
 
 	const text = copy.policies;
-	const failure = settled && result && !result.valid ? result : undefined;
-	const yamlProblems = source === "yaml" ? (failure?.errors ?? []) : [];
+	const rejected = settled && result && !result.valid ? result : undefined;
+	const yamlProblems = source === "yaml" ? (rejected?.errors ?? []) : [];
 	const sync: SyncState = checkFailed
 		? { kind: "failed" }
 		: !settled
 			? { kind: "updating" }
-			: failure
-				? { kind: "errors", count: failure.errors.length }
+			: rejected
+				? { kind: "errors", count: rejected.errors.length }
 				: { kind: "sync" };
 	const formLocked = source === "yaml" && result?.valid === false;
 	const hasLabels = draft.labels.some((label) => label.key !== "");
@@ -422,7 +423,7 @@ export function PolicyEditor({
 				sourceType={
 					result?.valid ? result.policy?.spec.source?.type : undefined
 				}
-				invalid={failure !== undefined}
+				invalid={rejected !== undefined}
 				refreshing={!settled && !checkFailed}
 				failed={checkFailed}
 				onRetry={() =>
@@ -502,7 +503,7 @@ export function PolicyEditor({
 									<PolicyForm
 										draft={draft}
 										onChange={editForm}
-										problems={problemsByPath(failure?.errors ?? [])}
+										problems={problemsByPath(rejected?.errors ?? [])}
 										repositories={repositories}
 										readOnly={!canWrite}
 										retained={hasRetention(initial.draft.retention)}
@@ -540,7 +541,7 @@ export function PolicyEditor({
 							onChange={editYaml}
 							problems={yamlProblems}
 							blocked={blocked}
-							stale={source === "form" && failure !== undefined}
+							stale={source === "form" && rejected !== undefined}
 							sync={sync}
 							textareaRef={yamlField}
 							readOnly={!canWrite}
@@ -556,13 +557,13 @@ export function PolicyEditor({
 				{saveError && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							{text.editor.saveFailed(saveError.message)}
+							{failure(saveError, text.editor.saveFailed(saveError.message))}
 						</AlertDescription>
 					</Alert>
 				)}
-				{failure && source === "form" && (isNew || changed) && (
+				{rejected && source === "form" && (isNew || changed) && (
 					<p className="text-sm text-muted-foreground">
-						{text.editor.cannotSave(failure.errors[0]?.message ?? "")}
+						{text.editor.cannotSave(rejected.errors[0]?.message ?? "")}
 					</p>
 				)}
 			</div>

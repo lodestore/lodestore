@@ -49,6 +49,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
 import type { Seg } from "@/copy.restore";
+import { failure } from "@/lib/failure";
 import { formatDuration, formatMoment } from "@/lib/format";
 import {
 	baseFor,
@@ -144,7 +145,8 @@ function directoryProblem(directory: string, roots: string[]) {
 }
 
 /** What a refused restore says; `moment` is what the field says of it by now. */
-function refusalText({ code, message, status }: ApiError, moment?: string) {
+function refusalText(error: ApiError, moment?: string) {
+	const { code, message, status } = error;
 	// These name files, timelines and times only the server knows.
 	if (code === "pitr_timeline_ambiguous" || code === "pitr_latest_before_gap") {
 		return message;
@@ -157,9 +159,12 @@ function refusalText({ code, message, status }: ApiError, moment?: string) {
 	}
 	return (
 		pitr.errors[code] ??
-		(status >= 500 ? copy.errors.submit : copy.errors.refused)(
-			pitr.failed,
-			message,
+		failure(
+			error,
+			(status >= 500 ? copy.errors.submit : copy.errors.refused)(
+				pitr.failed,
+				message,
+			),
 		)
 	);
 }
@@ -468,7 +473,7 @@ function Form({
 	const sending = create.isPending;
 	const ready = targetOk && (step === "target" || destinationOk);
 	const error = create.error;
-	const failure =
+	const refusal =
 		error === null ||
 		error.code === "step_up_required" ||
 		// The Timeline select says this one.
@@ -883,7 +888,7 @@ function Form({
 				)}
 			</div>
 
-			{failure && <SubmitAlert message={failure} />}
+			{refusal && <SubmitAlert message={refusal} />}
 
 			<DialogFooter>
 				<Button

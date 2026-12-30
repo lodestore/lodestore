@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
 import { copyText } from "@/lib/clipboard";
+import { failure } from "@/lib/failure";
 import { type Draft, lastGroup, toApiDraft } from "./draft";
 import { SecretInput, StepCard, StepHeading } from "./parts";
 import { text } from "./text";
@@ -90,12 +91,12 @@ export function RecoveryKeyStep({
 	onCreated: (repository: RepositorySummary) => void;
 }) {
 	const [started, setStarted] = useState<Started>();
-	const [startError, setStartError] = useState<string>();
+	const [startError, setStartError] = useState<ReactNode>();
 	const [password, setPassword] = useState("");
 	const [confirm, setConfirm] = useState("");
 	const [typed, setTyped] = useState("");
 	const [pending, setPending] = useState(false);
-	const [submitError, setSubmitError] = useState<string>();
+	const [submitError, setSubmitError] = useState<ReactNode>();
 	const [mismatch, setMismatch] = useState(false);
 
 	const [copied, setCopied] = useState(false);
@@ -129,9 +130,12 @@ export function RecoveryKeyStep({
 					return;
 				}
 				setStartError(
-					copy.errors.submit(
-						text.keyAction,
-						error instanceof ApiError ? tidy(error.message) : undefined,
+					failure(
+						error,
+						copy.errors.submit(
+							text.keyAction,
+							error instanceof ApiError ? tidy(error.message) : undefined,
+						),
 					),
 				);
 			},
@@ -192,9 +196,12 @@ export function RecoveryKeyStep({
 				return;
 			}
 			setSubmitError(
-				copy.errors.submit(
-					text.createAction,
-					error instanceof ApiError ? tidy(error.message) : undefined,
+				failure(
+					error,
+					copy.errors.submit(
+						text.createAction,
+						error instanceof ApiError ? tidy(error.message) : undefined,
+					),
 				),
 			);
 		}

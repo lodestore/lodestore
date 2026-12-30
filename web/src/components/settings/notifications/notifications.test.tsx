@@ -1,8 +1,9 @@
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
-import { describe, expect, it } from "vitest";
-import { renderApp, useSignedIn } from "@/test/app";
+import { toast } from "sonner";
+import { beforeEach, describe, expect, it } from "vitest";
+import { auditRefusal, NOT_RECORDED, renderApp, useSignedIn } from "@/test/app";
 import { fleetOverview, useFleet } from "@/test/fleet";
 import { channel, mockChannels, openNotifications } from "@/test/notifications";
 import { server } from "@/test/server";
@@ -677,5 +678,72 @@ describe("notifications: overview hint and palette", () => {
 		await waitFor(() =>
 			expect(router.state.location.pathname).toBe("/settings/notifications"),
 		);
+	});
+});
+
+describe("notifications: an audit refusal", () => {
+	// Sonner keeps its toasts between renders.
+	beforeEach(() => {
+		toast.dismiss();
+	});
+
+	const refusal = async (title: string) => {
+		expect(await screen.findByText(title)).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(screen.queryByText(/Couldn't/)).toBeNull();
+	};
+
+	it("keeps the channel that was typed", async () => {
+		mockChannels([]);
+		server.use(
+			http.post("/api/v1/notifications/channels", () =>
+				auditRefusal("channel.create"),
+			),
+		);
+		const user = userEvent.setup();
+		await openNotifications(NEW, "Add channel");
+		await user.type(await screen.findByLabelText("Name"), "alertmanager");
+		await user.type(screen.getByLabelText("URL"), "https://am.example.com/h");
+		await user.click(screen.getByRole("button", { name: "Save channel" }));
+
+		await refusal("Channel not created");
+		expect(screen.getByLabelText("Name")).toHaveValue("alertmanager");
+	});
+
+	it("is a toast for a test from the list", async () => {
+		mockChannels([channel("pager")]);
+		server.use(
+			http.post("/api/v1/notifications/channels/test", () =>
+				auditRefusal("channel.test"),
+			),
+		);
+		const user = userEvent.setup();
+		await openNotifications();
+		await user.click(
+			await screen.findByRole("button", { name: "Actions for pager" }),
+		);
+		await user.click(
+			await screen.findByRole("menuitem", { name: "Send test" }),
+		);
+
+		await refusal("Test not sent");
+	});
+
+	it("keeps the typed thresholds", async () => {
+		mockChannels([]);
+		server.use(
+			http.put("/api/v1/notifications/thresholds", () =>
+				auditRefusal("alert.change_thresholds"),
+			),
+		);
+		const user = userEvent.setup();
+		await openNotifications();
+		const offline = await screen.findByLabelText("Agent offline after");
+		await user.clear(offline);
+		await user.type(offline, "30m");
+		await user.click(screen.getByRole("button", { name: "Save settings" }));
+
+		await refusal("Thresholds not changed");
+		expect(offline).toHaveValue("30m");
 	});
 });

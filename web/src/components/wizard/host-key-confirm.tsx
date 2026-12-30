@@ -1,5 +1,5 @@
 import { Check, CircleAlert, Fingerprint, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { checkStorage } from "@/api/gen/endpoints";
 import { CodeBlock } from "@/components/code-block";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -8,6 +8,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { CHECK_TIMEOUT_MS } from "./draft";
 import { text } from "./text";
 
@@ -39,7 +40,7 @@ export function HostKeyConfirm({
 	const [seen, setSeen] = useState(scope);
 	const [offer, setOffer] = useState<Offer | null>(null);
 	const [loading, setLoading] = useState(false);
-	const [error, setError] = useState("");
+	const [error, setError] = useState<ReactNode>("");
 	const latest = useRef(scope);
 	useEffect(() => {
 		latest.current = scope;
@@ -68,21 +69,21 @@ export function HostKeyConfirm({
 				{ signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) },
 			);
 			if (latest.current !== asked) return;
-			if (result.host_key) {
-				setOffer({ ...result.host_key, mismatch: false });
-			} else {
+			if (!result.host_key) {
 				const failed = result.checks.find((c) => c.status === "fail")?.error;
-				setError(
-					copy.errors.submit(copy.hostKey.getFailed, failed ?? undefined),
-				);
+				throw new Error(failed ?? "");
 			}
+			setOffer({ ...result.host_key, mismatch: false });
 		} catch (e) {
 			if (latest.current !== asked) return;
 			const message = e instanceof Error ? e.message : "";
 			setError(
-				copy.errors.submit(
-					copy.hostKey.getFailed,
-					message.replace(/\.$/, "") || undefined,
+				failure(
+					e,
+					copy.errors.submit(
+						copy.hostKey.getFailed,
+						message.replace(/\.$/, "") || undefined,
+					),
 				),
 			);
 		} finally {

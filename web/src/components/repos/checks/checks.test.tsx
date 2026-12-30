@@ -3,7 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import type { CheckRunDto } from "@/api/gen/model";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import {
 	checkRun,
 	checkStatus,
@@ -532,5 +538,23 @@ describe("integrity checks by role", () => {
 		).toBeInTheDocument();
 		await openSettings(view);
 		expect(view.getByRole("button", { name: /save/i })).toBeInTheDocument();
+	});
+});
+
+describe("integrity checks: an audit refusal", () => {
+	it("is shown once, under its own title", async () => {
+		openChecks();
+		server.use(
+			http.post("/api/v1/repositories/repo-1/checks/:level/run", () =>
+				auditRefusal("check.start"),
+			),
+		);
+		const view = await checksCard();
+		await userEvent.click(
+			(await view.findAllByRole("button", { name: "Run now" }))[0],
+		);
+		expect((await view.findByRole("alert")).textContent).toBe(
+			`Check not started${NOT_RECORDED}`,
+		);
 	});
 });

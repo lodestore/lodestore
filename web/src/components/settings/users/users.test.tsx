@@ -3,7 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ApiTokenItem, UserItem } from "@/api/gen/model";
-import { apiError, renderApp, roleScopes, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	roleScopes,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 import { DAY, HOUR, LINK, makeUser, me, mockUsers } from "@/test/users";
 
@@ -894,4 +901,66 @@ describe("users: reset, disable, delete, cancel, enable", () => {
 			expect(within(box).getByRole("button", { name: button })).toBeEnabled();
 		});
 	}
+});
+
+describe("users: an audit refusal", () => {
+	const refusal = async (box: HTMLElement, title: string) => {
+		const alert = await within(box).findByRole("alert");
+		expect(alert).toHaveTextContent(`${title}${NOT_RECORDED}`, {
+			normalizeWhitespace: false,
+		});
+	};
+
+	it("keeps the chosen role", async () => {
+		const { user, box } = await openRole(dmytro);
+		server.use(
+			http.put("/api/v1/users/:id/role", () =>
+				auditRefusal("user.change_role"),
+			),
+		);
+		await user.click(radio(box, "Viewer"));
+		await user.click(
+			within(box).getByRole("button", { name: "Change to viewer" }),
+		);
+		await refusal(box, "Role not changed");
+		expect(radio(box, "Viewer")).toBeChecked();
+	});
+
+	it("keeps the invited name", async () => {
+		mockUsers([me]);
+		server.use(http.post("/api/v1/users", () => auditRefusal("user.create")));
+		const { user, box } = await openInvite();
+		await user.type(within(box).getByLabelText("Username"), "kira");
+		await createLink(user, box);
+		await refusal(box, "User not invited");
+		expect(within(box).getByLabelText("Username")).toHaveValue("kira");
+	});
+
+	it("is shown in the confirmation of a user action", async () => {
+		const { user, box } = await openAction(
+			dmytro,
+			"Reset password",
+			"Reset the password of dmytro?",
+		);
+		server.use(
+			http.post("/api/v1/users/:id/password-reset", () =>
+				auditRefusal("user.reset_password"),
+			),
+		);
+		await user.click(
+			within(box).getByRole("button", { name: "Create reset link" }),
+		);
+		await refusal(box, "Password not reset");
+	});
+
+	it("is a toast for enabling a user", async () => {
+		mockUsers(everyone);
+		server.use(
+			http.post("/api/v1/users/:id/enable", () => auditRefusal("user.enable")),
+		);
+		const { user } = await openUsers();
+		await choose(user, "acme", "Enable user");
+		expect(await screen.findByText("User not enabled")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
+	});
 });

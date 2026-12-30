@@ -45,7 +45,13 @@ import { ThemeProvider } from "@/components/theme/theme-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { copy } from "@/copy";
 import { formatDateTime } from "@/lib/format";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 function matchHost(name: string, over: Partial<MatchHost> = {}): MatchHost {
@@ -4349,4 +4355,27 @@ describe("Policy list without a repository", () => {
 			expect(screen.queryByRole("link", { name: "Add repository" })).toBeNull();
 		},
 	);
+});
+
+describe("policy editor: an audit refusal", () => {
+	it("keeps what was typed", async () => {
+		useSignedIn();
+		mockValidate();
+		mockPolicy(makeDetail("nightly"));
+		server.use(
+			http.put("/api/v1/policies/nightly", () => auditRefusal("policy.update")),
+		);
+		const user = userEvent.setup();
+		renderApp("/policies/nightly");
+		await screen.findByRole("heading", { name: "nightly" });
+		const paths = () => screen.getAllByRole("textbox", { name: "Paths" })[0];
+		await user.type(paths(), "/x");
+		const save = screen.getByRole("button", { name: "Save policy" });
+		await waitFor(() => expect(save).toBeEnabled());
+		await user.click(save);
+
+		expect(await screen.findByText("Policy not changed")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(paths()).toHaveValue("/etc/x");
+	});
 });

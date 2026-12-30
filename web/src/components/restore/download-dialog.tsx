@@ -24,6 +24,7 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { archiveName } from "@/lib/snapshot";
 
 const TOAST_MS = 8000;
@@ -97,7 +98,10 @@ function DownloadForm({
 					});
 					startDownload(url, (message) => {
 						toast.dismiss(started);
-						toast.error(
+						// shortcut: the archive answers with a text only, so a refusal
+						// looks like any failure; tell them apart when the body is read.
+						toastFailure(
+							undefined,
 							<TextWithPaths text={copy.errors.submit(text.failed, message)} />,
 							{
 								duration: TOAST_MS,
@@ -110,7 +114,8 @@ function DownloadForm({
 					onDone();
 				},
 				onError: (error) =>
-					toast.error(
+					toastFailure(
+						error,
 						<TextWithPaths
 							text={copy.errors.submit(text.failed, error.message)}
 						/>,
