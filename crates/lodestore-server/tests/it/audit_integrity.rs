@@ -1235,6 +1235,8 @@ async fn a_redirected_store_never_confirms() {
         if case == "every row" {
             assert_eq!(store(&got, &b)["state"], "store_changed", "[{case}] {got}");
             assert_eq!(store(&got, &b)["change"], "missing", "[{case}] {got}");
+            let was = &store(&got, &b)["old_address"];
+            assert!(was.as_str().unwrap().ends_with("repo-b"), "[{case}] {got}");
         }
         if case == "moved" {
             assert_eq!(store(&got, &a)["change"], "moved", "{got}");

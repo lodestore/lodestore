@@ -20,7 +20,7 @@ use sqlx::{AnyConnection, Row};
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
-use super::stores::{self, Held, Known, Listed, Memory, OpenError, Place};
+use super::stores::{self, Differs, Held, Known, Listed, Memory, OpenError, Place};
 use super::{anchor, log, public_endpoint, retention, seal as seal_keys};
 use crate::alerts::model::UNCONFIRMED_AFTER;
 use crate::auth::random_token;
@@ -1387,7 +1387,7 @@ pub struct IntegrityStore {
     pub newer: bool,
     /// Files under `locks/` that are not anchors.
     pub strangers: u64,
-    /// Where the log knows it, if it has moved.
+    /// Where the log knows it, if it has moved or is no longer connected.
     pub old_address: Option<String>,
     /// Where the database has a `store_changed` one now.
     pub address: Option<String>,
@@ -1568,6 +1568,8 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
         let moved = old
             .zip(store.place.as_ref())
             .filter(|(old, new)| (&old.backend, &old.address) != (&new.backend, &new.address));
+        // One that is gone has no new address, only the one the log knows.
+        let gone = old.filter(|_| store.differs == Some(Differs::Missing));
         shown_stores.push(IntegrityStore {
             state: shown_state.map(Into::into),
             change: store.differs.filter(|_| used).map(|d| d.code().into()),
@@ -1593,7 +1595,7 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
             rejected: seen.map_or(0, |seen| seen.rejected),
             newer: seen.is_some_and(|seen| seen.view.newer),
             strangers: seen.map_or(0, |seen| seen.strangers),
-            old_address: moved.map(|(old, _)| shown(old)),
+            old_address: moved.map(|(old, _)| old).or(gone).map(shown),
             address: store.differs.and(store.place.as_ref()).map(shown),
             place: place_id(&store),
             decision: known

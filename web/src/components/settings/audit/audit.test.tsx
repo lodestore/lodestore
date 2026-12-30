@@ -1043,8 +1043,8 @@ describe("check details", () => {
 		],
 		[
 			"no longer connected",
-			{ change: "missing", old_address: null },
-			["No longer connected"],
+			{ change: "missing" },
+			["Was: s3://old/a", "No longer connected"],
 			"Stop using it",
 		],
 		[
