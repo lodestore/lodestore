@@ -102,7 +102,13 @@ pub async fn load_alert(state: &AppState, alert_id: &str) -> anyhow::Result<Opti
 }
 
 fn link(base: &str, alert: &AlertRow) -> String {
-    if let Some(host) = &alert.host_id {
+    // Before the repository: an alert of the log may name one.
+    if matches!(
+        alert.kind,
+        AlertType::AuditLogMismatch | AlertType::AuditLogUnconfirmed
+    ) {
+        format!("{base}/settings/audit")
+    } else if let Some(host) = &alert.host_id {
         format!("{base}/hosts/{host}")
     } else if let Some(repository) = &alert.repository_id {
         format!("{base}/settings/repositories/{repository}#checks")
@@ -164,4 +170,42 @@ pub fn text(m: &Message) -> String {
         kind => format!("{}: {}\n{}", kind.label(), m.title, m.detail),
     };
     format!("{head}\nOpen in Lodestore: {}", m.link)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_alert_of_the_audit_log_links_to_its_page_even_with_a_repository() {
+        let mut alert = AlertRow {
+            kind: AlertType::AuditLogUnconfirmed,
+            key: "audit_log_unconfirmed:r1".into(),
+            severity: "warning".into(),
+            host_id: None,
+            hostname: None,
+            repository_id: Some("r1".into()),
+            repository: Some("main".into()),
+            policy: None,
+            check_level: None,
+            cert: None,
+            title: String::new(),
+            detail: String::new(),
+            started_at: 0,
+            resolved_at: None,
+        };
+        let link = |alert: &AlertRow| {
+            for_event("https://lode.example/", alert, MessageKind::Firing, 0).link
+        };
+        assert_eq!(link(&alert), "https://lode.example/settings/audit");
+        alert.kind = AlertType::AuditLogMismatch;
+        alert.repository_id = None;
+        assert_eq!(link(&alert), "https://lode.example/settings/audit");
+        alert.kind = AlertType::RepositoryUnavailable;
+        alert.repository_id = Some("r1".into());
+        assert_eq!(
+            link(&alert),
+            "https://lode.example/settings/repositories/r1#checks"
+        );
+    }
 }

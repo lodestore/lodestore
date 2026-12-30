@@ -17,6 +17,7 @@ import {
 	OUTCOME_FILTERS,
 	PERIODS,
 } from "@/components/settings/audit/audit-filters";
+import { IntegrityLine } from "@/components/settings/audit/integrity-line";
 import { SettingsNav } from "@/components/settings/settings-nav";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -223,6 +224,8 @@ function AuditLog() {
 
 	return (
 		<>
+			<IntegrityLine />
+
 			{!nothingRecorded && (
 				<AuditFilters
 					query={query}

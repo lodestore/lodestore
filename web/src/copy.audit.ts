@@ -20,6 +20,101 @@ const count = (n: number) => new Intl.NumberFormat("en").format(n);
 const plural = (n: number, one: string, many = `${one}s`) =>
 	`${count(n)} ${n === 1 ? one : many}`;
 
+// The API sends these as strings, so a code the server adds shows the general
+// text until it is listed here.
+export type IntegrityReason =
+	| "no_repository"
+	| "no_anchors"
+	| "unreachable"
+	| "partial"
+	| "crowded"
+	| "behind"
+	| "newer_version"
+	| "store_changed"
+	| "check_stalled"
+	| "check_failed";
+
+export type StoreChange =
+	| "moved"
+	| "key"
+	| "contents"
+	| "missing"
+	| "unknown"
+	| "lost";
+
+/** What the line says of the reason it shows; `repo` is the repository behind it. */
+export type ReasonFacts = {
+	repo: string;
+	/** When the repository last answered. */
+	since?: string;
+	/** Set when the server could not put an anchor there. */
+	blocked: boolean;
+	anchorAt?: string;
+	/** Records written after the last anchor. */
+	newer?: number;
+	checkedAt?: string;
+	change?: string | null;
+	/** The shown address is the same as before: something else about it changed. */
+	sameAddress: boolean;
+};
+
+const notConfirmed = (why: string) => `Not confirmed: ${why}`;
+
+const storeChanges = {
+	moved: (repo: string) => `${repo} moved to another address.`,
+	key: (repo: string) =>
+		`${repo} has another key or other contents than before.`,
+	contents: (repo: string) =>
+		`${repo} has another key or other contents than before.`,
+	missing: (repo: string) => `${repo} is no longer connected.`,
+	unknown: (repo: string) => `${repo} was added outside Lodestore.`,
+	lost: () => "the server lost its list of repositories.",
+} satisfies Record<StoreChange, (repo: string) => string>;
+
+const lineReasons = {
+	no_repository: () => notConfirmed("no repository is connected."),
+	no_anchors: () => notConfirmed("no anchor has been written yet."),
+	unreachable: ({ repo, since }) =>
+		notConfirmed(`${repo} could not be read${since ? ` since ${since}` : ""}.`),
+	partial: ({ repo }) => notConfirmed(`${repo} did not return every anchor.`),
+	crowded: ({ repo }) =>
+		notConfirmed(`${repo} holds too many objects under locks/.`),
+	behind: ({ repo, since, blocked, anchorAt, newer }) => {
+		if (blocked && since)
+			return notConfirmed(
+				`no anchor could be written to ${repo} since ${since}.`,
+			);
+		const rest =
+			newer === undefined
+				? ""
+				: `, ${plural(newer, "newer record has", "newer records have")} none`;
+		return notConfirmed(
+			anchorAt
+				? `the last anchor is from ${anchorAt}${rest}.`
+				: `no recent anchor of ${repo} was read.`,
+		);
+	},
+	newer_version: () =>
+		notConfirmed("the anchors were made by a newer Lodestore."),
+	store_changed: ({ repo, change, sameAddress }) => {
+		if (change === "moved" && sameAddress)
+			return notConfirmed(`the settings of ${repo} changed.`);
+		const known = (storeChanges as Record<string, (repo: string) => string>)[
+			change ?? ""
+		];
+		return notConfirmed(
+			known ? known(repo) : `${repo} is not the one the log knows.`,
+		);
+	},
+	check_stalled: ({ checkedAt }) =>
+		notConfirmed(
+			checkedAt
+				? `the last check finished ${checkedAt}.`
+				: "no check has finished since the server started.",
+		),
+	check_failed: () => notConfirmed("the last check could not finish."),
+} satisfies Record<IntegrityReason, (facts: ReasonFacts) => string>;
+
 const actions = {
 	"account.change_password": p("changed", "change", "their password"),
 	"account.update": p("changed", "change", "their account"),
@@ -552,6 +647,62 @@ export const audit = {
 	recordsAbout: (name: string) => `All records about ${name}`,
 	openJob: "Open job",
 	openSnapshots: (host: string) => `Open snapshots of ${host}`,
+	integrity: {
+		ok: (confirmed: number, used: number, when: string) =>
+			`Records match the anchors in ${confirmed < used ? `${count(confirmed)} of ` : ""}${plural(used, "repository", "repositories")}. Checked ${when}.`,
+		acknowledged: (n: number, when: string) =>
+			`Records match the anchors, except ${plural(n, "acknowledged gap")}. Checked ${when}.`,
+		notChecked: (when?: string) =>
+			`Not checked yet. The first check runs ${when ?? "shortly"}.`,
+		notConfirmed: "Not confirmed",
+		reasons: lineReasons,
+		loadFailed: "Could not load the check result.",
+		aRepository: "a repository",
+		someRepository: "A repository",
+		today: (time: string) => `today, ${time}`,
+		onAt: (date: string, time: string) => `on ${date} at ${time}`,
+		mismatch: "The log does not match its anchors",
+		problems: (n: number) => `${count(n)} problems found`,
+		overflow:
+			"More than 100,000 breaks were found. They can't be acknowledged, so nothing is deleted from the audit log.",
+		covers: (repo: string, when: string, record: number) =>
+			`The anchor written to ${repo} ${when} covers ${plural(record, "record")}.`,
+		endsAt: (record: number) => `This log ends at ${count(record)}.`,
+		restoredOrRemoved:
+			"If you restored the server database from a backup, this is expected. If not, someone with access to the database removed records. New actions are still recorded.",
+		shownBy: (repo: string, record: number) =>
+			`The anchor of record ${count(record)} in ${repo} shows it.`,
+		otherLog: (repo: string, record: number) =>
+			`${repo} holds anchors of an earlier log, up to record ${count(record)}. If you installed this server again or two servers share the bucket, this is expected. If not, someone replaced the database.`,
+		anchorGone: (repo: string, record: number) =>
+			`The anchor for record ${count(record)} is gone from ${repo}.`,
+		columns: (records: number[], total: number, first: number) => {
+			const [n, m] = records;
+			const lost =
+				"are shown differently from what was recorded, or lost their seal.";
+			if (m !== undefined && total > 2)
+				return `Records ${count(n)}, ${count(m)} and ${count(total - 2)} more ${lost}`;
+			if (m !== undefined) return `Records ${count(n)} and ${count(m)} ${lost}`;
+			return `Record ${count(n ?? first)} is shown differently from what was recorded, or lost its seal.`;
+		},
+		otherServer: "Another copy of this server writes to this bucket.",
+		acknowledge: "Acknowledge gap",
+	},
+	acknowledge: {
+		title: "Acknowledge the gap?",
+		body: "The alert closes. The gap stays visible in the log for good, with your name.",
+		lost: (from: number, to: number, when?: string) =>
+			`${from === to ? `Record ${count(from)}` : `Records ${count(from)} to ${count(to)}`}${when ? `, ${when},` : ""} can't be recovered here`,
+		compare:
+			"If you send the log to another system, compare it with that copy first",
+		reason: "Reason",
+		reasonHelp: "Recorded with the gap.",
+		reasonMissing: "Enter a reason.",
+		cancel: "Cancel",
+		confirm: "Acknowledge gap",
+		changed: "The log changed since the last check. Look at the gap again.",
+		failed: "acknowledge the gap",
+	},
 	gap: {
 		missing: (n: number) =>
 			n === 1 ? "1 record is missing" : `${count(n)} records are missing`,

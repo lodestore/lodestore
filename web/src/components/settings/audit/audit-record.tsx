@@ -61,7 +61,7 @@ export function asList(value: unknown) {
 	return { items, total: asNumber(list.total) ?? items.length };
 }
 
-const sameDay = (a: number, b: number) =>
+export const sameDay = (a: number, b: number) =>
 	new Date(a).toDateString() === new Date(b).toDateString();
 
 /** Folded repeats show their last moment, unless that is on another day. */
@@ -348,7 +348,7 @@ export function Paths({ items }: { items: string[] }) {
 }
 
 /** What the feed says under the sentence. */
-function Told({ item }: { item: AuditItem }) {
+function Told({ item, open }: { item: AuditItem; open: boolean }) {
 	const { action, details, changes } = item;
 	const lines: ReactNode[] = [];
 	const reason = reasonOf(item);
@@ -386,8 +386,11 @@ function Told({ item }: { item: AuditItem }) {
 			);
 		}
 	}
+	// An opened acknowledgement says its reason in the block of the gap.
 	const given =
-		action.startsWith("audit.") && asText(details.reason as unknown);
+		action.startsWith("audit.") &&
+		!(open && action === "audit.acknowledge_gap") &&
+		asText(details.reason as unknown);
 	if (given) {
 		lines.push(
 			<div key="reason" className="wrap-anywhere">
@@ -889,7 +892,7 @@ export function AuditRecord({
 					<p data-sentence className="text-base wrap-anywhere">
 						<Sentence item={item} />
 					</p>
-					<Told item={item} />
+					<Told item={item} open={open} />
 					{meta && (
 						<p className="mt-1 wrap-anywhere text-muted-foreground">{meta}</p>
 					)}

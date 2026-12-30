@@ -1,5 +1,11 @@
 import { HttpResponse, http } from "msw";
-import type { AuditActorName, AuditItem } from "@/api/gen/model";
+import type {
+	AuditActorName,
+	AuditIntegrity,
+	AuditItem,
+	IntegrityProblem,
+	IntegrityStore,
+} from "@/api/gen/model";
 import { server } from "./server";
 
 /** The moment of the approved frame, in the zone of the test. */
@@ -141,6 +147,73 @@ export const f1 = [
 	download,
 ];
 
+export function auditStore(
+	name: string,
+	over: Partial<IntegrityStore> = {},
+): IntegrityStore {
+	return {
+		id: `r-${name}`,
+		name,
+		state: "confirmed",
+		can_accept: false,
+		object_lock: "on",
+		versions: "read",
+		anchor_at: at(28, "14:00"),
+		anchor_record: 18204,
+		hidden: 0,
+		rejected: 0,
+		newer: false,
+		strangers: 0,
+		...over,
+	};
+}
+
+export function integrity(over: Partial<AuditIntegrity> = {}): AuditIntegrity {
+	return {
+		outcome: "ok",
+		reasons: [],
+		checked_at: at(28, "03:00"),
+		next_at: at(29, "03:00"),
+		running: false,
+		records: 18190,
+		confirmed_to: 18190,
+		problems: [],
+		more: false,
+		overflow: false,
+		acknowledged: [],
+		stores: [auditStore("s3-main"), auditStore("minio-office")],
+		...over,
+	};
+}
+
+export function problem(
+	over: Partial<IntegrityProblem> = {},
+): IntegrityProblem {
+	return {
+		id: "p-1",
+		kind: "missing",
+		from: 17951,
+		to: 18204,
+		from_at: at(27, "21:10"),
+		to_at: at(28, "14:00"),
+		count: 254,
+		records: [],
+		store: "r-s3-main",
+		anchor: 18204,
+		other_server: false,
+		...over,
+	};
+}
+
+/** The latest result, which a test changes between two answers. */
+export function mockIntegrity(first: AuditIntegrity) {
+	const answer = { now: first };
+	server.use(
+		http.get("/api/v1/audit/integrity", () => HttpResponse.json(answer.now)),
+	);
+	return answer;
+}
+
 export function mockAudit(
 	items: AuditItem[],
 	options: {
@@ -152,6 +225,7 @@ export function mockAudit(
 	} = {},
 ) {
 	const asked: URLSearchParams[] = [];
+	mockIntegrity(integrity());
 	server.use(
 		http.get("/api/v1/audit/records", ({ request }) => {
 			const params = new URL(request.url).searchParams;

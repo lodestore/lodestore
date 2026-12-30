@@ -23,6 +23,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
 import { formatDateTime } from "@/lib/format";
+import { useCan } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 const REFRESH_MS = 10_000;
@@ -49,7 +50,7 @@ function relative(ms?: number | null) {
 	return ms == null ? undefined : formatRelative(new Date(ms), new Date());
 }
 
-function titleOf(alert: AlertDto, now: number) {
+function titleOf(alert: AlertDto, now: number, canAudit: boolean) {
 	const hostname = alert.host?.hostname ?? text.unknownHost;
 	const hostLink = alert.host ? (
 		<Link to="/hosts/$id" params={{ id: alert.host.id }} className={linkClass}>
@@ -77,6 +78,18 @@ function titleOf(alert: AlertDto, now: number) {
 	const titles = text.titles;
 
 	switch (alert.type) {
+		case "audit_log_mismatch":
+		case "audit_log_unconfirmed":
+			return {
+				build: (slot: string) => slot,
+				link: canAudit ? (
+					<Link to="/settings/audit" className={linkClass}>
+						{alert.title}
+					</Link>
+				) : (
+					alert.title
+				),
+			};
 		case "backup_failed":
 			return { build: titles.backupFailed, link: hostLink };
 		case "no_recent_backup":
@@ -208,7 +221,8 @@ function detailOf(alert: AlertDto) {
 }
 
 function AlertRow({ alert, now }: { alert: AlertDto; now: number }) {
-	const { build, link } = titleOf(alert, now);
+	const can = useCan();
+	const { build, link } = titleOf(alert, now, can("audit:read"));
 	const [before, after = ""] = build(SLOT).split(SLOT);
 	const Icon = alert.severity === "critical" ? CircleX : TriangleAlert;
 	const tone = alert.silenced

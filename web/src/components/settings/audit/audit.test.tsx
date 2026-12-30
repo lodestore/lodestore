@@ -2,15 +2,19 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AuditItem } from "@/api/gen/model";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import type { AuditIntegrity, AuditItem } from "@/api/gen/model";
+import { apiError, auditRefusal, renderApp, useSignedIn } from "@/test/app";
 import {
 	at,
+	auditStore,
 	download,
 	f1,
 	host,
+	integrity,
 	mockAudit,
+	mockIntegrity,
 	policyChange,
+	problem,
 	record,
 	refusedDelete,
 	restore,
@@ -536,6 +540,7 @@ describe("audit filters", () => {
 
 	it("shows five skeletons while loading, then the failure with Retry", async () => {
 		let fail: (() => void) | undefined;
+		mockIntegrity(integrity());
 		server.use(
 			http.get("/api/v1/audit/actors", () => HttpResponse.json({ items: [] })),
 			http.get("/api/v1/audit/records", async () => {
@@ -851,6 +856,20 @@ describe("expanded record", () => {
 	});
 });
 
+describe("an opened acknowledgement", () => {
+	it("says its reason once", async () => {
+		const reason = "Restored the database after a disk failure";
+		const { row } = await expand(
+			record(5, {
+				action: "audit.acknowledge_gap",
+				object: null,
+				details: { kind: "missing", reason, from: 17951, to: 18204 },
+			}),
+		);
+		expect(row.textContent?.split(reason)).toHaveLength(2);
+	});
+});
+
 describe("audit access", () => {
 	it.each(["operator", "demo", "viewer"] as const)(
 		"gives %s no tab and asks for no record",
@@ -875,5 +894,543 @@ describe("audit access", () => {
 		expect(
 			await screen.findByRole("tab", { name: "Audit log" }),
 		).toHaveAttribute("aria-selected", "true");
+	});
+});
+
+const line = () => document.querySelector("[data-integrity]") as HTMLElement;
+const LINE_ICONS = ".lucide-shield-check";
+
+/** The page with this result of the check; the records are beside the point. */
+async function checked(
+	over: Partial<AuditIntegrity>,
+	items: AuditItem[] = [policyChange],
+) {
+	mockAudit(items);
+	const answer = mockIntegrity(integrity(over));
+	const app = await open();
+	await waitFor(() => expect(line()?.textContent).toBeTruthy());
+	return { ...app, answer };
+}
+
+const stores = (...over: Parameters<typeof auditStore>[1][]) =>
+	over.map((o, i) => auditStore(i === 0 ? "s3-main" : "nas-folder", o));
+
+describe("integrity line", () => {
+	const unconfirmed = (
+		reason: string,
+		store: Parameters<typeof auditStore>[1] = {},
+		over: Partial<AuditIntegrity> = {},
+	): Partial<AuditIntegrity> => ({
+		outcome: "unconfirmed",
+		reasons: [reason],
+		stores: stores({ state: reason, ...store }, {}),
+		...over,
+	});
+	const changed = (change: string, more = {}) =>
+		unconfirmed("store_changed", { change, ...more });
+	const since = at(26, "09:00");
+
+	it.each<[string, Partial<AuditIntegrity>, string]>([
+		[
+			"ok",
+			{},
+			"Records match the anchors in 2 repositories. Checked today, 03:00.",
+		],
+		[
+			"ok in part",
+			{ stores: stores({}, { state: "unreachable" }) },
+			"Records match the anchors in 1 of 2 repositories. Checked today, 03:00.",
+		],
+		[
+			"ok with a repository no longer used",
+			{ stores: stores({}, { state: "not_used" }) },
+			"Records match the anchors in 1 repository. Checked today, 03:00.",
+		],
+		[
+			"acknowledged",
+			{
+				outcome: "acknowledged",
+				acknowledged: [
+					{
+						problem: "p-1",
+						kind: "missing",
+						from: 1,
+						to: 2,
+						at: since,
+						reason: "Restored",
+					},
+				],
+			},
+			"Records match the anchors, except 1 acknowledged gap. Checked today, 03:00.",
+		],
+		[
+			"not_checked",
+			{ outcome: "not_checked", checked_at: null, next_at: at(29, "03:00") },
+			"Not checked yet. The first check runs Dec 29, 03:00.",
+		],
+		[
+			"not_checked without a time",
+			{ outcome: "not_checked", checked_at: null, next_at: null },
+			"Not checked yet. The first check runs shortly.",
+		],
+		[
+			"no_repository",
+			{ outcome: "unconfirmed", reasons: ["no_repository"], stores: [] },
+			"Not confirmed: no repository is connected.",
+		],
+		[
+			"no_anchors",
+			unconfirmed("no_anchors"),
+			"Not confirmed: no anchor has been written yet.",
+		],
+		[
+			"unreachable",
+			unconfirmed("unreachable", { since }),
+			"Not confirmed: s3-main could not be read since Dec 26, 09:00.",
+		],
+		[
+			"partial",
+			unconfirmed("partial"),
+			"Not confirmed: s3-main did not return every anchor.",
+		],
+		[
+			"crowded",
+			unconfirmed("crowded"),
+			"Not confirmed: s3-main holds too many objects under locks/.",
+		],
+		[
+			"behind",
+			unconfirmed("behind", { anchor_record: 18190 }),
+			"Not confirmed: the last anchor is from today, 14:00, 13 newer records have none.",
+		],
+		[
+			"behind with no write",
+			unconfirmed("behind", { since, detail: "access denied" }),
+			"Not confirmed: no anchor could be written to s3-main since Dec 26, 09:00.",
+		],
+		[
+			"newer_version",
+			unconfirmed("newer_version"),
+			"Not confirmed: the anchors were made by a newer Lodestore.",
+		],
+		[
+			"moved",
+			changed("moved", { old_address: "s3://a", address: "s3://b" }),
+			"Not confirmed: s3-main moved to another address.",
+		],
+		[
+			"moved with the address unchanged",
+			changed("moved", { old_address: "s3://a", address: "s3://a" }),
+			"Not confirmed: the settings of s3-main changed.",
+		],
+		[
+			"key",
+			changed("key"),
+			"Not confirmed: s3-main has another key or other contents than before.",
+		],
+		[
+			"contents",
+			changed("contents"),
+			"Not confirmed: s3-main has another key or other contents than before.",
+		],
+		[
+			"unknown",
+			changed("unknown"),
+			"Not confirmed: s3-main was added outside Lodestore.",
+		],
+		[
+			"missing",
+			changed("missing"),
+			"Not confirmed: s3-main is no longer connected.",
+		],
+		[
+			"lost",
+			changed("lost"),
+			"Not confirmed: the server lost its list of repositories.",
+		],
+		[
+			"a change nobody knows",
+			changed("renamed"),
+			"Not confirmed: s3-main is not the one the log knows.",
+		],
+		[
+			"check_stalled",
+			unconfirmed("check_stalled"),
+			"Not confirmed: the last check finished today, 03:00.",
+		],
+		[
+			"check_stalled with no check",
+			unconfirmed("check_stalled", {}, { checked_at: null }),
+			"Not confirmed: no check has finished since the server started.",
+		],
+		[
+			"check_failed",
+			unconfirmed("check_failed"),
+			"Not confirmed: the last check could not finish.",
+		],
+		["a reason nobody knows", unconfirmed("frozen"), "Not confirmed"],
+		[
+			"an outcome nobody knows",
+			{ outcome: "splendid" as AuditIntegrity["outcome"] },
+			"Not confirmed",
+		],
+	])("words %s", async (_, over, words) => {
+		// The newest record is where the log ends.
+		await checked(over);
+		await waitFor(() =>
+			expect(within(line()).getByRole("status")).toHaveTextContent(words),
+		);
+		expect(within(line()).getByRole("status").textContent).toBe(words);
+		// Success only for a log that is confirmed.
+		const success =
+			over.outcome === undefined || over.outcome === "acknowledged";
+		expect(line().querySelector(LINE_ICONS) !== null).toBe(success);
+		expect(line().querySelector(".text-success") !== null).toBe(success);
+	});
+
+	it("says that the result did not load, and asks again", async () => {
+		const user = userEvent.setup();
+		mockAudit([policyChange]);
+		let broken = true;
+		server.use(
+			http.get("/api/v1/audit/integrity", () =>
+				broken
+					? apiError(500, "internal", "boom")
+					: HttpResponse.json(integrity()),
+			),
+		);
+		await open();
+
+		expect(
+			await screen.findByText("Could not load the check result."),
+		).toBeInTheDocument();
+		expect(line().querySelector(".text-success")).toBeNull();
+		// The records have their own request.
+		expect((await rows()).length).toBe(1);
+
+		broken = false;
+		await user.click(
+			within(line()).getByRole("button", { name: "Retry loading" }),
+		);
+		expect(
+			await screen.findByText(/Records match the anchors in 2/),
+		).toBeInTheDocument();
+	});
+});
+
+const gap = (over: Partial<AuditIntegrity> = {}): Partial<AuditIntegrity> => ({
+	outcome: "mismatch",
+	problems: [problem()],
+	...over,
+});
+const alert = () => within(line()).getByRole("alert");
+
+describe("mismatch", () => {
+	const ackButton = () =>
+		screen.queryByRole("button", { name: "Acknowledge gap" });
+
+	it("words the approved frame", async () => {
+		await checked(gap(), [record(17950)]);
+
+		await waitFor(() =>
+			expect(alert()).toHaveTextContent("This log ends at 17,950."),
+		);
+		expect(alert()).toHaveTextContent("254 records are missing");
+		expect(alert()).toHaveTextContent(
+			"The anchor written to s3-main today at 14:00 covers 18,204 records.",
+		);
+		expect(alert()).toHaveTextContent(
+			"If you restored the server database from a backup, this is expected. If not, someone with access to the database removed records. New actions are still recorded.",
+		);
+		expect(ackButton()).toBeInTheDocument();
+		expect(line().querySelector(".lucide-shield-alert")).not.toBeNull();
+		expect(line().querySelector(".text-success")).toBeNull();
+	});
+
+	it("does not say the log ends where it goes on", async () => {
+		await checked(gap(), [record(18300)]);
+		await rows();
+		await waitFor(() => expect(alert()).toHaveTextContent("covers 18,204"));
+		expect(alert()).not.toHaveTextContent("This log ends at");
+	});
+
+	it.each<[string, Parameters<typeof problem>[0], string, string]>([
+		[
+			"one changed record",
+			{ kind: "changed", from: 17960, to: 17960 },
+			"Record 17,960 was changed",
+			"The anchor of record 18,204 in s3-main shows it.",
+		],
+		[
+			"a run of changed records",
+			{ kind: "changed", from: 17960, to: 17964 },
+			"Records 17,960 to 17,964 were changed",
+			"The anchor of record 18,204 in s3-main shows it.",
+		],
+		[
+			"another log",
+			{ kind: "other_log", from: 1, to: 900 },
+			"Another log was here before",
+			"s3-main holds anchors of an earlier log, up to record 900. If you installed this server again or two servers share the bucket, this is expected. If not, someone replaced the database.",
+		],
+		[
+			"a missing anchor",
+			{ kind: "anchor_gone", from: 512, to: 512 },
+			"An anchor is missing",
+			"The anchor for record 512 is gone from s3-main.",
+		],
+		[
+			"one edited row",
+			{ kind: "columns", records: [7], count: 1 },
+			"The list doesn't match the records",
+			"Record 7 is shown differently from what was recorded, or lost its seal.",
+		],
+		[
+			"two edited rows",
+			{ kind: "columns", records: [7, 9], count: 2 },
+			"The list doesn't match the records",
+			"Records 7 and 9 are shown differently from what was recorded, or lost their seal.",
+		],
+		[
+			"many edited rows",
+			{ kind: "columns", records: [7, 9, 11], count: 40 },
+			"The list doesn't match the records",
+			"Records 7, 9 and 38 more are shown differently from what was recorded, or lost their seal.",
+		],
+		[
+			"a second server",
+			{ kind: "anchor_gone", from: 512, other_server: true },
+			"An anchor is missing",
+			"Another copy of this server writes to this bucket.",
+		],
+		[
+			"a kind nobody knows",
+			{ kind: "swapped" },
+			"The log does not match its anchors",
+			"",
+		],
+	])("words %s", async (_, over, title, body) => {
+		await checked(gap({ problems: [problem(over)] }));
+		expect(alert()).toHaveTextContent(title);
+		if (body) expect(alert()).toHaveTextContent(body);
+		expect(alert()).not.toHaveTextContent("restored the server database");
+		expect(ackButton()).toBeInTheDocument();
+	});
+
+	it("lists several problems", async () => {
+		await checked(
+			gap({
+				problems: [
+					problem(),
+					problem({ id: "p-2", kind: "changed", from: 3, to: 3 }),
+				],
+			}),
+		);
+		expect(alert()).toHaveTextContent("2 problems found");
+		expect(
+			within(alert())
+				.getAllByRole("listitem")
+				.map((li) => li.querySelector("p")?.textContent),
+		).toEqual(["254 records are missing", "Record 3 was changed"]);
+	});
+
+	it.each([
+		["with problems", [problem()], "254 records are missing"],
+		["without any", [], "The log does not match its anchors"],
+	])("has no button for too many breaks, %s", async (_, problems, title) => {
+		await checked(gap({ problems, overflow: true }));
+		expect(alert()).toHaveTextContent(title);
+		expect(alert()).toHaveTextContent(
+			"More than 100,000 breaks were found. They can't be acknowledged, so nothing is deleted from the audit log.",
+		);
+		expect(ackButton()).toBeNull();
+	});
+});
+
+describe("acknowledge a gap", () => {
+	const dialog = () =>
+		screen.findByRole("dialog", { name: "Acknowledge the gap?" });
+	const confirm = (box: HTMLElement) =>
+		within(box).getByRole("button", { name: "Acknowledge gap" });
+	const done = integrity({
+		outcome: "acknowledged",
+		acknowledged: [
+			{
+				problem: "p-1",
+				kind: "missing",
+				from: 17951,
+				to: 18204,
+				at: at(28, "15:18"),
+				reason: "Restored",
+			},
+		],
+	});
+
+	async function start(
+		reply: (body: unknown, sent: unknown[]) => Response,
+		over: Partial<AuditIntegrity> = {},
+	) {
+		const user = userEvent.setup();
+		const sent: unknown[] = [];
+		const app = await checked(gap(over), [record(17950)]);
+		server.use(
+			http.post("/api/v1/audit/integrity/acknowledge", async ({ request }) => {
+				sent.push(await request.json());
+				return reply(sent.at(-1), sent);
+			}),
+			http.post(
+				"/api/v1/auth/step-up",
+				() => new HttpResponse(null, { status: 204 }),
+			),
+		);
+		await user.click(screen.getByRole("button", { name: "Acknowledge gap" }));
+		return { user, sent, box: await dialog(), ...app };
+	}
+
+	it("needs a reason, asks for an old password and leaves the gap with a name", async () => {
+		const { user, sent, box, answer } = await start((_, all) => {
+			if (all.length === 1)
+				return apiError(403, "step_up_required", "password required");
+			answer.now = done;
+			return HttpResponse.json(done);
+		});
+		expect(box).toHaveTextContent(
+			"The alert closes. The gap stays visible in the log for good, with your name.",
+		);
+		expect(box).toHaveTextContent(
+			"Records 17,951 to 18,204, Dec 27, 21:10 to Dec 28, 14:00, can't be recovered here",
+		);
+		expect(box).toHaveTextContent(
+			"If you send the log to another system, compare it with that copy first",
+		);
+		const reason = within(box).getByRole("textbox", { name: "Reason" });
+		expect(reason).toHaveAttribute("maxLength", "500");
+
+		await user.click(confirm(box));
+		expect(within(box).getByText("Enter a reason.")).toBeInTheDocument();
+		expect(sent).toEqual([]);
+
+		await user.type(reason, "Restored");
+		await user.click(confirm(box));
+		const password = await screen.findByRole("dialog", {
+			name: "Confirm your password",
+		});
+		await user.type(within(password).getByLabelText("Password"), "secret");
+		await user.click(within(password).getByRole("button", { name: "Confirm" }));
+
+		await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+		expect(sent).toEqual([
+			{ problems: ["p-1"], reason: "Restored" },
+			{ problems: ["p-1"], reason: "Restored" },
+		]);
+		expect(line()).toHaveTextContent("except 1 acknowledged gap");
+		await waitFor(() => expect(line()).toHaveFocus());
+	});
+
+	it("gives the focus back to the button on Cancel", async () => {
+		const { user, box } = await start(() => HttpResponse.json(done));
+		await user.click(within(box).getByRole("button", { name: "Cancel" }));
+		await waitFor(() =>
+			expect(
+				screen.getByRole("button", { name: "Acknowledge gap" }),
+			).toHaveFocus(),
+		);
+	});
+
+	it("shows the new gap after a 409 and keeps the reason", async () => {
+		const later = gap({
+			problems: [problem({ id: "p-2", to: 18300, count: 350 })],
+		});
+		const { user, box, sent, answer } = await start(() => {
+			answer.now = integrity(later);
+			return apiError(409, "integrity_changed", "the log changed");
+		});
+		await user.type(within(box).getByRole("textbox"), "Restored");
+		await user.click(confirm(box));
+
+		await within(box).findByText(
+			"The log changed since the last check. Look at the gap again.",
+		);
+		await waitFor(() =>
+			expect(box).toHaveTextContent("Records 17,951 to 18,300"),
+		);
+		expect(within(box).getByRole("textbox")).toHaveValue("Restored");
+		// Nothing is acknowledged without another press.
+		expect(sent).toHaveLength(1);
+		await user.click(confirm(box));
+		await waitFor(() => expect(sent).toHaveLength(2));
+		expect(sent[1]).toEqual({ problems: ["p-2"], reason: "Restored" });
+	});
+
+	it("closes when the check finds nothing wrong anymore", async () => {
+		const { user, box, answer } = await start(() => {
+			answer.now = integrity();
+			return apiError(409, "integrity_changed", "the log changed");
+		});
+		await user.type(within(box).getByRole("textbox"), "Restored");
+		await user.click(confirm(box));
+		await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+		await waitFor(() => expect(line()).toHaveFocus());
+	});
+
+	it("names every gap, sends what is shown, and does not reopen for the rest", async () => {
+		const rest = integrity(
+			gap({
+				problems: [problem({ id: "p-3", kind: "changed", from: 5, to: 5 })],
+			}),
+		);
+		const { user, box, sent, answer } = await start(
+			() => {
+				answer.now = rest;
+				return HttpResponse.json(rest);
+			},
+			{
+				more: true,
+				problems: [
+					problem(),
+					problem({ id: "p-2", kind: "anchor_gone", from: 512, to: 512 }),
+				],
+			},
+		);
+		expect(box).toHaveTextContent("Records 17,951 to 18,204");
+		expect(box).toHaveTextContent("The anchor for record 512 is gone");
+		await user.type(within(box).getByRole("textbox"), "Both");
+		await user.click(confirm(box));
+
+		await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+		expect(sent).toEqual([{ problems: ["p-1", "p-2"], reason: "Both" }]);
+		await waitFor(() =>
+			expect(alert()).toHaveTextContent("Record 5 was changed"),
+		);
+		expect(screen.queryByRole("dialog")).toBeNull();
+	});
+
+	it.each([
+		[
+			"a server with no key",
+			() =>
+				apiError(
+					409,
+					"repository_required",
+					"Connect a repository first: the period is sealed with its key.",
+				),
+			"Connect a repository first",
+		],
+		[
+			"a refusal of the log",
+			() => auditRefusal("audit.acknowledge_gap"),
+			"Gap not acknowledged",
+		],
+		[
+			"a server error",
+			() => apiError(500, "internal", "Boom."),
+			"Couldn't acknowledge the gap. Boom. Try again.",
+		],
+	])("shows %s with the reason in place", async (_, reply, words) => {
+		const { user, box } = await start(reply);
+		await user.type(within(box).getByRole("textbox"), "Restored");
+		await user.click(confirm(box));
+		await within(box).findByText(words, { exact: false });
+		expect(within(box).getByRole("textbox")).toHaveValue("Restored");
 	});
 });
