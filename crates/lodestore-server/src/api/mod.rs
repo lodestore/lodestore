@@ -284,6 +284,7 @@ fn build(state: AppState, demo_guard: bool) -> Router {
         router
     };
     router
+        .route_layer(axum::middleware::from_fn(download::same_origin_frame))
         .fallback(assets::fallback)
         .layer(header(CONTENT_SECURITY_POLICY, CSP))
         .layer(header(X_CONTENT_TYPE_OPTIONS, "nosniff"))

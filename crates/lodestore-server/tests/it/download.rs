@@ -226,6 +226,19 @@ async fn download_ticket_single_use_and_expires() {
         assert_eq!(first.headers()["x-frame-options"], "SAMEORIGIN");
         let other = api.get("/api/v1/auth/session").await;
         assert_eq!(other.headers()["x-frame-options"], "DENY");
+        // A refusal of the access guard, before the route is reached, is read in
+        // the frame as well.
+        for framed in [url, "/api/v1/audit/export"] {
+            let refused = reqwest::get(format!("{}{framed}", ts.rest_url()))
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 401, "{framed}");
+            assert_eq!(
+                refused.headers()["x-frame-options"],
+                "SAMEORIGIN",
+                "{framed}"
+            );
+        }
         let again = api.get(url).await;
         assert_eq!(again.status(), 404);
         assert_eq!(again.headers()["x-frame-options"], "SAMEORIGIN");
