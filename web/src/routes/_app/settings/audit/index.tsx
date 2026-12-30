@@ -207,7 +207,16 @@ function AuditLog() {
 			</Empty>
 		);
 	} else {
-		body = <AuditFeed items={data.items} />;
+		body = (
+			<AuditFeed
+				items={data.items}
+				onFilter={(key, value) => {
+					setFilter(key, value);
+					// The record may leave the list, and its button with it.
+					document.querySelector<HTMLElement>("[data-page-title]")?.focus();
+				}}
+			/>
+		);
 	}
 
 	const first = (page - 1) * PAGE_SIZE + 1;

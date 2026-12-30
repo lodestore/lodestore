@@ -1,4 +1,5 @@
 import type { AuditItem } from "@/api/gen/model";
+import type { FilterKey } from "@/components/settings/audit/audit-filters";
 import { AuditRecord, shownAt } from "@/components/settings/audit/audit-record";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
@@ -30,7 +31,13 @@ function dayTitle(ms: number) {
 }
 
 /** The records in the order the server gave, under a heading for each day. */
-export function AuditFeed({ items }: { items: AuditItem[] }) {
+export function AuditFeed({
+	items,
+	onFilter,
+}: {
+	items: AuditItem[];
+	onFilter: (key: FilterKey, value: string) => void;
+}) {
 	const days: { key: string; at: number; items: AuditItem[] }[] = [];
 	for (const item of items) {
 		const at = shownAt(item);
@@ -44,7 +51,7 @@ export function AuditFeed({ items }: { items: AuditItem[] }) {
 			<h2 className="text-base font-semibold">{dayTitle(day.at)}</h2>
 			<ul>
 				{day.items.map((item) => (
-					<AuditRecord key={item.seq} item={item} />
+					<AuditRecord key={item.seq} item={item} onFilter={onFilter} />
 				))}
 			</ul>
 		</section>

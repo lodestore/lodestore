@@ -49,13 +49,7 @@ export const policyChange = record(18203, {
 export const restore = record(18202, {
 	at: at(28, "14:05:00"),
 	action: "restore.start",
-	actor: {
-		kind: "token",
-		id: "t-oncall",
-		name: "oncall-night",
-		exists: true,
-		owner: { id: "u-olena", name: "olena.k" },
-	},
+	actor: user("oncall-night"),
 	address: "10.0.4.31",
 	object: host("web-01"),
 	outcome: "running",

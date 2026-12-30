@@ -409,9 +409,11 @@ const details: Record<string, string> = {
 	target_value: "Target",
 	target_version: "Version",
 	then: "Afterwards",
+	through_seq: "Through record",
 	timeline: "Timeline",
 	to: "To",
 	to_at: "To time",
+	type: "Type",
 	token_created_by: "Token created by",
 	uncertain: "Not confirmed",
 	until: "Silenced until",
@@ -496,7 +498,7 @@ export const audit = {
 	deletedLater: (name: string) => `${name} was deleted later.`,
 	from: (address: string) => `From ${address}`,
 	allPaths: "All paths",
-	morePaths: (n: number) => `and ${count(n)} more paths`,
+	morePaths: (n: number) => `and ${plural(n, "more path")}`,
 	more: (n: number) => `and ${count(n)} more`,
 	noPermission: (role: "token" | "role", needs: string[]) => {
 		const what = needs.map((right) => rights[right] ?? `use ${right}`);

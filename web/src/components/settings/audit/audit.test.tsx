@@ -6,12 +6,15 @@ import type { AuditItem } from "@/api/gen/model";
 import { apiError, renderApp, useSignedIn } from "@/test/app";
 import {
 	at,
+	download,
 	f1,
 	host,
 	mockAudit,
 	policyChange,
 	record,
 	refusedDelete,
+	restore,
+	roleChange,
 	signIns,
 } from "@/test/audit";
 import { server } from "@/test/server";
@@ -77,9 +80,7 @@ describe("audit feed", () => {
 		expect(restore).toHaveTextContent(
 			"/etc/nginx, /var/www/shop, /var/lib/shop and 2 more paths",
 		);
-		expect(restore).toHaveTextContent(
-			"Token of olena.k. Snapshot Dec 28, 02:00. From 10.0.4.31",
-		);
+		expect(restore).toHaveTextContent("Snapshot Dec 28, 02:00. From 10.0.4.31");
 		expect(
 			within(restore).getByRole("link", { name: "web-02" }),
 		).toHaveAttribute("href", "/hosts/h-web-02");
@@ -559,6 +560,294 @@ describe("audit filters", () => {
 		mockAudit([policyChange]);
 		await user.click(screen.getByRole("button", { name: "Retry loading" }));
 		await rows();
+	});
+});
+
+/** Opens the record and returns it with its values by label. */
+async function expand(item: AuditItem) {
+	const user = userEvent.setup();
+	mockAudit([item]);
+	const app = await open("?period=all");
+	const [row] = await rows();
+	await user.click(
+		within(row).getByRole("button", { name: /^Show details, / }),
+	);
+	return { ...app, user, row, fields: () => valuesOf(row) };
+}
+
+const valuesOf = (row: HTMLElement) =>
+	Object.fromEntries(
+		[...row.querySelectorAll("dt")].map((dt) => [
+			dt.textContent,
+			dt.nextElementSibling?.textContent,
+		]),
+	);
+
+const buttons = (row: HTMLElement) =>
+	within(row)
+		.queryAllByRole("button", { name: /^All records/ })
+		.map((b) => b.textContent);
+
+describe("expanded record", () => {
+	const job = (found: boolean) =>
+		server.use(
+			http.get("/api/v1/jobs/job-1", () =>
+				found
+					? HttpResponse.json({ id: "job-1" })
+					: apiError(404, "not_found", "job not found"),
+			),
+		);
+
+	it("opens in place from the keyboard and each record on its own", async () => {
+		const user = userEvent.setup();
+		mockAudit([policyChange, roleChange]);
+		await open();
+		const [policy, role] = await rows();
+		const button = within(policy).getByRole("button", {
+			name: "Show details, 14:32",
+		});
+
+		expect(button).toHaveAttribute("aria-expanded", "false");
+		button.focus();
+		await user.keyboard("{Enter}");
+		expect(button).toHaveAttribute("aria-expanded", "true");
+		expect(button).toHaveFocus();
+		expect(valuesOf(policy)).toEqual({
+			"Exact time": "Dec 28, 2026, 14:32:08",
+			Record: "18,203",
+		});
+		expect(within(policy).queryByRole("table")).toBeNull();
+
+		await user.click(
+			within(role).getByRole("button", { name: "Show details, 22:40" }),
+		);
+		expect(button).toHaveAttribute("aria-expanded", "true");
+
+		button.focus();
+		await user.keyboard(" ");
+		expect(button).toHaveAttribute("aria-expanded", "false");
+		expect(button).toHaveFocus();
+		expect(valuesOf(policy)).toEqual({});
+		expect(valuesOf(role)).not.toEqual({});
+	});
+
+	it("S9a: says what a restore took and where to", async () => {
+		job(true);
+		const { row, fields } = await expand(restore);
+
+		expect(fields()).toEqual({
+			"Exact time": "Dec 28, 2026, 14:05:00",
+			Record: "18,202",
+			From: "web-01, snapshot Dec 28, 02:00",
+			To: "web-02, /restore/web-01",
+			Paths: "/etc/nginx/var/www/shop/var/lib/shop/etc/cron.d/root",
+			Address: "10.0.4.31",
+		});
+		expect(
+			await within(row).findByRole("link", { name: "Open job" }),
+		).toHaveAttribute("href", "/jobs/job-1");
+	});
+
+	it("names ten paths and counts the rest, and drops the button of a deleted job", async () => {
+		job(false);
+		const paths = Array.from({ length: 10 }, (_, i) => `/srv/${i}`);
+		const { row, fields } = await expand({
+			...restore,
+			details: { ...restore.details, paths: { items: paths, total: 12 } },
+		});
+
+		expect(fields().Paths).toBe(`${paths.join("")}and 2 more`);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(within(row).queryByRole("link", { name: "Open job" })).toBeNull();
+	});
+
+	it("says so when the paths of a restore were not read", async () => {
+		job(true);
+		const { fields } = await expand({
+			...restore,
+			details: { ...restore.details, paths: "unreadable" },
+		});
+		expect(fields().Paths).toBe("Not recorded");
+	});
+
+	it("S9b: says which right a refused token lacks", async () => {
+		const { row, fields } = await expand(refusedDelete);
+
+		expect(fields()).toEqual({
+			"Exact time": "Dec 28, 2026, 13:48:00",
+			Record: "18,201",
+			Snapshot: "web-01, Dec 27, 02:00",
+			Why: "Needs snapshots:delete. The token doesn't have it.",
+			Token: "ci-deploy, owned by dmytro",
+			Address: "10.0.7.2",
+		});
+		expect(within(row).queryByRole("link", { name: /^Open/ })).toBeNull();
+	});
+
+	it("S9c: shows a secret change without either value", async () => {
+		const { row, fields } = await expand(
+			record(1, {
+				action: "channel.update",
+				object: { kind: "channel", id: "c-1", name: "ops-slack", exists: true },
+				address: "10.0.4.12",
+				changes: [
+					{ field: "name", was: "ops", now: "ops-slack" },
+					{ field: "settings.url", secret: true },
+					{ field: "future", was: 1, now: 2, unit: "new" },
+				],
+			}),
+		);
+
+		const cells = within(row)
+			.getAllByRole("row")
+			.map((tr) =>
+				[...tr.children].map((td) =>
+					td.textContent?.replace(/^(Was|Now): /, ""),
+				),
+			);
+		expect(cells).toEqual([
+			["What changed", "Was", "Now"],
+			["Name", "ops", "ops-slack"],
+			["Webhook URL", "Not recorded", "Changed"],
+			["future", "", "Changed"],
+		]);
+		expect(fields().Address).toBe("10.0.4.12");
+	});
+
+	it("S9d: says what to check when the outcome is unknown", async () => {
+		const { row, fields } = await expand(
+			record(1, {
+				action: "snapshot.delete",
+				object: host("db-01"),
+				outcome: "unknown",
+				code: "interrupted",
+				details: { snapshot: "s", snapshot_at: at(20, "02:00") },
+			}),
+		);
+
+		expect(fields().Snapshot).toBe("db-01, Dec 20, 02:00");
+		expect(fields().Why).toBe(
+			"The server restarted before the result was recorded. Check whether the snapshot is still there.",
+		);
+		expect(
+			within(row).getByRole("link", { name: "Open snapshots of db-01" }),
+		).toHaveAttribute("href", "/hosts/h-db-01?tab=snapshots");
+	});
+
+	it("S10: shows an acknowledged gap without its digests", async () => {
+		const ids = { items: ["ab".repeat(32)], total: 1, codes: true };
+		const { row, fields } = await expand(
+			record(18210, {
+				at: at(28, "15:18:00"),
+				action: "audit.acknowledge_gap",
+				actor: { kind: "user", id: "u-o", name: "olena.k", exists: true },
+				address: null,
+				object: null,
+				details: {
+					kind: "missing",
+					problem: "cd".repeat(32),
+					reason: "Restored the database after a disk failure.",
+					from: 17951,
+					to: 18204,
+					count: 254,
+					points: ids,
+					breaks: ids,
+					unsealed: ids,
+					logs: ids,
+				},
+			}),
+		);
+
+		expect(row).toHaveTextContent("254 records are missing");
+		expect(row).toHaveTextContent(
+			"Acknowledged by olena.k today at 15:18. Restored the database after a disk failure.",
+		);
+		expect(fields()).toEqual({
+			"Exact time": "Dec 28, 2026, 15:18:00",
+			Record: "18,210",
+			Records: "254",
+			"From record": "17,951",
+			"To record": "18,204",
+		});
+		expect(row.textContent).not.toMatch(/abab|cdcd/);
+	});
+
+	it("shows what a fold and a later version recorded", async () => {
+		const addresses = Array.from({ length: 10 }, (_, i) => `10.0.0.${i}`);
+		const { row, fields } = await expand(
+			record(1, {
+				action: "auth.step_up",
+				object: null,
+				outcome: "failed",
+				details: {
+					addresses: { items: addresses, total: 12 },
+					session_ended: true,
+					hidden_only: true,
+					new_fact: "kept",
+					in_place: false,
+					expires_at: at(28, "21:10"),
+				},
+				changes: [{ field: "expires_at", now: at(29, "09:00") }],
+			}),
+		);
+
+		expect(fields().Addresses).toBe(`${addresses.join("")}and 2 more`);
+		expect(fields()["Session ended"]).toBe("yes");
+		expect(fields()["Only hidden versions"]).toBe("yes");
+		expect(fields().new_fact).toBe("kept");
+		expect(fields()).not.toHaveProperty("In place");
+		expect(fields().Expires).toBe("Dec 28, 2026, 21:10:00");
+		expect(row).toHaveTextContent("Dec 29, 2026, 09:00:00");
+	});
+
+	it("narrows to the actor or the object from the first page", async () => {
+		const items = [policyChange];
+		const asked = mockAudit(items, { total: 120 });
+		const user = userEvent.setup();
+		const { router } = await open("?page=2&period=all");
+		const press = async (name: string) => {
+			const [row] = await rows();
+			const show = within(row).getByRole("button", { name: /details/ });
+			if (show.getAttribute("aria-expanded") === "false")
+				await user.click(show);
+			await user.click(within(row).getByRole("button", { name }));
+		};
+
+		await press("All records by marta");
+		await waitFor(() =>
+			expect(router.state.location.search).toEqual({
+				actor: "u-marta",
+				period: "all",
+			}),
+		);
+		expect(screen.getByRole("heading", { level: 1 })).toHaveFocus();
+
+		await press("All records about db-nightly");
+		await waitFor(() => expect(asked.at(-1)?.get("object_id")).toBe("p-1"));
+		expect(router.state.location.search).toMatchObject({
+			object: "policy:p-1",
+		});
+		expect(screen.getByRole("heading", { level: 1 })).toHaveFocus();
+
+		await user.click(screen.getByRole("button", { name: "About db-nightly" }));
+		await waitFor(() =>
+			expect(router.state.location.search).not.toHaveProperty("object"),
+		);
+	});
+
+	it("offers no filter the record can't answer", async () => {
+		const { row } = await expand(
+			record(1, { actor: { kind: "system", exists: false }, object: null }),
+		);
+		expect(buttons(row)).toEqual([]);
+	});
+
+	it("still filters by somebody who was deleted later", async () => {
+		const { row } = await expand(download);
+		expect(buttons(row)).toEqual([
+			"All records by petro",
+			"All records about files-02",
+		]);
 	});
 });
 
