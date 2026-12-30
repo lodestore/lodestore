@@ -4,6 +4,7 @@ import {
 	Bell,
 	BellPlus,
 	Eraser,
+	History,
 	KeyRound,
 	LogOut,
 	Monitor,
@@ -60,6 +61,13 @@ const EXTRA_PAGES: Page[] = [
 		label: copy.tokens.title,
 		to: "/settings/tokens",
 		icon: KeyRound,
+		group: copy.shell.groups.system,
+	},
+	{
+		label: copy.audit.title,
+		to: "/settings/audit",
+		icon: History,
+		scope: "audit:read",
 		group: copy.shell.groups.system,
 	},
 	{
