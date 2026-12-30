@@ -51,6 +51,9 @@ sources:
   - title: "References"
     url: "https://docs.plakar.io/docs/control-plane/references/"
     version: "page as of 2026-11-15"
+  - title: "Control Plane audit log"
+    url: "https://www.plakar.io/docs/control-plane/compliance/audit-log/"
+    version: "page as of 2026-12-29"
 ---
 Plakar is an open-source backup engine with a command-line client, and a separate commercial product, Plakar Control Plane, for managing backups across an organization. Lodestore is a self-hosted server with an agent on each host.
 
@@ -75,3 +78,4 @@ Two products carry the Plakar name, so the table below separates them where the 
 | Storage | Local folders, S3-compatible object storage and SFTP, and more through [integrations](https://docs.plakar.io/docs/community/main/integrations/), including Azure Blob Storage and Google Cloud Storage | Object storage resources: S3-compatible storage, Azure Blob Storage and Google Cloud Storage | S3-compatible object storage, or a local or network folder such as NFS; Azure Blob Storage, Google Cloud Storage and SFTP from the next release, see [Storage backends](/docs/reference/storage/) |
 | Platforms | Linux, macOS, Windows, FreeBSD | Virtual appliance | Linux, x86_64 and arm64 |
 | Web interface | Local, started with `plakar ui` | Full web interface | Fleet web interface served by the server |
+| Audit log | Documented as a Control Plane feature | Record of administrative and configuration changes; export as CSV, CEF, LEEF or JSONL, and as a signed JSONL archive that can be verified offline | From the next release: a log of changes, restores, downloads and refused requests, anchored in your own storage and tamper-evident [within stated limits](/docs/security/threat-model/#audit-log); `lode` verifies an export without the server ([guide](/docs/guides/audit-log/)) |

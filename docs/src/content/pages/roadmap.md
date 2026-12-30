@@ -22,7 +22,7 @@ limits:
     note: Azure Blob Storage, Google Cloud Storage and SFTP come with the next release. Today, S3-compatible storage or a local or network folder.
   - title: Single sign-on
     status: Later
-    note: Users with roles (admin, operator and viewer) come with the next release.
+    note: Users with roles (admin, operator and viewer) and an audit log of who did what come with the next release.
 ---
 The roadmap is public and lives in the repository, so it changes together with the code. It lists directions, not dates. Missing something? [Open an issue on GitHub](https://github.com/lodestore/lodestore/issues).
 

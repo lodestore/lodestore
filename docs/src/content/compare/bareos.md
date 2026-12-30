@@ -9,6 +9,9 @@ sources:
   - title: "What is Bareos?"
     url: "https://docs.bareos.org/IntroductionAndTutorial/WhatIsBareos.html"
     version: "25"
+  - title: "Director Configuration"
+    url: "https://docs.bareos.org/Configuration/Director.html"
+    version: "page as of 2026-12-29"
   - title: "Storage Backends"
     url: "https://docs.bareos.org/TasksAndConcepts/StorageBackends.html"
     version: "25"
@@ -40,4 +43,5 @@ Bareos is a backup system for networks of computers, a fork of Bacula 5.2 starte
 | Platforms | Linux, Windows, macOS, FreeBSD | Linux, x86_64 and arm64 |
 | Sources | Files, plus File Daemon plugins for PostgreSQL, MariaDB, Percona XtraBackup, Microsoft SQL Server, Proxmox VE and VMware | Files and directories; PostgreSQL, MySQL and MariaDB databases dumped by the agent, with restore into a new database or over a live one from the next release ([PostgreSQL](/docs/guides/postgresql/), [MySQL and MariaDB](/docs/guides/mysql/)); PostgreSQL clusters also from physical backups with continuous WAL, restored to a moment in time, from the next release ([guide](/docs/guides/postgresql-pitr/)), other database engines by dumping them in a pre-backup hook; Proxmox VE virtual machines and containers from the next release ([virtual machines](/docs/guides/proxmox-vms/), [containers](/docs/guides/proxmox-containers/)) |
 | Backup levels | Full, differential, incremental and Always Incremental | Deduplicated snapshots |
+| Audit log | Auditing of commands sent to the Director, off by default; the Messages resource defines where the audit messages go | From the next release: a built-in log of changes, restores, downloads and refused requests, anchored in your own storage and tamper-evident [within stated limits](/docs/security/threat-model/#audit-log); `lode` verifies an export without the server ([guide](/docs/guides/audit-log/)) |
 | License | GNU AGPLv3 | Apache-2.0 |
