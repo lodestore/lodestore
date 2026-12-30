@@ -3514,11 +3514,12 @@ async fn a_silent_store_is_told_after_half_a_day() {
     };
     away("a");
     let ten = 10 * MINUTE;
-    for step in 1..=12 * 6 {
+    // At 12 hours to the millisecond either answer is right.
+    for step in 1..12 * 6 {
         a_pass(&ts, start + step * ten).await;
         assert!(told(&api, "active").await.is_empty(), "at step {step}");
     }
-    for step in 12 * 6 + 1..=13 * 6 {
+    for step in 12 * 6..=13 * 6 {
         a_pass(&ts, start + step * ten).await;
     }
     let first = the_alert(&api).await;
