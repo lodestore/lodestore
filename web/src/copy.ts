@@ -1,4 +1,5 @@
 import { agentUpdate } from "@/copy.agentUpdate";
+import { audit } from "@/copy.audit";
 import { catalog } from "@/copy.catalog";
 import { checks } from "@/copy.checks";
 import { find } from "@/copy.find";
@@ -25,6 +26,7 @@ import { users } from "@/copy.users";
 import { sentence } from "@/lib/sentence";
 
 export const copy = {
+	audit,
 	agentUpdate,
 	catalog,
 	checks,
@@ -67,6 +69,7 @@ export const copy = {
 		notifications: "Notifications",
 		users: "Users",
 		tokens: "API tokens",
+		audit: audit.title,
 		account: "Account",
 	},
 	noAccess: {

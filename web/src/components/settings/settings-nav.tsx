@@ -8,6 +8,7 @@ function activeTab(pathname: string) {
 	if (pathname.startsWith("/settings/users")) return "users";
 	if (pathname.startsWith("/settings/user")) return "user";
 	if (pathname.startsWith("/settings/tokens")) return "tokens";
+	if (pathname.startsWith("/settings/audit")) return "audit";
 	if (pathname.startsWith("/settings/notifications")) return "notifications";
 	return "repositories";
 }
@@ -64,6 +65,15 @@ export function SettingsNav() {
 				<TabsTrigger value="tokens" asChild className="after:bg-primary-strong">
 					<Link to="/settings/tokens">{copy.settingsNav.tokens}</Link>
 				</TabsTrigger>
+				{can("audit:read") && (
+					<TabsTrigger
+						value="audit"
+						asChild
+						className="after:bg-primary-strong"
+					>
+						<Link to="/settings/audit">{copy.settingsNav.audit}</Link>
+					</TabsTrigger>
+				)}
 				<TabsTrigger value="user" asChild className="after:bg-primary-strong">
 					<Link to="/settings/user">{copy.settingsNav.account}</Link>
 				</TabsTrigger>

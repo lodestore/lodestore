@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -548,4 +548,24 @@ describe("command palette: users", () => {
 			expect(within(dialog).queryAllByRole("option")).toEqual([]);
 		});
 	}
+});
+
+describe("command palette: audit log", () => {
+	beforeEach(() => mockHosts([]));
+
+	it("offers the page to an administrator only", async () => {
+		for (const [role, count] of [
+			["admin", 1],
+			["operator", 0],
+			["demo", 0],
+		] as const) {
+			useSignedIn({ role });
+			const { user, dialog } = await openPalette();
+			await user.keyboard("audit");
+			expect(
+				within(dialog).queryAllByRole("option", { name: "Audit log" }),
+			).toHaveLength(count);
+			cleanup();
+		}
+	});
 });

@@ -53,7 +53,14 @@ describe("settings tabs by role", () => {
 	for (const [role, tabs] of [
 		[
 			"admin",
-			["Repositories", "Notifications", "Users", "API tokens", "Account"],
+			[
+				"Repositories",
+				"Notifications",
+				"Users",
+				"API tokens",
+				"Audit log",
+				"Account",
+			],
 		],
 		["operator", ["Repositories", "API tokens", "Account"]],
 		["viewer", ["Repositories", "API tokens", "Account"]],
