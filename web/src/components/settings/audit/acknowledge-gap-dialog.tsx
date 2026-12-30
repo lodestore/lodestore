@@ -34,7 +34,41 @@ import { formatMoment } from "@/lib/format";
 
 const text = copy.audit.acknowledge;
 
-export const REASON_MAX = 500;
+const REASON_MAX = 500;
+
+/** Why, for the record; `missing` marks an empty one after a try to send it. */
+export function ReasonField({
+	value,
+	onChange,
+	missing,
+	helper,
+}: {
+	value: string;
+	onChange: (value: string) => void;
+	missing: boolean;
+	helper?: string;
+}) {
+	return (
+		<RowField
+			label={text.reason}
+			helper={helper}
+			error={missing ? text.reasonMissing : undefined}
+		>
+			{(a11y) => (
+				<Input
+					{...a11y}
+					name="reason"
+					required
+					maxLength={REASON_MAX}
+					autoComplete="off"
+					className="h-10"
+					value={value}
+					onChange={(event) => onChange(event.target.value)}
+				/>
+			)}
+		</RowField>
+	);
+}
 
 /** One line of what is acknowledged. */
 function Gap({
@@ -71,11 +105,13 @@ function AcknowledgeForm({
 	head,
 	onCancel,
 	onDone,
+	onDetails,
 }: {
 	data: AuditIntegrity;
 	head?: number;
 	onCancel: () => void;
 	onDone: () => void;
+	onDetails: (event: React.MouseEvent<HTMLElement>) => void;
 }) {
 	const queryClient = useQueryClient();
 	const acknowledge = useAcknowledgeAuditGap();
@@ -132,27 +168,15 @@ function AcknowledgeForm({
 					[Download, text.compare],
 				]}
 			/>
-			<RowField
-				label={text.reason}
+			<ReasonField
+				value={reason}
+				onChange={setReason}
+				missing={submitted && !reason.trim()}
 				helper={text.reasonHelp}
-				error={submitted && !reason.trim() ? text.reasonMissing : undefined}
-			>
-				{(a11y) => (
-					<Input
-						{...a11y}
-						name="reason"
-						required
-						maxLength={REASON_MAX}
-						autoComplete="off"
-						className="h-10"
-						value={reason}
-						onChange={(event) => setReason(event.target.value)}
-					/>
-				)}
-			</RowField>
+			/>
 			{error && (
 				<Alert variant="destructive" role="alert">
-					<AlertDescription>
+					<AlertDescription className="flex flex-col items-start gap-2">
 						{error.code === "integrity_changed"
 							? text.changed
 							: error.code === "repository_required"
@@ -161,6 +185,16 @@ function AcknowledgeForm({
 										error,
 										copy.errors.submit(text.failed, error.message),
 									)}
+						{error.code === "repository_required" && (
+							<Button
+								type="button"
+								variant="outline"
+								className="text-foreground"
+								onClick={onDetails}
+							>
+								{copy.audit.check.open}
+							</Button>
+						)}
 					</AlertDescription>
 				</Alert>
 			)}
@@ -188,6 +222,7 @@ export function AcknowledgeGapDialog({
 	head,
 	onCancel,
 	onDone,
+	onDetails,
 	onCloseAutoFocus,
 }: {
 	open: boolean;
@@ -195,6 +230,7 @@ export function AcknowledgeGapDialog({
 	head?: number;
 	onCancel: () => void;
 	onDone: () => void;
+	onDetails: (event: React.MouseEvent<HTMLElement>) => void;
 	onCloseAutoFocus: (event: Event) => void;
 }) {
 	return (
@@ -213,6 +249,7 @@ export function AcknowledgeGapDialog({
 					head={head}
 					onCancel={onCancel}
 					onDone={onDone}
+					onDetails={onDetails}
 				/>
 			</DialogContent>
 		</Dialog>

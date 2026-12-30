@@ -15,7 +15,7 @@ export const when = (ms: number) =>
 	sameDay(ms, Date.now()) ? text.today(formatClock(ms)) : formatMoment(ms);
 
 /** `today at 14:00` or `on Dec 26 at 14:00`, inside a sentence. */
-const atWhen = (ms: number) =>
+export const atWhen = (ms: number) =>
 	sameDay(ms, Date.now())
 		? copy.audit.gap.today(formatClock(ms))
 		: text.onAt(formatMonthDay(ms), formatClock(ms));

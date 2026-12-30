@@ -15,6 +15,7 @@ import {
 	unconfirmedText,
 	when,
 } from "@/components/settings/audit/integrity";
+import { IntegrityDialog } from "@/components/settings/audit/integrity-dialog";
 import { Alert, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -60,7 +61,7 @@ function Line({
 	return (
 		<div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm">
 			<p role="status" className="flex min-w-0 items-start gap-2">
-				<Icon aria-hidden className={`mt-0.5 size-4 shrink-0 ${tone}`} />
+				<Icon aria-hidden className={`mt-px size-4 shrink-0 ${tone}`} />
 				<span className="min-w-0 wrap-anywhere">{words}</span>
 			</p>
 			<div className="flex flex-wrap gap-2">{children}</div>
@@ -143,6 +144,17 @@ export function IntegrityLine() {
 	const line = useRef<HTMLDivElement>(null);
 	const opener = useRef<HTMLButtonElement>(null);
 	const done = useRef(false);
+	const [details, setDetails] = useState(false);
+	const detailsOpener = useRef<HTMLElement>(null);
+	const openDetails = (event: React.MouseEvent<HTMLElement>) => {
+		detailsOpener.current = event.currentTarget;
+		setDetails(true);
+	};
+	const detailsButton = (
+		<Button variant="outline" onClick={openDetails}>
+			{copy.audit.check.open}
+		</Button>
+	);
 
 	let body: React.ReactNode;
 	if (data === undefined) {
@@ -170,11 +182,16 @@ export function IntegrityLine() {
 						{text.acknowledge}
 					</Button>
 				)}
+				{detailsButton}
 			</Mismatch>
 		);
 	} else {
 		const [icon, tone, words] = lineOf(data, head);
-		body = <Line icon={icon} tone={tone} words={words} />;
+		body = (
+			<Line icon={icon} tone={tone} words={words}>
+				{detailsButton}
+			</Line>
+		);
 	}
 
 	return (
@@ -192,6 +209,7 @@ export function IntegrityLine() {
 					open={acknowledging && canAcknowledge}
 					data={data}
 					head={head}
+					onDetails={openDetails}
 					onCancel={() => setAcknowledging(false)}
 					onDone={() => {
 						done.current = true;
@@ -201,6 +219,19 @@ export function IntegrityLine() {
 						event.preventDefault();
 						const button = opener.current;
 						if (!done.current && button?.isConnected) button.focus();
+						else line.current?.focus();
+					}}
+				/>
+			)}
+			{data !== undefined && (
+				<IntegrityDialog
+					open={details}
+					data={data}
+					onOpenChange={setDetails}
+					onCloseAutoFocus={(event) => {
+						event.preventDefault();
+						const button = detailsOpener.current;
+						if (button?.isConnected) button.focus();
 						else line.current?.focus();
 					}}
 				/>

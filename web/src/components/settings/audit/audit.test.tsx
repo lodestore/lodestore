@@ -856,6 +856,509 @@ describe("expanded record", () => {
 	});
 });
 
+describe("check details", () => {
+	const user = () => userEvent.setup();
+
+	/** The page with the details open. */
+	async function details(over: Partial<AuditIntegrity> = {}) {
+		const click = user();
+		const app = await checked(over);
+		await click.click(
+			within(line()).getByRole("button", { name: "Check details" }),
+		);
+		const box = await screen.findByRole("dialog", { name: "Integrity check" });
+		return { ...app, user: click, box };
+	}
+	const row = (box: HTMLElement, name: string) =>
+		box.querySelector(`[data-store="r-${name}"]`) as HTMLElement;
+	const one = (over: Parameters<typeof auditStore>[1]) =>
+		details({
+			outcome: "unconfirmed",
+			reasons: ["unreachable"],
+			stores: [auditStore("s3-main", over)],
+		});
+
+	it("words the approved frame and returns the focus", async () => {
+		const { user, box } = await details({
+			stores: [
+				auditStore("s3-main"),
+				auditStore("minio-office", { object_lock: "off" }),
+				auditStore("nas-folder", {
+					state: "unreachable",
+					since: at(26, "09:00"),
+				}),
+			],
+		});
+
+		expect(box).toHaveTextContent(
+			"Checked today, 03:00. 18,190 records, no mismatch.",
+		);
+		expect(row(box, "s3-main")).toHaveTextContent(
+			"Last anchor today, 14:00. Object Lock on: anchors can't be deleted.",
+		);
+		expect(row(box, "minio-office")).toHaveTextContent(
+			"Object Lock off: whoever controls the bucket can delete anchors.",
+		);
+		expect(row(box, "nas-folder")).toHaveTextContent(
+			"Not read since Dec 26, 09:00.",
+		);
+		expect(box).toHaveTextContent(
+			"Records written after the last anchor could be removed without a trace.",
+		);
+		expect(within(row(box, "s3-main")).queryByRole("button")).toBeNull();
+
+		await user.click(within(box).getByRole("button", { name: "Close" }));
+		await waitFor(() =>
+			expect(
+				within(line()).getByRole("button", { name: "Check details" }),
+			).toHaveFocus(),
+		);
+	});
+
+	it("says up to an hour only while every repository confirms", async () => {
+		const { box } = await details();
+		expect(box).toHaveTextContent(
+			"after the last anchor, up to an hour, could be removed",
+		);
+	});
+
+	it.each<[string, Parameters<typeof auditStore>[1], string]>([
+		["unreachable", { state: "unreachable" }, "Not read."],
+		["partial", { state: "partial" }, "Some anchors could not be read."],
+		["crowded", { state: "crowded" }, "Too many objects under locks/."],
+		[
+			"behind",
+			{ state: "behind" },
+			"Last anchor today, 14:00, newer records have none.",
+		],
+		[
+			"newer_version",
+			{ state: "newer_version" },
+			"The anchors were made by a newer Lodestore.",
+		],
+		["no_anchors", { state: "no_anchors" }, "No anchor has been written yet."],
+		["a state nobody knows", { state: "frozen" }, "Not confirmed."],
+		["no check yet", { state: null }, "Not checked yet."],
+		[
+			"unsupported versions",
+			{ versions: "unsupported" },
+			"This storage can't list earlier versions: a deleted anchor may leave no trace.",
+		],
+		[
+			"refused versions",
+			{ versions: "refused" },
+			"Versions could not be listed.",
+		],
+		[
+			"versions nobody knows",
+			{ versions: "partly" },
+			"Versions could not be listed.",
+		],
+		[
+			"one deleted anchor",
+			{ hidden: 1 },
+			"1 anchor was deleted from this storage. Its earlier versions still confirm the log.",
+		],
+		[
+			"deleted anchors",
+			{ hidden: 3 },
+			"3 anchors were deleted from this storage.",
+		],
+		[
+			"strangers that slow a listing",
+			{ state: "partial", strangers: 40 },
+			"40 other files under locks/ slow the check down. Remove them by hand.",
+		],
+	])("warns of %s", async (name, over, words) => {
+		const { box } = await one(over);
+		const store = row(box, "s3-main");
+		expect(store).toHaveTextContent(words);
+		// Neutral only before the first check.
+		expect(store.querySelector(".text-success")).toBeNull();
+		expect(store.querySelector(".text-warning") !== null).toBe(
+			name !== "no check yet",
+		);
+	});
+
+	it.each<[string, Parameters<typeof auditStore>[1]]>([
+		["a confirmed repository", { strangers: 5 }],
+		["a partial one with none", { state: "partial", strangers: 0 }],
+	])("says nothing of other files of %s", async (_, over) => {
+		const { box } = await one(over);
+		expect(box).not.toHaveTextContent("slow the check down");
+		expect(box).not.toHaveTextContent("deleted from this storage");
+	});
+
+	it("never claims Object Lock of an unknown repository", async () => {
+		const { box } = await one({ object_lock: "unknown" });
+		expect(box).toHaveTextContent("Object Lock state unknown.");
+		expect(box).not.toHaveTextContent("Object Lock on");
+	});
+
+	const changed = { state: "store_changed", old_address: "s3://old/a" };
+
+	it.each<[string, Parameters<typeof auditStore>[1], string[], string]>([
+		[
+			"moved",
+			{ change: "moved", address: "s3://new/a", can_accept: true },
+			["Was: s3://old/a", "Now: s3://new/a"],
+			"Accept this address,Stop using it",
+		],
+		[
+			"moved with the address unchanged",
+			{ change: "moved", address: "s3://old/a", can_accept: true },
+			["The settings of this repository changed.", "Now: s3://old/a"],
+			"Accept this address,Stop using it",
+		],
+		[
+			"a foreign key",
+			{ change: "key", old_address: null, can_accept: false },
+			["Another key or other contents at the same address"],
+			"Stop using it",
+		],
+		[
+			"other contents",
+			{ change: "contents", old_address: null, can_accept: true },
+			["Another key or other contents at the same address"],
+			"Accept this address,Stop using it",
+		],
+		[
+			"another key at another address",
+			{ change: "key", address: "s3://new/a" },
+			["Another key or other contents", "Was: s3://old/a", "Now: s3://new/a"],
+			"Stop using it",
+		],
+		[
+			"added outside",
+			{ change: "unknown", old_address: null, address: "s3://x" },
+			["Now: s3://x", "Added outside Lodestore"],
+			"Stop using it",
+		],
+		[
+			"a lost list",
+			{ change: "lost", old_address: null, address: "s3://x" },
+			["Now: s3://x", "the server lost its list of repositories"],
+			"Stop using it",
+		],
+		[
+			"no longer connected",
+			{ change: "missing", old_address: null },
+			["No longer connected"],
+			"Stop using it",
+		],
+		[
+			"a change nobody knows",
+			{ change: "renamed", old_address: null },
+			["This repository is not the one the log knows."],
+			"Stop using it",
+		],
+	])("shows a repository that changed: %s", async (_, over, words, offers) => {
+		const { box } = await one({ ...changed, ...over });
+		const store = row(box, "s3-main");
+		for (const part of words) expect(store).toHaveTextContent(part);
+		expect(
+			within(store)
+				.getAllByRole("button")
+				.map((b) => b.textContent)
+				.join(),
+		).toBe(offers);
+		if (over?.old_address === null) {
+			expect(store).not.toHaveTextContent("Was:");
+		}
+	});
+
+	it("offers to stop using a repository that is silent, and to use one again", async () => {
+		const { box } = await details({
+			stores: [
+				auditStore("s3-main", { state: "crowded" }),
+				auditStore("nas-folder", {
+					state: "not_used",
+					decision: {
+						accepted: false,
+						name: "olena.k",
+						at: at(27, "10:00"),
+						reason: "Retired.",
+					},
+				}),
+			],
+		});
+		expect(within(row(box, "s3-main")).getByRole("button").textContent).toBe(
+			"Stop using it",
+		);
+		const unused = row(box, "nas-folder");
+		expect(unused).toHaveTextContent(
+			"Not used for the audit log since Dec 27, 10:00, olena.k. Reason: Retired.",
+		);
+		expect(unused.querySelector(".text-success, .text-warning")).toBeNull();
+		expect(within(unused).getByRole("button").textContent).toBe("Use again");
+	});
+
+	it("lists the acknowledged gaps with who and why", async () => {
+		const { box } = await details({
+			outcome: "acknowledged",
+			acknowledged: [
+				{
+					problem: "p-1",
+					kind: "missing",
+					from: 17951,
+					to: 18204,
+					name: "olena.k",
+					at: at(28, "15:18"),
+					reason: "Restored the database",
+				},
+			],
+		});
+		expect(box).toHaveTextContent("254 records are missing");
+		expect(box).toHaveTextContent(
+			"Acknowledged by olena.k today at 15:18. Restored the database",
+		);
+	});
+
+	it("checks now, asks until the check ends and shows its result", async () => {
+		const { user, box, answer } = await details();
+		let asked = 0;
+		server.use(
+			http.post("/api/v1/audit/integrity/check", () => {
+				asked += 1;
+				answer.now = integrity({ running: true });
+				return new HttpResponse(null, { status: 202 });
+			}),
+		);
+		await user.click(within(box).getByRole("button", { name: "Check now" }));
+		await waitFor(() =>
+			expect(
+				within(box).getByRole("button", { name: /Checking…/ }),
+			).toBeDisabled(),
+		);
+		answer.now = integrity({ records: 18200 });
+		await waitFor(
+			() => expect(box).toHaveTextContent("18,200 records, no mismatch."),
+			{ timeout: 4000 },
+		);
+		expect(
+			within(box).getByRole("button", { name: "Check now" }),
+		).toBeEnabled();
+		expect(asked).toBe(1);
+	});
+
+	it("shows why a check did not start", async () => {
+		const { user, box } = await details();
+		server.use(
+			http.post("/api/v1/audit/integrity/check", () =>
+				auditRefusal("audit.check"),
+			),
+		);
+		await user.click(within(box).getByRole("button", { name: "Check now" }));
+		expect(await within(box).findByRole("alert")).toHaveTextContent(
+			"Check not started",
+		);
+	});
+
+	const movedStore = auditStore("s3-main", {
+		...changed,
+		change: "moved",
+		address: "s3://new/a",
+		can_accept: true,
+		place: "place-1",
+	});
+
+	/** The details of a moved repository, with what the decision is answered. */
+	async function deciding(
+		reply: (all: unknown[]) => Response,
+		store = movedStore,
+		button = "Accept this address",
+	) {
+		const app = await details({
+			outcome: "unconfirmed",
+			reasons: ["store_changed"],
+			stores: [store],
+		});
+		const sent: unknown[] = [];
+		server.use(
+			http.post("/api/v1/audit/integrity/stores", async ({ request }) => {
+				sent.push(await request.json());
+				return reply(sent);
+			}),
+			http.post(
+				"/api/v1/auth/step-up",
+				() => new HttpResponse(null, { status: 204 }),
+			),
+		);
+		await app.user.click(within(app.box).getByRole("button", { name: button }));
+		const decision = await screen.findByRole("dialog", {
+			name: /for the audit log|Accept the new/,
+		});
+		return { ...app, sent, decision };
+	}
+	const confirmed = integrity({ stores: [auditStore("s3-main")] });
+
+	it("accepts a new address with a reason and an old password", async () => {
+		const { user, sent, decision, box } = await deciding((all) =>
+			all.length === 1
+				? apiError(403, "step_up_required", "password required")
+				: HttpResponse.json(confirmed),
+		);
+		expect(decision).toHaveAccessibleName("Accept the new address of s3-main?");
+		expect(decision).toHaveTextContent(
+			"The audit log will trust anchors from the new address.",
+		);
+		expect(decision).toHaveTextContent("Was: s3://old/a");
+		expect(decision).toHaveTextContent("Now: s3://new/a");
+		expect(decision).toHaveTextContent(
+			"If you did not move this repository, someone changed the server database. Do not accept it.",
+		);
+		const accept = within(decision).getByRole("button", {
+			name: "Accept address",
+		});
+		await user.click(accept);
+		expect(within(decision).getByText("Enter a reason.")).toBeInTheDocument();
+		const reason = within(decision).getByRole("textbox", { name: "Reason" });
+		expect(reason).toHaveAttribute("maxLength", "500");
+		await user.type(reason, "Moved the bucket");
+		await user.click(accept);
+		const password = await screen.findByRole("dialog", {
+			name: "Confirm your password",
+		});
+		await user.type(within(password).getByLabelText("Password"), "secret");
+		await user.click(within(password).getByRole("button", { name: "Confirm" }));
+
+		await waitFor(() => expect(decision).not.toBeInTheDocument());
+		const body = {
+			store: "r-s3-main",
+			use: true,
+			reason: "Moved the bucket",
+			place: "place-1",
+		};
+		expect(sent).toEqual([body, body]);
+		expect(box).toHaveTextContent("Object Lock on");
+		await waitFor(() => expect(row(box, "s3-main")).toHaveFocus());
+	});
+
+	it("shows the new address after a 409 and keeps the reason", async () => {
+		const later = integrity({
+			outcome: "unconfirmed",
+			reasons: ["store_changed"],
+			stores: [{ ...movedStore, address: "s3://newer/a", place: "place-2" }],
+		});
+		let change = () => {};
+		const { user, decision, answer, sent } = await deciding(() => {
+			change();
+			return apiError(409, "integrity_changed", "changed");
+		});
+		change = () => {
+			answer.now = later;
+		};
+		await user.type(within(decision).getByRole("textbox"), "Moved");
+		await user.click(
+			within(decision).getByRole("button", { name: "Accept address" }),
+		);
+		await within(decision).findByText(
+			"The repository changed again. Look at the address once more.",
+		);
+		await waitFor(() =>
+			expect(decision).toHaveTextContent("Now: s3://newer/a"),
+		);
+		expect(within(decision).getByRole("textbox")).toHaveValue("Moved");
+		await user.click(
+			within(decision).getByRole("button", { name: "Accept address" }),
+		);
+		await waitFor(() => expect(sent).toHaveLength(2));
+		expect(sent[1]).toMatchObject({ place: "place-2" });
+	});
+
+	it("takes the offer back when the repository can no longer be accepted", async () => {
+		let change = () => {};
+		const { user, decision, answer } = await deciding(() => {
+			change();
+			return apiError(409, "integrity_changed", "changed");
+		});
+		change = () => {
+			answer.now = integrity({
+				outcome: "unconfirmed",
+				reasons: ["store_changed"],
+				stores: [{ ...movedStore, change: "key", can_accept: false }],
+			});
+		};
+		await user.type(within(decision).getByRole("textbox"), "Moved");
+		await user.click(
+			within(decision).getByRole("button", { name: "Accept address" }),
+		);
+		await waitFor(() =>
+			expect(
+				within(decision).queryByRole("button", { name: "Accept address" }),
+			).toBeNull(),
+		);
+	});
+
+	it("shows why a repository did not open, with the reason in place", async () => {
+		const { user, decision } = await deciding(() =>
+			apiError(
+				422,
+				"repository_unavailable",
+				"The repository can't be opened with its key.",
+			),
+		);
+		await user.type(within(decision).getByRole("textbox"), "Moved");
+		await user.click(
+			within(decision).getByRole("button", { name: "Accept address" }),
+		);
+		expect(await within(decision).findByText(/can't be opened/)).toBeVisible();
+		expect(within(decision).getByRole("textbox")).toHaveValue("Moved");
+	});
+
+	it.each([
+		[
+			"Stop using it",
+			"Stop using s3-main for the audit log?",
+			"No new anchors go there and checks no longer wait for it. Existing anchors stay. Backups are not affected.",
+			movedStore,
+			false,
+		],
+		[
+			"Use again",
+			"Use s3-main for the audit log again?",
+			"The server writes an anchor there and checks it again.",
+			auditStore("s3-main", { state: "not_used" }),
+			true,
+		],
+	])("decides: %s", async (button, title, consequence, store, use) => {
+		const { user, sent, decision } = await deciding(
+			() => HttpResponse.json(confirmed),
+			store,
+			button,
+		);
+		expect(decision).toHaveAccessibleName(title);
+		expect(decision).toHaveTextContent(consequence);
+		await user.type(within(decision).getByRole("textbox"), "Because");
+		await user.click(within(decision).getByRole("button", { name: button }));
+		await waitFor(() => expect(decision).not.toBeInTheDocument());
+		expect(sent).toMatchObject([{ use, reason: "Because" }]);
+	});
+
+	it("opens from a gap that cannot be acknowledged without a repository", async () => {
+		const click = user();
+		await checked(gap(), [record(17950)]);
+		server.use(
+			http.post("/api/v1/audit/integrity/acknowledge", () =>
+				apiError(409, "repository_required", "Connect a repository first."),
+			),
+		);
+		await click.click(screen.getByRole("button", { name: "Acknowledge gap" }));
+		const box = await screen.findByRole("dialog");
+		await click.type(within(box).getByRole("textbox"), "Restored");
+		await click.click(
+			within(box).getByRole("button", { name: "Acknowledge gap" }),
+		);
+		await click.click(
+			await within(box).findByRole("button", { name: "Check details" }),
+		);
+		const top = await screen.findByRole("dialog", { name: "Integrity check" });
+		await click.click(within(top).getByRole("button", { name: "Close" }));
+		await waitFor(() => expect(top).not.toBeInTheDocument());
+		expect(within(box).getByRole("textbox")).toHaveValue("Restored");
+	});
+});
+
 describe("an opened acknowledgement", () => {
 	it("says its reason once", async () => {
 		const reason = "Restored the database after a disk failure";
@@ -1376,7 +1879,7 @@ describe("acknowledge a gap", () => {
 	it("names every gap, sends what is shown, and does not reopen for the rest", async () => {
 		const rest = integrity(
 			gap({
-				problems: [problem({ id: "p-3", kind: "changed", from: 5, to: 5 })],
+				problems: [problem({ id: "p-rest", kind: "changed", from: 5, to: 5 })],
 			}),
 		);
 		const { user, box, sent, answer } = await start(

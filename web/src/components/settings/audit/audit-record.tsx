@@ -113,7 +113,7 @@ function ObjectName({
 	return <span className="font-semibold wrap-anywhere">{name}</span>;
 }
 
-const has = <T extends object>(
+export const has = <T extends object>(
 	catalog: T,
 	key: string,
 ): key is keyof T & string => Object.hasOwn(catalog, key);
