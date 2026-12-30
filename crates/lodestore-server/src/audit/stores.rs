@@ -601,7 +601,7 @@ pub struct Stores {
     /// whether the memory has moved on since.
     writer: Arc<tokio::sync::Mutex<(Option<Sealed>, bool)>>,
     current: Arc<RwLock<Arc<Memory>>>,
-    /// What a change being committed adds: its row may be seen before the
+    /// Repositories being connected: the row of one may be seen before the
     /// memory is published.
     coming: Arc<RwLock<BTreeSet<String>>>,
 }
@@ -615,16 +615,21 @@ impl Stores {
         let coming = self.coming.read();
         coming.unwrap_or_else(PoisonError::into_inner).clone()
     }
-
-    fn announce(&self, memory: &Memory) -> Coming<'_> {
-        *self.coming.write().unwrap_or_else(PoisonError::into_inner) =
-            memory.stores.keys().cloned().collect();
-        Coming(self)
-    }
 }
 
-/// Withdraws what was announced, also when the commit fails or is abandoned.
-struct Coming<'a>(&'a Stores);
+/// Says that the server itself is connecting a repository, until dropped: also
+/// when the commit fails or is abandoned.
+pub(crate) struct Coming<'a>(&'a Stores, String);
+
+pub(crate) fn announce<'a>(state: &'a AppState, id: &str) -> Coming<'a> {
+    let stores = &state.audit.stores;
+    let mut coming = stores
+        .coming
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    coming.insert(id.to_string());
+    Coming(stores, id.to_string())
+}
 
 impl Drop for Coming<'_> {
     fn drop(&mut self) {
@@ -633,7 +638,7 @@ impl Drop for Coming<'_> {
             .coming
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        coming.clear();
+        coming.remove(&self.1);
     }
 }
 
@@ -678,7 +683,6 @@ impl Change {
     ) -> anyhow::Result<()> {
         let sealed = seal(state, &self.memory)?;
         upsert(&mut *tx, &sealed).await?;
-        let _coming = state.audit.stores.announce(&self.memory);
         if let Err(error) = tx.commit().await
             // The commit may have happened all the same.
             && read_row(state).await? != Some(sealed.clone())

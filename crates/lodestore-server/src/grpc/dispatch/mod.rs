@@ -206,7 +206,8 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
             continue;
         }
         // Asked once: an agent that leaves during the pass is not one that lacks a capability.
-        let Some(caps) = state.registry.capabilities(&host_id) else {
+        // Only the session that answered gets the job.
+        let Some((session, caps)) = state.registry.capabilities(&host_id) else {
             continue;
         };
         let supports = |cap: &str| caps.iter().any(|c| c == cap);
@@ -504,8 +505,9 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 continue;
             }
         }
-        let sent = state.registry.send(
+        let sent = state.registry.send_to(
             &host_id,
+            session,
             server_message(ServerBody::JobAssign(JobAssign {
                 job_id: job_id.clone(),
                 spec,
