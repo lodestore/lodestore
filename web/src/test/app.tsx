@@ -35,6 +35,19 @@ export function apiError(status: number, code: string, message: string) {
 	return HttpResponse.json({ code, message }, { status });
 }
 
+export const DISK_FULL =
+	"The server could not write this action to the audit log: the database disk is full. Free up space, then try again.";
+export const NOT_RECORDED =
+	"The server could not write this action to the audit log. Check the server log, then try again. Scheduled backups continue.";
+
+/** The 503 of an action the server could not record. */
+export function auditRefusal(action: string, message = NOT_RECORDED) {
+	return HttpResponse.json(
+		{ code: "audit_unavailable", action, message },
+		{ status: 503 },
+	);
+}
+
 const viewerScopes = [
 	"hosts:read",
 	"policies:read",

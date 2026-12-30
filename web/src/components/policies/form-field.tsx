@@ -13,12 +13,18 @@ export function problemsByPath(problems: Problem[]): FieldProblems {
 	return out;
 }
 
-export function ErrorText({ id, message }: { id: string; message?: string }) {
+export function ErrorText({
+	id,
+	message,
+}: {
+	id: string;
+	message?: React.ReactNode;
+}) {
 	if (!message) return null;
 	return (
 		<p id={id} className="flex items-start gap-1 text-xs text-destructive">
 			<CircleAlert aria-hidden className="mt-1 size-3 shrink-0" />
-			{message}
+			<span>{message}</span>
 		</p>
 	);
 }
@@ -31,7 +37,7 @@ export function RowField({
 	children,
 }: {
 	label: string;
-	error?: string;
+	error?: React.ReactNode;
 	helper?: string;
 	className?: string;
 	children: (props: {

@@ -1,9 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { toast } from "sonner";
 import { setCsrfToken } from "@/api/fetcher";
 import { useLogout } from "@/api/gen/endpoints";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { isSignedOut, sessionQuery } from "@/lib/session";
 
 export function useSignOut() {
@@ -27,7 +27,7 @@ export function useSignOut() {
 			onError: (e) =>
 				isSignedOut(e)
 					? finish()
-					: toast.error(copy.errors.submit("sign out", e.message)),
+					: toastFailure(e, copy.errors.submit("sign out", e.message)),
 		});
 	};
 }
