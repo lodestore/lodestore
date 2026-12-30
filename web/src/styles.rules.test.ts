@@ -178,17 +178,6 @@ const SHOWN_BY: Record<string, string> = {
 
 // Not converted to failure() yet.
 const PENDING = new Set([
-	"web/src/routes/_app/settings/users/index.tsx",
-	"web/src/components/settings/create-token-dialog.tsx",
-	"web/src/components/settings/revoke-token-dialog.tsx",
-	"web/src/components/settings/notifications/channel-form.tsx",
-	"web/src/components/settings/notifications/channels-table.tsx",
-	"web/src/components/settings/notifications/delete-channel-dialog.tsx",
-	"web/src/components/settings/notifications/thresholds-card.tsx",
-	"web/src/components/settings/user/user-cards.tsx",
-	"web/src/components/settings/users/change-role-dialog.tsx",
-	"web/src/components/settings/users/invite-user-dialog.tsx",
-	"web/src/components/settings/users/user-action-dialogs.tsx",
 	"web/src/components/add-host-panel.tsx",
 	"web/src/components/hosts/agent-update/use-rollout.ts",
 	"web/src/components/hosts/edit-labels-dialog.tsx",

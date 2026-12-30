@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { holds, sessionQuery } from "@/lib/session";
 import type { ShownLink } from "./user-link-view";
 
@@ -236,7 +237,10 @@ export function UserActionDialog({
 				{run.isError && !blocked && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							{copy.errors.submit(view.action, run.error.message)}
+							{failure(
+								run.error,
+								copy.errors.submit(view.action, run.error.message),
+							)}
 						</AlertDescription>
 					</Alert>
 				)}

@@ -60,6 +60,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import { KindLabel } from "./channels-table";
 
@@ -341,7 +342,7 @@ export function AlertTypeChecklist({
 	);
 }
 
-export type TestOutcome = { ok: boolean; message: string };
+export type TestOutcome = { ok: boolean; message: string; error?: unknown };
 
 export function SendTestResult({ outcome }: { outcome?: TestOutcome }) {
 	if (!outcome) return null;
@@ -357,7 +358,7 @@ export function SendTestResult({ outcome }: { outcome?: TestOutcome }) {
 				<CircleX aria-hidden />
 			)}
 			<AlertDescription>
-				<TextWithPaths text={outcome.message} />
+				{failure(outcome.error, <TextWithPaths text={outcome.message} />)}
 			</AlertDescription>
 		</Alert>
 	);
@@ -680,7 +681,11 @@ export function ChannelForm({ channel }: { channel?: ChannelDto }) {
 			? { ok: true, message: text.test.sent(testedDestination) }
 			: { ok: false, message: text.test.failed(test.data.message) }
 		: test.isError && test.error.status !== 422
-			? { ok: false, message: text.test.failed(test.error.message) }
+			? {
+					ok: false,
+					message: text.test.failed(test.error.message),
+					error: test.error,
+				}
 			: undefined;
 
 	return (
@@ -780,7 +785,10 @@ export function ChannelForm({ channel }: { channel?: ChannelDto }) {
 			{saving.isError && (
 				<Alert variant="destructive" role="alert">
 					<AlertDescription>
-						<TextWithPaths text={form.saveFailed(saving.error.message)} />
+						{failure(
+							saving.error,
+							<TextWithPaths text={form.saveFailed(saving.error.message)} />,
+						)}
 					</AlertDescription>
 				</Alert>
 			)}
@@ -816,7 +824,11 @@ export function ConfigChannelView({ channel }: { channel: ChannelDto }) {
 				}
 			: { ok: false, message: text.test.failed(test.data.message) }
 		: test.isError
-			? { ok: false, message: text.test.failed(test.error.message) }
+			? {
+					ok: false,
+					message: text.test.failed(test.error.message),
+					error: test.error,
+				}
 			: undefined;
 
 	return (

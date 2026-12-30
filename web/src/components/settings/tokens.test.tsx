@@ -3,7 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import type { ApiTokenItem } from "@/api/gen/model";
-import { renderApp, roleScopes, useSignedIn } from "@/test/app";
+import {
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	roleScopes,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 const DAY = 86_400_000;
@@ -802,5 +808,56 @@ describe("API tokens: create within the role", () => {
 	it("offers an administrator all 20 scopes", async () => {
 		const { scopes } = await offered("admin");
 		expect(scopes).toHaveLength(20);
+	});
+});
+
+describe("API tokens: an audit refusal", () => {
+	it("keeps what was typed for a new token", async () => {
+		mockTokens([]);
+		server.use(http.post("/api/v1/tokens", () => auditRefusal("token.create")));
+		const user = userEvent.setup();
+		await openTokens();
+		await user.click(createButton());
+		const dialog = await screen.findByRole("dialog", {
+			name: "Create API token",
+		});
+		await user.type(within(dialog).getByLabelText("Name"), "ci");
+		await user.click(
+			within(dialog).getByRole("checkbox", { name: "policies:read" }),
+		);
+		await user.click(
+			within(dialog).getByRole("button", { name: "Create token" }),
+		);
+
+		expect(
+			await within(dialog).findByText("Token not created"),
+		).toBeInTheDocument();
+		expect(within(dialog).getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(within(dialog).getByLabelText("Name")).toHaveValue("ci");
+	});
+
+	it("is shown when revoking", async () => {
+		mockTokens([makeToken("ci")]);
+		server.use(
+			http.post("/api/v1/tokens/:id/revoke", () =>
+				auditRefusal("token.revoke"),
+			),
+		);
+		const user = userEvent.setup();
+		await openTokens();
+		await user.click(
+			await screen.findByRole("button", { name: "Actions for ci" }),
+		);
+		await user.click(
+			await screen.findByRole("menuitem", { name: "Revoke token" }),
+		);
+		const dialog = await screen.findByRole("alertdialog");
+		await user.click(
+			within(dialog).getByRole("button", { name: "Revoke token" }),
+		);
+
+		expect(
+			await within(dialog).findByText("Token not revoked"),
+		).toBeInTheDocument();
 	});
 });

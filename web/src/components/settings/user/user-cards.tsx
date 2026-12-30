@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { ApiError, notifyUnauthorized } from "@/api/fetcher";
 import {
@@ -27,6 +27,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal } from "@/lib/failure";
 import { sessionQuery } from "@/lib/session";
 
 const TOAST_MS = 4000;
@@ -136,7 +137,10 @@ export function EmailCard() {
 					{update.isError && (
 						<Alert variant="destructive" role="alert">
 							<AlertDescription>
-								{copy.errors.submit(account.saveAction, update.error.message)}
+								{failure(
+									update.error,
+									copy.errors.submit(account.saveAction, update.error.message),
+								)}
 							</AlertDescription>
 						</Alert>
 					)}
@@ -181,7 +185,7 @@ export function PasswordCard() {
 	const [wrong, setWrong] = useState(false);
 	const [tooShort, setTooShort] = useState(false);
 	const [mismatch, setMismatch] = useState(false);
-	const [failure, setFailure] = useState<string>();
+	const [problem, setProblem] = useState<ReactNode>();
 	const filled = current !== "" && next !== "" && confirm !== "";
 
 	function onSubmit(event: FormEvent) {
@@ -192,7 +196,7 @@ export function PasswordCard() {
 		setTooShort(short);
 		setMismatch(!short && different);
 		setWrong(false);
-		setFailure(undefined);
+		setProblem(undefined);
 		if (short || different) return;
 		change.mutate(
 			{
@@ -218,11 +222,17 @@ export function PasswordCard() {
 					} else if (e instanceof ApiError && e.code === "weak_password") {
 						setTooShort(true);
 					} else if (e instanceof ApiError && e.status === 429) {
-						setFailure(copy.login.rateLimited(e.retryAfter ?? 60));
-					} else if (e instanceof ApiError && e.status === 503) {
-						setFailure(copy.login.busy(e.retryAfter ?? 5));
+						setProblem(copy.login.rateLimited(e.retryAfter ?? 60));
+					} else if (
+						e instanceof ApiError &&
+						e.status === 503 &&
+						!isAuditRefusal(e)
+					) {
+						setProblem(copy.login.busy(e.retryAfter ?? 5));
 					} else {
-						setFailure(copy.errors.submit(password.action, e.message));
+						setProblem(
+							failure(e, copy.errors.submit(password.action, e.message)),
+						);
 					}
 				},
 			},
@@ -301,9 +311,9 @@ export function PasswordCard() {
 							</Label>
 						</div>
 					)}
-					{failure && (
+					{problem && (
 						<Alert variant="destructive" role="alert">
-							<AlertDescription>{failure}</AlertDescription>
+							<AlertDescription>{problem}</AlertDescription>
 						</Alert>
 					)}
 				</CardContent>

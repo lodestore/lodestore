@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { RoleOptions } from "./role-options";
 import {
 	Consequences,
@@ -103,7 +104,10 @@ export function ChangeRoleDialog({
 					{change.isError && !blocked && (
 						<Alert variant="destructive" role="alert">
 							<AlertDescription>
-								{copy.errors.submit(text.action, change.error.message)}
+								{failure(
+									change.error,
+									copy.errors.submit(text.action, change.error.message),
+								)}
 							</AlertDescription>
 						</Alert>
 					)}

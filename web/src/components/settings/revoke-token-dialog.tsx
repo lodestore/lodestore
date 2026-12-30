@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 
 const text = copy.tokens.revoke;
 const TOAST_MS = 4000;
@@ -69,7 +70,10 @@ export function RevokeTokenDialog({
 				{revoke.isError && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							{copy.errors.submit(text.action, revoke.error.message)}
+							{failure(
+								revoke.error,
+								copy.errors.submit(text.action, revoke.error.message),
+							)}
 						</AlertDescription>
 					</Alert>
 				)}

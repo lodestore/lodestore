@@ -2,7 +2,13 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 async function openUser() {
@@ -406,5 +412,24 @@ describe("user: password revokes tokens", () => {
 		await user.click(changeButton());
 		await waitFor(() => expect(calls.changed).toHaveLength(1));
 		expect(calls.changed[0]).toMatchObject({ revoke_tokens: false });
+	});
+});
+
+describe("user: an audit refusal", () => {
+	it("is not mistaken for a busy server", async () => {
+		mockAccount();
+		mockPassword(() => auditRefusal("account.change_password"));
+		const user = userEvent.setup();
+		await openUser();
+		await fill(user, [
+			"old-password",
+			"a-long-enough-password",
+			"a-long-enough-password",
+		]);
+		await user.click(changeButton());
+		expect((await screen.findByRole("alert")).textContent).toBe(
+			`Password not changed${NOT_RECORDED}`,
+		);
+		expect(newField()).toHaveValue("a-long-enough-password");
 	});
 });
