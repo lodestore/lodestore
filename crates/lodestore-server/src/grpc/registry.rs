@@ -36,7 +36,8 @@ struct Entry {
     last_seen: Instant,
     tx: mpsc::Sender<ServerMessage>,
     cancel: CancellationToken,
-    capabilities: Vec<String>,
+    /// None until the session has announced them.
+    capabilities: Option<Vec<String>>,
     peer: Option<IpAddr>,
 }
 
@@ -215,7 +216,7 @@ impl Registry {
             last_seen: Instant::now(),
             tx,
             cancel: cancel.clone(),
-            capabilities: Vec::new(),
+            capabilities: None,
             peer,
         };
         if let Some(old) = inner.sessions.insert(agent_id.to_string(), entry) {
@@ -327,14 +328,23 @@ impl Registry {
 
     pub fn set_capabilities(&self, agent_id: &str, caps: Vec<String>) {
         if let Some(e) = self.lock().sessions.get_mut(agent_id) {
-            e.capabilities = caps;
+            e.capabilities = Some(caps);
         }
     }
 
     pub fn supports(&self, agent_id: &str, cap: &str) -> bool {
-        self.lock().sessions.get(agent_id).is_some_and(|e| {
-            e.last_seen.elapsed() < ONLINE_WINDOW && e.capabilities.iter().any(|c| c == cap)
-        })
+        self.capabilities(agent_id)
+            .is_some_and(|caps| caps.iter().any(|c| c == cap))
+    }
+
+    /// `None` for an agent that is not online or has not announced them yet:
+    /// that says nothing about what it can do.
+    pub fn capabilities(&self, agent_id: &str) -> Option<Vec<String>> {
+        let inner = self.lock();
+        let session = inner.sessions.get(agent_id)?;
+        (session.last_seen.elapsed() < ONLINE_WINDOW)
+            .then(|| session.capabilities.clone())
+            .flatten()
     }
 
     /// `None` while another image plan of the job holds the slot.
@@ -571,6 +581,23 @@ mod tests {
         let found = conflict(&registry, "a1").expect("a live session was replaced from elsewhere");
         assert_eq!(found.ip, ip("10.0.0.8"));
         assert_eq!(found.previous_ip, ip("10.0.0.7"));
+    }
+
+    #[test]
+    fn capabilities_of_an_absent_session_are_unknown() {
+        let registry = Registry::default();
+        assert_eq!(registry.capabilities("a1"), None);
+        let first = registry.register("a1", "r1", None);
+        assert_eq!(registry.capabilities("a1"), None);
+        registry.set_capabilities("a1", vec![]);
+        assert_eq!(registry.capabilities("a1"), Some(vec![]));
+        registry.set_capabilities("a1", vec!["gc".into()]);
+        assert!(registry.supports("a1", "gc"));
+        // The session that replaces it has not said anything yet.
+        let second = registry.register("a1", "r1", None);
+        assert_eq!(registry.capabilities("a1"), None);
+        drop((first, second));
+        assert_eq!(registry.capabilities("a1"), None);
     }
 
     #[test]

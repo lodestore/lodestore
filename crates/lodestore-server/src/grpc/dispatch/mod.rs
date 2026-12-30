@@ -202,12 +202,14 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
     for row in rows {
         let job_id: String = row.try_get("id")?;
         let host_id: String = row.try_get("host_id")?;
-        if !seen.insert(host_id.clone())
-            || !state.registry.is_online(&host_id)
-            || !state.registry.live.is_ready(&host_id)
-        {
+        if !seen.insert(host_id.clone()) || !state.registry.live.is_ready(&host_id) {
             continue;
         }
+        // Asked once: an agent that leaves during the pass is not one that lacks a capability.
+        let Some(caps) = state.registry.capabilities(&host_id) else {
+            continue;
+        };
+        let supports = |cap: &str| caps.iter().any(|c| c == cap);
         let kind: String = row.try_get("kind")?;
         let raw: Vec<u8> = row.try_get("spec")?;
         let mut author_role = None;
@@ -223,7 +225,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                     continue;
                 }
             };
-            if !state.registry.supports(&host_id, CAP_RESTORE) {
+            if !supports(CAP_RESTORE) {
                 fail_job(
                     state,
                     &job_id,
@@ -242,7 +244,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                     GuestRestoreKind::Vm => (CAP_GUEST_RESTORE_VM, "virtual machines"),
                 });
             if let Some((cap, what)) = guest_cap
-                && !state.registry.supports(&host_id, cap)
+                && !supports(cap)
             {
                 fail_job(
                     state,
@@ -253,9 +255,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 .await?;
                 continue;
             }
-            if record.as_ref().is_some_and(|r| r.database.is_some())
-                && !state.registry.supports(&host_id, CAP_DB_RESTORE)
-            {
+            if record.as_ref().is_some_and(|r| r.database.is_some()) && !supports(CAP_DB_RESTORE) {
                 fail_job(
                     state,
                     &job_id,
@@ -265,9 +265,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                 .await?;
                 continue;
             }
-            if record.as_ref().is_some_and(|r| r.pitr.is_some())
-                && !state.registry.supports(&host_id, CAP_PG_PITR)
-            {
+            if record.as_ref().is_some_and(|r| r.pitr.is_some()) && !supports(CAP_PG_PITR) {
                 fail_job(
                     state,
                     &job_id,
@@ -338,7 +336,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                                 state,
                                 &job_id,
                                 &host_id,
-                                &source,
+                                (&source, &caps),
                                 (&source_ref, meta.as_deref()),
                                 queued_at,
                             )
@@ -388,7 +386,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
                         continue;
                     }
                     let gc = gc_gate(state, &host_id).await?;
-                    let aware = state.registry.supports(&host_id, CAP_GC);
+                    let aware = supports(CAP_GC);
                     if gc.unfinished && !aware {
                         fail_job(
                             state,
@@ -428,7 +426,7 @@ pub async fn assign_queued(state: &AppState, only_agent: Option<&str>) -> anyhow
             .and_then(|s| s.limits.as_ref())
             .is_some_and(|l| *l != Limits::default());
         if has_limits
-            && !state.registry.supports(&host_id, CAP_LIMITS)
+            && !supports(CAP_LIMITS)
             && let Err(error) = log_limits_ignored(state, &job_id).await
         {
             tracing::warn!(%error, job_id, "writing the limits warning failed");
@@ -659,16 +657,12 @@ fn source_noun(source: &Source) -> &'static str {
     }
 }
 
-fn capability_refusal(
-    state: &AppState,
-    host_id: &str,
-    source: &Source,
-) -> Option<(&'static str, String)> {
+fn capability_refusal(source: &Source, caps: &[String]) -> Option<(&'static str, String)> {
     let capability = match source {
         Source::Postgres(d) if d.is_physical() => PG_PHYSICAL_CAPABILITY.to_string(),
         _ => sources::capability(source.type_name()),
     };
-    (!state.registry.supports(host_id, &capability)).then(|| {
+    (!caps.contains(&capability)).then(|| {
         let noun = source_noun(source);
         (
             "source_agent_outdated",
@@ -694,7 +688,7 @@ async fn prepare_instance_job(
     state: &AppState,
     job_id: &str,
     host_id: &str,
-    source: &Source,
+    (source, caps): (&Source, &[String]),
     (source_ref, meta_json): (&str, Option<&str>),
     queued_at: i64,
 ) -> anyhow::Result<GuestStep> {
@@ -704,7 +698,7 @@ async fn prepare_instance_job(
         fail_job_with_detail(state, job_id, code, &message, source_type).await?;
         Ok::<_, anyhow::Error>(GuestStep::Done)
     };
-    if let Some((code, message)) = capability_refusal(state, host_id, source) {
+    if let Some((code, message)) = capability_refusal(source, caps) {
         return fail(code, message).await;
     }
     if matches!(source, Source::Postgres(d) if d.is_physical()) {

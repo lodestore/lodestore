@@ -160,6 +160,7 @@ All notable changes to Lodestore are recorded here. The format follows [Keep a C
 
 ### Fixed
 
+- A job no longer fails with `source_agent_outdated`, `restore_agent_outdated` or `gc_agent_outdated` when the agent disconnects just as the server hands the job out. It stays queued until the agent is back.
 - The list of API tokens no longer answers `500` when a token in the database has a scope that the server does not know; the scope is ignored.
 - Messages of the server and the agent that started with a database, host or object name now start with a word, so the web interface no longer changes the case of a name.
 - Retention could forget a newer snapshot and keep an older one when several backups were stored within the same second on S3, which keeps object times in whole seconds. Such snapshots are now ordered by when the server catalogued them.
