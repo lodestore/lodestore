@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type {
 	CheckResult,
 	RepositoryDraft,
@@ -436,5 +437,5 @@ export function lastGroup(recoveryKey: string) {
 export type CheckState =
 	| { phase: "idle" }
 	| { phase: "running" }
-	| { phase: "error"; message: string }
+	| { phase: "error"; message: ReactNode }
 	| { phase: "done"; result: CheckResult; stale: boolean };
