@@ -16,7 +16,7 @@ const row = (name: string) => {
 };
 
 describe("notifications: tabs and list", () => {
-	it("shows five settings tabs", async () => {
+	it("shows the settings tabs of an administrator", async () => {
 		mockChannels([]);
 		await openNotifications();
 		const tabs = screen.getByRole("tablist", { name: "Settings sections" });
@@ -27,6 +27,7 @@ describe("notifications: tabs and list", () => {
 			"Notifications",
 			"Users",
 			"API tokens",
+			"Audit log",
 			"Account",
 		]);
 		expect(

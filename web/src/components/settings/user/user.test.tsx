@@ -49,6 +49,7 @@ describe("user: account", () => {
 			"Notifications",
 			"Users",
 			"API tokens",
+			"Audit log",
 			"Account",
 		]);
 		expect(
