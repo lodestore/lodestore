@@ -176,16 +176,6 @@ const SHOWN_BY: Record<string, string> = {
 	"web/src/lib/session.ts": "web/src/components/route-error.tsx",
 };
 
-// Not converted to failure() yet.
-const PENDING = new Set([
-	"web/src/components/restore/db-restore-dialog.tsx",
-	"web/src/components/restore/download-dialog.tsx",
-	"web/src/components/restore/guest-restore-parts.tsx",
-	"web/src/components/restore/pg-pitr-dialog.tsx",
-	"web/src/components/restore/restore-dialog.tsx",
-	"web/src/components/snapshots/snapshot-dialogs.tsx",
-]);
-
 describe("audit refusals", () => {
 	const endpoints = readFileSync(join(SRC, "api/gen/endpoints.ts"), "utf8");
 	const operations = [
@@ -247,7 +237,6 @@ describe("audit refusals", () => {
 		const found = sources
 			.filter(
 				(f) =>
-					!PENDING.has(f.path) &&
 					!(f.path in NEVER_RECORDED) &&
 					!(f.path in SHOWN_BY) &&
 					acts(f.text) &&
@@ -258,16 +247,12 @@ describe("audit refusals", () => {
 	});
 
 	it("every submit and refusal text goes through failure()", () => {
-		const found = sources
-			.filter((f) => !PENDING.has(f.path))
-			.flatMap((f) => {
-				const spans = covered(f.text);
-				return [...f.text.matchAll(/\berrors\.(?:submit|refused)\b/g)]
-					.filter((m) => !spans.some(([a, b]) => m.index > a && m.index < b))
-					.map(
-						(m) => `${f.path}:${f.text.slice(0, m.index).split("\n").length}`,
-					);
-			});
+		const found = sources.flatMap((f) => {
+			const spans = covered(f.text);
+			return [...f.text.matchAll(/\berrors\.(?:submit|refused)\b/g)]
+				.filter((m) => !spans.some(([a, b]) => m.index > a && m.index < b))
+				.map((m) => `${f.path}:${f.text.slice(0, m.index).split("\n").length}`);
+		});
 		expect(found).toEqual([]);
 	});
 

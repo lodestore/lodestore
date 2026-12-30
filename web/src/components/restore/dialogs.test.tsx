@@ -5,7 +5,13 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { EntryItem, RestoreHost, RestoreSnapshot } from "@/api/gen/model";
 import { encodeB64 } from "@/lib/names";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 
 Element.prototype.hasPointerCapture ??= () => false;
@@ -1109,5 +1115,47 @@ describe("Restore dialog for an operator", { timeout: 30_000 }, () => {
 		expect(await within(dialog).findByRole("alert")).toHaveTextContent(
 			"Update the agent on web-1",
 		);
+	});
+});
+
+describe("Restore and download: an audit refusal", { timeout: 30_000 }, () => {
+	beforeEach(() => {
+		toast.dismiss();
+	});
+
+	it("is shown in the restore dialog", async () => {
+		mockServer();
+		server.use(
+			http.post("/api/v1/restores", () => auditRefusal("restore.start")),
+		);
+		const { dialog, user } = await openRestore();
+		await user.click(
+			within(dialog).getByRole("button", { name: "Start restore" }),
+		);
+
+		expect(
+			await within(dialog).findByText("Restore not started"),
+		).toBeInTheDocument();
+		expect(within(dialog).getByText(NOT_RECORDED)).toBeInTheDocument();
+	});
+
+	it("is a toast when the archive cannot be prepared", async () => {
+		mockServer();
+		useSignedIn();
+		server.use(
+			http.post("/api/v1/downloads", () => auditRefusal("download.archive")),
+		);
+		renderApp(`/restore?host=${HOST}&snapshot=${SNAP}`);
+		const user = userEvent.setup();
+		await user.click(
+			await screen.findByRole("checkbox", { name: "Select file-001.log" }),
+		);
+		await user.click(screen.getByRole("button", { name: "Download…" }));
+		const dialog = await screen.findByRole("dialog");
+		await user.click(within(dialog).getByRole("button", { name: "Download" }));
+
+		expect(await screen.findByText("Download not started")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
+		expect(screen.getByRole("dialog")).toBeInTheDocument();
 	});
 });

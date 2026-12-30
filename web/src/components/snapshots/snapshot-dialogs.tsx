@@ -29,6 +29,7 @@ import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { shortId } from "@/lib/snapshot";
 
 const text = copy.snapshots;
@@ -122,7 +123,10 @@ function ReasonForm({
 			{mutation.isError && (
 				<Alert variant="destructive" role="alert">
 					<AlertDescription>
-						{copy.errors.submit(dialog.action, mutation.error.message)}
+						{failure(
+							mutation.error,
+							copy.errors.submit(dialog.action, mutation.error.message),
+						)}
 					</AlertDescription>
 				</Alert>
 			)}
@@ -238,9 +242,12 @@ export function DeleteSnapshotDialog({
 				{remove.isError && (
 					<Alert variant="destructive" role="alert">
 						<AlertDescription>
-							{copy.errors.submit(
-								text.deleteDialog.action,
-								remove.error.message,
+							{failure(
+								remove.error,
+								copy.errors.submit(
+									text.deleteDialog.action,
+									remove.error.message,
+								),
 							)}
 						</AlertDescription>
 					</Alert>

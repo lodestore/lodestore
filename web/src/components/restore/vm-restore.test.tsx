@@ -11,7 +11,13 @@ import type {
 	VmConfigPreview,
 	VmFacts,
 } from "@/api/gen/model";
-import { apiError, renderApp, useSignedIn } from "@/test/app";
+import {
+	apiError,
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	useSignedIn,
+} from "@/test/app";
 import { guestTargets, NODE_1, NODE_2 } from "@/test/container";
 import { server } from "@/test/server";
 import {
@@ -661,5 +667,19 @@ describe("VM restore dialog for an operator", { timeout: 30_000 }, () => {
 				},
 			]),
 		);
+	});
+});
+
+describe("VM restore: an audit refusal", { timeout: 30_000 }, () => {
+	it("is shown in the dialog", async () => {
+		const { user, dialog } = await open({
+			post: () => auditRefusal("restore.start"),
+		});
+		const view = within(dialog);
+		await view.findByText("scsi0 64 GiB");
+		await user.click(view.getByRole("button", { name: START }));
+
+		expect(await view.findByText("Restore not started")).toBeInTheDocument();
+		expect(view.getByText(NOT_RECORDED)).toBeInTheDocument();
 	});
 });
