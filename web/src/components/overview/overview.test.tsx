@@ -569,6 +569,46 @@ async function openHostAlerts(
 describe("active alerts", () => {
 	beforeEach(() => useSignedIn());
 
+	const auditAlerts = () => [
+		alertFixture("l1", {
+			type: "audit_log_mismatch",
+			title: "The audit log does not match its anchors",
+			host: null,
+			policy: null,
+		}),
+		alertFixture("l2", {
+			type: "audit_log_unconfirmed",
+			severity: "warning",
+			title: "The audit log is not confirmed: main",
+			host: null,
+			policy: null,
+			repository: { id: "repo-1", name: "main" },
+		}),
+	];
+
+	it("links the alerts of the audit log to its page", async () => {
+		await renderAlerts(auditAlerts());
+		for (const name of [
+			"The audit log does not match its anchors",
+			"The audit log is not confirmed: main",
+		]) {
+			expect(screen.getByRole("link", { name })).toHaveAttribute(
+				"href",
+				"/settings/audit",
+			);
+		}
+	});
+
+	it("shows them without a link to who cannot open the page", async () => {
+		useSignedIn({ role: "operator" });
+		await renderAlerts(auditAlerts());
+		expect(rows(STRIP).map(titleOf)).toEqual([
+			"The audit log does not match its anchors",
+			"The audit log is not confirmed: main",
+		]);
+		expect(screen.queryByRole("link", { name: /audit log/ })).toBeNull();
+	});
+
 	it("shows repository and server alerts in a strip", async () => {
 		await renderAlerts([
 			alertFixture("a1", {

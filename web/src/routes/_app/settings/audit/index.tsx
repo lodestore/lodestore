@@ -17,6 +17,11 @@ import {
 	OUTCOME_FILTERS,
 	PERIODS,
 } from "@/components/settings/audit/audit-filters";
+import {
+	ExportButton,
+	type ExportFilters,
+} from "@/components/settings/audit/export-dialog";
+import { IntegrityLine } from "@/components/settings/audit/integrity-line";
 import { SettingsNav } from "@/components/settings/settings-nav";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -29,6 +34,7 @@ import {
 } from "@/components/ui/empty";
 import { copy } from "@/copy";
 import { formatDate } from "@/lib/format";
+import { useCan } from "@/lib/session";
 
 const text = copy.audit;
 
@@ -58,7 +64,29 @@ export const Route = createFileRoute("/_app/settings/audit/")({
 	component: AuditPage,
 });
 
-function AuditLog() {
+/** The period and the filters of the page, as the API takes them. */
+function useFilters(): ExportFilters {
+	const { q, actor, action, outcome, object, period } = Route.useSearch();
+	const days = period ?? DEFAULT_PERIOD;
+	// Fixed while the period is, so that the pages of one list stay one list.
+	const from = useMemo(
+		() =>
+			days === "all" ? undefined : Date.now() - PERIOD_DAYS[days] * DAY_MS,
+		[days],
+	);
+	const colon = object?.indexOf(":") ?? -1;
+	return {
+		q,
+		actor,
+		group: action,
+		outcome,
+		object_kind: colon > 0 ? object?.slice(0, colon) : undefined,
+		object_id: colon > 0 ? object?.slice(colon + 1) : undefined,
+		from,
+	};
+}
+
+function AuditLog({ filters }: { filters: ExportFilters }) {
 	const {
 		q,
 		actor,
@@ -70,22 +98,9 @@ function AuditLog() {
 	} = Route.useSearch();
 	const navigate = Route.useNavigate();
 
-	const days = period ?? DEFAULT_PERIOD;
-	// Fixed while the period is, so that the pages of one list stay one list.
-	const from = useMemo(
-		() =>
-			days === "all" ? undefined : Date.now() - PERIOD_DAYS[days] * DAY_MS,
-		[days],
-	);
-	const colon = object?.indexOf(":") ?? -1;
+	const { from } = filters;
 	const params: ListAuditRecordsParams = {
-		q,
-		actor,
-		group: action,
-		outcome,
-		object_kind: colon > 0 ? object?.slice(0, colon) : undefined,
-		object_id: colon > 0 ? object?.slice(colon + 1) : undefined,
-		from,
+		...filters,
 		page: page > 1 ? page : undefined,
 	};
 	const records = useListAuditRecords(params, {
@@ -223,6 +238,8 @@ function AuditLog() {
 
 	return (
 		<>
+			<IntegrityLine />
+
 			{!nothingRecorded && (
 				<AuditFilters
 					query={query}
@@ -284,19 +301,24 @@ function AuditLog() {
 }
 
 function AuditPage() {
+	const filters = useFilters();
+	const can = useCan();
 	return (
 		<div className="flex flex-col gap-6 pb-8">
 			<header className="flex flex-col gap-2">
-				<h1 data-page-title tabIndex={-1} className="text-2xl font-semibold">
-					{text.title}
-				</h1>
+				<div className="flex flex-wrap items-center justify-between gap-2">
+					<h1 data-page-title tabIndex={-1} className="text-2xl font-semibold">
+						{text.title}
+					</h1>
+					{can("audit:read") && <ExportButton filters={filters} />}
+				</div>
 				<p className="text-sm text-muted-foreground">{text.lead}</p>
 			</header>
 
 			<SettingsNav />
 
 			<ScopeGate scope="audit:read">
-				<AuditLog />
+				<AuditLog filters={filters} />
 			</ScopeGate>
 		</div>
 	);

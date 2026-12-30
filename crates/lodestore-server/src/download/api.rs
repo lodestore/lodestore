@@ -3,11 +3,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{MatchedPath, Path, Request, State};
 use axum::http::header::{
     CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::Response;
 use axum::{Extension, Json};
 use lodestore_format::index::{hex32, parse_hex32};
@@ -17,7 +18,6 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
-use tower_http::set_header::SetResponseHeaderLayer;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -588,28 +588,34 @@ pub async fn interrupt_running(state: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// The web app opens the archive link in a hidden same-origin frame, so the
-/// browser's download manager takes the stream and the app can still read an
-/// error answer (used or expired link). Only this route may be framed, and
-/// only by the app's own origin.
-fn same_origin_frame(router: OpenApiRouter<AppState>) -> OpenApiRouter<AppState> {
-    router
-        .layer(SetResponseHeaderLayer::overriding(
-            X_FRAME_OPTIONS,
-            HeaderValue::from_static("SAMEORIGIN"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
+/// The web app opens these in a hidden same-origin frame, so that the browser's
+/// download manager takes the stream and the app can still read an error answer.
+/// Only they may be framed, and only by the app's own origin.
+const FRAMED: [&str; 2] = ["/api/v1/downloads/{id}/archive", "/api/v1/audit/export"];
+
+/// Sits outside the access guard: what it and the audit log refuse is read in
+/// the frame too.
+pub(crate) async fn same_origin_frame(request: Request, next: Next) -> Response {
+    let framed = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| FRAMED.contains(&path.as_str()));
+    let mut response = next.run(request).await;
+    if framed {
+        let headers = response.headers_mut();
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+        headers.insert(
             CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(CSP_SAME_ORIGIN_FRAME),
-        ))
+        );
+    }
+    response
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_download))
-        .merge(same_origin_frame(
-            OpenApiRouter::new().routes(routes!(download_archive)),
-        ))
+        .routes(routes!(download_archive))
 }
 
 #[cfg(test)]

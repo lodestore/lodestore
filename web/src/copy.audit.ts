@@ -20,6 +20,137 @@ const count = (n: number) => new Intl.NumberFormat("en").format(n);
 const plural = (n: number, one: string, many = `${one}s`) =>
 	`${count(n)} ${n === 1 ? one : many}`;
 
+// The API sends these as strings, so a code the server adds shows the general
+// text until it is listed here.
+export type IntegrityReason =
+	| "no_repository"
+	| "no_anchors"
+	| "unreachable"
+	| "partial"
+	| "crowded"
+	| "behind"
+	| "newer_version"
+	| "store_changed"
+	| "check_stalled"
+	| "check_failed";
+
+export type StoreChange =
+	| "moved"
+	| "key"
+	| "contents"
+	| "missing"
+	| "unknown"
+	| "lost";
+
+/** What the line says of the reason it shows; `repo` is the repository behind it. */
+export type ReasonFacts = {
+	repo: string;
+	/** When the repository last answered. */
+	since?: string;
+	/** Set when the server could not put an anchor there. */
+	blocked: boolean;
+	anchorAt?: string;
+	/** Records written after the last anchor. */
+	newer?: number;
+	checkedAt?: string;
+	change?: string | null;
+	/** The shown address is the same as before: something else about it changed. */
+	sameAddress: boolean;
+};
+
+const notConfirmed = (why: string) => `Not confirmed: ${why}`;
+
+const storeChanges = {
+	moved: (repo: string) => `${repo} moved to another address.`,
+	key: (repo: string) =>
+		`${repo} has another key or other contents than before.`,
+	contents: (repo: string) =>
+		`${repo} has another key or other contents than before.`,
+	missing: (repo: string) => `${repo} is no longer connected.`,
+	unknown: (repo: string) => `${repo} was added outside Lodestore.`,
+	lost: () => "the server lost its list of repositories.",
+} satisfies Record<StoreChange, (repo: string) => string>;
+
+const lineReasons = {
+	no_repository: () => notConfirmed("no repository is connected."),
+	no_anchors: () => notConfirmed("no anchor has been written yet."),
+	unreachable: ({ repo, since }) =>
+		notConfirmed(`${repo} could not be read${since ? ` since ${since}` : ""}.`),
+	partial: ({ repo }) => notConfirmed(`${repo} did not return every anchor.`),
+	crowded: ({ repo }) =>
+		notConfirmed(`${repo} holds too many objects under locks/.`),
+	behind: ({ repo, since, blocked, anchorAt, newer }) => {
+		if (blocked && since)
+			return notConfirmed(
+				`no anchor could be written to ${repo} since ${since}.`,
+			);
+		const rest =
+			newer === undefined
+				? ""
+				: `, ${plural(newer, "newer record has", "newer records have")} none`;
+		return notConfirmed(
+			anchorAt
+				? `the last anchor is from ${anchorAt}${rest}.`
+				: `no recent anchor of ${repo} was read.`,
+		);
+	},
+	newer_version: () =>
+		notConfirmed("the anchors were made by a newer Lodestore."),
+	store_changed: ({ repo, change, sameAddress }) => {
+		if (change === "moved" && sameAddress)
+			return notConfirmed(`the settings of ${repo} changed.`);
+		const known = (storeChanges as Record<string, (repo: string) => string>)[
+			change ?? ""
+		];
+		return notConfirmed(
+			known ? known(repo) : `${repo} is not the one the log knows.`,
+		);
+	},
+	check_stalled: ({ checkedAt }) =>
+		notConfirmed(
+			checkedAt
+				? `the last check finished ${checkedAt}.`
+				: "no check has finished since the server started.",
+		),
+	check_failed: () => notConfirmed("the last check could not finish."),
+} satisfies Record<IntegrityReason, (facts: ReasonFacts) => string>;
+
+export type StoreState =
+	| "confirmed"
+	| "not_used"
+	| "store_changed"
+	| "unreachable"
+	| "partial"
+	| "crowded"
+	| "behind"
+	| "newer_version"
+	| "no_anchors";
+
+export type Versions = "read" | "unsupported" | "refused";
+
+/** What a row of the details says of a repository that does not confirm. */
+const storeWarnings = {
+	unreachable: ({ since }) => `Not read${since ? ` since ${since}` : ""}.`,
+	partial: () => "Some anchors could not be read.",
+	crowded: () => "Too many objects under locks/.",
+	behind: ({ anchorAt }) =>
+		anchorAt
+			? `Last anchor ${anchorAt}, newer records have none.`
+			: "Newer records have no anchor.",
+	newer_version: () => "The anchors were made by a newer Lodestore.",
+	no_anchors: () => "No anchor has been written yet.",
+} satisfies Record<
+	Exclude<StoreState, "confirmed" | "not_used" | "store_changed">,
+	(facts: { since?: string; anchorAt?: string }) => string
+>;
+
+const versionWarnings = {
+	read: undefined,
+	unsupported:
+		"This storage can't list earlier versions: a deleted anchor may leave no trace.",
+	refused: "Versions could not be listed.",
+} satisfies Record<Versions, string | undefined>;
+
 const actions = {
 	"account.change_password": p("changed", "change", "their password"),
 	"account.update": p("changed", "change", "their account"),
@@ -552,6 +683,187 @@ export const audit = {
 	recordsAbout: (name: string) => `All records about ${name}`,
 	openJob: "Open job",
 	openSnapshots: (host: string) => `Open snapshots of ${host}`,
+	integrity: {
+		ok: (confirmed: number, used: number, when: string) =>
+			`Records match the anchors in ${confirmed < used ? `${count(confirmed)} of ` : ""}${plural(used, "repository", "repositories")}. Checked ${when}.`,
+		acknowledged: (n: number, when: string) =>
+			`Records match the anchors, except ${plural(n, "acknowledged gap")}. Checked ${when}.`,
+		notChecked: (when?: string) =>
+			`Not checked yet. The first check runs ${when ?? "shortly"}.`,
+		notConfirmed: "Not confirmed",
+		reasons: lineReasons,
+		loadFailed: "Could not load the check result.",
+		aRepository: "a repository",
+		someRepository: "A repository",
+		today: (time: string) => `today, ${time}`,
+		onAt: (date: string, time: string) => `on ${date} at ${time}`,
+		mismatch: "The log does not match its anchors",
+		problems: (n: number) => `${count(n)} problems found`,
+		overflow:
+			"More than 100,000 breaks were found. They can't be acknowledged, so nothing is deleted from the audit log.",
+		covers: (repo: string, when: string, record: number) =>
+			`The anchor written to ${repo} ${when} covers ${plural(record, "record")}.`,
+		endsAt: (record: number) => `This log ends at ${count(record)}.`,
+		restoredOrRemoved:
+			"If you restored the server database from a backup, this is expected. If not, someone with access to the database removed records. New actions are still recorded.",
+		shownBy: (repo: string, record: number) =>
+			`The anchor of record ${count(record)} in ${repo} shows it.`,
+		otherLog: (repo: string, record: number) =>
+			`${repo} holds anchors of an earlier log, up to record ${count(record)}. If you installed this server again or two servers share the bucket, this is expected. If not, someone replaced the database.`,
+		anchorGone: (repo: string, record: number) =>
+			`The anchor for record ${count(record)} is gone from ${repo}.`,
+		columns: (records: number[], total: number, first: number) => {
+			const [n, m] = records;
+			const lost =
+				"are shown differently from what was recorded, or lost their seal.";
+			if (m !== undefined && total > 2)
+				return `Records ${count(n)}, ${count(m)} and ${count(total - 2)} more ${lost}`;
+			if (m !== undefined) return `Records ${count(n)} and ${count(m)} ${lost}`;
+			return `Record ${count(n ?? first)} is shown differently from what was recorded, or lost its seal.`;
+		},
+		otherServer: "Another copy of this server writes to this bucket.",
+		acknowledge: "Acknowledge gap",
+	},
+	acknowledge: {
+		title: "Acknowledge the gap?",
+		body: "The alert closes. The gap stays visible in the log for good, with your name.",
+		lost: (from: number, to: number, when?: string) =>
+			`${from === to ? `Record ${count(from)}` : `Records ${count(from)} to ${count(to)}`}${when ? `, ${when},` : ""} can't be recovered here`,
+		compare:
+			"If you send the log to another system, compare it with that copy first",
+		reason: "Reason",
+		reasonHelp: "Recorded with the gap.",
+		reasonMissing: "Enter a reason.",
+		cancel: "Cancel",
+		confirm: "Acknowledge gap",
+		changed: "The log changed since the last check. Look at the gap again.",
+		failed: "acknowledge the gap",
+	},
+	retention: {
+		kept: (days: number) =>
+			days % 365 === 0
+				? `Kept for ${plural(days / 365, "year")}`
+				: `Kept for ${plural(days, "day")}`,
+		unknown: "Kept until the period is set again",
+		title: "Keep records for",
+		body: "Older records are deleted by the server. A single record can't be deleted.",
+		days: "Days",
+		daysHelp: "At least 90.",
+		daysInvalid: "Enter a number of days from 90 to 3650.",
+		deleted: (n: number) => `${plural(n, "record")} will be deleted`,
+		older: (n: number, date: string) =>
+			`${n === 1 ? "It is" : "They are"} older than ${date}. This can't be undone. Export ${n === 1 ? "it" : "them"} first if you need ${n === 1 ? "it" : "them"}.`,
+		countFailed: "Could not count the records that would be deleted.",
+		records: (n: number, oldest?: string) =>
+			`${plural(n, "record is", "records are")} kept${oldest ? `, the oldest from ${oldest}` : ""}.`,
+		keep: (n: number) => `Keep for ${plural(n, "day")}`,
+		save: "Save",
+		cancel: "Cancel",
+		failed: "change how long records are kept",
+	},
+	export: {
+		open: "Export",
+		title: "Export audit log",
+		body: (from: string, to: string) =>
+			`${from} to ${to}. The export is recorded too.`,
+		bodyAll: (to: string) =>
+			`Every record up to ${to}. The export is recorded too.`,
+		choice: "What to export",
+		every: "Every record, JSONL",
+		everyBody:
+			"The lode command can check this file against the anchors without the server.",
+		filteredJsonl: "Only what matches the filter, JSONL",
+		filteredCsv: "Only what matches the filter, CSV",
+		records: (n: number) => `${plural(n, "record")}.`,
+		spreadsheet: (n: number) => `${plural(n, "record")}, for a spreadsheet.`,
+		gaps: "Can't be checked: records between them are left out.",
+		unchecked: "Can't be checked.",
+		missing:
+			"Records are missing. The export stops at the gap until it is acknowledged.",
+		sensitive: "The file contains user names, addresses and file paths.",
+		cancel: "Cancel",
+		confirm: "Export",
+		failed: "export the audit log",
+	},
+	check: {
+		open: "Check details",
+		title: "Integrity check",
+		checked: (when: string, records: number, verdict: string) =>
+			`Checked ${when}. ${plural(records, "record")}, ${verdict}.`,
+		match: "no mismatch",
+		mismatch: "mismatch found",
+		unconfirmed: "not confirmed",
+		notChecked: "Not checked yet.",
+		lastAnchor: (when: string) => `Last anchor ${when}.`,
+		lock: {
+			on: "Object Lock on: anchors can't be deleted.",
+			off: "Object Lock off: whoever controls the bucket can delete anchors.",
+			unknown: "Object Lock state unknown.",
+		},
+		warnings: storeWarnings,
+		versions: versionWarnings,
+		unknownState: "Not confirmed.",
+		hidden: (n: number) =>
+			`${plural(n, "anchor was", "anchors were")} deleted from this storage. Its earlier versions still confirm the log.`,
+		strangers: (n: number) =>
+			n === 1
+				? "1 other file under locks/ slows the check down. Remove it by hand."
+				: `${count(n)} other files under locks/ slow the check down. Remove them by hand.`,
+		was: "Was:",
+		now: "Now:",
+		settingsChanged: "The settings of this repository changed.",
+		otherKey: "Another key or other contents at the same address",
+		otherKeyMoved: "Another key or other contents",
+		outside: "Added outside Lodestore",
+		gone: "No longer connected",
+		lostList: "No earlier address: the server lost its list of repositories.",
+		otherChange: "This repository is not the one the log knows.",
+		notUsed: (since?: string, name?: string, reason?: string) =>
+			since && name && reason
+				? `Not used for the audit log since ${since}, ${name}. Reason: ${reason.replace(/\.$/, "")}.`
+				: "Not used for the audit log.",
+		accept: "Accept this address",
+		stop: "Stop using it",
+		again: "Use again",
+		acknowledged: "Acknowledged gaps",
+		anAdministrator: "an administrator",
+		limit: (fresh: boolean) =>
+			`Records written after the last anchor${fresh ? ", up to an hour," : ""} could be removed without a trace.`,
+		close: "Close",
+		checkNow: "Check now",
+		checking: "Checking…",
+		failed: "check the audit log",
+	},
+	decision: {
+		accept: {
+			title: (repo: string) => `Accept the new address of ${repo}?`,
+			body: "The audit log will trust anchors from the new address.",
+			confirm: "Accept address",
+		},
+		// The shown address is the same: something else about it changed.
+		settings: {
+			title: (repo: string) => `Accept the new settings of ${repo}?`,
+			body: "The audit log will trust anchors with the new settings.",
+		},
+		moved:
+			"If you did not move this repository, someone changed the server database. Do not accept it.",
+		changed:
+			"If you did not change this repository yourself, someone changed the server database. Do not accept it.",
+		stop: {
+			title: (repo: string) => `Stop using ${repo} for the audit log?`,
+			body: "No new anchors go there and checks no longer wait for it. Existing anchors stay. Backups are not affected.",
+			confirm: "Stop using it",
+		},
+		again: {
+			title: (repo: string) => `Use ${repo} for the audit log again?`,
+			body: "The server writes an anchor there and checks it again.",
+			confirm: "Use again",
+		},
+		cancel: "Cancel",
+		changedAgain:
+			"The repository changed again. Look at the address once more.",
+		failed: "save the decision",
+	},
 	gap: {
 		missing: (n: number) =>
 			n === 1 ? "1 record is missing" : `${count(n)} records are missing`,

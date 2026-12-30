@@ -184,6 +184,11 @@ export async function apiFetch<T>(
 	}
 
 	if (response.status === 204) return undefined as T;
+	// A 202 may only say that the work has begun.
+	if (response.status === 202) {
+		const body = await response.text();
+		return (body ? JSON.parse(body) : undefined) as T;
+	}
 	if (responseType === "blob") return (await response.blob()) as T;
 	return (await response.json()) as T;
 }

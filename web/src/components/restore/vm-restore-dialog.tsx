@@ -40,6 +40,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { formatBytes, formatDateTime, formatMonthDay } from "@/lib/format";
 import { shortId } from "@/lib/snapshot";
 
@@ -599,7 +600,7 @@ function Form({
 							</div>
 						) : preview.isError ? (
 							<p className="text-sm text-muted-foreground">
-								{common.previewFailed}
+								{failure(preview.error, common.previewFailed)}
 							</p>
 						) : config ? (
 							<>
