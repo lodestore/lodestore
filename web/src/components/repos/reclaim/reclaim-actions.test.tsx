@@ -2,7 +2,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
-import { apiError } from "@/test/app";
+import { apiError, auditRefusal, NOT_RECORDED } from "@/test/app";
 import { card, GIB, gcCycle, gcStatus, openRepository } from "@/test/gc";
 import { server } from "@/test/server";
 
@@ -618,5 +618,23 @@ describe("run and abort", () => {
 		expect(await view.findByText("Deleting unused data")).toBeInTheDocument();
 		expect(view.getByText("This step can't be aborted.")).toBeInTheDocument();
 		expect(view.queryByRole("button", { name: "Abort cycle" })).toBeNull();
+	});
+});
+
+describe("cleanup: an audit refusal", () => {
+	it("replaces the start alert's title", async () => {
+		openRepository(gcStatus({ enabled: true }));
+		server.use(
+			http.post("/api/v1/repositories/repo-1/gc/run", () =>
+				auditRefusal("gc.start"),
+			),
+		);
+		const view = await card();
+		await userEvent.click(
+			await view.findByRole("button", { name: "Run cleanup" }),
+		);
+		expect((await view.findByRole("alert")).textContent).toBe(
+			`Cleanup not started${NOT_RECORDED}`,
+		);
 	});
 });

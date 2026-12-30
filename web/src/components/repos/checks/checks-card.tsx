@@ -22,6 +22,7 @@ import {
 import { ItemGroup } from "@/components/ui/item";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 export const CHECKS_ANCHOR = "checks";
@@ -34,7 +35,7 @@ export function ChecksCard({ repositoryId }: { repositoryId: string }) {
 	const hash = useRouterState({ select: (s) => s.location.hash });
 	const heading = useRef<HTMLHeadingElement>(null);
 	const hint = useId();
-	const [startError, setStartError] = useState<string | null>(null);
+	const [startError, setStartError] = useState<Error | null>(null);
 	useEffect(() => {
 		if (hash.replace(/^#/, "") !== CHECKS_ANCHOR) return;
 		heading.current?.closest("[data-slot=card]")?.scrollIntoView();
@@ -75,11 +76,19 @@ export function ChecksCard({ repositoryId }: { repositoryId: string }) {
 						{startError !== null && (
 							<Alert variant="destructive">
 								<CircleAlert aria-hidden />
-								<AlertTitle>{text.startFailedTitle}</AlertTitle>
+								{!isAuditRefusal(startError) && (
+									<AlertTitle>{text.startFailedTitle}</AlertTitle>
+								)}
 								<AlertDescription>
-									<TextWithPaths
-										text={copy.errors.submit(text.startFailed, startError)}
-									/>
+									{failure(
+										startError,
+										<TextWithPaths
+											text={copy.errors.submit(
+												text.startFailed,
+												startError.message,
+											)}
+										/>,
+									)}
 								</AlertDescription>
 							</Alert>
 						)}

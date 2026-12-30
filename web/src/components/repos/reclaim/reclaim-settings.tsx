@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 
 const CHECK_DELAY_MS = 400;
 const text = copy.gc.settings;
@@ -127,7 +128,7 @@ export function ReclaimSettings({
 						queryKey: getGetStatusQueryKey(repositoryId),
 					});
 				}
-				toast.error(copy.errors.submit(text.saveFailed, error.message));
+				toastFailure(error, copy.errors.submit(text.saveFailed, error.message));
 			},
 		},
 	});

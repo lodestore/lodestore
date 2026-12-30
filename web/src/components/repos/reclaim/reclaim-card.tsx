@@ -2,7 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { CircleAlert, FlaskConical, Play, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef } from "react";
-import { toast } from "sonner";
 import {
 	getGetStatusQueryKey,
 	getListJobsQueryKey,
@@ -51,6 +50,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { copy } from "@/copy";
+import { failure, isAuditRefusal, toastFailure } from "@/lib/failure";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import { useCan } from "@/lib/session";
 
@@ -263,9 +263,12 @@ function Actions({
 				client.setQueryData(getGetStatusQueryKey(repositoryId), next);
 				refresh();
 			},
-			onError: (failure) => {
+			onError: (error) => {
 				refresh();
-				toast.error(copy.errors.submit(text.abortFailed, failure.message));
+				toastFailure(
+					error,
+					copy.errors.submit(text.abortFailed, error.message),
+				);
 			},
 		},
 	});
@@ -296,11 +299,16 @@ function Actions({
 			{error && (
 				<Alert variant="destructive">
 					<CircleAlert aria-hidden />
-					<AlertTitle>{text.startFailedTitle}</AlertTitle>
+					{!isAuditRefusal(error) && (
+						<AlertTitle>{text.startFailedTitle}</AlertTitle>
+					)}
 					<AlertDescription>
-						<TextWithPaths
-							text={copy.errors.submit(text.startFailed, error.message)}
-						/>
+						{failure(
+							error,
+							<TextWithPaths
+								text={copy.errors.submit(text.startFailed, error.message)}
+							/>,
+						)}
 					</AlertDescription>
 				</Alert>
 			)}
@@ -372,7 +380,8 @@ function ToggleRow({
 			onError: (error) => {
 				void client.invalidateQueries({ queryKey: key });
 				if (error.status === 409) return;
-				toast.error(
+				toastFailure(
+					error,
 					copy.errors.submit(
 						status.enabled ? text.turnOff : text.turnOn,
 						error.message,

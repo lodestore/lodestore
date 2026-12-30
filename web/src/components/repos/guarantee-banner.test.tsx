@@ -2,7 +2,13 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
-import { renderApp, repository, useSignedIn } from "@/test/app";
+import {
+	auditRefusal,
+	NOT_RECORDED,
+	renderApp,
+	repository,
+	useSignedIn,
+} from "@/test/app";
 import { server } from "@/test/server";
 import {
 	GUARANTEE_STALE_MS,
@@ -272,5 +278,29 @@ describe("repository page title", () => {
 		const card = title.closest("#guarantee") as HTMLElement;
 		const stale = within(card).getByText("Not checked for 3 days");
 		expect(stale.closest(".text-warning")).not.toBeNull();
+	});
+});
+
+describe("guarantee check: an audit refusal", () => {
+	it("is shown under the button", async () => {
+		useSignedIn();
+		server.use(
+			http.get("/api/v1/repositories/repo-1", () =>
+				HttpResponse.json({
+					...repository,
+					location: { backend: "s3", options: { bucket: "b", prefix: "p" } },
+					checks: [],
+				}),
+			),
+			http.post("/api/v1/repositories/repo-1/check", () =>
+				auditRefusal("repository.recheck"),
+			),
+		);
+		renderApp("/settings/repositories/repo-1");
+		await userEvent.click(
+			await screen.findByRole("button", { name: "Check now" }),
+		);
+		expect(await screen.findByText("Storage not checked")).toBeInTheDocument();
+		expect(screen.getByText(NOT_RECORDED)).toBeInTheDocument();
 	});
 });

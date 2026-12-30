@@ -28,6 +28,7 @@ import {
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 const ACTIVE_POLL_MS = 2_000;
@@ -155,12 +156,15 @@ export function CatalogCard({ repositoryId }: { repositoryId: string }) {
 		},
 	});
 	const running = rebuild.isPending || (status && isRebuilding(status));
-	const failure =
-		status?.phase === "failed"
-			? copy.catalog.failed(status.error)
-			: rebuild.isError
-				? copy.catalog.failed(rebuild.error.message)
-				: undefined;
+	// The answer to the click comes before what the last rebuild left.
+	const problem = rebuild.isError ? (
+		failure(
+			rebuild.error,
+			<TextWithPaths text={copy.catalog.failed(rebuild.error.message)} />,
+		)
+	) : status?.phase === "failed" ? (
+		<TextWithPaths text={copy.catalog.failed(status.error)} />
+	) : undefined;
 
 	return (
 		<Card>
@@ -188,11 +192,9 @@ export function CatalogCard({ repositoryId }: { repositoryId: string }) {
 					</Fact>
 				</dl>
 				{status && isRebuilding(status) && <RebuildProgress status={status} />}
-				{failure && (
+				{problem && (
 					<Alert variant="destructive">
-						<AlertDescription>
-							<TextWithPaths text={failure} />
-						</AlertDescription>
+						<AlertDescription>{problem}</AlertDescription>
 					</Alert>
 				)}
 				{status?.phase === "done" && status.skipped.length > 0 && (

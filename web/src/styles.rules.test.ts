@@ -178,17 +178,6 @@ const SHOWN_BY: Record<string, string> = {
 
 // Not converted to failure() yet.
 const PENDING = new Set([
-	"web/src/components/repos/catalog-card.tsx",
-	"web/src/components/repos/checks/check-level-item.tsx",
-	"web/src/components/repos/checks/check-settings.tsx",
-	"web/src/components/repos/checks/checks-card.tsx",
-	"web/src/components/repos/guarantee-banner.tsx",
-	"web/src/components/repos/guarantee-card.tsx",
-	"web/src/components/repos/reclaim/quarantine.tsx",
-	"web/src/components/repos/reclaim/reclaim-card.tsx",
-	"web/src/components/repos/reclaim/reclaim-settings.tsx",
-	"web/src/components/repos/reclaim/writer-markers.tsx",
-	"web/src/components/repos/storage-checks-card.tsx",
 	"web/src/routes/_app/settings/repositories/index.tsx",
 	"web/src/components/repos/host-key-recheck.tsx",
 	"web/src/components/repos/limit-agent-rights-sheet.tsx",

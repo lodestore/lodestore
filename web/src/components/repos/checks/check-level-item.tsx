@@ -1,7 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, Play, X } from "lucide-react";
 import { useState } from "react";
-import { toast } from "sonner";
 import {
 	getGetCheckStatusQueryKey,
 	getListJobsQueryKey,
@@ -34,6 +33,7 @@ import {
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { toastFailure } from "@/lib/failure";
 import { formatBytes, formatCount } from "@/lib/format";
 import { useCan } from "@/lib/session";
 
@@ -138,7 +138,7 @@ export function CheckLevelItem({
 	coverage?: PackCoverage | null;
 	blocked: boolean;
 	hintId: string;
-	onStartError: (message: string | null) => void;
+	onStartError: (error: Error | null) => void;
 }) {
 	const client = useQueryClient();
 	const can = useCan();
@@ -155,8 +155,8 @@ export function CheckLevelItem({
 				onStartError(null);
 				return refresh();
 			},
-			onError: (failure) => {
-				onStartError(failure.message);
+			onError: (error) => {
+				onStartError(error);
 				return refresh();
 			},
 		},
@@ -164,9 +164,12 @@ export function CheckLevelItem({
 	const cancel = useCancelCheck({
 		mutation: {
 			onSuccess: refresh,
-			onError: (failure) => {
+			onError: (error) => {
 				void refresh();
-				toast.error(copy.errors.submit(text.cancelFailed, failure.message));
+				toastFailure(
+					error,
+					copy.errors.submit(text.cancelFailed, error.message),
+				);
 			},
 		},
 	});

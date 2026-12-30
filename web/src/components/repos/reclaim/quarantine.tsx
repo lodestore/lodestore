@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/collapsible";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 const text = copy.gc.quarantine;
@@ -87,9 +88,12 @@ export function ExcludeSnapshotDialog({
 					<Alert variant="destructive" role="alert">
 						<CircleAlert aria-hidden />
 						<AlertDescription>
-							<TextWithPaths
-								text={copy.errors.submit(text.failed, exclude.error.message)}
-							/>
+							{failure(
+								exclude.error,
+								<TextWithPaths
+									text={copy.errors.submit(text.failed, exclude.error.message)}
+								/>,
+							)}
 						</AlertDescription>
 					</Alert>
 				)}

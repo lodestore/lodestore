@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
 import { copy } from "@/copy";
+import { failure } from "@/lib/failure";
 import { useCan } from "@/lib/session";
 
 function why(repository: RepositoryDetail): string {
@@ -43,13 +44,15 @@ export function GuaranteeCard({
 	actions?: ReactNode;
 }) {
 	const queryClient = useQueryClient();
-	const [error, setError] = useState<string>();
+	const [error, setError] = useState<ReactNode>();
 	const canWrite = useCan()("repos:write");
 	const recheck = useRecheck({
 		mutation: {
 			onMutate: () => setError(undefined),
 			onError: (e) =>
-				setError(copy.errors.submit(copy.repos.checkFailed, e.message)),
+				setError(
+					failure(e, copy.errors.submit(copy.repos.checkFailed, e.message)),
+				),
 			onSuccess: () =>
 				Promise.all([
 					queryClient.invalidateQueries({
