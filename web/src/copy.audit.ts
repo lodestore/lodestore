@@ -823,6 +823,8 @@ export const audit = {
 		settingsChanged: "The settings of this repository changed.",
 		otherKey: "Another key or other contents at the same address",
 		otherKeyMoved: "Another key or other contents",
+		notKnown:
+			"The log does not know the key or the contents this repository has now.",
 		outside: "Added outside Lodestore",
 		gone: "No longer connected",
 		lostList: "No earlier address: the server lost its list of repositories.",

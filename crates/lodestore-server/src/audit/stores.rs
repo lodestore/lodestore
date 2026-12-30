@@ -3,7 +3,7 @@
 //! there. The row is sealed with the unlock key, so writing the database does
 //! not change what the log trusts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -373,8 +373,19 @@ pub async fn list(state: &AppState) -> anyhow::Result<Vec<Listed>> {
 }
 
 /// [`list`] for a memory somebody holds on to.
-pub(super) async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result<Vec<Listed>> {
-    let found = found(state).await?;
+pub async fn list_of(state: &AppState, memory: &Memory) -> anyhow::Result<Vec<Listed>> {
+    let mut found = found(state).await?;
+    // One the server connected after `memory` was taken is not one added past
+    // it. Asked after the rows, and `coming` before the memory: an id leaves
+    // the first only once it is in the second. Takes no lock of the writer:
+    // some callers hold it.
+    if found.keys().any(|id| !memory.stores.contains_key(id)) {
+        let coming = state.audit.stores.coming();
+        let now = current(state);
+        found.retain(|id, _| {
+            memory.stores.contains_key(id) || !(coming.contains(id) || now.stores.contains_key(id))
+        });
+    }
     Ok(compare(memory, &found))
 }
 
@@ -590,11 +601,44 @@ pub struct Stores {
     /// whether the memory has moved on since.
     writer: Arc<tokio::sync::Mutex<(Option<Sealed>, bool)>>,
     current: Arc<RwLock<Arc<Memory>>>,
+    /// Repositories being connected: the row of one may be seen before the
+    /// memory is published.
+    coming: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl Stores {
     fn publish(&self, memory: Memory) {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(memory);
+    }
+
+    fn coming(&self) -> BTreeSet<String> {
+        let coming = self.coming.read();
+        coming.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// Says that the server itself is connecting a repository, until dropped: also
+/// when the commit fails or is abandoned.
+pub(crate) struct Coming<'a>(&'a Stores, String);
+
+pub(crate) fn announce<'a>(state: &'a AppState, id: &str) -> Coming<'a> {
+    let stores = &state.audit.stores;
+    let mut coming = stores
+        .coming
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    coming.insert(id.to_string());
+    Coming(stores, id.to_string())
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        let mut coming = self
+            .0
+            .coming
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        coming.remove(&self.1);
     }
 }
 

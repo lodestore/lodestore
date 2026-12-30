@@ -21,7 +21,7 @@ use lodestore_proto::agent::v1::{
 use lodestore_proto::agent::v1::{Database, DatabaseKind, DatabaseServer, GuestKind};
 use lodestore_server::catalog::ingest_snapshot;
 use lodestore_server::db::now_ms;
-use lodestore_server::grpc::dispatch::janitor_once;
+use lodestore_server::grpc::dispatch::{assign_queued, janitor_once};
 use lodestore_server::jobs::job_spec;
 use lodestore_server::jobs::restore::{RestoreRequest, enqueue_restore};
 use lodestore_server::maintenance::gc::{GcOrigin, GcSettings, db as gc_db, start_cycle};
@@ -2576,6 +2576,24 @@ async fn dispatch_refuses_a_source_the_agent_does_not_back_up() {
         seed_facts(&ts, &host, &vm_facts(1000, false, &[101])).await;
 
         let job = run_now(&api, "guests").await;
+        // A session that has not said what it can do is not an outdated agent.
+        let registry = &ts.state().registry;
+        let silent = registry.register(&host.id, &repo, None);
+        registry.live.set_ready(&host.id, true);
+        assign_queued(ts.state(), Some(&host.id)).await.unwrap();
+        let state = text(
+            &ts.state().db.pool,
+            "SELECT state FROM jobs WHERE id = $1",
+            &job,
+        );
+        assert_eq!(
+            state.await.as_deref(),
+            Some("queued"),
+            "[{}]",
+            backend.name()
+        );
+        drop(silent);
+
         let mut agent = Fake::connect(&ts, &host, vec![]).await;
         assert_refused(
             &ts,

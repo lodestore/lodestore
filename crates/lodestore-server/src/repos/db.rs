@@ -240,6 +240,7 @@ pub async fn create_repository_ext(
         Some(new.master),
     );
     memory.enter(&id, found, since, now);
+    let _coming = audit::stores::announce(state, &id);
     memory.commit(state, tx).await?;
     Ok(id)
 }

@@ -931,6 +931,7 @@ async fn a_restore_gets_its_outcome() {
         follow_event(&ts, "job", "lost").await;
         let mut session = ts.state().registry.register("lost", &repo, None);
         let mut sent_to_agent = session.take_rx();
+        ts.state().registry.set_capabilities("lost", Vec::new());
         ts.state().registry.live.set_ready("lost", true);
         assign_queued(ts.state(), Some("lost")).await.unwrap();
         let assigned = std::iter::from_fn(|| sent_to_agent.try_recv().ok())

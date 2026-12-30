@@ -692,6 +692,43 @@ pub(crate) async fn cloud_repository(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_being_connected_is_not_one_added_outside() {
+    for backend in backends() {
+        let ts = quiet(&backend).await;
+        let foreign = |listed: Vec<stores::Listed>| {
+            let changed = listed.into_iter().find(|s| s.differs.is_some());
+            changed.map(|s| (s.name, s.differs))
+        };
+
+        // Connected between the look at the memory and the look at the rows.
+        let before = stores::current(ts.state());
+        ts.create_local_repository("late").await;
+        let listed = stores::list_of(ts.state(), &before).await.unwrap();
+        assert_eq!(foreign(listed), None, "[{}]", backend.name());
+
+        // And at any moment of the change itself.
+        let state = ts.state().clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watched = done.clone();
+        let watcher = tokio::spawn(async move {
+            while !watched.load(SeqCst) {
+                let listed = stores::list(&state).await.unwrap();
+                if let Some(changed) = listed.into_iter().find(|s| s.differs.is_some()) {
+                    return Some((changed.name, changed.differs));
+                }
+            }
+            None
+        });
+        for i in 0..10 {
+            ts.create_local_repository(&format!("r{i}")).await;
+        }
+        done.store(true, SeqCst);
+        assert_eq!(watcher.await.unwrap(), None, "[{}]", backend.name());
+        ts.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hung_store_holds_one_task() {
     let minio = MinioServer::start().await;
     minio.create_bucket("audit").await;

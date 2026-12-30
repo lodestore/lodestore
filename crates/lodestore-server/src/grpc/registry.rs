@@ -36,7 +36,8 @@ struct Entry {
     last_seen: Instant,
     tx: mpsc::Sender<ServerMessage>,
     cancel: CancellationToken,
-    capabilities: Vec<String>,
+    /// None until the session has announced them.
+    capabilities: Option<Vec<String>>,
     peer: Option<IpAddr>,
 }
 
@@ -215,7 +216,7 @@ impl Registry {
             last_seen: Instant::now(),
             tx,
             cancel: cancel.clone(),
-            capabilities: Vec::new(),
+            capabilities: None,
             peer,
         };
         if let Some(old) = inner.sessions.insert(agent_id.to_string(), entry) {
@@ -327,14 +328,25 @@ impl Registry {
 
     pub fn set_capabilities(&self, agent_id: &str, caps: Vec<String>) {
         if let Some(e) = self.lock().sessions.get_mut(agent_id) {
-            e.capabilities = caps;
+            e.capabilities = Some(caps);
         }
     }
 
     pub fn supports(&self, agent_id: &str, cap: &str) -> bool {
-        self.lock().sessions.get(agent_id).is_some_and(|e| {
-            e.last_seen.elapsed() < ONLINE_WINDOW && e.capabilities.iter().any(|c| c == cap)
-        })
+        self.capabilities(agent_id)
+            .is_some_and(|(_, caps)| caps.iter().any(|c| c == cap))
+    }
+
+    /// What the agent can do and the session that said so, for [`Registry::send_to`].
+    /// `None` for an agent that is not online or has not announced it yet: that
+    /// says nothing about the agent.
+    pub fn capabilities(&self, agent_id: &str) -> Option<(u64, Vec<String>)> {
+        let inner = self.lock();
+        let session = inner.sessions.get(agent_id)?;
+        if session.last_seen.elapsed() >= ONLINE_WINDOW {
+            return None;
+        }
+        Some((session.generation, session.capabilities.clone()?))
     }
 
     /// `None` while another image plan of the job holds the slot.
@@ -505,6 +517,13 @@ impl Registry {
         let tx = self.lock().sessions.get(agent_id).map(|e| e.tx.clone());
         tx.is_some_and(|tx| tx.try_send(message).is_ok())
     }
+
+    /// [`Registry::send`], unless another session has replaced this one.
+    pub fn send_to(&self, agent_id: &str, generation: u64, message: ServerMessage) -> bool {
+        let inner = self.lock();
+        let session = inner.sessions.get(agent_id);
+        session.is_some_and(|e| e.generation == generation && e.tx.try_send(message).is_ok())
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +590,28 @@ mod tests {
         let found = conflict(&registry, "a1").expect("a live session was replaced from elsewhere");
         assert_eq!(found.ip, ip("10.0.0.8"));
         assert_eq!(found.previous_ip, ip("10.0.0.7"));
+    }
+
+    #[test]
+    fn capabilities_of_an_absent_session_are_unknown() {
+        let registry = Registry::default();
+        assert_eq!(registry.capabilities("a1"), None);
+        let first = registry.register("a1", "r1", None);
+        assert_eq!(registry.capabilities("a1"), None);
+        registry.set_capabilities("a1", vec![]);
+        let (session, caps) = registry.capabilities("a1").unwrap();
+        assert!(caps.is_empty());
+        registry.set_capabilities("a1", vec!["gc".into()]);
+        assert!(registry.supports("a1", "gc"));
+        assert!(registry.send_to("a1", session, ServerMessage::default()));
+        // The session that replaces it has not said anything yet.
+        let mut second = registry.register("a1", "r1", None);
+        assert_eq!(registry.capabilities("a1"), None);
+        // Nor does it get what was meant for the one before.
+        assert!(!registry.send_to("a1", session, ServerMessage::default()));
+        assert!(second.take_rx().try_recv().is_err());
+        drop((first, second));
+        assert_eq!(registry.capabilities("a1"), None);
     }
 
     #[test]

@@ -1514,7 +1514,7 @@ pub async fn current(state: &AppState) -> anyhow::Result<AuditIntegrity> {
     };
     let mono = state.audit.monotonic_ms();
     let memory = stores::current(state);
-    let mut listed = stores::list(state).await?;
+    let mut listed = stores::list_of(state, &memory).await?;
     listed.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
     let mut locks = HashMap::new();
     for store in &listed {
