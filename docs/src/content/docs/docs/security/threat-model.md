@@ -666,7 +666,7 @@ A restore into a new folder is `restore:host` and a restore in place is `restore
 
 ## Audit log
 
-The server keeps a log of who did what. It is read through the [REST API](/docs/reference/api/#audit-log), with `audit:read`, which of the roles only `admin` has; its form and the rules of retention are in [ADR 0011](/docs/adr/0011-audit-log/).
+The server keeps a log of who did what. It is read under Settings, Audit log in the web interface or through the [REST API](/docs/reference/api/#audit-log), with `audit:read`, which of the roles only `admin` has; its form and the rules of retention are in [ADR 0011](/docs/adr/0011-audit-log/). What to do when a check finds a problem is in the [audit log guide](/docs/guides/audit-log/).
 
 The log is **tamper-evident**, within the limits under [Where it stops](#where-it-stops): nothing is prevented, and some changes are not seen. When the log has grown, the server writes an **anchor** of it once an hour to every connected repository, except one an administrator stopped using for the log: an empty object whose name holds a record number and the hash of that record, under a MAC that takes the key of the repository. The database of the server does not hold that key in a usable form. The server checks the log against the anchors a minute after it starts, then once a day (hourly while the log is not confirmed), before it deletes records, and when an administrator asks. [`lode audit verify`](/docs/reference/cli/#checking-an-export-of-the-audit-log) checks an export against the same anchors without the server. The exact rules are in [ADR 0011](/docs/adr/0011-audit-log/#anchors).
 
