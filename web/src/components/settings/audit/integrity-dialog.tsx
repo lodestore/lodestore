@@ -54,12 +54,12 @@ function summary({ outcome, checked_at, records }: AuditIntegrity) {
 /** What one repository confirms, and what can be decided about it. */
 function Store({
 	store,
-	mismatch,
+	doubted,
 	onDecide,
 }: {
 	store: IntegrityStore;
-	/** The log does not match: no repository is shown as a success then. */
-	mismatch: boolean;
+	/** The log does not match, or its check failed: no repository is shown as a success then. */
+	doubted: boolean;
 	onDecide: (
 		kind: Decision["kind"],
 		event: React.MouseEvent<HTMLElement>,
@@ -118,13 +118,13 @@ function Store({
 		: warns
 			? TriangleAlert
 			: confirmed
-				? mismatch
+				? doubted
 					? Server
 					: ShieldCheck
 				: Clock;
 	const tone = warns
 		? "text-warning"
-		: confirmed && !mismatch
+		: confirmed && !doubted
 			? "text-success"
 			: "text-muted-foreground";
 	const decidable = !unused && !confirmed && state != null;
@@ -216,6 +216,9 @@ function Details({
 	const [decision, setDecision] = useState<Decision>();
 	const list = useRef<HTMLUListElement>(null);
 	const opener = useRef<HTMLElement>(null);
+	const doubted =
+		data.outcome === "mismatch" ||
+		data.reasons.some((r) => r === "check_failed" || r === "check_stalled");
 	const used = data.stores.filter((s) => s.state !== "not_used");
 
 	function check() {
@@ -235,7 +238,7 @@ function Details({
 						<Store
 							key={store.id}
 							store={store}
-							mismatch={data.outcome === "mismatch"}
+							doubted={doubted}
 							onDecide={(kind, event) => {
 								opener.current = event.currentTarget;
 								setDecision({ id: store.id, kind });

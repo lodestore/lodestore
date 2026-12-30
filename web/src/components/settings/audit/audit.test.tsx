@@ -1378,7 +1378,7 @@ describe("check details", () => {
 		expect(sent).toMatchObject([{ use, reason: "Because" }]);
 	});
 
-	it("says that the address is the same where only the key changed", async () => {
+	it("does not guess what changed where no earlier address is known", async () => {
 		const { decision } = await deciding(
 			() => HttpResponse.json(integrity()),
 			auditStore("s3-main", {
@@ -1389,8 +1389,9 @@ describe("check details", () => {
 			"Use again",
 		);
 		expect(decision).toHaveTextContent(
-			"Another key or other contents at the same address",
+			"The log does not know the key or the contents this repository has now.",
 		);
+		expect(decision).not.toHaveTextContent("same address");
 		expect(decision).not.toHaveTextContent("Now:");
 	});
 
@@ -2212,6 +2213,27 @@ describe("mismatch", () => {
 		expect(box.querySelector(".text-success")).toBeNull();
 		expect(box.querySelector(".lucide-shield-check")).toBeNull();
 	});
+
+	it.each(["check_failed", "check_stalled"])(
+		"shows no repository as a success after %s",
+		async (reason) => {
+			const click = userEvent.setup();
+			await checked(
+				integrity({
+					outcome: "unconfirmed",
+					reasons: [reason],
+					stores: [auditStore("s3-main")],
+				}),
+			);
+			await click.click(screen.getByRole("button", { name: "Check details" }));
+			const box = await screen.findByRole("dialog", {
+				name: "Integrity check",
+			});
+			expect(box).toHaveTextContent("s3-main");
+			expect(box.querySelector(".text-success")).toBeNull();
+			expect(box.querySelector(".lucide-shield-check")).toBeNull();
+		},
+	);
 
 	it.each([
 		["with problems", [problem()], "254 records are missing"],
